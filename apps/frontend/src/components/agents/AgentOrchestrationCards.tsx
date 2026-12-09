@@ -1,12 +1,11 @@
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
-import { useI18n, type Translate } from "../../i18n";
+import { useI18n } from "../../i18n";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
 import type {
   AgentNativeTool,
   AgentRoleRecord,
 } from "../code-view/agents/agent-types";
-import { ActionIcon } from "../ActionIcon";
 import {
   cleanListItemPrefix,
   planStatusLabel,
@@ -17,99 +16,6 @@ import {
   type PendingHumanDecision,
 } from "./agent-orchestration";
 import { AgentAvatar, resolveAgentIdentity } from "./avatar";
-
-const ORCHESTRATOR_TOOL_NAMES = new Set([
-  "nodal_roster_list",
-  "nodal_plan_upsert",
-  "nodal_step_dispatch",
-  "nodal_artifact_read",
-  "nodal_ask_human",
-  "nodal_task_verdict",
-]);
-
-function friendlyOrchestratorToolLabel(name: string, t: Translate): string {
-  switch (name) {
-    case "nodal_roster_list":
-      return t("agentsWorkspace.orchestrator.tool.rosterList");
-    case "nodal_plan_upsert":
-      return t("agentsWorkspace.orchestrator.tool.planUpsert");
-    case "nodal_step_dispatch":
-      return t("agentsWorkspace.orchestrator.tool.stepDispatch");
-    case "nodal_artifact_read":
-      return t("agentsWorkspace.orchestrator.tool.artifactRead");
-    case "nodal_ask_human":
-      return t("agentsWorkspace.orchestrator.tool.askHuman");
-    case "nodal_task_verdict":
-      return t("agentsWorkspace.orchestrator.tool.taskVerdict");
-    default:
-      return name;
-  }
-}
-
-/**
- * Highlights core MCP orchestration calls while collapsing noisy shell/read probes
- * into a single expandable summary pill.
- */
-export function TurnToolActivityBar({
-  toolsUsed,
-}: {
-  toolsUsed: readonly string[];
-}) {
-  const { t } = useI18n();
-  const [expanded, setExpanded] = useState(false);
-
-  if (toolsUsed.length === 0) return null;
-
-  const orchTools: string[] = [];
-  const probeTools: string[] = [];
-  for (const name of toolsUsed) {
-    if (ORCHESTRATOR_TOOL_NAMES.has(name)) {
-      orchTools.push(name);
-    } else {
-      probeTools.push(name);
-    }
-  }
-
-  return (
-    <div className="agents-turn-tools-wrap">
-      <div className="agents-workspace-context-pills">
-        {orchTools.map((toolName) => (
-          <span
-            key={toolName}
-            className="agents-workspace-context-pill agents-workspace-context-pill--orch"
-          >
-            {friendlyOrchestratorToolLabel(toolName, t)}
-          </span>
-        ))}
-        {probeTools.length === 1 && (
-          <span className="agents-workspace-context-pill" title={probeTools[0]}>
-            {probeTools[0]}
-          </span>
-        )}
-        {probeTools.length > 1 && (
-          <button
-            type="button"
-            className="agents-turn-probe-toggle"
-            aria-expanded={expanded}
-            onClick={() => setExpanded((prev) => !prev)}
-          >
-            <span>{t("agentsWorkspace.orchestrator.foldedChecks", { count: probeTools.length })}</span>
-            <ActionIcon name="chevronDown" />
-          </button>
-        )}
-      </div>
-      {expanded && probeTools.length > 1 && (
-        <ul className="agents-turn-probe-list">
-          {probeTools.map((cmd, idx) => (
-            <li key={`${cmd}-${idx}`}>
-              <code>{cmd}</code>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
 
 /**
  * Focused approval & human decision card docked directly above the main chat composer

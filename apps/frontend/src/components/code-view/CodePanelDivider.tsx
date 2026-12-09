@@ -40,16 +40,14 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
     };
   }, [vertical, ratio]);
 
-  return <div ref={ref} className="code-panel-divider" role="separator" tabIndex={0}
+  return <div ref={ref} className={vertical ? "code-panel-divider vertical-panel-resizer" : "code-panel-divider"} role="separator" tabIndex={0}
     aria-label={accessibleLabel} aria-controls={panelId} aria-orientation={orientation}
     aria-valuemin={lower} aria-valuemax={upper} aria-valuenow={panelSize} title={accessibleLabel}
     onPointerDown={(event) => {
       if (event.button !== 0 || event.isPrimary === false) return;
-      event.preventDefault();
       const handle = event.currentTarget;
       const rect = handle.getBoundingClientRect();
       const scale = (vertical ? rect.width / handle.offsetWidth : rect.height / handle.offsetHeight) || 1;
-      handle.focus({ preventScroll: true });
       handle.setPointerCapture(event.pointerId);
       handle.dataset.resizing = "true";
       drag.current = { id: event.pointerId, start: vertical ? event.clientX : event.clientY, size: panelSize, scale, frame: 0 };

@@ -331,6 +331,7 @@ export interface CodeReviewPlatform {
   entryAbsolutePath?(projectId: string, path: string): Promise<string>;
   readMedia?(this: void, projectId: string, path: string): Promise<CodeReviewMedia>;
   paths?(this: void, projectId: string): Promise<{ paths: string[]; limited: boolean }>;
+  agentReferencePaths?(this: void, worktreePath: string, selectedPaths?: readonly string[]): Promise<{ paths: string[]; limited: boolean }>;
   searchContent?(projectId: string, query: string, options?: CodeContentSearchOptions): Promise<CodeContentSearchResult>;
   streamSearchContent?(
     this: void,

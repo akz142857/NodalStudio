@@ -37,8 +37,8 @@ export interface CodexHistoryPage {
   nextCursor: string | null;
 }
 
-export function discoverCodexSessions(projectPath: string, cursor: string | null = null, limit = 50) {
-  return invoke<CodexDiscoveryPage>("discover_codex_sessions", { projectPath, cursor, limit });
+export function discoverCodexSessions(projectPath: string, cursor: string | null = null, limit = 50, archived = false) {
+  return invoke<CodexDiscoveryPage>("discover_codex_sessions", { projectPath, cursor, limit, archived });
 }
 
 /** A page is chronological. Its cursor fetches the next older page. */

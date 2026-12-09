@@ -130,7 +130,7 @@ function createMockTerminalApi() {
   return { api, listeners, mocks: { spawn, kill, getCwd, write, ack } };
 }
 
-function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "detailsOpen" | "settings" | "onOpenTerminalSettings"> & { visible?: boolean }) {
+function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "detailsOpen" | "detailsId" | "onCloseDetails" | "settings" | "onOpenTerminalSettings"> & { visible?: boolean }) {
   const i18n = useI18n("en");
   return (
     <I18nProvider value={i18n}>
@@ -149,6 +149,34 @@ afterEach(() => {
 });
 
 describe("TerminalWorkspace", () => {
+  it("resizes session details from the right and remembers the width when reopened", () => {
+    const { api } = createMockTerminalApi();
+    const onCloseDetails = vi.fn();
+    const widthKey = "nodalstudio:terminal:details-width";
+    localStorage.removeItem(widthKey);
+    try {
+      const { unmount } = render(<Harness api={api} detailsOpen detailsId="terminal-details" onCloseDetails={onCloseDetails} />);
+      const splitter = screen.getByRole("separator", { name: "Resize Session details" });
+      expect(splitter).toHaveAttribute("aria-controls", "terminal-details");
+      expect(splitter).toHaveAttribute("aria-valuenow", "280");
+      fireEvent.pointerDown(splitter, { button: 0, isPrimary: true, pointerId: 1, clientX: 700 });
+      fireEvent.pointerMove(window, { pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 650 });
+      fireEvent.pointerUp(window, { pointerId: 1 });
+      expect(splitter).toHaveAttribute("aria-valuenow", "330");
+      expect(screen.getByRole("complementary", { name: "Session details" })).toHaveStyle({ width: "330px" });
+      fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+      expect(splitter).toHaveAttribute("aria-valuenow", "346");
+      fireEvent.doubleClick(splitter);
+      expect(onCloseDetails).toHaveBeenCalledOnce();
+
+      unmount();
+      render(<Harness api={api} detailsOpen />);
+      expect(screen.getByRole("separator", { name: "Resize Session details" })).toHaveAttribute("aria-valuenow", "346");
+    } finally {
+      localStorage.removeItem(widthKey);
+    }
+  });
+
   it("keeps tab navigation out of WebKit composition even when isComposing is false", async () => {
     const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     try {

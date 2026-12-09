@@ -1,11 +1,19 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { createTranslator } from "../../i18n";
 import {
   claimLegacyAgentSessions, listLocalAgentSessions, listLocalSessionRunLinks, listLocalSessionRuns,
-  migrateLocalAgentRuns, readLocalSessionCursor, saveLocalAgentSessions, saveLocalSessionCursor, type LocalAgentSession,
+  migrateLocalAgentRuns, readLocalSessionCursor, saveLocalSessionCursor, type LocalAgentSession,
 } from "../../platform/local-agent-sessions";
 import type { AgentRunRecord } from "../code-view/agents/agent-types";
 import { discoverCodexSessions, readCodexSessionPage } from "./native-codex-reader";
+
+const emptyConversationTitles = (["en", "zh-CN"] as const).map(locale =>
+  createTranslator(locale)("agentsWorkspace.sessions.new"));
+
+export function isUntitledConversation(session: LocalAgentSession) {
+  return !session.title || (session.source === "nodal" && !session.providerSessionId && emptyConversationTitles.includes(session.title));
+}
 
 export const sessionListKey = (root: string) => ["local-agent-sessions", root] as const;
 export const sessionLinksKey = (root: string) => ["local-agent-run-links", root] as const;
@@ -46,26 +54,30 @@ export function useProjectConversations(options: {
     },
   });
   const discoveryKey = ["native-codex-discovery", root];
+  const discoveryEnabled = enabled && canReadCodex;
   const discovery = useInfiniteQuery({
-    queryKey: discoveryKey, initialPageParam: null as string | null,
+    queryKey: [...discoveryKey, "active"], initialPageParam: null as string | null,
     queryFn: async ({ pageParam }) => {
       const page = await discoverCodexSessions(root, pageParam, 50);
-      if (page.sessions.length) {
-        await saveLocalAgentSessions(root, page.sessions.map(s => ({
-          engine: "codex", source: "codex", profile: s.profile, providerSessionId: s.providerSessionId,
-          title: s.title, cwd: s.cwd, worktreePath: s.worktreePath, updatedAt: Date.parse(s.updatedAt),
-          providerCreatedAt: s.providerCreatedAt,
-        })));
-        await reloadLocal();
-      }
+      if (page.sessions.length) await reloadLocal();
       // Summaries already traversed on previous launches are in SQLite. Refresh starts a new scan.
       const saved = !pageParam && page.nextCursor ? await readLocalSessionCursor(root, null) : null;
       const next = saved ?? page.nextCursor;
       if (pageParam || next) await saveLocalSessionCursor(root, null, next);
       return next;
     },
-    getNextPageParam: cursor => cursor ?? undefined, enabled: enabled && canReadCodex,
-    retry: false, staleTime: 60_000, refetchOnWindowFocus: false,
+    getNextPageParam: cursor => cursor ?? undefined, enabled: discoveryEnabled,
+    retry: false, staleTime: 60_000, refetchOnWindowFocus: "always",
+  });
+  const archivedDiscovery = useInfiniteQuery({
+    queryKey: [...discoveryKey, "archived"], initialPageParam: null as string | null,
+    queryFn: async ({ pageParam }) => {
+      const page = await discoverCodexSessions(root, pageParam, 50, true);
+      if (page.sessions.length) await reloadLocal();
+      return page.nextCursor;
+    },
+    getNextPageParam: cursor => cursor ?? undefined, enabled: discoveryEnabled,
+    retry: false, staleTime: 60_000, refetchOnWindowFocus: "always",
   });
 
   async function refreshDiscovery() {
@@ -73,7 +85,7 @@ export function useProjectConversations(options: {
     await saveLocalSessionCursor(root, null, null);
     await client.resetQueries({ queryKey: discoveryKey });
   }
-  return { local, links, discovery, migration, reloadLocal, refreshDiscovery };
+  return { local, links, discovery, archivedDiscovery, migration, reloadLocal, refreshDiscovery };
 }
 
 export function useLinkedRunHistory(root: string, id?: string) {

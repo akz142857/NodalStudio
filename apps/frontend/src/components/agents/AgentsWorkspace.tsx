@@ -1,14 +1,17 @@
 import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
 import { useResolvedTheme } from "../../design-system/theme";
 import { useI18n } from "../../i18n";
+import type { Translate } from "../../i18n/messages";
 import {
-  findTaskLocalSession, getLegacySessionEngines, listCompareCandidateSessions, validateLocalSessionExecution, saveLocalAgentSession, type LocalAgentSession, type LocalAgentSessionInput,
+  findTaskLocalSession, getLegacySessionEngines, listCompareCandidateSessions, validateLocalSessionExecution,
+  saveLocalAgentSession, setLocalAgentSessionState, type LocalAgentSession, type LocalAgentSessionInput, type LocalSessionState,
 } from "../../platform/local-agent-sessions";
 import { ConversationList } from "./ConversationList";
-import { useProjectConversations, useConversationHistory, useLinkedRunHistory, sessionHistoryKey, sessionRunsKey } from "./use-project-conversations";
+import { isUntitledConversation, useProjectConversations, useConversationHistory, useLinkedRunHistory, sessionHistoryKey, sessionRunsKey } from "./use-project-conversations";
 import { validateCodexSessionExecution } from "./native-codex-reader";
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import {
@@ -28,6 +31,7 @@ import {
   type AutonomyLevel,
   type CompareWorktreeDiffEntry,
   type OrchestratorMode,
+  type WorkspaceFingerprint,
 } from "../../platform/agent-cli-driver";
 import { parseAgentError } from "../../platform/agent-models";
 import {
@@ -46,7 +50,10 @@ import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
 import { isDesktopRecordStoreAvailable } from "../../platform/workspace-records";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
-import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
+import type { SearchChoice } from "../SearchSelect";
+import { isKeyboardComposing } from "../keyboard-composition";
+import { usesAppleKeyboard } from "../command-shortcuts";
+import type { AiContextScope, BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform } from "../../platform/terminal";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
@@ -65,10 +72,19 @@ import { AgentRosterRowSnippet } from "./sections/AgentRosterRowSnippet";
 import {
   createAgentTurnsStore,
   findLiveTurnInMap,
+  finishToolActivities,
+  selectQueueRunningSignature,
   selectRunningSignatureForRepo,
   useAgentTurns,
   type LiveTurnStream,
 } from "./state/agent-turns-store";
+import { createAgentMessageQueue, type QueuedMessageDraft, type QueuedTurnResult, type QueuePauseReason } from "./state/agent-message-queue";
+import { AgentMessageQueue } from "./AgentMessageQueue";
+import { ComposerReferenceChips, ComposerSuggestions, type ComposerSuggestionGroup } from "./ComposerSuggestions";
+import {
+  composerTokenAt, composerOptionId, replaceComposerToken, formatComposerReferences, hasDatabaseReference, isDatabaseReference,
+  type ComposerReference, type ComposerSuggestion,
+} from "./composer-references";
 import {
   createAgentOrchestrationStore,
   useRepoOrchestrationState,
@@ -129,6 +145,8 @@ import {
   getEffortLabel,
   getEffortStopsForSelection,
   resolveEffectiveAgentRuntime,
+  resolveLeadOrchestratorMode,
+  supportsEnforcedReadOnly,
   supportsFastForSelection,
 } from "./model-picker/engine-capabilities";
 import {
@@ -150,10 +168,11 @@ import {
   filterPreviewPortsForWorktree,
   useLocalPreviewPorts,
 } from "../terminal/terminal-preview-ports";
-import { TaskReviewHandoff } from "./TaskReviewHandoff";
+import { TaskReviewHandoff, type ReviewEngine } from "./TaskReviewHandoff";
 import { TaskMission } from "./TaskMission";
 import { findSessionTask } from "./task-session";
 import { taskGoalPrompt } from "./task-evidence";
+import { AgentDatabaseContext, type AgentDatabaseContextProps } from "./AgentDatabaseContext";
 import { AgentRightInspector, type InspectorTab } from "./AgentRightInspector";
 import {
   AgentProfileSheet,
@@ -169,7 +188,6 @@ import {
 } from "./AgentComposerControls";
 import {
   buildOrchestratorTurnConfig,
-  extractActiveMentionQuery,
   extractMentionedSpecialists,
   loadLeadOrchestratorPrefs,
   saveLeadOrchestratorPrefs,
@@ -179,7 +197,6 @@ import { extractSessionArtifacts } from "./agent-artifacts";
 import {
   AGENT_ROLE_PRESETS,
   NATIVE_TOOL_SHORT_LABELS,
-  deriveAgentRosterPreview,
   extractRosterSnippet,
   type AgentRolePreset,
 } from "./agent-presets";
@@ -192,6 +209,7 @@ import {
   sanitizeLogicalDatabaseName,
   wrapUntrustedDbMetadata,
   type AgentDbContextSelection,
+  type CompiledAgentDbContext,
 } from "./agent-db-context";
 import { AgentCompareModal, type AgentCompareLaunchRequest } from "./compare/AgentCompareModal";
 import { AgentComparePanel } from "./compare/AgentComparePanel";
@@ -296,7 +314,7 @@ function buildContextPromptSuffix(params: {
   const parts: string[] = [];
   if (params.includeChanged && params.changedPaths.length > 0) {
     parts.push(
-      `### Changed Files (${params.changedPaths.length})\n${params.changedPaths.slice(0, 40).map((p) => `- \`${p}\``).join("\n")}`,
+      `### Changed Files (${params.changedPaths.length})\n${params.changedPaths.slice(0, MAX_CHANGED_CONTEXT_PATHS).map((p) => `- \`${p}\``).join("\n")}`,
     );
   }
   if (params.databaseContextMarkdown.trim()) {
@@ -363,6 +381,64 @@ function saveStoredProviderSessions(map: Record<string, string>): void {
   }
 }
 
+export interface AgentDatabaseContextData {
+  snapshot: DatabaseSnapshot;
+  semantics: SemanticBundle;
+  ontologyDefinitions: readonly ConfirmedDefinition[];
+  staticAllowed: boolean;
+  dynamicAllowed: boolean;
+  contextScope?: AiContextScope;
+}
+
+interface SessionDatabaseContext {
+  sourceId: string;
+  selection: AgentDbContextSelection;
+  attachStructure?: boolean;
+  dynamicTools?: boolean;
+  fullSchema?: boolean;
+  included?: boolean;
+}
+
+interface QueuedTurnContext {
+  key: string;
+  attachments: readonly AgentDraftAttachment[];
+  checkout: WorkspaceFingerprint;
+  references: readonly ComposerReference[];
+  includeChanged: boolean;
+  fixedCommit: string | null;
+  canStart: () => QueuePauseReason | undefined;
+  providerSessionId: () => string | null;
+  browserMode?: BrowserBridgeMcpMode;
+  database?: { sourceId: string; compiled: CompiledAgentDbContext; lookup: boolean; fullSchema: boolean };
+}
+
+function matchesQueuedCommit(head: string | null, expected: string) {
+  if (!head) return false;
+  const actual = head.toLowerCase();
+  const fixed = expected.toLowerCase();
+  return actual === fixed || (/^[a-f0-9]{7,40}$/.test(actual) && /^[a-f0-9]{7,40}$/.test(fixed)
+    && (actual.startsWith(fixed) || fixed.startsWith(actual)));
+}
+
+function composerMessage(draft: QueuedMessageDraft, t: Translate) {
+  const text = draft.text.trim();
+  const quote = draft.quote;
+  return quote ? buildForwardedQuotePrompt({ ...quote,
+    instruction: text || t("agentsWorkspace.forwardPromptLead", { source: quote.sourceLabel, branch: quote.branchNote }),
+  }) : text || t("agentsWorkspace.attachments.defaultPromptLead");
+}
+
+function moveNewConversationDraft<T>(drafts: Record<string, T>, oldKey: string, newKey: string) {
+  if (!(oldKey in drafts) || newKey in drafts) return drafts;
+  const { [oldKey]: draft, ...remaining } = drafts;
+  return { ...remaining, [newKey]: draft };
+}
+
+const MAX_CHANGED_CONTEXT_PATHS = 40;
+const EMPTY_CONTEXT_PATHS: readonly string[] = [];
+const EMPTY_ONTOLOGY_DEFINITIONS: readonly ConfirmedDefinition[] = [];
+const EMPTY_REFERENCES: readonly ComposerReference[] = [];
+
 export function AgentsWorkspace({
   nativeSessionsEnabled = false,
   codeReview,
@@ -377,28 +453,33 @@ export function AgentsWorkspace({
   allowFinder = false,
   allowFinderReveal = allowFinder,
   visible = true,
-  snapshot,
+  snapshot: workspaceSnapshot,
+  databaseChoices,
+  loadDatabaseContext,
+  onCreateDatabaseConnection,
+  onRestoreInspectorFocus,
   isLatestSnapshot = true,
   historyPreview = false,
-  semantics,
-  ontologyDefinitions = [],
+  semantics: workspaceSemantics,
+  ontologyDefinitions: workspaceOntologyDefinitions = EMPTY_ONTOLOGY_DEFINITIONS,
   sidebarId,
   sidebarOpen = true,
   setSidebarOpen,
   contextDockId,
   contextDockOpen = true,
   setContextDockOpen,
+  onContextDockCompactChange,
   managedWorktrees,
   worktreeInspectRequest,
   onConsumeWorktreeInspect,
   onOpenWorktreeChanges,
   onOpenInTerminal,
-  onOpenSqlInQuery,
+  onOpenSqlInQuery: onOpenWorkspaceSql,
   onRunInTerminal,
   onOpenDatabaseMode,
   onOpenCodeMode,
-  onLocateTable,
-  onOpenTableInDatabase,
+  onLocateTable: onLocateWorkspaceTable,
+  onOpenTableInDatabase: onOpenWorkspaceTable,
   promptRequest,
   onConsumePromptRequest,
   presenceStore,
@@ -418,6 +499,10 @@ export function AgentsWorkspace({
   allowFinderReveal?: boolean;
   visible?: boolean;
   snapshot?: DatabaseSnapshot;
+  databaseChoices?: readonly SearchChoice[];
+  loadDatabaseContext?: (sourceId: string) => Promise<AgentDatabaseContextData>;
+  onCreateDatabaseConnection?: () => void;
+  onRestoreInspectorFocus?: () => void;
   isLatestSnapshot?: boolean;
   historyPreview?: boolean;
   semantics?: SemanticBundle;
@@ -428,18 +513,19 @@ export function AgentsWorkspace({
   contextDockId?: string;
   contextDockOpen?: boolean;
   setContextDockOpen?: (open: boolean) => void;
+  onContextDockCompactChange?: (compact: boolean) => void;
   managedWorktrees?: readonly ManagedWorktreeItem[];
   worktreeInspectRequest?: WorktreeInspectRequest | null;
   onConsumeWorktreeInspect?: (nonce: number) => void;
   onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
-  onOpenSqlInQuery?: (sql: string) => void;
+  onOpenSqlInQuery?: (sql: string, snapshot?: DatabaseSnapshot) => void;
   onRunInTerminal?: (target: { command: string; cwd?: string }) => void;
   onOpenDatabaseMode?: () => void;
   onOpenCodeMode?: () => void;
-  onLocateTable?: (table: AgentTableRef) => void;
-  onOpenTableInDatabase?: (table: AgentTableRef) => void;
+  onLocateTable?: (table: AgentTableRef, snapshot?: DatabaseSnapshot) => void;
+  onOpenTableInDatabase?: (table: AgentTableRef, snapshot?: DatabaseSnapshot) => void;
   promptRequest?: AgentPromptRequest;
   onConsumePromptRequest?: (id: number) => void;
   presenceStore?: AgentPresenceStore;
@@ -454,6 +540,78 @@ export function AgentsWorkspace({
   const sidebarFocusFrameRef = useRef(0);
   const [leftWidth, setLeftWidth] = useState(() => readPanelWidth("nodalstudio:agents:sidebar-width", WORKSPACE_LEFT_WIDTH, 240, 460));
   const [dockWidth, setDockWidth] = useState(() => readPanelWidth("nodalstudio:agents:dock-width", 280, 220, 480));
+  const workspaceRef = useRef<HTMLElement>(null);
+  const inspectorTrigger = useRef<HTMLElement | null>(null);
+  const returningFromConnection = useRef<"composer" | "inspector" | null>(null);
+  const databaseTrigger = useRef<HTMLButtonElement>(null);
+  const databasePopover = useRef<HTMLDivElement>(null);
+  const databasePopoverId = useId();
+  const [databasePickerSession, setDatabasePickerSession] = useState<string>();
+  const [workspaceWidth, setWorkspaceWidth] = useState(0);
+  const [contextFocus, setContextFocus] = useState<{ section: "database" | "code" | "tab" }>();
+  const dockSpace = workspaceWidth - (sidebarOpen ? leftWidth + 1 : 0) - 421;
+  const compactInspector = workspaceWidth > 0 && dockSpace < 220;
+  const displayedDockWidth = compactInspector ? Math.min(dockWidth, 360)
+    : workspaceWidth ? Math.min(dockWidth, dockSpace) : dockWidth;
+  const [composerDock, setComposerDock] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const workspace = workspaceRef.current;
+    if (!workspace || !composerDock) return;
+    const update = () => workspace.style.setProperty("--agents-composer-dock-height", `${composerDock.offsetHeight}px`);
+    update();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(update);
+    observer?.observe(composerDock);
+    return () => {
+      observer?.disconnect();
+      workspace.style.removeProperty("--agents-composer-dock-height");
+    };
+  }, [composerDock, visible]);
+
+  useLayoutEffect(() => {
+    const element = workspaceRef.current;
+    if (!visible || !element) return;
+    const measure = () => setWorkspaceWidth(element.clientWidth);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    observer?.observe(element);
+    return () => observer?.disconnect();
+  }, [visible]);
+  useLayoutEffect(() => {
+    if (visible) onContextDockCompactChange?.(compactInspector);
+  }, [compactInspector, onContextDockCompactChange, visible]);
+
+  useLayoutEffect(() => {
+    if (!contextDockOpen || !contextFocus || !visible) return;
+    if (contextFocus.section === "tab") {
+      workspaceRef.current?.querySelector<HTMLElement>('.agents-inspector-tabs [role="tab"][aria-selected="true"]')?.focus();
+      setContextFocus(undefined);
+      return;
+    }
+    const section = workspaceRef.current?.querySelector(`[data-context-section="${contextFocus.section}"]`);
+    const first = section?.querySelector<HTMLElement>('[data-context-primary] input:not(:disabled), [data-context-primary] button:not(:disabled)')
+      ?? section?.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled):not([data-hidden="true"]), summary');
+    (first ?? section?.querySelector<HTMLElement>("h3"))?.focus();
+    setContextFocus(undefined);
+  }, [contextDockOpen, contextFocus, visible]);
+
+  function openInspectorSection(section: "database" | "code" | "tab", trigger: HTMLElement) {
+    inspectorTrigger.current = trigger;
+    setInspectorTab("context");
+    setContextDockOpen?.(true);
+    setContextFocus({ section });
+  }
+  function restoreInspectorFocus() {
+    if (inspectorTrigger.current?.isConnected) inspectorTrigger.current.focus();
+    else onRestoreInspectorFocus?.();
+    inspectorTrigger.current = null;
+  }
+  const focusWasInInspector = useRef(false);
+  useLayoutEffect(() => {
+    if (!contextDockOpen && focusWasInInspector.current) {
+      focusWasInInspector.current = false;
+      restoreInspectorFocus();
+    }
+  });
   const [projectFilter, setProjectFilter] = useState("");
   const projectScrollTopRef = useRef(0);
   const [toast, setToast] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
@@ -491,11 +649,16 @@ export function AgentsWorkspace({
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
+  const [referencesBySession, setReferencesBySession] = useState<Record<string, readonly ComposerReference[]>>({});
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>(
     () => loadStoredProviderSessions(),
   );
   const [keptTerminals, setKeptTerminals] = useState<MountedTerminalEntry[]>([]);
   const [turnsStore] = useState(() => createAgentTurnsStore());
+  const [messageQueueStore] = useState(createAgentMessageQueue);
+  const messageQueues = useStore(messageQueueStore, (state) => state.queues);
+  const queueRunningSignature = useAgentTurns(turnsStore, selectQueueRunningSignature);
+  const stopRequested = useRef(new Set<string>());
   const [orchestrationStore] = useState(() => createAgentOrchestrationStore());
   const delegatedRunByRequestIdRef = useRef<Record<string, GitHubLinkedAgentRunRecord>>({});
   const activeLeadRunsRef = useRef<Map<string, ActiveLeadRunMeta>>(new Map());
@@ -515,11 +678,26 @@ export function AgentsWorkspace({
     saveLeadOrchestratorPrefs({ mode: orchestratorMode, autonomy: nextLevel });
   }, [orchestratorMode]);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("mission");
+  const [review, setReview] = useState<{
+    repoKey: string;
+    path: string;
+    worktreeName: string;
+    sourceSummary: string;
+    engines: ReviewEngine[];
+    task?: AgentTaskRecord;
+  }>();
   const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
   const injectSeqRef = useRef(1);
   const chatStreamRef = useRef<HTMLDivElement>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const [composerSelection, setComposerSelection] = useState<{ key: string; start: number; end: number }>();
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [composerComposing, setComposerComposing] = useState(false);
+  const [dismissedToken, setDismissedToken] = useState<string>();
+  const [highlightedSuggestion, setHighlightedSuggestion] = useState<{ token: string; id: string }>();
+  const pendingCaret = useRef<{ key: string; text: string; offset: number } | undefined>(undefined);
+  const suggestionListId = useId();
   const [composerFocusTick, setComposerFocusTick] = useState(0);
   const consumedPromptIdRef = useRef<number | undefined>(undefined);
   const { tasks: activeRepoTasks, activeTask: activeGitHubTask, setActiveTaskId, selectTask } = useActiveTask();
@@ -590,8 +768,7 @@ export function AgentsWorkspace({
   const [refreshingModelTool, setRefreshingModelTool] = useState<AgentNativeTool | null>(null);
 
   // Agent Roster search, unread badges, profile sheet & Apple HIG context menu
-  const [rosterSearchOpen, setRosterSearchOpen] = useState(false);
-  const [rosterQuery, setRosterQuery] = useState("");
+  const [refreshingConversations, setRefreshingConversations] = useState(false);
   const [unreadSessionIds, setUnreadSessionIds] = useState<Record<string, boolean>>({});
   const [editingRole, setEditingRole] = useState<AgentRoleRecord | null>(null);
 
@@ -623,47 +800,14 @@ export function AgentsWorkspace({
     | null
   >(null);
 
-  // Right Shared Context Dock state
-  const [dbSelectionBySource, setDbSelectionBySource] = useState<Record<string, AgentDbContextSelection>>({});
-  const [allowDynamicDbToolsBySource, setAllowDynamicDbToolsBySource] = useState<Record<string, boolean>>({});
+  const [databaseBySession, setDatabaseBySession] = useState<Record<string, SessionDatabaseContext>>({});
   const [enableBrowserMcp, setEnableBrowserMcp] = useState(false);
   const [browserMcpModeOverride, setBrowserMcpModeOverride] = useState<BrowserBridgeMcpMode | null>(null);
   const browserMcpMode: BrowserBridgeMcpMode = browserMcpModeOverride ?? browserBridgeSettings?.defaultMcpMode ?? "observe_only";
   const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, AgentDraftAttachment[]>>({});
   const [expandedAttachmentId, setExpandedAttachmentId] = useState<string | null>(null);
   const detectedPreviewPorts = useLocalPreviewPorts();
-  const [allowFullSchemaDbMcpBySource, setAllowFullSchemaDbMcpBySource] = useState<Record<string, boolean>>({});
-  const [tableFilter, setTableFilter] = useState("");
-  const [includeChangedSummary, setIncludeChangedSummary] = useState(true);
-
-  const snapshotSourceId = snapshot?.sourceId ?? "";
-  const dbSelection = dbSelectionBySource[snapshotSourceId] ?? EMPTY_DB_CONTEXT_SELECTION;
-  const allowDynamicDbTools = Boolean(snapshotSourceId && allowDynamicDbToolsBySource[snapshotSourceId]);
-  const allowFullSchemaDbMcp = Boolean(snapshotSourceId && allowFullSchemaDbMcpBySource[snapshotSourceId]);
-  const setAllowDynamicDbTools = useCallback(
-    (enabled: boolean) => {
-      if (!snapshotSourceId) return;
-      setAllowDynamicDbToolsBySource((prev) => ({ ...prev, [snapshotSourceId]: enabled }));
-    },
-    [snapshotSourceId],
-  );
-  const setAllowFullSchemaDbMcp = useCallback(
-    (enabled: boolean) => {
-      if (!snapshotSourceId) return;
-      setAllowFullSchemaDbMcpBySource((prev) => ({ ...prev, [snapshotSourceId]: enabled }));
-    },
-    [snapshotSourceId],
-  );
-  const setDbSelection = useCallback(
-    (updater: AgentDbContextSelection | ((prev: AgentDbContextSelection) => AgentDbContextSelection)) => {
-      setDbSelectionBySource((prev) => {
-        const current = prev[snapshotSourceId] ?? EMPTY_DB_CONTEXT_SELECTION;
-        const next = typeof updater === "function" ? updater(current) : updater;
-        return { ...prev, [snapshotSourceId]: next };
-      });
-    },
-    [snapshotSourceId],
-  );
+  const [includeChangedBySession, setIncludeChangedBySession] = useState<Record<string, boolean>>({});
 
   const showToast = useCallback((text: string, kind: "ok" | "error" = "ok") => {
     setToast({ kind, text });
@@ -753,6 +897,8 @@ export function AgentsWorkspace({
     enabled: Boolean(selectedLocalSession?.taskId && !localTask), retry: false, networkMode: "always",
   });
   const selectedTask = localTask ?? recoveredTask.data ?? null;
+  const selectedConversationTitle = selectedLocalSession && isUntitledConversation(selectedLocalSession)
+    ? selectedTask?.title ?? t("agentsWorkspace.sessions.untitled") : selectedLocalSession?.title;
   useEffect(() => {
     if (!localTask && recoveredTask.data) selectTask(recoveredTask.data);
   }, [localTask, recoveredTask.data, selectTask]);
@@ -1278,6 +1424,7 @@ export function AgentsWorkspace({
             responseText: finalText,
             thinkingText: streamedThinking,
             toolsUsed: streamedTools.length > 0 ? streamedTools : undefined,
+            toolActivities: finishToolActivities(finishedTurn?.activities),
             durationMs: Number.isFinite(durationMs) ? durationMs : null,
             targetCommit: ev.headCommit ?? existingRun.targetCommit,
             changedFilesSummary: ev.dirtyFilesDelta ?? undefined,
@@ -1435,11 +1582,103 @@ export function AgentsWorkspace({
   const activeSessionWorktreePath = selectedLocalSession ? selectedLocalSession.cwd : resolveSessionWorktreePath(activeSession);
   const activeConversationId = selectedLocalSession?.localSessionId ?? activeSession.id;
   const activeSessionKey = selectedLocalSession ? `${repoKey}:session:${activeConversationId}` : sessionScopeKey(activeSession.id);
+  const databaseBinding = databaseBySession[activeSessionKey];
+  const composerDatabaseControls = Boolean(databaseChoices && viewMode === "chat" && !readonlyConversation);
+  const databasePickerOpen = visible && composerDatabaseControls && databasePickerSession === activeSessionKey;
+  const includeDatabaseContext = databaseBinding?.included !== false;
+  useLayoutEffect(() => {
+    if (!visible || !returningFromConnection.current) return;
+    if (returningFromConnection.current === "composer") setDatabasePickerSession(activeSessionKey);
+    else setContextFocus({ section: "database" });
+    returningFromConnection.current = null;
+  }, [activeSessionKey, visible]);
+  useLayoutEffect(() => {
+    if (!databasePickerOpen) return;
+    const popover = databasePopover.current;
+    (popover?.querySelector<HTMLElement>('.agents-database-mode-row input:not(:disabled)')
+      ?? popover?.querySelector<HTMLElement>('[role="combobox"]'))?.focus();
+  }, [databasePickerOpen]);
+  useEffect(() => {
+    if (!databasePickerOpen) return;
+    function pointerDown(event: PointerEvent) {
+      const popup = databasePopover.current;
+      if (!(event.target instanceof Node) || popup?.contains(event.target) || databaseTrigger.current?.contains(event.target)) return;
+      const listId = popup?.querySelector('[role="combobox"][aria-expanded="true"]')?.getAttribute("aria-controls");
+      if (listId && document.getElementById(listId)?.parentElement?.contains(event.target)) return;
+      setDatabasePickerSession(undefined);
+    }
+    function keyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented || isKeyboardComposing(event)) return;
+      event.preventDefault();
+      setDatabasePickerSession(undefined);
+      databaseTrigger.current?.focus();
+    }
+    document.addEventListener("pointerdown", pointerDown);
+    document.addEventListener("keydown", keyDown);
+    return () => {
+      document.removeEventListener("pointerdown", pointerDown);
+      document.removeEventListener("keydown", keyDown);
+    };
+  }, [databasePickerOpen]);
+  const snapshotSourceId = databaseBinding?.sourceId ?? (!loadDatabaseContext ? workspaceSnapshot?.sourceId : undefined);
+  const databaseChoiceExists = !databaseChoices || databaseChoices.some((choice) => choice.value === snapshotSourceId);
+  const databaseContextQuery = useQuery({
+    queryKey: ["agents-database-context", snapshotSourceId],
+    queryFn: loadDatabaseContext && snapshotSourceId ? () => loadDatabaseContext(snapshotSourceId) : skipToken,
+    enabled: Boolean(loadDatabaseContext && snapshotSourceId && databaseChoiceExists && visible),
+    networkMode: "always",
+    retry: false,
+    staleTime: 0,
+  });
+  const loadedDatabase = databaseChoiceExists && !databaseContextQuery.isError ? databaseContextQuery.data : undefined;
+  const snapshot = loadDatabaseContext ? loadedDatabase?.snapshot : workspaceSnapshot;
+  const navigationSnapshot = databaseBinding ? snapshot : workspaceSnapshot;
+  const onLocateTable = navigationSnapshot && onLocateWorkspaceTable
+    ? (table: AgentTableRef) => onLocateWorkspaceTable(table, navigationSnapshot) : undefined;
+  const onOpenTableInDatabase = navigationSnapshot && onOpenWorkspaceTable
+    ? (table: AgentTableRef) => onOpenWorkspaceTable(table, navigationSnapshot) : undefined;
+  const onOpenSqlInQuery = navigationSnapshot && onOpenWorkspaceSql
+    ? (sql: string) => onOpenWorkspaceSql(sql, navigationSnapshot) : undefined;
+  const semantics = loadDatabaseContext ? loadedDatabase?.semantics : workspaceSemantics;
+  const ontologyDefinitions = loadDatabaseContext ? loadedDatabase?.ontologyDefinitions ?? EMPTY_ONTOLOGY_DEFINITIONS : workspaceOntologyDefinitions;
+  const dbSelection = databaseBinding?.sourceId === snapshot?.sourceId
+    ? databaseBinding?.selection ?? EMPTY_DB_CONTEXT_SELECTION : EMPTY_DB_CONTEXT_SELECTION;
+  const allowDynamicDbTools = Boolean(snapshot && databaseBinding?.dynamicTools);
+  const allowFullSchemaDbMcp = Boolean(allowDynamicDbTools && databaseBinding?.fullSchema);
+  const includeChangedSummary = includeChangedBySession[activeSessionKey] ?? true;
+  const setIncludeChangedSummary = (value: boolean) => setIncludeChangedBySession((old) => ({ ...old, [activeSessionKey]: value }));
+  const [objectSearch, setObjectSearch] = useState<Record<string, string>>({});
+  const tableFilter = objectSearch[activeSessionKey] ?? "";
+  function selectAgentDatabase(sourceId: string) {
+    if (sourceId === snapshotSourceId) return;
+    setObjectSearch((old) => ({ ...old, [activeSessionKey]: "" }));
+    setDatabaseBySession((old) => ({ ...old, [activeSessionKey]: { sourceId, selection: EMPTY_DB_CONTEXT_SELECTION } }));
+  }
+  const updateAgentDatabase = useCallback((update: (current: SessionDatabaseContext) => SessionDatabaseContext) => {
+    if (!snapshot?.sourceId) return;
+    const sourceId = snapshot.sourceId;
+    setDatabaseBySession((old) => {
+      const current = old[activeSessionKey];
+      if (current && current.sourceId !== sourceId) return old;
+      return { ...old, [activeSessionKey]: update(current ?? { sourceId, selection: EMPTY_DB_CONTEXT_SELECTION }) };
+    });
+  }, [activeSessionKey, snapshot?.sourceId]);
+  const setDbSelection = useCallback((update: AgentDbContextSelection | ((current: AgentDbContextSelection) => AgentDbContextSelection)) => {
+    updateAgentDatabase((current) => ({ ...current, selection: typeof update === "function" ? update(current.selection) : update }));
+  }, [updateAgentDatabase]);
+
   const rawSessionGitHubTaskMeta = githubTaskMetaBySession[activeSessionKey] ?? null;
   const activeSessionGitHubTaskMeta = rawSessionGitHubTaskMeta?.repoKey === repoKey
     ? rawSessionGitHubTaskMeta
     : null;
   const activeDraft = draftBySession[activeSessionKey] ?? "";
+  const activeReferences = referencesBySession[activeSessionKey] ?? EMPTY_REFERENCES;
+  useLayoutEffect(() => {
+    const caret = pendingCaret.current;
+    if (caret?.key !== activeSessionKey || caret.text !== activeDraft) return;
+    pendingCaret.current = undefined;
+    composerRef.current?.setSelectionRange(caret.offset, caret.offset);
+  }, [activeDraft, activeSessionKey]);
   const switchViewMode = useCallback((nextMode: "chat" | "terminal") => {
     setCapabilityPickerOpen(false);
     setViewMode(nextMode);
@@ -1469,8 +1708,11 @@ export function AgentsWorkspace({
     void runningBySessionKey;
     return new Set(Object.values(turnsStore.getState().byRequestId).filter(turn => turn.repoKey === repoKey).map(turn => turn.roleId ?? turn.sessionId));
   }, [repoKey, runningBySessionKey, turnsStore]);
-  const activeSessionLiveTurn = liveTurnForSession(activeConversationId);
+  const activeSessionLiveTurn = liveTurnForSession(activeConversationId) ?? (!selectedLocalSession
+    ? Object.values(turnsStore.getState().byRequestId).find((turn) => turn.composerDraftKey === activeSessionKey) ?? null
+    : null);
   const isLiveActiveSession = activeSessionLiveTurn !== null;
+  const activeQueueKey = activeSessionLiveTurn?.queueKey ?? activeSessionKey;
   const liveWorktreePath = useAgentTurns(turnsStore, (state) => {
     const scope = findLiveTurnInMap(state.byRequestId, repoKey, activeConversationId)?.workspaceScopeKey;
     return scope?.slice(repoKey.length + 1) || null;
@@ -1489,11 +1731,32 @@ export function AgentsWorkspace({
   const sessionGitWorktree = displayedWorktreePath
     ? changesQuery.data?.git?.worktrees?.find((worktree) => worktreePathKey(worktree.path) === worktreePathKey(displayedWorktreePath))
     : null;
+  const inspectingActiveWorktree = Boolean(displayedWorktreePath && activeWorktreePath
+    && worktreePathKey(displayedWorktreePath) === worktreePathKey(activeWorktreePath));
+  const sessionChangesPath = displayedWorktreePath;
   const sessionWorktreeName = activeProject?.git !== "folder" && displayedWorktreePath
     ? sessionGitWorktree?.name ?? worktreePathKey(displayedWorktreePath).split("/").at(-1)
     : null;
-  const sessionWorktreeHead = sessionGitWorktree?.head
-    ?? (displayedWorktreePath === activeWorktreePath ? targetCommit : null);
+  const otherWorktreeChanges = useQuery({
+    queryKey: ["agents-worktree-changes", repoKey, displayedWorktreePath],
+    queryFn: () => computeWorkspaceDiffFingerprint(displayedWorktreePath!),
+    enabled: Boolean(visible && displayedWorktreePath && !inspectingActiveWorktree && isDesktopRecordStoreAvailable()
+      && (sessionGitWorktree || selectedLocalSession?.worktreeId)),
+    retry: false,
+  });
+  const otherWorktree = otherWorktreeChanges.data?.headCommit && otherWorktreeChanges.data.fingerprint !== "unavailable" && !otherWorktreeChanges.isError
+    ? otherWorktreeChanges.data : undefined;
+  const sessionWorktreeHead = inspectingActiveWorktree && changesQuery.isSuccess
+    ? changesQuery.data.git?.head ?? null
+    : otherWorktree?.headCommit ?? sessionGitWorktree?.head ?? null;
+  const sessionBranch = inspectingActiveWorktree && changesQuery.isSuccess
+    ? changesQuery.data.git?.branch ?? null
+    : sessionGitWorktree ? sessionGitWorktree.branch : selectedLocalSession?.branch ?? null;
+  const sessionChangePaths = inspectingActiveWorktree && changesQuery.isSuccess
+    ? changedPaths : otherWorktree?.dirtyFiles ?? EMPTY_CONTEXT_PATHS;
+  const sessionChangesAvailable = inspectingActiveWorktree ? changesQuery.isSuccess : Boolean(otherWorktree);
+  const sessionChangesLoading = waitingForWorktree || (inspectingActiveWorktree ? changesQuery.isLoading : otherWorktreeChanges.isLoading);
+  const changedContextPaths = includeChangedSummary ? sessionChangePaths : EMPTY_CONTEXT_PATHS;
   const terminalPreview = viewMode === "terminal" && (!mountedActiveTerminal || isLiveActiveSession);
   const showTranscript = viewMode === "chat" || terminalPreview;
 
@@ -1543,6 +1806,9 @@ export function AgentsWorkspace({
   }
 
   async function stopLiveTurn(requestId: string) {
+    const turn = turnsStore.getState().byRequestId[requestId];
+    if (turn) stopRequested.current.add(requestId);
+    if (turn?.queueKey) messageQueueStore.getState().pause(turn.queueKey, "stopped");
     try {
       const accepted = await cancelAgentCliTurn(requestId);
       if (!accepted && turnsStore.getState().byRequestId[requestId]) {
@@ -1552,39 +1818,6 @@ export function AgentsWorkspace({
       showToast(parseAgentError(error).message, "error");
     }
   }
-
-  const filteredSessions = useMemo(() => {
-    const q = rosterQuery.trim().toLowerCase();
-    const roster = useSessionList ? allSessions : effectiveSessions;
-    if (!q) return roster;
-    return roster.filter((session) => {
-      const { tool, model } = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
-      const sessionLive = liveTurnForSession(session.id);
-      const liveToolName = sessionLive
-        ? sessionLive.toolsUsed[sessionLive.toolsUsed.length - 1] ?? null
-        : null;
-      const preview = deriveAgentRosterPreview({
-        role: session,
-        latestRun: latestRunBySessionId.get(session.id),
-        liveText: sessionLive ? sessionLive.text : null,
-        liveToolName,
-        isLiveRunning: sessionLive !== null,
-        labels: {
-          runningTool: (toolName) => t("agentsWorkspace.rosterRunningTool", { tool: toolName }),
-          runningGeneric: t("agentsWorkspace.rosterRunning"),
-          failedFallback: t("agentsWorkspace.rosterFailed"),
-          cancelledFallback: t("agentsWorkspace.rosterCancelled"),
-          emptyFallback: t("agentsWorkspace.rosterEmptySnippet"),
-        },
-      });
-      return session.label.toLowerCase().includes(q)
-        || Boolean(formatModelDisplayName(modelCatalogs, tool, model)?.toLowerCase().includes(q))
-        || (session.mandate ?? "").toLowerCase().includes(q)
-        || NATIVE_TOOL_LABELS[tool].toLowerCase().includes(q)
-        || NATIVE_TOOL_SHORT_LABELS[tool].toLowerCase().includes(q)
-        || preview.toLowerCase().includes(q);
-    });
-  }, [allSessions, defaultNativeTool, effectiveSessions, latestRunBySessionId, liveTurnForSession, modelCatalogs, rosterQuery, t, useSessionList, workspaceDefaults]);
 
   const sessionRuns = useMemo(() => {
     const matching = selectedLocalSession ? runs.filter(run => conversations.links.data?.[run.id] === selectedLocalSession.localSessionId)
@@ -1615,8 +1848,8 @@ export function AgentsWorkspace({
 
   const allTables = useMemo(() => listSnapshotTables(snapshot), [snapshot]);
   const knownTables = useMemo<AgentTableRef[]>(
-    () => allTables.map((tbl) => ({ schema: tbl.key.schema, name: tbl.key.name })),
-    [allTables],
+    () => listSnapshotTables(snapshot ?? workspaceSnapshot).map((table) => ({ schema: table.key.schema, name: table.key.name })),
+    [snapshot, workspaceSnapshot],
   );
   const filteredTables = useMemo(() => {
     const q = tableFilter.trim().toLowerCase();
@@ -1660,28 +1893,8 @@ export function AgentsWorkspace({
   const activeVerdict = activePlan ? repoOrchestration.verdictsByPlanId[activePlan.id] ?? null : null;
 
   const isLeadActiveSession = Boolean(activeSession.isLead || activeSession.id === LEAD_AGENT_ID);
-  const activeMention = useMemo(
-    () => (isLeadActiveSession && orchestratorMode !== "direct"
-      ? extractActiveMentionQuery(activeDraft)
-      : null),
-    [activeDraft, isLeadActiveSession, orchestratorMode],
-  );
-  const mentionCandidates = useMemo(() => {
-    if (!activeMention) return [];
-    const q = activeMention.query.trim().toLowerCase();
-    return availableSpecialists
-      .filter((s) => !q || s.label.toLowerCase().includes(q) || (s.presetKey ?? "").toLowerCase().includes(q))
-      .slice(0, 6);
-  }, [activeMention, availableSpecialists]);
-
-  const handleInsertMention = useCallback((role: AgentRoleRecord) => {
-    if (!activeMention) return;
-    const prefix = activeDraft.slice(0, activeMention.startIndex);
-    const nextText = `${prefix}@${role.label} `;
-    setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: nextText }));
-    composerRef.current?.focus();
-  }, [activeDraft, activeMention, activeSessionKey]);
-
+  const canOrchestrateActiveEngine = supportsEnforcedReadOnly(activeTool);
+  const activeLeadMode = resolveLeadOrchestratorMode(orchestratorMode, activeTool);
   const handleOrchestratorDecision = useCallback(async (decisionId: string, approved: boolean, answer?: string) => {
     const ok = await respondAgentOrchestratorDecision({
       decisionId,
@@ -1725,8 +1938,11 @@ export function AgentsWorkspace({
     : !terminal ? t("agentsWorkspace.terminalUnavailableHint")
     : keptTerminals.length >= MAX_KEPT_TERMINALS ? t("agentsWorkspace.progress.terminalLimit")
     : t("agentsWorkspace.progress.terminalReady", { tool: NATIVE_TOOL_LABELS[activeTool] });
-  const dbContextAllowed = !remoteAiBlocked && databaseRemoteAiAllowed;
-  const dbMcpAllowed = !remoteAiBlocked && (databaseProjectRemoteAiAllowed ?? databaseRemoteAiAllowed);
+  const sourceStaticAllowed = loadDatabaseContext ? loadedDatabase?.staticAllowed === true : databaseRemoteAiAllowed;
+  const dbContextAllowed = !remoteAiBlocked && sourceStaticAllowed;
+  const attachDatabaseStructure = dbContextAllowed && databaseBinding?.attachStructure !== false;
+  const dbMcpAllowed = !remoteAiBlocked && (loadDatabaseContext
+    ? loadedDatabase?.dynamicAllowed === true : (databaseProjectRemoteAiAllowed ?? databaseRemoteAiAllowed));
   const remoteAiBlockMessage = remoteAiBlocked
     ? (offlineMode
       ? t("settings.modelConnections.offlineWarning")
@@ -1734,14 +1950,109 @@ export function AgentsWorkspace({
     : "";
   const dbContextBlockedReason = remoteAiBlocked
     ? remoteAiBlockMessage
-    : (!databaseRemoteAiAllowed ? t("agentsWorkspace.dbContextRemoteAiBlocked") : null);
+    : (!sourceStaticAllowed ? t("agentsWorkspace.dbContextRemoteAiBlocked") : null);
+
+  const selectionInSession = composerSelection?.key === activeSessionKey ? composerSelection : undefined;
+  const suggestionToken = composerFocused && !composerComposing && visible && viewMode === "chat" && !readonlyConversation
+    ? composerTokenAt(activeDraft, selectionInSession?.start ?? activeDraft.length, selectionInSession?.end ?? activeDraft.length)
+    : undefined;
+  const suggestionKey = suggestionToken && `${activeSessionKey}\0${activeDraft}\0${suggestionToken.start}\0${suggestionToken.query}`;
+  const suggestionsOpen = Boolean(suggestionKey && suggestionKey !== dismissedToken);
+  const referencePickerOpen = suggestionsOpen && suggestionToken?.kind === "mention";
+  const referenceWorktree = displayedWorktreePath;
+  const referenceFileQuery = useQuery({
+    queryKey: ["agent-reference-paths", referenceWorktree, sessionWorktreeHead],
+    queryFn: codeReview?.agentReferencePaths && referenceWorktree
+      ? () => codeReview.agentReferencePaths!(referenceWorktree)
+      : inspectingActiveWorktree && codeReview?.paths && activeProject ? () => codeReview.paths!(activeProject.id) : skipToken,
+    enabled: Boolean(referencePickerOpen && referenceWorktree),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const suggestionKind = suggestionToken?.kind;
+  const referenceQuery = suggestionToken?.query.toLowerCase() ?? "";
+  const suggestionGroups = useMemo<ComposerSuggestionGroup[]>(() => {
+    if (!suggestionsOpen) return [];
+    if (suggestionKind === "command") return [{
+      kind: "command", label: t("agentsWorkspace.references.commands"),
+      items: [{ id: "context", label: "/context", detail: t("agentsWorkspace.references.openContext") }],
+    }];
+    function suggest(reference: ComposerReference, detail?: string): ComposerSuggestion {
+      return { id: reference.id, label: reference.label, detail, reference };
+    }
+    function matches(...fields: string[]) {
+      return fields.some(value => value.toLowerCase().includes(referenceQuery));
+    }
+    const sourceId = snapshot?.sourceId;
+    const database = logicalDbName ?? "";
+    const dbReady = Boolean(sourceId && (dbContextAllowed || dbMcpAllowed));
+    const tables = dbReady && sourceId ? allTables.flatMap((table) => {
+      const label = formatTableId(table.key.schema, table.key.name);
+      return matches(label) ? [suggest({ kind: "table", id: JSON.stringify(["table", sourceId, label]), label,
+        sourceId, objectId: label, database }, database)] : [];
+    }).slice(0, 5) : [];
+    const views = dbReady && sourceId ? (snapshot?.schemas ?? []).flatMap(schema => schema.views).flatMap((view) => {
+      const label = formatTableId(view.key.schema, view.key.name);
+      return matches(label) ? [suggest({ kind: "view", id: JSON.stringify(["view", sourceId, label]), label,
+        sourceId, objectId: label, database }, database)] : [];
+    }) : [];
+    const savedViews = dbReady && sourceId ? (semantics?.savedViews ?? []).filter(view => matches(view.name)).map(view => suggest({
+      kind: "savedView", id: JSON.stringify(["savedView", sourceId, view.id]), label: view.name,
+      sourceId, objectId: view.id, database,
+    }, t("agentsWorkspace.references.savedView"))) : [];
+    const files = referenceWorktree ? (referenceFileQuery.data?.paths ?? []).filter(path => matches(path)).slice(0, 7).map(path => {
+      const separator = path.lastIndexOf("/");
+      const label = path.slice(separator + 1);
+      return suggest({ kind: "file", id: JSON.stringify(["file", referenceWorktree, path]), label, path,
+        worktreePath: referenceWorktree }, separator >= 0 ? path.slice(0, separator) : undefined);
+    }) : [];
+    const agents = availableTeam.filter(role => matches(role.label, role.presetKey ?? "")).slice(0, 6).map(role => suggest({
+      kind: "agent", id: JSON.stringify(["agent", role.id]), label: role.label, roleId: role.id,
+    }, NATIVE_TOOL_SHORT_LABELS[role.nativeTool ?? defaultNativeTool]));
+    return [
+      { kind: "table", label: t("agentsWorkspace.references.tables"), items: tables },
+      { kind: "view", label: t("agentsWorkspace.references.views"), items: [...views, ...savedViews].slice(0, 6) },
+      { kind: "file", label: t("agentsWorkspace.references.files"), items: files },
+      { kind: "agent", label: t("agentsWorkspace.references.agents"), items: agents },
+    ];
+  }, [allTables, availableTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, referenceFileQuery.data?.paths,
+    referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, t]);
+  const composerSuggestions = suggestionGroups.flatMap((group) => group.items);
+  const activeSuggestion = (highlightedSuggestion?.token === suggestionKey
+    ? composerSuggestions.find(item => item.id === highlightedSuggestion?.id) : undefined) ?? composerSuggestions[0];
+  const suggestionStatus = referencePickerOpen && referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
+    : referencePickerOpen && composerSuggestions.length === 0 ? t("agentsWorkspace.references.empty") : undefined;
+
+  function updateComposerSelection(input: HTMLTextAreaElement) {
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    setComposerSelection(current => current?.key === activeSessionKey && current.start === start && current.end === end
+      ? current : { key: activeSessionKey, start, end });
+  }
+
+  function selectComposerSuggestion(suggestion: ComposerSuggestion) {
+    if (!suggestionToken) return;
+    const reference = suggestion.reference;
+    const replacement = replaceComposerToken(activeDraft, suggestionToken, reference?.label ?? "");
+    setDismissedToken(suggestionKey);
+    pendingCaret.current = { key: activeSessionKey, text: replacement.text, offset: replacement.caret };
+    setComposerSelection({ key: activeSessionKey, start: replacement.caret, end: replacement.caret });
+    setDraftBySession(previous => ({ ...previous, [activeSessionKey]: replacement.text }));
+    if (reference) {
+      setReferencesBySession(previous => {
+        const references = previous[activeSessionKey] ?? EMPTY_REFERENCES;
+        return references.some(item => item.id === reference.id) ? previous : { ...previous, [activeSessionKey]: [...references, reference] };
+      });
+      composerRef.current?.focus();
+    } else if (composerRef.current) openInspectorSection("tab", composerRef.current);
+  }
 
   const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
-  const localContextEnabled = Boolean(localAdaptationEnabled && isLatestSnapshot && !historyPreview);
+  const localContextEnabled = Boolean(localAdaptationEnabled && (loadDatabaseContext || (isLatestSnapshot && !historyPreview)));
   const localContext = useLocalContextSummary(snapshot, localContextEnabled);
 
   const compiledDbContext = useMemo(() => {
-    const resolved = dbContextAllowed || (allowDynamicDbTools && dbMcpAllowed)
+    const resolved = attachDatabaseStructure || (allowDynamicDbTools && dbMcpAllowed)
       ? compileAgentDatabaseContext({
         snapshot,
         semantics,
@@ -1750,7 +2061,7 @@ export function AgentsWorkspace({
         localContext,
       })
       : undefined;
-    if (dbContextAllowed && resolved) return resolved;
+    if (attachDatabaseStructure && resolved) return resolved;
     return {
         markdown: "",
         summary: [],
@@ -1763,7 +2074,9 @@ export function AgentsWorkspace({
         attachmentDetail: "",
         logicalDatabaseName: logicalDbName,
     };
-  }, [allowDynamicDbTools, dbContextAllowed, dbMcpAllowed, dbSelection, localContext, logicalDbName, ontologyDefinitions, semantics, snapshot]);
+  }, [allowDynamicDbTools, attachDatabaseStructure, dbMcpAllowed, dbSelection, localContext, logicalDbName, ontologyDefinitions, semantics, snapshot]);
+  const canReadDatabaseStructure = allowDynamicDbTools && dbMcpAllowed
+    && (allowFullSchemaDbMcp || compiledDbContext.resolvedTableKeys.length > 0);
 
   const handleCopy = useCallback((text: string, notice?: string) => {
     void navigator.clipboard?.writeText(text).catch(() => undefined);
@@ -1798,7 +2111,7 @@ export function AgentsWorkspace({
       orchestratorModeOverride?: OrchestratorMode;
       compareBaseCommit?: string;
       compareRunId?: string;
-    }) => Promise<void>) | null
+    }) => Promise<QueuedTurnResult | undefined>) | null
   >(null);
 
   useEffect(() => {
@@ -1828,7 +2141,7 @@ export function AgentsWorkspace({
       autoStart,
     } = promptRequest;
     const targetRepoKey = repoKey;
-    const targetSourceId = snapshotSourceId;
+    const targetSourceId = workspaceSnapshot?.sourceId;
     const matchedCwdWorktree = (() => {
       if (worktreePath) return worktreePath;
       if (!sourceCwd) return null;
@@ -1926,7 +2239,8 @@ export function AgentsWorkspace({
           return;
         }
       }
-      const targetSessionKey = existingTaskConversation ? `${targetRepoKey}:session:${existingTaskConversation.localSessionId}` : deliveryMode === "attach"
+      const targetSessionKey = mountTableIds?.length && selectedLocalSession && !readonlyConversation ? activeSessionKey
+        : existingTaskConversation ? `${targetRepoKey}:session:${existingTaskConversation.localSessionId}` : deliveryMode === "attach"
         ? `${targetRepoKey}:${sessionWorktreePathByKey[`${targetRepoKey}:${targetSession.id}`] ?? activeWorktreePath ?? ""}:${targetSession.id}`
         : `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
       const currentScopeSessionKey = `${targetRepoKey}:${activeWorktreePath ?? ""}:${targetSession.id}`;
@@ -1948,19 +2262,16 @@ export function AgentsWorkspace({
       }
 
       switchViewMode("chat");
-      if (dbContextAllowed && mountTableIds && mountTableIds.length > 0 && targetSourceId) {
+      if (!remoteAiBlocked && databaseRemoteAiAllowed && mountTableIds && mountTableIds.length > 0 && targetSourceId) {
         setInspectorTab("context");
-        setDbSelectionBySource((prev) => {
-          const current = prev[targetSourceId] ?? EMPTY_DB_CONTEXT_SELECTION;
-          const merged = [...new Set([...current.selectedTableIds, ...mountTableIds])];
-          return {
-            ...prev,
-            [targetSourceId]: {
-              ...current,
-              selectedTableIds: merged,
-              includeVirtualRelationships: true,
-            },
-          };
+        setDatabaseBySession((old) => {
+          const binding = old[targetSessionKey];
+          const current = binding?.sourceId === targetSourceId ? binding : { sourceId: targetSourceId, selection: EMPTY_DB_CONTEXT_SELECTION };
+          return { ...old, [targetSessionKey]: { ...current, selection: {
+            ...current.selection,
+            selectedTableIds: [...new Set([...current.selection.selectedTableIds, ...mountTableIds])],
+            includeVirtualRelationships: true,
+          } } };
         });
       }
 
@@ -1969,6 +2280,7 @@ export function AgentsWorkspace({
           && autoStart
           && effectiveTargetWorktree
           && !remoteAiBlocked
+          && !messageQueueStore.getState().queues[targetSessionKey]
           && executeStreamingTurnRef.current,
       );
 
@@ -2025,17 +2337,21 @@ export function AgentsWorkspace({
     activeSession,
     activeWorktreePath,
     changesQuery.data?.git?.worktrees,
-    dbContextAllowed,
+    activeSessionKey,
+    databaseRemoteAiAllowed,
+    readonlyConversation,
+    selectedLocalSession,
     defaultNativeTool,
     effectiveSessions,
     installedTools.length,
+    messageQueueStore,
     onConsumePromptRequest,
     promptRequest,
     remoteAiBlocked,
     repoKey,
     sessionWorktreePathByKey,
     showToast,
-    snapshotSourceId,
+    workspaceSnapshot?.sourceId,
     switchViewMode,
     updateSessionGitHubTaskMeta,
     waitingForProjectScope,
@@ -2062,9 +2378,12 @@ export function AgentsWorkspace({
   const syncComposerHeight = useCallback(() => {
     const el = composerRef.current;
     if (!el) return;
-    const minHeight = 36;
-    const maxHeight = 220;
-    el.style.height = "auto";
+    const style = getComputedStyle(el);
+    const line = Number.parseFloat(style.lineHeight) || 20;
+    const padding = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
+    const minHeight = Math.ceil(line * 2 + padding);
+    const maxHeight = Math.ceil(line * 6 + padding);
+    el.style.height = "0px";
     const scrollHeight = el.scrollHeight;
     const nextHeight = Math.min(Math.max(scrollHeight, minHeight), maxHeight);
     el.style.height = `${nextHeight}px`;
@@ -2252,6 +2571,55 @@ export function AgentsWorkspace({
     return session;
   }
 
+  function canManageConversation(id: string) {
+    return !liveTurnForSession(id) && !messageQueueStore.getState().queues[`${repoKey}:session:${id}`]?.sending
+      && !keptTerminals.some(entry => entry.repoKey === repoKey && entry.localSessionId === id);
+  }
+
+  async function refreshConversations() {
+    setRefreshingConversations(true);
+    try {
+      await Promise.all([
+        conversations.reloadLocal(),
+        readerAvailable && conversations.refreshDiscovery()
+          .catch(() => showToast(t("agentsWorkspace.sessions.historyUnavailable"), "error")),
+      ]);
+    } catch {
+      showToast(t("agentsWorkspace.sessions.localUnavailable"), "error");
+    } finally {
+      setRefreshingConversations(false);
+    }
+  }
+
+  async function changeConversationState(id: string, state: LocalSessionState) {
+    if (!canManageConversation(id)) throw new Error(t("agentsWorkspace.sessions.changeFailed"));
+    await setLocalAgentSessionState(sessionProjectRoot, id, state);
+    if (state !== "active") {
+      setSelection(prev => prev?.root === sessionProjectRoot && prev.session.localSessionId === id ? null : prev);
+    }
+    if (state === "deleted") {
+      const key = `${repoKey}:session:${id}`;
+      messageQueueStore.getState().discard(key);
+      setReferencesBySession(prev => { const next = { ...prev }; delete next[key]; return next; });
+      setDraftBySession(prev => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setAttachmentsBySession(prev => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setForwardedQuoteBySession(prev => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+    await conversations.reloadLocal();
+  }
+
   async function workerProviderIds(taskId: string | null, path: string, scope: string) {
     const ids: Record<string, string> = {};
     if (!taskId) return ids;
@@ -2345,9 +2713,10 @@ export function AgentsWorkspace({
     if (sessionId === LEAD_AGENT_ID) return;
     const runningForClosed = liveTurnForSession(sessionId);
     if (runningForClosed && runningForClosed.repoKey === repoKey) {
-      void cancelAgentCliTurn(runningForClosed.requestId);
+      void stopLiveTurn(runningForClosed.requestId);
     }
     const closedSessionKey = sessionScopeKey(sessionId);
+    messageQueueStore.getState().discard(closedSessionKey);
     const closedScopePrefix = `${closedSessionKey}:`;
     updateSessionGitHubTaskMeta(closedSessionKey, null);
     setKeptTerminals((prev) => prev.filter((item) => !(item.repoKey === repoKey && item.sessionId === sessionId)));
@@ -2448,15 +2817,18 @@ export function AgentsWorkspace({
     boundTask?: AgentTaskRecord;
     compareBaseCommit?: string;
     compareRunId?: string;
-  }) {
+    queued?: QueuedTurnContext;
+    references?: readonly ComposerReference[];
+  }): Promise<QueuedTurnResult | undefined> {
+    const queued = params.queued;
     const turnRuntime = resolveEffectiveAgentRuntime(params.session, workspaceDefaults, defaultNativeTool);
-    if (!installedTools.includes(turnRuntime.tool)) return;
+    if (!queued && !installedTools.includes(turnRuntime.tool)) return;
     const conversation = params.conversation !== undefined ? params.conversation
       : params.consumeComposerDraft ? selectedLocalSession : null;
     if (conversation?.source === "history" || (conversation && params.consumeComposerDraft && readonlyConversation)) return;
     const effectiveWorktreePath = conversation ? conversation.cwd : params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
-    if (!effectiveWorktreePath) return;
-    if (remoteAiBlocked) {
+    if (!effectiveWorktreePath) return "worktree";
+    if (!queued && remoteAiBlocked) {
       showToast(remoteAiBlockMessage, "error");
       return;
     }
@@ -2466,7 +2838,7 @@ export function AgentsWorkspace({
     const newDraftKey = useIndex && !conversation && params.consumeComposerDraft ? sessionScopeKey(params.session.id) : null;
     if (newDraftKey && submittingDrafts.current.has(newDraftKey)) return;
     if (!cleanPrompt || liveTurnForSession(liveId)) return;
-    if (keptTerminals.some((entry) => entry.repoKey === repoKey
+    if (!queued && keptTerminals.some((entry) => entry.repoKey === repoKey
       && (conversation ? entry.localSessionId === liveId : !entry.localSessionId && entry.sessionId === params.session.id))) {
       const scopedKey = `${repoKey}:${effectiveWorktreePath}:${params.session.id}`;
       const activeScopedKey = sessionScopeKey(params.session.id);
@@ -2492,12 +2864,19 @@ export function AgentsWorkspace({
     const requestId = generateAgentRecordId("cli");
     const runId = generateAgentRecordId("run");
     const startedAt = new Date().toISOString();
-    const effectiveOrchestratorMode = params.orchestratorModeOverride ?? orchestratorMode;
+    const effectiveOrchestratorMode = resolveLeadOrchestratorMode(params.orchestratorModeOverride ?? orchestratorMode, turnRuntime.tool);
     const isLeadOrchestrated = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID)
       && effectiveOrchestratorMode !== "direct";
-    const mentionedSpecialists = isLeadOrchestrated
-      ? extractMentionedSpecialists(cleanPrompt, availableTeam)
-      : [];
+    if (isLeadOrchestrated && !supportsEnforcedReadOnly(turnRuntime.tool)) {
+      showToast(t("agentsWorkspace.orchestrator.requiresReadOnlyEngine"), "error");
+      return;
+    }
+    const submittedReferences = queued?.references ?? params.references ?? EMPTY_REFERENCES;
+    const selectedRoleIds = new Set(submittedReferences.flatMap(reference => reference.kind === "agent" ? [reference.roleId] : []));
+    const mentionedSpecialists = isLeadOrchestrated ? Array.from(new Map([
+      ...extractMentionedSpecialists(cleanPrompt, availableTeam),
+      ...availableSpecialists.filter(role => selectedRoleIds.has(role.id)),
+    ].map(role => [role.id, role])).values()) : [];
     const mentionHint = mentionedSpecialists.length > 0
       ? `\n\n[Explicit target specialist(s) requested via @mention: ${mentionedSpecialists.map((m) => `${m.label} (id=${m.id})`).join(", ")}. You MUST dispatch to them via nodal_step_dispatch.]`
       : "";
@@ -2510,7 +2889,16 @@ Task: `
     const scopedSessionKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : `${effectiveScopeKey}:${params.session.id}`;
     const activeScopedKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : sessionScopeKey(params.session.id);
     const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
-    const submittedAttachments: AgentDraftAttachment[] = params.consumeComposerDraft && !params.compareBaseCommit
+    const queueKey = queued?.key ?? (!params.compareBaseCommit && (conversation || params.consumeComposerDraft || !useIndex)
+      ? useIndex ? `${repoKey}:session:${liveId}` : activeScopedKey
+      : undefined);
+    const usesComposerDatabase = includeDatabaseContext && !params.reviewHandoff && submittedDraftKey === activeSessionKey;
+    const turnDbContext = queued ? queued.database?.compiled : usesComposerDatabase ? compiledDbContext : undefined;
+    const turnDbSourceId = queued ? queued.database?.sourceId : usesComposerDatabase ? snapshot?.sourceId : undefined;
+    const turnDbLookup = queued ? queued.database?.lookup === true : usesComposerDatabase && canReadDatabaseStructure;
+    const turnDbFullScope = queued ? queued.database?.fullSchema === true : allowFullSchemaDbMcp;
+    const turnIncludesChanged = queued?.includeChanged ?? includeChangedSummary;
+    const submittedAttachments = queued?.attachments ?? (params.consumeComposerDraft && !params.compareBaseCommit
       ? (
         (attachmentsBySession[submittedDraftKey]?.length ?? 0) > 0
           ? attachmentsBySession[submittedDraftKey]
@@ -2518,9 +2906,9 @@ Task: `
             ? attachmentsBySession[scopedSessionKey]
             : []
       )
-      : [];
+      : []);
     const attachmentsSuffix = formatAttachmentsForPrompt(submittedAttachments);
-    const rawTurnGitHubMeta = params.taskMeta ?? githubTaskMetaBySession[scopedSessionKey]
+    const rawTurnGitHubMeta = queued ? params.taskMeta : params.taskMeta ?? githubTaskMetaBySession[scopedSessionKey]
       ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
       ?? githubTaskMetaBySession[sessionScopeKey(params.session.id)]
       ?? githubTaskMetaBySessionRef.current[sessionScopeKey(params.session.id)]
@@ -2541,6 +2929,10 @@ Task: `
     let effectiveCliSandbox = params.forceReadOnlySandbox || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
+    if (effectiveCliSandbox === "plan_readonly" && !supportsEnforcedReadOnly(effectiveTurnTool)) {
+      showToast(t("agentsWorkspace.progress.readOnlyEngineUnsupported", { engine: NATIVE_TOOL_LABELS[effectiveTurnTool] }), "error");
+      return;
+    }
     const isLeadRole = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID);
     const effectiveExternalRef = turnGitHubMeta?.externalRef ?? activeRole.externalRef ?? null;
     const initialRun: GitHubLinkedAgentRunRecord = {
@@ -2563,13 +2955,14 @@ Task: `
       cliSandbox: effectiveCliSandbox,
       endpointHost: null,
       baseCommit: params.compareBaseCommit ?? turnTask?.baseCommit ?? (sameCheckout ? baseCommit : null),
-      targetCommit: sameCheckout ? targetCommit : null,
+      targetCommit: queued ? queued.checkout.headCommit : sameCheckout ? targetCommit : activeScopedKey === activeSessionKey ? sessionWorktreeHead : null,
       worktreePath: conversation?.worktreePath ?? effectiveWorktreePath,
-      attachedEvidenceSummaries: submittedAttachments.length > 0
-        ? submittedAttachments.map((item) => ({ kind: item.kind, title: item.title }))
+      attachedEvidenceSummaries: submittedAttachments.length + submittedReferences.length > 0
+        ? [...submittedAttachments.map(item => ({ kind: item.kind, title: item.title })),
+          ...submittedReferences.map(item => ({ kind: `reference_${item.kind}`, title: item.label }))]
         : undefined,
       prompt: cleanPrompt,
-      contextSummary: params.reviewHandoff ? [] : compiledDbContext.summary,
+      contextSummary: turnDbContext?.summary ?? [],
       responseText: null,
       status: "running",
       errorCode: null,
@@ -2593,37 +2986,42 @@ Task: `
         externalRef: turnGitHubMeta?.externalRef ?? null,
       });
     }
-    updateSessionGitHubTaskMeta(scopedSessionKey, null);
-    if (activeScopedKey !== scopedSessionKey) {
-      updateSessionGitHubTaskMeta(activeScopedKey, null);
-    }
-    setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
-    if (submittedAttachments.length > 0) {
-      const submittedIds = new Set(submittedAttachments.map((item) => item.id));
-      setAttachmentsBySession((prev) => {
-        const next: Record<string, AgentDraftAttachment[]> = { ...prev };
-        for (const key of [submittedDraftKey, scopedSessionKey]) {
-          const remaining = (prev[key] ?? []).filter((entry) => !submittedIds.has(entry.id));
-          if (remaining.length > 0) next[key] = remaining;
-          else delete next[key];
-        }
+    if (!queued) {
+      updateSessionGitHubTaskMeta(scopedSessionKey, null);
+      if (activeScopedKey !== scopedSessionKey) updateSessionGitHubTaskMeta(activeScopedKey, null);
+      setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
+      if (submittedReferences.length) {
+        const ids = new Set(submittedReferences.map(item => item.id));
+        setReferencesBySession(prev => ({ ...prev, [submittedDraftKey]: (prev[submittedDraftKey] ?? []).filter(item => !ids.has(item.id)) }));
+      }
+      if (submittedAttachments.length > 0) {
+        const submittedIds = new Set(submittedAttachments.map((item) => item.id));
+        setAttachmentsBySession((prev) => {
+          const next: Record<string, AgentDraftAttachment[]> = { ...prev };
+          for (const key of [submittedDraftKey, scopedSessionKey]) {
+            const remaining = (prev[key] ?? []).filter((entry) => !submittedIds.has(entry.id));
+            if (remaining.length > 0) next[key] = remaining;
+            else delete next[key];
+          }
+          return next;
+        });
+      }
+      setForwardedQuoteBySession((prev) => {
+        if (!prev[scopedSessionKey] && !prev[submittedDraftKey]) return prev;
+        const next = { ...prev };
+        delete next[scopedSessionKey];
+        delete next[submittedDraftKey];
         return next;
       });
+      setQuotePreviewSessionKey((prev) => (prev === scopedSessionKey || prev === submittedDraftKey ? null : prev));
     }
-    setForwardedQuoteBySession((prev) => {
-      if (!prev[scopedSessionKey] && !prev[submittedDraftKey]) return prev;
-      const next = { ...prev };
-      delete next[scopedSessionKey];
-      delete next[submittedDraftKey];
-      return next;
-    });
-    setQuotePreviewSessionKey((prev) => (prev === scopedSessionKey || prev === submittedDraftKey ? null : prev));
     turnsStore.getState().startTurn({
       requestId,
       runId,
       repoKey,
       workspaceScopeKey: effectiveScopeKey,
       sessionId: liveId, roleId: activeRole.id,
+      queueKey, composerDraftKey: newDraftKey ?? undefined,
       sessionToolKey,
       tool: effectiveTurnTool,
       prompt: cleanPrompt,
@@ -2632,8 +3030,20 @@ Task: `
       toolsUsed: [],
       startedAtMs: turnStartedAtMs,
     });
-    setRuns((prev) => [...prev, initialRun]);
+    if (repoKeyRef.current === repoKey) setRuns((prev) => [...prev, initialRun]);
     let waitingForCliResult = false;
+    let turnResult: QueuedTurnResult = "failed";
+    let preflightFailure: QueuePauseReason | undefined;
+    let providerCompleted = false;
+    function restoreReferences() {
+      if (queued || !submittedReferences.length) return;
+      const key = newDraftKey && runBindings.current.has(runId) ? `${repoKey}:session:${liveId}` : submittedDraftKey;
+      setReferencesBySession(previous => {
+        const restored = new Map((previous[key] ?? []).map(item => [item.id, item]));
+        for (const item of submittedReferences) restored.set(item.id, item);
+        return { ...previous, [key]: [...restored.values()] };
+      });
+    }
     async function persistResult(run: AgentRunRecord) {
       if (repoKeyRef.current === repoKey) {
         setRuns((prev) => [...prev.filter((entry) => entry.id !== run.id), run]);
@@ -2647,9 +3057,19 @@ Task: `
       }
     }
     try {
-      if (conversation?.taskId) {
-        turnTask = await findSessionTask(sessionProjectRoot, turnTask?.repoKey ?? repoKey, conversation.taskId, conversation.localSessionId);
-        if (!turnTask) throw new Error(t("taskEvidence.missingTask"));
+      if (!queued && submittedReferences.length) {
+        const referenceIssue = await validateComposerReferences(submittedReferences, conversation?.worktreePath ?? effectiveWorktreePath);
+        if (referenceIssue) {
+          preflightFailure = referenceIssue;
+          throw new Error(t("agentsWorkspace.references.unavailable"));
+        }
+      }
+      if (turnTaskId && (conversation?.taskId || queued)) {
+        turnTask = await findSessionTask(sessionProjectRoot, turnTask?.repoKey ?? repoKey, turnTaskId, conversation?.localSessionId);
+        if (!turnTask) {
+          preflightFailure = "worktree";
+          throw new Error(t("taskEvidence.missingTask"));
+        }
       }
       if (turnTask) {
         initialRun.repoKey = turnTask.repoKey;
@@ -2662,20 +3082,28 @@ Task: `
       const taskPath = turnTask?.deviceWorktreePath;
       if (turnTask && (!taskPath || (worktreePathKey(taskPath) !== worktreePathKey(effectiveWorktreePath)
         && worktreePathKey(taskPath) !== worktreePathKey(conversation?.worktreePath ?? "")))) {
+        preflightFailure = "worktree";
         throw new Error(t("taskEvidence.missingTree"));
       }
-      const treeBefore = turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath) : null;
+      const treeBefore = queued?.checkout ?? (turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath) : null);
       if (treeBefore?.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
+      if (queued && turnTask?.interactionMode === "review" && turnTask.targetCommit
+        && (!matchesQueuedCommit(queued.checkout.headCommit, turnTask.targetCommit)
+          || (queued.fixedCommit && !matchesQueuedCommit(queued.fixedCommit, turnTask.targetCommit)))) {
+        preflightFailure = "review";
+        throw new Error(t("agentsWorkspace.queue.pause.review"));
+      }
       if (treeBefore) {
         initialRun.targetCommit = treeBefore.headCommit;
         initialRun.diffFingerprint = treeBefore.fingerprint;
         initialRun.isWorktreeSnapshot = treeBefore.dirtyFiles.length > 0;
       }
       if (useIndex) {
+        const newTitle = params.reviewHandoff ? t("taskEvidence.reviewConversation") : extractRosterSnippet(cleanPrompt, 80);
         const input: LocalAgentSessionInput = {
           localSessionId: liveId, engine: effectiveTurnTool, profile: conversation?.profile,
           providerSessionId: conversation?.providerSessionId, source: conversation?.source === "codex" ? "codex" : "nodal",
-          title: conversation?.providerSessionId ? conversation.title : extractRosterSnippet(cleanPrompt, 80),
+          title: conversation && (queued || conversation.providerSessionId) ? conversation.title : newTitle,
           cwd: effectiveWorktreePath, worktreePath: conversation?.worktreePath ?? effectiveWorktreePath,
           taskId: initialRun.taskId, roleId: conversation ? conversation.roleId : activeRole.id,
           compareRunId: conversation?.compareRunId ?? params.compareRunId ?? repoCompareRuns.find(run => run.candidates.some(c => c.sessionId === activeRole.id))?.id,
@@ -2684,16 +3112,37 @@ Task: `
         const saved = await saveLocalAgentSession(sessionProjectRoot, input);
         input.localSessionId = saved.localSessionId;
         runBindings.current.set(runId, { root: sessionProjectRoot, input });
-        if (!conversation && params.consumeComposerDraft && repoKeyRef.current === repoKey) selectConversation(saved, true);
+        if (!conversation && params.consumeComposerDraft) {
+          const persistedKey = `${repoKey}:session:${saved.localSessionId}`;
+          setDraftBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
+          setReferencesBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
+          setAttachmentsBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
+          setForwardedQuoteBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
+          setQuotePreviewSessionKey((old) => old === submittedDraftKey ? persistedKey : old);
+          setDatabaseBySession((old) => {
+            if (!old[submittedDraftKey]) return old;
+            const { [submittedDraftKey]: context, ...rest } = old;
+            return { ...rest, [persistedKey]: context };
+          });
+          setIncludeChangedBySession((old) => {
+            const next = { ...old, [persistedKey]: old[submittedDraftKey] ?? includeChangedSummary };
+            delete next[submittedDraftKey];
+            return next;
+          });
+          if (repoKeyRef.current === repoKey && workspaceScopeKeyRef.current === workspaceScopeKey
+            && selectedSessionIdRef.current === params.session.id && !currentConversation.current) selectConversation(saved, true);
+        }
         await conversations.reloadLocal();
       }
       await saveAgentRun(initialRun);
-      const contextPaths = treeBefore?.dirtyFiles ?? (sameCheckout ? changedPaths : []);
+      const contextPaths = queued?.checkout.dirtyFiles ?? (params.consumeComposerDraft
+        && worktreePathKey(conversation?.worktreePath ?? effectiveWorktreePath) === worktreePathKey(displayedWorktreePath ?? "")
+        ? sessionChangePaths : treeBefore?.dirtyFiles ?? (sameCheckout ? changedPaths : []));
       const taskContext = turnTask ? taskGoalPrompt(turnTask) : "";
       const fullPrompt = params.reviewHandoff ? cleanPrompt : (taskContext && taskContext !== cleanPrompt ? taskContext + "\n\n" : "")
-        + roleContext + cleanPrompt + mentionHint + attachmentsSuffix + buildContextPromptSuffix({
-          changedPaths: contextPaths, includeChanged: includeChangedSummary,
-          databaseContextMarkdown: compiledDbContext.markdown, databaseSourceLabel: compiledDbContext.logicalDatabaseName,
+        + roleContext + cleanPrompt + mentionHint + attachmentsSuffix + formatComposerReferences(submittedReferences) + buildContextPromptSuffix({
+          changedPaths: contextPaths, includeChanged: turnIncludesChanged,
+          databaseContextMarkdown: turnDbContext?.markdown ?? "", databaseSourceLabel: turnDbContext?.logicalDatabaseName,
         });
       const orchestrationConfig = isLeadOrchestrated
         ? buildOrchestratorTurnConfig({
@@ -2710,15 +3159,12 @@ Task: `
           orchestratorMode: effectiveOrchestratorMode,
           autonomyLevel,
           preferCrossEngineReview: true,
-          contextFiles: includeChangedSummary ? contextPaths : [],
+          contextFiles: turnIncludesChanged ? contextPaths : [],
         })
         : null;
 
-      const hasStaticDbContext = !params.reviewHandoff && Boolean(compiledDbContext.markdown.trim() && snapshot?.sourceId);
-      const dynamicDbMcpEnabled = !params.reviewHandoff && Boolean(allowDynamicDbTools && dbMcpAllowed && snapshot?.sourceId);
-      const attachedDatabaseSourceId = (hasStaticDbContext || dynamicDbMcpEnabled) && snapshot?.sourceId
-        ? snapshot.sourceId
-        : null;
+      const hasStaticDbContext = Boolean(turnDbContext?.markdown.trim() && turnDbSourceId);
+      const attachedDatabaseSourceId = (hasStaticDbContext || turnDbLookup) ? turnDbSourceId ?? null : null;
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
       const canTrackWorktreeDiff = Boolean(
         effectiveCliSandbox !== "plan_readonly"
@@ -2736,6 +3182,8 @@ Task: `
         ? await codeReview.changes(activeProject.id).catch(() => null)
         : null;
       const preChangeFingerprint = preChanges ? fingerprintChanges(preChanges.files) : null;
+      preflightFailure = stopRequested.current.has(requestId) ? "stopped" : queued?.canStart();
+      if (preflightFailure) throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
       waitingForCliResult = true;
       const result = await runAgentCliTurn({
         localSessionId: useIndex ? liveId : undefined,
@@ -2743,7 +3191,8 @@ Task: `
         tool: effectiveTurnTool,
         worktreePath: effectiveWorktreePath,
         prompt: fullPrompt,
-        providerSessionId: useIndex ? conversation?.providerSessionId ?? null : providerSessionIdBySession[`${scopedSessionKey}:${effectiveTurnTool}`] ?? null,
+        providerSessionId: useIndex ? conversation?.providerSessionId ?? null
+          : queued ? queued.providerSessionId() : providerSessionIdBySession[`${scopedSessionKey}:${effectiveTurnTool}`] ?? null,
         nativeSession: conversation && (conversation.providerSessionId || conversation.taskId) ? { projectPath: sessionProjectRoot, localSessionId: conversation.localSessionId } : undefined,
         model: turnRuntime.model,
         reasoningEffort: effectiveReasoningEffort !== "default" ? effectiveReasoningEffort : null,
@@ -2752,11 +3201,11 @@ Task: `
         orchestration: orchestrationConfig,
         attachedDatabaseSourceId,
         hasStaticDbContext,
-        allowDynamicDbTools: dynamicDbMcpEnabled,
-        allowFullSchemaDbMcp: dynamicDbMcpEnabled && allowFullSchemaDbMcp,
-        selectedDbTableKeys: compiledDbContext.resolvedTableKeys,
-        enableBrowserMcp: enableBrowserMcp && !params.compareBaseCommit && !params.reviewHandoff,
-        browserMcpMode,
+        allowDynamicDbTools: turnDbLookup,
+        allowFullSchemaDbMcp: turnDbLookup && turnDbFullScope,
+        selectedDbTableKeys: turnDbLookup && !turnDbFullScope ? turnDbContext?.resolvedTableKeys ?? [] : [],
+        enableBrowserMcp: queued ? Boolean(queued.browserMode) : enableBrowserMcp && !params.compareBaseCommit && !params.reviewHandoff,
+        browserMcpMode: queued?.browserMode ?? browserMcpMode,
         defaultPreviewUrl:
           filterPreviewPortsForWorktree(detectedPreviewPorts, effectiveWorktreePath).find(
             (item) => item.alive,
@@ -2766,6 +3215,7 @@ Task: `
         browserBinaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
       });
       waitingForCliResult = false;
+      providerCompleted = result.exitCode === null || result.exitCode === 0;
       if (result.providerSessionId && useIndex) {
         await bindProvider(runId, result.providerSessionId);
       } else if (result.providerSessionId) {
@@ -2785,8 +3235,10 @@ Task: `
       const streamedTools = liveSnapshotAtEnd?.toolsUsed ?? [];
       const resultTools = result.toolsUsed ?? [];
       const capturedTools = resultTools.length >= streamedTools.length ? resultTools : streamedTools;
+      const toolActivities = finishToolActivities(result.toolActivities ?? liveSnapshotAtEnd?.activities);
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
       if (result.exitCode !== null && result.exitCode !== 0) {
+        turnResult = stopRequested.current.has(requestId) ? "stopped" : "failed";
         const message = t("agentsWorkspace.cliExitError", { code: result.exitCode });
         await persistResult({
           ...initialRun,
@@ -2794,12 +3246,14 @@ Task: `
           responseText: result.content || liveSnapshotAtEnd?.text || null,
           thinkingText: capturedThinking,
           toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
+          toolActivities,
           durationMs,
           errorCode: "provider_error",
           errorMessage: message,
           completedAt: result.completedAt,
         });
-        if (!params.compareBaseCommit) {
+        if (!queued && !params.compareBaseCommit) {
+          restoreReferences();
           setDraftBySession((prev) => ({
             ...prev,
             [scopedSessionKey]: prev[scopedSessionKey] || cleanPrompt,
@@ -2818,8 +3272,8 @@ Task: `
             });
           }
         }
-        showToast(message, "error");
-        return;
+        if (!queued && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(message, "error");
+        return turnResult;
       }
       const treeAfter = turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath).catch(() => null) : null;
       const postChanges = canTrackWorktreeDiff && activeProject && codeReview
@@ -2837,7 +3291,8 @@ Task: `
         responseText: result.content,
         thinkingText: capturedThinking,
         toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
-        targetCommit: treeAfter ? treeAfter.headCommit : initialRun.targetCommit,
+        toolActivities,
+        targetCommit: queued ? initialRun.targetCommit : treeAfter ? treeAfter.headCommit : initialRun.targetCommit,
         diffFingerprint: turnTaskId ? treeAfter?.fingerprint ?? null : initialRun.diffFingerprint,
         changedFilesSummary: treeAfter ? treeAfter.dirtyFiles.slice(0, 60) : postChangedFiles.length > 0 ? postChangedFiles : undefined,
         durationMs,
@@ -2846,6 +3301,8 @@ Task: `
       if (!params.compareBaseCommit && (params.session.id !== selectedSessionIdRef.current || workspaceScopeKey !== workspaceScopeKeyRef.current)) {
         setUnreadSessionIds((prev) => ({ ...prev, [params.session.id]: true }));
       }
+      turnResult = "completed";
+      return turnResult;
     } catch (error) {
       const parsed = parseAgentError(error);
       if (parsed.code === "factory_reset") {
@@ -2856,27 +3313,34 @@ Task: `
       const capturedThinking = (liveSnapshotOnErr?.thinkingText ?? "").trim() || null;
       const capturedTools = liveSnapshotOnErr?.toolsUsed ?? [];
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
-      const deliveryUnknown = waitingForCliResult && useIndex && /stream_failed|timeout|network|connection.*(lost|closed)|channel.*closed/i.test(String(error));
+      const deliveryUnknown = (Boolean(queued) && providerCompleted) || (waitingForCliResult && (useIndex || Boolean(queueKey))
+        && /stream_failed|timeout|network|connection.*(lost|closed)|channel.*closed/i.test(String(error)));
+      turnResult = preflightFailure ?? (parsed.code === "cancelled" || stopRequested.current.has(requestId)
+        ? "stopped" : deliveryUnknown ? "uncertain" : "failed");
       if (deliveryUnknown && conversation?.engine === "codex" && readerAvailable) {
         await queryClient.invalidateQueries({ queryKey: sessionHistoryKey(conversation) });
       }
       const errorMessage = deliveryUnknown ? `${t("agentsWorkspace.sessions.uncertain")} ${parsed.message}`
+        : parsed.message.startsWith("unsupported_sandbox::")
+        ? t("agentsWorkspace.progress.readOnlyEngineUnsupported", { engine: NATIVE_TOOL_LABELS[effectiveTurnTool] })
         : /conversation is open in another app|thread (?:is )?(?:already open|locked)/i.test(parsed.message)
         ? t("agentsWorkspace.progress.sessionLocked")
         : parsed.message;
       await persistResult({
         ...initialRun,
-        status: parsed.code === "cancelled" ? "cancelled" : "failed",
+        status: turnResult === "stopped" ? "cancelled" : "failed",
         responseText: liveSnapshotOnErr?.text || null,
         thinkingText: capturedThinking,
         toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
+        toolActivities: finishToolActivities(liveSnapshotOnErr?.activities),
         durationMs,
         errorCode: parsed.code,
         errorMessage,
         completedAt: new Date().toISOString(),
       });
       // Compare prompts are already saved in the board.
-      if (!params.compareBaseCommit) {
+      if (!queued && !params.compareBaseCommit) {
+        restoreReferences();
         if (submittedAttachments.length > 0) {
           setAttachmentsBySession((prev) => {
             const mergeBack = (existing: AgentDraftAttachment[] | undefined) => {
@@ -2895,10 +3359,13 @@ Task: `
           ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
         }));
       }
-      showToast(errorMessage, "error");
+      if (!queued && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(errorMessage, "error");
+      return turnResult;
     } finally {
       activeLeadRunsRef.current.delete(runId);
+      stopRequested.current.delete(requestId);
       if (newDraftKey) submittingDrafts.current.delete(newDraftKey);
+      if (queueKey && !queued && turnResult !== "completed") messageQueueStore.getState().pause(queueKey, turnResult);
       turnsStore.getState().finishTurn(requestId);
       if (useSessionList) {
         void conversations.reloadLocal();
@@ -2910,6 +3377,7 @@ Task: `
       }
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
       void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
+      void queryClient.invalidateQueries({ queryKey: ["agents-worktree-changes", repoKey] });
       window.clearTimeout(scrollTimerRef.current);
       scrollTimerRef.current = window.setTimeout(() => {
         if (selectedSessionIdRef.current === params.session.id && workspaceScopeKeyRef.current === workspaceScopeKey) {
@@ -3245,13 +3713,6 @@ Task: `
     }
   }
 
-  function insertPromptAndFocus(promptText: string, targetSessionId = activeSession.id) {
-    const targetKey = sessionScopeKey(targetSessionId);
-    setDraftBySession((prev) => ({ ...prev, [targetKey]: promptText }));
-    switchViewMode("chat");
-    setComposerFocusTick((tick) => tick + 1);
-  }
-
   function attachForwardedQuoteToSession(targetSessionId: string, replyText: string) {
     const cleanReply = replyText.trim();
     if (!cleanReply) return;
@@ -3563,10 +4024,11 @@ Task: `
   }
 
   const compiledContextPayload = useMemo(() => buildContextPromptSuffix({
-    changedPaths,
-    includeChanged: includeChangedSummary,
-    databaseContextMarkdown: compiledDbContext.markdown,
-  }).trim(), [changedPaths, compiledDbContext.markdown, includeChangedSummary]);
+    changedPaths: changedContextPaths,
+    includeChanged: true,
+    databaseContextMarkdown: includeDatabaseContext ? compiledDbContext.markdown : "",
+    databaseSourceLabel: compiledDbContext.logicalDatabaseName,
+  }).trim(), [changedContextPaths, compiledDbContext.markdown, compiledDbContext.logicalDatabaseName, includeDatabaseContext]);
 
   function handleInjectIntoTerminal() {
     if (!compiledContextPayload || !mountedActiveTerminal || isLiveActiveSession) return;
@@ -3606,7 +4068,7 @@ Task: `
     }));
   }
 
-  function renderRoleCard(session: AgentRoleRecord, expanded?: boolean, onClick?: () => void) {
+  function renderRoleCard(session: AgentRoleRecord, disclosure?: { expanded: boolean; controls: string; toggle: () => void }, onClick?: () => void) {
     const isSelected = session.id === activeSession.id && !activeCompareRunId;
     const runtime = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
     const tool = runtime.tool;
@@ -3629,7 +4091,7 @@ Task: `
     return (
       <div
         className="agents-workspace-roster-row"
-        data-selected={isSelected ? "true" : "false"}
+        data-selected={isSelected && !(disclosure && selectedLocalSession) ? "true" : "false"}
         data-unread={isUnread ? "true" : "false"}
         data-menu-open={isMenuOpen ? "true" : "false"}
         data-pass-open={isPassOpen ? "true" : "false"}
@@ -3638,16 +4100,21 @@ Task: `
           setRosterMenu({ role: session, x: event.clientX, y: event.clientY });
         }}
       >
+        {disclosure && <button type="button" className="agents-role-disclosure"
+          aria-expanded={disclosure.expanded} aria-controls={disclosure.expanded ? disclosure.controls : undefined}
+          aria-label={t(disclosure.expanded ? "agentsWorkspace.sessions.collapseRole" : "agentsWorkspace.sessions.expandRole", { name: session.label })}
+          onClick={disclosure.toggle}>
+          <ActionIcon name={disclosure.expanded ? "chevronDown" : "chevronRight"} />
+        </button>}
         <button
           type="button"
-          role={expanded === undefined ? "tab" : undefined}
-          aria-selected={expanded === undefined ? isSelected : undefined}
-          aria-expanded={expanded}
-          className="agents-workspace-roster-btn"
+          role={disclosure ? undefined : "tab"}
+          aria-selected={disclosure ? undefined : isSelected}
+          title={disclosure ? session.mandate : undefined}
+          className={disclosure ? "agents-workspace-roster-btn agents-workspace-roster-branch-btn" : "agents-workspace-roster-btn"}
           onClick={onClick ?? (() => handleSelectSession(session.id))}
           onDoubleClick={() => openAgentPass(session)}
         >
-          {expanded !== undefined && <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />}
           <span
             className="agents-workspace-roster-avatar-hit"
             onClick={(event) => {
@@ -3659,7 +4126,7 @@ Task: `
           >
             <AgentAvatar
               portraitId={avatar.portraitId}
-              size="md"
+              size={disclosure ? "sm" : "md"}
               rollTick={rosterRollTickById[session.id]}
               badge={badge}
             />
@@ -3676,11 +4143,10 @@ Task: `
               )}
               <span className="agents-workspace-roster-tool">{NATIVE_TOOL_SHORT_LABELS[tool]}</span>
             </span>
-            {expanded !== undefined ? <>
-              <span className="agents-workspace-roster-snippet" title={session.mandate}>{session.mandate || t("agentsWorkspace.sessions.noMandate")}</span>
+            {disclosure ? (
               <small className="agents-role-model" title={model}>{[session.isLead && t("agentsWorkspace.leadAgent"), model,
                 !installedTools.includes(tool) && t("agentsWorkspace.sessions.engineMissing")].filter(Boolean).join(" · ")}</small>
-            </> : (
+            ) : (
               <AgentRosterRowSnippet
                 role={session}
                 latestRun={latestRun}
@@ -3713,14 +4179,292 @@ Task: `
     );
   }
 
-  const savedViews = semantics?.savedViews ?? [];
+  const queueEnvironment = useRef({ remoteAiBlocked, installedTools, keptTerminals, localAdaptationEnabled, providerSessionIdBySession, enableBrowserMcp, browserMcpMode });
+  useLayoutEffect(() => {
+    queueEnvironment.current = { remoteAiBlocked, installedTools, keptTerminals, localAdaptationEnabled, providerSessionIdBySession, enableBrowserMcp, browserMcpMode };
+  });
+  useEffect(() => {
+    const running = new Set(Object.values(turnsStore.getState().byRequestId).map((turn) => turn.queueKey));
+    for (const key of Object.keys(messageQueues)) {
+      if (running.has(key)) continue;
+      const message = messageQueueStore.getState().begin(key);
+      if (!message) continue;
+      const canStart = () => {
+        const current = messageQueueStore.getState().queues[key];
+        return current?.sending === message.id ? current.pause : "unavailable" as const;
+      };
+      void message.deliver(message, canStart).then(
+        (result) => messageQueueStore.getState().finish(key, message.id, result),
+        () => messageQueueStore.getState().finish(key, message.id, "failed"),
+      );
+    }
+  }, [messageQueues, messageQueueStore, queueRunningSignature, turnsStore]);
+
+  async function validateComposerReferences(references: readonly ComposerReference[], worktree: string): Promise<"reference" | "database" | undefined> {
+    const files = references.filter(reference => reference.kind === "file");
+    if (files.length) {
+      if (files.some(reference => worktreePathKey(reference.worktreePath) !== worktreePathKey(worktree))) return "reference";
+      const chosen = files.map(reference => reference.path);
+      try {
+        if (codeReview?.agentReferencePaths) {
+          const valid = new Set((await codeReview.agentReferencePaths(worktree, chosen)).paths);
+          if (chosen.some(path => !valid.has(path))) return "reference";
+        } else {
+          if (!activeProject || !codeReview?.paths || worktreePathKey(activeWorktreePath ?? "") !== worktreePathKey(worktree)) return "reference";
+          const valid = new Set((await codeReview.paths(activeProject.id)).paths);
+          if (chosen.some(path => !valid.has(path))) return "reference";
+        }
+      } catch { return "reference"; }
+    }
+    const agents = references.filter(reference => reference.kind === "agent");
+    if (agents.some(reference => reference.roleId !== LEAD_AGENT_ID)) {
+      const roles = await listAgentRoles(repoKey).catch(() => []);
+      if (agents.some(reference => reference.roleId !== LEAD_AGENT_ID
+        && !roles.some(role => role.id === reference.roleId && role.label === reference.label))) return "reference";
+    }
+    const databaseObjects = references.filter(isDatabaseReference);
+    for (const sourceId of new Set(databaseObjects.map(reference => reference.sourceId))) {
+      const latest = loadDatabaseContext ? await loadDatabaseContext(sourceId).catch(() => undefined) : undefined;
+      const sourceSnapshot = loadDatabaseContext ? latest?.snapshot : snapshot;
+      const allowed = loadDatabaseContext ? latest?.staticAllowed || latest?.dynamicAllowed : dbContextAllowed || dbMcpAllowed;
+      if (!allowed || sourceSnapshot?.sourceId !== sourceId) return "database";
+      const savedViews = (loadDatabaseContext ? latest?.semantics : semantics)?.savedViews ?? [];
+      if (databaseObjects.some(reference => reference.sourceId === sourceId
+        && !hasDatabaseReference(reference, sourceSnapshot, savedViews))) return "reference";
+    }
+    return undefined;
+  }
+
+  function enqueueComposer(draft: QueuedMessageDraft) {
+    const worktree = displayedWorktreePath;
+    const cwd = selectedLocalSession?.cwd ?? activeSessionWorktreePath;
+    if (!worktree || !cwd) { showToast(t("agentsWorkspace.queue.pause.worktree"), "error"); return; }
+    const key = activeQueueKey;
+    const session = activeSession;
+    const tool = activeTool;
+    const localId = selectedLocalSession?.localSessionId ?? (key.startsWith(`${repoKey}:session:`) ? activeSessionLiveTurn?.sessionId : undefined);
+    const taskMeta = activeSessionGitHubTaskMeta ?? undefined;
+    const fixedCommit = selectedTask?.interactionMode === "review" ? selectedTask.targetCommit : null;
+    const databaseSourceId = includeDatabaseContext ? snapshot?.sourceId : undefined;
+    const attachStructure = Boolean(compiledDbContext.markdown.trim());
+    const lookup = canReadDatabaseStructure;
+    const selected = attachStructure || (lookup && !allowFullSchemaDbMcp) ? dbSelection : EMPTY_DB_CONTEXT_SELECTION;
+    const originalKeys = selected === EMPTY_DB_CONTEXT_SELECTION ? [] : compiledDbContext.resolvedTableKeys;
+    const originalScope = loadedDatabase?.contextScope ?? "currentTable";
+    const worktreeLabel = sessionBranch ?? sessionWorktreeName ?? worktree;
+    messageQueueStore.getState().enqueue(key, {
+      ...draft, id: generateAgentRecordId("queued"), worktreeLabel,
+      databaseLabel: databaseSourceId && (attachStructure || lookup) ? logicalDbName ?? databaseSourceId : undefined,
+      async deliver(message, pauseReason) {
+        function canStart(): QueuePauseReason | undefined {
+          const current = queueEnvironment.current;
+          if (!agentsMountedRef.current) return "unavailable";
+          if (current.remoteAiBlocked) return "authorization";
+          if (!current.installedTools.includes(tool) || current.keptTerminals.some((entry) => entry.repoKey === repoKey
+            && (localId ? entry.localSessionId === localId : !entry.localSessionId && entry.sessionId === session.id))) return "unavailable";
+          if (message.databaseLabel && selected.includeLocalContext && !current.localAdaptationEnabled) return "database";
+          return pauseReason();
+        }
+        const blocked = canStart();
+        if (blocked) return blocked;
+
+        let conversation: LocalAgentSession | null = null;
+        if (localId) {
+          try { conversation = await validateLocalSessionExecution(sessionProjectRoot, localId); }
+          catch (error) { return /(?:policy_blocked|offline_mode|ai_disabled)::/.test(String(error)) ? "authorization" : "worktree"; }
+          if (conversation.localSessionId !== localId || conversation.source === "history" || conversation.engine !== tool
+            || worktreePathKey(conversation.worktreePath ?? "") !== worktreePathKey(worktree)
+            || worktreePathKey(conversation.cwd ?? "") !== worktreePathKey(cwd)) return "worktree";
+        }
+
+        let database: QueuedTurnContext["database"];
+        if (message.databaseLabel && databaseSourceId) {
+          if (!loadDatabaseContext) return "database";
+          const latest = await loadDatabaseContext(databaseSourceId).catch(() => undefined);
+          if (!latest || latest.snapshot.sourceId !== databaseSourceId || (attachStructure && !latest.staticAllowed)
+            || (lookup && !latest.dynamicAllowed)
+            || (lookup && !allowFullSchemaDbMcp && (latest.contextScope ?? "currentTable") !== originalScope)) return "database";
+          const currentTables = new Set(listSnapshotTables(latest.snapshot).map((table) => formatTableId(table.key.schema, table.key.name)));
+          if (selected.selectedTableIds.some((id) => !currentTables.has(id))
+            || selected.selectedViewIds.some((id) => !latest.semantics.savedViews.some((view) => view.id === id))
+            || selected.selectedOntologyIds.some((id) => !latest.ontologyDefinitions.some((entry) => entry.id === id))) return "database";
+          const resolved = compileAgentDatabaseContext({
+            ...latest, selection: selected, localContext: selected.includeLocalContext ? localContext : undefined,
+          });
+          if ((attachStructure && !resolved.markdown.trim()) || (lookup && !allowFullSchemaDbMcp && !resolved.resolvedTableKeys.length)
+            || resolved.resolvedTableKeys.length !== originalKeys.length
+            || resolved.resolvedTableKeys.some((id) => !originalKeys.includes(id) || !currentTables.has(id))) return "database";
+          const compiled = attachStructure ? resolved : { ...resolved, markdown: "", summary: [] };
+          database = { sourceId: databaseSourceId, compiled, lookup, fullSchema: allowFullSchemaDbMcp };
+        }
+
+        const checkout = await computeWorkspaceDiffFingerprint(worktree).catch(() => undefined);
+        if (!checkout || checkout.fingerprint === "unavailable") return "worktree";
+        if (fixedCommit && !matchesQueuedCommit(checkout.headCommit, fixedCommit)) return "review";
+        const referenceIssue = await validateComposerReferences(message.references, worktree);
+        if (referenceIssue) return referenceIssue;
+        for (const attachment of message.attachments) {
+          if (attachment.kind !== "code_review_batch") continue;
+          const { worktreePath, headSha, diffFingerprint } = attachment.meta;
+          if ((worktreePath && worktreePathKey(worktreePath) !== worktreePathKey(worktree))
+            || (headSha && !matchesQueuedCommit(checkout.headCommit, headSha))
+            || (diffFingerprint && diffFingerprint !== checkout.fingerprint)) return "reference";
+        }
+        const blockedAfterValidation = canStart();
+        if (blockedAfterValidation) return blockedAfterValidation;
+
+        const current = queueEnvironment.current;
+        const browserMode = enableBrowserMcp && current.enableBrowserMcp
+          ? browserMcpMode === "observe_only" ? browserMcpMode : current.browserMcpMode
+          : undefined;
+        const legacyProviderKey = `${repoKey}:${cwd}:${session.id}:${tool}`;
+        return await executeStreamingTurn({
+          session, conversation, taskMeta, boundTask: selectedTask ?? undefined, worktreePathOverride: cwd,
+          userMessage: composerMessage(message, t),
+          queued: { key, attachments: message.attachments, references: message.references, checkout, fixedCommit, includeChanged: includeChangedSummary, database,
+            canStart, providerSessionId: () => queueEnvironment.current.providerSessionIdBySession[legacyProviderKey] ?? null, browserMode },
+        }) ?? "failed";
+      },
+    });
+    setDraftBySession((previous) => ({ ...previous, [activeSessionKey]: "" }));
+    setReferencesBySession((previous) => ({ ...previous, [activeSessionKey]: EMPTY_REFERENCES }));
+    setAttachmentsBySession((previous) => ({ ...previous, [activeSessionKey]: [] }));
+    setForwardedQuoteBySession((previous) => {
+      const next = { ...previous };
+      delete next[activeSessionKey];
+      return next;
+    });
+    setQuotePreviewSessionKey((previous) => previous === activeSessionKey ? null : previous);
+    showToast(t("agentsWorkspace.queue.enqueued"));
+  }
+
+  const appleComposer = usesAppleKeyboard();
+  const activeMessageQueue = messageQueues[activeQueueKey];
+  const composerQueues = Boolean(activeSessionLiveTurn || activeMessageQueue?.messages.length);
+  const canSubmitComposer = !remoteAiBlocked && !mountedActiveTerminal
+    && Boolean(activeDraft.trim() || activeReferences.length || forwardedQuoteBySession[activeSessionKey] || attachmentsBySession[activeSessionKey]?.length);
+  function submitComposer() {
+    if (!canSubmitComposer || suggestionsOpen || composerComposing) return;
+    const draft = { text: activeDraft, quote: forwardedQuoteBySession[activeSessionKey],
+      attachments: attachmentsBySession[activeSessionKey] ?? [], references: activeReferences };
+    setDismissedToken(suggestionKey);
+    composerRef.current?.focus();
+    if (composerQueues) enqueueComposer(draft);
+    else void executeStreamingTurn({
+      session: activeSession, consumeComposerDraft: true, references: draft.references,
+      userMessage: composerMessage(draft, t),
+    });
+  }
+  const sourceChoice = databaseChoices?.find((choice) => choice.value === snapshotSourceId);
+  const databaseLabel = logicalDbName ?? sourceChoice?.label;
+  const hasDatabaseStructureAttachment = Boolean(compiledDbContext.markdown.trim());
+  const canIncludeDatabaseContext = hasDatabaseStructureAttachment || canReadDatabaseStructure;
+  const databaseContextIncluded = canIncludeDatabaseContext && includeDatabaseContext;
+  const scopedLookupLabel = {
+    currentTable: "agentsWorkspace.contextDatabaseSummarySelected",
+    oneHop: "agentsWorkspace.contextDatabaseSummaryRelated",
+    domain: "agentsWorkspace.contextDatabaseSummaryDomain",
+  } as const;
+  let databaseUsageLabel = t("agentsWorkspace.contextDatabaseSummaryUnused");
+  if (databaseContextIncluded) {
+    const lookup = canReadDatabaseStructure
+      ? allowFullSchemaDbMcp
+        ? t("agentsWorkspace.contextDatabaseSummaryFull")
+        : t(scopedLookupLabel[loadedDatabase?.contextScope ?? "currentTable"], { count: compiledDbContext.resolvedTableKeys.length })
+      : t("agentsWorkspace.contextDatabaseSummaryLookupOff");
+    const attachment = t(hasDatabaseStructureAttachment ? "agentsWorkspace.contextDatabaseSummaryAttached" : "agentsWorkspace.contextDatabaseSummaryNotAttached");
+    databaseUsageLabel = `${lookup} · ${attachment}`;
+  } else if (canIncludeDatabaseContext) {
+    databaseUsageLabel = t("agentsWorkspace.contextDatabaseSummaryPaused");
+  }
+  const summaryDatabase = databaseLabel ? `${databaseLabel} · ${databaseUsageLabel}` : t("agentsWorkspace.contextSelectDatabase");
+  const summaryProject = sessionBranch ? `${projectName} · ${sessionBranch}` : projectName;
+  const summaryChangePaths = t("agentsWorkspace.contextChangedPaths", { count: sessionChangePaths.length });
+  const changedPathsStatus = !includeChangedSummary
+    ? t("agentsWorkspace.contextChangedPathsNotAttached")
+    : sessionChangePaths.length > MAX_CHANGED_CONTEXT_PATHS
+      ? t("agentsWorkspace.contextChangedPathsPartiallyAttached", { count: MAX_CHANGED_CONTEXT_PATHS })
+      : t("agentsWorkspace.contextChangedPathsAttached");
+
+  const databaseContextProps: AgentDatabaseContextProps = {
+    snapshot, databaseChoices, selectedDatabaseId: snapshotSourceId, onSelectDatabase: selectAgentDatabase,
+    databaseLoading: Boolean(snapshotSourceId && databaseContextQuery.isLoading),
+    databaseUnavailable: Boolean(snapshotSourceId && loadDatabaseContext && (!databaseChoiceExists || databaseContextQuery.isError)),
+    onRetryDatabase: databaseChoiceExists ? () => { void databaseContextQuery.refetch(); } : undefined,
+    onCreateDatabase: onCreateDatabaseConnection ? () => {
+      returningFromConnection.current = composerDatabaseControls ? "composer" : "inspector";
+      setDatabasePickerSession(undefined);
+      onCreateDatabaseConnection();
+    } : undefined,
+    onOpenDatabaseMode,
+    logicalDbName, savedViews: semantics?.savedViews ?? [], allTables, filteredTables, tableFilter,
+    onTableFilterChange: (value) => setObjectSearch((old) => ({ ...old, [activeSessionKey]: value })),
+    dbSelection, onDbSelectionChange: setDbSelection, onToggleViewId: toggleViewId,
+    onToggleTableId: toggleTableId, onToggleOntologyId: toggleOntologyId, ontologyDefinitions, localContext,
+    compiledDbCharCount: compiledDbContext.charCount, compiledDbMarkdown: includeDatabaseContext ? compiledDbContext.markdown : "",
+    resolvedDbTables: compiledDbContext.resolvedTableKeys, compiledDbTruncated: compiledDbContext.truncated,
+    canIncludeDatabaseContext, databaseContextIncluded,
+    onIncludeDatabaseContextChange: (included) => updateAgentDatabase((current) => ({ ...current, included })),
+    dbContextAllowed, dbContextBlockedReason, attachDatabaseStructure, allowDynamicDbTools, allowFullSchemaDbMcp, dbMcpAllowed,
+    dynamicBlockedReason: dbMcpAllowed ? undefined : remoteAiBlockMessage || t("agentsWorkspace.contextDatabaseDynamicBlocked"),
+    onAttachDatabaseStructureChange: (enabled) => updateAgentDatabase((current) => ({ ...current, attachStructure: enabled })),
+    onAllowDynamicDbToolsChange: (enabled) => updateAgentDatabase((current) => ({ ...current, dynamicTools: enabled })),
+    onAllowFullSchemaDbMcpChange: (enabled) => updateAgentDatabase((current) => ({ ...current, fullSchema: enabled })),
+    databaseUsageLabel,
+  };
   const starterPrompts = [
     t("agentsWorkspace.starter.plan"),
     t("agentsWorkspace.starter.review"),
     t("agentsWorkspace.starter.schema"),
   ];
+  function openWorktreeReview() {
+    if (remoteAiBlocked) { showToast(remoteAiBlockMessage, "error"); return; }
+    const path = selectedLocalSession ? selectedLocalSession.worktreePath : displayedWorktreePath;
+    if (!activeProject || activeProject.git === "folder" || !path || historicalOnly
+      || (selectedTask && (!selectedTask.deviceWorktreePath
+        || worktreePathKey(selectedTask.deviceWorktreePath) !== worktreePathKey(path)))) {
+      showToast(t("taskEvidence.missingTree"), "error");
+      return;
+    }
+    const currentEngine = selectedLocalSession?.engine ?? activeTool;
+    const preferredEngine: ReviewEngine = currentEngine === "claude_code" ? "claude_code" : "codex";
+    const engines = installedTools.filter((engine): engine is ReviewEngine =>
+      supportsEnforcedReadOnly(engine) && (!selectedTask || !legacyEngines.data?.includes(engine)))
+      .sort((a, b) => Number(b === preferredEngine) - Number(a === preferredEngine));
+    if (!engines.length) { showToast(t("taskEvidence.reviewUnavailable"), "error"); return; }
+    setReview({
+      repoKey, path, engines, worktreeName: sessionGitWorktree?.branch ?? selectedLocalSession?.branch ?? sessionWorktreeName ?? path,
+      task: selectedTask ?? undefined,
+      sourceSummary: Array.from(localHistoryItems.values()).reverse().find(item => item.role === "assistant")?.text
+        ?? [...sessionRuns].reverse().find(run => run.responseText)?.responseText ?? "",
+    });
+  }
+
+  async function runWorktreeReview(target: NonNullable<typeof review>, engine: ReviewEngine, prompt: string) {
+    if (remoteAiBlocked) throw new Error(remoteAiBlockMessage);
+    let reviewer = effectiveSessions.find(role => role.presetKey === "reviewer" && !role.externalRef
+      && role.runtime?.cliSandbox === "plan_readonly"
+      && resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool === engine);
+    if (!reviewer) {
+      reviewer = createSpecialistAgent({ repoKey, label: `${NATIVE_TOOL_LABELS[engine]} · ${t("taskEvidence.reviewer")}`,
+        presetKey: "reviewer", nativeTool: engine, runtime: { useWorkspaceDefault: false, cliSandbox: "plan_readonly" } });
+      await saveAgentRole(reviewer);
+    }
+    const useIndex = useSessionList && !legacyEngines.data?.includes(engine);
+    const conversation = useIndex
+      ? target.task ? await handleStartTaskConversation(target.task, reviewer) : await createConversation(reviewer, target.path)
+      : null;
+    if (useIndex && !conversation) throw new Error(t("taskEvidence.missingTree"));
+    if (repoKeyRef.current !== target.repoKey) return;
+    if (!conversation) handleSelectSession(reviewer.id);
+    switchViewMode("chat");
+    void executeStreamingTurn({ session: reviewer, conversation, boundTask: target.task, worktreePathOverride: target.path,
+      userMessage: prompt, forceReadOnlySandbox: true, orchestratorModeOverride: "direct", reviewHandoff: true });
+  }
   return (
     <section
+      ref={workspaceRef}
+      data-compact-inspector={compactInspector || undefined}
       className="agents-workspace ds-surface"
       hidden={!visible}
       data-sidebar-open={sidebarOpen ? "true" : "false"}
@@ -3790,18 +4534,14 @@ Task: `
                   <h2 className="code-review-project-name">{t("agentsWorkspace.rosterTitle")}</h2>
                 )}
                 <div className="code-review-header-actions">
-                  <IconButton
+                  {useSessionList && <IconButton
                     className="code-review-tool"
-                    icon="search"
-                    label={t("agentsWorkspace.rosterSearchLabel")}
-                    aria-pressed={rosterSearchOpen}
-                    onClick={() => {
-                      setRosterSearchOpen((open) => {
-                        if (open) setRosterQuery("");
-                        return !open;
-                      });
-                    }}
-                  />
+                    icon="refresh"
+                    label={t("agentsWorkspace.sessions.refreshList")}
+                    disabled={refreshingConversations}
+                    aria-busy={refreshingConversations || undefined}
+                    onClick={() => void refreshConversations()}
+                  />}
                   <IconButton
                     className="code-review-tool"
                     icon="add"
@@ -3818,33 +4558,10 @@ Task: `
                 </div>
               </header>
 
-              {rosterSearchOpen && (
-                <div className="agents-workspace-roster-search">
-                  <div className="agents-workspace-roster-search-field">
-                    <ActionIcon name="search" />
-                    <input
-                      type="search"
-                      value={rosterQuery}
-                      onChange={(e) => setRosterQuery(e.currentTarget.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing) return;
-                        if (e.key === "Escape") {
-                          setRosterQuery("");
-                          setRosterSearchOpen(false);
-                        }
-                      }}
-                      placeholder={t("agentsWorkspace.rosterSearchPlaceholder")}
-                      aria-label={t("agentsWorkspace.rosterSearchLabel")}
-                      autoFocus
-                    />
-                  </div>
-                </div>
-              )}
-
               <div className="agents-workspace-sessions-body">
                 {useSessionList ? (
                   <ConversationList key={repoKey} root={sessionProjectRoot} excludedEngines={legacyEngines.data} roles={teamRoles}
-                    matchingRoles={new Set(filteredSessions.map(role => role.id))} renderRole={renderRoleCard}
+                    renderRole={renderRoleCard}
                     onOpenRole={role => { handleSelectSession(role.id); setViewMode("chat"); }}
                     canCreate={role => {
                       const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
@@ -3856,28 +4573,35 @@ Task: `
                     currentPath={activeWorktreePath ?? ""} all={allWorktrees}
                     currentBranch={changesQuery.data?.git?.worktrees?.find(w => w.current)?.branch}
                     onScopeChange={all => { setAllWorktrees(all); setListLimit(50); }}
-                    search={rosterQuery} selectedId={selectedLocalSession?.localSessionId}
+                    selectedId={selectedLocalSession?.localSessionId}
                     selectedRoleId={selectedLocalSession ? selectedLocalSession.roleId ?? undefined : activeSession.id} compareId={activeCompareRunId}
+                    getDraft={id => draftBySession[`${repoKey}:session:${id}`]}
                     taskTitles={new Map(activeRepoTasks.map(task => [task.id, task.title]))}
                     pendingTaskIds={new Set(repoOrchestration.decisions.flatMap(d => {
                       const taskId = !d.resolved && d.planId && repoOrchestration.plansById[d.planId]?.taskId;
                       return taskId ? [taskId] : [];
                     }))}
                     onSelect={session => selectConversation(session)}
+                    canManage={canManageConversation} onChangeState={changeConversationState}
                     onCompare={id => { setActiveCompareRunId(id); setViewMode("chat"); }}
-                    refresh={() => { void conversations.reloadLocal(); if (readerAvailable) void conversations.refreshDiscovery().catch(err => showToast(parseAgentError(err).message, "error")); }}
                     more={conversations.local.hasNextPage || conversations.discovery.hasNextPage && readerAvailable ? () => {
                       if (conversations.local.hasNextPage) void conversations.local.fetchNextPage();
                       if (readerAvailable && conversations.discovery.hasNextPage) void conversations.discovery.fetchNextPage();
                     } : undefined}
+                    moreArchived={readerAvailable && conversations.archivedDiscovery.hasNextPage
+                      ? () => void conversations.archivedDiscovery.fetchNextPage() : undefined}
+                    refreshArchive={readerAvailable
+                      ? () => void conversations.archivedDiscovery.refetch({ cancelRefetch: false }) : undefined}
+                    syncingArchive={readerAvailable && conversations.archivedDiscovery.isFetching}
                     busy={conversations.local.isFetching || conversations.discovery.isFetching}
-                    error={[conversations.local.error, conversations.migration.error, conversations.discovery.error].filter(Boolean).map(String).join(" · ")}
+                    localUnavailable={Boolean(conversations.local.error || conversations.migration.error)}
+                    historyUnavailable={readerAvailable && (conversations.discovery.isError || conversations.archivedDiscovery.isError)}
                     limit={listLimit} onExpand={() => setListLimit(limit => limit + 50)} />
-                ) : filteredSessions.length === 0 ? (
-                  <p className="agents-workspace-roster-empty">{t("agentsWorkspace.rosterNoMatches")}</p>
+                ) : effectiveSessions.length === 0 ? (
+                  <p className="agents-workspace-roster-empty">{t("agentsWorkspace.rosterEmpty")}</p>
                 ) : (
                   <ul className="agents-workspace-roster-list" role="tablist" aria-label={t("agentsWorkspace.rolePipeline")}>
-                    {filteredSessions.map(role => <li key={role.id}>{renderRoleCard(role)}</li>)}
+                    {effectiveSessions.map(role => <li key={role.id}>{renderRoleCard(role)}</li>)}
                   </ul>
                 )}
               </div>
@@ -3907,7 +4631,7 @@ Task: `
       <div className="agents-workspace-main">
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
-            {selectedLocalSession && <strong>{selectedLocalSession.title}</strong>}
+            {selectedLocalSession && <strong>{selectedConversationTitle}</strong>}
             {hasActiveAgent && !selectedLocalSession && <button
               type="button"
               className="agents-workspace-identity-trigger"
@@ -4165,8 +4889,10 @@ Task: `
                       <div className="agents-chat-stream-inner">
                         {selectedLocalSession && <section className="agents-conversation-preview" aria-label={t("agentsWorkspace.sessions.title")}>
                           {readonlyConversation && <strong>{t("agentsWorkspace.sessions.preview")}</strong>}
-                          <small>{[selectedLocalSession.branch, selectedLocalSession.cwd,
-                            selectedLocalSession.updatedAt > 0 && new Date(selectedLocalSession.updatedAt).toLocaleString(locale)].filter(Boolean).join(" · ")}</small>
+                          <small title={selectedLocalSession.cwd ?? undefined}>
+                            {selectedLocalSession.engine === "model_api" ? "API" : NATIVE_TOOL_LABELS[selectedLocalSession.engine]}
+                            {" · "}{t(`agentsWorkspace.sessions.source.${selectedLocalSession.source}`)}
+                          </small>
                           {nativeHistory.hasNextPage && readerAvailable && <Button size="small" onClick={() => void nativeHistory.fetchNextPage()}>
                             {t("agentsWorkspace.sessions.earlier")}</Button>}
                           {nativeHistory.resumeBookmark && readerAvailable && <Button size="small" onClick={nativeHistory.resumeBookmark}>
@@ -4180,7 +4906,7 @@ Task: `
                           {historicalOnly && <p>{t("agentsWorkspace.sessions.historyReason")}</p>}
                           {selectedLocalSession.providerSessionId && (selectedLocalSession.engine !== "codex" || !readerAvailable || nativeHistory.isError) && <p role="status">
                             {t(localHistoryItems.size || sessionRuns.length ? "agentsWorkspace.sessions.partial" : "agentsWorkspace.sessions.summary")}
-                            {nativeHistory.error && ` ${parseAgentError(nativeHistory.error).message}`}
+                            {nativeHistory.isError && ` ${t("agentsWorkspace.sessions.historyUnavailable")}`}
                           </p>}
                           <div className="agents-conversation-actions">
                             {localCodexTarget && readerAvailable && <Button size="small" disabled={nativeHistory.isFetching}
@@ -4191,6 +4917,8 @@ Task: `
                             {!historicalOnly && selectedLocalSession.providerSessionId && selectedLocalSession.engine !== "model_api" && <Button size="small" variant="ghost"
                               onClick={() => { if (selectedLocalSession.engine !== "model_api") handleCopy(buildInteractiveCliCommand(selectedLocalSession.engine, selectedLocalSession.providerSessionId)); }}>
                               {t("agentsWorkspace.sessions.copy")}</Button>}
+                            {!historicalOnly && selectedLocalSession.worktreePath && (localHistoryItems.size > 0 || sessionRuns.length > 0)
+                              && <Button size="small" variant="ghost" onClick={openWorktreeReview}>{t("taskEvidence.crossReview")}</Button>}
                           </div>
                         </section>}
                         {!selectedLocalSession && sessionRuns.length === 0 && !isLiveActiveSession ? (
@@ -4260,6 +4988,7 @@ Task: `
                                 type="button"
                                 className="agents-workspace-preset-chip"
                                 onClick={() => {
+                                  if (starter === t("agentsWorkspace.starter.review")) { openWorktreeReview(); return; }
                                   setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: starter }));
                                   composerRef.current?.focus();
                                 }}
@@ -4336,8 +5065,10 @@ Task: `
                     </div>
 
                     {/* Docked Apple Composer (shares scroll container width for exact edge alignment) */}
-                    <div className="agents-chat-composer-wrap" hidden={viewMode !== "chat" || Boolean(readonlyConversation)}>
-                      <OrchestratorDecisionDock
+                    <div ref={setComposerDock} className="agents-chat-composer-wrap" data-database-picker-open={databasePickerOpen || undefined}
+                      data-suggestions-open={suggestionsOpen || undefined}
+                      hidden={viewMode !== "chat" || Boolean(readonlyConversation && !activeMessageQueue)}>
+                      {!readonlyConversation && <OrchestratorDecisionDock
                         plan={activePlan}
                         toolLabels={NATIVE_TOOL_LABELS}
                         pendingApproval={pendingPlanApproval}
@@ -4346,72 +5077,66 @@ Task: `
                         onRejectPlan={(decisionId, feedback) => void handleOrchestratorDecision(decisionId, false, feedback)}
                         onRespondQuestion={(decisionId, answer) => void handleOrchestratorDecision(decisionId, true, answer)}
                         onOpenFullPlan={() => setMissionReader({ kind: "plan" })}
-                      />
-                      {mentionCandidates.length > 0 && (
-                        <div
-                          className="agents-orch-mention-menu"
-                          role="listbox"
-                          aria-label={t("agentsWorkspace.orchestrator.mentionHint")}
-                        >
-                          {mentionCandidates.map((candidate) => {
-                            const identity = resolveAgentIdentity(candidate);
-                            const candidateTool = candidate.nativeTool ?? defaultNativeTool;
-                            return (
-                              <button
-                                key={candidate.id}
-                                type="button"
-                                role="option"
-                                aria-selected={false}
-                                className="agents-orch-mention-item"
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  handleInsertMention(candidate);
-                                }}
-                              >
-                                <AgentAvatar portraitId={identity.portraitId} size="xs" />
-                                <span className="agents-orch-mention-name">{candidate.label}</span>
-                                <span className="agents-orch-mention-tool">
-                                  {NATIVE_TOOL_SHORT_LABELS[candidateTool]}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                      <div className="agents-chat-composer-card">
-                      {(activeSessionGitHubTaskMeta?.interactionMode === "review" || compiledDbContext.markdown.trim() || (includeChangedSummary && changedPaths.length > 0) || enableBrowserMcp) && (
-                        <div className="agents-workspace-context-pills">
-                          {activeSessionGitHubTaskMeta?.interactionMode === "review" && (
-                            <span className="agents-workspace-context-pill" data-mode="review">
-                              {t("activeTask.reviewMode")}
-                            </span>
-                          )}
-                          {compiledDbContext.markdown.trim() && (
-                            <span className="agents-workspace-context-pill">
-                              {compiledDbContext.logicalDatabaseName && compiledDbContext.attachmentDetail
-                                ? t("agentsWorkspace.dbContextMountedDetail", {
-                                  db: compiledDbContext.logicalDatabaseName,
-                                  details: compiledDbContext.attachmentDetail,
-                                  chars: compiledDbContext.charCount,
-                                })
-                                : t("agentsWorkspace.dbContextMounted", { chars: compiledDbContext.charCount })}
-                            </span>
-                          )}
-                          {includeChangedSummary && changedPaths.length > 0 && (
-                            <span className="agents-workspace-context-pill">
-                              {t("codeReview.agents.changedFilesSummary", { count: changedPaths.length })}
-                            </span>
-                          )}
-                          {enableBrowserMcp && (
-                            <span className="agents-workspace-context-pill">
-                              {browserMcpMode === "interactive"
-                                ? t("agentsWorkspace.browserBridge.pillInteractive")
-                                : t("agentsWorkspace.browserBridge.pillObserveOnly")}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                      />}
+                      <AgentMessageQueue key={activeQueueKey} queueKey={activeQueueKey} queue={activeMessageQueue}
+                        store={messageQueueStore} canResume={!remoteAiBlocked && !mountedActiveTerminal}
+                        onFocusComposer={() => composerRef.current?.focus()} />
+                      {!readonlyConversation && <>
+                      <div className="agents-composer-context-bar" role="group" aria-label={t("agentsWorkspace.contextComposerSummary")}>
+                        {displayedWorktreePath && (
+                          <Button variant="ghost" size="small" className="agents-context-summary-button" title={displayedWorktreePath}
+                            onClick={(event) => openInspectorSection("code", event.currentTarget)}>
+                            <ActionIcon name="git" /><span>{summaryProject}</span>
+                          </Button>
+                        )}
+                        <Button ref={databaseTrigger} variant="ghost" size="small" className="agents-context-summary-button"
+                          data-included={databaseContextIncluded}
+                          aria-haspopup={composerDatabaseControls ? "dialog" : undefined}
+                          aria-expanded={composerDatabaseControls ? databasePickerOpen : undefined}
+                          aria-controls={databasePickerOpen ? databasePopoverId : undefined}
+                          onClick={(event) => {
+                            if (composerDatabaseControls) setDatabasePickerSession(databasePickerOpen ? undefined : activeSessionKey);
+                            else openInspectorSection("database", event.currentTarget);
+                          }}>
+                          <ActionIcon name="database" /><span>{summaryDatabase}</span>
+                          {composerDatabaseControls && <ActionIcon name={databasePickerOpen ? "chevronUp" : "chevronDown"} />}
+                        </Button>
+                        {sessionChangesAvailable && sessionChangePaths.length > 0 && (
+                          <Button variant="ghost" size="small" className="agents-context-summary-button"
+                            aria-pressed={includeChangedSummary}
+                            aria-label={summaryChangePaths}
+                            aria-description={changedPathsStatus}
+                            onClick={() => setIncludeChangedSummary(!includeChangedSummary)}>
+                            <ActionIcon name={includeChangedSummary ? "check" : "documents"} />
+                            <span>{summaryChangePaths} · {changedPathsStatus}</span>
+                          </Button>
+                        )}
+                        {activeSessionGitHubTaskMeta?.interactionMode === "review" && (
+                          <span className="agents-workspace-context-pill" data-mode="review">{t("activeTask.reviewMode")}</span>
+                        )}
+                        {enableBrowserMcp && (
+                          <span className="agents-workspace-context-pill">
+                            {t(browserMcpMode === "interactive" ? "agentsWorkspace.browserBridge.pillInteractive" : "agentsWorkspace.browserBridge.pillObserveOnly")}
+                          </span>
+                        )}
+                        {databasePickerOpen && (
+                          <div ref={databasePopover} id={databasePopoverId} className="agents-composer-database-popover"
+                            role="dialog" aria-label={t("agentsWorkspace.dbContextTitle")}>
+                            <AgentDatabaseContext {...databaseContextProps} />
+                          </div>
+                        )}
+                      </div>
 
+                      <div className="agents-chat-composer-card">
+                      {suggestionsOpen && (
+                        <ComposerSuggestions listId={suggestionListId} label={t(suggestionKind === "command"
+                          ? "agentsWorkspace.references.commands" : "agentsWorkspace.references.suggestions")}
+                          groups={suggestionGroups} activeId={activeSuggestion?.id} status={suggestionStatus} onSelect={selectComposerSuggestion} />
+                      )}
+                      <ComposerReferenceChips references={activeReferences} onRemove={(id) => {
+                        setReferencesBySession(previous => ({ ...previous, [activeSessionKey]: (previous[activeSessionKey] ?? []).filter(item => item.id !== id) }));
+                        composerRef.current?.focus();
+                      }} />
                       {(() => {
                         const activeAttachments = attachmentsBySession[activeSessionKey] ?? [];
                         if (activeAttachments.length === 0) return null;
@@ -4573,45 +5298,63 @@ Task: `
                       <textarea
                         ref={composerRef}
                         className="agents-chat-input"
-                        rows={1}
+                        rows={2}
                         value={activeDraft}
+                        aria-label={t("agentsWorkspace.contextMessageInput")}
+                        aria-autocomplete={suggestionsOpen ? "list" : undefined}
+                        aria-controls={suggestionsOpen ? suggestionListId : undefined}
+                        aria-activedescendant={suggestionsOpen && activeSuggestion ? composerOptionId(suggestionListId, activeSuggestion.id) : undefined}
                         placeholder={mountedActiveTerminal
                           ? t("agentsWorkspace.progress.terminalDraftHint")
-                          : t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                          : t(appleComposer ? "agentsWorkspace.contextMacChatPlaceholder" : "agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
                         title={mountedActiveTerminal ? t("agentsWorkspace.progress.terminalDraftHint") : undefined}
-                        onChange={(e) => {
-                          const value = e.currentTarget.value;
+                        onChange={(event) => {
+                          setDismissedToken(undefined);
+                          setHighlightedSuggestion(undefined);
+                          updateComposerSelection(event.currentTarget);
+                          const value = event.currentTarget.value;
                           setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: value }));
                         }}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                          if (e.key === "Tab" && mentionCandidates.length > 0) {
-                            e.preventDefault();
-                            handleInsertMention(mentionCandidates[0]);
+                        onFocus={(event) => {
+                          setComposerFocused(true);
+                          updateComposerSelection(event.currentTarget);
+                        }}
+                        onBlur={() => {
+                          setComposerFocused(false);
+                          setComposerComposing(false);
+                          setDismissedToken(suggestionKey);
+                        }}
+                        onSelect={(event) => updateComposerSelection(event.currentTarget)}
+                        onCompositionStart={() => setComposerComposing(true)}
+                        onCompositionEnd={(event) => {
+                          setComposerComposing(false);
+                          updateComposerSelection(event.currentTarget);
+                        }}
+                        onKeyDown={(event) => {
+                          if (composerComposing || isKeyboardComposing(event.nativeEvent)) return;
+                          if (suggestionsOpen) {
+                            const unmodified = !(event.shiftKey || event.altKey || event.metaKey || event.ctrlKey);
+                            if (unmodified && (event.key === "ArrowDown" || event.key === "ArrowUp") && activeSuggestion && suggestionKey) {
+                              event.preventDefault();
+                              const index = composerSuggestions.indexOf(activeSuggestion);
+                              const next = Math.min(Math.max(index + (event.key === "ArrowDown" ? 1 : -1), 0), composerSuggestions.length - 1);
+                              setHighlightedSuggestion({ token: suggestionKey, id: composerSuggestions[next].id });
+                            } else if (event.key === "Enter" && (unmodified || event.metaKey || event.ctrlKey)) {
+                              event.preventDefault();
+                              if (unmodified && !event.repeat && activeSuggestion) selectComposerSuggestion(activeSuggestion);
+                            } else if (event.key === "Escape" || event.key === "Tab") {
+                              if (event.key === "Escape") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                              }
+                              setDismissedToken(suggestionKey);
+                            }
                             return;
                           }
-                          if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
-                            e.preventDefault();
-                            const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
-                            const hasAttachments = (attachmentsBySession[activeSessionKey]?.length ?? 0) > 0;
-                            if ((activeDraft.trim() || activeQuote || hasAttachments) && !activeSessionLiveTurn && !mountedActiveTerminal && !remoteAiBlocked) {
-                              const userMessage = activeQuote
-                                ? buildForwardedQuotePrompt({
-                                  instruction: activeDraft.trim() || t("agentsWorkspace.forwardPromptLead", {
-                                    source: activeQuote.sourceLabel,
-                                    branch: activeQuote.branchNote,
-                                  }),
-                                  sourceLabel: activeQuote.sourceLabel,
-                                  branchNote: activeQuote.branchNote,
-                                  replyText: activeQuote.replyText,
-                                })
-                                : (activeDraft.trim() || t("agentsWorkspace.attachments.defaultPromptLead"));
-                              void executeStreamingTurn({
-                                session: activeSession,
-                                userMessage,
-                                consumeComposerDraft: true,
-                              });
-                            }
+                          if (event.key === "Enter" && !event.shiftKey && !event.altKey
+                            && (appleComposer ? event.metaKey && !event.ctrlKey : !event.metaKey)) {
+                            event.preventDefault();
+                            if (!event.repeat) submitComposer();
                           }
                         }}
                       />
@@ -4638,7 +5381,8 @@ Task: `
                           />
                           {isLeadActiveSession && (
                             <LeadModeMenuButton
-                              value={orchestratorMode}
+                              value={activeLeadMode}
+                              canOrchestrate={canOrchestrateActiveEngine}
                               onChange={handleChangeOrchestratorMode}
                             />
                           )}
@@ -4691,59 +5435,39 @@ Task: `
                           )}
                         </div>
                         <div className="agents-chat-composer-right">
-                          {isLeadActiveSession && orchestratorMode !== "direct" && (
+                          {isLeadActiveSession && canOrchestrateActiveEngine && activeLeadMode !== "direct" && (
                             <AutonomySliderPopover
                               value={autonomyLevel}
                               onChange={handleChangeAutonomyLevel}
                             />
                           )}
-                          {isLiveActiveSession && activeSessionLiveTurn ? (
+                          {activeSessionLiveTurn && (
                             <Button
                               type="button"
-                              variant="danger"
+                              variant="secondary"
                               size="small"
+                              title={t("agentsWorkspace.stopRun")}
                               onClick={() => void stopLiveTurn(activeSessionLiveTurn.requestId)}
                             >
+                              <ActionIcon name="stop" />
                               {t("agentsWorkspace.stopRun")}
                             </Button>
-                          ) : (
-                            <Button
-                              type="button"
-                              variant="primary"
-                              size="small"
-                              disabled={
-                                remoteAiBlocked
-                                || Boolean(activeSessionLiveTurn || mountedActiveTerminal)
-                                || (!activeDraft.trim()
-                                  && !forwardedQuoteBySession[activeSessionKey]
-                                  && (attachmentsBySession[activeSessionKey]?.length ?? 0) === 0)
-                              }
-                              onClick={() => {
-                                const activeQuote = forwardedQuoteBySession[activeSessionKey] ?? null;
-                                const userMessage = activeQuote
-                                  ? buildForwardedQuotePrompt({
-                                    instruction: activeDraft.trim() || t("agentsWorkspace.forwardPromptLead", {
-                                      source: activeQuote.sourceLabel,
-                                      branch: activeQuote.branchNote,
-                                    }),
-                                    sourceLabel: activeQuote.sourceLabel,
-                                    branchNote: activeQuote.branchNote,
-                                    replyText: activeQuote.replyText,
-                                  })
-                                  : (activeDraft.trim() || t("agentsWorkspace.attachments.defaultPromptLead"));
-                                void executeStreamingTurn({
-                                  session: activeSession,
-                                  userMessage,
-                                  consumeComposerDraft: true,
-                                });
-                              }}
-                            >
-                              {t("agentsWorkspace.sendMessage")}
-                            </Button>
                           )}
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="small"
+                            disabled={!canSubmitComposer || suggestionsOpen || composerComposing}
+                            title={appleComposer ? t(composerQueues ? "agentsWorkspace.queue.enqueueShortcut" : "agentsWorkspace.contextSendShortcut") : undefined}
+                            aria-keyshortcuts={appleComposer ? "Meta+Enter" : "Enter"}
+                            onClick={submitComposer}
+                          >
+                            {t(composerQueues ? "agentsWorkspace.queue.enqueue" : "agentsWorkspace.sendMessage")}
+                          </Button>
                         </div>
                       </div>
                     </div>
+                    </>}
                     </div>
                   </div>
                 </>}
@@ -4803,90 +5527,33 @@ Task: `
 
       {/* Right Column: Collapsible Shared Context Dock (Database + Code, resizable) */}
       {contextDockOpen && (
-        <div className="agents-workspace-right">
-          <SidebarRail
+        <div className="agents-workspace-right"
+          onFocusCapture={() => { focusWasInInspector.current = true; }}
+          onBlurCapture={(event) => {
+            if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) focusWasInInspector.current = false;
+          }}>
+          {!compactInspector && <SidebarRail
             side="right"
             expanded
-            width={dockWidth}
+            width={displayedDockWidth}
             minWidth={220}
-            maxWidth={480}
+            maxWidth={workspaceWidth ? Math.max(220, Math.min(480, dockSpace)) : 480}
             onResize={(width) => { writePanelWidth("nodalstudio:agents:dock-width", width); setDockWidth(width); }}
             onToggle={() => setContextDockOpen?.(false)}
-          />
+          />}
           <AgentRightInspector
             id={contextDockId ?? "agents-context-dock"}
-            sessionSource={selectedLocalSession && <div className="agents-conversation-source">
-              <strong>{selectedLocalSession.engine === "model_api" ? "API" : NATIVE_TOOL_LABELS[selectedLocalSession.engine]}
-                {" · "}{t(`agentsWorkspace.sessions.source.${selectedLocalSession.source}`)}</strong>
-              <small>{selectedLocalSession.worktreePath ?? t("agentsWorkspace.sessions.history")}</small>
-              <div className="agents-conversation-actions">
-                {selectedLocalSession.worktreePath && onOpenWorktreeChanges && <Button size="small" variant="ghost"
-                  onClick={() => onOpenWorktreeChanges(selectedLocalSession.worktreePath!, "local")}>{t("agentsWorkspace.sessions.code")}</Button>}
-                {terminal && !historicalOnly && selectedLocalSession.engine !== "model_api" && <Button size="small" variant="ghost"
-                  disabled={remoteAiBlocked || !installedTools.includes(selectedLocalSession.engine)}
-                  onClick={() => { switchViewMode("terminal"); void openInteractiveTerminal(); }}>{t("agentsWorkspace.sessions.terminal")}</Button>}
-              </div>
-            </div>}
-            taskMission={useSessionList && activeProject && activeProject.git !== "folder" ? (
-              <>{leadSession && <TaskMission key={repoKey} repoKey={repoKey} projectId={activeProject.id} projectRoot={sessionProjectRoot}
-                worktrees={changesQuery.data?.git?.worktrees ?? []} runs={runs}
-                sessionTaskId={selectedLocalSession?.taskId} onOpenChanges={onOpenWorktreeChanges}
-                onOpenSession={session => selectConversation(session)}
-                onStart={async (task) => {
-                  const role = task.externalRef
-                    ? effectiveSessions.find((item) => item.id === githubTaskSessionId(task.externalRef!)) ?? leadSession
-                    : leadSession;
-                  const conversation = await handleStartTaskConversation(task, role);
-                  if (!conversation) throw new Error(t("taskEvidence.missingTree"));
-                  if (!conversation.providerSessionId) {
-                    const draftKey = `${repoKey}:session:${conversation.localSessionId}`;
-                    setDraftBySession((prev) => ({ ...prev, [draftKey]: prev[draftKey] || taskGoalPrompt(task) }));
-                  }
-                  switchViewMode("chat");
-                  setComposerFocusTick((tick) => tick + 1);
-                }} />}
-              {selectedLocalSession?.cwd && selectedLocalSession.worktreePath && selectedLocalSession.source !== "history"
-                && selectedLocalSession.engine !== "model_api" && (!selectedLocalSession.taskId || selectedTask) && !remoteAiBlocked && (
-                <TaskReviewHandoff key={selectedLocalSession.localSessionId}
-                  repoKey={repoKey} title={selectedLocalSession.title} path={selectedLocalSession.worktreePath}
-                  task={selectedTask ?? undefined}
-                  sourceSummary={Array.from(localHistoryItems.values()).reverse().find(item => item.role === "assistant")?.text
-                    ?? [...sessionRuns].reverse().find(run => run.responseText)?.responseText ?? ""}
-                  engines={installedTools.filter((engine): engine is "codex" | "claude_code" =>
-                    (engine === "codex" || engine === "claude_code") && engine !== selectedLocalSession.engine)}
-                  onReview={async (task, engine, prompt) => {
-                    if (!selectedLocalSession.taskId) {
-                      await saveLocalAgentSession(sessionProjectRoot, {
-                        ...selectedLocalSession, cwd: selectedLocalSession.cwd!, worktreePath: selectedLocalSession.worktreePath!,
-                        engine: selectedLocalSession.engine, source: selectedLocalSession.source === "codex" ? "codex" : "nodal",
-                        taskId: task.id, updatedAt: Date.now(),
-                      });
-                    }
-                    let reviewer = effectiveSessions.find(role => role.presetKey === "reviewer" && !role.externalRef
-                      && role.runtime?.cliSandbox === "plan_readonly"
-                      && resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool === engine);
-                    if (!reviewer) {
-                      reviewer = createSpecialistAgent({ repoKey, label: `${NATIVE_TOOL_LABELS[engine]} · ${t("taskEvidence.reviewer")}`,
-                        presetKey: "reviewer", nativeTool: engine, runtime: { useWorkspaceDefault: false, cliSandbox: "plan_readonly" } });
-                      await saveAgentRole(reviewer);
-                    }
-                    const conversation = await handleStartTaskConversation(task, reviewer);
-                    if (!conversation) throw new Error(t("taskEvidence.missingTree"));
-                    await executeStreamingTurn({ session: reviewer, conversation, boundTask: task, userMessage: prompt,
-                      forceReadOnlySandbox: true, orchestratorModeOverride: "direct", reviewHandoff: true });
-                  }} />
-              )}</>
-            ) : undefined}
-            width={dockWidth}
+            conversationInspector={useSessionList}
+            taskDetails={selectedTask
+              ? <TaskMission key={selectedTask.id} task={selectedTask} repoKey={repoKey} runs={runs}
+                  worktreeName={sessionGitWorktree?.branch ?? selectedLocalSession?.branch} />
+              : selectedLocalSession?.taskId && !recoveredTask.isPending
+                ? <p role="status" className="agents-task-meta">{t("taskEvidence.missingTask")}</p>
+                : undefined}
+            width={displayedDockWidth}
             activeTab={inspectorTab}
             onActiveTabChange={setInspectorTab}
-            snapshot={snapshot}
-            logicalDbName={logicalDbName}
-            savedViews={savedViews}
-            allTables={allTables}
-            filteredTables={filteredTables}
-            tableFilter={tableFilter}
-            onTableFilterChange={setTableFilter}
+            databaseContext={<AgentDatabaseContext {...databaseContextProps} readOnly={composerDatabaseControls} />}
             sessions={effectiveSessions}
             toolLabels={NATIVE_TOOL_LABELS}
             activePlan={activePlan}
@@ -4896,29 +5563,25 @@ Task: `
             activeVerdict={activeVerdict}
             onOpenMissionReader={setMissionReader}
             onJumpToSession={(roleId) => handleSelectSession(roleId)}
-            dbSelection={dbSelection}
-            onDbSelectionChange={setDbSelection}
-            onToggleViewId={toggleViewId}
-            onToggleTableId={toggleTableId}
-            onToggleOntologyId={toggleOntologyId}
-            ontologyDefinitions={ontologyDefinitions}
-            localContext={localContext}
-            compiledDbCharCount={compiledDbContext.charCount}
-            compiledDbTruncated={compiledDbContext.truncated}
-            dbContextAllowed={dbContextAllowed}
-            dbContextBlockedReason={dbContextBlockedReason}
-            allowDynamicDbTools={allowDynamicDbTools}
-            allowFullSchemaDbMcp={allowFullSchemaDbMcp}
-            dbMcpAllowed={dbMcpAllowed}
-            onAllowDynamicDbToolsChange={setAllowDynamicDbTools}
-            onAllowFullSchemaDbMcpChange={setAllowFullSchemaDbMcp}
             projectName={projectName}
             worktreePath={selectedLocalSession?.worktreePath ?? activeSessionWorktreePath}
-            branchName={sessionGitWorktree?.branch ?? selectedLocalSession?.branch ?? null}
-            targetCommit={sessionGitWorktree?.head ?? (displayedWorktreePath === activeWorktreePath ? targetCommit : null)}
-            changedFiles={displayedWorktreePath === activeWorktreePath ? changesQuery.data?.files ?? [] : []}
+            branchName={sessionBranch}
+            currentHead={sessionWorktreeHead}
+            targetCommit={selectedTask?.interactionMode === "review" ? selectedTask.targetCommit : null}
+            contextWorktreePath={displayedWorktreePath}
+            contextChangesAvailable={sessionChangesAvailable}
+            contextChangesLoading={sessionChangesLoading}
+            contextChangeCount={sessionChangePaths.length}
+            contextChangePaths={changedContextPaths.slice(0, MAX_CHANGED_CONTEXT_PATHS)}
+            contextChangesTruncated={changedContextPaths.length > MAX_CHANGED_CONTEXT_PATHS}
+            changedFiles={inspectingActiveWorktree ? changesQuery.data?.files ?? [] : []}
+            changesScopeAvailable={inspectingActiveWorktree && changesQuery.isSuccess}
+            changesLoading={inspectingActiveWorktree && changesQuery.isLoading}
+            onOpenSessionChanges={sessionChangesPath && onOpenWorktreeChanges
+              ? () => onOpenWorktreeChanges(sessionChangesPath, "local")
+              : undefined}
             includeChangedSummary={includeChangedSummary}
-            onIncludeChangedSummaryChange={setIncludeChangedSummary}
+            onIncludeChangedSummaryChange={viewMode === "terminal" ? setIncludeChangedSummary : undefined}
             artifacts={sessionArtifacts}
             viewMode={viewMode}
             hasMountedContext={Boolean(compiledContextPayload)}
@@ -4930,9 +5593,8 @@ Task: `
             onOpenTableInDatabase={onOpenTableInDatabase}
             onOpenSqlInQuery={onOpenSqlInQuery}
             onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
-            onOpenDatabaseMode={onOpenDatabaseMode}
             onOpenCodeMode={onOpenCodeMode}
-            onRefreshChanges={activeProject ? () => { void changesQuery.refetch(); } : undefined}
+            onRefreshChanges={activeProject && inspectingActiveWorktree ? () => { void changesQuery.refetch(); } : undefined}
             managedWorktrees={worktreeItems}
             worktreeInspectRequest={pendingWorktreeInspect}
             onConsumeWorktreeInspect={onConsumeWorktreeInspect}
@@ -4944,7 +5606,6 @@ Task: `
               if (!effectiveSessions.some((session) => session.id === id)) return;
               setSidebarOpen?.(true);
               setSidebarView("sessions");
-              setRosterQuery("");
               switchViewMode("chat");
               handleSelectSession(id);
             }}
@@ -4968,12 +5629,16 @@ Task: `
               void worktreeBootstrapQuery.refetch();
             }}
             onCleanupManagedWorktree={(wtPath, force) => void handleCleanupManagedWorktree(wtPath, force)}
-            onReviewChangesWithAgent={() => {
-              switchViewMode("chat");
-              insertPromptAndFocus(t("agentsWorkspace.quickPromptText.reviewBranch"));
-            }}
+            onReviewChangesWithAgent={openWorktreeReview}
           />
         </div>
+      )}
+
+      {visible && review?.repoKey === repoKey && (
+        <TaskReviewHandoff path={review.path} worktreeName={review.worktreeName} task={review.task}
+          engines={review.engines} sourceSummary={review.sourceSummary}
+          onReview={(engine, prompt) => runWorktreeReview(review, engine, prompt)}
+          onDismiss={() => setReview(undefined)} />
       )}
 
       {rosterMenu && (

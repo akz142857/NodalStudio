@@ -59,6 +59,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
         text: liveTurn.text,
         thinkingText: liveTurn.thinkingText,
         toolsUsed: liveTurn.toolsUsed,
+        toolActivities: liveTurn.activities,
         startedAtMs: liveTurn.startedAtMs,
       }
     : null;

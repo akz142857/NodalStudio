@@ -1,14 +1,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import { invoke } from "../../platform/desktop-invoke";
-import { computeWorkspaceDiffFingerprint, runAgentCliTurn } from "../../platform/agent-cli-driver";
-import type { CodeReviewPlatform } from "../../platform/code-review";
+import { computeWorkspaceDiffFingerprint, runAgentCliTurn, type AgentCliTurnResult } from "../../platform/agent-cli-driver";
+import type { CodeReviewChange, CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform } from "../../platform/terminal";
-import type { LocalAgentSession, LocalAgentSessionInput } from "../../platform/local-agent-sessions";
+import type { LocalAgentSession, LocalAgentSessionInput, LocalSessionState } from "../../platform/local-agent-sessions";
 import type { AgentRunRecord } from "../code-view/agents/agent-types";
-import { createLeadAgent, createSpecialistAgent, listAgentRoles, resetInMemoryAgentStoreForTests, saveAgentRole, saveAgentTask } from "../code-view/agents/agent-storage";
+import { createLeadAgent, createSpecialistAgent, listAgentRoles, listAgentTasks, resetInMemoryAgentStoreForTests, saveAgentRole, saveAgentTask } from "../code-view/agents/agent-storage";
+import { ActiveTaskProvider } from "../github/ActiveTaskContext";
+import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { AgentsWorkspace } from "./AgentsWorkspace";
 import type { CompareRunRecord } from "./compare/compare-run";
 import { AgentSessionTerminal } from "./AgentSessionTerminal";
@@ -45,12 +48,28 @@ function turn(n: number): CodexPreviewTurn {
   ] };
 }
 
-function project(activeTree = main, savedRoot = main): CodeReviewPlatform {
+function databaseFixture(staticAllowed = true, dynamicAllowed = true) {
+  return {
+    snapshot: {
+      id: "fixture-snapshot", sourceId: "fixture", capturedAt: "2026-01-01T00:00:00Z", fingerprint: "fixture",
+      database: { name: "fixtures", databaseType: "sqlite" as const, version: "3.40.1" },
+      schemas: [{ name: "main", views: [], enums: [], tables: ["orders", "invoices"].map((name) => ({
+        key: { kind: "table" as const, schema: "main", name }, tableKind: "ordinary" as const,
+        columns: [], constraints: [], foreignKeys: [], indexes: [], primaryKey: null, comment: null,
+      })) }],
+    },
+    semantics: { annotations: [], orphanedAnnotations: [], domainGroups: [], savedViews: [], layout: null,
+      logicalRelationships: [], ignoredRelationshipInferences: [] },
+    ontologyDefinitions: [], staticAllowed, dynamicAllowed,
+  };
+}
+
+function project(activeTree = main, savedRoot = main, files: CodeReviewChange[] = []): CodeReviewPlatform {
   const current = { id: "code", savedProjectId: "saved", key: "repo", name: "Project", git: "ready" as const, baseline: "123456" };
   return {
     current: () => Promise.resolve(current),
     choose: () => Promise.resolve(null),
-    changes: vi.fn().mockResolvedValue({ files: [], limited: false, git: {
+    changes: vi.fn().mockResolvedValue({ files, limited: false, git: {
       head: current.baseline, branch: activeTree === main ? "main" : "B",
       worktrees: [main, tree].map(path => ({ path, branch: path === main ? "main" : "B", current: path === activeTree, main: path === main })),
     } }),
@@ -70,25 +89,45 @@ let linkedRuns: AgentRunRecord[];
 let linkedBoards: CompareRunRecord[];
 let turns: CodexPreviewTurn[];
 let readerError: string | null;
+let discoveryError: string | null;
 let discoverable: LocalAgentSession[];
+let nativeArchived: LocalAgentSession[];
 let bookmarks: Map<string, string>;
+let createdSessions: number;
+let sessionStates: Map<string, LocalSessionState>;
 
 function transport() {
   vi.mocked(invoke).mockImplementation(async (command, rawArgs) => {
     await Promise.resolve(); // The transport always replies on a later microtask.
     const args = rawArgs as Record<string, unknown> | undefined;
     switch (command) {
-      case "discover_codex_sessions":
-        return { nextCursor: null, sessions: discoverable.map(s => ({ ...s, updatedAt: new Date(s.updatedAt).toISOString() })) };
+      case "discover_codex_sessions": {
+        if (discoveryError) throw new Error(discoveryError);
+        const sessions = args?.archived ? nativeArchived : discoverable;
+        for (const discovered of sessions) {
+          const existing = rows.find(row => row.providerSessionId === discovered.providerSessionId);
+          if (!existing) rows.push(discovered);
+          const id = existing?.localSessionId ?? discovered.localSessionId;
+          if (sessionStates.get(id) !== "deleted") sessionStates.set(id, args?.archived ? "archived" : "active");
+        }
+        return { nextCursor: null, sessions: sessions.map(s => ({ ...s, updatedAt: new Date(s.updatedAt).toISOString() })) };
+      }
       case "list_local_agent_sessions": {
         const filter = args?.worktreePath;
-        const scope = args?.filter as { compareRunId?: string; roleId?: string; taskId?: string } | undefined;
+        const scope = args?.filter as { compareRunId?: string; roleId?: string; taskId?: string; archived?: boolean } | undefined;
         const offset = Number(args?.offset ?? 0);
-        return rows.filter(s => (!filter || s.worktreePath === filter) && (!scope?.compareRunId || s.compareRunId === scope.compareRunId)
+        const state = scope?.archived ? "archived" : "active";
+        return rows.filter(s => (sessionStates.get(s.localSessionId) ?? "active") === state
+          && (!filter || s.worktreePath === filter) && (!scope?.compareRunId || s.compareRunId === scope.compareRunId)
           && (!scope?.roleId || s.roleId === scope.roleId) && (!scope?.taskId || s.taskId === scope.taskId)).slice(offset, offset + 50);
       }
+      case "set_local_agent_session_state":
+        sessionStates.set(String(args?.localSessionId), args?.sessionState as LocalSessionState);
+        return;
       case "list_local_session_run_links": return { ...links };
       case "list_local_session_runs": return linkedRuns.filter(run => links[run.id] === args?.localSessionId).map(run => JSON.stringify(run));
+      case "find_task_local_session":
+        return rows.find(row => row.taskId === args?.taskId && row.roleId === args?.roleId && row.worktreePath === args?.worktreePath) ?? null;
       case "get_legacy_session_engines": return [];
       case "list_linked_comparisons": return linkedBoards.map(board => JSON.stringify(board));
       case "read_local_session_cursor": return bookmarks.get(String(args?.localSessionId)) ?? null;
@@ -107,16 +146,19 @@ function transport() {
       case "save_local_agent_sessions": {
         const inputs = args?.inputs as LocalAgentSessionInput[];
         return inputs.map(input => {
-          const prior = rows.find(s => s.providerSessionId === input.providerSessionId);
+          const prior = rows.find(s => input.localSessionId ? s.localSessionId === input.localSessionId
+            : Boolean(input.providerSessionId) && s.providerSessionId === input.providerSessionId);
           const seed = input.providerSessionId === unviewed.providerSessionId ? unviewed : summary;
           const saved: LocalAgentSession = { ...seed, ...prior, ...input,
-            profile: input.profile ?? seed.profile, localSessionId: prior?.localSessionId ?? seed.localSessionId };
+            profile: input.profile ?? seed.profile, providerSessionId: input.providerSessionId ?? prior?.providerSessionId ?? null,
+            localSessionId: prior?.localSessionId ?? input.localSessionId ?? (input.providerSessionId ? seed.localSessionId : `created-${++createdSessions}`) };
           rows = [...rows.filter(s => s.localSessionId !== saved.localSessionId), saved];
           if (input.runId) links[input.runId] = saved.localSessionId;
           return saved;
         });
       }
       case "validate_local_session_execution": return rows.find(s => s.localSessionId === args?.localSessionId);
+      case "cancel_agent_cli_turn": return true;
       case "validate_codex_session_execution":
       case "snapshot_legacy_agent_sessions":
       case "claim_legacy_agent_sessions":
@@ -146,12 +188,16 @@ describe("project-native Codex conversations", () => {
     vi.clearAllMocks();
     rows = [];
     discoverable = [summary, unviewed];
+    nativeArchived = [];
     links = {};
     linkedRuns = [];
     linkedBoards = [];
     bookmarks = new Map();
+    createdSessions = 0;
+    sessionStates = new Map();
     turns = [turn(1)];
     readerError = null;
+    discoveryError = null;
     transport();
     vi.mocked(runAgentCliTurn).mockImplementation(async input => {
       await Promise.resolve();
@@ -160,20 +206,204 @@ describe("project-native Codex conversations", () => {
     });
   });
 
+  it("places New conversation first and routes archive, restore and delete through the desktop", async () => {
+    discoverable = [];
+    const updatedAt = Date.now() - (2 * 24 * 60 + 10) * 60_000;
+    rows = [{ ...summary, roleId: "lead", source: "nodal", updatedAt }];
+    render(workspace(project(tree), client()));
+    const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
+    fireEvent.click(await within(roster).findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    const create = await within(roster).findByRole("button", { name: "New conversation" });
+    const entry = await within(roster).findByRole("tab", { name: "Migration conversation" });
+    expect(create.compareDocumentPosition(entry) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(entry).getByText("2d")).toHaveAttribute("datetime", new Date(updatedAt).toISOString());
+    expect(within(entry).queryByText("Codex")).not.toBeInTheDocument();
+    fireEvent.contextMenu(entry);
+    const menu = screen.getByRole("menu");
+    expect(within(menu).getAllByRole("menuitem").map(item => item.textContent?.trim())).toEqual(["Archive", "Delete conversation"]);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Archive" }));
+    await waitFor(() => expect(within(roster).queryByRole("tab", { name: /Migration conversation/ })).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Archived conversations" }));
+    const archived = await screen.findByRole("button", { name: "Migration conversation" });
+    expect(within(archived).getByText("Codex")).toBeVisible();
+    expect(within(archived).getByText("2d")).toHaveAttribute("datetime", new Date(updatedAt).toISOString());
+    fireEvent.click(archived);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Unarchive" }));
+    const restored = await within(roster).findByRole("tab", { name: /Migration conversation/ });
+    fireEvent.keyDown(restored, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete conversation" }));
+    const confirmation = screen.getByRole("dialog", { name: "Delete conversation" });
+    expect(within(confirmation).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    expect(sessionStates.get(summary.localSessionId)).toBe("active");
+    fireEvent.contextMenu(restored);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete conversation" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(within(roster).queryByRole("tab", { name: /Migration conversation/ })).not.toBeInTheDocument());
+    expect(sessionStates.get(summary.localSessionId)).toBe("deleted");
+    expect(rows[0]?.providerSessionId).toBe(summary.providerSessionId);
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("reflects native Codex archiving and restoring in the project lists after a refresh", async () => {
+    const session = { ...summary, roleId: "lead" };
+    discoverable = [session];
+    render(workspace(project(tree), client()));
+    const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
+    fireEvent.click(await within(roster).findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    expect(await within(roster).findByRole("tab", { name: /Migration conversation/ })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Archived conversations" }));
+
+    discoverable = [];
+    nativeArchived = [session];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh conversations" }));
+    expect(await screen.findByRole("button", { name: /Migration conversation/ })).toBeVisible();
+    expect(within(roster).queryByRole("tab", { name: /Migration conversation/ })).not.toBeInTheDocument();
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh conversations" })).toBeEnabled());
+    nativeArchived = [];
+    discoverable = [session];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh conversations" }));
+    expect(await within(roster).findByRole("tab", { name: /Migration conversation/ })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Migration conversation/ })).not.toBeInTheDocument();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("puts refresh beside Add Agent and localizes existing blank titles in the archive", async () => {
+    discoverable = [];
+    const blank = { ...summary, engine: "antigravity" as const, source: "nodal" as const, providerSessionId: null, title: "新建会话" };
+    rows = [blank];
+    sessionStates.set(blank.localSessionId, "archived");
+    render(workspace(project(tree), client()));
+    const refresh = await screen.findByRole("button", { name: "Refresh conversations" });
+    expect(refresh.closest(".code-review-header-actions")).toContainElement(screen.getByRole("button", { name: "Add Agent" }));
+    expect(screen.queryByRole("button", { name: /Search agents/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Archived conversations" }));
+    const result = await screen.findByText("Untitled conversation");
+    expect(result.closest("button")).toHaveTextContent("AGY");
+  });
+
+  it("starts a read-only review after confirming criteria in an ordinary conversation", async () => {
+    discoverable = [];
+    const installed = await detectNativeAgentTools();
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([...installed, {
+      ...installed[0], id: "claude_code", displayName: "Claude Code", binaryName: "claude",
+    }]);
+    const code = project(tree, main, [{
+      path: "ledger.sql", kind: "modified", previousPath: null, staged: false, indexOnly: false, evidence: null,
+    }]);
+    render(<ActiveTaskProvider repoKey="repo">{workspace(code, client())}</ActiveTaskProvider>);
+    const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
+    fireEvent.click(await within(roster).findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await within(roster).findByRole("button", { name: "New conversation" }));
+    fireEvent.change(await screen.findByPlaceholderText(/Message Codex/), { target: { value: "Unsent follow-up" } });
+    expect(screen.queryByRole("button", { name: "Convert to task" })).not.toBeInTheDocument();
+
+    const review = await screen.findByRole("button", { name: "AI Review" });
+    fireEvent.click(review);
+    let dialog = screen.getByRole("dialog", { name: "Start read-only review" });
+    expect(within(dialog).getByText("Worktree · B")).toBeVisible();
+    expect(within(dialog).getByLabelText("Reviewer")).toHaveValue("codex");
+    const criteriaName = "Acceptance criteria for this review";
+    const submitName = "Send for read-only review";
+    expect(within(dialog).getByLabelText(criteriaName)).toHaveValue("");
+    expect(within(dialog).getByRole("button", { name: submitName })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Unsent follow-up");
+
+    fireEvent.click(review);
+    dialog = screen.getByRole("dialog", { name: "Start read-only review" });
+    fireEvent.change(within(dialog).getByLabelText(criteriaName), { target: { value: "Check the schema diff" } });
+    const submit = within(dialog).getByRole("button", { name: submitName });
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const firstReview = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(firstReview).toMatchObject({
+      tool: "codex", worktreePath: tree, cliSandbox: "plan_readonly", orchestration: null,
+    });
+    expect(firstReview.prompt).toContain("Acceptance criteria:\nCheck the schema diff");
+    expect(firstReview.prompt).not.toContain("Unsent follow-up");
+    expect(await within(roster).findByRole("tab", { name: /Read-only review/ })).toBeVisible();
+    expect(await listAgentTasks("repo")).toHaveLength(0);
+    expect(rows.every(row => !row.taskId)).toBe(true);
+    fireEvent.click(await within(roster).findByRole("tab", { name: /Unsent follow-up/ }));
+    expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Unsent follow-up");
+  });
+
+  it("keeps an Antigravity draft when the selected sandbox requires enforced read-only mode", async () => {
+    const installed = await detectNativeAgentTools();
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([...installed, {
+      ...installed[0], id: "antigravity", displayName: "Google Antigravity", binaryName: "agy",
+    }]);
+    await saveAgentRole({ ...createLeadAgent("repo", "Project lead", "Check the project", "antigravity"),
+      runtime: { cliSandbox: "plan_readonly" } });
+    discoverable = [];
+    render(workspace(project(tree), client()));
+    const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
+    fireEvent.click(await within(roster).findByRole("button", { name: /Project lead.*AGY/ }));
+    fireEvent.click(await within(roster).findByRole("button", { name: "New conversation" }));
+    const editor = await screen.findByPlaceholderText(/Message Google Antigravity/);
+    fireEvent.change(editor, { target: { value: "Check without editing" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText(/Google Antigravity can’t enforce read-only mode here/)).toBeVisible();
+    expect(editor).toHaveValue("Check without editing");
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("routes an Antigravity lead in Auto to Direct without changing its workspace sandbox", async () => {
+    const installed = await detectNativeAgentTools();
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([...installed, {
+      ...installed[0], id: "antigravity", displayName: "Google Antigravity", binaryName: "agy",
+    }]);
+    await saveAgentRole({ ...createLeadAgent("repo", "Project lead", "Check the project", "antigravity"),
+      runtime: { cliSandbox: "workspace_write" } });
+    discoverable = [];
+    render(workspace(project(tree), client()));
+    const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
+    fireEvent.click(await within(roster).findByRole("button", { name: /Project lead.*AGY/ }));
+    fireEvent.click(await within(roster).findByRole("button", { name: "New conversation" }));
+    const mode = await screen.findByRole("button", { name: "Lead Agent operating mode: Direct" });
+    fireEvent.click(mode);
+    expect(screen.getByRole("menuitemradio", { name: /^Orchestrate/ })).toBeDisabled();
+    fireEvent.keyDown(mode, { key: "Escape" });
+    const editor = await screen.findByPlaceholderText(/Message Google Antigravity/);
+    fireEvent.change(editor, { target: { value: "Reply with a short greeting" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({
+      tool: "antigravity", cliSandbox: "workspace_write", orchestration: null,
+    })));
+  });
+
+  it("shows a clean worktree without diff actions", async () => {
+    render(workspace(project(tree), client(), vi.fn()));
+    expect(await screen.findByText("No uncommitted changes in the active worktree.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Code View|View changes in Code|Review in Code|AI Review/ })).not.toBeInTheDocument();
+  });
+
   it("discovers another worktree, previews, resumes in the original subdirectory and opens the right diff", async () => {
+    const updatedAt = Date.now() - (3 * 60 + 10) * 60_000;
+    discoverable = [{ ...summary, updatedAt }, unviewed];
     const open = vi.fn();
     render(workspace(project(), client(), open));
     await screen.findByRole("combobox", { name: "Worktree scope" });
     await waitFor(() => expect(rows).toHaveLength(2));
     expect(screen.queryByRole("tab", { name: /Migration conversation/ })).toBeNull();
     changeScope();
-    fireEvent.click(await screen.findByRole("button", { name: "Other project conversations" }));
-    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
+    const ungrouped = await screen.findByRole("tab", { name: "Migration conversation" });
+    expect(within(ungrouped).getByText("Codex")).toBeVisible();
+    expect(within(ungrouped).getByText("3h")).toHaveAttribute("datetime", new Date(updatedAt).toISOString());
+    fireEvent.click(ungrouped);
     expect(await screen.findByText("Read-only preview")).toBeVisible();
     expect(await screen.findByText("Answer 1")).toBeVisible();
-    expect(screen.getByPlaceholderText(/Message Codex/)).not.toBeVisible();
+    expect(screen.queryByPlaceholderText(/Message Codex/)).not.toBeInTheDocument();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "View changes in Code" }));
+    expect(screen.queryByText("No uncommitted changes in the active worktree.")).not.toBeInTheDocument();
+    expect(screen.getByText("Changes are unavailable for this worktree.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Open Code View" }));
     expect(open).toHaveBeenCalledWith(tree, "local");
     fireEvent.click(screen.getByRole("button", { name: "Continue this conversation" }));
     const editor = await screen.findByPlaceholderText(/Message Codex/);
@@ -218,13 +448,22 @@ describe("project-native Codex conversations", () => {
     discoverable = [];
     render(workspace(project(tree), client()));
     const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
-    const lead = await within(roster).findByRole("button", { name: /Project lead.*Plan and delegate.*lead-model/ });
-    const worker = await within(roster).findByRole("button", { name: /Schema reviewer.*Check migration safety.*review-model/ });
-    expect(within(roster).getAllByRole("button")[0]).toBe(lead);
-    expect(lead).toHaveAttribute("aria-expanded", "false");
+    const lead = await within(roster).findByRole("button", { name: /Project lead.*lead-model/, description: "Plan and delegate" });
+    const worker = await within(roster).findByRole("button", { name: /Schema reviewer.*review-model/, description: "Check migration safety" });
+    const leadDisclosure = within(roster).getByRole("button", { name: "Expand conversations for Project lead" });
+    expect(within(roster).getAllByRole("button")[0]).toBe(leadDisclosure);
+    expect(leadDisclosure).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("tab", { name: /Migration conversation/ })).toBeNull();
     fireEvent.click(lead);
     fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    expect(screen.queryByRole("tab", { name: /Unviewed conversation/ })).toBeNull();
+    const editor = await screen.findByPlaceholderText(/Message Codex/);
+    fireEvent.change(editor, { target: { value: "Lead draft" } });
+    fireEvent.click(within(roster).getByRole("button", { name: "Expand conversations for Schema reviewer" }));
+    expect(await screen.findByRole("tab", { name: /Unviewed conversation/ })).toBeVisible();
+    expect(screen.getByRole("tab", { name: /Migration conversation/ })).toHaveAttribute("aria-selected", "true");
+    expect(editor).toHaveValue("Lead draft");
+    fireEvent.click(within(roster).getByRole("button", { name: "Collapse conversations for Schema reviewer" }));
     expect(screen.queryByRole("tab", { name: /Unviewed conversation/ })).toBeNull();
     const send = async (placeholder: RegExp, message: string) => {
       fireEvent.change(await screen.findByPlaceholderText(placeholder), { target: { value: message } });
@@ -279,7 +518,7 @@ describe("project-native Codex conversations", () => {
     expect(invoke).toHaveBeenCalledWith("list_local_agent_sessions", {
       projectRoot: main, worktreePath: tree, offset: 0, filter: { roleId: "lead" },
     });
-    fireEvent.click(role);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse conversations for Taoist Brows" }));
     expect(screen.queryByRole("tab", { name: /Migration conversation/ })).toBeNull();
   });
 
@@ -291,6 +530,10 @@ describe("project-native Codex conversations", () => {
     const first = await screen.findByRole("tab", { name: /Migration conversation/ });
     const second = await screen.findByRole("tab", { name: /Unviewed conversation/ });
     fireEvent.click(first);
+    first.focus();
+    fireEvent.keyDown(first, { key: "End" });
+    expect(second).toHaveFocus();
+    expect(first).toHaveAttribute("aria-selected", "true");
     const input = () => screen.getByPlaceholderText(/Message Codex/);
     fireEvent.change(input(), { target: { value: "Draft for A" } });
     fireEvent.click(second);
@@ -307,18 +550,454 @@ describe("project-native Codex conversations", () => {
     }
   });
 
+  it("keeps database selections separate and sends the previewed scope with the macOS composer shortcut", async () => {
+    rows = [summary, unviewed].map((session) => ({ ...session, source: "nodal", roleId: "lead" }));
+    discoverable = [];
+    const loadDatabaseContext = vi.fn(() => Promise.resolve(databaseFixture()));
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const paths = ["migrations/002.sql", ...Array.from({ length: 40 }, (_, index) => `notes/changed-${index + 1}.md`)];
+      render(<QueryClientProvider client={client()}>
+        <AgentsWorkspace nativeSessionsEnabled codeReview={project(tree, main, paths.map(path => ({
+          path, kind: "modified", previousPath: null, staged: false, indexOnly: false, evidence: null,
+        })))}
+          databaseChoices={[{ label: "Fixture database", value: "fixture" }]} loadDatabaseContext={loadDatabaseContext} />
+      </QueryClientProvider>);
+      fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+      const first = await screen.findByRole("tab", { name: /Migration conversation/ });
+      const second = await screen.findByRole("tab", { name: /Unviewed conversation/ });
+      const scope = within(screen.getByRole("group", { name: "Message context" }));
+      function openPicker(name: string | RegExp) {
+        fireEvent.click(scope.getByRole("button", { name }));
+        return within(screen.getByRole("dialog", { name: "Database Context" }));
+      }
+      function chooseSource() {
+        const picker = openPicker("Choose Database…").getByRole("combobox", { name: "Database source" });
+        fireEvent.click(picker);
+        fireEvent.keyDown(picker, { key: "Enter" });
+      }
+      const closePicker = () => fireEvent.keyDown(screen.getByRole("dialog", { name: "Database Context" }), { key: "Escape" });
+      const attachDatabase = () => screen.getByRole("switch", { name: "Use database context" });
+      const attachChanges = () => scope.getByRole("button", { name: "Changed paths (41)" });
+      fireEvent.click(first);
+      expect(scope.queryByRole("checkbox")).not.toBeInTheDocument();
+      expect(attachChanges()).toHaveAttribute("aria-pressed", "true");
+      expect(attachChanges()).toHaveTextContent("First 40 attached");
+      chooseSource();
+      const orders = await screen.findByRole("checkbox", { name: "main.orders" });
+      expect(attachDatabase()).toBeDisabled();
+      fireEvent.click(orders);
+      expect(attachDatabase()).toBeChecked();
+      fireEvent.click(within(screen.getByRole("dialog", { name: "Database Context" })).getByRole("button", { name: "Preview Context" }));
+      const preview = screen.getByText(/### Database: fixtures/);
+      expect(preview).toBeVisible();
+      expect(preview).toHaveTextContent("main.orders");
+      expect(preview).not.toHaveTextContent("main.invoices");
+      closePicker();
+      const attached = scope.getByRole("button", { name: /fixtures.*Schema lookup off.*Structure attached to message/ });
+      expect(attached).toHaveAttribute("data-included", "true");
+      expect(attached).toHaveFocus();
+
+      fireEvent.click(second);
+      chooseSource();
+      expect(await screen.findByRole("checkbox", { name: "main.orders" })).not.toBeChecked();
+      fireEvent.click(screen.getByRole("checkbox", { name: "main.invoices" }));
+      closePicker();
+      fireEvent.click(first);
+      const picker = openPicker(/fixtures/);
+      expect(picker.getByRole("checkbox", { name: "main.orders" })).toBeChecked();
+      expect(picker.getByRole("checkbox", { name: "main.invoices" })).not.toBeChecked();
+      expect(attachDatabase()).toHaveFocus();
+      fireEvent.click(attachDatabase());
+      expect(attachDatabase()).not.toBeChecked();
+      closePicker();
+      expect(scope.getByRole("button", { name: /fixtures.*Paused/ })).toHaveAttribute("data-included", "false");
+      fireEvent.click(attachChanges());
+      expect(attachChanges()).toHaveAttribute("aria-pressed", "false");
+      expect(attachChanges()).toHaveTextContent("Not attached");
+      const input = screen.getByRole("textbox", { name: "Message" });
+      fireEvent.change(input, { target: { value: "Inspect the orders schema" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.keyDown(input, { key: "Enter", metaKey: true, isComposing: true });
+      fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: true });
+      expect(runAgentCliTurn).not.toHaveBeenCalled();
+      fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+      const disabledRequest = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+      expect(disabledRequest.attachedDatabaseSourceId).toBeNull();
+      expect(disabledRequest.prompt).not.toContain("main.orders");
+      expect(disabledRequest.prompt).not.toContain("migrations/002.sql");
+      openPicker(/fixtures.*Paused/);
+      fireEvent.click(attachDatabase());
+      closePicker();
+      fireEvent.click(attachChanges());
+      fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "Inspect the same scope again" } });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
+      const request = vi.mocked(runAgentCliTurn).mock.calls[1][0];
+      expect(request.attachedDatabaseSourceId).toBe("fixture");
+      expect(request.prompt).toContain("main.orders");
+      expect(request.prompt).not.toContain("main.invoices");
+      expect(request.prompt).toContain("`migrations/002.sql`");
+      expect(request.prompt).toContain("`notes/changed-39.md`");
+      expect(request.prompt).not.toContain("`notes/changed-40.md`");
+
+      const modePicker = openPicker(/fixtures/);
+      fireEvent.click(modePicker.getByRole("switch", { name: "Attach structure to message" }));
+      expect(modePicker.queryByRole("checkbox", { name: "main.orders" })).not.toBeInTheDocument();
+      fireEvent.click(modePicker.getByRole("switch", { name: "Let the agent look up structure" }));
+      expect(modePicker.getByRole("radio", { name: "Selected objects" })).toBeChecked();
+      expect(modePicker.getByRole("checkbox", { name: "main.orders" })).toBeChecked();
+      expect(scope.getByRole("button", { name: /Schema lookup on selected tables \(1\).*Structure not attached/ })).toBeVisible();
+      fireEvent.click(modePicker.getByRole("switch", { name: "Attach structure to message" }));
+      expect(scope.getByRole("button", { name: /Schema lookup on selected tables \(1\).*Structure attached to message/ })).toBeVisible();
+      fireEvent.click(modePicker.getByRole("switch", { name: "Attach structure to message" }));
+      fireEvent.click(modePicker.getByRole("radio", { name: "This database" }));
+      expect(modePicker.queryByRole("checkbox", { name: "main.orders" })).not.toBeInTheDocument();
+      expect(scope.getByRole("button", { name: /Database-wide schema lookup.*Structure not attached/ })).toBeVisible();
+      closePicker();
+      fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "Find a matching table" } });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(3));
+      const lookup = vi.mocked(runAgentCliTurn).mock.calls[2][0];
+      expect(lookup).toMatchObject({
+        attachedDatabaseSourceId: "fixture", hasStaticDbContext: false,
+        allowDynamicDbTools: true, allowFullSchemaDbMcp: true, selectedDbTableKeys: [],
+      });
+      expect(lookup.prompt).not.toContain("main.orders");
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("edits and removes queued messages and delivers them in order against the original checkout after switching projects", async () => {
+    discoverable = [];
+    rows = [summary, unviewed].map((session) => ({ ...session, source: "nodal", roleId: "lead" }));
+    const finish: ((exitCode: number) => void)[] = [];
+    vi.mocked(runAgentCliTurn).mockImplementation(input => new Promise<AgentCliTurnResult>(resolve => {
+      finish.push(exitCode => resolve({
+        requestId: input.requestId, providerSessionId: input.providerSessionId ?? null,
+        content: "Response", exitCode, completedAt: new Date().toISOString(),
+      }));
+    }));
+    vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-after", fingerprint: "b-after-diff", dirtyFiles: ["fresh.ts"] });
+    const queryClient = client();
+    const code = project(tree);
+    const loadDatabaseContext = vi.fn(() => Promise.resolve(databaseFixture()));
+    render(<QueryClientProvider client={queryClient}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={code} databaseChoices={[{ value: "fixture", label: "Fixture database" }]}
+        loadDatabaseContext={loadDatabaseContext} />
+    </QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose Database…" }));
+    const source = screen.getByRole("combobox", { name: "Database source" });
+    fireEvent.click(source);
+    fireEvent.keyDown(source, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("checkbox", { name: "main.orders" }));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Database Context" }), { key: "Escape" });
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "First turn" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(finish).toHaveLength(1));
+    for (const value of ["Edit this", "Remove this", "Run after edited"]) {
+      fireEvent.change(input, { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    }
+    expect(input).toHaveValue("");
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    fireEvent.contextMenu(within(queue).getByText("Remove this"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
+    fireEvent.click(within(queue).getByRole("button", { name: /More actions for Edit this/ }));
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Enter" });
+    const editor = within(queue).getByRole("textbox", { name: "Edit queued message" });
+    fireEvent.change(editor, { target: { value: "Edited first follow-up" } });
+    await act(() => { finish[0](0); return Promise.resolve(); });
+    expect(finish).toHaveLength(1);
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(finish).toHaveLength(2));
+
+    await act(async () => {
+      queryClient.setQueryData(codeReviewKeys.current, { ...await code.current(), id: "different", key: "different", name: "Other Project" });
+    });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
+    await act(() => { finish[1](0); return Promise.resolve(); });
+    await waitFor(() => expect(finish).toHaveLength(3));
+    const [edited, last] = vi.mocked(runAgentCliTurn).mock.calls.slice(1).map(([request]) => request);
+    expect(edited.prompt).toContain("Edited first follow-up");
+    expect(last.prompt).toContain("Run after edited");
+    for (const request of [edited, last]) {
+      expect(request).toMatchObject({ localSessionId: "local-A", providerSessionId: "native-A", worktreePath: cwd,
+        attachedDatabaseSourceId: "fixture", hasStaticDbContext: true });
+      expect(request.prompt).toContain("`fresh.ts`");
+      expect(request.prompt).toContain("main.orders");
+      expect(request.prompt).not.toContain("main.invoices");
+      expect(request.prompt).not.toContain("Remove this");
+    }
+    await act(() => { finish[2](0); return Promise.resolve(); });
+    await waitFor(() => expect(vi.mocked(runAgentCliTurn)).toHaveBeenCalledTimes(3));
+  });
+
+  it("keeps queued messages paused after a stop and a failed send until explicitly resumed", async () => {
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead" }];
+    vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] });
+    const complete: ((exitCode: number) => void)[] = [];
+    const stop: (() => void)[] = [];
+    vi.mocked(runAgentCliTurn).mockImplementation(input => new Promise<AgentCliTurnResult>((resolve, reject) => {
+      stop.push(() => reject(new Error("cancelled::Stopped")));
+      complete.push(exitCode => resolve({ requestId: input.requestId, providerSessionId: null, content: "Response", exitCode, completedAt: new Date().toISOString() }));
+    }));
+    render(workspace(project(tree), client()));
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "Running first" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(complete).toHaveLength(1));
+    fireEvent.change(input, { target: { value: "Follow-up to retain" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await act(() => { stop[0](); return Promise.resolve(); });
+    expect(within(queue).getByText("Paused after the run was stopped.")).toBeVisible();
+    expect(complete).toHaveLength(1);
+    fireEvent.click(within(queue).getByRole("button", { name: "Resume Sending" }));
+    await waitFor(() => expect(complete).toHaveLength(2));
+    expect(within(queue).getByText(/Sending…/)).toBeVisible();
+    await act(() => { complete[1](1); return Promise.resolve(); });
+    expect(within(queue).getByText("Paused after the last run failed.")).toBeVisible();
+    expect(within(queue).getByText("Follow-up to retain")).toBeVisible();
+    expect(complete).toHaveLength(2);
+    fireEvent.click(within(queue).getByRole("button", { name: "Resume Sending" }));
+    await waitFor(() => expect(complete).toHaveLength(3));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[2][0].prompt).toContain("Follow-up to retain");
+    await act(() => { complete[2](0); return Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
+  });
+
+  it("pauses a queued database attachment after authorization is revoked and sends after the reference is removed", async () => {
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead" }];
+    let allowed = true;
+    const loadDatabaseContext = vi.fn(() => Promise.resolve(databaseFixture(allowed, allowed)));
+    let finishFirst: (() => void) | undefined;
+    const successfulTurn = (requestId: string): AgentCliTurnResult => ({ requestId, providerSessionId: null, content: "Done", exitCode: 0, completedAt: new Date().toISOString() });
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(input => new Promise(resolve => {
+      finishFirst = () => resolve(successfulTurn(input.requestId));
+    })).mockImplementation(input => Promise.resolve(successfulTurn(input.requestId)));
+    render(<QueryClientProvider client={client()}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={project(tree)} databaseChoices={[{ value: "fixture", label: "Fixture database" }]}
+        loadDatabaseContext={loadDatabaseContext} />
+    </QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose Database…" }));
+    const source = screen.getByRole("combobox", { name: "Database source" });
+    fireEvent.click(source);
+    fireEvent.keyDown(source, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("checkbox", { name: "main.orders" }));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Database Context" }), { key: "Escape" });
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(finishFirst).toBeDefined());
+    fireEvent.change(input, { target: { value: "Follow-up with a database reference" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    allowed = false;
+    await act(() => { finishFirst?.(); return Promise.resolve(); });
+    expect(await screen.findByText(/The database scope or access changed/)).toBeVisible();
+    expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /More actions for Follow-up/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit…" }));
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    fireEvent.click(within(queue).getByRole("button", { name: "Remove fixtures" }));
+    fireEvent.click(within(queue).getByRole("button", { name: "Save" }));
+    fireEvent.click(within(queue).getByRole("button", { name: "Resume Sending" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[1][0]).toMatchObject({ attachedDatabaseSourceId: null, hasStaticDbContext: false });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
+  });
+
+  it("keeps a queued review paused until the original commit is checked out again", async () => {
+    discoverable = [];
+    const date = new Date().toISOString();
+    await saveAgentTask({
+      id: "pinned-review", repoKey: "repo", title: "Review", goal: "Verify the change", acceptanceCriteria: "Check the pinned checkout",
+      interactionMode: "review", stage: "review", revision: 1, deviceWorktreePath: tree, baseCommit: "b-base", targetCommit: "b-base",
+      isWorktreeSnapshot: false, diffFingerprint: "b-tree", contextPaths: [], createdAt: date, updatedAt: date,
+    });
+    rows = [{ ...summary, source: "nodal", roleId: "lead", taskId: "pinned-review" }];
+    let headCommit = "b-base";
+    vi.mocked(computeWorkspaceDiffFingerprint).mockImplementation(() => Promise.resolve({ headCommit, fingerprint: headCommit, dirtyFiles: [] }));
+    let finishFirst: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(input => new Promise(resolve => {
+      finishFirst = () => resolve({ requestId: input.requestId, providerSessionId: null, content: "Done", exitCode: 0, completedAt: date });
+    }));
+    render(workspace(project(tree), client()));
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "Start a pinned review" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(finishFirst).toBeDefined());
+    fireEvent.change(input, { target: { value: "Review the same commit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    headCommit = "b-different";
+    await act(() => { finishFirst?.(); return Promise.resolve(); });
+    expect(await screen.findByText(/no longer matches the review’s pinned commit/)).toBeVisible();
+    expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
+    headCommit = "b-base";
+    fireEvent.click(screen.getByRole("button", { name: "Resume Sending" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[1][0]).toMatchObject({ cliSandbox: "plan_readonly", worktreePath: cwd });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
+  });
+
+  it("opens Context from the insertion point and gives IME, Escape, Tab and modified Return their own behavior", async () => {
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead" }];
+    const code = project(tree);
+    function OpenableWorkspace() {
+      const [open, setOpen] = useState(false);
+      return <AgentsWorkspace nativeSessionsEnabled codeReview={code} contextDockOpen={open} setContextDockOpen={setOpen} />;
+    }
+    render(<QueryClientProvider client={client()}><OpenableWorkspace /></QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    act(() => editor.focus());
+    const text = "review /context now";
+    const offset = text.indexOf(" now");
+    function typeCommand() {
+      fireEvent.change(editor, { target: { value: text } });
+      editor.setSelectionRange(0, 0);
+      fireEvent.select(editor);
+      editor.setSelectionRange(offset, offset);
+      fireEvent.select(editor);
+    }
+    fireEvent.compositionStart(editor);
+    typeCommand();
+    fireEvent.keyDown(editor, { key: "Return", keyCode: 229 });
+    fireEvent.keyDown(editor, { key: "Escape", isComposing: true });
+    expect(screen.queryByRole("listbox", { name: "Composer actions" })).not.toBeInTheDocument();
+    fireEvent.compositionEnd(editor);
+    expect(screen.getByRole("option", { name: /\/context/ })).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(editor, { key: "Enter", repeat: true });
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    expect(screen.queryByRole("tab", { name: "Context" })).not.toBeInTheDocument();
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(editor).toHaveValue(text);
+    expect(editor.selectionStart).toBe(offset);
+    expect(screen.queryByRole("listbox", { name: "Composer actions" })).not.toBeInTheDocument();
+
+    fireEvent.change(editor, { target: { value: "" } });
+    typeCommand();
+    fireEvent.keyDown(editor, { key: "Tab" });
+    expect(editor).toHaveValue(text);
+    expect(screen.queryByRole("listbox", { name: "Composer actions" })).not.toBeInTheDocument();
+
+    fireEvent.change(editor, { target: { value: "" } });
+    typeCommand();
+    expect(screen.getByRole("option", { name: /\/context/ })).toBeVisible();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(editor).toHaveValue("review now");
+    expect(screen.getByRole("tab", { name: "Context" })).toHaveFocus();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("queues explicit table, view, file and agent references and revalidates files before delivering", async () => {
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead" }];
+    await saveAgentRole(createSpecialistAgent({ repoKey: "repo", label: "Review Agent", nativeTool: "codex" }));
+    const fixture = databaseFixture(false, true);
+    const view = { key: { kind: "view" as const, schema: "main", name: "open_orders" }, definition: "SELECT 'contains-no-attachment'", materialized: false, comment: null };
+    const loadDatabaseContext = vi.fn(() => Promise.resolve({ ...fixture, snapshot: { ...fixture.snapshot,
+      schemas: fixture.snapshot.schemas.map(schema => ({ ...schema, views: [view] })) } }));
+    const files = ["src/orders.ts", "src/obsolete.ts"];
+    let missing = false;
+    const agentReferencePaths = vi.fn((_: string, referenced?: readonly string[]) => Promise.resolve({
+      paths: referenced?.filter(path => !missing || path !== "src/obsolete.ts") ?? files, limited: false,
+    }));
+    const code = { ...project(tree), agentReferencePaths };
+    let finishFirst: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(input => new Promise(resolve => {
+      finishFirst = () => resolve({ requestId: input.requestId, providerSessionId: null, content: "Done", exitCode: 0, completedAt: new Date().toISOString() });
+    }));
+    render(<QueryClientProvider client={client()}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={code} databaseChoices={[{ value: "fixture", label: "Fixture database" }]}
+        loadDatabaseContext={loadDatabaseContext} />
+    </QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    fireEvent.change(editor, { target: { value: "Start" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(finishFirst).toBeDefined());
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose Database…" }));
+    const source = screen.getByRole("combobox", { name: "Database source" });
+    fireEvent.click(source);
+    fireEvent.keyDown(source, { key: "Enter" });
+    await screen.findByRole("switch", { name: "Let the agent look up structure" });
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Database Context" }), { key: "Escape" });
+    act(() => editor.focus());
+
+    async function choose(text: string, label: RegExp) {
+      fireEvent.change(editor, { target: { value: text } });
+      editor.setSelectionRange(text.length, text.length);
+      fireEvent.select(editor);
+      fireEvent.click(await screen.findByRole("option", { name: label }));
+    }
+    await choose("Inspect @main.orders", /main\.orders/);
+    await choose("Inspect @open_orders", /main\.open_orders/);
+    await choose("Inspect @orders.ts", /orders\.ts/);
+    await choose("Inspect @obsolete", /obsolete\.ts/);
+    await choose("Inspect @Review", /Review Agent/);
+    const chips = screen.getByRole("group", { name: "Message references" });
+    expect(within(chips).getAllByRole("button")).toHaveLength(5);
+    expect(editor).toHaveValue("Inspect Review Agent ");
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    expect(screen.queryByRole("group", { name: "Message references" })).not.toBeInTheDocument();
+    expect(screen.getByText(/References \(5\)/)).toBeVisible();
+
+    missing = true;
+    await act(() => { finishFirst?.(); return Promise.resolve(); });
+    expect(await screen.findByText(/A reference is unavailable or no longer matches/)).toBeVisible();
+    expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /More actions for Inspect Review Agent/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove obsolete.ts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resume Sending" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
+    const delivered = vi.mocked(runAgentCliTurn).mock.calls[1][0];
+    expect(delivered.prompt).toContain('<message_references>');
+    expect(delivered.prompt).toContain('"kind": "table"');
+    expect(delivered.prompt).toContain('"name": "main.open_orders"');
+    expect(delivered.prompt).toContain('"path": "src/orders.ts"');
+    expect(delivered.prompt).toContain('"name": "Review Agent"');
+    expect(delivered.prompt).not.toContain('"path": "src/obsolete.ts"');
+    expect(delivered.prompt).not.toContain("contains-no-attachment");
+    expect(delivered.hasStaticDbContext).toBe(false);
+    expect(agentReferencePaths).toHaveBeenLastCalledWith(tree, ["src/orders.ts"]);
+  });
+
   it("restores the last history page after reopening without starting a turn", async () => {
     turns = Array.from({ length: 26 }, (_, i) => turn(i + 1));
     const open = () => render(workspace(project(tree), client()));
     const initial = open();
-    fireEvent.click(await screen.findByRole("button", { name: "Other project conversations" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
     fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Earlier messages" }));
     expect(await screen.findByText("Answer 3")).toBeVisible();
     expect(bookmarks.get("local-A")).toBe("14");
     initial.unmount();
     open();
-    fireEvent.click(await screen.findByRole("button", { name: "Other project conversations" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
     fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
     expect(await screen.findByText("Answer 26")).toBeVisible();
     fireEvent.click(await screen.findByRole("button", { name: "Last reading position" }));
@@ -347,7 +1026,7 @@ describe("project-native Codex conversations", () => {
       isWorktreeSnapshot: false, diffFingerprint: "b-tree", contextPaths: [], createdAt: run.startedAt, updatedAt: run.startedAt,
     });
     render(workspace(project(tree, tree), client()));
-    fireEvent.click(await screen.findByRole("button", { name: "Other project conversations" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
     fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
     const composer = await screen.findByPlaceholderText(/Message Codex/);
     fireEvent.change(composer, { target: { value: "Continue existing task" } });
@@ -398,7 +1077,7 @@ describe("project-native Codex conversations", () => {
     const query = client();
     const code = project(tree);
     const view = render(workspace(code, query));
-    fireEvent.click(await screen.findByRole("button", { name: "Other project conversations" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
     fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
     expect(await screen.findByText("Answer 1")).toBeVisible();
     vi.mocked(invoke).mockClear();
@@ -417,18 +1096,33 @@ describe("project-native Codex conversations", () => {
     const query = client();
     const code = project(tree);
     render(workspace(code, query));
-    fireEvent.click(await screen.findByRole("button", { name: "Other project conversations" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
     fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
     expect(await screen.findByText("Answer 1")).toBeVisible();
     readerError = "tool_not_found::Codex was removed";
     const preview = screen.getByRole("region", { name: "Conversations" });
     fireEvent.click(within(preview).getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText(/Showing locally available messages.*Codex was removed/)).toBeVisible();
+    expect(await screen.findByText(/Showing locally available messages.*Codex history couldn’t be loaded/)).toBeVisible();
+    expect(screen.queryByText(/tool_not_found::/)).not.toBeInTheDocument();
     expect(screen.getByText("Answer 1")).toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: /Unviewed conversation/ }));
-    expect(await screen.findByText(/Only the summary is available.*Codex was removed/)).toBeVisible();
+    expect(await screen.findByText(/Only the summary is available.*Codex history couldn’t be loaded/)).toBeVisible();
     expect(screen.queryByText("Answer 1")).toBeNull();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("keeps saved conversations usable while Codex discovery is unavailable and retries from the sidebar", async () => {
+    rows = [summary];
+    discoveryError = "reader_unavailable::Codex timed out during thread/list.";
+    render(workspace(project(tree), client()));
+    expect(await screen.findByText("Codex history couldn’t be loaded. Use Refresh to try again.")).toBeVisible();
+    expect(screen.queryByText(/thread\/list/)).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Ungrouped conversations" }));
+    expect(screen.getByRole("tab", { name: /Migration conversation/ })).toBeVisible();
+    discoveryError = null;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh conversations" }));
+    await waitFor(() => expect(screen.queryByText(/Codex history couldn’t be loaded/)).not.toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: /Migration conversation/ })).toBeVisible();
   });
 
   it("hands Codex resume to a directly spawned PTY once and preserves shell-backed startup", async () => {
@@ -486,7 +1180,7 @@ describe("project-native Codex conversations", () => {
         await within(roster).findByRole("button", { name: /Taoist Brows.*Lead Agent/ });
         if (cycle) lists.push(performance.now() - start);
         if (turnCount) {
-          fireEvent.click(await view.findByRole("button", { name: "Other project conversations" }));
+          fireEvent.click(await view.findByRole("button", { name: "Ungrouped conversations" }));
           const list = await view.findByRole("tablist", { name: "Conversations" });
           await waitFor(() => expect(within(list).getAllByRole("tab")).toHaveLength(Math.min(50, summaryCount)), { interval: 5 });
           const first = within(list).getAllByRole("tab")[0];

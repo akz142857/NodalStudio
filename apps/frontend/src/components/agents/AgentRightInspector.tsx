@@ -6,9 +6,6 @@ import type {
   WorktreeBootstrapConfigPreview,
 } from "../../platform/agent-cli-driver";
 import type { CodeReviewChange } from "../../platform/code-review";
-import type { LocalContextSummary } from "../../platform/local-context-summary";
-import type { ConfirmedDefinition } from "../../platform/ontology-types";
-import type { DatabaseSnapshot, SavedView, TableDefinition } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentNativeTool, AgentRoleRecord } from "../code-view/agents/agent-types";
 import { ManagedWorktreeList } from "./ManagedWorktreeList";
@@ -25,20 +22,8 @@ import {
 } from "./agent-orchestration";
 import { AgentAvatar, resolveAgentIdentity } from "./avatar";
 import type { AgentTableRef } from "./renderer";
-import {
-  EMPTY_DB_CONTEXT_SELECTION,
-  formatTableId,
-  MAX_DB_CONTEXT_CHARS,
-  type AgentDbContextSelection,
-} from "./agent-db-context";
 
 export type InspectorTab = "mission" | "context";
-
-const DB_ENGINE_LABELS: Record<DatabaseSnapshot["database"]["databaseType"], string> = {
-  postgreSql: "PostgreSQL",
-  mySql: "MySQL",
-  sqlite: "SQLite",
-};
 
 const CHANGE_KIND_BADGE: Record<CodeReviewChange["kind"], string> = {
   added: "A",
@@ -144,41 +129,27 @@ export interface AgentRightInspectorProps {
   id: string;
   width: number;
   activeTab?: InspectorTab;
-  taskMission?: ReactNode;
-  sessionSource?: ReactNode;
+  conversationInspector?: boolean;
+  taskDetails?: ReactNode;
   onActiveTabChange?: (tab: InspectorTab) => void;
-  snapshot?: DatabaseSnapshot;
-  logicalDbName: string | null;
-  savedViews: readonly SavedView[];
-  allTables: readonly TableDefinition[];
-  filteredTables: readonly TableDefinition[];
-  tableFilter: string;
-  onTableFilterChange: (value: string) => void;
-  dbSelection: AgentDbContextSelection;
-  onDbSelectionChange: (
-    updater: AgentDbContextSelection | ((prev: AgentDbContextSelection) => AgentDbContextSelection),
-  ) => void;
-  onToggleViewId: (id: string) => void;
-  onToggleTableId: (id: string) => void;
-  onToggleOntologyId: (id: string) => void;
-  ontologyDefinitions: readonly ConfirmedDefinition[];
-  localContext?: LocalContextSummary;
-  compiledDbCharCount: number;
-  compiledDbTruncated: boolean;
-  dbContextAllowed?: boolean;
-  dbContextBlockedReason?: string | null;
-  allowDynamicDbTools?: boolean;
-  allowFullSchemaDbMcp?: boolean;
-  dbMcpAllowed?: boolean;
-  onAllowDynamicDbToolsChange?: (enabled: boolean) => void;
-  onAllowFullSchemaDbMcpChange?: (enabled: boolean) => void;
+  databaseContext: ReactNode;
   projectName: string;
   worktreePath?: string | null;
   branchName: string | null;
+  currentHead?: string | null;
+  contextWorktreePath?: string | null;
+  contextChangesAvailable?: boolean;
+  contextChangesLoading?: boolean;
+  contextChangeCount?: number;
+  contextChangePaths?: readonly string[];
+  contextChangesTruncated?: boolean;
   targetCommit: string | null;
   changedFiles: readonly CodeReviewChange[];
+  changesScopeAvailable: boolean;
+  changesLoading: boolean;
+  onOpenSessionChanges?: () => void;
   includeChangedSummary: boolean;
-  onIncludeChangedSummaryChange: (value: boolean) => void;
+  onIncludeChangedSummaryChange?: (value: boolean) => void;
   artifacts: SessionArtifacts;
   // Orchestration Mission Control props
   sessions: readonly AgentRoleRecord[];
@@ -200,7 +171,6 @@ export interface AgentRightInspectorProps {
   onOpenTableInDatabase?: (table: AgentTableRef) => void;
   onOpenSqlInQuery?: (sql: string) => void;
   onRunInTerminal?: (command: string) => void;
-  onOpenDatabaseMode?: () => void;
   onOpenCodeMode?: () => void;
   onRefreshChanges?: () => void;
   managedWorktrees?: readonly ManagedWorktreeItem[];
@@ -227,37 +197,25 @@ export function AgentRightInspector({
   id,
   width,
   activeTab: controlledTab,
-  taskMission,
-  sessionSource,
+  conversationInspector,
+  taskDetails,
   onActiveTabChange,
-  snapshot,
-  logicalDbName,
-  savedViews,
-  allTables,
-  filteredTables,
-  tableFilter,
-  onTableFilterChange,
-  dbSelection,
-  onDbSelectionChange,
-  onToggleViewId,
-  onToggleTableId,
-  onToggleOntologyId,
-  ontologyDefinitions,
-  localContext,
-  compiledDbCharCount,
-  compiledDbTruncated,
-  dbContextAllowed = true,
-  dbContextBlockedReason = null,
-  allowDynamicDbTools = false,
-  allowFullSchemaDbMcp = false,
-  dbMcpAllowed = true,
-  onAllowDynamicDbToolsChange,
-  onAllowFullSchemaDbMcpChange,
+  databaseContext,
   projectName,
   worktreePath,
   branchName,
+  currentHead,
+  contextWorktreePath,
+  contextChangesAvailable,
+  contextChangesLoading,
+  contextChangeCount = 0,
+  contextChangePaths = [],
+  contextChangesTruncated,
   targetCommit,
   changedFiles,
+  changesScopeAvailable,
+  changesLoading,
+  onOpenSessionChanges,
   includeChangedSummary,
   onIncludeChangedSummaryChange,
   artifacts,
@@ -280,7 +238,6 @@ export function AgentRightInspector({
   onOpenTableInDatabase,
   onOpenSqlInQuery,
   onRunInTerminal,
-  onOpenDatabaseMode,
   onOpenCodeMode,
   onRefreshChanges,
   managedWorktrees = [],
@@ -303,12 +260,13 @@ export function AgentRightInspector({
   onReviewChangesWithAgent,
 }: AgentRightInspectorProps) {
   const { t } = useI18n();
-  const dbSelectionAllowed = dbContextAllowed || (allowDynamicDbTools && dbMcpAllowed);
+  const [codePreviewOpen, setCodePreviewOpen] = useState(false);
   const tabBaseId = useId();
   const [internalTab, setInternalTab] = useState<InspectorTab>("mission");
   const activeTab = controlledTab ?? internalTab;
   const setActiveTab = (next: InspectorTab) => {
     setInternalTab(next);
+    setCodePreviewOpen(false);
     onActiveTabChange?.(next);
   };
   const [emptyWorktreeVisibleForPath, setEmptyWorktreeVisibleForPath] = useState<string | null>(null);
@@ -325,10 +283,6 @@ export function AgentRightInspector({
   const [delegationsExpanded, setDelegationsExpanded] = useState(true);
   const [artifactsExpanded, setArtifactsExpanded] = useState(true);
 
-  const hasDbSelection = dbSelection.selectedViewIds.length > 0
-    || dbSelection.selectedTableIds.length > 0
-    || dbSelection.selectedOntologyIds.length > 0
-    || dbSelection.includeLocalContext === true;
   const completedChecklistTasks = artifacts.tasks.filter((task) => task.checked).length;
 
   const orchestratorArtifacts = delegations
@@ -353,6 +307,15 @@ export function AgentRightInspector({
   const missionAttentionCount = (pendingPlanApproval && !pendingPlanApproval.resolved ? 1 : 0)
     + openQuestions.length
     + runningDelegationsCount;
+  const openChangesInCode = onOpenSessionChanges ?? onOpenCodeMode;
+  const changesCodeLabel = t(onOpenSessionChanges ? "agentsWorkspace.sessions.code" : "agentsWorkspace.inspectorReviewInCode");
+  const codeChangesButton = openChangesInCode && (
+    <button type="button" className="agents-mission-footer-btn" title={changesCodeLabel}
+      aria-label={changesCodeLabel} onClick={openChangesInCode}>
+      <ActionIcon name="code" />
+      <span>{t("agentsWorkspace.inspectorReviewInCodeShort")}</span>
+    </button>
+  );
 
   const workspaceChangesGroup = (
     <section className="agents-mission-group">
@@ -422,17 +385,7 @@ export function AgentRightInspector({
               </div>
 
               <div className="agents-mission-card-footer">
-                {onOpenCodeMode && (
-                  <button
-                    type="button"
-                    className="agents-mission-footer-btn"
-                    title={t("agentsWorkspace.inspectorReviewInCode")}
-                    onClick={onOpenCodeMode}
-                  >
-                    <ActionIcon name="code" />
-                    <span>{t("agentsWorkspace.inspectorReviewInCodeShort")}</span>
-                  </button>
-                )}
+                {codeChangesButton}
                 <button
                   type="button"
                   className="agents-mission-footer-btn agents-mission-footer-btn--accent"
@@ -464,27 +417,13 @@ export function AgentRightInspector({
               </button>
             )}
           </header>
-          <div className="agents-mission-group-card">
-            <div className="agents-mission-empty-row">
-              <span className="agents-mission-leading-tile" aria-hidden="true">
-                <ActionIcon name="diff" />
-              </span>
-              <span className="agents-mission-empty-copy">
-                {t("agentsWorkspace.inspectorChangesEmpty")}
-              </span>
-            </div>
-            {onOpenCodeMode && (
-              <div className="agents-mission-card-footer">
-                <button
-                  type="button"
-                  className="agents-mission-footer-btn"
-                  title={t("agentsWorkspace.inspectorReviewInCode")}
-                  onClick={onOpenCodeMode}
-                >
-                  <ActionIcon name="code" />
-                  <span>{t("agentsWorkspace.inspectorReviewInCodeShort")}</span>
-                </button>
-              </div>
+          <div className="agents-mission-changes-summary">
+            <p className="agents-task-meta" role="status">{t(changesScopeAvailable ? "agentsWorkspace.inspectorChangesEmpty"
+              : changesLoading ? "codeReview.loadingChanges" : "agentsWorkspace.inspectorChangesUnavailable")}</p>
+            {!changesScopeAvailable && !changesLoading && onOpenSessionChanges && (
+              <Button variant="ghost" size="small" onClick={onOpenSessionChanges}>
+                <ActionIcon name="code" />{t("agentsWorkspace.inspectorOpenCode")}
+              </Button>
             )}
           </div>
         </>
@@ -493,8 +432,8 @@ export function AgentRightInspector({
   );
 
   const tabs: ReadonlyArray<{ key: InspectorTab; label: string; count: number }> = [
-    { key: "mission", label: t("agentsWorkspace.inspectorTab.mission"), count: missionAttentionCount },
-    { key: "context", label: t("agentsWorkspace.inspectorTab.context"), count: dbSelection.selectedTableIds.length },
+    { key: "mission", label: t("agentsWorkspace.inspectorTab.mission"), count: conversationInspector ? 0 : missionAttentionCount },
+    { key: "context", label: t("agentsWorkspace.inspectorTab.context"), count: 0 },
   ];
 
   return (
@@ -504,7 +443,6 @@ export function AgentRightInspector({
       style={{ width }}
       aria-label={t("agentsWorkspace.contextDockTitle")}
     >
-      {sessionSource}
       <div
         className="agents-inspector-tabs"
         role="tablist"
@@ -554,9 +492,13 @@ export function AgentRightInspector({
         id={`${tabBaseId}-panel-${activeTab}`}
         aria-labelledby={`${tabBaseId}-tab-${activeTab}`}
       >
-        {activeTab === "mission" && (
+        {activeTab === "mission" && (conversationInspector ? (
           <div className="agents-mission-stack">
-            {taskMission}
+            {taskDetails}
+            {workspaceChangesGroup}
+          </div>
+        ) : (
+          <div className="agents-mission-stack">
             {/* Group 1: Overview (only shown when a Mission Plan exists or the inspector is completely idle) */}
             {(activePlan || isCompletelyIdle) && (
               <section className="agents-mission-group">
@@ -1068,312 +1010,55 @@ export function AgentRightInspector({
             </section>
             )}
           </div>
-        )}
+        ))}
 
         {activeTab === "context" && (
           <>
-            <section className="agents-workspace-dock-group">
+            {databaseContext}
+
+            <section className="agents-workspace-dock-group agents-context-section" data-context-section="code" aria-labelledby={`${tabBaseId}-code-section`}>
               <header className="agents-workspace-dock-header">
-                <h3>{t("agentsWorkspace.dbContextTitle")}</h3>
-                <button
-                  type="button"
-                  className="agents-workspace-link-btn"
-                  data-hidden={hasDbSelection ? "false" : "true"}
-                  disabled={!hasDbSelection || !dbContextAllowed}
-                  tabIndex={hasDbSelection && dbContextAllowed ? 0 : -1}
-                  onClick={() => onDbSelectionChange({ ...EMPTY_DB_CONTEXT_SELECTION })}
-                >
-                  {t("agentsWorkspace.dbContextClear")}
-                </button>
+                <h3 id={`${tabBaseId}-code-section`} tabIndex={-1}>{t("agentsWorkspace.codeContextTitle")}</h3>
               </header>
-
-              {!snapshot ? (
-                <div className="agents-workspace-dock-card agents-inspector-empty-card">
-                  <p className="agents-workspace-hint">{t("agentsWorkspace.dbContextEmpty")}</p>
-                  {onOpenDatabaseMode && (
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="small"
-                      onClick={onOpenDatabaseMode}
-                    >
-                      <ActionIcon name="database" />
-                      <span>{t("agentsWorkspace.inspectorConnectDatabase")}</span>
-                    </Button>
-                  )}
-                </div>
-              ) : (
-                <div className="agents-workspace-dock-card">
-                  <div className="agents-workspace-db-identity">
-                    <strong>{logicalDbName}</strong>
-                    <span className="agents-workspace-engine-badge">
-                      {DB_ENGINE_LABELS[snapshot.database.databaseType]}
-                    </span>
-                  </div>
-
-                  {!dbContextAllowed && dbContextBlockedReason && (
-                    <p className="agents-workspace-privacy-note" role="status">
-                      {dbContextBlockedReason}
-                    </p>
-                  )}
-
-                  <div className="agents-workspace-budget-block">
-                    <div className="agents-workspace-budget-row">
-                      <span>
-                        {t("agentsWorkspace.dbContextBudget", {
-                          used: compiledDbCharCount,
-                          max: MAX_DB_CONTEXT_CHARS,
-                        })}
-                      </span>
-                      {compiledDbTruncated && (
-                        <span className="agents-workspace-outdated-pill">
-                          {t("agentsWorkspace.dbContextTruncated")}
-                        </span>
-                      )}
-                    </div>
-                    <div className="agents-workspace-budget-track" aria-hidden="true">
-                      <div
-                        className="agents-workspace-budget-fill"
-                        style={{
-                          width: `${Math.min(100, Math.round((compiledDbCharCount / MAX_DB_CONTEXT_CHARS) * 100))}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {onAllowDynamicDbToolsChange && (
-                    <div className="agents-workspace-dock-sub">
-                      <label className="agents-workspace-check-item">
-                        <input
-                          type="checkbox"
-                          disabled={!dbMcpAllowed}
-                          checked={allowDynamicDbTools && dbMcpAllowed}
-                          onChange={(e) => onAllowDynamicDbToolsChange(e.currentTarget.checked)}
-                        />
-                        <span>{t("agentsWorkspace.dbMcpToggleLabel")}</span>
-                      </label>
-                      <p className="agents-workspace-hint">
-                        {t("agentsWorkspace.dbMcpToggleHint")}
-                      </p>
-                      {allowDynamicDbTools && dbMcpAllowed && onAllowFullSchemaDbMcpChange && (
-                        <>
-                          <label className="agents-workspace-check-item">
-                            <input
-                              type="checkbox"
-                              checked={allowFullSchemaDbMcp}
-                              onChange={(e) => onAllowFullSchemaDbMcpChange(e.currentTarget.checked)}
-                            />
-                            <span>{t("agentsWorkspace.dbMcpFullSchemaLabel")}</span>
-                          </label>
-                          <p className="agents-workspace-hint">
-                            {t("agentsWorkspace.dbMcpFullSchemaHint")}
-                          </p>
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {savedViews.length > 0 && (
-                    <div className="agents-workspace-dock-sub">
-                      <h4>{t("agentsWorkspace.dbContextViews")}</h4>
-                      <div className="agents-workspace-check-list">
-                        {savedViews.map((view) => (
-                          <label key={view.id} className="agents-workspace-check-item">
-                            <input
-                              type="checkbox"
-                              disabled={!dbSelectionAllowed}
-                              checked={dbSelection.selectedViewIds.includes(view.id)}
-                              onChange={() => onToggleViewId(view.id)}
-                            />
-                            <span>{view.name}</span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {allTables.length > 0 && (
-                    <div className="agents-workspace-dock-sub">
-                      <div className="agents-workspace-section-head">
-                        <h4>{t("agentsWorkspace.dbContextTables")}</h4>
-                        <span
-                          className="agents-workspace-count"
-                          data-hidden={dbSelection.selectedTableIds.length > 0 ? "false" : "true"}
-                        >
-                          {t("agentsWorkspace.selectedTablesCount", { count: dbSelection.selectedTableIds.length })}
-                        </span>
-                      </div>
-                      <input
-                        type="search"
-                        className="agents-workspace-table-search"
-                        value={tableFilter}
-                        placeholder={t("agentsWorkspace.dbContextTableFilter")}
-                        aria-label={t("agentsWorkspace.dbContextTableFilter")}
-                        onChange={(e) => onTableFilterChange(e.currentTarget.value)}
-                      />
-                      <div className="agents-workspace-check-list agents-workspace-check-scroll">
-                        {filteredTables.map((table) => {
-                          const tableId = formatTableId(table.key.schema, table.key.name);
-                          return (
-                            <label key={tableId} className="agents-workspace-check-item">
-                              <input
-                                type="checkbox"
-                                disabled={!dbSelectionAllowed}
-                                checked={dbSelection.selectedTableIds.includes(tableId)}
-                                onChange={() => onToggleTableId(tableId)}
-                              />
-                              <span title={tableId}>{tableId}</span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <label className="agents-workspace-check-item">
-                    <input
-                      type="checkbox"
-                      disabled={!dbContextAllowed}
-                      checked={dbSelection.includeVirtualRelationships}
-                      onChange={(e) => {
-                        const checked = e.currentTarget.checked;
-                        onDbSelectionChange((prev) => ({
-                          ...prev,
-                          includeVirtualRelationships: checked,
-                        }));
-                      }}
-                    />
-                    <span>{t("agentsWorkspace.dbContextVirtualRels")}</span>
-                  </label>
-
-                  {localContext?.hasAny && (
-                    <div className="agents-workspace-local-context">
-                      <label className="agents-workspace-check-item">
-                        <input
-                          type="checkbox"
-                          disabled={!dbContextAllowed}
-                          checked={dbSelection.includeLocalContext === true}
-                          onChange={(e) => {
-                            const checked = e.currentTarget.checked;
-                            onDbSelectionChange((prev) => ({
-                              ...prev,
-                              includeLocalContext: checked,
-                            }));
-                          }}
-                        />
-                        <span>{t("agentsWorkspace.dbContextLocalHabits")}</span>
-                      </label>
-                      <details className="agents-workspace-local-context-details">
-                        <summary>
-                          {t("agentsWorkspace.dbContextLocalHabitsPreview", {
-                            count: new Set([
-                              ...localContext.workingTables,
-                              ...localContext.frequentTables,
-                              ...localContext.savedQueryTables,
-                            ]).size + localContext.frequentJoins.length,
-                          })}
-                        </summary>
-                        <div className="agents-workspace-local-context-body">
-                          {localContext.workingTables.length > 0 && (
-                            <div className="agents-workspace-local-context-group">
-                              <strong>{t("localContext.workingTables")}</strong>
-                              <ul>
-                                {localContext.workingTables.map((table) => (
-                                  <li key={table}><code>{table}</code></li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {localContext.frequentTables.length > 0 && (
-                            <div className="agents-workspace-local-context-group">
-                              <strong>{t("localContext.frequentTables")}</strong>
-                              <ul>
-                                {localContext.frequentTables.map((table) => (
-                                  <li key={table}><code>{table}</code></li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {localContext.frequentJoins.length > 0 && (
-                            <div className="agents-workspace-local-context-group">
-                              <strong>{t("localContext.frequentJoins")}</strong>
-                              <ul>
-                                {localContext.frequentJoins.map((join) => (
-                                  <li key={`${join.tableA}\0${join.tableB}`}>
-                                    <code>{join.tableA}</code>
-                                    {" ↔ "}
-                                    <code>{join.tableB}</code>
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {localContext.savedQueryTables.length > 0 && (
-                            <div className="agents-workspace-local-context-group">
-                              <strong>{t("localContext.savedQueryTables")}</strong>
-                              <ul>
-                                {localContext.savedQueryTables.map((table) => (
-                                  <li key={table}><code>{table}</code></li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                        </div>
-                      </details>
-                    </div>
-                  )}
-
-                  {ontologyDefinitions.length > 0 && (
-                    <div className="agents-workspace-dock-sub">
-                      <h4>{t("agentsWorkspace.dbContextOntology")}</h4>
-                      <div className="agents-workspace-check-list">
-                        {ontologyDefinitions.map((entry) => (
-                          <label key={entry.id} className="agents-workspace-check-item">
-                            <input
-                              type="checkbox"
-                              disabled={!dbSelectionAllowed}
-                              checked={dbSelection.selectedOntologyIds.includes(entry.id)}
-                              onChange={() => onToggleOntologyId(entry.id)}
-                            />
-                            <span>{entry.definition.name}</span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <p className="agents-workspace-privacy-note">{t("agentsWorkspace.dbContextPrivacy")}</p>
-                </div>
-              )}
-            </section>
-
-            <section className="agents-workspace-dock-group">
-              <header className="agents-workspace-dock-header">
-                <h3>{t("agentsWorkspace.codeContextTitle")}</h3>
-              </header>
-              <div className="agents-workspace-dock-card">
-                <dl className="agents-workspace-meta-flat">
-                  <div>
-                    <dt>{t("agentsWorkspace.projectLabel")}</dt>
-                    <dd>{projectName}</dd>
-                  </div>
-                  {branchName && (
+              <div className="agents-context-form">
+                <dl className="agents-workspace-meta-flat agents-context-code-values">
+                  <div><dt>{t("agentsWorkspace.projectLabel")}</dt><dd title={projectName}>{projectName}</dd></div>
+                  {contextWorktreePath && (
                     <div>
-                      <dt>{t("agentsWorkspace.inspectorBranchLabel")}</dt>
-                      <dd>{branchName}</dd>
+                      <dt>{t("agentsWorkspace.contextWorktree")}</dt>
+                      <dd><button className="agents-context-value" type="button"
+                        aria-label={t("agentsWorkspace.contextCopyValue", { value: contextWorktreePath })}
+                        title={contextWorktreePath} onClick={() => onCopy(contextWorktreePath)}>
+                        {contextWorktreePath.split(/[/\\]/).filter(Boolean).at(-1) ?? contextWorktreePath}
+                      </button></dd>
                     </div>
                   )}
-                  {targetCommit && (
-                    <div>
-                      <dt>{t("codeReview.agents.versionAnchor")}</dt>
-                      <dd>{targetCommit.slice(0, 10)}</dd>
+                  {contextWorktreePath && (branchName || currentHead) && (
+                    <div><dt>{t("agentsWorkspace.inspectorBranchLabel")}</dt>
+                      <dd title={branchName ?? undefined}>{branchName ?? t("agentsWorkspace.contextDetachedHead")}</dd>
                     </div>
                   )}
-                  <div>
-                    <dt>{t("codeReview.changesLabel")}</dt>
-                    <dd>{String(changedFiles.length)}</dd>
-                  </div>
+                  {currentHead && <div><dt>{t("agentsWorkspace.contextCurrentHead")}</dt>
+                    <dd><button className="agents-context-value" type="button" title={currentHead}
+                      aria-label={t("agentsWorkspace.contextCopyValue", { value: currentHead })}
+                      onClick={() => onCopy(currentHead)}><code>{currentHead.slice(0, 10)}</code></button></dd>
+                  </div>}
+                  {targetCommit && <div><dt>{t("codeReview.agents.versionAnchor")}</dt>
+                    <dd><button className="agents-context-value" type="button" title={targetCommit}
+                      aria-label={t("agentsWorkspace.contextCopyValue", { value: targetCommit })}
+                      onClick={() => onCopy(targetCommit)}><code>{targetCommit.slice(0, 10)}</code></button></dd>
+                  </div>}
                 </dl>
+                <p className="agents-context-note" role="status">
+                  {contextChangesLoading && <span className="search-select-progress" aria-hidden="true" />}
+                  {t(contextChangesLoading ? "agentsWorkspace.contextReadingChanges"
+                    : !contextChangesAvailable ? "agentsWorkspace.inspectorChangesUnavailable"
+                    : contextChangeCount === 0 ? "agentsWorkspace.inspectorChangesEmpty" : "agentsWorkspace.contextChangesCount",
+                  { count: contextChangeCount })}
+                </p>
+                {onOpenSessionChanges && <div data-context-primary>
+                  <Button variant="secondary" size="small" onClick={onOpenSessionChanges}>{t("agentsWorkspace.contextViewChanges")}</Button>
+                </div>}
                 {behindCount > 0 && behindRef && (
                   <div className="agents-bootstrap-status-row" data-active="true" role="status">
                     <span>
@@ -1397,16 +1082,25 @@ export function AgentRightInspector({
                     )}
                   </div>
                 )}
-                {changedFiles.length > 0 && (
+                {onIncludeChangedSummaryChange && contextChangesAvailable && contextChangeCount > 0 && (
                   <label className="agents-workspace-check-item">
                     <input
                       type="checkbox"
                       checked={includeChangedSummary}
                       onChange={(e) => onIncludeChangedSummaryChange(e.currentTarget.checked)}
                     />
-                    <span>{t("agentsWorkspace.codeContextIncludeChanged", { count: changedFiles.length })}</span>
+                    <span>{t("agentsWorkspace.codeContextIncludeChanged", { count: contextChangeCount })}</span>
                   </label>
                 )}
+                {contextChangePaths.length > 0 && <div className="agents-context-preview">
+                  <Button variant="secondary" size="small" aria-expanded={codePreviewOpen}
+                    aria-controls={`${tabBaseId}-code-preview`}
+                    onClick={() => setCodePreviewOpen(!codePreviewOpen)}>{t("agentsWorkspace.contextPreview")}</Button>
+                  <div id={`${tabBaseId}-code-preview`} hidden={!codePreviewOpen}>
+                    {contextChangesTruncated && <p className="agents-context-note">{t("agentsWorkspace.contextChangesTruncated", { count: contextChangePaths.length })}</p>}
+                    <ul>{contextChangePaths.map((path) => <li key={path}><code>{path}</code></li>)}</ul>
+                  </div>
+                </div>}
               </div>
             </section>
 

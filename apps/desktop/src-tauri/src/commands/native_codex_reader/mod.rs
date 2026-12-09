@@ -1,4 +1,4 @@
-//! Project-scoped reads from Codex. Discovery never loads a transcript.
+//! Project-scoped history and archive operations for Codex. Discovery never loads a transcript.
 //! Preview is available on linked worktrees; execution additionally requires directory authorization.
 use crate::AppState;
 use crate::code_view::review::ReviewState;
@@ -7,6 +7,10 @@ use tauri::{AppHandle, State};
 
 #[cfg(not(feature = "mac-app-store"))]
 mod protocol;
+
+// Keep provider observations and local state writes ordered with archive actions in this process.
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) static ARCHIVE_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,12 +25,15 @@ pub(crate) struct CodexSessionTarget {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CodexSessionSummary {
     #[serde(flatten)]
-    target: CodexSessionTarget,
+    pub(super) target: CodexSessionTarget,
     branch: Option<String>,
-    title: String,
+    pub(super) title: String,
     updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    provider_created_at: Option<i64>,
+    pub(super) provider_created_at: Option<i64>,
+    #[cfg(not(feature = "mac-app-store"))]
+    #[serde(skip)]
+    archived: Option<bool>,
     #[cfg(not(feature = "mac-app-store"))]
     #[serde(skip)]
     predates_checkout: bool,
@@ -148,6 +155,7 @@ mod local {
         let provider_created_at = thread
             .created_at
             .and_then(|seconds| seconds.checked_mul(1000));
+        let archived = thread.archived(Path::new(profile));
         Some(CodexSessionSummary {
             target: CodexSessionTarget {
                 provider_session_id: thread.id,
@@ -159,6 +167,7 @@ mod local {
             title: protocol::bounded_text(title.trim(), 180),
             updated_at: updated.to_rfc3339(),
             provider_created_at,
+            archived,
             predates_checkout: tree.compare_native_age(provider_created_at)
                 == Some(std::cmp::Ordering::Less),
             source: source.into(),
@@ -189,17 +198,23 @@ mod local {
         profile: &str,
         mut cursor: Option<String>,
         limit: usize,
+        archived: bool,
     ) -> Result<DiscoveryPage, String> {
         let mut sessions = Vec::new();
         // Keep the provider cursor at the first unconsumed row even if every row matches.
         // Up to 250 summaries are inspected per click; the caller can explicitly continue.
         for _ in 0..5 {
             let page = reader
-                .list(cursor.as_deref(), limit - sessions.len())
+                .list(cursor.as_deref(), limit - sessions.len(), archived)
                 .await?;
             sessions.extend(
                 page.data
                     .into_iter()
+                    .filter(|thread| {
+                        thread
+                            .archived(Path::new(profile))
+                            .is_none_or(|state| state == archived)
+                    })
                     .filter_map(|thread| summary(scope, thread, profile)),
             );
             if cursor.is_some() && cursor == page.next_cursor {
@@ -253,6 +268,7 @@ pub(crate) async fn discover_codex_sessions(
     project_path: String,
     cursor: Option<String>,
     limit: Option<usize>,
+    archived: Option<bool>,
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
@@ -262,21 +278,67 @@ pub(crate) async fn discover_codex_sessions(
         local::validate_cursor(cursor.as_deref())?;
         let scope = local::scope(&app, &review, &state, &project_path).await?;
         let profile = local::profile(None)?;
+        let _sync = ARCHIVE_SYNC.lock().await;
         let mut reader = protocol::Reader::open(&profile).await?;
-        local::discover(
+        let archived = archived.unwrap_or(false);
+        let page = local::discover(
             &mut reader,
             &scope,
             &profile,
             cursor,
             limit.unwrap_or(50).clamp(1, 50),
+            archived,
         )
-        .await
+        .await?;
+        let updates = page
+            .sessions
+            .iter()
+            .map(|session| {
+                let updated_at = chrono::DateTime::parse_from_rfc3339(&session.updated_at)
+                    .map_err(|_| "Invalid native session timestamp.")?
+                    .timestamp_millis();
+                crate::commands::local_agent_sessions::codex_discovery_update(
+                    &scope, session, updated_at,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !updates.is_empty() {
+            state
+                .store
+                .observe_codex_archive_page(updates, archived)
+                .await
+                .map_err(crate::safe_store_error)?;
+        }
+        Ok(page)
     }
     #[cfg(feature = "mac-app-store")]
     {
-        let _ = (project_path, cursor, limit, app, review, state);
+        let _ = (project_path, cursor, limit, archived, app, review, state);
         Err(RESTRICTED.into())
     }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) async fn set_archived(
+    app: &AppHandle,
+    review: &ReviewState,
+    state: &AppState,
+    project_path: &str,
+    target: &CodexSessionTarget,
+    archived: bool,
+) -> Result<(), String> {
+    let scope = local::scope(app, review, state, project_path).await?;
+    let profile = local::profile(Some(&target.profile))?;
+    let mut reader = protocol::Reader::open(&profile).await?;
+    let actual =
+        local::find_session(&mut reader, &scope, &target.provider_session_id, &profile).await?;
+    local::check_target(&actual, target)?;
+    if actual.archived != Some(archived) {
+        reader
+            .set_archived(&target.provider_session_id, archived)
+            .await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

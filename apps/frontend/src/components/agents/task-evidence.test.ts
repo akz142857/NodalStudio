@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { reportSnapshot } from "../../test/schema-report-fixture";
-import { capturedComparison, schemaEvidenceStatus } from "./task-evidence";
+import { capturedComparison, schemaEvidenceStatus, taskGoalPrompt } from "./task-evidence";
 
 const before = { ...reportSnapshot, id: "before", fingerprint: "fp-1" };
 const after = { ...reportSnapshot, id: "after", fingerprint: "fp-2" };
 const change = { beforeSnapshotId: before.id, afterSnapshotId: after.id };
 const checkout = { headCommit: "b-head", fingerprint: "b-diff", dirtyFiles: ["migration.sql"] };
+
+it("keeps a distinct task title but omits a title derived from the first line of the goal", () => {
+  const task = { title: "Check ledger", goal: "Check ledger\nCompare the latest schema", acceptanceCriteria: "No drift" };
+  expect(taskGoalPrompt(task)).toBe("Check ledger\nCompare the latest schema\n\nAcceptance criteria:\nNo drift");
+  expect(taskGoalPrompt({ ...task, title: "Ledger migration" })).toContain("Ledger migration\n\nCheck ledger");
+});
 
 describe("task schema evidence", () => {
   it("requires two identifiable captures from the same source and database", () => {

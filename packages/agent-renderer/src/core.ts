@@ -27,6 +27,7 @@ export {
   buildTurnMessageBlocks,
   formatTurnDuration,
   type AgentMessageBlock,
+  type AgentToolActivity,
   type AgentTurnRunInput,
   type LiveTurnSnapshot,
 } from "./message-blocks";

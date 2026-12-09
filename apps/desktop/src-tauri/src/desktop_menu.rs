@@ -10,6 +10,8 @@ const CLOSE_WINDOW: &str = "workspace-close-window";
 const NEW_TAB: &str = "workspace-new-tab";
 const NEW_TAB_EVENT: &str = "nodalstudio-native-new-tab";
 const NEW_TAB_LABEL: &str = "New Tab";
+const TOGGLE_INSPECTOR: &str = "workspace-toggle-inspector";
+const TOGGLE_INSPECTOR_EVENT: &str = "nodalstudio-native-toggle-inspector";
 const QUIT: &str = "application-quit";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,7 @@ enum MenuAction {
 fn menu_action_for_id(id: &str) -> Option<MenuAction> {
     match id {
         NEW_TAB => Some(MenuAction::EmitToMain(NEW_TAB_EVENT)),
+        TOGGLE_INSPECTOR => Some(MenuAction::EmitToMain(TOGGLE_INSPECTOR_EVENT)),
         CLOSE => Some(MenuAction::EmitToMain(CLOSE_EVENT)),
         CLOSE_WINDOW => Some(MenuAction::CloseWindow),
         QUIT => Some(MenuAction::Quit),
@@ -81,6 +84,14 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 "Close",
                 true,
                 Some("Cmd+W"),
+            )?)?;
+        } else if submenu.text()? == "View" {
+            submenu.append(&MenuItem::with_id(
+                app,
+                TOGGLE_INSPECTOR,
+                "Toggle Right Inspector",
+                true,
+                None::<&str>,
             )?)?;
         } else if submenu.id().as_ref() == WINDOW_SUBMENU_ID {
             // Remove the second default Cmd+W accelerator from the Window menu.

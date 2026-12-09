@@ -1,3 +1,4 @@
+import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import { createStore, useStore, type StoreApi } from "zustand";
 import type { AgentCliTurnEvent } from "../../../platform/agent-cli-driver";
 import type { AgentNativeTool } from "../../code-view/agents/agent-types";
@@ -5,14 +6,14 @@ import type { AgentNativeTool } from "../../code-view/agents/agent-types";
 export const MAX_LIVE_THINKING_CHARS = 24_000;
 export const MAX_LIVE_TOOLS = 20;
 
-export type LiveToolActivity = NonNullable<AgentCliTurnEvent["toolActivity"]> & { label: string };
-
 export interface LiveTurnStream {
   requestId: string;
   runId: string;
   repoKey: string;
   workspaceScopeKey: string;
   sessionId: string;
+  queueKey?: string;
+  composerDraftKey?: string;
   roleId?: string;
   sessionToolKey: string;
   tool: AgentNativeTool;
@@ -23,7 +24,12 @@ export interface LiveTurnStream {
   startedAtMs: number;
   lastEventAtMs?: number;
   lastSignal?: AgentCliTurnEvent["kind"];
-  activities?: LiveToolActivity[];
+  activities?: AgentToolActivity[];
+  lastActivityId?: string;
+}
+
+export function finishToolActivities(activities: AgentToolActivity[] | undefined): AgentToolActivity[] | undefined {
+  return activities?.map((activity) => activity.phase === "running" ? { ...activity, phase: "unknown" } : activity);
 }
 
 export interface AgentTurnsState {
@@ -73,12 +79,25 @@ export function createAgentTurnsStore(): AgentTurnsStore {
         next.toolsUsed = [...recentTools.slice(-(MAX_LIVE_TOOLS - 1)), ev.toolName];
         if (ev.toolActivity) {
           const activity = ev.toolActivity;
-          const otherCalls = (current.activities ?? []).filter((call) => call.id !== activity.id);
-          const calls = [...otherCalls, { ...activity, label: ev.toolName }];
-          if (calls.length > MAX_LIVE_TOOLS) {
-            calls.splice(Math.max(0, calls.findIndex((call) => call.phase !== "running")), 1);
+          const calls = [...(current.activities ?? [])];
+          const index = calls.findIndex((call) => call.id === activity.id);
+          const previous = calls[index];
+          if (!previous) {
+            if (calls.length === MAX_LIVE_TOOLS) calls.shift();
+            calls.push({ ...activity, label: ev.toolName });
+          } else if (previous.phase === "running" || previous.phase === "unknown"
+            || activity.phase === "completed" || activity.phase === "failed") {
+            calls[index] = {
+              ...activity,
+              label: ev.toolName,
+              detail: activity.detail ?? previous.detail,
+              exitCode: activity.exitCode ?? previous.exitCode,
+            };
           }
           next.activities = calls;
+          next.lastActivityId = activity.id;
+        } else {
+          next.lastActivityId = undefined;
         }
       }
       set((state) => ({ byRequestId: { ...state.byRequestId, [ev.requestId]: next } }));
@@ -122,6 +141,10 @@ export function selectRunningSignatureForRepo(repoKey: string) {
     }
     return entries.sort().join("|");
   };
+}
+
+export function selectQueueRunningSignature(state: AgentTurnsState) {
+  return Object.values(state.byRequestId).filter((turn) => turn.queueKey).map((turn) => turn.requestId).sort().join("|");
 }
 
 /**

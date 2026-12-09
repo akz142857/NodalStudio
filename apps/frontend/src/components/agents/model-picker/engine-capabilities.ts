@@ -1,4 +1,5 @@
 import type { Translate } from "../../../i18n";
+import type { OrchestratorMode } from "../../../platform/agent-cli-driver";
 import type {
   AgentCliSandboxMode,
   AgentNativeTool,
@@ -15,6 +16,14 @@ import {
 } from "../../../platform/agent-tools";
 
 export type EffectiveCliSandbox = Exclude<AgentCliSandboxMode, "inherit">;
+
+export function supportsEnforcedReadOnly(tool: AgentNativeTool): tool is "codex" | "claude_code" {
+  return tool === "codex" || tool === "claude_code";
+}
+
+export function resolveLeadOrchestratorMode(mode: OrchestratorMode, tool: AgentNativeTool): OrchestratorMode {
+  return mode === "auto" && !supportsEnforcedReadOnly(tool) ? "direct" : mode;
+}
 
 export const EFFORT_LABEL_KEYS = {
   default: "agentsWorkspace.modelPicker.effortDefault",

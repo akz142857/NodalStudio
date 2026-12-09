@@ -1,4 +1,4 @@
-//! Short-lived stdio client. Only initialize and the three history reads are exposed.
+//! Short-lived stdio client for native conversation history and archive state.
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ pub(super) const SOURCES: [&str; 4] = ["cli", "vscode", "exec", "appServer"];
 pub(super) struct Thread {
     pub id: String,
     pub cwd: PathBuf,
+    pub path: Option<PathBuf>,
     pub updated_at: i64,
     pub created_at: Option<i64>,
     pub name: Option<String>,
@@ -31,6 +32,23 @@ pub(super) struct Thread {
     pub status: Value,
     #[serde(default)]
     pub ephemeral: bool,
+}
+
+impl Thread {
+    pub(super) fn archived(&self, profile: &Path) -> Option<bool> {
+        let directory = self
+            .path
+            .as_ref()?
+            .strip_prefix(profile)
+            .ok()?
+            .components()
+            .next()?;
+        match directory.as_os_str().to_str()? {
+            "sessions" => Some(false),
+            "archived_sessions" => Some(true),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,15 +214,27 @@ impl Reader {
         &mut self,
         cursor: Option<&str>,
         limit: usize,
+        archived: bool,
     ) -> Result<Page<Thread>, String> {
         self.request(
             "thread/list",
             json!({
                 "cursor":cursor, "limit":limit, "sortKey":"updated_at", "sortDirection":"desc",
-                "modelProviders":[], "sourceKinds": SOURCES,
+                "modelProviders":[], "sourceKinds": SOURCES, "archived":archived,
             }),
         )
         .await
+    }
+
+    pub(super) async fn set_archived(&mut self, id: &str, archived: bool) -> Result<(), String> {
+        let method = if archived {
+            "thread/archive"
+        } else {
+            "thread/unarchive"
+        };
+        self.request::<Value>(method, json!({"threadId":id}))
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn metadata(&mut self, id: &str) -> Result<Thread, String> {
@@ -377,7 +407,7 @@ mod tests {
         let profile_string = profile.to_str().unwrap();
         let scope = project_scope(&project).unwrap();
         let mut reader = Reader::open_binary(&binary, &profile).await.unwrap();
-        let discovered = local::discover(&mut reader, &scope, profile_string, None, 50)
+        let discovered = local::discover(&mut reader, &scope, profile_string, None, 50, false)
             .await
             .unwrap();
         assert!(discovered.next_cursor.is_none());
@@ -409,5 +439,34 @@ mod tests {
             assert_eq!(turn.items[0].text, format!("user {n}"));
             assert_eq!(turn.items[1].text, format!("answer {n}"));
         }
+        reader.set_archived(&id, true).await.unwrap();
+        let mut other_client = Reader::open_binary(&binary, &profile).await.unwrap();
+        let archived = local::discover(&mut other_client, &scope, profile_string, None, 50, true)
+            .await
+            .unwrap();
+        assert_eq!(archived.sessions.len(), 1);
+        assert_eq!(archived.sessions[0].target.provider_session_id, id);
+        assert_eq!(
+            other_client.metadata(&id).await.unwrap().archived(&profile),
+            Some(true)
+        );
+        assert!(
+            local::discover(&mut other_client, &scope, profile_string, None, 50, false)
+                .await
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        other_client.set_archived(&id, false).await.unwrap();
+        let mut reader = Reader::open_binary(&binary, &profile).await.unwrap();
+        let active = local::discover(&mut reader, &scope, profile_string, None, 50, false)
+            .await
+            .unwrap();
+        assert_eq!(active.sessions.len(), 1);
+        assert_eq!(active.sessions[0].target.provider_session_id, id);
+        assert_eq!(
+            reader.metadata(&id).await.unwrap().archived(&profile),
+            Some(false)
+        );
     }
 }

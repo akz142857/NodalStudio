@@ -2790,6 +2790,57 @@ pub(crate) async fn list_code_review_paths(
         .map_err(|_| UNAVAILABLE)?
 }
 
+/// Lists reference candidates, or confirms chosen paths, in the conversation's authorized checkout.
+#[tauri::command]
+pub(crate) async fn agent_reference_paths(
+    app: AppHandle,
+    state: State<'_, ReviewState>,
+    worktree_path: String,
+    selected_paths: Option<Vec<String>>,
+) -> Result<ProjectPaths, String> {
+    if !Path::new(&worktree_path).is_absolute() {
+        return Err(UNAVAILABLE.into());
+    }
+    let root = state
+        .authorized_project_root(&app, Some(&worktree_path))
+        .filter(|root| root.is_absolute())
+        .ok_or(UNAVAILABLE)?;
+    let active = state
+        .current()?
+        .filter(|project| crate::file_access::normalize_path(&project.root) == root);
+    tokio::task::spawn_blocking(move || {
+        if selected_paths.is_none()
+            && let Some(project) = active
+        {
+            return project_paths(&project);
+        }
+        let (directory, _) = Repository::open_directory(&root, None)?;
+        if let Some(selected) = selected_paths {
+            let paths = selected
+                .into_iter()
+                .filter(|relative| {
+                    let Ok(path) = review_relative_path(relative, false) else {
+                        return false;
+                    };
+                    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                        return false;
+                    };
+                    open_nested_directory(&directory.dir, parent)
+                        .and_then(|parent| parent.symlink_metadata(name))
+                        .is_ok_and(|metadata| metadata.is_file())
+                })
+                .collect();
+            return Ok(ProjectPaths {
+                paths,
+                limited: false,
+            });
+        }
+        Ok(super::file_index::FileIndex::new(root).snapshot())
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
 #[tauri::command]
 pub(crate) async fn resolve_code_review_file_path(
     project_id: Uuid,

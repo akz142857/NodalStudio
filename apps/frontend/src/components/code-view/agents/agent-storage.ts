@@ -464,13 +464,11 @@ function sanitizeRunForPersistence(run: AgentRunRecord): AgentRunRecord {
   const toolsUsed = Array.isArray(run.toolsUsed) && run.toolsUsed.length > 0
     ? run.toolsUsed.slice(0, MAX_PERSISTED_TOOLS)
     : undefined;
-  if (thinkingText === run.thinkingText && toolsUsed === run.toolsUsed) {
-    return run;
-  }
   return {
     ...run,
     thinkingText,
     toolsUsed,
+    toolActivities: run.toolActivities?.slice(-MAX_PERSISTED_TOOLS),
   };
 }
 

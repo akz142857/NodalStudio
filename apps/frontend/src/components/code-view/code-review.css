@@ -2056,11 +2056,14 @@
   touch-action: none;
   transition: background-color var(--ds-motion-fast) var(--ds-ease-out);
 }
-.code-panel-divider[aria-orientation="vertical"] { cursor: col-resize; }
+.code-panel-divider[aria-orientation="vertical"] {
+  flex-basis: 7px;
+  margin-inline: -3px;
+  background: transparent;
+}
 .code-panel-divider[aria-orientation="horizontal"] { cursor: row-resize; }
-.code-panel-divider:hover,
-.code-panel-divider[data-resizing] { background: var(--ds-accent); }
-.code-panel-divider:focus-visible { outline-offset: var(--ds-focus-inset); }
+.code-panel-divider[aria-orientation="horizontal"]:is(:hover, [data-resizing]) { background: var(--ds-accent); }
+.code-panel-divider[aria-orientation="horizontal"]:focus-visible { outline-offset: var(--ds-focus-inset); }
 
 .code-outline > header { padding: 8px 12px; border-block-end: 1px solid var(--ds-separator); }
 .code-outline > header h3 { margin: 0; color: var(--ds-text); font-size: var(--ds-text-caption); }

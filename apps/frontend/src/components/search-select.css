@@ -84,6 +84,7 @@
 .search-select-option > span { display: grid; min-width: 0; }
 .search-select-option > span > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search-select-option svg { width: 14px; height: 14px; }
+.search-select-popup .search-select-option + .search-select-action { border-block-start: 1px solid var(--ds-separator); }
 .search-select-option small, .search-select-status { color: var(--ds-secondary); font-size: var(--ds-text-caption); }
 .search-select-status { display: flex; flex: none; align-items: center; gap: var(--ds-space-2); padding: var(--ds-space-2) 10px; }
 [role="listbox"]:has(.search-select-option) + .search-select-status { border-block-start: 1px solid var(--ds-separator); }

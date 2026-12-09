@@ -984,13 +984,43 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
 .sidebar-resize-handle {
   position: absolute;
   inset: 0 -3px;
-  cursor: col-resize;
-  touch-action: none;
 }
 
-.sidebar-resize-handle:hover,
-.is-resizing-sidebar .sidebar-resize-handle { background: var(--ds-accent-soft); }
-.sidebar-resize-handle:focus-visible { outline-offset: var(--ds-focus-inset); }
+.vertical-panel-resizer {
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.vertical-panel-resizer::after {
+  position: absolute;
+  inset: 0;
+  inline-size: 1px;
+  margin-inline: auto;
+  background: var(--ds-separator);
+  content: "";
+  pointer-events: none;
+}
+
+.vertical-panel-resizer:is(:hover, :focus-visible, [data-resizing])::after {
+  inline-size: 3px;
+  background: var(--ds-accent-fill);
+}
+
+.vertical-panel-resizer:focus-visible {
+  outline: none;
+}
+
+@media (forced-colors: active) {
+  .vertical-panel-resizer::after {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+
+  .vertical-panel-resizer:is(:hover, :focus-visible, [data-resizing])::after {
+    background: Highlight;
+  }
+}
 
 .header-sidebar-toggle {
   position: absolute;

@@ -1,3 +1,4 @@
+import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import type { AgentErrorCode, AgentProviderKind } from "../../../platform/agent-models";
 
 export interface AgentConnectionRecord {
@@ -256,6 +257,7 @@ export interface AgentRunRecord {
   responseText: string | null;
   thinkingText?: string | null;
   toolsUsed?: string[];
+  toolActivities?: AgentToolActivity[];
   durationMs?: number | null;
   reviewFinding?: AgentReviewFinding | null;
   testEvidence?: AgentTestEvidence | null;

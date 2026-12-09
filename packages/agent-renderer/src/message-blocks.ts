@@ -1,3 +1,12 @@
+export interface AgentToolActivity {
+  id: string;
+  label: string;
+  category: string;
+  phase: "running" | "completed" | "failed" | "unknown";
+  detail?: string;
+  exitCode?: number;
+}
+
 /**
  * Unified Agent Message Block union aligned with Anthropic Content Blocks
  * & OpenAI Responses structured output items, rendered natively via an
@@ -13,6 +22,7 @@ export type AgentMessageBlock =
   | {
       type: "tool_trace";
       tools: string[];
+      activities?: readonly AgentToolActivity[];
       running: boolean;
     }
   | {
@@ -29,6 +39,7 @@ export interface AgentTurnRunInput {
   responseText?: string | null;
   thinkingText?: string | null;
   toolsUsed?: readonly string[] | null;
+  toolActivities?: readonly AgentToolActivity[] | null;
   durationMs?: number | null;
   errorMessage?: string | null;
   status?: string | null;
@@ -40,6 +51,7 @@ export interface LiveTurnSnapshot {
   text: string;
   thinkingText: string;
   toolsUsed: readonly string[];
+  toolActivities?: readonly AgentToolActivity[];
   startedAtMs: number;
 }
 
@@ -68,6 +80,7 @@ export function buildTurnMessageBlocks(
 
   const thinkingText = (liveTurn ? liveTurn.thinkingText : (run.thinkingText ?? "")).trim();
   const toolsUsed = liveTurn ? [...liveTurn.toolsUsed] : [...(run.toolsUsed ?? [])];
+  const activities = (liveTurn ? liveTurn.toolActivities : run.toolActivities) ?? undefined;
   const replyText = liveTurn ? liveTurn.text : (run.responseText ?? "");
 
   let durationMs: number | null = run.durationMs ?? null;
@@ -88,10 +101,11 @@ export function buildTurnMessageBlocks(
     });
   }
 
-  if (toolsUsed.length > 0) {
+  if (toolsUsed.length > 0 || activities?.length) {
     blocks.push({
       type: "tool_trace",
       tools: toolsUsed,
+      ...(activities?.length ? { activities } : {}),
       running: isStreaming,
     });
   }

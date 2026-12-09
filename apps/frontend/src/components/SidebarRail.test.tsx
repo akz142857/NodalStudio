@@ -32,21 +32,43 @@ describe("SidebarRail", () => {
   it("resizes the left sidebar by pointer and keyboard", () => {
     const onResize = vi.fn();
     render(
-      <SidebarRail
-        side="left"
-        expanded
-        width={272}
-        minWidth={220}
-        maxWidth={480}
-        onResize={onResize}
-        onToggle={vi.fn()}
-      />,
+      <>
+        <SidebarRail
+          side="left"
+          expanded
+          width={272}
+          minWidth={220}
+          maxWidth={480}
+          onResize={onResize}
+          onToggle={vi.fn()}
+        />
+        <SidebarRail
+          side="right"
+          expanded
+          width={280}
+          minWidth={220}
+          maxWidth={480}
+          onResize={vi.fn()}
+          onToggle={vi.fn()}
+        />
+      </>,
     );
 
     const separator = screen.getByRole("separator", { name: "Resize left sidebar" });
+    const rightSeparator = screen.getByRole("separator", { name: "Resize right inspector" });
     fireEvent.pointerDown(separator, { button: 0, isPrimary: true, pointerId: 1, clientX: 272 });
+    expect(separator).toHaveAttribute("data-resizing", "true");
+    expect(rightSeparator).not.toHaveAttribute("data-resizing");
     fireEvent.pointerMove(window, { pointerId: 1, clientX: 340 });
     expect(onResize).toHaveBeenCalledWith(340);
+    fireEvent.pointerUp(window, { pointerId: 1 });
+    expect(separator).not.toHaveAttribute("data-resizing");
+
+    fireEvent.pointerDown(rightSeparator, { button: 0, isPrimary: true, pointerId: 1, clientX: 700 });
+    expect(rightSeparator).toHaveAttribute("data-resizing", "true");
+    fireEvent.pointerCancel(window, { pointerId: 1 });
+    expect(rightSeparator).not.toHaveAttribute("data-resizing");
+    expect(onResize).toHaveBeenCalledTimes(1);
 
     fireEvent.keyDown(separator, { key: "ArrowLeft" });
     expect(onResize).toHaveBeenLastCalledWith(256);

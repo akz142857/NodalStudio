@@ -73,9 +73,11 @@ const AUTONOMY_STOPS: ReadonlyArray<{
 
 export function LeadModeMenuButton({
   value,
+  canOrchestrate,
   onChange,
 }: {
   value: OrchestratorMode;
+  canOrchestrate: boolean;
   onChange: (next: OrchestratorMode) => void;
 }) {
   const { t } = useI18n();
@@ -118,6 +120,7 @@ export function LeadModeMenuButton({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`${t("agentsWorkspace.orchestrator.modeToggleLabel")}: ${t(activeOption.labelKey)}`}
+        title={!canOrchestrate ? t("agentsWorkspace.orchestrator.requiresReadOnlyEngine") : undefined}
         data-mode={value}
         data-open={open ? "true" : "false"}
         onClick={() => setOpen((prev) => !prev)}
@@ -144,6 +147,7 @@ export function LeadModeMenuButton({
                 type="button"
                 role="menuitemradio"
                 aria-checked={selected}
+                disabled={!canOrchestrate && option.key !== "direct"}
                 className="agents-composer-mode-item"
                 data-selected={selected ? "true" : "false"}
                 onClick={() => {
