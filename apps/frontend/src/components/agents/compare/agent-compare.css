@@ -662,38 +662,6 @@
   color: var(--ds-danger);
 }
 
-.ds-surface .agents-composer-compare-trigger,
-.agents-composer-compare-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--ds-space-1);
-  min-height: var(--ds-control-height-small);
-  height: var(--ds-control-height-small);
-  padding: 0 var(--ds-space-2);
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-control);
-  background: transparent;
-  color: var(--ds-secondary);
-  font-family: var(--ds-font-ui);
-  font-size: var(--ds-text-caption);
-  cursor: pointer;
-}
-
-.agents-composer-compare-trigger:hover:not(:disabled) {
-  background: var(--ds-hover);
-  color: var(--ds-text);
-}
-
-.agents-composer-compare-trigger:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.agents-composer-compare-trigger svg {
-  width: 13px;
-  height: 13px;
-}
-
 .agents-bootstrap-status-row {
   display: flex;
   align-items: center;

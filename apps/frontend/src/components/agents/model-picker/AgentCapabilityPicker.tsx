@@ -15,7 +15,7 @@ import type {
 } from "../../../platform/agent-tools";
 import { ActionIcon } from "../../ActionIcon";
 import { isKeyboardComposing } from "../../keyboard-composition";
-import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu } from "../../popup-layout";
+import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu, revealListItem } from "../../popup-layout";
 import {
   type AgentCliSandboxMode,
   type AgentNativeTool,
@@ -86,6 +86,7 @@ export function AgentCapabilityPicker({
   const { t } = useI18n();
   const anchorRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const modelListRef = useRef<HTMLDivElement>(null);
   const popupId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
@@ -157,7 +158,7 @@ export function AgentCapabilityPicker({
   }
 
   useLayoutEffect(() => {
-    if (!open || !portalHost) return;
+    if (!open) return;
     const trigger = triggerRef.current;
     const menu = menuRef.current;
     if (!trigger || !menu) return;
@@ -166,14 +167,24 @@ export function AgentCapabilityPicker({
     const position = () => {
       origin = trigger.getBoundingClientRect();
       const scale = appUiScale();
-      const alignRight = getComputedStyle(trigger).direction !== "rtl";
-      placeViewportMenu(menu, {
-        x: alignRight ? origin.right : origin.left,
-        y: origin.bottom + 6 * scale,
-        above: origin.top - 6 * scale,
-        inset: 12,
-        alignRight,
-      }, scale);
+      if (portalHost) {
+        const alignRight = getComputedStyle(trigger).direction !== "rtl";
+        placeViewportMenu(menu, {
+          x: alignRight ? origin.right : origin.left,
+          y: origin.bottom + 6 * scale,
+          above: origin.top - 6 * scale,
+          inset: 12,
+          alignRight,
+        }, scale);
+      } else {
+        const space = placement === "up" ? origin.top : window.innerHeight - origin.bottom;
+        menu.style.setProperty("--agent-cap-available-height", `${Math.max(0, space / scale - 20)}px`);
+        menu.style.removeProperty("--agent-cap-inline-offset");
+        const bounds = menu.getBoundingClientRect();
+        const margin = 12 * scale;
+        const left = Math.max(margin, Math.min(bounds.left, window.innerWidth - margin - bounds.width));
+        menu.style.setProperty("--agent-cap-inline-offset", `${(left - bounds.left) / scale}px`);
+      }
     };
     const onScroll = (event: Event) => {
       if (event.target instanceof Node && menu.contains(event.target)) return;
@@ -190,19 +201,25 @@ export function AgentCapabilityPicker({
       window.removeEventListener("resize", position);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open, portalHost]);
+  }, [open, placement, portalHost]);
 
   useEffect(() => {
-    if (!open || (!showFilterInput && !portalHost)) return;
+    if (!open) return;
     const frame = window.requestAnimationFrame(() => {
       const menu = menuRef.current;
       const first = showFilterInput ? filterInputRef.current
         : menu?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')
           ?? menu?.querySelector<HTMLElement>(".agent-cap-model-row-default");
-      focusMenuItem(menu, first ?? undefined);
+      focusMenuItem(showFilterInput ? menu : modelListRef.current, first ?? undefined);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [open, portalHost, showFilterInput]);
+
+  useLayoutEffect(() => {
+    if (!open || !sandboxExpanded) return;
+    const menu = menuRef.current;
+    revealListItem(menu, menu?.querySelector(".agent-cap-sandbox-list"));
+  }, [open, sandboxExpanded]);
 
   useEffect(() => {
     if (!open) return;
@@ -417,10 +434,10 @@ export function AgentCapabilityPicker({
 
       {/* Flat Single-Surface Model List */}
       <div
+        ref={modelListRef}
         className="agent-cap-model-list"
         role="listbox"
         aria-label={toolLabels[boundTool]}
-        data-scrollable={showMore || showFilterInput ? "true" : "false"}
       >
         {filteredModels ? (
           filteredModels.length > 0 ? (
@@ -488,43 +505,35 @@ export function AgentCapabilityPicker({
               );
             })}
 
-            {moreModels.length > 0 && (
-              <>
+            {showMore && moreModels.map((model) => {
+              const selected = resolved.model === model.id;
+              return (
                 <button
+                  key={model.id}
                   type="button"
-                  className="agent-cap-more-toggle"
-                  aria-expanded={showMore}
-                  onClick={() => setShowMore((prev) => !prev)}
+                  role="option"
+                  aria-selected={selected}
+                  className="agent-cap-model-row"
+                  data-selected={selected ? "true" : "false"}
+                  onClick={() => commitModel(model.id)}
                 >
-                  <span>
-                    {showMore
-                      ? t("agentsWorkspace.modelPicker.lessModels")
-                      : t("agentsWorkspace.modelPicker.moreModels", { count: moreModels.length })}
-                  </span>
-                  <ActionIcon name={showMore ? "chevronDown" : "chevronRight"} />
+                  <span className="agent-cap-model-name">{model.displayName}</span>
+                  {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
                 </button>
-                {showMore && moreModels.map((model) => {
-                  const selected = resolved.model === model.id;
-                  return (
-                    <button
-                      key={model.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className="agent-cap-model-row"
-                      data-selected={selected ? "true" : "false"}
-                      onClick={() => commitModel(model.id)}
-                    >
-                      <span className="agent-cap-model-name">{model.displayName}</span>
-                      {selected && <ActionIcon name="check" className="agent-cap-check-icon" />}
-                    </button>
-                  );
-                })}
-              </>
-            )}
+              );
+            })}
           </>
         )}
       </div>
+
+      {!filteredModels && moreModels.length > 0 && (
+        <button type="button" className="agent-cap-more-toggle" aria-expanded={showMore}
+          onClick={() => setShowMore((prev) => !prev)}>
+          <span>{showMore ? t("agentsWorkspace.modelPicker.lessModels")
+            : t("agentsWorkspace.modelPicker.moreModels", { count: moreModels.length })}</span>
+          <ActionIcon name={showMore ? "chevronDown" : "chevronRight"} />
+        </button>
+      )}
 
       {effortStops.length > 1 && (
         <div className="agent-cap-section">

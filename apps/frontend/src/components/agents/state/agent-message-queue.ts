@@ -1,6 +1,6 @@
 import { createStore } from "zustand";
 import type { AgentDraftAttachment } from "../agent-draft-attachments";
-import type { ComposerReference } from "../composer-references";
+import type { ComposerMention, ComposerReference } from "../composer-references";
 
 export type QueuePauseReason = "stopped" | "failed" | "uncertain" | "worktree" | "review" | "database" | "reference" | "unavailable" | "authorization";
 export type QueuedTurnResult = "completed" | QueuePauseReason;
@@ -10,6 +10,7 @@ export interface QueuedMessageDraft {
   quote?: { sourceLabel: string; branchNote: string; replyText: string };
   attachments: readonly AgentDraftAttachment[];
   references: readonly ComposerReference[];
+  mentions?: readonly ComposerMention[];
   databaseLabel?: string;
 }
 
@@ -62,8 +63,8 @@ export function createAgentMessageQueue() {
       edit: (key, id) => update(key, (queue) => {
         const message = queue.messages.find((entry) => entry.id === id);
         if (!message || queue.editing || queue.sending === id) return queue;
-        const { text, quote, attachments, references, databaseLabel } = message;
-        return { ...queue, editing: { id, draft: { text, quote, attachments, references, databaseLabel } } };
+        const { text, quote, attachments, references, mentions, databaseLabel } = message;
+        return { ...queue, editing: { id, draft: { text, quote, attachments, references, mentions, databaseLabel } } };
       }),
       updateEdit: (key, draft) => update(key, (queue) => queue.editing ? { ...queue, editing: { ...queue.editing, draft } } : queue),
       finishEdit: (key, save) => update(key, (queue) => {

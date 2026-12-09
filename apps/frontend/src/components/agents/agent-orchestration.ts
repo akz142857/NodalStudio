@@ -179,28 +179,32 @@ const LEAD_PREFS_STORAGE_KEY = "nodalstudio.agents.leadPrefs.v1";
 const MAX_STORED_REPOS = 12;
 
 export interface LeadOrchestratorPrefs {
-  mode: OrchestratorMode;
   autonomy: AutonomyLevel;
+  modeBySession: Record<string, Exclude<OrchestratorMode, "auto">>;
 }
 
 export function loadLeadOrchestratorPrefs(): LeadOrchestratorPrefs {
+  const defaults: LeadOrchestratorPrefs = { autonomy: "L2", modeBySession: {} };
   try {
     const raw = window.localStorage.getItem(LEAD_PREFS_STORAGE_KEY);
-    if (!raw) return { mode: "auto", autonomy: "L2" };
+    if (!raw) return defaults;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { mode: "auto", autonomy: "L2" };
+      return defaults;
     }
     const rec = parsed as Record<string, unknown>;
-    const mode: OrchestratorMode = rec.mode === "auto" || rec.mode === "orchestrate" || rec.mode === "direct"
-      ? rec.mode
-      : "auto";
     const autonomy: AutonomyLevel = rec.autonomy === "L1" || rec.autonomy === "L2" || rec.autonomy === "L3"
       ? rec.autonomy
       : "L2";
-    return { mode, autonomy };
+    const modeBySession: LeadOrchestratorPrefs["modeBySession"] = {};
+    if (rec.modeBySession && typeof rec.modeBySession === "object" && !Array.isArray(rec.modeBySession)) {
+      for (const [key, mode] of Object.entries(rec.modeBySession)) {
+        if (mode === "direct" || mode === "orchestrate") modeBySession[key] = mode;
+      }
+    }
+    return { autonomy, modeBySession };
   } catch {
-    return { mode: "auto", autonomy: "L2" };
+    return defaults;
   }
 }
 

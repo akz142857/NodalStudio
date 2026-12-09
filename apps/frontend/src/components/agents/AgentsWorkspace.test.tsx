@@ -221,11 +221,22 @@ describe("AgentsWorkspace Agent Roster", () => {
     // Top toolbar no longer has the clunky Handoff button
     expect(screen.queryByRole("button", { name: "Handoff" })).toBeNull();
 
-    // Clicking the capability trigger opens the lightweight single-engine model & capability menu
-    fireEvent.click(screen.getByRole("button", { name: /Engine: Codex/ }));
-    expect(screen.getByRole("dialog", { name: /Codex · Model/ })).toBeTruthy();
+    const modelTrigger = screen.getByRole("button", { name: /Engine: Codex/ });
+    const triggerBounds = vi.spyOn(modelTrigger, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(16, window.innerHeight - 220, 120, 32));
+    fireEvent.click(modelTrigger);
+    const modelMenu = screen.getByRole("dialog", { name: /Codex · Model/ });
+    expect(modelMenu.style.getPropertyValue("--agent-cap-available-height")).toBe("168px");
+    const modelList = within(modelMenu).getByRole("listbox", { name: "Codex" });
+    const moreModels = within(modelMenu).getByRole("button", { name: /More models/ });
+    expect(modelList).not.toContainElement(moreModels);
+    fireEvent.click(moreModels);
+    fireEvent.click(within(modelMenu).getByRole("button", { name: /CLI Sandbox/ }));
+    expect(within(modelMenu).getByRole("radiogroup", { name: "CLI Sandbox" })).toBeVisible();
+    expect(within(modelMenu).getByRole("radiogroup", { name: "Reasoning effort" })).toBeVisible();
     // Selecting a model within the agent's bound engine updates the trigger and closes the menu
     fireEvent.click(screen.getByRole("option", { name: "GPT-5.4" }));
+    triggerBounds.mockRestore();
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Engine: Codex · GPT-5\.4/ })).toBeTruthy();
     });
@@ -327,7 +338,10 @@ describe("AgentsWorkspace Agent Roster", () => {
     driverMocks.runAgentCliTurn.mockResolvedValue({ content: "Candidate output", exitCode: 0 });
 
     renderWorkspace({ codeReview: project });
-    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    const composer = await screen.findByRole("textbox", { name: "Message" });
+    act(() => composer.focus());
+    fireEvent.change(composer, { target: { value: "/compare" } });
+    fireEvent.click(await screen.findByRole("option", { name: /\/compare.*Compare Run/ }));
     const modal = screen.getByRole("dialog", { name: "Compare Agents" });
     expect(screen.queryByRole("tab", { name: /Schema Reviewer/ })).not.toBeInTheDocument();
     expect(within(modal).queryByRole("checkbox", { name: /Schema Reviewer/ })).not.toBeInTheDocument();
@@ -554,7 +568,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(buildInteractiveCliCommand("claude_code", "--evil")).toBe("claude");
   });
 
-  it("exposes Lead Agent Auto/Orchestrate/Direct upward menu and tactile L1/L2/L3 autonomy slider in the composer footer only on the Lead session", async () => {
+  it("keeps task delegation folded into the lead's execution settings beside Send", async () => {
     const mockProject = {
       id: "proj-1",
       key: "repo-demo",
@@ -583,40 +597,48 @@ describe("AgentsWorkspace Agent Roster", () => {
     };
     renderWorkspace({ codeReview: mockCodeReview });
 
-    // Default mode is Auto, autonomy trigger shows Guided (L2), and Quick Prompts button is removed
-    const modeTrigger = await screen.findByRole("button", { name: /Lead Agent operating mode: Auto/ });
-    expect(modeTrigger).toHaveTextContent("Auto");
-    expect(screen.queryByRole("button", { name: "Quick Prompts" })).toBeNull();
+    const inspector = within(screen.getByRole("complementary", { name: "Shared Context Dock" }));
+    expect(inspector.getByRole("tab", { name: "Mission" })).toBeVisible();
+    expect(inspector.queryByRole("button", { name: /Collaboration Mode|Task delegation/ })).toBeNull();
+    const autonomyTrigger = await screen.findByRole("button", { name: /Confirmation policy: Plan confirmation \(L2\)/ });
+    expect(autonomyTrigger.parentElement?.parentElement).toContainElement(screen.getByRole("button", { name: "Send" }));
 
-    const autonomyTrigger = screen.getByRole("button", { name: /Autonomy level: Guided \(L2\)/ });
-    expect(autonomyTrigger).toHaveTextContent("Guided");
-
-    // Open clean minimal slider popover (no decorative reset button or sparkle dots) and adjust via keyboard & scale buttons
     fireEvent.click(autonomyTrigger);
-    const slider = screen.getByRole("slider", { name: "Autonomy level" });
+    const settings = screen.getByRole("dialog", { name: "Execution settings" });
+    const delegation = within(settings).getByText("Task delegation", { selector: "summary" });
+    expect(delegation.closest("details")).not.toHaveAttribute("open");
+    const slider = screen.getByRole("slider", { name: "Confirmation policy" });
     expect(slider).toHaveAttribute("aria-valuenow", "2");
-    expect(screen.queryByRole("button", { name: /Reset to default/ })).toBeNull();
-    expect(document.querySelector(".agents-autonomy-sparkle")).toBeNull();
-    fireEvent.keyDown(slider, { key: "ArrowRight" });
-    expect(screen.getByRole("slider", { name: "Autonomy level" })).toHaveAttribute("aria-valuenow", "3");
-    fireEvent.click(screen.getByRole("button", { name: "Guided" }));
-    expect(screen.getByRole("slider", { name: "Autonomy level" })).toHaveAttribute("aria-valuenow", "2");
+    expect(slider).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Step-by-Step (L1)");
+    expect(slider.style.getPropertyValue("--agents-autonomy-position")).toBe("0");
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Automatic execution (L3)");
+    expect(slider.style.getPropertyValue("--agents-autonomy-position")).toBe("1");
+    fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
+    expect(slider).toHaveAttribute("aria-valuenow", "2");
+    expect(slider).toHaveFocus();
+    fireEvent.click(delegation);
+    expect(screen.getByRole("radio", { name: "Delegate as needed" })).toBeChecked();
+    fireEvent.click(screen.getByRole("radio", { name: "Current agent only" }));
+    const directTrigger = screen.getByRole("button", { name: "Current agent only" });
+    expect(directTrigger).toBe(autonomyTrigger);
+    expect(screen.queryByRole("slider", { name: "Confirmation policy" })).toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
-
-    // Open Image-3 style mode menu and switch to Direct -> hides autonomy slider trigger
-    fireEvent.click(modeTrigger);
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Direct/ }));
-    expect(screen.getByRole("button", { name: /Lead Agent operating mode: Direct/ })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Autonomy level:/ })).toBeNull();
-
-    // Switch to Orchestrate -> autonomy slider returns; switching to a specialist hides Lead controls
-    fireEvent.click(screen.getByRole("button", { name: /Lead Agent operating mode: Direct/ }));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Orchestrate/ }));
-    expect(screen.getByRole("button", { name: /Autonomy level: Guided \(L2\)/ })).toBeTruthy();
+    expect(directTrigger).toHaveFocus();
+    fireEvent.click(directTrigger);
+    const reopenedDelegation = screen.getByText("Task delegation", { selector: "summary" });
+    expect(reopenedDelegation).toHaveFocus();
+    fireEvent.click(reopenedDelegation);
+    fireEvent.click(screen.getByRole("radio", { name: "Force orchestration" }));
+    expect(screen.getByText("Force orchestration", { selector: ".agents-lead-mode-badge" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /Confirmation policy: Plan confirmation/ })).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "Add Agent" }));
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /Lead Agent operating mode:/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Confirmation policy:|Current agent only/ })).toBeNull();
     });
   });
 

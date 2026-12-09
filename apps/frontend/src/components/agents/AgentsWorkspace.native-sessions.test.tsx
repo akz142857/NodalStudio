@@ -1,6 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import { invoke } from "../../platform/desktop-invoke";
@@ -372,11 +371,9 @@ describe("project-native Codex conversations", () => {
     const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
     fireEvent.click(await within(roster).findByRole("button", { name: /Project lead.*AGY/ }));
     fireEvent.click(await within(roster).findByRole("button", { name: "New conversation" }));
-    const mode = await screen.findByRole("button", { name: "Lead Agent operating mode: Direct" });
-    fireEvent.click(mode);
-    expect(screen.getByRole("menuitemradio", { name: /^Orchestrate/ })).toBeDisabled();
-    fireEvent.keyDown(mode, { key: "Escape" });
+    await within(roster).findByRole("tab", { name: "Untitled conversation", selected: true });
     const editor = await screen.findByPlaceholderText(/Message Google Antigravity/);
+    expect(screen.queryByRole("button", { name: /Confirmation policy:|Current agent only/ })).toBeNull();
     fireEvent.change(editor, { target: { value: "Reply with a short greeting" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({
@@ -514,6 +511,27 @@ describe("project-native Codex conversations", () => {
     expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 
+  it("opens the Add Agent menu on the first click when multiple engines are available", async () => {
+    discoverable = [];
+    vi.mocked(detectNativeAgentTools).mockResolvedValue([
+      { id: "codex", displayName: "Codex", binaryName: "codex", available: true,
+        launchSupported: true, resolvedPath: "/bin/codex", launchMode: "terminal" },
+      { id: "claude_code", displayName: "Claude Code", binaryName: "claude", available: true,
+        launchSupported: true, resolvedPath: "/bin/claude", launchMode: "terminal" },
+    ]);
+    render(workspace(project(tree), client()));
+    const add = await screen.findByRole("button", { name: "Add Agent" });
+    await waitFor(() => expect(add).toHaveAttribute("aria-haspopup", "menu"));
+    fireEvent.click(add);
+    expect(screen.getByRole("menuitem", { name: "Codex" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Claude Code" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(add).toHaveFocus();
+    expect(add).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(add);
+    expect(screen.getByRole("menuitem", { name: "Codex" })).toBeVisible();
+  });
+
   it("finds an agent’s older chat even when the first project page is filled by other conversations", async () => {
     discoverable = [];
     rows = [...Array.from({ length: 50 }, (_, i) => ({ ...unviewed, localSessionId: "external-" + i, providerSessionId: "provider-" + i })),
@@ -529,14 +547,25 @@ describe("project-native Codex conversations", () => {
     expect(screen.queryByRole("tab", { name: /Migration conversation/ })).toBeNull();
   });
 
-  it("keeps drafts and orchestration identities separate for two conversations using the same lead and worktree", async () => {
+  it("keeps drafts and collaboration overrides separate for conversations using the same lead and worktree", async () => {
     rows = [summary, unviewed].map(session => ({ ...session, source: "nodal", roleId: "lead" }));
     discoverable = [];
-    render(workspace(project(tree), client()));
+    localStorage.setItem("nodalstudio.agents.leadPrefs.v1", JSON.stringify({ mode: "direct", autonomy: "L1" }));
+    const open = () => render(workspace(project(tree), client()));
+    const initial = open();
     fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
     const first = await screen.findByRole("tab", { name: /Migration conversation/ });
     const second = await screen.findByRole("tab", { name: /Unviewed conversation/ });
+    function openDelegationSettings() {
+      fireEvent.click(screen.getByRole("button", { name: /Confirmation policy: Step-by-Step/ }));
+      const dialog = screen.getByRole("dialog", { name: "Execution settings" });
+      fireEvent.click(within(dialog).getByText("Task delegation", { selector: "summary" }));
+      return within(dialog);
+    }
     fireEvent.click(first);
+    fireEvent.click(openDelegationSettings().getByRole("radio", { name: "Force orchestration" }));
+    expect(screen.getByText("Force orchestration", { selector: ".agents-lead-mode-badge" })).toBeVisible();
+    fireEvent.keyDown(document, { key: "Escape" });
     first.focus();
     fireEvent.keyDown(first, { key: "End" });
     expect(second).toHaveFocus();
@@ -544,17 +573,27 @@ describe("project-native Codex conversations", () => {
     const input = () => screen.getByPlaceholderText(/Message Codex/);
     fireEvent.change(input(), { target: { value: "Draft for A" } });
     fireEvent.click(second);
+    expect(openDelegationSettings().getByRole("radio", { name: "Delegate as needed" })).toBeChecked();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByText("Force orchestration", { selector: ".agents-lead-mode-badge" })).toBeNull();
     expect(input()).toHaveValue("");
     fireEvent.change(input(), { target: { value: "Draft for Z" } });
     fireEvent.click(first);
     expect(input()).toHaveValue("Draft for A");
     expect(runAgentCliTurn).not.toHaveBeenCalled();
-    for (const [id, title] of [["local-A", /Migration conversation/], ["local-Z", /Unviewed conversation/]] as const) {
+    for (const [id, title, mode] of [
+      ["local-A", /Migration conversation/, "orchestrate"], ["local-Z", /Unviewed conversation/, "auto"],
+    ] as const) {
       fireEvent.click(await screen.findByRole("tab", { name: title }));
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       await waitFor(() => expect(vi.mocked(runAgentCliTurn).mock.calls.at(-1)?.[0].orchestration)
-        .toMatchObject({ leadRoleId: "lead", leadSessionId: id }));
+        .toMatchObject({ leadRoleId: "lead", leadSessionId: id, orchestratorMode: mode, autonomyLevel: "L1" }));
     }
+    initial.unmount();
+    open();
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    expect(openDelegationSettings().getByRole("radio", { name: "Force orchestration" })).toBeChecked();
   });
 
   it("keeps database selections separate and sends the previewed scope with the macOS composer shortcut", async () => {
@@ -604,6 +643,13 @@ describe("project-native Codex conversations", () => {
       const attached = scope.getByRole("button", { name: /fixtures.*Schema lookup off.*Structure attached to message/ });
       expect(attached).toHaveAttribute("data-included", "true");
       expect(attached).toHaveFocus();
+      fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+      const dock = within(screen.getByRole("complementary", { name: "Shared Context Dock" }));
+      const codeContext = within(dock.getByRole("region", { name: "Code Context" }));
+      fireEvent.click(codeContext.getByRole("button", { name: "Preview Context" }));
+      expect(codeContext.getByText("migrations/002.sql")).toBeVisible();
+      expect(dock.queryByRole("button", { name: "Copy text" })).not.toBeInTheDocument();
+      expect(dock.queryByText("Attached automatically to chat messages")).not.toBeInTheDocument();
 
       fireEvent.click(second);
       chooseSource();
@@ -863,20 +909,18 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
   });
 
-  it("opens Context from the insertion point and gives IME, Escape, Tab and modified Return their own behavior", async () => {
+  it("treats /context as draft text and handles IME, Escape, Tab and modified Return for /compare", async () => {
     discoverable = [];
     rows = [{ ...summary, source: "nodal", roleId: "lead" }];
-    const code = project(tree);
-    function OpenableWorkspace() {
-      const [open, setOpen] = useState(false);
-      return <AgentsWorkspace nativeSessionsEnabled codeReview={code} contextDockOpen={open} setContextDockOpen={setOpen} />;
-    }
-    render(<QueryClientProvider client={client()}><OpenableWorkspace /></QueryClientProvider>);
+    render(workspace(project(tree), client()));
     fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
     fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
     const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
     act(() => editor.focus());
-    const text = "review /context now";
+    fireEvent.change(editor, { target: { value: "/context" } });
+    expect(editor).toHaveValue("/context");
+    expect(screen.queryByRole("listbox", { name: "Composer actions" })).not.toBeInTheDocument();
+    const text = "review /compare now";
     const offset = text.indexOf(" now");
     function typeCommand() {
       fireEvent.change(editor, { target: { value: text } });
@@ -891,11 +935,11 @@ describe("project-native Codex conversations", () => {
     fireEvent.keyDown(editor, { key: "Escape", isComposing: true });
     expect(screen.queryByRole("listbox", { name: "Composer actions" })).not.toBeInTheDocument();
     fireEvent.compositionEnd(editor);
-    expect(screen.getByRole("option", { name: /\/context/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("option", { name: /\/compare/ })).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
     fireEvent.keyDown(editor, { key: "Enter", repeat: true });
     expect(runAgentCliTurn).not.toHaveBeenCalled();
-    expect(screen.queryByRole("tab", { name: "Context" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Compare Agents" })).not.toBeInTheDocument();
     fireEvent.keyDown(editor, { key: "Escape" });
     expect(editor).toHaveValue(text);
     expect(editor.selectionStart).toBe(offset);
@@ -909,10 +953,41 @@ describe("project-native Codex conversations", () => {
 
     fireEvent.change(editor, { target: { value: "" } });
     typeCommand();
-    expect(screen.getByRole("option", { name: /\/context/ })).toBeVisible();
+    expect(screen.getByRole("option", { name: /\/compare/ })).toBeVisible();
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(editor).toHaveValue("review now");
-    expect(screen.getByRole("tab", { name: "Context" })).toHaveFocus();
+    expect(screen.getByRole("dialog", { name: "Compare Agents" })).toBeVisible();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("opens the compare dialog from / with the surrounding draft and restores focus on dismiss", async () => {
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead" }];
+    render(workspace(project(tree), client()));
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    expect(screen.queryByRole("button", { name: "Compare Run" })).not.toBeInTheDocument();
+    act(() => editor.focus());
+    const text = "Review / the migration";
+    const caret = text.indexOf(" the");
+    fireEvent.change(editor, { target: { value: text } });
+    editor.setSelectionRange(caret, caret);
+    fireEvent.select(editor);
+    const commands = screen.getByRole("listbox", { name: "Composer actions" });
+    expect(within(commands).getAllByRole("option")).toHaveLength(1);
+    expect(within(commands).getByRole("option", { name: /\/compare.*Compare Run/ })).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const dialog = screen.getByRole("dialog", { name: "Compare Agents" });
+    const task = within(dialog).getByRole("textbox", { name: "Task" });
+    expect(task).toHaveValue("Review the migration");
+    expect(task).toHaveFocus();
+    fireEvent.keyDown(task, { key: "Escape" });
+    expect(dialog).not.toBeInTheDocument();
+    expect(editor).toHaveValue("Review the migration");
+    expect(editor).toHaveFocus();
+    fireEvent.change(editor, { target: { value: "Review the migration @Taoist" } });
+    expect(await screen.findByRole("option", { name: /Taoist Brows/ })).toBeVisible();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 
@@ -924,7 +999,7 @@ describe("project-native Codex conversations", () => {
     const view = { key: { kind: "view" as const, schema: "main", name: "open_orders" }, definition: "SELECT 'contains-no-attachment'", materialized: false, comment: null };
     const loadDatabaseContext = vi.fn(() => Promise.resolve({ ...fixture, snapshot: { ...fixture.snapshot,
       schemas: fixture.snapshot.schemas.map(schema => ({ ...schema, views: [view] })) } }));
-    const files = ["src/orders.ts", "src/obsolete.ts"];
+    const files = ["docs/orders.ts.notes.md", "src/orders.ts", "src/obsolete.ts"];
     let missing = false;
     const agentReferencePaths = vi.fn((_: string, referenced?: readonly string[]) => Promise.resolve({
       paths: referenced?.filter(path => !missing || path !== "src/obsolete.ts") ?? files, limited: false,
@@ -953,20 +1028,35 @@ describe("project-native Codex conversations", () => {
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Database Context" }), { key: "Escape" });
     act(() => editor.focus());
 
-    async function choose(text: string, label: RegExp) {
+    async function choose(text: string, label: RegExp, caret = text.length) {
       fireEvent.change(editor, { target: { value: text } });
-      editor.setSelectionRange(text.length, text.length);
+      editor.setSelectionRange(caret, caret);
       fireEvent.select(editor);
       fireEvent.click(await screen.findByRole("option", { name: label }));
     }
-    await choose("Inspect @main.orders", /main\.orders/);
-    await choose("Inspect @open_orders", /main\.open_orders/);
-    await choose("Inspect @orders.ts", /orders\.ts/);
-    await choose("Inspect @obsolete", /obsolete\.ts/);
-    await choose("Inspect @Review", /Review Agent/);
-    const chips = screen.getByRole("group", { name: "Message references" });
-    expect(within(chips).getAllByRole("button")).toHaveLength(5);
-    expect(editor).toHaveValue("Inspect Review Agent ");
+    await choose("＠Review", /Review Agent/);
+    expect(editor).toHaveValue("@Review Agent ");
+    expect(screen.getByRole("button", { name: "Add to Queue" })).toBeEnabled();
+    editor.setSelectionRange("@Review Agent".length, "@Review Agent".length);
+    fireEvent.select(editor);
+    fireEvent.keyDown(editor, { key: "Backspace" });
+    expect(screen.queryByRole("group", { name: "Message references" })).not.toBeInTheDocument();
+    expect(editor).toHaveFocus();
+    expect(editor).toHaveValue("");
+    await choose("@Review Inspect", /Review Agent/, "@Review".length);
+    await choose(`${editor.value} @main.orders`, /main\.orders/);
+    await choose(`${editor.value}@open_orders`, /main\.open_orders/);
+    const fileDraft = `${editor.value}@orders.ts`;
+    fireEvent.change(editor, { target: { value: fileDraft } });
+    editor.setSelectionRange(fileDraft.length, fileDraft.length);
+    fireEvent.select(editor);
+    const exactFile = await screen.findByRole("option", { name: (_name, option) => option?.getAttribute("title") === "src/orders.ts" });
+    expect(exactFile).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("option", { name: (_name, option) => option?.getAttribute("title") === "docs/orders.ts.notes.md" })).toBeInTheDocument();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await choose(`${editor.value}@obsolete`, /obsolete\.ts/);
+    expect(editor).toHaveValue("@Review Agent Inspect @main.orders @main.open_orders @orders.ts @obsolete.ts ");
+    expect(screen.queryByRole("group", { name: "Message references" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
     expect(screen.queryByRole("group", { name: "Message references" })).not.toBeInTheDocument();
     expect(screen.getByText(/References \(5\)/)).toBeVisible();
@@ -975,13 +1065,14 @@ describe("project-native Codex conversations", () => {
     await act(() => { finishFirst?.(); return Promise.resolve(); });
     expect(await screen.findByText(/A reference is unavailable or no longer matches/)).toBeVisible();
     expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: /More actions for Inspect Review Agent/ }));
+    fireEvent.click(screen.getByRole("button", { name: /More actions for @Review Agent Inspect/ }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Edit…" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove obsolete.ts" }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     fireEvent.click(screen.getByRole("button", { name: "Resume Sending" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
     const delivered = vi.mocked(runAgentCliTurn).mock.calls[1][0];
+    expect(delivered.prompt).toContain("@Review Agent Inspect @main.orders @main.open_orders @src/orders.ts");
     expect(delivered.prompt).toContain('<message_references>');
     expect(delivered.prompt).toContain('"kind": "table"');
     expect(delivered.prompt).toContain('"name": "main.open_orders"');

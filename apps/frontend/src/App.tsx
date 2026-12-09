@@ -414,9 +414,6 @@ export function App() {
   const createdAgentDatabaseNonce = useRef(0);
   const [openAgentConversation, setOpenAgentConversation] = useState<{ session: LocalAgentSession; nonce: number } | null>(null);
   const openAgentConversationNonce = useRef(0);
-  useEffect(() => {
-    if (mode !== "database" && agentConnectionRequest) setAgentConnectionRequest(null);
-  }, [agentConnectionRequest, mode]);
   const agentDatabaseChoices = useMemo(() => dataSources
     .filter((source) => !isServerConnection(source) && !source.connectionSync?.pending
       && (!source.serverSourceId || dataSources.some((server) => server.id === source.serverSourceId && !server.connectionSync?.pending)))
@@ -472,6 +469,9 @@ export function App() {
   })();
   const mode: ViewMode = explicitMode ?? initialWorkspaceMode;
   const viewMode = mode === "changes" ? "explore" : mode;
+  useEffect(() => {
+    if (mode !== "database" && agentConnectionRequest) setAgentConnectionRequest(null);
+  }, [agentConnectionRequest, mode]);
   const globalNote = useGlobalNote(runtime.data?.kind === "desktop");
   const connectionFolder = useQuery({
     queryKey: ["connection-folder-status"],

@@ -80,10 +80,11 @@ import {
 } from "./state/agent-turns-store";
 import { createAgentMessageQueue, type QueuedMessageDraft, type QueuedTurnResult, type QueuePauseReason } from "./state/agent-message-queue";
 import { AgentMessageQueue } from "./AgentMessageQueue";
-import { ComposerReferenceChips, ComposerSuggestions, type ComposerSuggestionGroup } from "./ComposerSuggestions";
+import { ComposerMentionActions, ComposerMentionText, ComposerSuggestions, type ComposerSuggestionGroup } from "./ComposerSuggestions";
 import {
-  composerTokenAt, composerOptionId, replaceComposerToken, formatComposerReferences, hasDatabaseReference, isDatabaseReference,
-  type ComposerReference, type ComposerSuggestion,
+  composerTokenAt, composerOptionId, removeComposerToken, rankComposerMatches, formatComposerReferences, hasDatabaseReference, isDatabaseReference,
+  composerMentionReferences, composerMentionText, insertComposerMention, mapComposerMentions,
+  type ComposerMention, type ComposerReference, type ComposerSuggestion,
 } from "./composer-references";
 import {
   createAgentOrchestrationStore,
@@ -183,8 +184,8 @@ import {
   OrchestratorDecisionDock,
 } from "./AgentOrchestrationCards";
 import {
-  AutonomySliderPopover,
-  LeadModeMenuButton,
+  AgentExecutionPopover,
+  LeadModeBadge,
 } from "./AgentComposerControls";
 import {
   buildOrchestratorTurnConfig,
@@ -421,7 +422,7 @@ function matchesQueuedCommit(head: string | null, expected: string) {
 }
 
 function composerMessage(draft: QueuedMessageDraft, t: Translate) {
-  const text = draft.text.trim();
+  const text = (draft.mentions ? composerMentionText(draft.text, draft.mentions) : draft.text).trim();
   const quote = draft.quote;
   return quote ? buildForwardedQuotePrompt({ ...quote,
     instruction: text || t("agentsWorkspace.forwardPromptLead", { source: quote.sourceLabel, branch: quote.branchNote }),
@@ -438,6 +439,9 @@ const MAX_CHANGED_CONTEXT_PATHS = 40;
 const EMPTY_CONTEXT_PATHS: readonly string[] = [];
 const EMPTY_ONTOLOGY_DEFINITIONS: readonly ConfirmedDefinition[] = [];
 const EMPTY_REFERENCES: readonly ComposerReference[] = [];
+const EMPTY_MENTIONS: readonly ComposerMention[] = [];
+const PROJECT_COMMANDS = ["compare"] as const;
+const NO_COMPOSER_COMMANDS = [] as const;
 
 export function AgentsWorkspace({
   nativeSessionsEnabled = false,
@@ -556,7 +560,7 @@ export function AgentsWorkspace({
   const databasePopoverId = useId();
   const [databasePickerSession, setDatabasePickerSession] = useState<string>();
   const [workspaceWidth, setWorkspaceWidth] = useState(0);
-  const [contextFocus, setContextFocus] = useState<{ section: "database" | "code" | "tab" }>();
+  const [contextFocus, setContextFocus] = useState<{ section: "database" | "code" }>();
   const dockSpace = workspaceWidth - (sidebarOpen ? leftWidth + 1 : 0) - 421;
   const compactInspector = workspaceWidth > 0 && dockSpace < 220;
   const displayedDockWidth = compactInspector ? Math.min(dockWidth, 360)
@@ -590,11 +594,6 @@ export function AgentsWorkspace({
 
   useLayoutEffect(() => {
     if (!contextDockOpen || !contextFocus || !visible) return;
-    if (contextFocus.section === "tab") {
-      workspaceRef.current?.querySelector<HTMLElement>('.agents-inspector-tabs [role="tab"][aria-selected="true"]')?.focus();
-      setContextFocus(undefined);
-      return;
-    }
     const section = workspaceRef.current?.querySelector(`[data-context-section="${contextFocus.section}"]`);
     const first = section?.querySelector<HTMLElement>('[data-context-primary] input:not(:disabled), [data-context-primary] button:not(:disabled)')
       ?? section?.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled):not([data-hidden="true"]), summary');
@@ -602,7 +601,7 @@ export function AgentsWorkspace({
     setContextFocus(undefined);
   }, [contextDockOpen, contextFocus, visible]);
 
-  function openInspectorSection(section: "database" | "code" | "tab", trigger: HTMLElement) {
+  function openInspectorSection(section: "database" | "code", trigger: HTMLElement) {
     inspectorTrigger.current = trigger;
     setInspectorTab("context");
     setContextDockOpen?.(true);
@@ -657,7 +656,7 @@ export function AgentsWorkspace({
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
-  const [referencesBySession, setReferencesBySession] = useState<Record<string, readonly ComposerReference[]>>({});
+  const [mentionsBySession, setMentionsBySession] = useState<Record<string, { text: string; mentions: readonly ComposerMention[] }>>({});
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>(
     () => loadStoredProviderSessions(),
   );
@@ -671,20 +670,12 @@ export function AgentsWorkspace({
   const delegatedRunByRequestIdRef = useRef<Record<string, GitHubLinkedAgentRunRecord>>({});
   const activeLeadRunsRef = useRef<Map<string, ActiveLeadRunMeta>>(new Map());
   const liveTurnScopeByRequestIdRef = useRef<Record<string, string>>({});
-  const [orchestratorMode, setOrchestratorMode] = useState<OrchestratorMode>(
-    () => loadLeadOrchestratorPrefs().mode,
-  );
-  const [autonomyLevel, setAutonomyLevel] = useState<AutonomyLevel>(
-    () => loadLeadOrchestratorPrefs().autonomy,
-  );
-  const handleChangeOrchestratorMode = useCallback((nextMode: OrchestratorMode) => {
-    setOrchestratorMode(nextMode);
-    saveLeadOrchestratorPrefs({ mode: nextMode, autonomy: autonomyLevel });
-  }, [autonomyLevel]);
+  const [leadPrefs, setLeadPrefs] = useState(loadLeadOrchestratorPrefs);
+  const { autonomy: autonomyLevel, modeBySession } = leadPrefs;
+  useEffect(() => saveLeadOrchestratorPrefs(leadPrefs), [leadPrefs]);
   const handleChangeAutonomyLevel = useCallback((nextLevel: AutonomyLevel) => {
-    setAutonomyLevel(nextLevel);
-    saveLeadOrchestratorPrefs({ mode: orchestratorMode, autonomy: nextLevel });
-  }, [orchestratorMode]);
+    setLeadPrefs(prefs => prefs.autonomy === nextLevel ? prefs : { ...prefs, autonomy: nextLevel });
+  }, []);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("mission");
   const [review, setReview] = useState<{
     repoKey: string;
@@ -699,6 +690,7 @@ export function AgentsWorkspace({
   const chatStreamRef = useRef<HTMLDivElement>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const composerMirror = useRef<HTMLDivElement>(null);
   const [composerSelection, setComposerSelection] = useState<{ key: string; start: number; end: number }>();
   const [composerFocused, setComposerFocused] = useState(false);
   const [composerComposing, setComposerComposing] = useState(false);
@@ -1592,6 +1584,16 @@ export function AgentsWorkspace({
   const activeSessionWorktreePath = selectedLocalSession ? selectedLocalSession.cwd : resolveSessionWorktreePath(activeSession);
   const activeConversationId = selectedLocalSession?.localSessionId ?? activeSession.id;
   const activeSessionKey = selectedLocalSession ? `${repoKey}:session:${activeConversationId}` : sessionScopeKey(activeSession.id);
+  const orchestratorMode = modeBySession[activeSessionKey] ?? "auto";
+  function changeSessionMode(key: string, mode: OrchestratorMode) {
+    setLeadPrefs(prefs => {
+      if ((prefs.modeBySession[key] ?? "auto") === mode) return prefs;
+      const next = { ...prefs.modeBySession };
+      if (mode === "auto") delete next[key];
+      else next[key] = mode;
+      return { ...prefs, modeBySession: next };
+    });
+  }
   const databaseBinding = databaseBySession[activeSessionKey];
   const composerDatabaseControls = Boolean(databaseChoices && viewMode === "chat" && !readonlyConversation);
   const databasePickerOpen = visible && composerDatabaseControls && databasePickerSession === activeSessionKey;
@@ -1691,7 +1693,9 @@ export function AgentsWorkspace({
     ? rawSessionGitHubTaskMeta
     : null;
   const activeDraft = draftBySession[activeSessionKey] ?? "";
-  const activeReferences = referencesBySession[activeSessionKey] ?? EMPTY_REFERENCES;
+  const savedMentions = mentionsBySession[activeSessionKey];
+  const activeMentions = savedMentions?.text === activeDraft ? savedMentions.mentions : EMPTY_MENTIONS;
+  const activeReferences = useMemo(() => composerMentionReferences(activeMentions), [activeMentions]);
   useLayoutEffect(() => {
     const caret = pendingCaret.current;
     if (caret?.key !== activeSessionKey || caret.text !== activeDraft) return;
@@ -1916,8 +1920,9 @@ export function AgentsWorkspace({
   const activeVerdict = activePlan ? repoOrchestration.verdictsByPlanId[activePlan.id] ?? null : null;
 
   const isLeadActiveSession = Boolean(activeSession.isLead || activeSession.id === LEAD_AGENT_ID);
-  const canOrchestrateActiveEngine = supportsEnforcedReadOnly(activeTool);
   const activeLeadMode = resolveLeadOrchestratorMode(orchestratorMode, activeTool);
+  const showLeadControls = Boolean(visible && viewMode === "chat" && hasActiveAgent && activeWorktreePath
+    && isLeadActiveSession && supportsEnforcedReadOnly(activeTool) && !readonlyConversation && !activeCompareRun);
   const handleOrchestratorDecision = useCallback(async (decisionId: string, approved: boolean, answer?: string) => {
     const ok = await respondAgentOrchestratorDecision({
       decisionId,
@@ -1975,10 +1980,18 @@ export function AgentsWorkspace({
     ? remoteAiBlockMessage
     : (!sourceStaticAllowed ? t("agentsWorkspace.dbContextRemoteAiBlocked") : null);
 
+  const canOpenCompare = activeWorktreePath && activeProject && activeProject.git !== "folder" && !remoteAiBlocked;
+  const composerCommands = canOpenCompare ? PROJECT_COMMANDS : NO_COMPOSER_COMMANDS;
   const selectionInSession = composerSelection?.key === activeSessionKey ? composerSelection : undefined;
-  const suggestionToken = composerFocused && !composerComposing && visible && viewMode === "chat" && !readonlyConversation
-    ? composerTokenAt(activeDraft, selectionInSession?.start ?? activeDraft.length, selectionInSession?.end ?? activeDraft.length)
+  const focusedMention = composerFocused && !composerComposing && selectionInSession?.start === selectionInSession?.end
+    ? activeMentions.find(mention => selectionInSession && mention.start <= selectionInSession.start && mention.end > selectionInSession.start)
     : undefined;
+  const focusedFile = focusedMention?.reference.kind === "file" ? focusedMention.reference : undefined;
+  const tokenAtCaret = !focusedMention && composerFocused && !composerComposing && visible && viewMode === "chat" && !readonlyConversation
+    ? composerTokenAt(activeDraft, selectionInSession?.start ?? activeDraft.length, selectionInSession?.end ?? activeDraft.length, composerCommands)
+    : undefined;
+  const suggestionToken = tokenAtCaret && !activeMentions.some(mention => mention.end > tokenAtCaret.start && mention.start < tokenAtCaret.end)
+    ? tokenAtCaret : undefined;
   const suggestionKey = suggestionToken && `${activeSessionKey}\0${activeDraft}\0${suggestionToken.start}\0${suggestionToken.query}`;
   const suggestionsOpen = Boolean(suggestionKey && suggestionKey !== dismissedToken);
   const referencePickerOpen = suggestionsOpen && suggestionToken?.kind === "mention";
@@ -1998,53 +2011,58 @@ export function AgentsWorkspace({
     if (!suggestionsOpen) return [];
     if (suggestionKind === "command") return [{
       kind: "command", label: t("agentsWorkspace.references.commands"),
-      items: [{ id: "context", label: "/context", detail: t("agentsWorkspace.references.openContext") }],
+      items: [{ id: "compare", command: "compare", label: "/compare", detail: t("agentsWorkspace.compare.launchButton") }],
     }];
     function suggest(reference: ComposerReference, detail?: string): ComposerSuggestion {
       return { id: reference.id, label: reference.label, detail, reference };
     }
-    function matches(...fields: string[]) {
-      return fields.some(value => value.toLowerCase().includes(referenceQuery));
+    function group<T>(kind: ComposerSuggestionGroup["kind"], label: string, candidates: readonly T[], limit: number,
+      names: (item: T) => readonly [string, ...string[]], suggestion: (item: T) => ComposerSuggestion) {
+      const matches = rankComposerMatches(candidates, referenceQuery, limit, names);
+      return { kind, label, items: matches.map(({ item }) => suggestion(item)), rank: matches[0]?.rank ?? 0 };
     }
     const sourceId = snapshot?.sourceId;
     const database = logicalDbName ?? "";
     const dbReady = Boolean(sourceId && (dbContextAllowed || dbMcpAllowed));
-    const tables = dbReady && sourceId ? allTables.flatMap((table) => {
-      const label = formatTableId(table.key.schema, table.key.name);
-      return matches(label) ? [suggest({ kind: "table", id: JSON.stringify(["table", sourceId, label]), label,
-        sourceId, objectId: label, database }, database)] : [];
-    }).slice(0, 5) : [];
-    const views = dbReady && sourceId ? (snapshot?.schemas ?? []).flatMap(schema => schema.views).flatMap((view) => {
-      const label = formatTableId(view.key.schema, view.key.name);
-      return matches(label) ? [suggest({ kind: "view", id: JSON.stringify(["view", sourceId, label]), label,
-        sourceId, objectId: label, database }, database)] : [];
-    }) : [];
-    const savedViews = dbReady && sourceId ? (semantics?.savedViews ?? []).filter(view => matches(view.name)).map(view => suggest({
-      kind: "savedView", id: JSON.stringify(["savedView", sourceId, view.id]), label: view.name,
-      sourceId, objectId: view.id, database,
-    }, t("agentsWorkspace.references.savedView"))) : [];
-    const files = referenceWorktree ? (referenceFileQuery.data?.paths ?? []).filter(path => matches(path)).slice(0, 7).map(path => {
-      const separator = path.lastIndexOf("/");
-      const label = path.slice(separator + 1);
-      return suggest({ kind: "file", id: JSON.stringify(["file", referenceWorktree, path]), label, path,
-        worktreePath: referenceWorktree }, separator >= 0 ? path.slice(0, separator) : undefined);
-    }) : [];
-    const agents = availableTeam.filter(role => matches(role.label, role.presetKey ?? "")).slice(0, 6).map(role => suggest({
-      kind: "agent", id: JSON.stringify(["agent", role.id]), label: role.label, roleId: role.id,
-    }, NATIVE_TOOL_SHORT_LABELS[role.nativeTool ?? defaultNativeTool]));
-    return [
-      { kind: "table", label: t("agentsWorkspace.references.tables"), items: tables },
-      { kind: "view", label: t("agentsWorkspace.references.views"), items: [...views, ...savedViews].slice(0, 6) },
-      { kind: "file", label: t("agentsWorkspace.references.files"), items: files },
-      { kind: "agent", label: t("agentsWorkspace.references.agents"), items: agents },
-    ];
+    const files = referenceWorktree ? [group("file", t("agentsWorkspace.references.files"), referenceFileQuery.data?.paths ?? [], 7,
+      path => [path.slice(path.lastIndexOf("/") + 1), path], path => {
+        const label = path.slice(path.lastIndexOf("/") + 1);
+        return suggest({ kind: "file", id: JSON.stringify(["file", referenceWorktree, path]), label, path,
+          worktreePath: referenceWorktree }, path === label ? undefined : path);
+      })] : [];
+    const objects = dbReady && sourceId ? [
+      group("table", t("agentsWorkspace.references.tables"), allTables, 5,
+        table => [table.key.name, formatTableId(table.key.schema, table.key.name)], table => {
+          const label = formatTableId(table.key.schema, table.key.name);
+          return suggest({ kind: "table", id: JSON.stringify(["table", sourceId, label]), label,
+            sourceId, objectId: label, database }, database);
+        }),
+      group("view", t("agentsWorkspace.references.views"), (snapshot?.schemas ?? []).flatMap(schema => schema.views), 5,
+        view => [view.key.name, formatTableId(view.key.schema, view.key.name)], view => {
+          const label = formatTableId(view.key.schema, view.key.name);
+          return suggest({ kind: "view", id: JSON.stringify(["view", sourceId, label]), label,
+            sourceId, objectId: label, database }, database);
+        }),
+      group("savedView", t("agentsWorkspace.references.savedViews"), semantics?.savedViews ?? [], 5,
+        view => [view.name], view => suggest({ kind: "savedView", id: JSON.stringify(["savedView", sourceId, view.id]), label: view.name,
+          sourceId, objectId: view.id, database }, database)),
+    ] : [];
+    const agents = group("agent", t("agentsWorkspace.references.agents"), availableTeam, 6,
+      role => [role.label, role.presetKey ?? ""], role => suggest({ kind: "agent", id: JSON.stringify(["agent", role.id]),
+        label: role.label, roleId: role.id }, NATIVE_TOOL_SHORT_LABELS[role.nativeTool ?? defaultNativeTool]));
+    return [...files, ...objects, agents].filter(({ items }) => items.length > 0).sort((a, b) => b.rank - a.rank);
   }, [allTables, availableTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, referenceFileQuery.data?.paths,
     referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, t]);
   const composerSuggestions = suggestionGroups.flatMap((group) => group.items);
   const activeSuggestion = (highlightedSuggestion?.token === suggestionKey
     ? composerSuggestions.find(item => item.id === highlightedSuggestion?.id) : undefined) ?? composerSuggestions[0];
-  const suggestionStatus = referencePickerOpen && referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
-    : referencePickerOpen && composerSuggestions.length === 0 ? t("agentsWorkspace.references.empty") : undefined;
+  const suggestionStatus = referencePickerOpen ? [
+    referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
+      : referenceFileQuery.isError ? t("agentsWorkspace.references.fileSearchUnavailable")
+      : referenceFileQuery.data?.limited ? t("agentsWorkspace.references.fileSearchLimited") : undefined,
+    !referenceQuery && !snapshotSourceId && databaseChoices ? t("agentsWorkspace.references.chooseDatabase") : undefined,
+    !referenceFileQuery.isFetching && !composerSuggestions.length ? t("agentsWorkspace.references.empty") : undefined,
+  ].filter((status): status is string => Boolean(status)) : [];
 
   function updateComposerSelection(input: HTMLTextAreaElement) {
     const start = input.selectionStart;
@@ -2053,21 +2071,39 @@ export function AgentsWorkspace({
       ? current : { key: activeSessionKey, start, end });
   }
 
+  function updateComposerMentions(text: string, mentions: readonly ComposerMention[]) {
+    setMentionsBySession(previous => {
+      if (mentions.length) return { ...previous, [activeSessionKey]: { text, mentions } };
+      if (!previous[activeSessionKey]) return previous;
+      const next = { ...previous };
+      delete next[activeSessionKey];
+      return next;
+    });
+  }
+
+  function applyComposerEdit(edit: { text: string; mentions: readonly ComposerMention[]; caret: number }) {
+    pendingCaret.current = { key: activeSessionKey, text: edit.text, offset: edit.caret };
+    setComposerSelection({ key: activeSessionKey, start: edit.caret, end: edit.caret });
+    setDraftBySession(previous => ({ ...previous, [activeSessionKey]: edit.text }));
+    updateComposerMentions(edit.text, edit.mentions);
+  }
+
+  function removeComposerMention(mention: ComposerMention) {
+    applyComposerEdit(removeComposerToken(activeDraft, activeMentions, mention));
+    composerRef.current?.focus();
+  }
+
   function selectComposerSuggestion(suggestion: ComposerSuggestion) {
     if (!suggestionToken) return;
     const reference = suggestion.reference;
-    const replacement = replaceComposerToken(activeDraft, suggestionToken, reference?.label ?? "");
     setDismissedToken(suggestionKey);
-    pendingCaret.current = { key: activeSessionKey, text: replacement.text, offset: replacement.caret };
-    setComposerSelection({ key: activeSessionKey, start: replacement.caret, end: replacement.caret });
-    setDraftBySession(previous => ({ ...previous, [activeSessionKey]: replacement.text }));
     if (reference) {
-      setReferencesBySession(previous => {
-        const references = previous[activeSessionKey] ?? EMPTY_REFERENCES;
-        return references.some(item => item.id === reference.id) ? previous : { ...previous, [activeSessionKey]: [...references, reference] };
-      });
+      applyComposerEdit(insertComposerMention(activeDraft, activeMentions, suggestionToken, reference));
       composerRef.current?.focus();
-    } else if (composerRef.current) openInspectorSection("tab", composerRef.current);
+    } else {
+      applyComposerEdit(removeComposerToken(activeDraft, activeMentions, suggestionToken));
+      setCompareModalOpen(true);
+    }
   }
 
   const localAdaptationEnabled = useContext(LocalAdaptationEnabled);
@@ -2388,12 +2424,12 @@ export function AgentsWorkspace({
     waitingForProjectScope,
   ]);
 
-  const handleOpenFilePath = useCallback((target: { relativePath: string; line?: number; column?: number }) => {
+  const handleOpenFilePath = useCallback((target: { relativePath: string; line?: number; column?: number }, worktreePath = activeSessionWorktreePath) => {
     if (!codeNavigation) return;
     const { relativePath, line, column } = target;
     const absolute = relativePath.startsWith("/") || /^[a-z]:[\\/]/iu.test(relativePath);
     void codeNavigation
-      .resolve({ path: relativePath, absolute, line, column }, activeSessionWorktreePath ?? undefined)
+      .resolve({ path: relativePath, absolute, line, column }, worktreePath ?? undefined)
       .then((resolved) => {
         if (resolved) {
           codeNavigation.open(resolved);
@@ -2419,6 +2455,7 @@ export function AgentsWorkspace({
     const nextHeight = Math.min(Math.max(scrollHeight, minHeight), maxHeight);
     el.style.height = `${nextHeight}px`;
     el.style.overflowY = scrollHeight > maxHeight ? "auto" : "hidden";
+    if (composerMirror.current) composerMirror.current.scrollTop = el.scrollTop;
   }, []);
 
   useLayoutEffect(() => {
@@ -2631,7 +2668,8 @@ export function AgentsWorkspace({
     if (state === "deleted") {
       const key = `${repoKey}:session:${id}`;
       messageQueueStore.getState().discard(key);
-      setReferencesBySession(prev => { const next = { ...prev }; delete next[key]; return next; });
+      changeSessionMode(key, "auto");
+      setMentionsBySession(prev => { const next = { ...prev }; delete next[key]; return next; });
       setDraftBySession(prev => {
         const next = { ...prev };
         delete next[key];
@@ -2867,7 +2905,7 @@ export function AgentsWorkspace({
     compareBaseCommit?: string;
     compareRunId?: string;
     queued?: QueuedTurnContext;
-    references?: readonly ComposerReference[];
+    composerDraft?: QueuedMessageDraft;
   }): Promise<QueuedTurnResult | undefined> {
     const queued = params.queued;
     const turnRuntime = resolveEffectiveAgentRuntime(params.session, workspaceDefaults, defaultNativeTool);
@@ -2882,6 +2920,7 @@ export function AgentsWorkspace({
       return;
     }
     const cleanPrompt = params.userMessage.trim();
+    const retryText = params.composerDraft?.text ?? cleanPrompt;
     const useIndex = useSessionList && !legacyEngines.data?.includes(turnRuntime.tool);
     const liveId = conversation?.localSessionId ?? (useIndex ? crypto.randomUUID() : params.session.id);
     const newDraftKey = useIndex && !conversation && params.consumeComposerDraft ? sessionScopeKey(params.session.id) : null;
@@ -2893,8 +2932,8 @@ export function AgentsWorkspace({
       const activeScopedKey = sessionScopeKey(params.session.id);
       setDraftBySession((prev) => ({
         ...prev,
-        [scopedKey]: prev[scopedKey] || cleanPrompt,
-        ...(activeScopedKey !== scopedKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
+        [scopedKey]: prev[scopedKey] || retryText,
+        ...(activeScopedKey !== scopedKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
       }));
       showToast(t("agentsWorkspace.progress.terminalOwns"), "error");
       return;
@@ -2913,14 +2952,17 @@ export function AgentsWorkspace({
     const requestId = generateAgentRecordId("cli");
     const runId = generateAgentRecordId("run");
     const startedAt = new Date().toISOString();
-    const effectiveOrchestratorMode = resolveLeadOrchestratorMode(params.orchestratorModeOverride ?? orchestratorMode, turnRuntime.tool);
+    const activeScopedKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : sessionScopeKey(params.session.id);
+    const effectiveOrchestratorMode = resolveLeadOrchestratorMode(
+      params.orchestratorModeOverride ?? modeBySession[activeScopedKey] ?? "auto", turnRuntime.tool,
+    );
     const isLeadOrchestrated = Boolean(activeRole.isLead || activeRole.id === LEAD_AGENT_ID)
       && effectiveOrchestratorMode !== "direct";
     if (isLeadOrchestrated && !supportsEnforcedReadOnly(turnRuntime.tool)) {
       showToast(t("agentsWorkspace.orchestrator.requiresReadOnlyEngine"), "error");
       return;
     }
-    const submittedReferences = queued?.references ?? params.references ?? EMPTY_REFERENCES;
+    const submittedReferences = queued?.references ?? params.composerDraft?.references ?? EMPTY_REFERENCES;
     const selectedRoleIds = new Set(submittedReferences.flatMap(reference => reference.kind === "agent" ? [reference.roleId] : []));
     const mentionedSpecialists = isLeadOrchestrated ? Array.from(new Map([
       ...extractMentionedSpecialists(cleanPrompt, availableTeam),
@@ -2936,7 +2978,6 @@ Task: `
       : "";
     const effectiveScopeKey = `${repoKey}:${effectiveWorktreePath}`;
     const scopedSessionKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : `${effectiveScopeKey}:${params.session.id}`;
-    const activeScopedKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : sessionScopeKey(params.session.id);
     const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
     const queueKey = queued?.key ?? (!params.compareBaseCommit && (conversation || params.consumeComposerDraft || !useIndex)
       ? useIndex ? `${repoKey}:session:${liveId}` : activeScopedKey
@@ -3040,8 +3081,12 @@ Task: `
       if (activeScopedKey !== scopedSessionKey) updateSessionGitHubTaskMeta(activeScopedKey, null);
       setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
       if (submittedReferences.length) {
-        const ids = new Set(submittedReferences.map(item => item.id));
-        setReferencesBySession(prev => ({ ...prev, [submittedDraftKey]: (prev[submittedDraftKey] ?? []).filter(item => !ids.has(item.id)) }));
+        setMentionsBySession(previous => {
+          const next = { ...previous };
+          delete next[submittedDraftKey];
+          delete next[scopedSessionKey];
+          return next;
+        });
       }
       if (submittedAttachments.length > 0) {
         const submittedIds = new Set(submittedAttachments.map((item) => item.id));
@@ -3085,13 +3130,12 @@ Task: `
     let preflightFailure: QueuePauseReason | undefined;
     let providerCompleted = false;
     function restoreReferences() {
-      if (queued || !submittedReferences.length) return;
+      const draft = params.composerDraft;
+      if (queued || !draft?.mentions?.length) return;
       const key = newDraftKey && runBindings.current.has(runId) ? `${repoKey}:session:${liveId}` : submittedDraftKey;
-      setReferencesBySession(previous => {
-        const restored = new Map((previous[key] ?? []).map(item => [item.id, item]));
-        for (const item of submittedReferences) restored.set(item.id, item);
-        return { ...previous, [key]: [...restored.values()] };
-      });
+      const entry = { text: draft.text, mentions: draft.mentions };
+      setMentionsBySession(previous => previous[key] ? previous : { ...previous, [key]: entry });
+      setDraftBySession(previous => previous[key] ? previous : { ...previous, [key]: draft.text });
     }
     async function persistResult(run: AgentRunRecord) {
       if (repoKeyRef.current === repoKey) {
@@ -3163,8 +3207,12 @@ Task: `
         runBindings.current.set(runId, { root: sessionProjectRoot, input });
         if (!conversation && params.consumeComposerDraft) {
           const persistedKey = `${repoKey}:session:${saved.localSessionId}`;
+          setLeadPrefs(prefs => {
+            const next = moveNewConversationDraft(prefs.modeBySession, submittedDraftKey, persistedKey);
+            return next === prefs.modeBySession ? prefs : { ...prefs, modeBySession: next };
+          });
           setDraftBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
-          setReferencesBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
+          setMentionsBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
           setAttachmentsBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
           setForwardedQuoteBySession((old) => moveNewConversationDraft(old, submittedDraftKey, persistedKey));
           setQuotePreviewSessionKey((old) => old === submittedDraftKey ? persistedKey : old);
@@ -3305,8 +3353,8 @@ Task: `
           restoreReferences();
           setDraftBySession((prev) => ({
             ...prev,
-            [scopedSessionKey]: prev[scopedSessionKey] || cleanPrompt,
-            ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
+            [scopedSessionKey]: prev[scopedSessionKey] || retryText,
+            ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
           }));
           if (submittedAttachments.length > 0) {
             setAttachmentsBySession((prev) => {
@@ -3404,8 +3452,8 @@ Task: `
         }
         setDraftBySession((prev) => ({
           ...prev,
-          [scopedSessionKey]: prev[scopedSessionKey] || cleanPrompt,
-          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || cleanPrompt } : {}),
+          [scopedSessionKey]: prev[scopedSessionKey] || retryText,
+          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
         }));
       }
       if (!queued && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(errorMessage, "error");
@@ -3753,13 +3801,15 @@ Task: `
       const conversation = task ? await handleStartTaskConversation(task, leadSession) : null;
       if (task && !conversation) return;
       if (!conversation) handleSelectSession(leadSession.id);
+      const resumeKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : sessionScopeKey(leadSession.id);
+      const resumeMode = modeBySession[resumeKey] ?? "auto";
       await executeStreamingTurn({
         session: leadSession,
         conversation,
         boundTask: task ?? undefined,
         userMessage: prep.checkpointPrompt,
         worktreePathOverride: prep.plan.worktreePath || resolveSessionWorktreePath(leadSession),
-        orchestratorModeOverride: orchestratorMode === "direct" ? "orchestrate" : orchestratorMode,
+        orchestratorModeOverride: resumeMode === "direct" ? "orchestrate" : resumeMode,
       });
     } catch (err) {
       const parsed = parseAgentError(err);
@@ -4379,6 +4429,7 @@ Task: `
         const legacyProviderKey = `${repoKey}:${cwd}:${session.id}:${tool}`;
         return await executeStreamingTurn({
           session, conversation, taskMeta, boundTask: selectedTask ?? undefined, worktreePathOverride: cwd,
+          orchestratorModeOverride: orchestratorMode,
           userMessage: composerMessage(message, t),
           queued: { key, attachments: message.attachments, references: message.references, checkout, fixedCommit, includeChanged: includeChangedSummary, database,
             canStart, providerSessionId: () => queueEnvironment.current.providerSessionIdBySession[legacyProviderKey] ?? null, browserMode },
@@ -4386,7 +4437,7 @@ Task: `
       },
     });
     setDraftBySession((previous) => ({ ...previous, [activeSessionKey]: "" }));
-    setReferencesBySession((previous) => ({ ...previous, [activeSessionKey]: EMPTY_REFERENCES }));
+    updateComposerMentions("", EMPTY_MENTIONS);
     setAttachmentsBySession((previous) => ({ ...previous, [activeSessionKey]: [] }));
     setForwardedQuoteBySession((previous) => {
       const next = { ...previous };
@@ -4405,12 +4456,12 @@ Task: `
   function submitComposer() {
     if (!canSubmitComposer || suggestionsOpen || composerComposing) return;
     const draft = { text: activeDraft, quote: forwardedQuoteBySession[activeSessionKey],
-      attachments: attachmentsBySession[activeSessionKey] ?? [], references: activeReferences };
+      attachments: attachmentsBySession[activeSessionKey] ?? [], references: activeReferences, mentions: activeMentions };
     setDismissedToken(suggestionKey);
     composerRef.current?.focus();
     if (composerQueues) enqueueComposer(draft);
     else void executeStreamingTurn({
-      session: activeSession, consumeComposerDraft: true, references: draft.references,
+      session: activeSession, consumeComposerDraft: true, composerDraft: draft,
       userMessage: composerMessage(draft, t),
     });
   }
@@ -4606,11 +4657,14 @@ Task: `
                     icon="add"
                     label={t("agentsWorkspace.addAgent")}
                     disabled={installedTools.length === 0}
+                    aria-haspopup={installedTools.length >= 2 ? "menu" : undefined}
+                    aria-expanded={installedTools.length >= 2 ? Boolean(createAgentMenuAnchor) : undefined}
                     onClick={(event) => {
+                      const anchor = event.currentTarget;
                       if (installedTools.length >= 2) {
-                        setCreateAgentMenuAnchor((cur) => (cur ? null : event.currentTarget));
+                        setCreateAgentMenuAnchor(current => current ? null : anchor);
                       } else {
-                        void handleQuickCreateAgent(installedTools[0]);
+                        void handleQuickCreateAgent(installedTools[0]).catch(err => showToast(parseAgentError(err).message, "error"));
                       }
                     }}
                   />
@@ -4714,6 +4768,7 @@ Task: `
               <strong>{activeSession.label}</strong>
               <ActionIcon name="chevronDown" />
             </button>}
+            {showLeadControls && activeLeadMode === "orchestrate" && <LeadModeBadge />}
             <span className="agents-workspace-toolbar-context">
               {sessionWorktreeName ? t("agentsWorkspace.worktreeToolbarContext", { name: sessionWorktreeName }) : projectName}
               {sessionWorktreeHead ? ` · ${sessionWorktreeHead.slice(0, 8)}` : ""}
@@ -4790,7 +4845,7 @@ Task: `
           )}
           {compareModalOpen && (
             <AgentCompareModal
-              initialPrompt={activeDraft}
+              initialPrompt={composerMentionText(activeDraft, activeMentions)}
               baseCommit={targetCommit}
               baseBranch={changesQuery.data?.git?.branch ?? null}
               bootstrapConfig={worktreeBootstrapQuery.data ?? null}
@@ -5200,12 +5255,9 @@ Task: `
                       {suggestionsOpen && (
                         <ComposerSuggestions listId={suggestionListId} label={t(suggestionKind === "command"
                           ? "agentsWorkspace.references.commands" : "agentsWorkspace.references.suggestions")}
-                          groups={suggestionGroups} activeId={activeSuggestion?.id} status={suggestionStatus} onSelect={selectComposerSuggestion} />
+                          groups={suggestionGroups} activeId={activeSuggestion?.id} statuses={suggestionStatus}
+                          references={activeReferences} onSelect={selectComposerSuggestion} />
                       )}
-                      <ComposerReferenceChips references={activeReferences} onRemove={(id) => {
-                        setReferencesBySession(previous => ({ ...previous, [activeSessionKey]: (previous[activeSessionKey] ?? []).filter(item => item.id !== id) }));
-                        composerRef.current?.focus();
-                      }} />
                       {(() => {
                         const activeAttachments = attachmentsBySession[activeSessionKey] ?? [];
                         if (activeAttachments.length === 0) return null;
@@ -5364,6 +5416,18 @@ Task: `
                         );
                       })()}
 
+                      <div className="agents-chat-editor" data-mentions={activeMentions.length > 0 && !composerComposing || undefined}
+                        onBlur={(event) => {
+                          if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+                          setComposerFocused(false);
+                          setComposerComposing(false);
+                          setDismissedToken(suggestionKey);
+                        }}>
+                      {activeMentions.length > 0 && !composerComposing && (
+                        <div ref={composerMirror} className="agents-chat-input agents-chat-input-mirror" aria-hidden="true">
+                          <ComposerMentionText text={activeDraft} mentions={activeMentions} />
+                        </div>
+                      )}
                       <textarea
                         ref={composerRef}
                         className="agents-chat-input"
@@ -5378,10 +5442,13 @@ Task: `
                           : t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
                         title={mountedActiveTerminal ? t("agentsWorkspace.progress.terminalDraftHint") : undefined}
                         onChange={(event) => {
+                          const input = event.currentTarget;
+                          if (input === document.activeElement) setComposerFocused(true);
                           setDismissedToken(undefined);
                           setHighlightedSuggestion(undefined);
-                          updateComposerSelection(event.currentTarget);
-                          const value = event.currentTarget.value;
+                          updateComposerSelection(input);
+                          const value = input.value;
+                          updateComposerMentions(value, mapComposerMentions(activeMentions, activeDraft, value, input.selectionStart));
                           setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: value }));
                         }}
                         onFocus={(event) => {
@@ -5389,11 +5456,10 @@ Task: `
                           setComposerFocused(true);
                           updateComposerSelection(event.currentTarget);
                         }}
-                        onBlur={() => {
-                          setComposerFocused(false);
-                          setComposerComposing(false);
-                          setDismissedToken(suggestionKey);
+                        onScroll={(event) => {
+                          if (composerMirror.current) composerMirror.current.scrollTop = event.currentTarget.scrollTop;
                         }}
+                        onClick={(event) => updateComposerSelection(event.currentTarget)}
                         onSelect={(event) => updateComposerSelection(event.currentTarget)}
                         onCompositionStart={() => setComposerComposing(true)}
                         onCompositionEnd={(event) => {
@@ -5421,12 +5487,27 @@ Task: `
                             }
                             return;
                           }
+                          const { selectionStart: caret, selectionEnd } = event.currentTarget;
+                          if (caret === selectionEnd && (event.key === "Backspace" || event.key === "Delete")) {
+                            const mention = activeMentions.find(item => event.key === "Backspace"
+                              ? item.start < caret && item.end >= caret : item.start <= caret && item.end > caret);
+                            if (mention) {
+                              event.preventDefault();
+                              if (!event.repeat) removeComposerMention(mention);
+                              return;
+                            }
+                          }
                           if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
                             event.preventDefault();
                             if (!event.repeat) submitComposer();
                           }
                         }}
                       />
+                      {focusedMention && <ComposerMentionActions reference={focusedMention.reference}
+                        onOpenFile={focusedFile && codeNavigation && inspectingActiveWorktree && focusedFile.worktreePath === displayedWorktreePath
+                          ? () => handleOpenFilePath({ relativePath: focusedFile.path }, focusedFile.worktreePath) : undefined}
+                        onRemove={() => removeComposerMention(focusedMention)} />}
+                      </div>
 
                       <div className="agents-chat-composer-footer">
                         <div className="agents-chat-composer-left">
@@ -5448,25 +5529,6 @@ Task: `
                 onChange={(update) => void handleChangeCapability(update)}
                             placement="up"
                           />
-                          {isLeadActiveSession && (
-                            <LeadModeMenuButton
-                              value={activeLeadMode}
-                              canOrchestrate={canOrchestrateActiveEngine}
-                              onChange={handleChangeOrchestratorMode}
-                            />
-                          )}
-                          {activeWorktreePath && activeProject && activeProject.git !== "folder" && (
-                            <button
-                              type="button"
-                              className="agents-composer-compare-trigger"
-                              disabled={remoteAiBlocked}
-                              title={t("agentsWorkspace.compare.launchTooltip")}
-                              onClick={() => setCompareModalOpen(true)}
-                            >
-                              <ActionIcon name="git" />
-                              <span>{t("agentsWorkspace.compare.launchButton")}</span>
-                            </button>
-                          )}
                           <BrowserPreviewPopoverButton
                             repoKey={repoKey}
                             worktreePath={activeWorktreePath}
@@ -5504,10 +5566,13 @@ Task: `
                           )}
                         </div>
                         <div className="agents-chat-composer-right">
-                          {isLeadActiveSession && canOrchestrateActiveEngine && activeLeadMode !== "direct" && (
-                            <AutonomySliderPopover
+                          {showLeadControls && (
+                            <AgentExecutionPopover
+                              key={activeSessionKey}
                               value={autonomyLevel}
                               onChange={handleChangeAutonomyLevel}
+                              mode={activeLeadMode}
+                              onModeChange={(mode) => changeSessionMode(activeSessionKey, mode)}
                             />
                           )}
                           {activeSessionLiveTurn && (
@@ -5657,7 +5722,6 @@ Task: `
             viewMode={viewMode}
             hasMountedContext={Boolean(compiledContextPayload)}
             onInjectIntoTerminal={mountedActiveTerminal && !isLiveActiveSession ? handleInjectIntoTerminal : undefined}
-            onCopyContext={compiledContextPayload ? () => handleCopy(compiledContextPayload, t("codeReview.copied")) : undefined}
             onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
             onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
             onLocateTable={onLocateTable}
@@ -5726,7 +5790,10 @@ Task: `
 
       {createAgentMenuAnchor && installedTools.length > 0 && (
         <SchemaObjectMenu anchor={createAgentMenuAnchor} align="end" name={t("agentsWorkspace.addAgent")} showName={false}
-          onClose={() => setCreateAgentMenuAnchor(null)}
+          onClose={(restoreFocus) => {
+            if (restoreFocus) createAgentMenuAnchor.focus({ preventScroll: true });
+            setCreateAgentMenuAnchor(null);
+          }}
           actions={installedTools.map(tool => ({
             label: NATIVE_TOOL_LABELS[tool], leading: <AgentEngineBrandIcon tool={tool} />,
             run: () => { setCreateAgentMenuAnchor(null); void handleQuickCreateAgent(tool).catch(err => showToast(parseAgentError(err).message, "error")); },

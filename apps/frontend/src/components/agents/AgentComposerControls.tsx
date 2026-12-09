@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useI18n } from "../../i18n";
 import type { AutonomyLevel, OrchestratorMode } from "../../platform/agent-cli-driver";
-import { ActionIcon, type ActionIconName } from "../ActionIcon";
+import { ActionIcon } from "../ActionIcon";
 
 const MODE_OPTIONS: ReadonlyArray<{
   key: OrchestratorMode;
-  icon: ActionIconName;
   labelKey:
     | "agentsWorkspace.orchestrator.modeAuto"
     | "agentsWorkspace.orchestrator.modeOrchestrate"
@@ -17,19 +16,16 @@ const MODE_OPTIONS: ReadonlyArray<{
 }> = [
   {
     key: "auto",
-    icon: "ai",
     labelKey: "agentsWorkspace.orchestrator.modeAuto",
     descKey: "agentsWorkspace.orchestrator.modeAutoDesc",
   },
   {
     key: "orchestrate",
-    icon: "git",
     labelKey: "agentsWorkspace.orchestrator.modeOrchestrate",
     descKey: "agentsWorkspace.orchestrator.modeOrchestrateDesc",
   },
   {
     key: "direct",
-    icon: "comment",
     labelKey: "agentsWorkspace.orchestrator.modeDirect",
     descKey: "agentsWorkspace.orchestrator.modeDirectDesc",
   },
@@ -38,7 +34,6 @@ const MODE_OPTIONS: ReadonlyArray<{
 const AUTONOMY_STOPS: ReadonlyArray<{
   level: AutonomyLevel;
   index: number;
-  fillPercent: number;
   labelKey:
     | "agentsWorkspace.orchestrator.autonomyL1Label"
     | "agentsWorkspace.orchestrator.autonomyL2Label"
@@ -51,152 +46,59 @@ const AUTONOMY_STOPS: ReadonlyArray<{
   {
     level: "L1",
     index: 0,
-    fillPercent: 10,
     labelKey: "agentsWorkspace.orchestrator.autonomyL1Label",
     descKey: "agentsWorkspace.orchestrator.autonomyL1Desc",
   },
   {
     level: "L2",
     index: 1,
-    fillPercent: 55,
     labelKey: "agentsWorkspace.orchestrator.autonomyL2Label",
     descKey: "agentsWorkspace.orchestrator.autonomyL2Desc",
   },
   {
     level: "L3",
     index: 2,
-    fillPercent: 100,
     labelKey: "agentsWorkspace.orchestrator.autonomyL3Label",
     descKey: "agentsWorkspace.orchestrator.autonomyL3Desc",
   },
 ];
 
-export function LeadModeMenuButton({
-  value,
-  canOrchestrate,
-  onChange,
-}: {
-  value: OrchestratorMode;
-  canOrchestrate: boolean;
-  onChange: (next: OrchestratorMode) => void;
-}) {
+export function LeadModeBadge() {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const anchorRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  const activeOption = MODE_OPTIONS.find((opt) => opt.key === value) ?? MODE_OPTIONS[0];
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && !anchorRef.current?.contains(event.target)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
-
-  return (
-    <div className="agents-composer-popover-anchor" ref={anchorRef}>
-      <button
-        ref={triggerRef}
-        type="button"
-        className="agents-composer-mode-trigger"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-label={`${t("agentsWorkspace.orchestrator.modeToggleLabel")}: ${t(activeOption.labelKey)}`}
-        title={!canOrchestrate ? t("agentsWorkspace.orchestrator.requiresReadOnlyEngine") : undefined}
-        data-mode={value}
-        data-open={open ? "true" : "false"}
-        onClick={() => setOpen((prev) => !prev)}
-      >
-        <ActionIcon name={activeOption.icon} />
-        <span>{t(activeOption.labelKey)}</span>
-        <ActionIcon name="chevronDown" className="agents-composer-trigger-caret" />
-      </button>
-
-      {open && (
-        <div
-          className="agents-composer-mode-popover"
-          role="menu"
-          aria-label={t("agentsWorkspace.orchestrator.modeToggleLabel")}
-        >
-          <span className="agents-composer-menu-heading">
-            {t("agentsWorkspace.orchestrator.modeMenuHeading")}
-          </span>
-          {!canOrchestrate && (
-            <p className="agents-composer-menu-note" role="note">
-              {t("agentsWorkspace.orchestrator.requiresReadOnlyEngine")}
-            </p>
-          )}
-          {MODE_OPTIONS.map((option) => {
-            const selected = option.key === value;
-            return (
-              <button
-                key={option.key}
-                type="button"
-                role="menuitemradio"
-                aria-checked={selected}
-                disabled={!canOrchestrate && option.key !== "direct"}
-                className="agents-composer-mode-item"
-                data-selected={selected ? "true" : "false"}
-                onClick={() => {
-                  onChange(option.key);
-                  setOpen(false);
-                  triggerRef.current?.focus();
-                }}
-              >
-                <span className="agents-composer-mode-icon" data-mode={option.key}>
-                  <ActionIcon name={option.icon} />
-                </span>
-                <span className="agents-composer-mode-copy">
-                  <strong>{t(option.labelKey)}</strong>
-                  <span>{t(option.descKey)}</span>
-                </span>
-                {selected && (
-                  <span className="agents-composer-mode-check" aria-hidden="true">
-                    <ActionIcon name="check" />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
+  return <span className="agents-lead-mode-badge">
+    <ActionIcon name="git" />{t("agentsWorkspace.orchestrator.modeOrchestrate")}
+  </span>;
 }
 
-export function AutonomySliderPopover({
+export function AgentExecutionPopover({
   value,
   onChange,
+  mode,
+  onModeChange,
 }: {
   value: AutonomyLevel;
   onChange: (next: AutonomyLevel) => void;
+  mode: OrchestratorMode;
+  onModeChange: (next: OrchestratorMode) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
-  const draggingRef = useRef(false);
+  const disclosureRef = useRef<HTMLElement>(null);
+  const draggingPointer = useRef<number | null>(null);
+  const popoverId = useId();
 
   const activeStop = AUTONOMY_STOPS.find((s) => s.level === value) ?? AUTONOMY_STOPS[1];
+  const lastStop = AUTONOMY_STOPS.length - 1;
+  const direct = mode === "direct";
+  const title = t(direct ? "agentsWorkspace.orchestrator.modeDirect" : activeStop.labelKey);
+
+  useLayoutEffect(() => {
+    if (open) (trackRef.current ?? disclosureRef.current)?.focus({ preventScroll: true });
+    else draggingPointer.current = null;
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -222,30 +124,24 @@ export function AutonomySliderPopover({
     };
   }, [open]);
 
-  function resolveLevelFromClientX(clientX: number): AutonomyLevel {
-    const rect = trackRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return value;
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    if (ratio < 0.34) return "L1";
-    if (ratio < 0.72) return "L2";
-    return "L3";
+  function changeLevelFromPointer(event: ReactPointerEvent<HTMLDivElement>) {
+    const track = event.currentTarget;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    const position = getComputedStyle(track).direction === "rtl" ? 1 - ratio : ratio;
+    onChange(AUTONOMY_STOPS[Math.round(position * lastStop)].level);
   }
 
   function handleTrackPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    draggingRef.current = true;
+    if (event.button !== 0 || draggingPointer.current !== null) return;
+    draggingPointer.current = event.pointerId;
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    onChange(resolveLevelFromClientX(event.clientX));
+    changeLevelFromPointer(event);
   }
 
-  function handleTrackPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!draggingRef.current) return;
-    onChange(resolveLevelFromClientX(event.clientX));
-  }
-
-  function handleTrackPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!draggingRef.current) return;
-    draggingRef.current = false;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+  function finishTrackPointer(event: ReactPointerEvent<HTMLDivElement>) {
+    if (draggingPointer.current === event.pointerId) draggingPointer.current = null;
   }
 
   return (
@@ -256,49 +152,57 @@ export function AutonomySliderPopover({
         className="agents-composer-autonomy-trigger"
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`${t("agentsWorkspace.orchestrator.autonomyLabel")}: ${t(activeStop.labelKey)} (${activeStop.level})`}
-        data-level={value}
+        aria-controls={open ? popoverId : undefined}
+        aria-label={direct ? title : `${t("agentsWorkspace.orchestrator.autonomyLabel")}: ${title} (${activeStop.level})`}
+        data-level={direct ? undefined : value}
         data-open={open ? "true" : "false"}
         onClick={() => setOpen((prev) => !prev)}
       >
-        <ActionIcon name={value === "L1" ? "shield" : "bolt"} />
-        <span>{t(activeStop.labelKey)}</span>
+        <ActionIcon name={direct ? "comment" : value === "L3" ? "bolt" : "shield"} />
+        <span>{title}</span>
       </button>
 
       {open && (
         <div
+          id={popoverId}
           className="agents-autonomy-popover"
           role="dialog"
-          aria-label={t("agentsWorkspace.orchestrator.autonomyLabel")}
-          data-level={value}
+          aria-label={t("agentsWorkspace.orchestrator.executionSettings")}
         >
           <div className="agents-autonomy-header">
-            <strong className="agents-autonomy-title" data-level={value}>
-              {t(activeStop.labelKey)}
-            </strong>
-            <span className="agents-autonomy-subtitle">
-              {activeStop.level} · {t(activeStop.descKey)}
+            <div className="agents-autonomy-title-row">
+              <strong className="agents-autonomy-title">{title}</strong>
+              {!direct && value !== "L2" && <button type="button" className="agents-autonomy-reset" onClick={() => {
+                trackRef.current?.focus({ preventScroll: true });
+                onChange("L2");
+              }}>{t("agentsWorkspace.orchestrator.autonomyReset")}</button>}
+            </div>
+            <span id={`${popoverId}-description`} className="agents-autonomy-subtitle">
+              {t(direct ? "agentsWorkspace.orchestrator.modeDirectDesc" : activeStop.descKey)}
             </span>
           </div>
 
-          <div
+          {!direct && <div
             ref={trackRef}
             className="agents-autonomy-track"
             role="slider"
             tabIndex={0}
             aria-label={t("agentsWorkspace.orchestrator.autonomyLabel")}
+            aria-describedby={`${popoverId}-description`}
             aria-valuemin={1}
             aria-valuemax={3}
             aria-valuenow={activeStop.index + 1}
             aria-valuetext={`${t(activeStop.labelKey)} (${activeStop.level})`}
-            data-level={value}
+            style={{ "--agents-autonomy-position": activeStop.index / lastStop } as CSSProperties}
             onPointerDown={handleTrackPointerDown}
-            onPointerMove={handleTrackPointerMove}
-            onPointerUp={handleTrackPointerUp}
+            onPointerMove={(event) => { if (draggingPointer.current === event.pointerId) changeLevelFromPointer(event); }}
+            onPointerUp={finishTrackPointer}
+            onPointerCancel={finishTrackPointer}
+            onLostPointerCapture={finishTrackPointer}
             onKeyDown={(event) => {
               if (event.key === "ArrowRight" || event.key === "ArrowUp") {
                 event.preventDefault();
-                const next = AUTONOMY_STOPS[Math.min(2, activeStop.index + 1)];
+                const next = AUTONOMY_STOPS[Math.min(lastStop, activeStop.index + 1)];
                 if (next) onChange(next.level);
               } else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
                 event.preventDefault();
@@ -313,37 +217,38 @@ export function AutonomySliderPopover({
               }
             }}
           >
-            <div
-              className="agents-autonomy-track-fill"
-              style={{ width: `${activeStop.fillPercent}%` }}
-            >
-              <span className="agents-autonomy-thumb" aria-hidden="true" />
-            </div>
-
+            <span className="agents-autonomy-track-fill" aria-hidden="true" />
             <div className="agents-autonomy-dots" aria-hidden="true">
               {AUTONOMY_STOPS.map((stop) => (
                 <span
                   key={stop.level}
                   className="agents-autonomy-stop-dot"
-                  data-passed={stop.index <= activeStop.index ? "true" : "false"}
+                  data-filled={stop.index < activeStop.index ? "true" : undefined}
                 />
               ))}
             </div>
-          </div>
+            <span className="agents-autonomy-thumb" aria-hidden="true" />
+          </div>}
 
-          <div className="agents-autonomy-scale">
-            {AUTONOMY_STOPS.map((stop) => (
-              <button
-                key={stop.level}
-                type="button"
-                className="agents-autonomy-scale-btn"
-                data-active={stop.level === value ? "true" : "false"}
-                onClick={() => onChange(stop.level)}
-              >
-                {t(stop.labelKey)}
-              </button>
-            ))}
-          </div>
+          <details className="agents-execution-assignment">
+            <summary ref={disclosureRef} id={`${popoverId}-assignment`}>
+              {t("agentsWorkspace.orchestrator.modeMenuHeading")}
+              <ActionIcon name="chevronDown" />
+            </summary>
+            <div className="agents-execution-options" role="radiogroup" aria-labelledby={`${popoverId}-assignment`}>
+              {MODE_OPTIONS.map(option => {
+                const id = `${popoverId}-${option.key}`;
+                return <label key={option.key} className="agents-execution-option">
+                  <input type="radio" name={`${popoverId}-mode`} value={option.key} checked={option.key === mode}
+                    aria-labelledby={id} aria-describedby={`${id}-description`} onChange={() => onModeChange(option.key)} />
+                  <span>
+                    <span id={id}>{t(option.labelKey)}</span>
+                    <small id={`${id}-description`}>{t(option.descKey)}</small>
+                  </span>
+                </label>;
+              })}
+            </div>
+          </details>
         </div>
       )}
     </div>

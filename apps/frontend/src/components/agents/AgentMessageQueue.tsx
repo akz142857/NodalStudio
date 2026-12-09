@@ -4,6 +4,7 @@ import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { isKeyboardComposing } from "../keyboard-composition";
+import { composerMentionReferences, mapComposerMentions, removeComposerToken } from "./composer-references";
 import type { createAgentMessageQueue, MessageQueue, QueuedMessage } from "./state/agent-message-queue";
 
 export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusComposer }: {
@@ -57,6 +58,20 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
     store.getState().finishEdit(queueKey, save);
   }
 
+  function removeReference(id: string) {
+    if (!editing) return;
+    let text = editing.text;
+    let mentions = editing.mentions;
+    if (mentions) {
+      for (const mention of mentions.slice().reverse()) {
+        if (mention.reference.id !== id) continue;
+        ({ text, mentions } = removeComposerToken(text, mentions, mention));
+      }
+    }
+    editor.current?.focus();
+    store.getState().updateEdit(queueKey, { ...editing, text, mentions, references: editing.references.filter(item => item.id !== id) });
+  }
+
   function summary(message: QueuedMessage) {
     return message.text.trim().replace(/\s+/g, " ") || message.quote?.sourceLabel
       || message.attachments[0]?.title || message.references[0]?.label || t("agentsWorkspace.queue.attachedContent");
@@ -106,7 +121,12 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
               {message.id === editingId && editing ? (
                 <div className="agents-message-queue-editor">
                   <textarea ref={editor} rows={2} aria-label={t("agentsWorkspace.queue.editMessage")}
-                    value={editing.text} onChange={(event) => store.getState().updateEdit(queueKey, { ...editing, text: event.target.value })}
+                    value={editing.text} onChange={(event) => {
+                      const { value: text, selectionStart } = event.currentTarget;
+                      const mentions = editing.mentions && mapComposerMentions(editing.mentions, editing.text, text, selectionStart);
+                      store.getState().updateEdit(queueKey, { ...editing, text, mentions,
+                        references: mentions ? composerMentionReferences(mentions) : editing.references });
+                    }}
                     onKeyDown={(event) => {
                       if (isKeyboardComposing(event.nativeEvent)) return;
                       if (event.key === "Escape" || (event.key === "Enter" && (event.metaKey || event.ctrlKey))) {
@@ -123,10 +143,7 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
                       }} />
                     ))}
                     {editing.references.map(reference => <Reference key={reference.id} label={reference.label}
-                      title={reference.kind === "file" ? reference.path : reference.label} onRemove={() => {
-                      editor.current?.focus();
-                      store.getState().updateEdit(queueKey, { ...editing, references: editing.references.filter(item => item.id !== reference.id) });
-                    }} />)}
+                      title={reference.kind === "file" ? reference.path : reference.label} onRemove={() => removeReference(reference.id)} />)}
                     {editing.quote && <Reference label={editing.quote.sourceLabel} onRemove={() => {
                       editor.current?.focus();
                       store.getState().updateEdit(queueKey, { ...editing, quote: undefined });

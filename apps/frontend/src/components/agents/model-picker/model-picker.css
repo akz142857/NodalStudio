@@ -7,7 +7,7 @@
   flex: none;
 }
 
-/* Composer pill trigger harmonized with .agents-composer-mode-trigger */
+/* Model picker trigger */
 .ds-surface .agent-cap-trigger {
   display: inline-flex;
   align-items: center;
@@ -135,11 +135,12 @@
   position: absolute;
   left: 0;
   z-index: var(--ds-layer-popover);
-  width: min(272px, calc(var(--ds-viewport-width) - 32px));
-  max-height: min(460px, calc(var(--ds-viewport-height) - 96px));
+  width: min(352px, calc(var(--ds-viewport-width) - 24px));
+  max-height: min(536px, var(--agent-cap-available-height, calc(var(--ds-viewport-height) - 24px)));
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  padding: 5px;
+  padding: 7px;
   border-radius: var(--ds-radius-dialog);
   border: 1px solid color-mix(in srgb, var(--ds-text) 11%, transparent);
   background: var(--ds-surface);
@@ -147,6 +148,8 @@
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  translate: var(--agent-cap-inline-offset, 0) 0;
 }
 
 .agent-cap-menu[data-placement="up"] {
@@ -162,7 +165,10 @@
 .agent-cap-menu[data-floating] {
   position: fixed;
   inset: auto;
-  box-sizing: border-box;
+}
+
+.agent-cap-menu > :not(.agent-cap-model-list) {
+  flex-shrink: 0;
 }
 
 /* Subtle Single-Engine Header */
@@ -312,13 +318,16 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
-}
-
-.agent-cap-model-list[data-scrollable="true"] {
-  max-height: 212px;
+  min-height: 48px;
+  max-height: 244px;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.agent-cap-model-list > * {
+  flex-shrink: 0;
 }
 
 .ds-surface .agent-cap-model-row,
@@ -416,6 +425,7 @@
 
 .agent-cap-effort-segmented {
   display: flex;
+  flex-wrap: wrap;
   align-items: stretch;
   gap: 2px;
   padding: 2px;
