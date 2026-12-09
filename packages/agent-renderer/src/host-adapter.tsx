@@ -275,7 +275,7 @@ const DEFAULT_RESOLVED_HOST: ResolvedAgentRendererHost = {
   renderIcon: (name) => <DefaultRendererIcon name={name} />,
   renderToolTrace: (tools, running, activities) => (
     <DefaultToolTraceBar
-      tools={tools.length > 0 ? tools : (activities ?? []).map((item) => item.label)}
+      tools={activities?.length ? activities.map((item) => item.label) : tools}
       running={running}
       messages={DEFAULT_RENDERER_MESSAGES_EN}
     />
@@ -314,7 +314,7 @@ export function AgentRendererProvider({
         adapter?.renderToolTrace
         ?? ((tools, running, activities) => (
           <DefaultToolTraceBar
-            tools={tools.length > 0 ? tools : (activities ?? []).map((item) => item.label)}
+            tools={activities?.length ? activities.map((item) => item.label) : tools}
             running={running}
             messages={mergedMessages}
           />

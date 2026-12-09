@@ -139,6 +139,11 @@ export function LeadModeMenuButton({
           <span className="agents-composer-menu-heading">
             {t("agentsWorkspace.orchestrator.modeMenuHeading")}
           </span>
+          {!canOrchestrate && (
+            <p className="agents-composer-menu-note" role="note">
+              {t("agentsWorkspace.orchestrator.requiresReadOnlyEngine")}
+            </p>
+          )}
           {MODE_OPTIONS.map((option) => {
             const selected = option.key === value;
             return (

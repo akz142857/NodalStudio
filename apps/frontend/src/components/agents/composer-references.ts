@@ -26,13 +26,33 @@ export function composerOptionId(listId: string, itemId: string) {
   return `${listId}-${encodeURIComponent(itemId)}`;
 }
 
+function trimUnmatchedClosers(prefix: string, raw: string) {
+  let text = raw;
+  while (text.endsWith(")") || text.endsWith("]")) {
+    const close = text.at(-1);
+    const open = close === ")" ? "(" : "[";
+    const combined = prefix + text;
+    let depth = 0;
+    for (const ch of combined) {
+      if (ch === open) depth += 1;
+      else if (ch === close) depth -= 1;
+    }
+    if (depth >= 0) break;
+    text = text.slice(0, -1);
+  }
+  return text;
+}
+
 export function composerTokenAt(text: string, start: number, end: number): ComposerToken | undefined {
   if (start !== end) return undefined;
-  const match = /(?:^|[\s([（【，、：])([@/])([^\s@，。！？：、；,!?;()[\]{}<>]{0,180})$/u.exec(text.slice(0, start));
+  const match = /(?:^|[\s([（【，、：])([@/])([^\s@，。！？：、；,!?;{}<>]{0,180})$/u.exec(text.slice(0, start));
   if (!match) return undefined;
-  const [, trigger, query] = match;
+  const [, trigger, rawQuery] = match;
+  const query = trimUnmatchedClosers("", rawQuery);
+  if (query.length !== rawQuery.length) return undefined;
   if (trigger === "/" && !"context".startsWith(query.toLowerCase())) return undefined;
-  const suffix = /^[^\s@，。！？：、；,!?;()[\]{}<>]*/u.exec(text.slice(start))?.[0] ?? "";
+  const rawSuffix = /^[^\s@，。！？：、；,!?;{}<>]*/u.exec(text.slice(start))?.[0] ?? "";
+  const suffix = trimUnmatchedClosers(query, rawSuffix);
   return { kind: trigger === "@" ? "mention" : "command", start: start - query.length - 1, end: start + suffix.length, query };
 }
 

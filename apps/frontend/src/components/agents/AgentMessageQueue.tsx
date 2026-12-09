@@ -27,6 +27,11 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
   const editable = Boolean(editing && (editing.text.trim() || editing.quote || editing.attachments.length || editing.references.length));
 
   useLayoutEffect(() => {
+    focusedRow.current = undefined;
+    restoreEditorFocus.current = undefined;
+  }, [queueKey]);
+
+  useLayoutEffect(() => {
     if (editingId && expanded) editor.current?.focus();
   }, [editingId, expanded]);
 
@@ -44,7 +49,7 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
     const target = (next && actions.current.get(next.id)) || header.current;
     if (target) target.focus();
     else onFocusComposer();
-  });
+  }, [onFocusComposer, queue?.messages, queue?.sending]);
 
   function finishEdit(save: boolean) {
     if (!editingId || (save && !editable)) return;
@@ -64,8 +69,8 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
   return (
     <section className="agents-message-queue" aria-label={t("agentsWorkspace.queue.title")}
       onBlurCapture={(event) => {
-        if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)
-          && !(event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('[role="menu"]'))) focusedRow.current = undefined;
+        if (!event.relatedTarget || (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)
+          && !(event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('[role="menu"]')))) focusedRow.current = undefined;
       }}>
       <Button ref={header} size="small" variant="ghost" className="agents-message-queue-heading"
         aria-expanded={expanded} aria-controls={listId}
@@ -88,7 +93,7 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
         {queue.messages.map((message, index) => {
           const sending = message.id === queue.sending;
           const brief = summary(message);
-          const referenceCount = message.attachments.length + message.references.length + Number(Boolean(message.quote)) + Number(Boolean(message.databaseLabel));
+          const referenceCount = message.attachments.length + message.references.length + Number(Boolean(message.quote));
           return (
             <li key={message.id} className="agents-message-queue-row"
               onFocusCapture={() => { focusedRow.current = { id: message.id, index }; }}
@@ -117,7 +122,8 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
                         store.getState().updateEdit(queueKey, { ...editing, attachments: editing.attachments.filter((item) => item.id !== attachment.id) });
                       }} />
                     ))}
-                    {editing.references.map(reference => <Reference key={reference.id} label={reference.label} onRemove={() => {
+                    {editing.references.map(reference => <Reference key={reference.id} label={reference.label}
+                      title={reference.kind === "file" ? reference.path : reference.label} onRemove={() => {
                       editor.current?.focus();
                       store.getState().updateEdit(queueKey, { ...editing, references: editing.references.filter(item => item.id !== reference.id) });
                     }} />)}
@@ -141,6 +147,7 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
                     <span className="agents-message-queue-text">{brief}</span>
                     <span className="agents-message-queue-meta">
                       {message.worktreeLabel}
+                      {message.databaseLabel && ` · ${message.databaseLabel}`}
                       {referenceCount > 0 && ` · ${t("agentsWorkspace.queue.references", { count: referenceCount })}`}
                       {sending && <span role="status">{` · ${t("agentsWorkspace.queue.sending")}`}</span>}
                     </span>
@@ -175,8 +182,9 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
   );
 }
 
-function Reference({ label, onRemove }: { label: string; onRemove: () => void }) {
+function Reference({ label, title, onRemove }: { label: string; title?: string; onRemove: () => void }) {
   const { t } = useI18n();
-  return <Button size="small" className="agents-message-queue-reference" aria-label={t("agentsWorkspace.queue.removeReference", { name: label })}
+  return <Button size="small" className="agents-message-queue-reference" title={title ?? label}
+    aria-label={t("agentsWorkspace.queue.removeReference", { name: label })}
     onClick={onRemove}><span>{label}</span><ActionIcon name="close" /></Button>;
 }

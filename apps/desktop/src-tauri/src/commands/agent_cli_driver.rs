@@ -922,6 +922,14 @@ pub(crate) fn prepare_cli_launch(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn normalize_tool_id(raw: Option<&serde_json::Value>) -> Option<String> {
+    raw.and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| id.chars().take(128).collect())
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 fn claude_tool_started(
     request_id: &str,
     item: &serde_json::Value,
@@ -929,25 +937,31 @@ fn claude_tool_started(
 ) -> Option<AgentCliEventPayload> {
     let label = tool_detail(item.get("name"))?;
     let mut event = tool_event(request_id, label.clone());
-    if let Some(id) = item.get("id").and_then(|value| value.as_str()) {
+    if let Some(id) = normalize_tool_id(item.get("id")) {
         let (category, parameter) = match label.as_str() {
-            "Bash" => ("command_execution", "command"),
-            "Read" => ("file_read", "file_path"),
-            "Grep" | "Glob" => ("file_search", "pattern"),
-            "Edit" | "Write" | "NotebookEdit" => ("file_change", "file_path"),
-            "WebSearch" => ("web_search", "query"),
-            _ => ("tool", ""),
+            "Bash" => ("command_execution", Some("command")),
+            "Read" => ("file_read", Some("file_path")),
+            "Grep" | "Glob" => ("file_search", Some("pattern")),
+            "Edit" | "Write" | "NotebookEdit" => ("file_change", Some("file_path")),
+            "WebSearch" => ("web_search", Some("query")),
+            _ => ("tool", None),
         };
         let activity = AgentCliToolActivity {
-            id: id.chars().take(128).collect(),
+            id: id.clone(),
             label,
             category: category.to_owned(),
             phase: "running",
-            detail: tool_detail(item.get("input").and_then(|input| input.get(parameter))),
+            detail: parameter.and_then(|key| {
+                tool_detail(item.get("input").and_then(|input| input.get(key)))
+            }),
             exit_code: None,
         };
         record_tool_activity(&mut state.claude_tools, &activity);
-        event.tool_activity = Some(activity);
+        event.tool_activity = state
+            .claude_tools
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned();
     }
     Some(event)
 }
@@ -1029,7 +1043,7 @@ fn parse_claude_json(
             if item.get("type").and_then(|value| value.as_str()) != Some("tool_result") {
                 continue;
             }
-            let Some(id) = item.get("tool_use_id").and_then(|value| value.as_str()) else {
+            let Some(id) = normalize_tool_id(item.get("tool_use_id")) else {
                 continue;
             };
             if let Some(activity) = state
@@ -1093,14 +1107,14 @@ fn codex_tool_event(
         }
         _ => label.to_owned(),
     };
-    let exit_code = item
+    let raw_exit_code = item
         .get("exit_code")
-        .and_then(serde_json::Value::as_i64)
-        .and_then(|code| i32::try_from(code).ok());
+        .and_then(serde_json::Value::as_i64);
+    let exit_code = raw_exit_code.and_then(|code| i32::try_from(code).ok());
     let phase = if !completed {
         "running"
     } else if item.get("status").and_then(serde_json::Value::as_str) == Some("failed")
-        || exit_code.is_some_and(|code| code != 0)
+        || raw_exit_code.is_some_and(|code| code != 0)
     {
         "failed"
     } else {
@@ -1108,19 +1122,14 @@ fn codex_tool_event(
     };
     let label: String = label.chars().take(240).collect();
     let mut event = tool_event(request_id, label.clone());
-    event.tool_activity = item
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| AgentCliToolActivity {
-            id: id.chars().take(128).collect(),
-            category: category.to_owned(),
-            label,
-            phase,
-            detail: None,
-            exit_code,
-        });
+    event.tool_activity = normalize_tool_id(item.get("id")).map(|id| AgentCliToolActivity {
+        id,
+        category: category.to_owned(),
+        label,
+        phase,
+        detail: None,
+        exit_code,
+    });
     Some(event)
 }
 
@@ -1248,16 +1257,18 @@ fn antigravity_tool_event(
         return event;
     };
     let (category, parameter) = match name {
-        "run_command" => ("command_execution", "CommandLine"),
-        "read_file" | "view_file" => ("file_read", "Path"),
-        "list_dir" => ("directory_list", "DirectoryPath"),
-        "grep_search" | "find_by_name" => ("file_search", "Query"),
-        _ => ("tool", ""),
+        "run_command" => ("command_execution", Some("CommandLine")),
+        "read_file" | "view_file" => ("file_read", Some("Path")),
+        "list_dir" => ("directory_list", Some("DirectoryPath")),
+        "grep_search" | "find_by_name" => ("file_search", Some("Query")),
+        _ => ("tool", None),
     };
-    let detail = tool_detail(
-        step.pointer("/tool_info/parameters")
-            .and_then(|parameters| parameters.get(parameter)),
-    );
+    let detail = parameter.and_then(|key| {
+        tool_detail(
+            step.pointer("/tool_info/parameters")
+                .and_then(|parameters| parameters.get(key)),
+        )
+    });
     // Antigravity reports DONE for nonzero command exits as well.
     let exit_code = step
         .pointer("/tool_info/output")
@@ -1337,7 +1348,10 @@ fn parse_antigravity_json(
                 events.push(delta_event(request_id, text.into()));
             }
         }
-        if let Some(tool_name) = step.get("tool_name").and_then(|v| v.as_str())
+        if let Some(tool_name) = step
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
             && !tool_name.is_empty()
         {
             events.push(antigravity_tool_event(request_id, step, tool_name));

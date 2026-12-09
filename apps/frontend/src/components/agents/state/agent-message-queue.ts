@@ -34,6 +34,7 @@ interface AgentMessageQueueState {
   finishEdit: (key: string, save: boolean) => void;
   remove: (key: string, id: string) => void;
   discard: (key: string) => void;
+  move: (fromKey: string, toKey: string) => void;
   begin: (key: string) => QueuedMessage | undefined;
   finish: (key: string, id: string, result: QueuedTurnResult) => void;
   pause: (key: string, reason: QueuePauseReason) => void;
@@ -76,6 +77,21 @@ export function createAgentMessageQueue() {
         editing: queue.editing?.id === id ? undefined : queue.editing,
       }),
       discard: (key) => update(key, () => ({ messages: [] })),
+      move: (fromKey, toKey) => {
+        if (fromKey === toKey) return;
+        const current = get().queues;
+        const source = current[fromKey];
+        if (!source?.messages.length) return;
+        const target = current[toKey];
+        const next = { ...current };
+        delete next[fromKey];
+        next[toKey] = target ? {
+          ...target,
+          messages: [...target.messages, ...source.messages],
+          pause: target.pause ?? source.pause,
+        } : source;
+        set({ queues: next });
+      },
       begin: (key) => {
         const queue = get().queues[key];
         const head = queue?.messages[0];

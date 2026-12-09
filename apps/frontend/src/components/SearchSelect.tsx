@@ -81,7 +81,7 @@ export function SearchSelect({ label, hideLabel, value, options, placeholder, se
   }
   const selectedIndex = variant === "database" ? visible.findIndex((option) => option.value === value) : 0;
   const lastIndex = visible.length - (trailingAction ? 0 : 1);
-  const defaultIndex = search.trim() ? (visible.length > 0 ? 0 : -1) : Math.max(0, selectedIndex);
+  const defaultIndex = visible.length > 0 ? (search.trim() ? 0 : Math.max(0, selectedIndex)) : -1;
   const active = Math.min(index ?? defaultIndex, lastIndex);
   const activeId = open && active >= 0 ? `${listId}-${active}` : undefined;
   const selectedLabel = selected
@@ -204,6 +204,9 @@ export function SearchSelect({ label, hideLabel, value, options, placeholder, se
       {busy ? <span className="search-select-progress" aria-hidden="true" /> : <ActionIcon name={open ? "chevronUp" : "chevronDown"} />}
     </div>
     {open && host ? createPortal(<div className="search-select-popup" data-variant={variant} ref={popupRef}>
+      {!visible.length ? <div className="search-select-status" role="status">
+        {loading && <span className="search-select-progress" aria-hidden="true" />}{emptyMessage ?? t("searchSelect.noMatches")}
+      </div> : null}
       <div id={listId} ref={listRef} role="listbox" aria-label={t("business.options", { value0: label })} aria-busy={loading || undefined}>
         {visible.map((option, position) => <button type="button" role="option" tabIndex={-1} key={option.value}
           id={`${listId}-${position}`} aria-selected={option.value === value} data-active={position === active}
@@ -218,12 +221,9 @@ export function SearchSelect({ label, hideLabel, value, options, placeholder, se
           <span>{trailingAction.label}</span><ActionIcon name="add" />
         </button>}
       </div>
-      {!visible.length ? <div className="search-select-status" role="status">
-        {loading && <span className="search-select-progress" aria-hidden="true" />}{emptyMessage ?? t("searchSelect.noMatches")}
-      </div>
-        : matches.length > resultLimit ? <div className="search-select-status" role="status">
-          {t("searchSelect.refine", { value0: resultLimit, value1: matches.length })}
-        </div> : null}
+      {visible.length > 0 && matches.length > resultLimit ? <div className="search-select-status" role="status">
+        {t("searchSelect.refine", { value0: resultLimit, value1: matches.length })}
+      </div> : null}
     </div>, host) : null}
   </div>;
 }

@@ -144,7 +144,10 @@ export function selectRunningSignatureForRepo(repoKey: string) {
 }
 
 export function selectQueueRunningSignature(state: AgentTurnsState) {
-  return Object.values(state.byRequestId).filter((turn) => turn.queueKey).map((turn) => turn.requestId).sort().join("|");
+  return Object.values(state.byRequestId)
+    .map((turn) => `${turn.repoKey}:${turn.sessionId}:${turn.queueKey ?? ""}:${turn.requestId}`)
+    .sort()
+    .join("|");
 }
 
 /**

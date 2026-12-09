@@ -186,6 +186,13 @@ describe("project-native Codex conversations", () => {
     resetInMemoryAgentStoreForTests();
     localStorage.clear();
     vi.clearAllMocks();
+    vi.mocked(computeWorkspaceDiffFingerprint).mockReset();
+    vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] });
+    vi.mocked(detectNativeAgentTools).mockReset();
+    vi.mocked(detectNativeAgentTools).mockResolvedValue([{
+      id: "codex", displayName: "Codex", binaryName: "codex", available: true,
+      launchSupported: true, resolvedPath: "/bin/codex", launchMode: "terminal",
+    }]);
     rows = [];
     discoverable = [summary, unviewed];
     nativeArchived = [];
@@ -258,7 +265,7 @@ describe("project-native Codex conversations", () => {
     discoverable = [];
     nativeArchived = [session];
     fireEvent.click(screen.getByRole("button", { name: "Refresh conversations" }));
-    expect(await screen.findByRole("button", { name: /Migration conversation/ })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Migration conversation" })).toBeVisible();
     expect(within(roster).queryByRole("tab", { name: /Migration conversation/ })).not.toBeInTheDocument();
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Refresh conversations" })).toBeEnabled());
@@ -266,7 +273,7 @@ describe("project-native Codex conversations", () => {
     discoverable = [session];
     fireEvent.click(screen.getByRole("button", { name: "Refresh conversations" }));
     expect(await within(roster).findByRole("tab", { name: /Migration conversation/ })).toBeVisible();
-    expect(screen.queryByRole("button", { name: /Migration conversation/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Migration conversation" })).not.toBeInTheDocument();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 
@@ -348,7 +355,7 @@ describe("project-native Codex conversations", () => {
     const editor = await screen.findByPlaceholderText(/Message Google Antigravity/);
     fireEvent.change(editor, { target: { value: "Check without editing" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(await screen.findByText(/Google Antigravity can’t enforce read-only mode here/)).toBeVisible();
+    expect(await screen.findByText(/Google Antigravity can't enforce read-only mode here/)).toBeVisible();
     expect(editor).toHaveValue("Check without editing");
     expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
@@ -617,11 +624,11 @@ describe("project-native Codex conversations", () => {
       expect(attachChanges()).toHaveTextContent("Not attached");
       const input = screen.getByRole("textbox", { name: "Message" });
       fireEvent.change(input, { target: { value: "Inspect the orders schema" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      fireEvent.keyDown(input, { key: "Enter", metaKey: true, isComposing: true });
-      fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: true });
+      fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+      fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+      fireEvent.keyDown(input, { key: "Enter", repeat: true });
       expect(runAgentCliTurn).not.toHaveBeenCalled();
-      fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+      fireEvent.keyDown(input, { key: "Enter" });
       await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
       const disabledRequest = vi.mocked(runAgentCliTurn).mock.calls[0][0];
       expect(disabledRequest.attachedDatabaseSourceId).toBeNull();
@@ -649,9 +656,9 @@ describe("project-native Codex conversations", () => {
       fireEvent.click(modePicker.getByRole("switch", { name: "Let the agent look up structure" }));
       expect(modePicker.getByRole("radio", { name: "Selected objects" })).toBeChecked();
       expect(modePicker.getByRole("checkbox", { name: "main.orders" })).toBeChecked();
-      expect(scope.getByRole("button", { name: /Schema lookup on selected tables \(1\).*Structure not attached/ })).toBeVisible();
+      expect(scope.getByRole("button", { name: /Lookup: 1 tables.*Structure not attached/ })).toBeVisible();
       fireEvent.click(modePicker.getByRole("switch", { name: "Attach structure to message" }));
-      expect(scope.getByRole("button", { name: /Schema lookup on selected tables \(1\).*Structure attached to message/ })).toBeVisible();
+      expect(scope.getByRole("button", { name: /Lookup: 1 tables.*Structure attached to message/ })).toBeVisible();
       fireEvent.click(modePicker.getByRole("switch", { name: "Attach structure to message" }));
       fireEvent.click(modePicker.getByRole("radio", { name: "This database" }));
       expect(modePicker.queryByRole("checkbox", { name: "main.orders" })).not.toBeInTheDocument();

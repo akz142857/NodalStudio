@@ -44,7 +44,7 @@ function Elapsed({ startedAt, lastEventAt }: { startedAt: number; lastEventAt: n
 function AgentRunProgress({ turn, tool }: { turn: LiveTurnStream; tool: string }) {
   const { t } = useI18n();
   const current = turn.activities?.slice().reverse().find((activity) => activity.phase === "running");
-  const latest = turn.activities?.find((activity) => activity.id === turn.lastActivityId);
+  const latest = turn.activities?.find((activity) => activity.id === turn.lastActivityId) ?? turn.activities?.at(-1);
   const label = turn.lastSignal === "done" || turn.lastSignal === "error"
     ? t("agentsWorkspace.progress.finishing")
     : current ? activityLabel(current, t)

@@ -22,10 +22,10 @@ export const sessionHistoryKey = (session: LocalAgentSession | null) =>
   ["native-agent-history", session?.profile, session?.providerSessionId] as const;
 
 export function useProjectConversations(options: {
-  root: string; repoKey: string; enabled: boolean; canReadCodex: boolean;
+  root: string; repoKey: string; enabled: boolean; canReadCodex: boolean; archiveOpen?: boolean;
   scope: string | null; roleIds: string[]; paths: string[]; runs: AgentRunRecord[]; ready: boolean;
 }) {
-  const { root, repoKey, enabled, canReadCodex, scope, roleIds, paths, runs, ready } = options;
+  const { root, repoKey, enabled, canReadCodex, archiveOpen = false, scope, roleIds, paths, runs, ready } = options;
   const client = useQueryClient();
   async function reloadLocal() {
     await Promise.all([
@@ -67,17 +67,17 @@ export function useProjectConversations(options: {
       return next;
     },
     getNextPageParam: cursor => cursor ?? undefined, enabled: discoveryEnabled,
-    retry: false, staleTime: 60_000, refetchOnWindowFocus: "always",
+    retry: false, staleTime: 60_000, refetchOnWindowFocus: true,
   });
   const archivedDiscovery = useInfiniteQuery({
     queryKey: [...discoveryKey, "archived"], initialPageParam: null as string | null,
     queryFn: async ({ pageParam }) => {
       const page = await discoverCodexSessions(root, pageParam, 50, true);
-      if (page.sessions.length) await reloadLocal();
+      if (page.sessions.length || pageParam === null) await reloadLocal();
       return page.nextCursor;
     },
-    getNextPageParam: cursor => cursor ?? undefined, enabled: discoveryEnabled,
-    retry: false, staleTime: 60_000, refetchOnWindowFocus: "always",
+    getNextPageParam: cursor => cursor ?? undefined, enabled: discoveryEnabled && archiveOpen,
+    retry: false, staleTime: 60_000, refetchOnWindowFocus: true,
   });
 
   async function refreshDiscovery() {

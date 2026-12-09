@@ -114,7 +114,10 @@ export function AgentDatabaseContext({
   const readingStructure = allowDynamicDbTools && dbMcpAllowed;
   const needsSelectedObjects = readingStructure && !allowFullSchemaDbMcp;
   const showObjects = !readOnly && (attachDatabaseStructure || needsSelectedObjects);
-  const objectCount = dbSelection.selectedViewIds.length + dbSelection.selectedTableIds.length + dbSelection.selectedOntologyIds.length;
+  const selectedViewIds = new Set(dbSelection.selectedViewIds);
+  const selectedTableIds = new Set(dbSelection.selectedTableIds);
+  const selectedOntologyIds = new Set(dbSelection.selectedOntologyIds);
+  const objectCount = selectedViewIds.size + selectedTableIds.size + selectedOntologyIds.size;
   const hasDbSelection = objectCount > 0 || dbSelection.includeLocalContext === true;
   const hasSourcePicker = !readOnly && databaseChoices && onSelectDatabase;
 
@@ -164,7 +167,7 @@ export function AgentDatabaseContext({
           {readOnly ? (
             <p className="agents-context-note">{databaseUsageLabel}</p>
           ) : (
-            <div className="agents-database-modes">
+            <div className="agents-database-modes" data-paused={!databaseContextIncluded && canIncludeDatabaseContext ? "true" : undefined}>
               <div className="agents-database-mode agents-database-use">
                 <label className="agents-database-mode-row">
                   <span>{t("agentsWorkspace.contextIncludeDatabase")}</span>
@@ -258,7 +261,7 @@ export function AgentDatabaseContext({
                       <label key={view.id} className="agents-workspace-check-item">
                         <input
                           type="checkbox"
-                          checked={dbSelection.selectedViewIds.includes(view.id)}
+                          checked={selectedViewIds.has(view.id)}
                           onChange={() => onToggleViewId(view.id)}
                         />
                         <span>{view.name}</span>
@@ -278,7 +281,7 @@ export function AgentDatabaseContext({
                         <label key={tableId} className="agents-workspace-check-item">
                           <input
                             type="checkbox"
-                            checked={dbSelection.selectedTableIds.includes(tableId)}
+                            checked={selectedTableIds.has(tableId)}
                             onChange={() => onToggleTableId(tableId)}
                           />
                           <span title={tableId}>{tableId}</span>
@@ -296,7 +299,7 @@ export function AgentDatabaseContext({
                       <label key={entry.id} className="agents-workspace-check-item">
                         <input
                           type="checkbox"
-                          checked={dbSelection.selectedOntologyIds.includes(entry.id)}
+                          checked={selectedOntologyIds.has(entry.id)}
                           onChange={() => onToggleOntologyId(entry.id)}
                         />
                         <span>{entry.definition.name}</span>

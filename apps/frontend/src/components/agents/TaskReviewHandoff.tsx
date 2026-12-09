@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -20,7 +20,9 @@ interface Props {
 
 export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, engines, onReview, onDismiss }: Props) {
   const { t } = useI18n();
+  const titleId = useId();
   const [anchor, setAnchor] = useState<WorkspaceFingerprint>();
+  const [probing, setProbing] = useState(true);
   const [engine, setEngine] = useState<ReviewEngine>();
   const [criteria, setCriteria] = useState(task?.acceptanceCriteria ?? "");
   const [summary, setSummary] = useState("");
@@ -29,18 +31,26 @@ export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, eng
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
+  const tRef = useRef(t);
+  tRef.current = t;
   const selectedEngine = engine && engines.includes(engine) ? engine : engines[0];
   useEffect(() => {
     let active = true;
+    setAnchor(undefined);
+    setError("");
+    setProbing(true);
     void computeWorkspaceDiffFingerprint(path).then(next => {
       if (!active) return;
-      if (next.fingerprint === "unavailable") setError(t("taskEvidence.missingTree"));
+      if (next.fingerprint === "unavailable") setError(tRef.current("taskEvidence.missingTree"));
       else setAnchor(next);
     }).catch(reason => {
       if (active) setError(reason instanceof Error ? reason.message : String(reason));
+    }).finally(() => {
+      if (active) setProbing(false);
     });
     return () => { active = false; };
-  }, [path, t]);
+  }, [path]);
+  if (!engines.length) return null;
 
   const prompt = anchor ? buildTaskReviewPrompt({
     goal: task?.goal || task?.title || "", criteria, path, headCommit: anchor.headCommit,
@@ -66,9 +76,10 @@ export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, eng
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { inFlight.current = false; setBusy(false); }
   }
-  return <ModalSurface label={t("taskEvidence.crossReview")} onDismiss={() => { if (!inFlight.current) onDismiss(); }}>
+  const dirtyCount = anchor?.dirtyFiles.length ?? 0;
+  return <ModalSurface labelledBy={titleId} onDismiss={() => { if (!inFlight.current) onDismiss(); }}>
       <form className="ds-surface agents-task-dialog agents-task-form" onSubmit={event => { event.preventDefault(); void submit(); }}>
-        <h2>{t("taskEvidence.crossReview")}</h2>
+        <h2 id={titleId}>{t("taskEvidence.crossReview")}</h2>
         <p className="agents-task-meta agents-task-worktree" title={path}>{t("taskEvidence.reviewWorktree", { name: worktreeName })}</p>
         <label className="agents-task-field">
           <span>{t("taskEvidence.reviewer")}</span>
@@ -80,14 +91,17 @@ export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, eng
           <span>{t("taskEvidence.reviewCriteria")}</span>
           <textarea rows={3} required data-modal-focus disabled={busy} value={criteria} onChange={e => setCriteria(e.target.value)} />
         </label>
-        <div className="agents-task-field">
+        <div className="agents-task-summary-group">
           <label className="agents-task-field">
             <span>{t("taskEvidence.summary")}</span>
             <textarea rows={2} maxLength={4_000} disabled={busy} value={summary} onChange={e => setSummary(e.target.value)} />
           </label>
           {sourceSummary && <Button size="small" className="agents-task-use-reply" variant="ghost" disabled={busy} onClick={() => setSummary(sourceSummary.slice(0, 4_000))}>{t("taskEvidence.useReply")}</Button>}
         </div>
-        {Boolean(anchor?.dirtyFiles.length) && <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includePaths} onChange={e => setIncludePaths(e.target.checked)} />{t("taskEvidence.includePaths")}</label>}
+        {probing && <p role="status" className="agents-task-meta">{t("agentsWorkspace.contextReadingChanges")}</p>}
+        {dirtyCount > 0 && <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includePaths} onChange={e => setIncludePaths(e.target.checked)} />
+          <span>{t("taskEvidence.includePaths")}{dirtyCount > 60 ? ` (${t("agentsWorkspace.contextChangedPathsPartiallyAttached", { count: 60 })})` : ""}</span>
+        </label>}
         {task?.attachedEvidence?.modelMigrationMarkdown && <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includeSchema} onChange={e => setIncludeSchema(e.target.checked)} />{t("activeTask.modelEvidenceAttached")}</label>}
         {prompt && <details className="agents-task-disclosure"><summary>{t("taskEvidence.reviewPreview")}</summary><pre className="task-review-preview">{prompt}</pre></details>}
         {error && <p role="alert" className="agents-task-error">{error}</p>}

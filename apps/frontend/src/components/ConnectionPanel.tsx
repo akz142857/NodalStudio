@@ -30,7 +30,7 @@ import type {
 
 interface ConnectionPanelProps {
   enabled: boolean;
-  createRequest?: (() => void) | null;
+  createRequest?: ((createdSourceId?: string) => void) | null;
   /** The source whose snapshot is on the canvas; its objects nest beneath it. */
   activeSourceId?: string;
   initializingDatabase?: boolean;
@@ -368,7 +368,7 @@ export function ConnectionPanel({ enabled, createRequest, activeSourceId, initia
       else if (mapped) onSnapshot(mapped.capture);
       setForm((current) => ({ ...current, id: profile.id, password: "", sshPassword: "", sshKeyPassphrase: "" }));
       setDialogOpen(false);
-      if (!isServerConnection(profile)) createRequest?.();
+      if (!isServerConnection(profile)) createRequest?.(profile.id);
     } catch (reason) {
       if (pendingLocalSetup && serverForm) setTestState({ status: "idle" });
       if (typeof reason === "object" && reason !== null && "stage" in reason) {
@@ -676,7 +676,7 @@ export function ConnectionPanel({ enabled, createRequest, activeSourceId, initia
           setDatabaseError(undefined);
           acceptServerDatabase(serverBrowser.server, profile, capture);
           setServerBrowser(undefined);
-          createRequest?.();
+          createRequest?.(profile.id);
         }} /> : null}
       {visibleOpenError ? <div className="ds-surface connection-open-error">
         <ActionIcon name="warning" />

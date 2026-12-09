@@ -48,6 +48,14 @@ export function ComposerSuggestions({ listId, label, groups, activeId, status, o
   );
 }
 
+function displayReferenceLabel(reference: ComposerReference, all: readonly ComposerReference[]) {
+  if (reference.kind !== "file") return reference.label;
+  const duplicates = all.filter((item) => item.kind === "file" && item.label === reference.label).length > 1;
+  if (!duplicates) return reference.label;
+  const parts = reference.path.split("/");
+  return parts.length >= 2 ? parts.slice(-2).join("/") : reference.path;
+}
+
 export function ComposerReferenceChips({ references, onRemove }: {
   references: readonly ComposerReference[];
   onRemove: (id: string) => void;
@@ -56,15 +64,18 @@ export function ComposerReferenceChips({ references, onRemove }: {
   if (!references.length) return null;
   return (
     <div className="agents-composer-reference-list" role="group" aria-label={t("agentsWorkspace.references.selected")}>
-      {references.map(reference => (
-        <button key={reference.id} type="button" className="agents-composer-reference" onClick={() => onRemove(reference.id)}
-          aria-label={t("agentsWorkspace.references.remove", { name: reference.label })}
-          title={reference.kind === "file" ? reference.path : reference.label}>
-          <ActionIcon name={referenceIcons[reference.kind]} />
-          <span>{reference.label}</span>
-          <ActionIcon name="close" />
-        </button>
-      ))}
+      {references.map(reference => {
+        const displayLabel = displayReferenceLabel(reference, references);
+        return (
+          <button key={reference.id} type="button" className="agents-composer-reference" onClick={() => onRemove(reference.id)}
+            aria-label={t("agentsWorkspace.references.remove", { name: displayLabel })}
+            title={reference.kind === "file" ? reference.path : reference.label}>
+            <ActionIcon name={referenceIcons[reference.kind]} />
+            <span>{displayLabel}</span>
+            <ActionIcon name="close" />
+          </button>
+        );
+      })}
     </div>
   );
 }

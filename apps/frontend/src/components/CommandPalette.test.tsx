@@ -140,4 +140,18 @@ describe("CommandPalette", () => {
     expect(screen.getByRole("option", { name: "Second view command", selected: true }).id).toBe(secondBefore.id);
     expect(input).toHaveAttribute("aria-activedescendant", secondBefore.id);
   });
+
+  it("renders and searches agent conversations with branch detail in the Conversations group", () => {
+    const run = vi.fn();
+    render(<CommandPalette commands={[
+      { ...settingsCommand, id: "settings", label: "Open Settings", keywords: "preferences" },
+      { id: "agent-session:conv-1", group: "conversations", icon: "agent", label: "Fix billing migration", detail: "feat/billing · codex", keywords: "Fix billing migration feat/billing codex conversation" },
+    ]} onRun={run} onClose={vi.fn()} />);
+    expect(screen.getByRole("group", { name: "Conversations" })).toBeVisible();
+    expect(screen.getByText("feat/billing · codex")).toBeVisible();
+    const search = screen.getByRole("combobox", { name: "Find a command" });
+    fireEvent.change(search, { target: { value: "billing" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(run).toHaveBeenCalledExactlyOnceWith("agent-session:conv-1");
+  });
 });

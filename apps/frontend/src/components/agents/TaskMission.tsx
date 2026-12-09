@@ -39,12 +39,16 @@ export function TaskMission({ task, repoKey, worktreeName, runs }: Props) {
     queryFn: () => Promise.all([getPlatform().getSnapshot(comparison!.beforeId), getPlatform().getSnapshot(comparison!.afterId)]),
     enabled: Boolean(comparison), networkMode: "always", retry: false,
   });
+  const verifying = Boolean(path && (comparison || test) && checkout.isPending) || Boolean(comparison && snapshots.isPending);
   const status = schemaEvidenceStatus(comparison, checkout.data, snapshots.data?.[0], snapshots.data?.[1]);
-  const testStale = testRun && (!checkout.data || !testRun.diffFingerprint || testRun.diffFingerprint !== checkout.data.fingerprint
-    || testRun.targetCommit !== checkout.data.headCommit);
+  const testStale = !verifying && Boolean(testRun && (!checkout.data || !testRun.diffFingerprint || testRun.diffFingerprint !== checkout.data.fingerprint
+    || testRun.targetCommit !== checkout.data.headCommit));
+  const summaryTag = test
+    ? `${t(test.passed ? "taskEvidence.pass" : "taskEvidence.fail")}${testStale ? ` · ${t("taskEvidence.stale")}` : ""}`
+    : comparison && !verifying ? t(`taskEvidence.${status}`) : undefined;
 
   return <section className="agents-mission-group">
-    <span className="agents-mission-group-title">{t("taskEvidence.title")}</span>
+    <h3 className="agents-mission-group-title">{t("taskEvidence.title")}</h3>
     <div className="agents-mission-group-card task-mission-evidence">
       <strong>{task.title}</strong>
       <small className="agents-task-worktree" title={path ?? undefined}>
@@ -57,10 +61,11 @@ export function TaskMission({ task, repoKey, worktreeName, runs }: Props) {
         <strong>{t("taskEvidence.criteria")}</strong><p>{task.acceptanceCriteria}</p>
       </div>}
       {(comparison || migration || test) && <details className="agents-task-disclosure">
-        <summary>{t("taskEvidence.verification")}</summary>
-        {comparison && <p>{t(`taskEvidence.${status}`)} · {comparison.beforeFingerprint.slice(0, 8)} → {comparison.afterFingerprint.slice(0, 8)}</p>}
+        <summary>{summaryTag ? `${t("taskEvidence.verification")} · ${summaryTag}` : t("taskEvidence.verification")}</summary>
+        {verifying && <p className="agents-task-meta" role="status">{t("agentsWorkspace.contextReadingChanges")}</p>}
+        {comparison && !verifying && <p>{t(`taskEvidence.${status}`)} · {comparison.beforeFingerprint.slice(0, 8)} → {comparison.afterFingerprint.slice(0, 8)}</p>}
         {migration && <details><summary>{t("activeTask.modelEvidenceAttached")}</summary><pre>{migration}</pre></details>}
-        {test && <details><summary>{t("taskEvidence.tests")} · {test.passed ? "PASS" : "FAIL"}{testStale && ` · ${t("taskEvidence.stale")}`}</summary><pre>{test.summary}</pre></details>}
+        {test && <details><summary>{t("taskEvidence.tests")} · {t(test.passed ? "taskEvidence.pass" : "taskEvidence.fail")}{testStale && ` · ${t("taskEvidence.stale")}`}</summary><pre>{test.summary}</pre></details>}
         {checkout.data && <code>{checkout.data.headCommit?.slice(0, 10)} · {checkout.data.fingerprint}</code>}
         {path && (comparison || test) && <Button size="small" variant="ghost" disabled={checkout.isFetching || snapshots.isFetching} onClick={() => {
           void checkout.refetch();

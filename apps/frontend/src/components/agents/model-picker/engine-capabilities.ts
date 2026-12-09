@@ -22,7 +22,7 @@ export function supportsEnforcedReadOnly(tool: AgentNativeTool): tool is "codex"
 }
 
 export function resolveLeadOrchestratorMode(mode: OrchestratorMode, tool: AgentNativeTool): OrchestratorMode {
-  return mode === "auto" && !supportsEnforcedReadOnly(tool) ? "direct" : mode;
+  return mode !== "direct" && !supportsEnforcedReadOnly(tool) ? "direct" : mode;
 }
 
 export const EFFORT_LABEL_KEYS = {

@@ -2054,7 +2054,12 @@
   flex: 0 0 5px;
   background: var(--ds-separator);
   touch-action: none;
+  user-select: none;
   transition: background-color var(--ds-motion-fast) var(--ds-ease-out);
+}
+.code-review:has(.code-panel-divider[data-resizing]),
+.code-review:has(.code-panel-divider[data-resizing]) * {
+  user-select: none;
 }
 .code-panel-divider[aria-orientation="vertical"] {
   flex-basis: 7px;

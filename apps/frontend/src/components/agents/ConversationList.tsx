@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { isUntitledConversation, sessionListKey } from "./use-project-conversations";
 import { useI18n } from "../../i18n";
@@ -30,6 +30,7 @@ interface Props {
   compareId: string | null;
   taskTitles: Map<string, string>;
   getDraft: (id: string) => string | undefined;
+  runningSessionIds?: ReadonlySet<string>;
   pendingTaskIds: Set<string>;
   onSelect: (session: LocalAgentSession) => void;
   canManage: (id: string) => boolean;
@@ -38,6 +39,7 @@ interface Props {
   more?: () => void;
   moreArchived?: () => void;
   refreshArchive?: () => void;
+  onArchiveOpenChange?: (open: boolean) => void;
   syncingArchive: boolean;
   busy: boolean;
   localUnavailable: boolean;
@@ -52,9 +54,33 @@ interface ConversationRow {
   title: string;
   engine: string;
   detail: string;
+  hasDraft?: boolean;
+  branchTag?: string;
   time: number;
   session?: LocalAgentSession;
   select: () => void;
+}
+
+function RelativeAge({ time, absolute }: { time: number; absolute: string }) {
+  const { t, formatNumber } = useI18n();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const minutes = Math.floor((now - time) / 60_000);
+  const label = minutes < 1
+    ? t("agentsWorkspace.sessions.justNow")
+    : (() => {
+      const unit = minutes < 60 ? "minute" : minutes < 1440 ? "hour" : "day";
+      const age = unit === "minute" ? minutes : Math.floor(minutes / (unit === "hour" ? 60 : 1440));
+      return formatNumber(age, { style: "unit", unit, unitDisplay: "narrow" });
+    })();
+  return <time dateTime={new Date(time).toISOString()} title={absolute}>{label}</time>;
+}
+
+function isSyncedCodexSession(session?: LocalAgentSession) {
+  return Boolean(session && session.engine === "codex" && session.providerSessionId && session.source !== "history");
 }
 
 interface SessionMenuTarget {
@@ -65,9 +91,9 @@ interface SessionMenuTarget {
 }
 
 export function ConversationList(p: Props) {
-  const { t, locale, formatNumber } = useI18n();
+  const { t, locale } = useI18n();
   const groupId = useId();
-  const [now, setNow] = useState(Date.now);
+  const deleteTitleId = useId();
   const [expansion, setExpansion] = useState<Record<string, { open: boolean; selection?: string }>>({});
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [menu, setMenu] = useState<SessionMenuTarget>();
@@ -75,11 +101,15 @@ export function ConversationList(p: Props) {
   const [stateError, setStateError] = useState<"local" | "codex">();
   const [changing, setChanging] = useState(false);
   const changingRef = useRef(false);
+  const archiveToggleRef = useRef<HTMLButtonElement>(null);
   const archivePath = p.all ? null : p.currentPath;
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
+    setStateError(undefined);
+  }, [p.root, archivePath]);
+  const timeFormat = useMemo(
+    () => new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }),
+    [locale],
+  );
   const archivedSessions = useInfiniteQuery({
     queryKey: [...sessionListKey(p.root), archivePath, "archived"],
     queryFn: ({ pageParam }) => listArchivedAgentSessions(p.root, archivePath, pageParam),
@@ -87,17 +117,26 @@ export function ConversationList(p: Props) {
     getNextPageParam: (page, _pages, offset) => page.length === 50 ? offset + 50 : undefined,
     enabled: archiveOpen, networkMode: "always", retry: false,
   });
-  async function changeState(row: ConversationRow, next: LocalSessionState) {
+  async function changeState(row: ConversationRow, next: LocalSessionState, origin?: HTMLElement) {
     if (changingRef.current) return;
     changingRef.current = true;
     setChanging(true);
     setStateError(undefined);
+    const listItem = origin?.closest("li");
+    const fallbackFocus = (listItem?.nextElementSibling?.querySelector<HTMLElement>("button:not(:disabled)")
+      ?? listItem?.previousElementSibling?.querySelector<HTMLElement>("button:not(:disabled)")
+      ?? (origin?.closest(".agents-session-section")?.querySelector<HTMLElement>(":scope > button"))
+      ?? archiveToggleRef.current) ?? undefined;
     try {
       await p.onChangeState(row.id, next);
       setConfirmDelete(undefined);
+      if (fallbackFocus?.isConnected) {
+        window.requestAnimationFrame(() => {
+          if (fallbackFocus.isConnected) fallbackFocus.focus({ preventScroll: true });
+        });
+      }
     } catch {
-      setStateError(next !== "deleted" && row.session?.engine === "codex" && row.session.providerSessionId
-        ? "codex" : "local");
+      setStateError(next !== "deleted" && isSyncedCodexSession(row.session) ? "codex" : "local");
     } finally {
       changingRef.current = false;
       setChanging(false);
@@ -115,8 +154,9 @@ export function ConversationList(p: Props) {
       && untitled ? draft.split("\n")[0].slice(0, 120) : undefined;
     const title = (untitled && taskTitle) || draftTitle || (untitled && session.source === "nodal"
       ? t("agentsWorkspace.sessions.untitled") : session.title || t("agentsWorkspace.sessions.history"));
+    const branchTag = p.all ? (session.branch || session.worktreePath?.split(/[/\\]/).filter(Boolean).at(-1)) : undefined;
     return { id: session.localSessionId, group: session.roleId && roleIds.has(session.roleId) ? roleGroup(session.roleId) : "other",
-      title, time: session.updatedAt, session,
+      title, time: session.updatedAt, session, hasDraft: Boolean(draft), branchTag,
       engine: session.engine === "model_api" ? "API" : NATIVE_TOOL_SHORT_LABELS[session.engine],
       detail: [draft && t("agentsWorkspace.sessions.draft"), p.all && (session.branch || session.worktreePath), taskTitle !== title && taskTitle,
         session.taskId && p.pendingTaskIds.has(session.taskId) && t("agentsWorkspace.sessions.pending")].filter(Boolean).join(" · "),
@@ -146,24 +186,16 @@ export function ConversationList(p: Props) {
   function toggle(key: string, open: boolean, nextSelection = selection) {
     setExpansion(prev => ({ ...prev, [key]: { open, selection: nextSelection } }));
   }
-  const timeFormat = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" });
-  function compactAge(time: number) {
-    const minutes = Math.floor((now - time) / 60_000);
-    if (minutes < 1) return t("agentsWorkspace.sessions.justNow");
-    const unit = minutes < 60 ? "minute" : minutes < 1440 ? "hour" : "day";
-    const age = unit === "minute" ? minutes : Math.floor(minutes / (unit === "hour" ? 60 : 1440));
-    return formatNumber(age, { style: "unit", unit, unitDisplay: "narrow" });
-  }
-
-  function renderRows(items?: ConversationRow[], archived = false) {
+  function renderRows(items?: ConversationRow[], archived = false, listLabel?: string) {
     if (!items?.length) return null;
     const tabStop = items.some(row => row.id === selectedId) ? selectedId : items[0].id;
     return <ul className="agents-session-children" role={archived ? undefined : "tablist"}
       aria-orientation={archived ? undefined : "vertical"}
       onKeyDown={event => {
-        if (archived || event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
           || !["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
-        const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+        const selector = archived ? "li > button.agents-session-child-primary" : 'button[role="tab"]';
+        const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(selector));
         const index = tabs.indexOf(event.target as HTMLButtonElement);
         if (index < 0) return;
         const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
@@ -171,24 +203,24 @@ export function ConversationList(p: Props) {
         event.preventDefault();
         tabs[next]?.focus();
       }}
-      aria-label={t(archived ? "agentsWorkspace.sessions.archived" : "agentsWorkspace.sessions.title")}>
+      aria-label={listLabel ?? t(archived ? "agentsWorkspace.sessions.archived" : "agentsWorkspace.sessions.title")}>
       {items.map(row => {
         const compact = Boolean(row.session);
+        const running = Boolean(p.runningSessionIds?.has(row.id));
         const showEngine = archived || !row.group.startsWith("role:");
         const hasTime = Number.isFinite(row.time) && row.time > 0;
         const absoluteTime = hasTime ? timeFormat.format(row.time) : "";
         const time = hasTime && (
-          <time dateTime={new Date(row.time).toISOString()} title={absoluteTime}>
-            {compact ? compactAge(row.time) : absoluteTime}
-          </time>
+          compact ? <RelativeAge time={row.time} absolute={absoluteTime} />
+            : <time dateTime={new Date(row.time).toISOString()} title={absoluteTime}>{absoluteTime}</time>
         );
-        const description = [showEngine && row.engine, row.detail, absoluteTime].filter(Boolean).join(" · ");
+        const description = [running && t("agentsWorkspace.rosterRunning"), showEngine && row.engine, row.detail, absoluteTime].filter(Boolean).join(" · ");
         const meta = [row.engine, row.detail].filter(Boolean).join(" · ");
-        return <li key={row.id} data-selected={selectedId === row.id}>
+        return <li key={row.id} className="agents-session-child-row" data-selected={selectedId === row.id} data-running={running || undefined}>
           <button type="button" role={archived ? undefined : "tab"} aria-selected={archived ? undefined : selectedId === row.id}
-            className={compact ? "agents-session-child--compact" : undefined}
+            className={compact ? "agents-session-child-primary agents-session-child--compact" : "agents-session-child-primary"}
             tabIndex={archived ? undefined : row.id === tabStop ? 0 : -1}
-            aria-haspopup={row.session ? "menu" : undefined}
+            aria-haspopup={archived && row.session ? "menu" : undefined}
             aria-label={compact ? row.title : undefined}
             aria-description={compact ? description || undefined : undefined}
             title={compact && description ? `${row.title}\n${description}` : row.title}
@@ -204,7 +236,12 @@ export function ConversationList(p: Props) {
               event.stopPropagation();
               setMenu({ row, archived, origin: event.currentTarget });
             } : undefined}>
-            <span className="agents-session-child-title">{row.title}</span>
+            <span className="agents-session-child-title-wrap">
+              {running && <span className="agents-session-running-dot" aria-hidden="true" />}
+              <span className="agents-session-child-title">{row.title}</span>
+              {compact && row.hasDraft && <span className="agents-session-child-badge">{t("agentsWorkspace.sessions.draft")}</span>}
+              {compact && row.branchTag && <span className="agents-session-child-badge agents-session-child-badge--branch">{row.branchTag}</span>}
+            </span>
             {compact ? (
               <span className="agents-session-child-trailing">
                 {showEngine && <small className="agents-session-child-engine">{row.engine}</small>}
@@ -217,12 +254,26 @@ export function ConversationList(p: Props) {
               </span>
             )}
           </button>
+          {row.session && !archived && (
+            <button type="button" className="agents-session-child-more"
+              aria-label={t("agentsWorkspace.queue.actions", { message: row.title.slice(0, 65) })}
+              aria-haspopup="menu" aria-expanded={menu?.row.id === row.id}
+              onClick={event => {
+                event.stopPropagation();
+                setMenu({ row, archived, origin: event.currentTarget });
+              }}>
+              <ActionIcon name="more" />
+            </button>
+          )}
         </li>;
       })}
     </ul>;
   }
-  const archiveRows = archivedSessions.data?.pages.flat().filter(session => !p.excludedEngines?.includes(session.engine))
-    .map(sessionRow);
+  const archiveRows = archivedSessions.data?.pages.flat()
+    .filter(session => !session.compareRunId && !p.excludedEngines?.includes(session.engine)
+      && !(session.roleId && candidateIds.has(session.roleId) && !roleIds.has(session.roleId)))
+    .map(sessionRow)
+    .sort((a, b) => b.time - a.time || a.id.localeCompare(b.id));
   return <>
     <div className="agents-conversation-toolbar">
       <select className="ds-select" aria-label={t("agentsWorkspace.sessions.scope")} value={p.all ? "all" : "current"}
@@ -252,7 +303,8 @@ export function ConversationList(p: Props) {
               <ActionIcon name="add" />{t("agentsWorkspace.sessions.new")}
             </Button>}
             <RoleConversations root={p.root} path={archivePath} roleId={role.id}
-              excludedEngines={p.excludedEngines} fallback={groups.get(key)} toRow={sessionRow} renderRows={renderRows} />
+              excludedEngines={p.excludedEngines} fallback={groups.get(key)} toRow={sessionRow}
+              renderRows={items => renderRows(items, false, role.label)} />
           </div>}
         </li>;
       })}
@@ -272,14 +324,19 @@ export function ConversationList(p: Props) {
     {(rows.length > p.limit || p.more) && <Button variant="ghost" size="small" disabled={p.busy}
       onClick={() => { p.onExpand(); p.more?.(); }}>{t("agentsWorkspace.sessions.more")}</Button>}
     <div className="agents-session-section">
-      <button type="button" aria-expanded={archiveOpen} onClick={() => {
-        if (!archiveOpen) p.refreshArchive?.();
-        setArchiveOpen(!archiveOpen);
+      <button ref={archiveToggleRef} type="button" aria-expanded={archiveOpen} onClick={() => {
+        const nextOpen = !archiveOpen;
+        setArchiveOpen(nextOpen);
+        p.onArchiveOpenChange?.(nextOpen);
+        if (nextOpen) p.refreshArchive?.();
       }}>
         <ActionIcon name={archiveOpen ? "chevronDown" : "chevronRight"} />{t("agentsWorkspace.sessions.archived")}
       </button>
       {archiveOpen && <>
         {renderRows(archiveRows, true)}
+        {(archivedSessions.isPending || p.syncingArchive) && !archiveRows?.length && (
+          <p className="agents-session-notice" role="status">{t("agentsWorkspace.sessions.checking")}</p>
+        )}
         {archivedSessions.isError && <p className="agents-session-notice" role="status">{t("agentsWorkspace.sessions.localUnavailable")}</p>}
         {archivedSessions.isSuccess && !p.syncingArchive && !archiveRows?.length && <p className="agents-session-notice">{t("agentsWorkspace.sessions.archiveEmpty")}</p>}
         {(archivedSessions.hasNextPage || p.moreArchived) && <Button size="small" variant="ghost" disabled={archivedSessions.isFetching || p.syncingArchive}
@@ -293,16 +350,16 @@ export function ConversationList(p: Props) {
       {...(menu.point ?? { anchor: menu.origin })} align="start"
       onClose={restoreFocus => {
         setMenu(undefined);
-        if (restoreFocus) menu.origin.focus({ preventScroll: true });
+        if (restoreFocus && menu.origin.isConnected) menu.origin.focus({ preventScroll: true });
       }}
       actions={[
         {
-          label: menu.row.session?.engine === "antigravity"
+          label: !isSyncedCodexSession(menu.row.session)
             ? t(menu.archived ? "agentsWorkspace.sessions.unarchiveLocal" : "agentsWorkspace.sessions.archiveLocal")
             : t(menu.archived ? "agentsWorkspace.sessions.unarchive" : "agentsWorkspace.sessions.archive"),
           leading: <ActionIcon name={menu.archived ? "undo" : "archive"} />,
           disabled: changing || !p.canManage(menu.row.id),
-          run: () => void changeState(menu.row, menu.archived ? "active" : "archived"),
+          run: () => void changeState(menu.row, menu.archived ? "active" : "archived", menu.origin),
         },
         {
           label: t("agentsWorkspace.sessions.delete"),
@@ -311,14 +368,14 @@ export function ConversationList(p: Props) {
           run: () => { setStateError(undefined); setConfirmDelete(menu.row); },
         },
       ]} />}
-    {confirmDelete && <ModalSurface label={t("agentsWorkspace.sessions.delete")}
-      onDismiss={() => { if (!changingRef.current) setConfirmDelete(undefined); }}>
+    {confirmDelete && <ModalSurface labelledBy={deleteTitleId}
+      onDismiss={() => { if (!changingRef.current) { setStateError(undefined); setConfirmDelete(undefined); } }}>
       <div className="ds-surface agents-task-dialog agents-task-form">
-        <h2>{t("agentsWorkspace.sessions.delete")}</h2>
+        <h2 id={deleteTitleId}>{t("agentsWorkspace.sessions.delete")}</h2>
         <p className="agents-task-meta">{t("agentsWorkspace.sessions.deleteHint", { title: confirmDelete.title })}</p>
         {stateError && <p role="alert" className="agents-task-error">{t("agentsWorkspace.sessions.changeFailed")}</p>}
         <div className="agents-task-actions">
-          <Button variant="ghost" data-modal-focus disabled={changing} onClick={() => setConfirmDelete(undefined)}>{t("codeReview.cancel")}</Button>
+          <Button variant="ghost" data-modal-focus disabled={changing} onClick={() => { setStateError(undefined); setConfirmDelete(undefined); }}>{t("codeReview.cancel")}</Button>
           <Button variant="danger" busy={changing} onClick={() => void changeState(confirmDelete, "deleted")}>{t("agentsWorkspace.sessions.deleteAction")}</Button>
         </div>
       </div>

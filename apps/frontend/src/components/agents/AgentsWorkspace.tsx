@@ -52,7 +52,7 @@ import { isDesktopRecordStoreAvailable } from "../../platform/workspace-records"
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { SearchChoice } from "../SearchSelect";
 import { isKeyboardComposing } from "../keyboard-composition";
-import { usesAppleKeyboard } from "../command-shortcuts";
+import { formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import type { AiContextScope, BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform } from "../../platform/terminal";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
@@ -457,6 +457,10 @@ export function AgentsWorkspace({
   databaseChoices,
   loadDatabaseContext,
   onCreateDatabaseConnection,
+  createdDatabaseRequest,
+  onConsumeCreatedDatabase,
+  openConversationRequest,
+  onConsumeOpenConversation,
   onRestoreInspectorFocus,
   isLatestSnapshot = true,
   historyPreview = false,
@@ -502,6 +506,10 @@ export function AgentsWorkspace({
   databaseChoices?: readonly SearchChoice[];
   loadDatabaseContext?: (sourceId: string) => Promise<AgentDatabaseContextData>;
   onCreateDatabaseConnection?: () => void;
+  createdDatabaseRequest?: { sourceId: string; nonce: number } | null;
+  onConsumeCreatedDatabase?: (nonce: number) => void;
+  openConversationRequest?: { session: LocalAgentSession; nonce: number } | null;
+  onConsumeOpenConversation?: (nonce: number) => void;
   onRestoreInspectorFocus?: () => void;
   isLatestSnapshot?: boolean;
   historyPreview?: boolean;
@@ -874,8 +882,10 @@ export function AgentsWorkspace({
     enabled: nativeSessionsEnabled, staleTime: Infinity, retry: false });
   const readerAvailable = !offlineMode && remoteAiAllowed && installedTools.includes("codex")
     && legacyEngines.isSuccess && !legacyEngines.data.includes("codex");
+  const [archiveListOpen, setArchiveListOpen] = useState(false);
   const conversations = useProjectConversations({
     root: sessionProjectRoot, repoKey, enabled: useSessionList && visible, canReadCodex: readerAvailable,
+    archiveOpen: archiveListOpen,
     scope: allWorktrees ? null : activeWorktreePath, roleIds: [...new Set([LEAD_AGENT_ID, ...sessions.map(s => s.id)])],
     paths: [...new Set([...(changesQuery.data?.git?.worktrees ?? []).map(w => w.path), ...(activeWorktreePath ? [activeWorktreePath] : [])])],
     runs, ready: loadedRolesRepoKey === repoKey,
@@ -1592,6 +1602,15 @@ export function AgentsWorkspace({
     else setContextFocus({ section: "database" });
     returningFromConnection.current = null;
   }, [activeSessionKey, visible]);
+  useEffect(() => {
+    if (!visible || !createdDatabaseRequest) return;
+    onConsumeCreatedDatabase?.(createdDatabaseRequest.nonce);
+    setObjectSearch((old) => ({ ...old, [activeSessionKey]: "" }));
+    setDatabaseBySession((old) => ({
+      ...old,
+      [activeSessionKey]: { sourceId: createdDatabaseRequest.sourceId, selection: EMPTY_DB_CONTEXT_SELECTION },
+    }));
+  }, [activeSessionKey, createdDatabaseRequest, onConsumeCreatedDatabase, visible]);
   useLayoutEffect(() => {
     if (!databasePickerOpen) return;
     const popover = databasePopover.current;
@@ -1707,6 +1726,10 @@ export function AgentsWorkspace({
   const liveRoles = useMemo(() => {
     void runningBySessionKey;
     return new Set(Object.values(turnsStore.getState().byRequestId).filter(turn => turn.repoKey === repoKey).map(turn => turn.roleId ?? turn.sessionId));
+  }, [repoKey, runningBySessionKey, turnsStore]);
+  const runningConversationIds = useMemo(() => {
+    void runningBySessionKey;
+    return new Set(Object.values(turnsStore.getState().byRequestId).filter(turn => turn.repoKey === repoKey).map(turn => turn.sessionId));
   }, [repoKey, runningBySessionKey, turnsStore]);
   const activeSessionLiveTurn = liveTurnForSession(activeConversationId) ?? (!selectedLocalSession
     ? Object.values(turnsStore.getState().byRequestId).find((turn) => turn.composerDraftKey === activeSessionKey) ?? null
@@ -2099,6 +2122,14 @@ export function AgentsWorkspace({
     setViewMode("chat");
     if (!session.worktreePath || !activeWorktreePath || worktreePathKey(session.worktreePath) !== worktreePathKey(activeWorktreePath)) setAllWorktrees(true);
   }, [setActiveTaskId, activeWorktreePath, sessionProjectRoot, setActiveCompareRunId]);
+
+  useEffect(() => {
+    if (!visible || !openConversationRequest) return;
+    onConsumeOpenConversation?.(openConversationRequest.nonce);
+    setSidebarView("sessions");
+    selectConversation(openConversationRequest.session);
+    setComposerFocusTick((tick) => tick + 1);
+  }, [onConsumeOpenConversation, openConversationRequest, selectConversation, visible]);
 
   const executeStreamingTurnRef = useRef<
     ((params: {
@@ -2612,6 +2643,24 @@ export function AgentsWorkspace({
         return next;
       });
       setForwardedQuoteBySession(prev => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setDatabaseBySession(prev => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setIncludeChangedBySession(prev => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setObjectSearch(prev => {
+        if (!(key in prev)) return prev;
         const next = { ...prev };
         delete next[key];
         return next;
@@ -3365,7 +3414,12 @@ Task: `
       activeLeadRunsRef.current.delete(runId);
       stopRequested.current.delete(requestId);
       if (newDraftKey) submittingDrafts.current.delete(newDraftKey);
-      if (queueKey && !queued && turnResult !== "completed") messageQueueStore.getState().pause(queueKey, turnResult);
+      const effectivePauseQueueKey = newDraftKey && queueKey && !runBindings.current.has(runId)
+        ? (messageQueueStore.getState().move(queueKey, submittedDraftKey), submittedDraftKey)
+        : queueKey;
+      if (effectivePauseQueueKey && !queued && turnResult !== "completed") {
+        messageQueueStore.getState().pause(effectivePauseQueueKey, turnResult);
+      }
       turnsStore.getState().finishTurn(requestId);
       if (useSessionList) {
         void conversations.reloadLocal();
@@ -4184,7 +4238,12 @@ Task: `
     queueEnvironment.current = { remoteAiBlocked, installedTools, keptTerminals, localAdaptationEnabled, providerSessionIdBySession, enableBrowserMcp, browserMcpMode };
   });
   useEffect(() => {
-    const running = new Set(Object.values(turnsStore.getState().byRequestId).map((turn) => turn.queueKey));
+    const activeTurns = Object.values(turnsStore.getState().byRequestId);
+    const running = new Set(activeTurns.flatMap((turn) => [
+      turn.queueKey,
+      `${turn.repoKey}:session:${turn.sessionId}`,
+      `${turn.workspaceScopeKey}:${turn.roleId ?? turn.sessionId}`,
+    ]));
     for (const key of Object.keys(messageQueues)) {
       if (running.has(key)) continue;
       const message = messageQueueStore.getState().begin(key);
@@ -4407,8 +4466,8 @@ Task: `
     onIncludeDatabaseContextChange: (included) => updateAgentDatabase((current) => ({ ...current, included })),
     dbContextAllowed, dbContextBlockedReason, attachDatabaseStructure, allowDynamicDbTools, allowFullSchemaDbMcp, dbMcpAllowed,
     dynamicBlockedReason: dbMcpAllowed ? undefined : remoteAiBlockMessage || t("agentsWorkspace.contextDatabaseDynamicBlocked"),
-    onAttachDatabaseStructureChange: (enabled) => updateAgentDatabase((current) => ({ ...current, attachStructure: enabled })),
-    onAllowDynamicDbToolsChange: (enabled) => updateAgentDatabase((current) => ({ ...current, dynamicTools: enabled })),
+    onAttachDatabaseStructureChange: (enabled) => updateAgentDatabase((current) => ({ ...current, attachStructure: enabled, ...(enabled ? { included: true } : {}) })),
+    onAllowDynamicDbToolsChange: (enabled) => updateAgentDatabase((current) => ({ ...current, dynamicTools: enabled, ...(enabled ? { included: true } : {}) })),
     onAllowFullSchemaDbMcpChange: (enabled) => updateAgentDatabase((current) => ({ ...current, fullSchema: enabled })),
     databaseUsageLabel,
   };
@@ -4576,6 +4635,7 @@ Task: `
                     selectedId={selectedLocalSession?.localSessionId}
                     selectedRoleId={selectedLocalSession ? selectedLocalSession.roleId ?? undefined : activeSession.id} compareId={activeCompareRunId}
                     getDraft={id => draftBySession[`${repoKey}:session:${id}`]}
+                    runningSessionIds={runningConversationIds}
                     taskTitles={new Map(activeRepoTasks.map(task => [task.id, task.title]))}
                     pendingTaskIds={new Set(repoOrchestration.decisions.flatMap(d => {
                       const taskId = !d.resolved && d.planId && repoOrchestration.plansById[d.planId]?.taskId;
@@ -4592,6 +4652,7 @@ Task: `
                       ? () => void conversations.archivedDiscovery.fetchNextPage() : undefined}
                     refreshArchive={readerAvailable
                       ? () => void conversations.archivedDiscovery.refetch({ cancelRefetch: false }) : undefined}
+                    onArchiveOpenChange={setArchiveListOpen}
                     syncingArchive={readerAvailable && conversations.archivedDiscovery.isFetching}
                     busy={conversations.local.isFetching || conversations.discovery.isFetching}
                     localUnavailable={Boolean(conversations.local.error || conversations.migration.error)}
@@ -5121,7 +5182,15 @@ Task: `
                         )}
                         {databasePickerOpen && (
                           <div ref={databasePopover} id={databasePopoverId} className="agents-composer-database-popover"
-                            role="dialog" aria-label={t("agentsWorkspace.dbContextTitle")}>
+                            role="dialog" aria-label={t("agentsWorkspace.dbContextTitle")}
+                            onBlurCapture={(event) => {
+                              const nextTarget = event.relatedTarget;
+                              if (!(nextTarget instanceof Node)) return;
+                              if (event.currentTarget.contains(nextTarget) || databaseTrigger.current?.contains(nextTarget)) return;
+                              const listId = event.currentTarget.querySelector('[role="combobox"][aria-expanded="true"]')?.getAttribute("aria-controls");
+                              if (listId && document.getElementById(listId)?.parentElement?.contains(nextTarget)) return;
+                              setDatabasePickerSession(undefined);
+                            }}>
                             <AgentDatabaseContext {...databaseContextProps} />
                           </div>
                         )}
@@ -5306,7 +5375,7 @@ Task: `
                         aria-activedescendant={suggestionsOpen && activeSuggestion ? composerOptionId(suggestionListId, activeSuggestion.id) : undefined}
                         placeholder={mountedActiveTerminal
                           ? t("agentsWorkspace.progress.terminalDraftHint")
-                          : t(appleComposer ? "agentsWorkspace.contextMacChatPlaceholder" : "agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                          : t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
                         title={mountedActiveTerminal ? t("agentsWorkspace.progress.terminalDraftHint") : undefined}
                         onChange={(event) => {
                           setDismissedToken(undefined);
@@ -5316,6 +5385,7 @@ Task: `
                           setDraftBySession((prev) => ({ ...prev, [activeSessionKey]: value }));
                         }}
                         onFocus={(event) => {
+                          if (databasePickerSession) setDatabasePickerSession(undefined);
                           setComposerFocused(true);
                           updateComposerSelection(event.currentTarget);
                         }}
@@ -5351,8 +5421,7 @@ Task: `
                             }
                             return;
                           }
-                          if (event.key === "Enter" && !event.shiftKey && !event.altKey
-                            && (appleComposer ? event.metaKey && !event.ctrlKey : !event.metaKey)) {
+                          if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
                             event.preventDefault();
                             if (!event.repeat) submitComposer();
                           }
@@ -5458,8 +5527,10 @@ Task: `
                             variant="primary"
                             size="small"
                             disabled={!canSubmitComposer || suggestionsOpen || composerComposing}
-                            title={appleComposer ? t(composerQueues ? "agentsWorkspace.queue.enqueueShortcut" : "agentsWorkspace.contextSendShortcut") : undefined}
-                            aria-keyshortcuts={appleComposer ? "Meta+Enter" : "Enter"}
+                            title={t(composerQueues ? "agentsWorkspace.queue.enqueueShortcut" : "agentsWorkspace.contextSendShortcut", {
+                              shortcut: formatCommandShortcut("Enter", appleComposer),
+                            })}
+                            aria-keyshortcuts="Enter"
                             onClick={submitComposer}
                           >
                             {t(composerQueues ? "agentsWorkspace.queue.enqueue" : "agentsWorkspace.sendMessage")}

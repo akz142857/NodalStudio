@@ -109,7 +109,7 @@ export function TerminalWorkspace({
     const observer = new ResizeObserver(() => {
       const availableWidth = main.clientWidth + details.clientWidth;
       if (availableWidth > 0) {
-        setMaxDetailsWidth(Math.max(1, Math.min(TERMINAL_DETAILS_MAX_WIDTH, Math.floor(availableWidth / 2))));
+        setMaxDetailsWidth(Math.max(120, Math.min(TERMINAL_DETAILS_MAX_WIDTH, Math.floor(availableWidth / 2))));
       }
     });
     observer.observe(main);
@@ -938,7 +938,7 @@ export function TerminalWorkspace({
         label={t("navigation.resize", { value0: t("terminal.details") })}
         width={detailsWidth} minWidth={Math.min(TERMINAL_DETAILS_MIN_WIDTH, maxDetailsWidth)} maxWidth={maxDetailsWidth}
         onResize={(width) => {
-          writePanelWidth(TERMINAL_DETAILS_WIDTH_KEY, width);
+          if (width >= TERMINAL_DETAILS_MIN_WIDTH) writePanelWidth(TERMINAL_DETAILS_WIDTH_KEY, width);
           setPreferredDetailsWidth(width);
         }}
         onToggle={onCloseDetails} />}

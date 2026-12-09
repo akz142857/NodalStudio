@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type {
@@ -7,6 +7,7 @@ import type {
 } from "../../platform/agent-cli-driver";
 import type { CodeReviewChange } from "../../platform/code-review";
 import { ActionIcon } from "../ActionIcon";
+import { isKeyboardComposing } from "../keyboard-composition";
 import type { AgentNativeTool, AgentRoleRecord } from "../code-view/agents/agent-types";
 import { ManagedWorktreeList } from "./ManagedWorktreeList";
 import type { ManagedWorktreeItem, WorktreeInspectRequest } from "./managed-worktree-items";
@@ -269,6 +270,9 @@ export function AgentRightInspector({
     setCodePreviewOpen(false);
     onActiveTabChange?.(next);
   };
+  useEffect(() => {
+    setCodePreviewOpen(false);
+  }, [activeTab, contextWorktreePath]);
   const [emptyWorktreeVisibleForPath, setEmptyWorktreeVisibleForPath] = useState<string | null>(null);
   const worktreeScopeKey = worktreePath ?? "__none__";
   if (worktreeInspectRequest && emptyWorktreeVisibleForPath !== worktreeScopeKey) {
@@ -319,7 +323,7 @@ export function AgentRightInspector({
 
   const workspaceChangesGroup = (
     <section className="agents-mission-group">
-      {changedFiles.length > 0 ? (
+      {!changesLoading && changesScopeAvailable && changedFiles.length > 0 ? (
         <>
           <header className="agents-mission-group-head">
             <button
@@ -342,6 +346,7 @@ export function AgentRightInspector({
               <button
                 type="button"
                 className="agents-mission-head-icon-btn"
+                disabled={changesLoading}
                 title={t("agentsWorkspace.inspectorRefreshChanges")}
                 aria-label={t("agentsWorkspace.inspectorRefreshChanges")}
                 onClick={onRefreshChanges}
@@ -384,18 +389,22 @@ export function AgentRightInspector({
                 })}
               </div>
 
-              <div className="agents-mission-card-footer">
-                {codeChangesButton}
-                <button
-                  type="button"
-                  className="agents-mission-footer-btn agents-mission-footer-btn--accent"
-                  title={t("agentsWorkspace.inspectorReviewWithAgent")}
-                  onClick={onReviewChangesWithAgent}
-                >
-                  <ActionIcon name="ai" />
-                  <span>{t("agentsWorkspace.inspectorReviewWithAgentShort")}</span>
-                </button>
-              </div>
+              {(codeChangesButton || onReviewChangesWithAgent) && (
+                <div className="agents-mission-card-footer">
+                  {codeChangesButton}
+                  {onReviewChangesWithAgent && (
+                    <button
+                      type="button"
+                      className="agents-mission-footer-btn agents-mission-footer-btn--accent"
+                      title={t("agentsWorkspace.inspectorReviewWithAgent")}
+                      onClick={onReviewChangesWithAgent}
+                    >
+                      <ActionIcon name="ai" />
+                      <span>{t("agentsWorkspace.inspectorReviewWithAgentShort")}</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </>
@@ -409,6 +418,7 @@ export function AgentRightInspector({
               <button
                 type="button"
                 className="agents-mission-head-icon-btn"
+                disabled={changesLoading}
                 title={t("agentsWorkspace.inspectorRefreshChanges")}
                 aria-label={t("agentsWorkspace.inspectorRefreshChanges")}
                 onClick={onRefreshChanges}
@@ -418,10 +428,10 @@ export function AgentRightInspector({
             )}
           </header>
           <div className="agents-mission-changes-summary">
-            <p className="agents-task-meta" role="status">{t(changesScopeAvailable ? "agentsWorkspace.inspectorChangesEmpty"
-              : changesLoading ? "codeReview.loadingChanges" : "agentsWorkspace.inspectorChangesUnavailable")}</p>
-            {!changesScopeAvailable && !changesLoading && onOpenSessionChanges && (
-              <Button variant="ghost" size="small" onClick={onOpenSessionChanges}>
+            <p className="agents-task-meta" role="status">{t(changesLoading ? "codeReview.loadingChanges"
+              : changesScopeAvailable ? "agentsWorkspace.inspectorChangesEmpty" : "agentsWorkspace.inspectorChangesUnavailable")}</p>
+            {!changesScopeAvailable && !changesLoading && openChangesInCode && (
+              <Button variant="ghost" size="small" onClick={openChangesInCode}>
                 <ActionIcon name="code" />{t("agentsWorkspace.inspectorOpenCode")}
               </Button>
             )}
@@ -459,10 +469,11 @@ export function AgentRightInspector({
             role="tab"
             className="agents-inspector-tab"
             aria-selected={activeTab === tab.key}
-            aria-controls={`${tabBaseId}-panel-${tab.key}`}
+            aria-controls={activeTab === tab.key ? `${tabBaseId}-panel-${tab.key}` : undefined}
             tabIndex={activeTab === tab.key ? 0 : -1}
             onClick={() => setActiveTab(tab.key)}
             onKeyDown={(event) => {
+              if (isKeyboardComposing(event.nativeEvent) || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
               let nextIndex: number;
               if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
               else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
@@ -1092,7 +1103,7 @@ export function AgentRightInspector({
                     <span>{t("agentsWorkspace.codeContextIncludeChanged", { count: contextChangeCount })}</span>
                   </label>
                 )}
-                {contextChangePaths.length > 0 && <div className="agents-context-preview">
+                {includeChangedSummary && contextChangePaths.length > 0 && <div className="agents-context-preview">
                   <Button variant="secondary" size="small" aria-expanded={codePreviewOpen}
                     aria-controls={`${tabBaseId}-code-preview`}
                     onClick={() => setCodePreviewOpen(!codePreviewOpen)}>{t("agentsWorkspace.contextPreview")}</Button>

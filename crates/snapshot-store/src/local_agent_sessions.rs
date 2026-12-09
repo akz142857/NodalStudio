@@ -284,10 +284,29 @@ impl LocalSnapshotStore {
         offset: i64,
         state: LocalAgentSessionState,
     ) -> Result<Vec<LocalAgentSession>, SnapshotStoreError> {
-        Ok(sqlx::query_as(
-            "SELECT * FROM local_agent_sessions WHERE repository_id=? AND state=? AND (? IS NULL OR worktree_path=?)
-             ORDER BY updated_at DESC, local_session_id LIMIT 50 OFFSET ?",
-        ).bind(repository).bind(state).bind(worktree).bind(worktree).bind(offset.max(0)).fetch_all(&self.pool).await?)
+        let rows = if let Some(tree) = worktree {
+            sqlx::query_as(
+                "SELECT * FROM local_agent_sessions WHERE repository_id=? AND worktree_path=? AND state=?
+                 ORDER BY updated_at DESC, local_session_id LIMIT 50 OFFSET ?",
+            )
+            .bind(repository)
+            .bind(tree)
+            .bind(state)
+            .bind(offset.max(0))
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT * FROM local_agent_sessions WHERE repository_id=? AND state=?
+                 ORDER BY updated_at DESC, local_session_id LIMIT 50 OFFSET ?",
+            )
+            .bind(repository)
+            .bind(state)
+            .bind(offset.max(0))
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows)
     }
 
     /// Changes local visibility, retaining deleted identities so discovery cannot recreate them.
@@ -423,7 +442,10 @@ impl LocalSnapshotStore {
         archived: bool,
     ) -> Result<(), SnapshotStoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for update in updates {
+        for mut update in updates {
+            if archived {
+                update.session.state = LocalAgentSessionState::Archived;
+            }
             let saved = save_session(&mut tx, update).await?;
             update_codex_archive_state(
                 &mut *tx,
@@ -580,8 +602,8 @@ async fn update_codex_archive_state<'executor>(
     };
     let updated = sqlx::query("UPDATE local_agent_sessions SET state=?, native_archived=?
         WHERE repository_id=? AND local_session_id=? AND engine='codex' AND provider_session_id IS NOT NULL
-        AND source<>'history' AND state<>2 AND (? OR ? OR native_archived=1)")
-        .bind(state).bind(archived).bind(repository).bind(id).bind(explicit).bind(archived)
+        AND (source<>'history' OR (? AND NOT ?)) AND state<>2 AND (? OR ? OR native_archived=1)")
+        .bind(state).bind(archived).bind(repository).bind(id).bind(archived).bind(explicit).bind(explicit).bind(archived)
         .execute(executor).await?;
     Ok(updated.rows_affected())
 }
@@ -1414,5 +1436,29 @@ mod tests {
             "SQLite first page: empty {empty:?}, 1,000 summaries hot P95 {:?}",
             times[47]
         );
+    }
+
+    #[tokio::test]
+    async fn archived_history_codex_sessions_stay_archived() {
+        use LocalAgentSessionState::Archived;
+
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let mut predating = row(Some("old-archived-thread"), "codex");
+        predating.source = "history".into();
+        db.observe_codex_archive_page(vec![update(predating, None)], true)
+            .await
+            .unwrap();
+        assert!(
+            db.list_local_agent_sessions("repo", None, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let archived = db
+            .list_local_agent_sessions_in_state("repo", Some("/repo"), 0, Archived)
+            .await
+            .unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].source, "history");
     }
 }

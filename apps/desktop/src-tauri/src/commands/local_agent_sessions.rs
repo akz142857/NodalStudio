@@ -537,42 +537,70 @@ pub(crate) async fn set_local_agent_session_state(
 ) -> Result<(), String> {
     let repository_id = repository_for(&app, &review, &project_root)?;
     #[cfg(not(feature = "mac-app-store"))]
-    let _sync = super::native_codex_reader::ARCHIVE_SYNC.lock().await;
-    #[cfg(not(feature = "mac-app-store"))]
-    if session_state != LocalAgentSessionState::Deleted {
+    let (row, _local_writer, _provider_writer) = {
         let row = state
             .store
             .manageable_local_agent_session(&repository_id, &local_session_id)
             .await
-            .map_err(safe_store_error)?
-            .ok_or("The conversation is no longer available.")?;
-        if row.engine == "codex"
-            && row.source != "history"
-            && let (Some(provider_session_id), Some(cwd), Some(worktree_path)) =
-                (row.provider_session_id, row.cwd, row.worktree_path)
-        {
-            let target = super::native_codex_reader::CodexSessionTarget {
-                provider_session_id,
-                profile: row.profile,
-                cwd,
-                worktree_path,
-            };
-            let archived = session_state == LocalAgentSessionState::Archived;
-            super::native_codex_reader::set_archived(
-                &app,
-                &review,
-                &state,
-                &project_root,
-                &target,
-                archived,
-            )
-            .await?;
+            .map_err(safe_store_error)?;
+        let Some(row) = row else {
             return state
                 .store
-                .set_codex_archive_state(&repository_id, &local_session_id, archived)
+                .set_local_agent_session_state(&repository_id, &local_session_id, session_state)
                 .await
                 .map_err(safe_store_error);
-        }
+        };
+        let tool = match row.engine.as_str() {
+            "codex" => Some(super::agent_tools::AgentNativeToolKind::Codex),
+            "claude_code" => Some(super::agent_tools::AgentNativeToolKind::ClaudeCode),
+            "antigravity" => Some(super::agent_tools::AgentNativeToolKind::Antigravity),
+            "opencode" => Some(super::agent_tools::AgentNativeToolKind::Opencode),
+            _ => None,
+        };
+        let local_writer = tool
+            .map(|kind| super::agent_cli_driver::SessionWriter::acquire_local(kind, &local_session_id))
+            .transpose()?;
+        let provider_writer = tool
+            .zip(row.provider_session_id.as_deref())
+            .map(|(kind, provider_id)| {
+                super::agent_cli_driver::SessionWriter::acquire_for_profile(
+                    kind,
+                    &row.profile,
+                    provider_id,
+                )
+            })
+            .transpose()?;
+        (row, local_writer, provider_writer)
+    };
+    #[cfg(not(feature = "mac-app-store"))]
+    if session_state != LocalAgentSessionState::Deleted
+        && row.engine == "codex"
+        && row.source != "history"
+        && let (Some(provider_session_id), Some(cwd), Some(worktree_path)) =
+            (row.provider_session_id, row.cwd, row.worktree_path)
+    {
+        let _sync = super::native_codex_reader::ARCHIVE_SYNC.lock().await;
+        let target = super::native_codex_reader::CodexSessionTarget {
+            provider_session_id,
+            profile: row.profile,
+            cwd,
+            worktree_path,
+        };
+        let archived = session_state == LocalAgentSessionState::Archived;
+        super::native_codex_reader::set_archived(
+            &app,
+            &review,
+            &state,
+            &project_root,
+            &target,
+            archived,
+        )
+        .await?;
+        return state
+            .store
+            .set_codex_archive_state(&repository_id, &local_session_id, archived)
+            .await
+            .map_err(safe_store_error);
     }
     state
         .store
@@ -625,7 +653,7 @@ async fn cursor_scope(
     if let Some(id) = session {
         let row = state
             .store
-            .local_agent_session(&repository, id)
+            .manageable_local_agent_session(&repository, id)
             .await
             .map_err(safe_store_error)?;
         if row.is_none_or(|r| {

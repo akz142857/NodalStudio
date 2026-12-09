@@ -135,7 +135,7 @@ pub(crate) fn quit_from_keyboard(app: AppHandle) {
 mod tests {
     use super::{
         CLOSE, CLOSE_EVENT, CLOSE_WINDOW, MenuAction, NEW_TAB, NEW_TAB_EVENT, NEW_TAB_LABEL, QUIT,
-        menu_action_for_id,
+        TOGGLE_INSPECTOR, TOGGLE_INSPECTOR_EVENT, menu_action_for_id,
     };
 
     #[test]
@@ -162,5 +162,10 @@ mod tests {
         assert_eq!(menu_action_for_id("workspace-new-terminal-tab"), None);
         assert_eq!(menu_action_for_id("unknown"), None);
         assert_eq!(menu_action_for_id(QUIT), Some(MenuAction::Quit));
+        assert_eq!(
+            menu_action_for_id(TOGGLE_INSPECTOR),
+            Some(MenuAction::EmitToMain(TOGGLE_INSPECTOR_EVENT))
+        );
+        assert_eq!(TOGGLE_INSPECTOR_EVENT, "nodalstudio-native-toggle-inspector");
     }
 }

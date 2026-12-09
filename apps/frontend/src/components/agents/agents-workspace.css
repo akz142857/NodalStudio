@@ -1851,7 +1851,7 @@
 
 .agents-chat-stream {
   --chat-scroll-thumb: color-mix(in srgb, var(--ds-text) 20%, transparent);
-  --chat-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 79%, transparent);
+  --chat-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 52%, transparent);
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
@@ -1896,7 +1896,7 @@
 @media (prefers-contrast: more) {
   .agents-chat-stream {
     --chat-scroll-thumb: color-mix(in srgb, var(--ds-text) 60%, transparent);
-    --chat-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 78%, transparent);
+    --chat-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 85%, transparent);
   }
 }
 
@@ -6018,6 +6018,19 @@ a.agents-user-brief-ref:hover {
   height: 13px;
 }
 
+.agents-composer-menu-note {
+  margin: 0 6px 4px;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  line-height: 1.35;
+}
+
+.agents-task-summary-group {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
 .agents-task-use-reply {
   justify-self: start;
 }
@@ -6183,7 +6196,29 @@ a.agents-user-brief-ref:hover {
   cursor: pointer;
 }
 
-.agents-session-children button {
+.agents-session-children li.agents-session-child-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--ds-radius-control);
+}
+
+.agents-session-children li[data-selected="true"] {
+  background: var(--ds-agent-roster-selection);
+}
+
+.agents-session-children li.agents-session-child-row:hover {
+  background: var(--ds-hover);
+}
+
+.agents-session-children li[data-selected="true"]:hover {
+  background: var(--ds-agent-roster-selection);
+}
+
+.agents-session-children button.agents-session-child-primary {
+  flex: 1 1 auto;
+  min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 2px;
@@ -6197,6 +6232,66 @@ a.agents-user-brief-ref:hover {
   min-height: var(--ds-control-height-small);
   padding-block: var(--ds-space-1);
   border-radius: var(--ds-radius-control);
+}
+
+.agents-session-child-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.agents-session-running-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ds-accent);
+}
+
+.agents-session-child-badge {
+  flex: 0 1 auto;
+  max-width: 72px;
+  overflow: hidden;
+  padding: 0 5px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+  font-size: 10px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ds-surface .agents-session-child-more {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-inline-end: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+  opacity: 0;
+  cursor: pointer;
+}
+
+.agents-session-child-row:is(:hover, :focus-within) .agents-session-child-more,
+.agents-session-child-more[aria-expanded="true"] {
+  opacity: 1;
+}
+
+.ds-surface .agents-session-child-more:hover {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.agents-session-child-more svg {
+  width: 13px;
+  height: 13px;
 }
 
 .agents-session-child-trailing {
@@ -6219,13 +6314,8 @@ a.agents-user-brief-ref:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.agents-session-children button:hover,
 .agents-session-section > button:hover {
   background: var(--ds-hover);
-}
-
-.agents-session-children li[data-selected="true"] button {
-  background: var(--ds-agent-roster-selection);
 }
 
 .agents-session-child-title {
@@ -6438,16 +6528,20 @@ a.agents-user-brief-ref:hover {
   color: var(--ds-secondary);
 }
 
+.agents-database-modes[data-paused="true"] .agents-database-mode:not(.agents-database-use) {
+  opacity: 0.62;
+}
+
 .agents-database-scope-options input:checked + span {
   background: var(--ds-surface);
   color: var(--ds-text);
   font-weight: var(--ds-weight-medium);
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--ds-text) 16%, transparent);
+  box-shadow: var(--ds-shadow-raised);
 }
 
 .agents-database-scope-options input:focus-visible + span {
-  outline: 2px solid var(--ds-accent);
-  outline-offset: -2px;
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-inset);
 }
 
 .agents-database-scope .agents-context-note {
@@ -6677,15 +6771,20 @@ a.agents-user-brief-ref:hover {
   }
 }
 
-.ds-surface .agents-chat-input:focus-visible,
-.ds-surface .agents-context-value:focus-visible {
-  outline: 2px solid var(--ds-accent);
-  outline-offset: -2px;
+.ds-surface :is(
+  .agents-chat-input,
+  .agents-context-value,
+  .agents-tool-activity-toggle,
+  .agents-composer-reference,
+  .agents-context-advanced summary,
+  .agents-task-disclosure > summary
+):focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: var(--ds-focus-inset);
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .agents-workspace-dock,
-  .search-select-popup[data-variant="database"] {
+  .agents-workspace-dock {
     background: var(--ds-surface);
     backdrop-filter: none;
   }

@@ -2798,13 +2798,25 @@ pub(crate) async fn agent_reference_paths(
     worktree_path: String,
     selected_paths: Option<Vec<String>>,
 ) -> Result<ProjectPaths, String> {
-    if !Path::new(&worktree_path).is_absolute() {
+    if !Path::new(&worktree_path).is_absolute()
+        || Path::new(&worktree_path).components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        })
+    {
         return Err(UNAVAILABLE.into());
     }
     let root = state
         .authorized_project_root(&app, Some(&worktree_path))
         .filter(|root| root.is_absolute())
         .ok_or(UNAVAILABLE)?;
+    if let Some(selected) = selected_paths.as_ref()
+        && selected.len() > 512
+    {
+        return Err(UNAVAILABLE.into());
+    }
     let active = state
         .current()?
         .filter(|project| crate::file_access::normalize_path(&project.root) == root);

@@ -211,9 +211,12 @@ mod local {
                 page.data
                     .into_iter()
                     .filter(|thread| {
-                        thread
-                            .archived(Path::new(profile))
-                            .is_none_or(|state| state == archived)
+                        let state = thread.archived(Path::new(profile));
+                        if archived {
+                            state == Some(true)
+                        } else {
+                            state.is_none_or(|is_archived| !is_archived)
+                        }
                     })
                     .filter_map(|thread| summary(scope, thread, profile)),
             );
@@ -332,7 +335,11 @@ pub(super) async fn set_archived(
     let mut reader = protocol::Reader::open(&profile).await?;
     let actual =
         local::find_session(&mut reader, &scope, &target.provider_session_id, &profile).await?;
-    local::check_target(&actual, target)?;
+    if actual.busy {
+        return Err(
+            "session_busy::Codex reports an active turn. Refresh after it finishes.".into(),
+        );
+    }
     if actual.archived != Some(archived) {
         reader
             .set_archived(&target.provider_session_id, archived)

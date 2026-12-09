@@ -36,10 +36,10 @@ pub(super) struct Thread {
 
 impl Thread {
     pub(super) fn archived(&self, profile: &Path) -> Option<bool> {
-        let directory = self
-            .path
-            .as_ref()?
-            .strip_prefix(profile)
+        let normalized_profile = crate::file_access::normalize_path(profile);
+        let normalized_path = crate::file_access::normalize_path(self.path.as_ref()?);
+        let directory = normalized_path
+            .strip_prefix(&normalized_profile)
             .ok()?
             .components()
             .next()?;

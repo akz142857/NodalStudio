@@ -462,13 +462,20 @@ function sanitizeRunForPersistence(run: AgentRunRecord): AgentRunRecord {
     }
   }
   const toolsUsed = Array.isArray(run.toolsUsed) && run.toolsUsed.length > 0
-    ? run.toolsUsed.slice(0, MAX_PERSISTED_TOOLS)
+    ? run.toolsUsed.slice(-MAX_PERSISTED_TOOLS)
+    : undefined;
+  const toolActivities = Array.isArray(run.toolActivities) && run.toolActivities.length > 0
+    ? run.toolActivities.slice(-MAX_PERSISTED_TOOLS).map((activity) => ({
+      ...activity,
+      label: activity.label.slice(0, 240),
+      ...(activity.detail !== undefined ? { detail: activity.detail.slice(0, 512) } : {}),
+    }))
     : undefined;
   return {
     ...run,
     thinkingText,
     toolsUsed,
-    toolActivities: run.toolActivities?.slice(-MAX_PERSISTED_TOOLS),
+    toolActivities,
   };
 }
 
