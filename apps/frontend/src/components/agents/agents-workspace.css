@@ -6247,7 +6247,7 @@ a.agents-user-brief-ref:hover {
   border-radius: var(--ds-radius-pill);
   background: var(--ds-subtle);
   color: var(--ds-secondary);
-  font-size: 10px;
+  font-size: var(--ds-text-caption);
   line-height: 16px;
   text-overflow: ellipsis;
   white-space: nowrap;

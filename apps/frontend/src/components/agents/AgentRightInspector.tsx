@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type {
@@ -263,14 +263,16 @@ export function AgentRightInspector({
   const tabBaseId = useId();
   const [internalTab, setInternalTab] = useState<InspectorTab>("mission");
   const activeTab = controlledTab ?? internalTab;
+  const [previewScope, setPreviewScope] = useState({ tab: activeTab, path: contextWorktreePath });
+  if (previewScope.tab !== activeTab || previewScope.path !== contextWorktreePath) {
+    setPreviewScope({ tab: activeTab, path: contextWorktreePath });
+    setCodePreviewOpen(false);
+  }
   const setActiveTab = (next: InspectorTab) => {
     setInternalTab(next);
     setCodePreviewOpen(false);
     onActiveTabChange?.(next);
   };
-  useEffect(() => {
-    setCodePreviewOpen(false);
-  }, [activeTab, contextWorktreePath]);
   const [emptyWorktreeVisibleForPath, setEmptyWorktreeVisibleForPath] = useState<string | null>(null);
   const worktreeScopeKey = worktreePath ?? "__none__";
   if (worktreeInspectRequest && emptyWorktreeVisibleForPath !== worktreeScopeKey) {
@@ -387,22 +389,18 @@ export function AgentRightInspector({
                 })}
               </div>
 
-              {(codeChangesButton || onReviewChangesWithAgent) && (
-                <div className="agents-mission-card-footer">
-                  {codeChangesButton}
-                  {onReviewChangesWithAgent && (
-                    <button
-                      type="button"
-                      className="agents-mission-footer-btn agents-mission-footer-btn--accent"
-                      title={t("agentsWorkspace.inspectorReviewWithAgent")}
-                      onClick={onReviewChangesWithAgent}
-                    >
-                      <ActionIcon name="ai" />
-                      <span>{t("agentsWorkspace.inspectorReviewWithAgentShort")}</span>
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="agents-mission-card-footer">
+                {codeChangesButton}
+                <button
+                  type="button"
+                  className="agents-mission-footer-btn agents-mission-footer-btn--accent"
+                  title={t("agentsWorkspace.inspectorReviewWithAgent")}
+                  onClick={onReviewChangesWithAgent}
+                >
+                  <ActionIcon name="ai" />
+                  <span>{t("agentsWorkspace.inspectorReviewWithAgentShort")}</span>
+                </button>
+              </div>
             </div>
           )}
         </>

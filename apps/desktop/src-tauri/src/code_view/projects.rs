@@ -76,6 +76,8 @@ pub(super) struct SavedProject {
     group_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     legacy_identity: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_checkout: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -227,12 +229,24 @@ pub(crate) enum ProjectGroupAction {
 
 impl ProjectCatalog {
     pub(super) fn load(path: &Path) -> Result<Self, String> {
-        match File::open(path) {
-            Ok(file) => serde_json::from_reader(BufReader::new(file))
-                .map_err(|_| STORAGE_UNAVAILABLE.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(_) => Err(STORAGE_UNAVAILABLE.into()),
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err(STORAGE_UNAVAILABLE.into()),
+        };
+        let mut catalog: Self =
+            serde_json::from_reader(BufReader::new(file)).map_err(|_| STORAGE_UNAVAILABLE)?;
+        let previous_len = catalog.projects.len();
+        catalog.projects.retain(|project| {
+            !project.task_checkout
+                || !std::fs::symlink_metadata(&project.root)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        });
+        if catalog.projects.len() != previous_len {
+            // Cleanup is opportunistic. The missing checkouts are already unavailable in memory.
+            let _ = catalog.save(path);
         }
+        Ok(catalog)
     }
 
     pub(super) fn save(&self, path: &Path) -> Result<(), String> {
@@ -248,6 +262,7 @@ impl ProjectCatalog {
     pub(super) fn list(&self) -> Vec<SavedProjectInfo> {
         self.projects
             .iter()
+            .filter(|entry| !entry.task_checkout)
             .map(|entry| SavedProjectInfo {
                 id: entry.id,
                 name: entry
@@ -363,6 +378,28 @@ impl ProjectCatalog {
         review_key: &str,
         relocating: Option<Uuid>,
     ) -> Result<SavedProject, String> {
+        self.register_folder(root, folder, review_key, relocating, false)
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(super) fn register_task_checkout(
+        &mut self,
+        root: &Path,
+        folder: &ProjectFolderIdentity,
+        review_key: &str,
+    ) -> Result<(), String> {
+        self.register_folder(root, folder, review_key, None, true)?;
+        Ok(())
+    }
+
+    fn register_folder(
+        &mut self,
+        root: &Path,
+        folder: &ProjectFolderIdentity,
+        review_key: &str,
+        relocating: Option<Uuid>,
+        task_checkout: bool,
+    ) -> Result<SavedProject, String> {
         let existing = self
             .projects
             .iter()
@@ -390,6 +427,7 @@ impl ProjectCatalog {
                 pinned: false,
                 group_id: None,
                 legacy_identity: false,
+                task_checkout,
             },
             |position| {
                 let mut entry = self.projects.remove(position);
@@ -401,6 +439,7 @@ impl ProjectCatalog {
                 }
                 entry.folder.clone_from(folder);
                 entry.legacy_identity = false;
+                entry.task_checkout &= task_checkout;
                 entry
             },
         );
@@ -442,6 +481,13 @@ impl ProjectCatalog {
             .collect()
     }
 
+    pub(super) fn authorizes_path(&self, requested: &Path) -> bool {
+        self.projects.iter().any(|entry| {
+            requested.starts_with(crate::file_access::normalize_path(&entry.root))
+                && entry.open_directory().is_ok()
+        })
+    }
+
     fn position(&self, id: Uuid) -> Result<usize, String> {
         self.projects
             .iter()
@@ -458,6 +504,50 @@ mod tests {
     fn folder_at(path: &Path) -> ProjectFolderIdentity {
         let (directory, identity) = Repository::open_directory(path, None).unwrap();
         ProjectFolderIdentity::from_directory(&directory, identity)
+    }
+
+    #[test]
+    fn discards_deleted_task_checkouts_and_preserves_explicitly_saved_projects() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("projects.json");
+        let task = workspace.path().join("task");
+        let explicit = workspace.path().join("saved");
+        fs::create_dir(&task).unwrap();
+        fs::create_dir(&explicit).unwrap();
+        let task_folder = folder_at(&task);
+        let explicit_folder = folder_at(&explicit);
+        let mut catalog = ProjectCatalog::default();
+        catalog
+            .register_task_checkout(&task, &task_folder, "tasks")
+            .unwrap();
+        catalog
+            .register_task_checkout(&explicit, &explicit_folder, "tasks")
+            .unwrap();
+        assert!(catalog.list().is_empty());
+        let saved = catalog
+            .register(&explicit, &explicit_folder, "tasks", None)
+            .unwrap();
+        catalog
+            .register_task_checkout(&explicit, &explicit_folder, "tasks")
+            .unwrap();
+        catalog.save(&file).unwrap();
+
+        let catalog = ProjectCatalog::load(&file).unwrap();
+        assert_eq!(catalog.list()[0].id, saved.id);
+        assert!(catalog.authorizes_path(&task.canonicalize().unwrap()));
+
+        fs::rename(&task, workspace.path().join("original-task")).unwrap();
+        fs::create_dir(&task).unwrap();
+        let catalog = ProjectCatalog::load(&file).unwrap();
+        assert!(!catalog.authorizes_path(&task.canonicalize().unwrap()));
+
+        fs::remove_dir(&task).unwrap();
+        fs::remove_dir(&explicit).unwrap();
+        let catalog = ProjectCatalog::load(&file).unwrap();
+        assert_eq!(catalog.roots(), vec![explicit]);
+        assert_eq!(catalog.list()[0].id, saved.id);
+        let persisted: ProjectCatalog = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(persisted.roots(), catalog.roots());
     }
 
     #[test]

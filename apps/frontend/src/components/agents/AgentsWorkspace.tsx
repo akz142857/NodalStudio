@@ -413,12 +413,25 @@ interface QueuedTurnContext {
   database?: { sourceId: string; compiled: CompiledAgentDbContext; lookup: boolean; fullSchema: boolean };
 }
 
-function matchesQueuedCommit(head: string | null, expected: string) {
+function matchesCommit(head: string | null, expected: string) {
   if (!head) return false;
   const actual = head.toLowerCase();
   const fixed = expected.toLowerCase();
   return actual === fixed || (/^[a-f0-9]{7,40}$/.test(actual) && /^[a-f0-9]{7,40}$/.test(fixed)
     && (actual.startsWith(fixed) || fixed.startsWith(actual)));
+}
+
+function pullRequestHead(ref?: GitHubExternalRef | null) {
+  return ref?.kind === "pr" ? ref.headSha ?? null : null;
+}
+
+function pinnedTaskCommit(task?: AgentTaskRecord | null) {
+  return task?.interactionMode === "review" ? task.targetCommit ?? pullRequestHead(task.externalRef) : null;
+}
+
+function matchesReviewCheckout(checkout: WorkspaceFingerprint | null | undefined, ...commits: (string | null)[]) {
+  const head = checkout?.fingerprint === "unavailable" ? null : checkout?.headCommit ?? null;
+  return commits.every(commit => !commit || matchesCommit(head, commit));
 }
 
 function composerMessage(draft: QueuedMessageDraft, t: Translate) {
@@ -1796,21 +1809,37 @@ export function AgentsWorkspace({
       showToast(t(selectedTask ? "taskEvidence.missingTree" : "taskEvidence.missingTask"), "error");
       return;
     }
+    const selectedRoleId = selectedSessionIdRef.current;
+    const latestRun = latestRunBySessionId.get(activeSession.id);
+    const readOnlyReview = selectedTask?.interactionMode === "review" || activeSessionGitHubTaskMeta?.interactionMode === "review"
+      || (activeSessionGitHubTaskMeta?.interactionMode !== "develop" && activeSession.externalRef?.kind === "pr"
+        && latestRun?.cliSandbox === "plan_readonly");
+    const taskCommit = pinnedTaskCommit(selectedTask);
+    const requestedCommit = activeSessionGitHubTaskMeta?.interactionMode === "review"
+      ? pullRequestHead(activeSessionGitHubTaskMeta.externalRef)
+      : readOnlyReview && !selectedLocalSession?.taskId
+        ? pullRequestHead(latestRun?.externalRef) ?? pullRequestHead(activeSession.externalRef)
+        : null;
     if (selectedLocalSession && (selectedLocalSession.providerSessionId || selectedLocalSession.taskId)) {
-      const ticket = selectedLocalSession;
       try {
         await validateLocalSessionExecution(sessionProjectRoot, selectedLocalSession.localSessionId);
         if (localCodexTarget && selectedLocalSession.source === "codex") await validateCodexSessionExecution(sessionProjectRoot, localCodexTarget);
       }
       catch (err) { showToast(parseAgentError(err).message, "error"); return; }
-      if (ticket.localSessionId !== currentConversation.current?.localSessionId) return;
     }
+    if (taskCommit || requestedCommit) {
+      const path = selectedTask?.deviceWorktreePath ?? selectedLocalSession?.worktreePath ?? activeSessionWorktreePath;
+      const checkout = await computeWorkspaceDiffFingerprint(path).catch(() => null);
+      if (!matchesReviewCheckout(checkout, taskCommit, requestedCommit)) {
+        showToast(t("agentsWorkspace.queue.pause.review"), "error");
+        return;
+      }
+    }
+    if (selectedLocalSession?.localSessionId !== currentConversation.current?.localSessionId
+      || selectedRoleId !== selectedSessionIdRef.current || workspaceScopeKey !== workspaceScopeKeyRef.current) return;
 
     const sessionKey = selectedLocalSession ? activeSessionKey : `${repoKey}:${activeSessionWorktreePath}:${activeSession.id}`;
     const sessionToolKey = `${sessionKey}:${activeTool}`;
-    const readOnlyReview = selectedTask?.interactionMode === "review" || activeSessionGitHubTaskMeta?.interactionMode === "review"
-      || (activeSessionGitHubTaskMeta?.interactionMode !== "develop" && activeSession.externalRef?.kind === "pr"
-        && latestRunBySessionId.get(activeSession.id)?.cliSandbox === "plan_readonly");
     const entry: MountedTerminalEntry = {
       key: sessionToolKey,
       repoKey,
@@ -3014,8 +3043,14 @@ Task: `
     const turnEffortStops = getEffortStopsForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model);
     const effectiveReasoningEffort = clampEffortForSelection(turnRuntime.reasoningEffort, turnEffortStops);
     const effectiveFastMode = supportsFastForSelection(modelCatalogs, effectiveTurnTool, turnRuntime.model) && turnRuntime.fastMode;
+    const previousRun = latestRunBySessionId.get(activeRole.id);
     const continuingReadOnlyReview = !turnGitHubMeta && activeRole.externalRef?.kind === "pr"
-      && latestRunBySessionId.get(activeRole.id)?.cliSandbox === "plan_readonly";
+      && previousRun?.cliSandbox === "plan_readonly";
+    const requestedReviewCommit = queued?.fixedCommit
+      ?? (turnGitHubMeta?.interactionMode === "review" ? pullRequestHead(turnGitHubMeta.externalRef) : null)
+      ?? (continuingReadOnlyReview && !turnTaskId
+        ? pullRequestHead(previousRun?.externalRef) ?? pullRequestHead(activeRole.externalRef)
+        : null);
     let effectiveCliSandbox = params.forceReadOnlySandbox || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
@@ -3178,14 +3213,15 @@ Task: `
         preflightFailure = "worktree";
         throw new Error(t("taskEvidence.missingTree"));
       }
-      const treeBefore = queued?.checkout ?? (turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath) : null);
-      if (treeBefore?.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
-      if (queued && turnTask?.interactionMode === "review" && turnTask.targetCommit
-        && (!matchesQueuedCommit(queued.checkout.headCommit, turnTask.targetCommit)
-          || (queued.fixedCommit && !matchesQueuedCommit(queued.fixedCommit, turnTask.targetCommit)))) {
+      const taskReviewCommit = pinnedTaskCommit(turnTask);
+      const treeBefore = queued?.checkout ?? (turnTaskId || requestedReviewCommit || taskReviewCommit
+        ? await computeWorkspaceDiffFingerprint(taskPath ?? conversation?.worktreePath ?? effectiveWorktreePath)
+        : null);
+      if (!matchesReviewCheckout(treeBefore, requestedReviewCommit, taskReviewCommit)) {
         preflightFailure = "review";
         throw new Error(t("agentsWorkspace.queue.pause.review"));
       }
+      if (treeBefore?.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
       if (treeBefore) {
         initialRun.targetCommit = treeBefore.headCommit;
         initialRun.diffFingerprint = treeBefore.fingerprint;
@@ -3438,6 +3474,19 @@ Task: `
       // Compare prompts are already saved in the board.
       if (!queued && !params.compareBaseCommit) {
         restoreReferences();
+        if (preflightFailure === "review") {
+          if (turnGitHubMeta) {
+            setGithubTaskMetaBySession(previous => ({
+              ...previous,
+              [scopedSessionKey]: previous[scopedSessionKey] ?? turnGitHubMeta,
+              [activeScopedKey]: previous[activeScopedKey] ?? turnGitHubMeta,
+            }));
+          }
+          const quote = forwardedQuoteBySession[submittedDraftKey] ?? forwardedQuoteBySession[scopedSessionKey];
+          if (quote) {
+            setForwardedQuoteBySession(previous => previous[submittedDraftKey] ? previous : { ...previous, [submittedDraftKey]: quote });
+          }
+        }
         if (submittedAttachments.length > 0) {
           setAttachmentsBySession((prev) => {
             const mergeBack = (existing: AgentDraftAttachment[] | undefined) => {
@@ -3452,8 +3501,10 @@ Task: `
         }
         setDraftBySession((prev) => ({
           ...prev,
-          [scopedSessionKey]: prev[scopedSessionKey] || retryText,
-          ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
+          [scopedSessionKey]: prev[scopedSessionKey] || (preflightFailure === "review" && draftBySession[scopedSessionKey]) || retryText,
+          ...(activeScopedKey !== scopedSessionKey ? {
+            [activeScopedKey]: prev[activeScopedKey] || (preflightFailure === "review" && draftBySession[activeScopedKey]) || retryText,
+          } : {}),
         }));
       }
       if (!queued && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(errorMessage, "error");
@@ -4353,7 +4404,7 @@ Task: `
     const tool = activeTool;
     const localId = selectedLocalSession?.localSessionId ?? (key.startsWith(`${repoKey}:session:`) ? activeSessionLiveTurn?.sessionId : undefined);
     const taskMeta = activeSessionGitHubTaskMeta ?? undefined;
-    const fixedCommit = selectedTask?.interactionMode === "review" ? selectedTask.targetCommit : null;
+    const fixedCommit = pinnedTaskCommit(selectedTask);
     const databaseSourceId = includeDatabaseContext ? snapshot?.sourceId : undefined;
     const attachStructure = Boolean(compiledDbContext.markdown.trim());
     const lookup = canReadDatabaseStructure;
@@ -4409,14 +4460,14 @@ Task: `
 
         const checkout = await computeWorkspaceDiffFingerprint(worktree).catch(() => undefined);
         if (!checkout || checkout.fingerprint === "unavailable") return "worktree";
-        if (fixedCommit && !matchesQueuedCommit(checkout.headCommit, fixedCommit)) return "review";
+        if (fixedCommit && !matchesCommit(checkout.headCommit, fixedCommit)) return "review";
         const referenceIssue = await validateComposerReferences(message.references, worktree);
         if (referenceIssue) return referenceIssue;
         for (const attachment of message.attachments) {
           if (attachment.kind !== "code_review_batch") continue;
           const { worktreePath, headSha, diffFingerprint } = attachment.meta;
           if ((worktreePath && worktreePathKey(worktreePath) !== worktreePathKey(worktree))
-            || (headSha && !matchesQueuedCommit(checkout.headCommit, headSha))
+            || (headSha && !matchesCommit(checkout.headCommit, headSha))
             || (diffFingerprint && diffFingerprint !== checkout.fingerprint)) return "reference";
         }
         const blockedAfterValidation = canStart();
@@ -4451,7 +4502,8 @@ Task: `
   const appleComposer = usesAppleKeyboard();
   const activeMessageQueue = messageQueues[activeQueueKey];
   const composerQueues = Boolean(activeSessionLiveTurn || activeMessageQueue?.messages.length);
-  const canSubmitComposer = !remoteAiBlocked && !mountedActiveTerminal
+  const creatingConversation = Boolean(activeSessionLiveTurn?.composerDraftKey && !runBindings.current.has(activeSessionLiveTurn.runId));
+  const canSubmitComposer = !remoteAiBlocked && !mountedActiveTerminal && !creatingConversation
     && Boolean(activeDraft.trim() || activeReferences.length || forwardedQuoteBySession[activeSessionKey] || attachmentsBySession[activeSessionKey]?.length);
   function submitComposer() {
     if (!canSubmitComposer || suggestionsOpen || composerComposing) return;

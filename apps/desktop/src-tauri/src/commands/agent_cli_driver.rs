@@ -8,6 +8,8 @@ use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "mac-app-store"))]
+use snapshot_store::local_agent_sessions::LocalAgentSession;
+#[cfg(not(feature = "mac-app-store"))]
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -286,7 +288,7 @@ impl NativeSessionExecution {
         tool: AgentNativeToolKind,
         cwd: &str,
         id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<LocalAgentSession, String> {
         let row = super::local_agent_sessions::validate_execution(
             app,
             &self.project_path,
@@ -304,10 +306,13 @@ impl NativeSessionExecution {
         }
         if row.source == "codex" {
             let target = super::native_codex_reader::CodexSessionTarget {
-                provider_session_id: row.provider_session_id.ok_or("Missing native thread ID")?,
+                provider_session_id: row
+                    .provider_session_id
+                    .clone()
+                    .ok_or("Missing native thread ID")?,
                 profile: row.profile.clone(),
                 cwd: cwd.to_owned(),
-                worktree_path: row.worktree_path.ok_or("Missing worktree")?,
+                worktree_path: row.worktree_path.clone().ok_or("Missing worktree")?,
             };
             super::native_codex_reader::validate_for_execution(
                 app,
@@ -318,7 +323,7 @@ impl NativeSessionExecution {
             )
             .await?;
         }
-        Ok(row.profile)
+        Ok(row)
     }
 }
 
@@ -951,9 +956,8 @@ fn claude_tool_started(
             label,
             category: category.to_owned(),
             phase: "running",
-            detail: parameter.and_then(|key| {
-                tool_detail(item.get("input").and_then(|input| input.get(key)))
-            }),
+            detail: parameter
+                .and_then(|key| tool_detail(item.get("input").and_then(|input| input.get(key)))),
             exit_code: None,
         };
         record_tool_activity(&mut state.claude_tools, &activity);
@@ -973,8 +977,7 @@ fn parse_claude_json(
     state: &mut CliParseState,
     events: &mut Vec<AgentCliEventPayload>,
 ) {
-    let raw_kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let inner = if raw_kind == "stream_event" {
+    let inner = if val["type"].as_str() == Some("stream_event") {
         val.get("event").unwrap_or(val)
     } else {
         val
@@ -1051,12 +1054,11 @@ fn parse_claude_json(
                 .iter_mut()
                 .find(|activity| activity.id == id)
             {
-                activity.phase =
-                    if item.get("is_error").and_then(|value| value.as_bool()) == Some(true) {
-                        "failed"
-                    } else {
-                        "completed"
-                    };
+                activity.phase = if item["is_error"].as_bool() == Some(true) {
+                    "failed"
+                } else {
+                    "completed"
+                };
                 let mut event = tool_event(request_id, activity.label.clone());
                 event.tool_activity = Some(activity.clone());
                 events.push(event);
@@ -1107,9 +1109,7 @@ fn codex_tool_event(
         }
         _ => label.to_owned(),
     };
-    let raw_exit_code = item
-        .get("exit_code")
-        .and_then(serde_json::Value::as_i64);
+    let raw_exit_code = item.get("exit_code").and_then(serde_json::Value::as_i64);
     let exit_code = raw_exit_code.and_then(|code| i32::try_from(code).ok());
     let phase = if !completed {
         "running"
@@ -1253,7 +1253,7 @@ fn antigravity_tool_event(
 ) -> AgentCliEventPayload {
     let label: String = name.chars().take(240).collect();
     let mut event = tool_event(request_id, label.clone());
-    let Some(index) = step.get("step_index").and_then(|value| value.as_u64()) else {
+    let Some(index) = step["step_index"].as_u64() else {
         return event;
     };
     let (category, parameter) = match name {
@@ -1585,7 +1585,7 @@ pub(crate) async fn execute_cli_turn_internal(
     worktree_path: String,
     prompt: String,
     provider_session_id: Option<String>,
-    verified_profile: Option<String>,
+    verified_session: Option<&LocalAgentSession>,
     sandbox_mode: Option<String>,
     runtime: CliRuntimeLaunchOptions,
     mcp_endpoints: Vec<ScopedMcpEndpoint>,
@@ -1643,8 +1643,10 @@ pub(crate) async fn execute_cli_turn_internal(
         ));
     };
 
-    let profile = verified_profile
-        .unwrap_or_else(|| super::local_agent_sessions::engine_profile(engine_name(tool)));
+    let profile = verified_session.map_or_else(
+        || super::local_agent_sessions::engine_profile(engine_name(tool)),
+        |session| session.profile.clone(),
+    );
     let mut session_writer = provider_session_id
         .as_deref()
         .map(|id| SessionWriter::acquire_for_profile(tool, &profile, id))
@@ -1676,6 +1678,12 @@ pub(crate) async fn execute_cli_turn_internal(
     let worktree_gate = crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
         .lock()
         .await;
+    if let Some(session) = verified_session {
+        super::local_agent_sessions::recheck_execution_checkout(
+            session,
+            Path::new(worktree_trimmed),
+        )?;
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("launch_failed::Failed to start CLI agent: {e}"))?;
@@ -1932,7 +1940,7 @@ pub(crate) async fn run_agent_cli_turn(
                 .as_deref()
                 .map(|id| SessionWriter::acquire_local(input.tool, id))
                 .transpose()?;
-            let profile = if let Some(target) = input.native_session {
+            let verified_session = if let Some(target) = input.native_session {
                 Some(
                     target
                         .validate(
@@ -2042,7 +2050,7 @@ pub(crate) async fn run_agent_cli_turn(
                 input.worktree_path,
                 effective_prompt,
                 input.provider_session_id,
-                profile,
+                verified_session.as_ref(),
                 effective_sandbox,
                 CliRuntimeLaunchOptions {
                     model: input.model,

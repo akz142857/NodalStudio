@@ -125,6 +125,7 @@ export function TerminalPane({
   const sessionIdRef = useRef<string | undefined>(undefined);
   const inputWriterRef = useRef<ReturnType<typeof createTerminalInputWriter> | null>(null);
   const sessionKindRef = useRef<TerminalSessionKind | undefined>(pane.sessionKind);
+  const screenshotUploadRef = useRef(false);
   const lastSentSizeRef = useRef<{ sessionId: string; cols: number; rows: number } | null>(null);
   const fontSizeDeltaRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -213,30 +214,30 @@ export function TerminalPane({
     const sessionId = sessionIdRef.current;
     const writer = inputWriterRef.current;
     if (!term || !sessionId || !writer || writer.paused) return;
-    const ssh = sessionKindRef.current === "ssh" && typeof api.uploadScreenshot === "function";
+    const withImages = screenshotUploadRef.current && typeof api.uploadScreenshot === "function";
     const revision = writer.revision;
     const version = inputVersion.current;
     const queue = pasteQueue.current;
     const current = () => pasteQueue.current === queue && inputWriterRef.current === writer
       && writer.revision === revision && sessionIdRef.current === sessionId;
-    if (ssh && queue.pending >= 8) {
+    if (withImages && queue.pending >= 8) {
       setImageNotice({ kind: "queueFull" });
       return;
     }
     // Start the single clipboard read inside its user gesture. Consume snapshots in gesture order.
-    const snapshot = image ?? readTerminalClipboard(ssh).catch(() => undefined);
-    if (queue.pending === 0 && ssh) setImageNotice(undefined);
+    const snapshot = image ?? readTerminalClipboard(withImages).catch(() => undefined);
+    if (queue.pending === 0 && withImages) setImageNotice(undefined);
     queue.pending++;
     const paste = async () => {
       if (!current()) return;
       const content = await snapshot;
       if (!current()) return;
       if (!content) {
-        if (ssh) setImageNotice({ kind: "clipboard" });
+        if (withImages) setImageNotice({ kind: "clipboard" });
         return;
       }
       if (typeof content === "string") {
-        if (ssh && inputVersion.current !== version) {
+        if (withImages && inputVersion.current !== version) {
           setImageNotice({ kind: "retryText" });
           return;
         }
@@ -246,7 +247,7 @@ export function TerminalPane({
         term.paste(content);
         return;
       }
-      if (!ssh || !api.uploadScreenshot) return;
+      if (!withImages || !api.uploadScreenshot) return;
       if (content.type !== "image/png" && content.type !== "image/jpeg") {
         setImageNotice({ kind: "format" });
         return;
@@ -279,7 +280,7 @@ export function TerminalPane({
       }
     }).finally(() => {
       queue.pending--;
-      if (ssh && current() && !queue.pending) setImageNotice((notice) => notice?.kind === "uploading" ? undefined : notice);
+      if (withImages && current() && !queue.pending) setImageNotice((notice) => notice?.kind === "uploading" ? undefined : notice);
     });
   }, [api, insertImagePaths]);
 
@@ -905,6 +906,7 @@ export function TerminalPane({
       } else if (event.kind === "exit") {
         inputWriter.dispose();
         inputWriterRef.current = null;
+        screenshotUploadRef.current = false;
         setImageNotice(undefined);
         setDeferredImages(undefined);
         previewScanner.reset();
@@ -944,6 +946,7 @@ export function TerminalPane({
         }
         sessionIdRef.current = result.sessionId;
         sessionKindRef.current = result.sessionKind;
+        screenshotUploadRef.current = result.sessionKind === "ssh" && result.screenshotUploadAvailable === true;
         lastSentSizeRef.current = {
           sessionId: result.sessionId,
           cols: initialCols,
@@ -957,6 +960,7 @@ export function TerminalPane({
           cwdSource: result.cwdSource,
           interruptMode: result.interruptMode,
           jobControl: result.jobControl,
+          screenshotUploadAvailable: screenshotUploadRef.current,
           status: "running",
           exitCode: undefined,
           lastCommandExitCode: undefined,
@@ -1001,6 +1005,7 @@ export function TerminalPane({
       const sid = sessionIdRef.current;
       sessionIdRef.current = undefined;
       sessionKindRef.current = undefined;
+      screenshotUploadRef.current = false;
       lastSentSizeRef.current = null;
       if (sid) {
         localPreviewPortsStore.removeSession(sid);
@@ -1435,7 +1440,7 @@ export function TerminalPane({
       run: () => { if (menuCodeFile) codeNavigation?.open(menuCodeFile); },
     }] : []),
     {
-      label: pane.sshHostName && api.uploadScreenshot
+      label: pane.sshHostName && pane.status === "running" && pane.screenshotUploadAvailable && api.uploadScreenshot
         ? t("terminal.screenshot.pasteTo", { value0: pane.sshHostName })
         : t("terminal.paneMenu.paste"),
       leading: <ActionIcon name="paste" />,
@@ -1780,7 +1785,7 @@ export function TerminalPane({
         onInputCapture={markEdit}
         onCompositionStartCapture={markEdit}
         onPasteCapture={(event) => {
-          if (sessionKindRef.current !== "ssh" || !api.uploadScreenshot) return;
+          if (!screenshotUploadRef.current || !api.uploadScreenshot) return;
           const data = event.clipboardData;
           const image = pastedImage(data);
           // WebKit may advertise an image representation without exposing a File.

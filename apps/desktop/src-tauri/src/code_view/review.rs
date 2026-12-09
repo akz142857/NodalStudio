@@ -75,6 +75,7 @@ impl ReviewState {
             .is_some_and(|catalog| catalog.review_key(root, &folder) == Some(key))
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
     pub(crate) fn active_project_root(&self) -> Option<PathBuf> {
         self.0
             .lock()
@@ -90,10 +91,12 @@ impl ReviewState {
         app: &AppHandle,
         requested: Option<&str>,
     ) -> Option<PathBuf> {
-        let active = self.active_project_root();
+        let active = self.current().ok().flatten();
         let req_raw = requested.map(str::trim).filter(|s| !s.is_empty());
         let Some(req_str) = req_raw else {
-            return active;
+            return active
+                .filter(|project| project.directory().is_ok())
+                .map(|project| project.root.clone());
         };
         let req_path = Path::new(req_str);
         if !local_workspace_path(req_str) {
@@ -106,38 +109,25 @@ impl ReviewState {
             return None;
         }
 
-        let mut authorized_roots = Vec::new();
-        if let Some(root) = active {
-            authorized_roots.push(root);
+        let requested = crate::file_access::normalize_path(req_path);
+        if active.is_some_and(|project| {
+            requested.starts_with(crate::file_access::normalize_path(&project.root))
+                && project.directory().is_ok()
+        }) {
+            return Some(requested);
         }
-        if let Ok(file) = app
+        let file = app
             .path()
             .app_data_dir()
-            .map(|dir| dir.join("code-review-projects.json"))
-            && let Ok(_lock) = CATALOG_LOCK.lock()
-            && let Ok(catalog) = ProjectCatalog::load(&file)
-        {
-            authorized_roots.extend(catalog.roots());
-        }
-
-        match_registered_directory(req_path, &authorized_roots)
+            .ok()?
+            .join("code-review-projects.json");
+        let _lock = CATALOG_LOCK.lock().ok()?;
+        let catalog = ProjectCatalog::load(&file).ok()?;
+        catalog.authorizes_path(&requested).then_some(requested)
     }
 }
 
 static CATALOG_LOCK: Mutex<()> = Mutex::new(());
-
-fn match_registered_directory(path: &Path, registered: &[PathBuf]) -> Option<PathBuf> {
-    let requested = crate::file_access::normalize_path(path);
-    registered
-        .iter()
-        .any(|root| {
-            crate::file_access::is_same_or_descendant(
-                &requested,
-                &crate::file_access::normalize_path(root),
-            )
-        })
-        .then_some(requested)
-}
 
 fn local_workspace_path(raw: &str) -> bool {
     if !raw.starts_with("\\\\") && !raw.starts_with("//") {
@@ -2151,8 +2141,7 @@ fn register_task_checkout(
     {
         return Err(UNAVAILABLE.into());
     }
-    catalog.register(&candidate.root, &candidate.folder, &current.info.key, None)?;
-    Ok(())
+    catalog.register_task_checkout(&candidate.root, &candidate.folder, &current.info.key)
 }
 
 async fn with_project_catalog<T: Send + 'static>(
@@ -3159,6 +3148,8 @@ mod tests {
             register_task_checkout(&current, other.canonicalize().unwrap(), &mut catalog).is_err()
         );
         assert_eq!(catalog.roots(), vec![linked.canonicalize().unwrap()]);
+        assert!(catalog.authorizes_path(&linked.canonicalize().unwrap()));
+        assert!(catalog.list().is_empty());
         assert_eq!(current.root, main.canonicalize().unwrap());
     }
 
@@ -3188,10 +3179,10 @@ mod tests {
         };
         register(&mut catalog, &main);
         register(&mut catalog, &authorized);
-        assert!(match_registered_directory(&child(&authorized), &catalog.roots()).is_some());
-        assert!(match_registered_directory(&child(&pending), &catalog.roots()).is_none());
+        assert!(catalog.authorizes_path(&child(&authorized).canonicalize().unwrap()));
+        assert!(!catalog.authorizes_path(&child(&pending).canonicalize().unwrap()));
         register(&mut catalog, &pending);
-        assert!(match_registered_directory(&child(&pending), &catalog.roots()).is_some());
+        assert!(catalog.authorizes_path(&child(&pending).canonicalize().unwrap()));
     }
 
     #[test]

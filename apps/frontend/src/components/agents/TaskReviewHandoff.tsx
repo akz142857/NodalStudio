@@ -21,32 +21,27 @@ interface Props {
 export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, engines, onReview, onDismiss }: Props) {
   const { t } = useI18n();
   const titleId = useId();
-  const [anchor, setAnchor] = useState<WorkspaceFingerprint>();
-  const [probing, setProbing] = useState(true);
+  const [probe, setProbe] = useState<{ path: string; checkout?: WorkspaceFingerprint; error?: string }>();
   const [engine, setEngine] = useState<ReviewEngine>();
   const [criteria, setCriteria] = useState(task?.acceptanceCriteria ?? "");
   const [summary, setSummary] = useState("");
   const [includePaths, setIncludePaths] = useState(false);
   const [includeSchema, setIncludeSchema] = useState(false);
-  const [error, setError] = useState("");
+  const [submitError, setSubmitError] = useState<{ path: string; message: string }>();
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
-  const tRef = useRef(t);
-  tRef.current = t;
   const selectedEngine = engine && engines.includes(engine) ? engine : engines[0];
+  const currentProbe = probe?.path === path ? probe : undefined;
+  const checkoutUnavailable = currentProbe?.checkout?.fingerprint === "unavailable";
+  const anchor = checkoutUnavailable ? undefined : currentProbe?.checkout;
+  const error = (submitError?.path === path ? submitError.message : undefined)
+    ?? (checkoutUnavailable ? t("taskEvidence.missingTree") : currentProbe?.error);
   useEffect(() => {
     let active = true;
-    setAnchor(undefined);
-    setError("");
-    setProbing(true);
-    void computeWorkspaceDiffFingerprint(path).then(next => {
-      if (!active) return;
-      if (next.fingerprint === "unavailable") setError(tRef.current("taskEvidence.missingTree"));
-      else setAnchor(next);
+    void computeWorkspaceDiffFingerprint(path).then(checkout => {
+      if (active) setProbe({ path, checkout });
     }).catch(reason => {
-      if (active) setError(reason instanceof Error ? reason.message : String(reason));
-    }).finally(() => {
-      if (active) setProbing(false);
+      if (active) setProbe({ path, error: reason instanceof Error ? reason.message : String(reason) });
     });
     return () => { active = false; };
   }, [path]);
@@ -62,18 +57,18 @@ export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, eng
     if (!anchor || !criteria.trim() || !selectedEngine || inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
-    setError("");
+    setSubmitError(undefined);
     try {
       const live = await computeWorkspaceDiffFingerprint(path);
       if (live.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
       if (live.headCommit !== anchor.headCommit || live.fingerprint !== anchor.fingerprint) {
-        setAnchor(live);
-        setError(t("taskEvidence.reviewChanged"));
+        setProbe(current => current?.path === path ? { path, checkout: live } : current);
+        setSubmitError({ path, message: t("taskEvidence.reviewChanged") });
         return;
       }
       await onReview(selectedEngine, prompt);
       onDismiss();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) { setSubmitError({ path, message: reason instanceof Error ? reason.message : String(reason) }); }
     finally { inFlight.current = false; setBusy(false); }
   }
   const dirtyCount = anchor?.dirtyFiles.length ?? 0;
@@ -98,7 +93,7 @@ export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, eng
           </label>
           {sourceSummary && <Button size="small" className="agents-task-use-reply" variant="ghost" disabled={busy} onClick={() => setSummary(sourceSummary.slice(0, 4_000))}>{t("taskEvidence.useReply")}</Button>}
         </div>
-        {probing && <p role="status" className="agents-task-meta">{t("agentsWorkspace.contextReadingChanges")}</p>}
+        {!currentProbe && <p role="status" className="agents-task-meta">{t("agentsWorkspace.contextReadingChanges")}</p>}
         {dirtyCount > 0 && <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includePaths} onChange={e => setIncludePaths(e.target.checked)} />
           <span>{t("taskEvidence.includePaths")}{dirtyCount > 60 ? ` (${t("agentsWorkspace.contextChangedPathsPartiallyAttached", { count: 60 })})` : ""}</span>
         </label>}

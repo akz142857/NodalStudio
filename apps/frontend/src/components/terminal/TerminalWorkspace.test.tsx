@@ -582,7 +582,7 @@ describe("TerminalWorkspace", () => {
 
   it("uploads successive snapshots in paste order and separates the paths without sending Return", async () => {
     const { api, mocks } = createMockTerminalApi();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
     let finish!: (path: string) => void;
     const upload = vi.fn<NonNullable<TerminalPlatform["uploadScreenshot"]>>()
       .mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }))
@@ -610,7 +610,7 @@ describe("TerminalWorkspace", () => {
     mocks.spawn.mockImplementation((_input, handler) => {
       const sessionId = `ssh-${listeners.size}`;
       listeners.set(sessionId, handler);
-      return Promise.resolve({ sessionId, sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+      return Promise.resolve({ sessionId, sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
     });
     let finish!: (path: string) => void;
     const upload = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
@@ -642,7 +642,7 @@ describe("TerminalWorkspace", () => {
 
   it("uses one clipboard snapshot for menu paste and never re-reads a native image paste without a File", async () => {
     const { api, mocks } = createMockTerminalApi();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
     const path = "/tmp/nodalstudio-test/screenshot.png";
     const upload = vi.fn().mockResolvedValue(path);
     api.uploadScreenshot = upload;
@@ -690,7 +690,7 @@ describe("TerminalWorkspace", () => {
 
   it("cancels queued pastes on an offline transition and accepts a new explicit paste afterward", async () => {
     const { api, mocks } = createMockTerminalApi();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
     let stop!: (error: Error) => void;
     const upload = vi.fn<NonNullable<TerminalPlatform["uploadScreenshot"]>>()
       .mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { stop = reject; }))
@@ -720,7 +720,7 @@ describe("TerminalWorkspace", () => {
       const { api, listeners, mocks } = createMockTerminalApi();
       mocks.spawn.mockImplementation((_input, handler) => {
         listeners.set("ssh-1", handler);
-        return Promise.resolve({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+        return Promise.resolve({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
       });
       let finish!: (path: string) => void;
       const upload = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
@@ -763,7 +763,7 @@ describe("TerminalWorkspace", () => {
     });
     expect(paste(local.container.querySelector(".terminal-xterm-host")!, 5)).toBe(true);
     local.unmount();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
     const { container } = render(<Harness api={api} detailsOpen />);
     await screen.findByText("Running");
     const host = container.querySelector(".terminal-xterm-host")!;
@@ -773,6 +773,33 @@ describe("TerminalWorkspace", () => {
     paste(host, 5);
     expect(await screen.findByText(/Connection closed/)).toBeVisible();
     expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("keeps text paste available when an SSH session has no upload channel", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: false, shellName: "dev", initialCwd: "" });
+    const upload = vi.fn();
+    api.uploadScreenshot = upload;
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const read = vi.fn();
+    const readText = vi.fn().mockResolvedValue("text for SSH");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read, readText } });
+    try {
+      const { container } = render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      const host = container.querySelector(".terminal-xterm-host")!;
+      const image = { type: "image/png", size: 1, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) };
+      expect(fireEvent.paste(host, { clipboardData: { files: [image], items: [] } })).toBe(true);
+      fireEvent.contextMenu(host);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+      expect(inputText(mocks.write.mock.calls[0][1])).toBe("text for SSH");
+      expect(read).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 
   it("discards a pending clipboard read from before an input failure even after resuming the same session", async () => {

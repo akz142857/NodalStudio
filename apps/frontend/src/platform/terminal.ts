@@ -68,6 +68,7 @@ export interface TerminalSpawnResult {
   cwdSource?: TerminalCwdSource;
   interruptMode?: TerminalInterruptMode;
   jobControl?: boolean;
+  screenshotUploadAvailable?: boolean;
 }
 
 export interface TerminalRevokeFolderResult {

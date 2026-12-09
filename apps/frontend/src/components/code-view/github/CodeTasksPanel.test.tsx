@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
 import { useGitHubSyncStore } from "../../../lib/github-sync";
+import * as agentCliDriver from "../../../platform/agent-cli-driver";
 import type {
   GitHubAccountSummary,
   GitHubCommentItem,
@@ -763,6 +764,7 @@ describe("CodeDraftPrModal", () => {
     const bodyTextarea = screen.getByLabelText("PR Description & Evidence");
     expect((bodyTextarea as HTMLTextAreaElement).value).toContain("## Checklist");
     expect((bodyTextarea as HTMLTextAreaElement).value).toContain("Fixes #42");
+    expect((bodyTextarea as HTMLTextAreaElement).value).toContain("vitest passed (12/12)");
 
     // Edit title to ensure form state is preserved after sandbox push fallback.
     const titleInput = screen.getByLabelText("PR Title");
@@ -795,6 +797,66 @@ describe("CodeDraftPrModal", () => {
     expect(screen.getByRole("button", { name: "Draft PR Ready" })).toBeDisabled();
     // PR template is fetched once per projectId despite edits.
     expect(githubApi.codeReviewReadPrTemplate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps raw test evidence local and flags it when switching the draft head", async () => {
+    const checkout = { headCommit: "abcdef123456", fingerprint: "task-fingerprint", dirtyFiles: ["src/login.ts"] };
+    const fingerprint = vi.spyOn(agentCliDriver, "computeWorkspaceDiffFingerprint").mockResolvedValue(checkout);
+    vi.mocked(githubApi.codeReviewReadPrTemplate).mockResolvedValue(null);
+    vi.mocked(githubApi.codeReviewGitPushBranch).mockResolvedValue({
+      remote: "origin", branch: "other-branch", headSha: "defabc654321", output: "",
+    });
+    vi.mocked(githubApi.githubCreateDraftPr).mockResolvedValue({
+      number: 106, url: "https://github.com/octocat/hello-world/pull/106", title: "Fix login",
+      isDraft: true, reusedExisting: false, headSha: "defabc654321",
+    });
+    const task: AgentTaskRecord = {
+      id: "task-local-evidence", repoKey: "repo-1", title: "Fix login", goal: "Repair callback",
+      acceptanceCriteria: "", stage: "test", revision: 1, deviceWorktreePath: "/tmp/worktrees/login",
+      baseCommit: "111111111111", targetCommit: checkout.headCommit, isWorktreeSnapshot: true,
+      diffFingerprint: checkout.fingerprint, contextPaths: [],
+      createdAt: "2026-12-06T00:00:00Z", updatedAt: "2026-12-06T00:00:00Z",
+    };
+    const testEvidence = { command: "local test command", passed: true, summary: "Internal environment output" };
+    await agentStorage.saveAgentRun({
+      id: "run-local-evidence", repoKey: task.repoKey, taskId: task.id, taskRevision: task.revision,
+      roleId: "test", roleLabel: "Tester", mode: "native_agent", nativeTool: "codex", isOverride: false,
+      connectionId: null, connectionName: null, provider: null, model: null, endpointHost: null,
+      baseCommit: task.baseCommit, targetCommit: checkout.headCommit, diffFingerprint: checkout.fingerprint,
+      isWorktreeSnapshot: true, worktreePath: task.deviceWorktreePath, prompt: "Run tests", contextSummary: [],
+      responseText: testEvidence.summary, testEvidence, status: "completed", errorCode: null, errorMessage: null,
+      startedAt: "2026-12-06T00:01:00Z", completedAt: "2026-12-06T00:02:00Z",
+    });
+    try {
+      renderWithI18n(
+        <CodeDraftPrModal
+          projectId="proj-1"
+          repoKey={task.repoKey}
+          host="github.com"
+          owner="octocat"
+          repo="hello-world"
+          defaultHeadBranch="fix-login"
+          task={task}
+          onPublished={vi.fn()}
+          onDismiss={vi.fn()}
+        />,
+      );
+      const textarea = screen.getByLabelText<HTMLTextAreaElement>("PR Description & Evidence");
+      await waitFor(() => expect(textarea.value).toContain("Task worktree · Test result · Passed"));
+      expect(textarea.value).not.toContain(testEvidence.command);
+      expect(textarea.value).not.toContain(testEvidence.summary);
+      expect(textarea.value).not.toContain(checkout.headCommit);
+
+      fireEvent.change(screen.getByLabelText("Head Branch"), { target: { value: "other-branch" } });
+      expect(textarea.value).not.toContain("Test result · Passed");
+      expect(textarea.value).toContain("Test results need review against the current task worktree.");
+      fireEvent.click(screen.getByRole("button", { name: "Publish Draft PR" }));
+      await waitFor(() => expect(githubApi.githubCreateDraftPr).toHaveBeenCalledWith(expect.objectContaining({
+        body: textarea.value, head: "other-branch",
+      })));
+    } finally {
+      fingerprint.mockRestore();
+    }
   });
 
   it("strips fork owner prefix on push, validates detached HEAD & same-branch, and isolates saveAgentTask failure", async () => {

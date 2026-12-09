@@ -10,7 +10,9 @@
 | **图标系统** | `renderIcon` | 内置 `DefaultRendererIcon`（13 个 16×16 线条 SVG） | 统一替换为 Lucide / SF Symbols / 宿主图标组件 |
 | **语法高亮** | `highlighter` | 纯文本行号渲染 | 接入 Lezer（CodeMirror）、Shiki、Prism 或 Highlight.js |
 | **本地图片加载** | `resolveLocalImage` | 仅支持 `data:`/`blob:`，本地路径降级卡片 | 桌面端（Tauri/Electron）或带文件代理接口的 Web 端 |
-| **工具轨迹条** | `renderToolTrace` | 内置 `DefaultToolTraceBar` 胶囊条 | 需要与宿主多智能体编排状态、点击跳转日志联动 |
+| **工具轨迹条** | `renderToolTrace` | 有结构化活动时显示活动标签，其余情况显示工具名称 | 需要与宿主多智能体编排状态、点击跳转日志联动 |
+
+`renderToolTrace(tools, running, activities?)` 的第三个参数为可选的 `AgentToolActivity[]`，包含活动 ID、标签和执行状态。
 
 ---
 

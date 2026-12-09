@@ -383,6 +383,12 @@ impl PtySession {
         self.reaped.load(Ordering::Acquire)
     }
 
+    pub(super) fn can_upload_screenshot(&self) -> bool {
+        self.ssh_resources
+            .as_ref()
+            .is_some_and(|ssh| ssh.control_dir.is_some())
+    }
+
     pub(super) fn screenshot_channel(
         &self,
     ) -> Result<(PathBuf, tokio_util::sync::CancellationToken), String> {

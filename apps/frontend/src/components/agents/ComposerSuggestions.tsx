@@ -64,13 +64,11 @@ export function ComposerSuggestions({ listId, label, groups, activeId, statuses,
 }
 
 export function ComposerMentionText({ text, mentions }: { text: string; mentions: readonly ComposerMention[] }) {
-  let start = 0;
-  const marked = mentions.map(mention => {
-    const plain = text.slice(start, mention.start);
-    start = mention.end;
+  const marked = mentions.map((mention, index) => {
+    const plain = text.slice(mentions[index - 1]?.end ?? 0, mention.start);
     return <Fragment key={mention.start}>{plain}<span>{text.slice(mention.start, mention.end)}</span></Fragment>;
   });
-  return <>{marked}{text.slice(start)}{text.endsWith("\n") && "\u200b"}</>;
+  return <>{marked}{text.slice(mentions.at(-1)?.end ?? 0)}{text.endsWith("\n") && "\u200b"}</>;
 }
 
 export function ComposerMentionActions({ reference, onOpenFile, onRemove }: {

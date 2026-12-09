@@ -469,9 +469,7 @@ export function App() {
   })();
   const mode: ViewMode = explicitMode ?? initialWorkspaceMode;
   const viewMode = mode === "changes" ? "explore" : mode;
-  useEffect(() => {
-    if (mode !== "database" && agentConnectionRequest) setAgentConnectionRequest(null);
-  }, [agentConnectionRequest, mode]);
+  if (mode !== "database" && agentConnectionRequest) setAgentConnectionRequest(null);
   const globalNote = useGlobalNote(runtime.data?.kind === "desktop");
   const connectionFolder = useQuery({
     queryKey: ["connection-folder-status"],
@@ -2188,10 +2186,11 @@ export function App() {
     : undefined;
 
   const nativeSessionsAvailable = runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore";
+  const paletteProjectLibrary = platform.codeReview?.projects;
   const paletteSavedProjects = useQuery({
-    queryKey: codeReviewKeys.savedProjects,
-    queryFn: () => platform.codeReview!.savedProjects!(),
-    enabled: commandPaletteOpen && nativeSessionsAvailable && Boolean(platform.codeReview?.savedProjects && activeCodeProject.data?.savedProjectId && !managedWorktreePath),
+    queryKey: codeReviewKeys.projects,
+    queryFn: () => paletteProjectLibrary!.list(),
+    enabled: commandPaletteOpen && nativeSessionsAvailable && Boolean(paletteProjectLibrary && activeCodeProject.data?.savedProjectId && !managedWorktreePath),
     staleTime: 10_000,
     retry: false,
   });

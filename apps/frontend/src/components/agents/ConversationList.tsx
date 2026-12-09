@@ -98,14 +98,14 @@ export function ConversationList(p: Props) {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [menu, setMenu] = useState<SessionMenuTarget>();
   const [confirmDelete, setConfirmDelete] = useState<ConversationRow>();
-  const [stateError, setStateError] = useState<"local" | "codex">();
+  const [stateError, setStateError] = useState<{ kind: "local" | "codex"; root: string; path: string | null }>();
   const [changing, setChanging] = useState(false);
   const changingRef = useRef(false);
   const archiveToggleRef = useRef<HTMLButtonElement>(null);
   const archivePath = p.all ? null : p.currentPath;
-  useEffect(() => {
+  if (stateError && (stateError.root !== p.root || stateError.path !== archivePath)) {
     setStateError(undefined);
-  }, [p.root, archivePath]);
+  }
   const timeFormat = useMemo(
     () => new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" }),
     [locale],
@@ -136,7 +136,11 @@ export function ConversationList(p: Props) {
         });
       }
     } catch {
-      setStateError(next !== "deleted" && isSyncedCodexSession(row.session) ? "codex" : "local");
+      setStateError({
+        kind: next !== "deleted" && isSyncedCodexSession(row.session) ? "codex" : "local",
+        root: p.root,
+        path: archivePath,
+      });
     } finally {
       changingRef.current = false;
       setChanging(false);
@@ -286,7 +290,7 @@ export function ConversationList(p: Props) {
       <ActionIcon name="info" />
       {t(p.localUnavailable ? "agentsWorkspace.sessions.localUnavailable" : "agentsWorkspace.sessions.historyUnavailable")}
     </p>}
-    {stateError && !confirmDelete && <p className="agents-session-notice" role="alert">{t(stateError === "codex"
+    {stateError && !confirmDelete && <p className="agents-session-notice" role="alert">{t(stateError.kind === "codex"
       ? "agentsWorkspace.sessions.codexArchiveFailed" : "agentsWorkspace.sessions.changeFailed")}</p>}
     <ul className="agents-workspace-roster-list" aria-label={t("agentsWorkspace.rolePipeline")}>
       {p.roles.map(role => {

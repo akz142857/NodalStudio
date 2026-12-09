@@ -5,8 +5,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use snapshot_store::local_agent_sessions::{
-    LocalAgentSession, LocalAgentSessionState, SessionUpdate,
+use snapshot_store::{
+    LocalSnapshotStore, SnapshotStoreError,
+    local_agent_sessions::{LocalAgentSession, LocalAgentSessionState, SessionUpdate},
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -101,6 +102,34 @@ impl ProjectScope {
         Ok(cwd)
     }
 
+    async fn find_task_session(
+        &self,
+        store: &LocalSnapshotStore,
+        task_id: &str,
+        role_id: &str,
+        worktree_path: &Path,
+    ) -> Result<Option<LocalAgentSession>, SnapshotStoreError> {
+        let path = normalize_path(worktree_path);
+        let sessions = store
+            .task_local_agent_sessions(
+                &self.repository_id,
+                task_id,
+                role_id,
+                &path.to_string_lossy(),
+            )
+            .await?;
+        let mut current = sessions.into_iter().filter(|session| {
+            session.profile == engine_profile(&session.engine)
+                && self.execution_cwd(session).is_ok()
+        });
+        let first = current.next();
+        Ok(if current.next().is_some() {
+            None
+        } else {
+            first
+        })
+    }
+
     pub fn match_cwd(&self, path: &Path) -> Option<&SessionWorktree> {
         if !path.is_absolute() || !path.is_dir() {
             return None;
@@ -142,6 +171,40 @@ fn repository_anchor(path: &Path) -> Result<(PathBuf, Option<git2::Repository>),
         .canonicalize()
         .map_err(|_| "Git common directory is unavailable.")?;
     Ok((common, Some(repo)))
+}
+
+// The launcher holds the worktree activity gate. Recheck only the bound checkout.
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn recheck_execution_checkout(
+    row: &LocalAgentSession,
+    cwd: &Path,
+) -> Result<(), String> {
+    let root = Path::new(
+        row.worktree_path
+            .as_deref()
+            .ok_or("Original conversation checkout is unavailable.")?,
+    )
+    .canonicalize()
+    .map_err(|_| "Original conversation checkout is unavailable.")?;
+    let (anchor, repo) = repository_anchor(&root)?;
+    let admin = repo
+        .as_ref()
+        .map(|repo| repo.path().canonicalize())
+        .transpose()
+        .map_err(|_| "Original conversation Git directory is unavailable.")?;
+    let scope = ProjectScope {
+        repository_id: local_folder_key(&anchor)?,
+        worktrees: vec![SessionWorktree::new(root, None, admin.as_deref())?],
+    };
+    let original_cwd = scope.execution_cwd(row)?;
+    if scope.repository_id != row.repository_id
+        || cwd.canonicalize().ok().as_deref() != Some(Path::new(original_cwd))
+    {
+        return Err(
+            "session_mismatch::The launch target is no longer the original checkout.".into(),
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn project_scope(path: &Path) -> Result<ProjectScope, String> {
@@ -558,7 +621,9 @@ pub(crate) async fn set_local_agent_session_state(
             _ => None,
         };
         let local_writer = tool
-            .map(|kind| super::agent_cli_driver::SessionWriter::acquire_local(kind, &local_session_id))
+            .map(|kind| {
+                super::agent_cli_driver::SessionWriter::acquire_local(kind, &local_session_id)
+            })
             .transpose()?;
         let provider_writer = tool
             .zip(row.provider_session_id.as_deref())
@@ -619,22 +684,10 @@ pub(crate) async fn find_task_local_session(
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
 ) -> Result<Option<LocalAgentSession>, String> {
-    let repository_id = repository_for(&app, &review, &project_root)?;
-    let path = normalize_path(Path::new(&worktree_path));
-    let matches = state
-        .store
-        .task_local_agent_sessions(&repository_id, &task_id, &role_id, &path.to_string_lossy())
+    scope_for(&app, &review, &project_root)?
+        .find_task_session(&state.store, &task_id, &role_id, Path::new(&worktree_path))
         .await
-        .map_err(safe_store_error)?;
-    let mut current = matches
-        .into_iter()
-        .filter(|s| s.profile == engine_profile(&s.engine));
-    let first = current.next();
-    Ok(if current.next().is_some() {
-        None
-    } else {
-        first
-    })
+        .map_err(safe_store_error)
 }
 
 async fn cursor_scope(
@@ -935,12 +988,8 @@ pub(crate) async fn migrate_local_agent_runs(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn same_path_recreated_checkout_stays_readonly_after_native_refresh_and_restart() {
-        let tmp = tempfile::tempdir().unwrap();
-        let main = tmp.path().join("main");
-        let linked = tmp.path().join("worktree");
-        let repo = git2::Repository::init(&main).unwrap();
+    fn init_repository(path: &Path) -> git2::Repository {
+        let repo = git2::Repository::init(path).unwrap();
         let tree = repo.index().unwrap().write_tree().unwrap();
         let who = git2::Signature::now("Test", "test@example.invalid").unwrap();
         repo.commit(
@@ -952,11 +1001,21 @@ mod tests {
             &[],
         )
         .unwrap();
+        repo
+    }
+
+    #[tokio::test]
+    async fn same_path_recreated_checkout_stays_readonly_after_native_refresh_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let linked = tmp.path().join("worktree");
+        let repo = init_repository(&main);
         let worktree = repo.worktree("task", &linked, None).unwrap();
         let input = |created: Option<i64>| {
             serde_json::from_value::<LocalAgentSessionInput>(serde_json::json!({
             "engine":"codex","providerSessionId":"fixture-thread","source":"codex","title":"Fixture",
-            "cwd":linked,"worktreePath":linked,"updatedAt":1,"providerCreatedAt":created
+            "cwd":linked,"worktreePath":linked,"updatedAt":1,"providerCreatedAt":created,
+            "taskId":"task","roleId":"reviewer"
         })).unwrap()
         };
         let db_path = tmp.path().join("index.sqlite");
@@ -970,6 +1029,16 @@ mod tests {
             .unwrap()
             .remove(0);
         assert!(original.execution_cwd(&first).is_ok());
+        assert!(recheck_execution_checkout(&first, &linked).is_ok());
+        assert_eq!(
+            original
+                .find_task_session(&db, "task", "reviewer", &linked)
+                .await
+                .unwrap()
+                .unwrap()
+                .local_session_id,
+            first.local_session_id
+        );
         worktree
             .prune(Some(
                 git2::WorktreePruneOptions::new()
@@ -985,6 +1054,14 @@ mod tests {
         let replacement = project_scope(&main).unwrap();
         assert_eq!(original.repository_id, replacement.repository_id);
         assert!(replacement.execution_cwd(&first).is_err());
+        assert!(recheck_execution_checkout(&first, &linked).is_err());
+        assert!(
+            replacement
+                .find_task_session(&db, "task", "reviewer", &linked)
+                .await
+                .unwrap()
+                .is_none()
+        );
         for _ in 0..2 {
             let observed = db
                 .save_local_agent_sessions(vec![input(None).into_update(&replacement).unwrap()])
@@ -1032,18 +1109,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let main = tmp.path().join("main");
         let linked = tmp.path().join("outside");
-        let repo = git2::Repository::init(&main).unwrap();
-        let tree_id = repo.index().unwrap().write_tree().unwrap();
-        let who = git2::Signature::now("Test", "test@example.invalid").unwrap();
-        repo.commit(
-            Some("HEAD"),
-            &who,
-            &who,
-            "base",
-            &repo.find_tree(tree_id).unwrap(),
-            &[],
-        )
-        .unwrap();
+        let repo = init_repository(&main);
         repo.worktree("task", &linked, None).unwrap();
         let nested = linked.join("apps/frontend");
         std::fs::create_dir_all(&nested).unwrap();

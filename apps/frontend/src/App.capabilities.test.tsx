@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { getPlatform } from "./platform";
 import type { CaptureSnapshotResult } from "./platform";
+import * as localAgentSessions from "./platform/local-agent-sessions";
 import type { ConnectionFolderStatus, RuntimeInfo } from "./platform/types";
 import { reportSnapshot } from "./test/schema-report-fixture";
 import type { SchemaCanvasProps } from "./components/SchemaCanvas";
@@ -500,6 +501,34 @@ describe("App capability integration", () => {
     const settings = await screen.findByRole("dialog", { name: "Settings" });
     expect(within(settings).getByRole("columnheader", { name: "Desktop · MySQL Current" })).toHaveAttribute("data-current", "true");
     expect(window.location.hash).toBe("#/settings/capabilities");
+  });
+  it("finds native conversations in a saved folder from the command palette", async () => {
+    const platform = getPlatform();
+    const path = "/projects/folder";
+    const list = vi.fn().mockResolvedValue({
+      projects: [{ id: "saved-folder", name: "Folder", path, pinned: false }], groups: [],
+    });
+    Object.defineProperty(platform, "codeReview", {
+      configurable: true,
+      value: {
+        current: vi.fn().mockResolvedValue({ id: "folder", key: "folder", savedProjectId: "saved-folder", name: "Folder", git: "folder" }),
+        projects: { list },
+      },
+    });
+    const sessions = vi.spyOn(localAgentSessions, "listLocalAgentSessions").mockResolvedValue([{
+      localSessionId: "conversation", repositoryId: "folder", engine: "codex", profile: "fixture", source: "nodal",
+      title: "Folder conversation", cwd: path, worktreePath: path, updatedAt: 1,
+      providerSessionId: null, branch: null, roleId: null, taskId: null, compareRunId: null,
+    }]);
+    try {
+      await mount("desktop", "community");
+      fireEvent.keyDown(document.body, { key: "P", ctrlKey: true, shiftKey: true });
+      expect(await screen.findByRole("option", { name: /Folder conversation/ })).toBeVisible();
+      expect(list).toHaveBeenCalledOnce();
+      expect(sessions).toHaveBeenCalledWith(path, null, 0);
+    } finally {
+      Reflect.deleteProperty(platform, "codeReview");
+    }
   });
   it("shares current workspace availability and configured bindings with the command palette", async () => {
     const platform = getPlatform();

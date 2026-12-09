@@ -166,6 +166,9 @@ mod tests {
             menu_action_for_id(TOGGLE_INSPECTOR),
             Some(MenuAction::EmitToMain(TOGGLE_INSPECTOR_EVENT))
         );
-        assert_eq!(TOGGLE_INSPECTOR_EVENT, "nodalstudio-native-toggle-inspector");
+        assert_eq!(
+            TOGGLE_INSPECTOR_EVENT,
+            "nodalstudio-native-toggle-inspector"
+        );
     }
 }

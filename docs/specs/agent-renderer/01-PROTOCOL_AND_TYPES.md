@@ -17,7 +17,7 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 | :--- | :--- | :--- | :--- |
 | `"session"` | `providerSessionId` | 会话续接 ID | 持久化到当前 session+tool 键，拒绝含 shell 注入字符的 ID |
 | `"thinking"` | `text` | 思考/推理增量或摘要 | 累加至有界思考缓冲（≤ 24,000 字符），去重相同快照 |
-| `"tool"` | `toolName` | 工具调用事件 | 去重后追加至工具列表（≤ 20 项） |
+| `"tool"` | `toolName`, `toolActivity?` | 工具调用事件 | 工具名称去重，按活动 ID 更新结构化轨迹。两份列表各保留至多 20 项 |
 | `"delta"` | `text` | 正文 Markdown 流式增量 | 追加至正文流缓冲，触发增量渲染与闪烁光标 |
 | `"done"` | `text?` | 最终完整文本或结束信号 | 若流式增量为空则回落使用 `done.text`；结束并固化 |
 | `"error"` | `text` | 失败/取消原因 | 输出结构化 `error` 块，保留已收集的思考与工具轨迹 |
@@ -27,7 +27,7 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 - **Codex**：从 `item.completed` 的 `reasoning` 提取 `text` 或 `summary[].text` 并补尾随 `\n`。
 - **OpenCode**：对 `part.type ∈ {"reasoning", "thinking"}` 若不以 `\n` 结尾则自动补 `\n`，防止多段推理黏连成一行。
 - **Antigravity**：`step_type` 必须 `to_ascii_lowercase()` 匹配（兼容大写枚举如 `PLANNER_THOUGHT`）；同一 `step_update` 若已发射 `thought_delta`/`thinking_delta`，则 `text_delta` 分支不得重复发射 `thinking`。
-- **完成竞态消除**：后端在主 RPC 返回值（`AgentCliTurnResult`）中同时携带最终有界的 `thinkingText` 与 `toolsUsed`，与前端事件流取较完整者合并，彻底规避异步事件队列晚于 RPC resolve 导致的末尾丢失。
+- `AgentCliTurnResult` 返回有界的 `thinkingText`、`toolsUsed` 和 `toolActivities`，供前端在 RPC 结束时固化回合内容。
 
 ---
 
@@ -42,6 +42,7 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 3. **有界内存与跨设备同步体量防护**：
    - 内存流式累加、后端结果与本地数据库持久化三处统一对 `thinkingText` 施压上限 `24_000` 字符（超限截断并补 `…`），`toolsUsed` 上限 `20` 项。
    - 跨设备同步出站消毒时**剥离 `thinkingText`**（仅本机留存），入站时保留本机值或对远端值截断（≤ 4,096 字符），防止长推理链撑爆 4 MiB Delta / 16 MiB Checkpoint 同步包。
+   - 工具活动可能包含命令参数和本机路径。跨设备同步与便携导出均剥离 `toolActivities`，同步接收端保留该回合的本机活动记录。
 4. **活跃请求守卫与异常清理**：
    - 流式事件回调修改任何 `requestId` 映射前，必须校验 `requestId` 仍存在于活跃表内，防止迟到 IPC 事件重新注入已清理的幽灵条目。
    - 初始运行记录持久化（`saveAgentRun(initialRun)`）必须放入 `try { ... } finally { ... }` 内部，避免落盘异常导致活跃锁永久残留。

@@ -53,6 +53,7 @@ export interface TerminalPaneModel {
   cwdSource?: TerminalCwdSource;
   interruptMode?: TerminalInterruptMode;
   jobControl?: boolean;
+  screenshotUploadAvailable?: boolean;
   fallbackToContainer?: boolean;
   status: "starting" | "running" | "exited" | "error";
   exitCode?: number | null;

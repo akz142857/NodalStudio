@@ -433,6 +433,7 @@ impl LocalSnapshotStore {
     }
 
     /// Imports a page from the native archive or active listing without clearing local-only archives.
+    /// Observations already bound to another repository are skipped.
     ///
     /// # Errors
     /// Returns an error for conflicting session identities or failed writes.
@@ -443,6 +444,23 @@ impl LocalSnapshotStore {
     ) -> Result<(), SnapshotStoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for mut update in updates {
+            let session = &update.session;
+            if let Some(provider_id) = &session.provider_session_id {
+                // Provider history can outlive the repository at its recorded cwd.
+                let belongs_elsewhere: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM local_agent_sessions
+                     WHERE engine=? AND profile=? AND provider_session_id=? AND repository_id<>?)",
+                )
+                .bind(&session.engine)
+                .bind(&session.profile)
+                .bind(provider_id)
+                .bind(&session.repository_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if belongs_elsewhere {
+                    continue;
+                }
+            }
             if archived {
                 update.session.state = LocalAgentSessionState::Archived;
             }
@@ -945,6 +963,53 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_discovery_keeps_the_rest_of_the_page_when_a_repository_was_replaced() {
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let original = db
+            .save_local_agent_sessions(vec![update(row(Some("old-thread"), "codex"), None)])
+            .await
+            .unwrap()
+            .remove(0);
+        let mut stale_observation = row(Some("old-thread"), "history");
+        stale_observation.repository_id = "replacement".into();
+        let mut new_session = row(Some("new-thread"), "codex");
+        new_session.repository_id = "replacement".into();
+
+        assert!(
+            db.save_local_agent_sessions(vec![update(stale_observation.clone(), None)])
+                .await
+                .is_err()
+        );
+        db.observe_codex_archive_page(
+            vec![update(stale_observation, None), update(new_session, None)],
+            true,
+        )
+        .await
+        .unwrap();
+
+        let archived = db
+            .list_local_agent_sessions_in_state(
+                "replacement",
+                None,
+                0,
+                LocalAgentSessionState::Archived,
+            )
+            .await
+            .unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(
+            archived[0].provider_session_id.as_deref(),
+            Some("new-thread")
+        );
+        assert!(
+            db.local_agent_session("repo", &original.local_session_id)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

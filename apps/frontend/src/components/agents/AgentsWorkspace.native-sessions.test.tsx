@@ -94,6 +94,7 @@ let nativeArchived: LocalAgentSession[];
 let bookmarks: Map<string, string>;
 let createdSessions: number;
 let sessionStates: Map<string, LocalSessionState>;
+let beforeSessionSave: (() => Promise<void>) | undefined;
 
 function transport() {
   vi.mocked(invoke).mockImplementation(async (command, rawArgs) => {
@@ -144,6 +145,7 @@ function transport() {
       }
       case "save_local_agent_sessions": {
         const inputs = args?.inputs as LocalAgentSessionInput[];
+        if (beforeSessionSave) await beforeSessionSave();
         return inputs.map(input => {
           const prior = rows.find(s => input.localSessionId ? s.localSessionId === input.localSessionId
             : Boolean(input.providerSessionId) && s.providerSessionId === input.providerSessionId);
@@ -201,6 +203,7 @@ describe("project-native Codex conversations", () => {
     bookmarks = new Map();
     createdSessions = 0;
     sessionStates = new Map();
+    beforeSessionSave = undefined;
     turns = [turn(1)];
     readerError = null;
     discoveryError = null;
@@ -793,6 +796,41 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(vi.mocked(runAgentCliTurn)).toHaveBeenCalledTimes(3));
   });
 
+  it("preserves an editable follow-up while the first conversation is being saved, then queues it", async () => {
+    discoverable = [];
+    let resumeSave: (() => void) | undefined;
+    beforeSessionSave = () => new Promise(resolve => { resumeSave = resolve; });
+    let finishFirst: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(input => new Promise(resolve => {
+      finishFirst = () => resolve({ requestId: input.requestId, providerSessionId: null, content: "Done", exitCode: 0, completedAt: new Date().toISOString() });
+    }));
+    render(workspace(project(tree), client()));
+    const input = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "Start a conversation" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(resumeSave).toBeDefined());
+
+    fireEvent.change(input, { target: { value: "A follow-up during setup" } });
+    const addToQueue = screen.getByRole("button", { name: "Add to Queue" });
+    expect(addToQueue).toBeDisabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveValue("A follow-up during setup");
+    expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument();
+
+    beforeSessionSave = undefined;
+    await act(() => { resumeSave?.(); return Promise.resolve(); });
+    await waitFor(() => expect(finishFirst).toBeDefined());
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("A follow-up during setup");
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    expect(within(queue).getByText("A follow-up during setup")).toBeVisible();
+    await act(() => { finishFirst?.(); return Promise.resolve(); });
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
+    const [first, followUp] = vi.mocked(runAgentCliTurn).mock.calls;
+    expect(followUp[0].localSessionId).toBe(first[0].localSessionId);
+    expect(followUp[0].prompt).toContain("A follow-up during setup");
+  });
+
   it("keeps queued messages paused after a stop and a failed send until explicitly resumed", async () => {
     discoverable = [];
     rows = [{ ...summary, source: "nodal", roleId: "lead" }];
@@ -874,7 +912,7 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
   });
 
-  it("keeps a queued review paused until the original commit is checked out again", async () => {
+  it("checks the pinned commit for direct and queued messages in a saved review conversation", async () => {
     discoverable = [];
     const date = new Date().toISOString();
     await saveAgentTask({
@@ -883,7 +921,7 @@ describe("project-native Codex conversations", () => {
       isWorktreeSnapshot: false, diffFingerprint: "b-tree", contextPaths: [], createdAt: date, updatedAt: date,
     });
     rows = [{ ...summary, source: "nodal", roleId: "lead", taskId: "pinned-review" }];
-    let headCommit = "b-base";
+    let headCommit = "b-different";
     vi.mocked(computeWorkspaceDiffFingerprint).mockImplementation(() => Promise.resolve({ headCommit, fingerprint: headCommit, dirtyFiles: [] }));
     let finishFirst: (() => void) | undefined;
     vi.mocked(runAgentCliTurn).mockImplementationOnce(input => new Promise(resolve => {
@@ -895,18 +933,94 @@ describe("project-native Codex conversations", () => {
     const input = screen.getByRole("textbox", { name: "Message" });
     fireEvent.change(input, { target: { value: "Start a pinned review" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findAllByText(/no longer matches the review’s pinned commit/)).not.toHaveLength(0);
+    await waitFor(() => expect(input).toHaveValue("Start a pinned review"));
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+
+    headCommit = "b-base";
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(finishFirst).toBeDefined());
     fireEvent.change(input, { target: { value: "Review the same commit" } });
     fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
     headCommit = "b-different";
     await act(() => { finishFirst?.(); return Promise.resolve(); });
-    expect(await screen.findByText(/no longer matches the review’s pinned commit/)).toBeVisible();
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    expect(await within(queue).findByText(/no longer matches the review’s pinned commit/)).toBeVisible();
     expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
     headCommit = "b-base";
     fireEvent.click(screen.getByRole("button", { name: "Resume Sending" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
     expect(vi.mocked(runAgentCliTurn).mock.calls[1][0]).toMatchObject({ cliSandbox: "plan_readonly", worktreePath: cwd });
     await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
+  });
+
+  it("keeps a GitHub review request as a pinned draft when automatic launch sees another commit", async () => {
+    discoverable = [];
+    const headSha = "a".repeat(40);
+    let headCommit = "b".repeat(40);
+    vi.mocked(computeWorkspaceDiffFingerprint).mockImplementation(() => Promise.resolve({ headCommit, fingerprint: headCommit, dirtyFiles: [] }));
+    const codeReview = project(tree);
+    render(<QueryClientProvider client={client()}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={codeReview} managedWorktrees={[]} promptRequest={{
+        id: 1, source: "github-task", prompt: "Review pull request 42", autoStart: true,
+        worktreePath: tree, interactionMode: "review",
+        externalRef: {
+          provider: "github", host: "github.com", repoId: "fixture/repo", owner: "fixture", repo: "repo",
+          kind: "pr", number: 42, url: "https://github.com/fixture/repo/pull/42", headSha,
+        },
+      }} />
+    </QueryClientProvider>);
+
+    expect(await screen.findAllByText(/no longer matches the review’s pinned commit/)).not.toHaveLength(0);
+    const input = await screen.findByDisplayValue("Review pull request 42");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(vi.mocked(computeWorkspaceDiffFingerprint)).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(input).toHaveValue("Review pull request 42"));
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+
+    headCommit = headSha;
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[0][0]).toMatchObject({ cliSandbox: "plan_readonly", worktreePath: tree });
+  });
+
+  it("checks the pinned commit before opening a review conversation in the interactive terminal", async () => {
+    discoverable = [];
+    const date = new Date().toISOString();
+    await saveAgentTask({
+      id: "terminal-review", repoKey: "repo", title: "Review with the terminal", goal: "Validate the migration", acceptanceCriteria: "",
+      interactionMode: "review", stage: "review", revision: 1, deviceWorktreePath: tree, baseCommit: "b-base", targetCommit: "b-base",
+      isWorktreeSnapshot: false, diffFingerprint: "b-tree", contextPaths: [], createdAt: date, updatedAt: date,
+    });
+    rows = [{ ...summary, source: "nodal", roleId: "lead", taskId: "terminal-review" }];
+    let headCommit = "b-different";
+    vi.mocked(computeWorkspaceDiffFingerprint).mockImplementation(() => Promise.resolve({ headCommit, fingerprint: headCommit, dirtyFiles: [] }));
+    const spawn = vi.fn<TerminalPlatform["spawn"]>().mockResolvedValue({
+      sessionId: "review-pty", initialCwd: cwd, shellName: "codex", agentStarted: true,
+    });
+    const terminal: TerminalPlatform = {
+      spawn, listProfiles: () => Promise.resolve([]), getCwd: () => Promise.resolve(null),
+      write: vi.fn(), resize: vi.fn(), kill: vi.fn().mockResolvedValue(undefined), ack: vi.fn(), openUrl: vi.fn(),
+    };
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    try {
+      render(<QueryClientProvider client={client()}>
+        <AgentsWorkspace nativeSessionsEnabled codeReview={project(tree)} managedWorktrees={[]} terminal={terminal} />
+      </QueryClientProvider>);
+      fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+      fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+      await screen.findByText("Validate the migration");
+      fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+      const launch = screen.getByRole("button", { name: "Open interactive terminal" });
+      fireEvent.click(launch);
+      expect(await screen.findByText(/no longer matches the review’s pinned commit/)).toBeVisible();
+      expect(spawn).not.toHaveBeenCalled();
+
+      headCommit = "b-base";
+      fireEvent.click(launch);
+      await waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+      expect(spawn.mock.calls[0][0].agent).toMatchObject({ runtime: { cliSandbox: "plan_readonly" } });
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it("treats /context as draft text and handles IME, Escape, Tab and modified Return for /compare", async () => {

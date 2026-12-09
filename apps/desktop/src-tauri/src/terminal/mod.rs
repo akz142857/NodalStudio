@@ -243,6 +243,7 @@ pub(crate) struct TerminalSpawnResult {
     pub cwd_source: TerminalCwdSource,
     pub interrupt_mode: TerminalInterruptMode,
     pub job_control: bool,
+    pub screenshot_upload_available: bool,
 }
 
 #[tauri::command]
@@ -308,7 +309,8 @@ pub(crate) async fn terminal_spawn(
         );
     }
     #[cfg(not(feature = "mac-app-store"))]
-    let (agent_cwd, agent_writer, codex_args) = if let Some(agent) = &input.agent {
+    let (agent_cwd, agent_writer, verified_session, codex_args) = if let Some(agent) = &input.agent
+    {
         if input.ssh_host_id.is_some() || input.relative_path.is_some() {
             return Err(
                 "invalid_input::A local conversation requires its original directory.".into(),
@@ -328,7 +330,7 @@ pub(crate) async fn terminal_spawn(
         if !path.is_dir() {
             return Err("invalid_input::Agent directory is unavailable.".into());
         }
-        let verified_profile = if let Some(target) = &agent.native_session {
+        let verified_session = if let Some(target) = &agent.native_session {
             Some(
                 target
                     .validate(&app, agent.tool, cwd, agent.provider_session_id.as_deref())
@@ -342,8 +344,10 @@ pub(crate) async fn terminal_spawn(
             .as_deref()
             .map(|id| {
                 use crate::commands::agent_cli_driver::SessionWriter;
-                match verified_profile.as_deref() {
-                    Some(profile) => SessionWriter::acquire_for_profile(agent.tool, profile, id),
+                match &verified_session {
+                    Some(session) => {
+                        SessionWriter::acquire_for_profile(agent.tool, &session.profile, id)
+                    }
                     None => SessionWriter::acquire(agent.tool, id),
                 }
             })
@@ -356,13 +360,13 @@ pub(crate) async fn terminal_spawn(
             })
             .transpose()?;
         let codex_args = match (
-            verified_profile,
+            &verified_session,
             agent.tool,
             agent.provider_session_id.as_deref(),
         ) {
-            (Some(profile), crate::commands::agent_tools::AgentNativeToolKind::Codex, Some(id)) => {
+            (Some(session), crate::commands::agent_tools::AgentNativeToolKind::Codex, Some(id)) => {
                 Some((
-                    profile,
+                    session.profile.clone(),
                     crate::commands::agent_cli_driver::codex_interactive_resume_args(
                         id,
                         &agent.runtime,
@@ -371,9 +375,14 @@ pub(crate) async fn terminal_spawn(
             }
             _ => None,
         };
-        (Some(path), Some((local_writer, writer)), codex_args)
+        (
+            Some(path),
+            Some((local_writer, writer)),
+            verified_session,
+            codex_args,
+        )
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
     #[cfg(not(feature = "mac-app-store"))]
     let agent_started = codex_args.is_some();
@@ -530,6 +539,11 @@ pub(crate) async fn terminal_spawn(
                         "session_mismatch::The agent directory is no longer available.".into(),
                     );
                 }
+                if let Some(session) = &verified_session {
+                    crate::commands::local_agent_sessions::recheck_execution_checkout(
+                        session, &cwd,
+                    )?;
+                }
                 let metadata = SessionMetadata {
                     session_kind: TerminalSessionKind::Local,
                     cwd_source,
@@ -653,6 +667,7 @@ pub(crate) async fn terminal_spawn(
         cwd_source: outcome.cwd_source,
         interrupt_mode: outcome.interrupt_mode,
         job_control: outcome.job_control,
+        screenshot_upload_available: outcome.session.can_upload_screenshot(),
     })
 }
 

@@ -198,7 +198,7 @@ export function loadLeadOrchestratorPrefs(): LeadOrchestratorPrefs {
       : "L2";
     const modeBySession: LeadOrchestratorPrefs["modeBySession"] = {};
     if (rec.modeBySession && typeof rec.modeBySession === "object" && !Array.isArray(rec.modeBySession)) {
-      for (const [key, mode] of Object.entries(rec.modeBySession)) {
+      for (const [key, mode] of Object.entries(rec.modeBySession as Record<string, unknown>)) {
         if (mode === "direct" || mode === "orchestrate") modeBySession[key] = mode;
       }
     }
