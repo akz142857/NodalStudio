@@ -176,6 +176,8 @@ export class TauriPlatform implements NodalStudioPlatform {
     gitPull: (projectId, strategy) => invoke("code_review_git_pull", { projectId, strategy: strategy ?? "ff_only" }),
     gitPush: (projectId, remote, branch, setUpstream = true) => invoke("code_review_git_push_branch", { projectId, remote, branch, setUpstream }),
     gitSwitchBranch: (projectId, branch, create = false, startPoint) => invoke("code_review_git_switch_branch", { projectId, branch, create, startPoint: startPoint ?? null }),
+    gitCommit: (projectId, message) => invoke("code_review_git_commit", { projectId, message }),
+    gitUndoCommit: (projectId) => invoke("code_review_git_undo_commit", { projectId }),
     directory: (projectId, path, compact) => invoke("list_code_review_directory", { projectId, path, compact }),
     createEntry: (projectId, directory, name, kind) => invoke("create_code_review_entry", { projectId, directory, name, kind }),
     renameEntry: (projectId, path, newName) => invoke("rename_code_review_entry", { projectId, path, newName }),

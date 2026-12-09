@@ -160,6 +160,27 @@ pub(crate) struct GitSwitchBranchResult {
     pub head_sha: String,
 }
 
+/// Output metadata from creating a local Git commit.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommitResult {
+    pub commit_sha: String,
+    pub short_sha: String,
+    pub branch: Option<String>,
+    pub summary: String,
+}
+
+/// Output metadata from undoing the most recent local Git commit (`git reset --soft HEAD~1`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitUndoCommitResult {
+    pub undone_sha: String,
+    pub short_sha: String,
+    pub head_sha: String,
+    pub message: String,
+    pub summary: String,
+}
+
 /// Parses a GitHub or GitHub Enterprise Server remote URL into `(host, owner, repo)`.
 ///
 /// Supports:
@@ -2745,6 +2766,180 @@ pub(crate) async fn code_review_git_switch_branch(
     .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
+fn commit_in_repo(repo: &git2::Repository, message: &str) -> Result<GitCommitResult, String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("git_commit_empty_message::Enter a commit message.".to_owned());
+    }
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err(
+            "git_repo_state_dirty::Finish or abort the active merge/rebase before committing."
+                .to_owned(),
+        );
+    }
+    let signature = repo.signature().map_err(|_| {
+        "git_commit_identity_missing::Configure Git user.name and user.email before committing."
+            .to_owned()
+    })?;
+    let parent = match repo.head() {
+        Ok(head) => Some(
+            head.peel_to_commit()
+                .map_err(|err| format!("git_commit_failed::{err}"))?,
+        ),
+        Err(err) if err.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(err) => return Err(format!("git_commit_failed::{err}")),
+    };
+
+    let mut index = repo
+        .index()
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    index
+        .read(true)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    if index.has_conflicts() {
+        return Err(
+            "git_commit_conflicts::Resolve merge conflicts before committing.".to_owned(),
+        );
+    }
+
+    let tree_id = index
+        .write_tree()
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let has_staged_changes = match &parent {
+        Some(parent_commit) => parent_commit.tree_id() != tree_id,
+        None => !tree.is_empty(),
+    };
+    if !has_staged_changes {
+        return Err(
+            "git_commit_nothing_staged::Stage at least one file before committing.".to_owned(),
+        );
+    }
+
+    let normalized = format!("{trimmed}\n");
+    let summary = trimmed.lines().next().unwrap_or(trimmed).trim().to_owned();
+    let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+    let oid = repo
+        .commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            &normalized,
+            &tree,
+            &parents,
+        )
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let commit_sha = oid.to_string();
+    let short_sha = commit_sha.chars().take(7).collect();
+    let (branch, _) = read_head_branch_and_sha(repo);
+
+    Ok(GitCommitResult {
+        commit_sha,
+        short_sha,
+        branch,
+        summary,
+    })
+}
+
+/// Creates a local Git commit strictly from staged changes in the index.
+/// Uses pure `git2` so it works identically in both GitHub notarized and Mac App Store sandboxed builds.
+#[tauri::command]
+pub(crate) async fn code_review_git_commit(
+    project_id: String,
+    message: String,
+    state: State<'_, ReviewState>,
+) -> Result<GitCommitResult, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        commit_in_repo(&repo, &message)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn undo_last_commit_in_repo(repo: &git2::Repository) -> Result<GitUndoCommitResult, String> {
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err(
+            "git_repo_state_dirty::Finish or abort the active merge/rebase before undoing a commit."
+                .to_owned(),
+        );
+    }
+    let mut index = repo
+        .index()
+        .map_err(|err| format!("git_undo_commit_failed::{err}"))?;
+    index
+        .read(true)
+        .map_err(|err| format!("git_undo_commit_failed::{err}"))?;
+    if index.has_conflicts() {
+        return Err(
+            "git_commit_conflicts::Resolve merge conflicts before undoing a commit.".to_owned(),
+        );
+    }
+    drop(index);
+
+    let head_commit = match repo.head() {
+        Ok(head) => head
+            .peel_to_commit()
+            .map_err(|err| format!("git_undo_commit_failed::{err}"))?,
+        Err(err) if err.code() == git2::ErrorCode::UnbornBranch => {
+            return Err("git_undo_no_commits::No commits to undo.".to_owned());
+        }
+        Err(err) => return Err(format!("git_undo_commit_failed::{err}")),
+    };
+
+    let parent_count = head_commit.parent_count();
+    if parent_count == 0 {
+        return Err("git_undo_root_commit::Cannot undo the initial root commit.".to_owned());
+    }
+    if parent_count > 1 {
+        return Err(
+            "git_undo_merge_commit::Cannot undo a merge commit here. Use Terminal instead."
+                .to_owned(),
+        );
+    }
+
+    let parent = head_commit
+        .parent(0)
+        .map_err(|err| format!("git_undo_commit_failed::{err}"))?;
+    let undone_sha = head_commit.id().to_string();
+    let short_sha = undone_sha.chars().take(7).collect();
+    let head_sha = parent.id().to_string();
+    let message = head_commit.message().unwrap_or("").trim().to_owned();
+    let summary = message.lines().next().unwrap_or("").trim().to_owned();
+
+    repo.reset(parent.as_object(), git2::ResetType::Soft, None)
+        .map_err(|err| format!("git_undo_commit_failed::{err}"))?;
+
+    Ok(GitUndoCommitResult {
+        undone_sha,
+        short_sha,
+        head_sha,
+        message,
+        summary,
+    })
+}
+
+/// Undoes the most recent local commit via soft reset (`git reset --soft HEAD~1`),
+/// keeping all committed changes staged in the index and preserving working-tree files.
+#[tauri::command]
+pub(crate) async fn code_review_git_undo_commit(
+    project_id: String,
+    state: State<'_, ReviewState>,
+) -> Result<GitUndoCommitResult, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        undo_last_commit_in_repo(&repo)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4008,5 +4203,82 @@ mod tests {
             .or_else(|_| switch_branch_in_repo(&repo, "main", false, None))
             .unwrap();
         assert!(back.branch == "master" || back.branch == "main");
+    }
+
+    #[test]
+    fn commits_strictly_staged_changes_and_supports_unborn_head() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("commit-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let repo = git2::Repository::init(&repo_root).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test Author").unwrap();
+        config.set_str("user.email", "test@example.invalid").unwrap();
+
+        // Reject empty message and empty/unstaged unborn repo
+        assert!(
+            commit_in_repo(&repo, "   \n ")
+                .unwrap_err()
+                .starts_with("git_commit_empty_message::")
+        );
+        fs::write(repo_root.join("README.md"), "hello\n").unwrap();
+        assert!(
+            commit_in_repo(&repo, "init")
+                .unwrap_err()
+                .starts_with("git_commit_nothing_staged::")
+        );
+
+        // Stage README.md and create initial commit on unborn HEAD
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("README.md")).unwrap();
+        index.write().unwrap();
+
+        let first = commit_in_repo(&repo, "feat: initial commit").unwrap();
+        assert_eq!(first.summary, "feat: initial commit");
+        assert_eq!(first.short_sha.len(), 7);
+        assert!(first.branch.is_some());
+
+        // Reject committing when only unstaged changes exist
+        fs::write(repo_root.join("unstaged.txt"), "unstaged\n").unwrap();
+        assert!(
+            commit_in_repo(&repo, "should fail without staged changes")
+                .unwrap_err()
+                .starts_with("git_commit_nothing_staged::")
+        );
+
+        // Stage one file while leaving unstaged.txt untouched; commit only staged file
+        fs::write(repo_root.join("staged.txt"), "staged\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged.txt")).unwrap();
+        index.write().unwrap();
+
+        let second = commit_in_repo(&repo, "feat: staged only\n\nBody details").unwrap();
+        assert_eq!(second.summary, "feat: staged only");
+        let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head_commit.id().to_string(), second.commit_sha);
+        assert!(head_commit.tree().unwrap().get_name("staged.txt").is_some());
+        assert!(head_commit.tree().unwrap().get_name("unstaged.txt").is_none());
+
+        // Undo last commit (`git reset --soft HEAD~1`): HEAD moves back to `first`,
+        // staged.txt remains staged in the index, and unstaged.txt stays untouched.
+        let undone = undo_last_commit_in_repo(&repo).unwrap();
+        assert_eq!(undone.undone_sha, second.commit_sha);
+        assert_eq!(undone.head_sha, first.commit_sha);
+        assert_eq!(undone.summary, "feat: staged only");
+        assert_eq!(undone.message, "feat: staged only\n\nBody details");
+        assert_eq!(
+            repo.head().unwrap().peel_to_commit().unwrap().id().to_string(),
+            first.commit_sha
+        );
+        let idx = repo.index().unwrap();
+        assert!(idx.get_path(Path::new("staged.txt"), 0).is_some());
+        assert_eq!(fs::read_to_string(repo_root.join("unstaged.txt")).unwrap(), "unstaged\n");
+
+        // Cannot undo root commit
+        assert!(
+            undo_last_commit_in_repo(&repo)
+                .unwrap_err()
+                .starts_with("git_undo_root_commit::")
+        );
     }
 }

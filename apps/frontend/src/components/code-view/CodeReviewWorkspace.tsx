@@ -18,7 +18,7 @@ import { setUpdateBlocker } from "../../platform/update-guard";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
-import type { SchemaObjectMenuAction } from "../SchemaObjectMenu";
+import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { SidebarRail } from "../SidebarRail";
 import { Segmented } from "../Segmented";
 import { useNavigationReorder } from "../use-navigation-reorder";
@@ -56,7 +56,7 @@ import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
 import { CodeDefinitionPicker } from "./CodeDefinitionPicker";
 import { CodePanelDivider } from "./CodePanelDivider";
 import { CodeRenameEntryDialog } from "./CodeNewEntryDialog";
-import { CodeChangesNavigation, CodeGitSyncBar, CodeWorktreeSwitcher, type CodeChangesView } from "./CodeChangesNavigation";
+import { CodeChangesGitFooter, CodeChangesNavigation, CodeFilesGitFooter, CodeWorktreeSwitcher, type CodeChangesView, type CodeGitSyncAction } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
 import { codeReviewKeys } from "./code-review-query-keys";
@@ -1945,8 +1945,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       void client.invalidateQueries({ queryKey: codeReviewKeys.paths(projectId) });
     },
   });
-  const [gitSyncAction, setGitSyncAction] = useState<"fetch" | "pull" | "push" | "branch" | null>(null);
+  const [gitSyncAction, setGitSyncAction] = useState<CodeGitSyncAction>(null);
+  const [commitMessage, setCommitMessage] = useState("");
   const [gitDivergedNotice, setGitDivergedNotice] = useState<string | null>(null);
+  const [gitMoreMenuAnchor, setGitMoreMenuAnchor] = useState<HTMLButtonElement>();
   const gitSyncInFlightRef = useRef(false);
   const workspaceDisposedRef = useRef(false);
   const canRemoteGitSync = Boolean(!offlineMode && gitNetworkCliAvailable !== false && git?.canSyncRemote);
@@ -1968,6 +1970,27 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }
     if (raw.startsWith("git_pull_conflict::")) {
       return { text: t("codeReview.gitSync.conflictAborted"), diverged: true };
+    }
+    if (raw.startsWith("git_commit_empty_message::")) {
+      return { text: t("codeReview.gitSync.commitEmptyMessage") };
+    }
+    if (raw.startsWith("git_commit_nothing_staged::")) {
+      return { text: t("codeReview.gitSync.commitNothingStaged") };
+    }
+    if (raw.startsWith("git_commit_identity_missing::")) {
+      return { text: t("codeReview.gitSync.commitIdentityMissing") };
+    }
+    if (raw.startsWith("git_commit_conflicts::")) {
+      return { text: t("codeReview.gitSync.commitConflicts") };
+    }
+    if (raw.startsWith("git_undo_no_commits::")) {
+      return { text: t("codeReview.gitSync.undoNoCommits") };
+    }
+    if (raw.startsWith("git_undo_root_commit::")) {
+      return { text: t("codeReview.gitSync.undoRootCommit") };
+    }
+    if (raw.startsWith("git_undo_merge_commit::")) {
+      return { text: t("codeReview.gitSync.undoMergeCommit") };
     }
     const detail = raw.includes("::") ? raw.slice(raw.indexOf("::") + 2) : raw;
     return { text: detail || t("settings.operationFailed") };
@@ -2074,8 +2097,93 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }
   }, [api, formatGitSyncError, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
 
+  const handleGitCommit = useCallback(async (pushAfter: boolean): Promise<boolean> => {
+    const message = commitMessage.trim();
+    if (!api.gitCommit || !message || gitSyncInFlightRef.current) return false;
+    gitSyncInFlightRef.current = true;
+    setGitSyncAction("commit");
+    let committed: { shortSha: string; summary: string; branch?: string | null } | null = null;
+    try {
+      const result = await api.gitCommit(projectId, message);
+      if (workspaceDisposedRef.current) return true;
+      committed = result;
+      setCommitMessage("");
+      setGitDivergedNotice(null);
+      await invalidateAfterGitChange();
+      if (workspaceDisposedRef.current) return true;
+
+      const pushBranch = result.branch ?? git?.branch ?? null;
+      if (pushAfter && api.gitPush && canRemoteGitSync && pushBranch) {
+        const remote = git?.upstream?.includes("/") ? git.upstream.split("/")[0] : "origin";
+        setGitSyncAction("push");
+        const pushResult = await api.gitPush(projectId, remote, pushBranch, !git?.upstream);
+        if (workspaceDisposedRef.current) return true;
+        await refetch();
+        if (!workspaceDisposedRef.current) {
+          onGlobalNotice?.({
+            text: t("codeReview.gitSync.committedAndPushed", {
+              sha: result.shortSha,
+              remote: pushResult.remote,
+              branch: pushResult.branch ?? pushBranch,
+            }),
+          });
+        }
+      } else if (!workspaceDisposedRef.current) {
+        onGlobalNotice?.({
+          text: t("codeReview.gitSync.committed", {
+            sha: result.shortSha,
+            summary: result.summary,
+          }),
+        });
+      }
+      return true;
+    } catch (err) {
+      if (!workspaceDisposedRef.current) {
+        const parsed = formatGitSyncError(err);
+        onGlobalNotice?.({
+          text: committed
+            ? `${t("codeReview.gitSync.committed", { sha: committed.shortSha, summary: committed.summary })} · ${parsed.text}`
+            : parsed.text,
+          error: true,
+        });
+      }
+      return Boolean(committed);
+    } finally {
+      gitSyncInFlightRef.current = false;
+      if (!workspaceDisposedRef.current) setGitSyncAction(null);
+    }
+  }, [api, canRemoteGitSync, commitMessage, formatGitSyncError, git?.branch, git?.upstream, invalidateAfterGitChange, onGlobalNotice, projectId, refetch, t]);
+
+  const handleGitUndoCommit = useCallback(async () => {
+    if (!api.gitUndoCommit || !git?.head || gitSyncInFlightRef.current) return;
+    gitSyncInFlightRef.current = true;
+    setGitSyncAction("undo");
+    try {
+      const result = await api.gitUndoCommit(projectId);
+      if (workspaceDisposedRef.current) return;
+      setGitDivergedNotice(null);
+      if (result.message) {
+        setCommitMessage((current) => (current.trim() ? current : result.message));
+      }
+      await invalidateAfterGitChange();
+      if (!workspaceDisposedRef.current) {
+        onGlobalNotice?.({
+          text: t("codeReview.gitSync.undidCommit", { sha: result.shortSha }),
+        });
+      }
+    } catch (err) {
+      if (!workspaceDisposedRef.current) {
+        const parsed = formatGitSyncError(err);
+        onGlobalNotice?.({ text: parsed.text, error: true });
+      }
+    } finally {
+      gitSyncInFlightRef.current = false;
+      if (!workspaceDisposedRef.current) setGitSyncAction(null);
+    }
+  }, [api, formatGitSyncError, git?.head, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
+
   useEffect(() => {
-    if (view !== "changes" || !canRemoteGitSync || !api.gitFetch || gitSyncInFlightRef.current) return;
+    if ((view !== "changes" && view !== "files") || !canRemoteGitSync || !api.gitFetch || gitSyncInFlightRef.current) return;
     const now = Date.now();
     const lastRun = lastAutoFetchByProject.get(projectId) ?? 0;
     if (now - lastRun < AUTO_FETCH_COOLDOWN_MS) return;
@@ -3259,10 +3367,13 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     const showIndexAction = Boolean(api.changeIndex && git && entry.comparison && entry.evidence
       && !historical && !branchView && entry.kind !== "conflict");
     const staged = entry.comparison === "staged";
+    const rowIndexBusy = Boolean(indexPending && indexInput && "path" in indexInput && indexInput.path === entry.path && indexInput.comparison === entry.comparison);
+    const rowRestoreBusy = Boolean(restoreMutation.isPending && restoreMutation.variables?.files.some((item) => item.path === entry.path));
     const actionCount = Number(canRestore) + Number(showIndexAction);
     const selectedForReset = canRestore && restoreSelectedPaths.has(entry.path);
     return <li key={entry.path} className="code-review-change-row" data-restore-selected={selectedForReset || undefined}
       data-action-count={actionCount || undefined}
+      data-busy={rowIndexBusy || rowRestoreBusy ? "true" : undefined}
       onContextMenu={(event) => fileMenu(event, entry.path, "changes", entry.comparison)}
       onKeyDown={(event) => { if (isCodeContextMenuKey(event)) fileMenu(event, entry.path, "changes", entry.comparison); }}>
       <button type="button" className="code-review-change" data-code-row=""
@@ -3294,10 +3405,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       </button>
       {actionCount > 0 && <div className="code-review-row-actions">
         {canRestore && <IconButton icon="undo" className="code-review-row-action"
+          busy={rowRestoreBusy}
           label={t(untracked ? "codeReview.gitReview.discardNewPath" : "codeReview.gitReview.restorePath", { path: entry.path })}
           floatingTooltip={t(untracked ? "codeReview.gitReview.discardNewFile" : "codeReview.gitReview.restoreFile")}
           disabled={gitBusy || worktreeBusy} onClick={() => requestRestore([entry])} />}
         {showIndexAction && <IconButton icon={staged ? "remove" : "add"} className="code-review-row-action"
+          busy={rowIndexBusy}
           label={t(staged ? "codeReview.gitReview.unstagePath" : "codeReview.gitReview.stagePath", { path: entry.path })}
           floatingTooltip={t(staged ? "codeReview.gitReview.unstage" : "codeReview.gitReview.stage")}
           disabled={!indexAllowed(entry)} onClick={(event) => updateIndex(entry, event.currentTarget)} />}
@@ -4554,14 +4667,22 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               {projectSwitcher ?? <h2 className="code-review-project-name" title={project.name}>{project.name}</h2>}
               {!projectSwitcher && choose}
             </>}
-            {view === "changes" && onSwitchWorktree && worktrees && <CodeWorktreeSwitcher worktrees={worktrees}
-              busy={worktreeBusy || gitBusy}
-              ahead={git?.ahead ?? 0}
-              behind={git?.behind ?? 0}
-              localBranches={git?.localBranches}
-              onSwitch={onSwitchWorktree}
-              onSwitchBranch={api.gitSwitchBranch ? (branchName, create) => { void handleGitSwitchBranch(branchName, create); } : undefined}
-              onRevealInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
+            {view === "changes" && (
+              onSwitchWorktree && worktrees ? (
+                <CodeWorktreeSwitcher worktrees={worktrees}
+                  busy={worktreeBusy || gitBusy}
+                  switching={worktreeBusy || gitSyncAction === "branch"}
+                  localBranches={git?.localBranches}
+                  onSwitch={onSwitchWorktree}
+                  onSwitchBranch={api.gitSwitchBranch ? (branchName, create) => { void handleGitSwitchBranch(branchName, create); } : undefined}
+                  onRevealInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />
+              ) : git && modernChanges ? (
+                <span className="code-review-git-header-branch" title={git.branch ?? undefined}>
+                  <ActionIcon name="git" />
+                  <strong>{git.branch ?? t("codeReview.gitReview.detached")}</strong>
+                </span>
+              ) : null
+            )}
             <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: viewLabels[view] })}>
               {view === "files" ? <>
                 <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshFiles")}
@@ -4575,32 +4696,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 {sidebarOpen && <FileViewOptions compactFolders={compactFolders} showHidden={showHidden}
                   toggleCompactFolders={toggleCompactFolders} toggleHidden={() => setShowHidden((visible) => !visible)} confirmPaste={finderPastePreference} />}
               </> : <>
-                {canRemoteGitSync && api.gitPull && git?.branch && (() => {
-                  const behindCount = git.behind ?? 0;
-                  const pullLabel = gitSyncAction === "pull"
-                    ? t("codeReview.gitSync.pulling")
-                    : behindCount > 0
-                      ? t("codeReview.gitSync.pullCount", { count: formatNumber(behindCount) })
-                      : t("codeReview.gitSync.pull");
-                  return (
-                    <IconButton
-                      icon="gitPull"
-                      className="code-review-tool"
-                      data-active={behindCount > 0 ? "true" : undefined}
-                      label={pullLabel}
-                      floatingTooltip={pullLabel}
-                      disabled={gitBusy || worktreeBusy}
-                      onClick={() => { void handleGitPull((git.ahead ?? 0) > 0 ? "rebase" : "ff_only"); }}
-                    >
-                      {behindCount > 0 && (
-                        <span className="code-review-tool-badge" aria-hidden="true">
-                          {behindCount > 99 ? "99+" : formatNumber(behindCount)}
-                        </span>
-                      )}
-                    </IconButton>
-                  );
-                })()}
-                <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshChanges")}
+                <IconButton icon="refresh" className="code-review-tool"
+                  data-spinning={changesBusy ? "true" : undefined}
+                  label={t("codeReview.refreshChanges")}
                   disabled={changesBusy || worktreeBusy} onClick={() => {
                     refreshChanges();
                     if (canRemoteGitSync && api.gitFetch) void handleGitFetch(true);
@@ -4659,17 +4757,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               </div>
             </div>
           )}
-          {view === "changes" && !activePrDiff && git && (
-            <CodeGitSyncBar
-              git={canRemoteGitSync ? git : { ...git, canSyncRemote: false }}
-              busy={gitBusy || worktreeBusy}
-              syncAction={gitSyncAction === "fetch" || gitSyncAction === "pull" || gitSyncAction === "push" ? gitSyncAction : null}
-              divergedNotice={gitDivergedNotice}
-              onPull={canRemoteGitSync && api.gitPull ? (strategy) => { void handleGitPull(strategy); } : undefined}
-              onPush={canRemoteGitSync && api.gitPush ? () => { void handleGitPush(); } : undefined}
-              onOpenTerminal={onOpenInTerminal ? () => onOpenInTerminal({ cwd: currentWorktreePath ?? undefined }) : undefined}
-            />
-          )}
           {view === "changes" && !activePrDiff && modernChanges && <CodeChangesNavigation view={branchView ? "branch" : "local"} branch={branch} head={git?.head}
             behindMain={git?.behindMain ?? 0}
             localCount={allScoped.length} localLimited={Boolean(changes.data?.localLimited)} previous={historical} onView={selectChangesView}
@@ -4678,7 +4765,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             onRevealWorktreeInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
           {view === "changes" && !activePrDiff && git && <CodeGitReviewControls git={git} scope={gitScope} filter={reviewFilter} counts={reviewStates}
             canAdvance={Boolean(nextReviewEntry)} canUpdateBaseline={Boolean(api.updateBaseline)} busy={gitBusy}
-            showNavigation={!modernChanges} previous={historical} onPrevious={previousAvailable && !branchView ? () => {
+            showNavigation={!modernChanges} previous={historical}
+            fileFilter={filter}
+            showFileFilter={scoped.length > 0}
+            onFileFilterChange={(nextValue) => {
+              setRestoreSelection(undefined);
+              setFilter(nextValue);
+            }}
+            onPrevious={previousAvailable && !branchView ? () => {
               setRestoreSelection(undefined);
               setPreviousReview(true);
               setFilter("");
@@ -4698,7 +4792,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                 open(nextReviewEntry.path, "diff", nextReviewEntry.comparison, { preview: true });
               }
             }} onUpdateBaseline={() => baselineMutation.mutate()} />}
-          {view === "changes" && (activePrDiff ? prDiffChanges.length > 0 : scoped.length > 0) && <div className="code-review-sidebar-controls">
+          {view === "changes" && (activePrDiff ? prDiffChanges.length > 0 : (!git && scoped.length > 0)) && <div className="code-review-sidebar-controls">
             <div className="code-review-filter">
               <ActionIcon name="search" />
               <input type="search" value={filter} onChange={(event) => {
@@ -4788,13 +4882,16 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                   const count = formatNumber(entries.length);
                   const countLabel = t(entries.length === 1 ? "codeReview.contentSingleFile" : "codeReview.contentFiles", { count });
                   const label = t(`codeReview.gitReview.${scope}`);
-                  return <details key={scope} className="code-changes-group" open>
+                  return <details key={scope} className="code-changes-group" data-scope={scope} open>
                     <summary aria-label={[label, countLabel, pendingLabel].filter(Boolean).join(" · ")}>
-                      <ActionIcon name="chevronDown" />{label}
+                      <ActionIcon name="chevronDown" className="code-changes-group-chevron" />
+                      <span className="code-changes-group-dot" aria-hidden="true" />
+                      {label}
                       {pendingLabel && <span className="code-changes-group-pending" title={pendingLabel}>{pendingLabel}</span>}
                       <span className="code-changes-group-count">{count}</span>
                       {api.changeAllIndex && git && <IconButton className="code-review-row-action"
                         icon={scope === "unstaged" ? "add" : "remove"}
+                        busy={Boolean(indexPending && indexInput && "all" in indexInput && indexInput.comparison === scope)}
                         label={t(scope === "unstaged" ? "codeReview.gitReview.stageAll" : "codeReview.gitReview.unstageAll")}
                         disabled={gitBusy || worktreeBusy}
                         onClick={(event) => {
@@ -4811,6 +4908,112 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
                   : <ul>{shown.map(renderChange)}</ul>}
               </>}
           </div>
+          {view === "changes" && !activePrDiff && git && (
+            <CodeChangesGitFooter
+              git={git}
+              canRemote={canRemoteGitSync}
+              canCommit={Boolean(!branchView && !historical && typeof api.gitCommit === "function")}
+              canPush={Boolean(canRemoteGitSync && git.branch && typeof api.gitPush === "function")}
+              stagedCount={byScope.staged.size}
+              commitMessage={commitMessage}
+              onCommitMessageChange={setCommitMessage}
+              busy={gitBusy || worktreeBusy}
+              syncAction={gitSyncAction}
+              divergedNotice={gitDivergedNotice}
+              onDismissDiverged={() => setGitDivergedNotice(null)}
+              onCommit={handleGitCommit}
+              onFetch={api.gitFetch ? () => { void handleGitFetch(false); } : undefined}
+              onPull={api.gitPull ? (strategy) => { void handleGitPull(strategy); } : undefined}
+              onPush={api.gitPush ? () => { void handleGitPush(); } : undefined}
+              onOpenTerminal={onOpenInTerminal ? () => onOpenInTerminal({ cwd: currentWorktreePath ?? undefined }) : undefined}
+              moreOpen={Boolean(gitMoreMenuAnchor)}
+              onToggleMore={
+                ((canRemoteGitSync && (
+                  typeof api.gitFetch === "function"
+                  || (git.branch && (typeof api.gitPull === "function" || (git.head && typeof api.gitPush === "function")))
+                )) || (!branchView && !historical && Boolean(git.head) && typeof api.gitUndoCommit === "function") || onOpenInTerminal)
+                  ? (anchor) => setGitMoreMenuAnchor((current) => (current ? undefined : anchor))
+                  : undefined
+              }
+            />
+          )}
+          {gitMoreMenuAnchor && view === "changes" && (
+            <SchemaObjectMenu
+              anchor={gitMoreMenuAnchor}
+              name={t("codeReview.gitSync.moreActions")}
+              showName={false}
+              actions={[
+                ...(canRemoteGitSync && api.gitFetch ? [{
+                  label: t("codeReview.gitSync.fetch"),
+                  leading: <ActionIcon name="gitFetch" />,
+                  run: () => { void handleGitFetch(false); },
+                }] : []),
+                ...(canRemoteGitSync && git?.branch && api.gitPull ? [
+                  {
+                    label: t("codeReview.gitSync.pull"),
+                    leading: <ActionIcon name="gitPull" />,
+                    run: () => { void handleGitPull("ff_only"); },
+                  },
+                  {
+                    label: t("codeReview.gitSync.pullRebase"),
+                    leading: <ActionIcon name="gitPull" />,
+                    run: () => { void handleGitPull("rebase"); },
+                  },
+                ] : []),
+                ...(canRemoteGitSync && git?.branch && git?.head && api.gitPush ? [{
+                  label: !git.upstream ? t("codeReview.gitSync.publish") : t("codeReview.gitSync.push"),
+                  leading: <ActionIcon name="gitPush" />,
+                  run: () => { void handleGitPush(); },
+                }] : []),
+                ...(!branchView && !historical && git?.head && api.gitUndoCommit ? [{
+                  label: t("codeReview.gitSync.undoLastCommit"),
+                  leading: <ActionIcon name="undo" />,
+                  separatorBefore: Boolean(
+                    canRemoteGitSync && (
+                      typeof api.gitFetch === "function"
+                      || (git.branch && (typeof api.gitPull === "function" || typeof api.gitPush === "function"))
+                    ),
+                  ),
+                  run: () => { void handleGitUndoCommit(); },
+                }] : []),
+                ...(onOpenInTerminal ? [{
+                  label: t("codeReview.gitSync.openTerminal"),
+                  leading: <ActionIcon name="terminal" />,
+                  separatorBefore: Boolean(
+                    (canRemoteGitSync && (
+                      typeof api.gitFetch === "function"
+                      || (git?.branch && (typeof api.gitPull === "function" || (git?.head && typeof api.gitPush === "function")))
+                    )) || (!branchView && !historical && Boolean(git?.head) && typeof api.gitUndoCommit === "function"),
+                  ),
+                  run: () => onOpenInTerminal({ cwd: currentWorktreePath ?? undefined }),
+                }] : []),
+              ]}
+              onClose={(restoreFocus) => {
+                const invoker = gitMoreMenuAnchor;
+                setGitMoreMenuAnchor(undefined);
+                if (restoreFocus && invoker.isConnected) invoker.focus({ preventScroll: true });
+              }}
+            />
+          )}
+          {view === "files" && git && (
+            <CodeFilesGitFooter
+              git={git}
+              worktrees={worktrees}
+              canRemote={canRemoteGitSync}
+              busy={gitBusy || worktreeBusy}
+              switching={worktreeBusy}
+              syncAction={gitSyncAction}
+              divergedNotice={gitDivergedNotice}
+              onDismissDiverged={() => setGitDivergedNotice(null)}
+              onSwitchBranch={api.gitSwitchBranch ? (branchName, create) => { void handleGitSwitchBranch(branchName, create); } : undefined}
+              onSwitchWorktree={onSwitchWorktree}
+              onRevealWorktreeInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined}
+              onFetch={api.gitFetch ? () => { void handleGitFetch(false); } : undefined}
+              onPull={api.gitPull ? (strategy) => { void handleGitPull(strategy); } : undefined}
+              onPush={api.gitPush ? () => { void handleGitPush(); } : undefined}
+              onOpenTerminal={onOpenInTerminal ? () => onOpenInTerminal({ cwd: currentWorktreePath ?? undefined }) : undefined}
+            />
+          )}
           </div>}
         </aside>
         {rail}
