@@ -1,20 +1,23 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 
-export function CodePanelDivider({ orientation, panelId, label, size, min, max, ratio, onResize }: {
+export function CodePanelDivider({ orientation, panelId, label, size, min, max, ratio, growToward = "start", showTooltip = true, onResize }: {
   orientation: "horizontal" | "vertical";
   panelId: string;
   label: string;
   size: number;
   min: number;
   max: number;
-  ratio: number;
+  ratio?: number;
+  growToward?: "start" | "end";
+  showTooltip?: boolean;
   onResize: (size: number) => void;
 }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; start: number; size: number; scale: number; frame: number; pending?: number } | undefined>(undefined);
   const vertical = orientation === "vertical";
+  const direction = growToward === "end" ? 1 : -1;
   const [available, setAvailable] = useState<number>();
   const upper = Math.min(max, available ?? max);
   const lower = Math.min(min, upper);
@@ -25,7 +28,7 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
 
   useLayoutEffect(() => {
     const parent = ref.current?.parentElement;
-    if (!parent) return;
+    if (!parent || ratio === undefined) return;
     const measure = () => {
       const extent = vertical ? parent.clientWidth : parent.clientHeight;
       setAvailable(extent > 0 ? Math.floor(extent * ratio) : undefined);
@@ -34,15 +37,16 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(parent);
-    return () => {
-      observer.disconnect();
-      if (drag.current?.frame) cancelAnimationFrame(drag.current.frame);
-    };
+    return () => observer.disconnect();
   }, [vertical, ratio]);
+
+  useLayoutEffect(() => () => {
+    if (drag.current?.frame) cancelAnimationFrame(drag.current.frame);
+  }, []);
 
   return <div ref={ref} className={vertical ? "code-panel-divider vertical-panel-resizer" : "code-panel-divider"} role="separator" tabIndex={0}
     aria-label={accessibleLabel} aria-controls={panelId} aria-orientation={orientation}
-    aria-valuemin={lower} aria-valuemax={upper} aria-valuenow={panelSize} title={accessibleLabel}
+    aria-valuemin={lower} aria-valuemax={upper} aria-valuenow={panelSize} title={showTooltip ? accessibleLabel : undefined}
     onPointerDown={(event) => {
       if (event.button !== 0 || event.isPrimary === false) return;
       const handle = event.currentTarget;
@@ -56,7 +60,7 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
       const active = drag.current;
       if (active?.id !== event.pointerId) return;
       const coordinate = vertical ? event.clientX : event.clientY;
-      active.pending = clamp(active.size + (active.start - coordinate) / active.scale);
+      active.pending = clamp(active.size + direction * (coordinate - active.start) / active.scale);
       if (!active.frame) {
         active.frame = requestAnimationFrame(() => {
           active.frame = 0;
@@ -74,8 +78,10 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
     }}
     onKeyDown={(event) => {
       const { key } = event;
-      const increase = vertical ? "ArrowLeft" : "ArrowUp";
-      const decrease = vertical ? "ArrowRight" : "ArrowDown";
+      const backward = vertical ? "ArrowLeft" : "ArrowUp";
+      const forward = vertical ? "ArrowRight" : "ArrowDown";
+      const increase = direction > 0 ? forward : backward;
+      const decrease = direction > 0 ? backward : forward;
       if (key !== "Home" && key !== "End" && key !== increase && key !== decrease) return;
       event.preventDefault();
       resize(key === "Home" ? lower : key === "End" ? upper : panelSize + (key === increase ? 16 : -16));

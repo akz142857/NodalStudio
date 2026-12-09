@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { CodeBranchChanges, CodeReviewGit, CodeReviewWorktree } from "../../platform/code-review";
 import { ActionIcon } from "../ActionIcon";
 import { isKeyboardComposing } from "../keyboard-composition";
+import { CodePanelDivider } from "./CodePanelDivider";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
 
 export type CodeChangesView = "local" | "branch";
@@ -241,8 +242,9 @@ export function CodeGitSyncBar({
   );
 }
 
-function CodeWorktreesSection({ worktrees, busy, onSwitch, onRevealInFinder }: {
+function CodeWorktreesSection({ worktrees, changesList, busy, onSwitch, onRevealInFinder }: {
   worktrees: CodeReviewWorktree[];
+  changesList: RefObject<HTMLDivElement | null>;
   busy: boolean;
   onSwitch: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
@@ -250,14 +252,44 @@ function CodeWorktreesSection({ worktrees, busy, onSwitch, onRevealInFinder }: {
   const { t, formatNumber } = useI18n();
   const contextMenu = useCodeContextMenu();
   const detached = t("codeReview.gitReview.detached");
-  return <><details className="code-worktrees-section" open>
-    <summary className="code-worktrees-summary" aria-label={`${t("codeReview.worktrees.title")} · ${formatNumber(worktrees.length)}`}>
+  const label = t("codeReview.worktrees.title");
+  const listId = useId();
+  const list = useRef<HTMLDivElement>(null);
+  const items = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(true);
+  const [height, setHeight] = useState<number>();
+  const [bounds, setBounds] = useState({ size: 0, max: 0 });
+
+  useEffect(() => {
+    const viewport = list.current;
+    const content = items.current;
+    const changes = changesList.current;
+    if (!expanded || !viewport || !content || !changes) return;
+    const measure = () => {
+      const size = viewport.offsetHeight;
+      const reserved = Math.ceil(parseFloat(getComputedStyle(changes).minHeight) || 0);
+      const max = Math.min(viewport.scrollHeight, size + Math.max(0, changes.offsetHeight - reserved));
+      setBounds((current) => current.size === size && current.max === max ? current : { size, max });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(content);
+    observer.observe(changes);
+    return () => observer.disconnect();
+  }, [changesList, expanded]);
+
+  return <><div className="code-worktrees-section" data-expanded={expanded || undefined}>
+    <button type="button" className="code-worktrees-summary" aria-label={`${label} · ${formatNumber(worktrees.length)}`}
+      aria-controls={listId} aria-expanded={expanded} onClick={() => setExpanded((current) => !current)}>
       <ActionIcon name="chevronDown" />
-      <span>{t("codeReview.worktrees.title")}</span>
+      <span>{label}</span>
       <span className="code-worktrees-count">{formatNumber(worktrees.length)}</span>
-    </summary>
-    <div className="code-worktrees-list" role="region" aria-label={t("codeReview.worktrees.title")} aria-busy={busy || undefined}>
-      {worktrees.map((worktree) => {
+    </button>
+    <div ref={list} id={listId} className="code-worktrees-list" role="region" aria-label={label}
+      hidden={!expanded} aria-busy={busy || undefined} style={{ maxHeight: height }}>
+      <div ref={items} className="code-worktrees-items">{worktrees.map((worktree) => {
         const revision = worktreeRevision(worktree, detached);
         return <button key={worktree.path} type="button" className="code-worktrees-item"
           aria-current={worktree.current ? "true" : undefined}
@@ -281,12 +313,14 @@ function CodeWorktreesSection({ worktrees, busy, onSwitch, onRevealInFinder }: {
             <span>{revision}</span>
           </span>
         </button>;
-      })}
+      })}</div>
     </div>
-  </details>{contextMenu.surface}</>;
+    {expanded && <CodePanelDivider orientation="horizontal" panelId={listId} label={label}
+      size={bounds.size} min={46} max={bounds.max} growToward="end" showTooltip={false} onResize={setHeight} />}
+  </div>{contextMenu.surface}</>;
 }
 
-export function CodeChangesNavigation({ view, branch, localCount, localLimited, head, behindMain = 0, previous, onView, worktrees, worktreeBusy = false, onSwitchWorktree, onRevealWorktreeInFinder }: {
+export function CodeChangesNavigation({ view, branch, localCount, localLimited, head, behindMain = 0, previous, onView, worktrees, changesList, worktreeBusy = false, onSwitchWorktree, onRevealWorktreeInFinder }: {
   view: CodeChangesView;
   branch?: CodeBranchChanges | null;
   localCount: number;
@@ -296,6 +330,7 @@ export function CodeChangesNavigation({ view, branch, localCount, localLimited, 
   previous: boolean;
   onView: (view: CodeChangesView) => void;
   worktrees?: CodeReviewWorktree[];
+  changesList: RefObject<HTMLDivElement | null>;
   worktreeBusy?: boolean;
   onSwitchWorktree?: (path: string) => void;
   onRevealWorktreeInFinder?: (path: string) => void;
@@ -325,6 +360,6 @@ export function CodeChangesNavigation({ view, branch, localCount, localLimited, 
       </button>
     </nav>
     {showWorktrees && worktrees && onSwitchWorktree && <CodeWorktreesSection worktrees={worktrees} busy={worktreeBusy}
-      onSwitch={onSwitchWorktree} onRevealInFinder={onRevealWorktreeInFinder} />}
+      changesList={changesList} onSwitch={onSwitchWorktree} onRevealInFinder={onRevealWorktreeInFinder} />}
   </>;
 }

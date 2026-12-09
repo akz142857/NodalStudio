@@ -4676,7 +4676,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           {view === "changes" && !activePrDiff && modernChanges && <CodeChangesNavigation view={branchView ? "branch" : "local"} branch={branch} head={git?.head}
             behindMain={git?.behindMain ?? 0}
             localCount={allScoped.length} localLimited={Boolean(changes.data?.localLimited)} previous={historical} onView={selectChangesView}
-            worktrees={worktrees} worktreeBusy={worktreeBusy || gitBusy}
+            worktrees={worktrees} changesList={list} worktreeBusy={worktreeBusy || gitBusy}
             onSwitchWorktree={onSwitchWorktree}
             onRevealWorktreeInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined} />}
           {view === "changes" && !activePrDiff && git && <CodeGitReviewControls git={git} scope={gitScope} filter={reviewFilter} counts={reviewStates}
