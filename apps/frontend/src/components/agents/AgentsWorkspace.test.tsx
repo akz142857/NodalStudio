@@ -3,8 +3,10 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCliTurnEvent,
+  AgentCliTurnResult,
   AgentOrchestratorEvent,
   CreateCompareWorktreesInput,
+  RunAgentCliTurnInput,
 } from "../../platform/agent-cli-driver";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import type { CodeReviewPlatform } from "../../platform/code-review";
@@ -600,8 +602,10 @@ describe("AgentsWorkspace Agent Roster", () => {
     const inspector = within(screen.getByRole("complementary", { name: "Shared Context Dock" }));
     expect(inspector.getByRole("tab", { name: "Mission" })).toBeVisible();
     expect(inspector.queryByRole("button", { name: /Collaboration Mode|Task delegation/ })).toBeNull();
-    const autonomyTrigger = await screen.findByRole("button", { name: /Confirmation policy: Plan confirmation \(L2\)/ });
+    const autonomyTrigger = await screen.findByRole("button", { name: "Plan · Delegate" });
     expect(autonomyTrigger.parentElement?.parentElement).toContainElement(screen.getByRole("button", { name: "Send" }));
+    expect(screen.queryByText("Codex · Delegate as needed")).toBeNull();
+    expect(autonomyTrigger).toHaveAttribute("title", "Plan confirmation · Delegate as needed");
 
     fireEvent.click(autonomyTrigger);
     const settings = screen.getByRole("dialog", { name: "Execution settings" });
@@ -614,9 +618,11 @@ describe("AgentsWorkspace Agent Roster", () => {
     fireEvent.keyDown(slider, { key: "Home" });
     expect(slider).toHaveAttribute("aria-valuetext", "Step-by-Step (L1)");
     expect(slider.style.getPropertyValue("--agents-autonomy-position")).toBe("0");
+    expect(autonomyTrigger).toHaveAccessibleName("Step-by-step · Delegate");
     fireEvent.keyDown(slider, { key: "End" });
     expect(slider).toHaveAttribute("aria-valuetext", "Automatic execution (L3)");
     expect(slider.style.getPropertyValue("--agents-autonomy-position")).toBe("1");
+    expect(autonomyTrigger).toHaveAccessibleName("Auto · Delegate");
     fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
     expect(slider).toHaveAttribute("aria-valuenow", "2");
     expect(slider).toHaveFocus();
@@ -633,12 +639,16 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(reopenedDelegation).toHaveFocus();
     fireEvent.click(reopenedDelegation);
     fireEvent.click(screen.getByRole("radio", { name: "Force orchestration" }));
-    expect(screen.getByText("Force orchestration", { selector: ".agents-lead-mode-badge" })).toBeVisible();
-    expect(screen.getByRole("button", { name: /Confirmation policy: Plan confirmation/ })).toBeVisible();
+    expect(autonomyTrigger).toHaveAccessibleName("Plan · Orchestrate");
+    const orchestratedSlider = screen.getByRole("slider", { name: "Confirmation policy" });
+    fireEvent.keyDown(orchestratedSlider, { key: "Home" });
+    expect(autonomyTrigger).toHaveAccessibleName("Step-by-step · Orchestrate");
+    fireEvent.keyDown(orchestratedSlider, { key: "End" });
+    expect(autonomyTrigger).toHaveAccessibleName("Auto · Orchestrate");
 
     fireEvent.click(screen.getByRole("button", { name: "Add Agent" }));
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /Confirmation policy:|Current agent only/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /· Orchestrate$|^Current agent only$/ })).toBeNull();
     });
   });
 
@@ -979,7 +989,17 @@ describe("AgentsWorkspace Agent Roster", () => {
       expect(stored["repo-demo:/tmp/wt-b:role_dev:claude_code"]).toBeUndefined();
     });
 
-    // Emit an awaiting_approval plan, then respond when backend returns false -> decision resolved & plan marked interrupted!
+    // Start the turn that requests approval before simulating an expired response.
+    let finishTurn: (() => void) | undefined;
+    driverMocks.runAgentCliTurn.mockImplementationOnce((input: RunAgentCliTurnInput) => new Promise<AgentCliTurnResult>((resolve) => {
+      finishTurn = () => resolve({ requestId: input.requestId, providerSessionId: null, content: "Interrupted",
+        exitCode: 0, completedAt: new Date().toISOString() });
+    }));
+    fireEvent.change(screen.getByPlaceholderText(/Message Codex/), { target: { value: "Write code" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const { orchestration } = driverMocks.runAgentCliTurn.mock.calls[0][0] as RunAgentCliTurnInput;
+    if (!orchestration?.leadRunId) throw new Error("Expected a lead turn for the pending approval");
     driverMocks.respondAgentOrchestratorDecision.mockResolvedValue(false);
     act(() => {
       for (const listener of driverMocks.orchestratorListeners) {
@@ -987,12 +1007,14 @@ describe("AgentsWorkspace Agent Roster", () => {
           contextId: "ctx_wt_a",
           repoKey: "repo-demo",
           worktreePath: "/tmp/wt-b",
-          leadSessionId: "lead",
+          leadSessionId: orchestration.leadSessionId,
+          leadRunId: orchestration.leadRunId,
           kind: "plan_updated",
           decisionId: "dec_expired_1",
           plan: {
             id: "plan_exp_1",
             repoKey: "repo-demo",
+            leadRunId: orchestration.leadRunId,
             worktreePath: "/tmp/wt-b",
             title: "Approve write",
             userRequest: "Write code",
@@ -1022,6 +1044,10 @@ describe("AgentsWorkspace Agent Roster", () => {
         resolved: true,
         approved: false,
       });
+    });
+    await act(() => {
+      finishTurn?.();
+      return Promise.resolve();
     });
   });
 

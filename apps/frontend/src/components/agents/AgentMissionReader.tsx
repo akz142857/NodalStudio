@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
+import { useState } from "react";
 import { Button } from "../../design-system/Button";
+import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
 import { ActionIcon } from "../ActionIcon";
@@ -13,7 +13,6 @@ import {
   type ActiveDelegationEntry,
   type MissionReaderTarget,
   type OrchestratorVerdictEntry,
-  type PendingHumanDecision,
 } from "./agent-orchestration";
 import { AgentAvatar, resolveAgentIdentity } from "./avatar";
 import { AgentContentCanvas, type AgentTableRef } from "./renderer";
@@ -26,11 +25,7 @@ export interface AgentMissionReaderProps {
   delegations: readonly ActiveDelegationEntry[];
   sessions: readonly AgentRoleRecord[];
   toolLabels: Record<AgentNativeTool, string>;
-  pendingPlanApproval: PendingHumanDecision | null;
   verdict: OrchestratorVerdictEntry | null;
-  onApprovePlan: (decisionId: string) => void;
-  onRejectPlan: (decisionId: string, feedback: string) => void;
-  onJumpToSession: (roleId: string) => void;
   onCopy: (text: string) => void;
   onOpenFilePath?: (target: { relativePath: string; line?: number; column?: number }) => void;
   knownTables?: readonly AgentTableRef[];
@@ -48,11 +43,7 @@ export function AgentMissionReader({
   delegations,
   sessions,
   toolLabels,
-  pendingPlanApproval,
   verdict,
-  onApprovePlan,
-  onRejectPlan,
-  onJumpToSession,
   onCopy,
   onOpenFilePath,
   knownTables,
@@ -69,63 +60,15 @@ export function AgentMissionReader({
     : null;
   const activeArtifact = activeDelegationForArtifact?.artifact ?? null;
 
-  const activeApproval = pendingPlanApproval && !pendingPlanApproval.resolved
-    ? pendingPlanApproval
-    : null;
-
-  const approvalScopeKey = `${target.kind}:${activeApproval?.decisionId ?? ""}`;
-  const [rejectState, setRejectState] = useState<{
-    scope: string;
-    open: boolean;
-    draft: string;
-  }>({ scope: approvalScopeKey, open: false, draft: "" });
-  const showRejectInput = rejectState.scope === approvalScopeKey && rejectState.open;
-  const rejectDraft = rejectState.scope === approvalScopeKey ? rejectState.draft : "";
-  const setShowRejectInput = (next: boolean) => {
-    setRejectState((prev) => ({
-      scope: approvalScopeKey,
-      open: next,
-      draft: prev.scope === approvalScopeKey ? prev.draft : "",
-    }));
-  };
-  const setRejectDraft = (next: string) => {
-    setRejectState((prev) => ({
-      scope: approvalScopeKey,
-      open: prev.scope === approvalScopeKey ? prev.open : true,
-      draft: next,
-    }));
-  };
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (isFullscreen) {
-          setIsFullscreen(false);
-        } else {
-          onDismiss();
-        }
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [isFullscreen, onDismiss]);
-
-  const deliverableArtifacts = delegations
-    .filter((d) => d.artifact !== null)
-    .map((d) => ({ delegation: d, artifact: d.artifact! }));
-
-  const heading = target.kind === "artifact" && activeArtifact
-    ? activeArtifact.title
+  const heading = target.kind === "artifact"
+    ? (activeArtifact?.title ?? t("agentsWorkspace.orchestrator.peekReport"))
     : (plan?.title ?? t("agentsWorkspace.orchestrator.readerTitlePlan"));
 
   const fullscreenLabel = isFullscreen
     ? t("agentsWorkspace.orchestrator.exitFullscreen")
     : t("agentsWorkspace.orchestrator.enterFullscreen");
 
-  const overlay = (
+  const content = (
     <div
       className={isFullscreen ? "agents-mission-reader-backdrop ds-surface" : "agents-mission-reader-backdrop"}
       data-fullscreen={isFullscreen ? "true" : "false"}
@@ -139,9 +82,6 @@ export function AgentMissionReader({
       <section
         className="agents-mission-reader-sheet"
         data-fullscreen={isFullscreen ? "true" : "false"}
-        role="dialog"
-        aria-modal="true"
-        aria-label={heading}
       >
         <header
           className="agents-mission-reader-header"
@@ -155,7 +95,7 @@ export function AgentMissionReader({
               <button
                 type="button"
                 className="agents-mission-reader-back"
-                onClick={() => onChangeTarget({ kind: "plan" })}
+                onClick={() => onChangeTarget({ kind: "plan", planId: plan.id })}
               >
                 <ActionIcon name="chevronLeft" />
                 <span>{t("agentsWorkspace.orchestrator.backToPlan")}</span>
@@ -174,11 +114,13 @@ export function AgentMissionReader({
                         : plan.status === "awaiting_approval"
                           ? "warn"
                           : plan.status === "blocked" || plan.status === "needs_changes"
-                            ? "danger"
+                          ? "warn"
                             : "accent"
                     }
                   >
-                    {planStatusLabel(plan.status, plan.approved, t)}
+                    {plan.status === "blocked" ? t(plan.preflightIssues?.length
+                      ? "agentsWorkspace.evidence.planBlocked" : "agentsWorkspace.evidence.acceptanceBlocked")
+                      : planStatusLabel(plan.status, plan.approved, t)}
                   </span>
                 </>
               )}
@@ -191,7 +133,10 @@ export function AgentMissionReader({
                     {stepModeLabel(activeDelegationForArtifact.mode, t)}
                   </span>
                   {activeDelegationForArtifact.beforeFingerprint
+                    && activeDelegationForArtifact.beforeFingerprint !== "unavailable"
                     && activeDelegationForArtifact.afterFingerprint === activeDelegationForArtifact.beforeFingerprint
+                    && activeDelegationForArtifact.mode !== "write"
+                    && activeDelegationForArtifact.status === "completed"
                     && !activeDelegationForArtifact.contractViolation && (
                       <span className="agents-orch-badge" data-tone="ok">
                         {t("agentsWorkspace.orchestrator.zeroMutationVerified")}
@@ -226,6 +171,7 @@ export function AgentMissionReader({
             <button
               type="button"
               className="agent-profile-sheet-close"
+              data-modal-focus
               aria-label={t("agentsWorkspace.rosterClose")}
               title={t("agentsWorkspace.rosterClose")}
               onClick={onDismiss}
@@ -252,8 +198,24 @@ export function AgentMissionReader({
                 className="agents-chat-markdown"
               />
             </div>
+          ) : target.kind === "artifact" ? (
+            <p role="status">{t("agentsWorkspace.evidence.reportUnavailable")}</p>
           ) : plan ? (
             <div className="agents-mission-reader-sections">
+              {Boolean(plan.preflightIssues?.length) && (
+                <section className="agents-mission-reader-section" role="status">
+                  <h4>{t("agentsWorkspace.evidence.planBlocked")}</h4>
+                  <ul className="agents-mission-reader-ul">
+                    {plan.preflightIssues?.map(({ stepId, reason }) => (
+                      <li key={`${stepId ?? ""}:${reason}`}>
+                        {stepId && plan.steps.find((step) => step.id === stepId)?.title
+                          ? <>{plan.steps.find((step) => step.id === stepId)?.title} · </> : null}
+                        {t(`agentsWorkspace.evidence.preflight.${reason}`)}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
               {plan.acceptanceCriteria.length > 0 && (
                 <section className="agents-mission-reader-section">
                   <h4>{t("agentsWorkspace.orchestrator.doneCriteria")}</h4>
@@ -283,7 +245,8 @@ export function AgentMissionReader({
                     {plan.steps.map((step, idx) => {
                       const role = sessions.find((s) => s.id === step.assigneeRoleId);
                       const identity = role ? resolveAgentIdentity(role) : null;
-                      const matchingArtifact = deliverableArtifacts.find((entry) => entry.delegation.stepId === step.id);
+                      const artifactId = step.artifactId && delegations
+                        .find((entry) => entry.artifact?.id === step.artifactId)?.artifact?.id;
                       const tone = step.contractViolation || step.state === "failed"
                         ? "danger"
                         : step.stale
@@ -314,27 +277,18 @@ export function AgentMissionReader({
                             </span>
                           </div>
                           <span className="agents-orch-badge" data-tone={tone}>
-                            {stepStateLabel(step.state, step.stale, t)}
+                            {plan.status === "blocked" && step.state === "pending" && step.attempt === 0
+                              ? t("agentsWorkspace.evidence.notDispatched") : stepStateLabel(step.state, step.stale, t)}
                           </span>
-                          {matchingArtifact && (
+                          {artifactId && (
                             <button
                               type="button"
                               className="agents-orch-inline-link"
-                              onClick={() => onChangeTarget({ kind: "artifact", artifactId: matchingArtifact.artifact.id })}
+                              onClick={() => onChangeTarget({ kind: "artifact", artifactId })}
                             >
                               {t("agentsWorkspace.orchestrator.peekReport")}
                             </button>
                           )}
-                          <button
-                            type="button"
-                            className="agents-orch-inline-link"
-                            onClick={() => {
-                              onJumpToSession(step.assigneeRoleId);
-                              onDismiss();
-                            }}
-                          >
-                            {t("agentsWorkspace.orchestrator.openSpecialistSession")}
-                          </button>
                         </li>
                       );
                     })}
@@ -346,24 +300,33 @@ export function AgentMissionReader({
                 <section className="agents-mission-reader-section">
                   <div className="agents-mission-reader-verdict" data-verdict={verdict.verdict}>
                     <div className="agents-mission-verdict-head">
-                      <strong>{t(`agentsWorkspace.orchestrator.verdict.${verdict.verdict}`)}</strong>
+                      <strong>{verdict.verdict === "blocked" ? t("agentsWorkspace.evidence.acceptanceBlocked")
+                        : t(`agentsWorkspace.orchestrator.verdict.${verdict.verdict}`)}</strong>
                       {verdict.diffFingerprint && (
                         <code className="agents-orch-fp">{verdict.diffFingerprint.slice(0, 8)}</code>
                       )}
                     </div>
                     <p className="agents-orch-verdict-summary">{verdict.summary}</p>
+                    {Boolean(verdict.gateFailures?.length) && <ul className="agents-mission-reader-ul">
+                      {verdict.gateFailures?.map((reason) => <li key={reason}>{reason}</li>)}
+                    </ul>}
                     {verdict.verifiedCriteria.length > 0 && (
-                      <ul className="agents-orch-verified-list">
-                        {verdict.verifiedCriteria.map((vc, idx) => (
-                          <li key={`reader-vc-${idx}`} data-passed={vc.passed ? "true" : "false"}>
-                            <span className="agents-orch-vc-mark">{vc.passed ? "✓" : "✕"}</span>
-                            <div>
-                              <strong>{cleanListItemPrefix(vc.criterion)}</strong>
-                              {vc.evidence && <p>{vc.evidence}</p>}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
+                      <>
+                        <h4>{t("agentsWorkspace.evidence.leadReview")}</h4>
+                        <ul className="agents-orch-verified-list">
+                          {verdict.verifiedCriteria.map((vc, idx) => (
+                            <li key={`reader-vc-${idx}`} data-passed={verdict.verdict === "accepted" ? vc.passed : undefined}>
+                              <span className="agents-orch-vc-mark" aria-hidden="true">
+                                {verdict.verdict === "accepted" ? (vc.passed ? "✓" : "✕") : "•"}
+                              </span>
+                              <div>
+                                <strong>{cleanListItemPrefix(vc.criterion)}</strong>
+                                {vc.evidence && <p>{vc.evidence}</p>}
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
                     )}
                   </div>
                 </section>
@@ -372,86 +335,16 @@ export function AgentMissionReader({
           ) : null}
         </div>
 
-        {target.kind === "plan" && activeApproval && (
-          <footer className="agents-mission-reader-footer">
-            {showRejectInput ? (
-              <div className="agents-orch-reject-row">
-                <input
-                  type="text"
-                  className="agents-orch-text-input"
-                  value={rejectDraft}
-                  placeholder={t("agentsWorkspace.orchestrator.rejectPlaceholder")}
-                  autoFocus
-                  onChange={(e) => setRejectDraft(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      onRejectPlan(activeApproval.decisionId, rejectDraft.trim());
-                      setShowRejectInput(false);
-                      setRejectDraft("");
-                      onDismiss();
-                    }
-                  }}
-                />
-                <Button
-                  type="button"
-                  variant="danger"
-                  size="small"
-                  onClick={() => {
-                    onRejectPlan(activeApproval.decisionId, rejectDraft.trim());
-                    setShowRejectInput(false);
-                    setRejectDraft("");
-                    onDismiss();
-                  }}
-                >
-                  {t("agentsWorkspace.orchestrator.confirmRevise")}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  onClick={() => setShowRejectInput(false)}
-                >
-                  {t("agentsWorkspace.rosterCancel")}
-                </Button>
-              </div>
-            ) : (
-              <>
-                <span className="agents-decision-hint">
-                  {t("agentsWorkspace.orchestrator.approvalPrompt")}
-                </span>
-                <div className="agents-orch-approval-actions">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="small"
-                    onClick={() => setShowRejectInput(true)}
-                  >
-                    {t("agentsWorkspace.orchestrator.requestRevision")}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="small"
-                    onClick={() => {
-                      onApprovePlan(activeApproval.decisionId);
-                      onDismiss();
-                    }}
-                  >
-                    {t("agentsWorkspace.orchestrator.approvePlan")}
-                  </Button>
-                </div>
-              </>
-            )}
-          </footer>
-        )}
       </section>
     </div>
   );
 
-  if (isFullscreen && typeof document !== "undefined") {
-    return createPortal(overlay, document.body);
-  }
-  return overlay;
+  return (
+    <ModalSurface label={heading} onDismiss={() => {
+      if (isFullscreen) setIsFullscreen(false);
+      else onDismiss();
+    }}>
+      {content}
+    </ModalSurface>
+  );
 }

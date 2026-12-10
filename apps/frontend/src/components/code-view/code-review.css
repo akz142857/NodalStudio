@@ -1,5 +1,7 @@
 .code-review {
   --code-topbar-height: var(--ds-workspace-toolbar-height);
+  --code-reading-status-height: max(25px, 1.92rem);
+  position: relative;
   container-type: inline-size;
   display: flex;
   flex-direction: column;
@@ -2405,12 +2407,8 @@
 .code-review-status,
 .code-review-notice { margin: 7px 12px; color: var(--ds-secondary); }
 .code-review [role="alert"] { color: var(--ds-danger); }
-.code-review-announcement:empty { height: 0; }
-.code-review-announcement > p {
-  margin: 0;
-  padding: 5px 12px;
-  border-top: 1px solid var(--ds-separator);
-  color: var(--ds-secondary);
+.code-review > .workspace-notification {
+  --workspace-notification-bottom: calc(var(--code-reading-status-height) + var(--ds-space-3));
 }
 
 .code-review-reading-status {
@@ -2420,7 +2418,7 @@
   flex: 0 0 auto;
   align-items: center;
   gap: 10px;
-  min-height: max(25px, 1.92rem);
+  min-height: var(--code-reading-status-height);
   padding: 0 9px;
   border-top: 1px solid var(--ds-separator);
   color: var(--ds-secondary);

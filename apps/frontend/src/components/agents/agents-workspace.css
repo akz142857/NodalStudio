@@ -312,16 +312,6 @@
   font-size: var(--ds-text-caption);
 }
 
-.agents-workspace-toast {
-  margin-top: auto;
-  padding: 8px 10px;
-  border-radius: var(--ds-radius-control);
-  border: 1px solid var(--ds-accent);
-  background: var(--ds-accent-soft);
-  color: var(--ds-accent);
-  font-size: var(--ds-text-caption);
-}
-
 .agents-workspace-main {
   min-width: 0;
   min-height: 0;
@@ -354,24 +344,6 @@
   gap: 8px;
   min-width: 0;
   overflow: hidden;
-}
-
-.agents-lead-mode-badge {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--ds-space-1);
-  padding: 3px var(--ds-space-2);
-  border-radius: var(--ds-radius-pill);
-  background: var(--ds-accent-soft);
-  color: var(--ds-accent);
-  font-size: var(--ds-text-caption);
-  white-space: nowrap;
-}
-
-.agents-lead-mode-badge > svg {
-  width: 13px;
-  height: 13px;
 }
 
 .ds-surface .agents-workspace-identity-trigger {
@@ -1834,11 +1806,6 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-}
-
-.agents-workspace-toast[data-kind="error"] {
-  border-color: var(--ds-danger);
-  color: var(--ds-danger);
 }
 
 /* Streaming Flat Editorial Chat Mode */
@@ -3913,6 +3880,10 @@ a.agents-user-brief-ref:hover {
   color: var(--ds-positive-fill);
 }
 
+.agents-orch-verified-list li:not([data-passed]) .agents-orch-vc-mark {
+  color: var(--ds-secondary);
+}
+
 .agents-orch-verified-list li[data-passed="false"] .agents-orch-vc-mark {
   color: var(--ds-destructive);
 }
@@ -4685,32 +4656,6 @@ a.agents-user-brief-ref:hover {
   padding: 0 10px 10px;
 }
 
-.ds-surface .agents-mission-attention-pill {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 10px;
-  border: 1px solid color-mix(in srgb, hsl(38deg 92% 48%) 30%, transparent);
-  border-radius: var(--ds-radius-control);
-  background: color-mix(in srgb, hsl(38deg 92% 48%) 9%, transparent);
-  color: var(--ds-text);
-  font-size: var(--ds-text-caption);
-  font-weight: var(--ds-weight-medium);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color var(--ds-motion-fast);
-}
-
-.ds-surface .agents-mission-attention-pill > span:nth-child(2) {
-  flex: 1 1 0;
-  min-width: 0;
-}
-
-.ds-surface .agents-mission-attention-pill:hover {
-  background: color-mix(in srgb, hsl(38deg 92% 48%) 15%, transparent);
-}
-
 .agents-mission-file-list {
   display: flex;
   flex-direction: column;
@@ -5009,6 +4954,72 @@ a.agents-user-brief-ref:hover {
   user-select: text;
 }
 
+.agents-turn-context {
+  margin-block: var(--ds-space-2);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-turn-context pre {
+  max-block-size: 300px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--ds-font-mono);
+  user-select: text;
+}
+
+.agents-native-turn { padding-block-end: var(--ds-space-3); }
+.agents-native-evidence-note { color: var(--ds-secondary); }
+
+.agents-native-progress {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-native-approval small {
+  color: var(--ds-secondary);
+  overflow-wrap: anywhere;
+}
+
+.agents-native-approval pre {
+  margin: 0;
+  max-block-size: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--ds-font-mono);
+}
+
+.agents-evidence-failure {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  margin-inline-start: var(--ds-space-2);
+  color: var(--ds-danger);
+}
+
+.agents-evidence-group {
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  margin-block: var(--ds-space-2) var(--ds-space-1);
+  color: var(--ds-secondary);
+}
+
+.agents-evidence-command { color: var(--ds-secondary); }
+.agents-evidence-command code {
+  display: block;
+  margin-block-start: var(--ds-space-1);
+  max-block-size: 240px;
+  overflow: auto;
+}
+.agents-turn-context summary, .agents-evidence-command summary { cursor: pointer; }
+
 .agents-tool-activity-status {
   display: inline-flex;
   flex-wrap: wrap;
@@ -5028,6 +5039,12 @@ a.agents-user-brief-ref:hover {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+.agents-composer-direct-status {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  white-space: nowrap;
 }
 
 .agents-composer-popover-anchor {
@@ -5093,7 +5110,8 @@ a.agents-user-brief-ref:hover {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   border: 1px solid var(--ds-separator);
   border-radius: var(--ds-radius-dialog);
   background: var(--ds-surface);
@@ -5218,7 +5236,6 @@ a.agents-user-brief-ref:hover {
 .agents-autonomy-track {
   --agents-autonomy-thumb-size: 22px;
   --agents-autonomy-inset: 2px;
-  --agents-autonomy-travel: calc(100% - var(--agents-autonomy-thumb-size) - 2 * var(--agents-autonomy-inset));
   position: relative;
   flex: none;
   height: calc(var(--agents-autonomy-thumb-size) + 2 * var(--agents-autonomy-inset));
@@ -5238,25 +5255,33 @@ a.agents-user-brief-ref:hover {
 
 .agents-autonomy-track-fill {
   position: absolute;
-  inset-block: var(--agents-autonomy-inset);
-  inset-inline-start: var(--agents-autonomy-inset);
-  width: calc(var(--agents-autonomy-thumb-size) + var(--agents-autonomy-travel) * var(--agents-autonomy-position));
+  inset: var(--agents-autonomy-inset);
   border-radius: var(--ds-radius-pill);
   background: color-mix(in srgb, var(--ds-text) 48%, var(--ds-surface));
-  transition: width var(--ds-motion-fast);
+  transform: scaleX(var(--agents-autonomy-position));
+  transform-origin: left;
+  transition: transform var(--ds-motion-fast);
 }
 
-.agents-autonomy-track[aria-valuenow="1"] .agents-autonomy-track-fill {
-  width: 0;
+.agents-autonomy-track-fill:dir(rtl) {
+  transform-origin: right;
+}
+
+.agents-autonomy-thumb-travel {
+  /* Resolve the thumb's travel before animating its percentage position. */
+  position: absolute;
+  inset-block: var(--agents-autonomy-inset);
+  inset-inline-start: var(--agents-autonomy-inset);
+  inset-inline-end: calc(var(--agents-autonomy-inset) + var(--agents-autonomy-thumb-size));
+  pointer-events: none;
 }
 
 .agents-autonomy-thumb {
   position: absolute;
-  top: 50%;
-  inset-inline-start: calc(var(--agents-autonomy-inset) + var(--agents-autonomy-travel) * var(--agents-autonomy-position));
+  inset-block-start: 0;
+  inset-inline-start: calc(100% * var(--agents-autonomy-position));
   width: var(--agents-autonomy-thumb-size);
   height: var(--agents-autonomy-thumb-size);
-  transform: translateY(-50%);
   box-sizing: border-box;
   border: 1px solid var(--ds-separator);
   border-radius: var(--ds-radius-pill);
@@ -5300,13 +5325,11 @@ a.agents-user-brief-ref:hover {
 
 
 /* ============================================================================
- * Center Chat Focal Decision Dock (Docked directly above Composer)
+ * Decisions in the conversation
  * ============================================================================ */
 
-.agents-decision-dock {
-  max-width: 780px;
-  width: 100%;
-  margin: 0 auto 8px;
+.agents-turn-decisions {
+  margin-block: var(--ds-space-2);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -5663,23 +5686,9 @@ a.agents-user-brief-ref:hover {
   background: color-mix(in srgb, var(--ds-positive-fill) 10%, transparent);
 }
 
-.agents-mission-reader-verdict[data-verdict="needs_changes"] {
-  background: var(--ds-warning-soft);
-}
-
+.agents-mission-reader-verdict[data-verdict="needs_changes"],
 .agents-mission-reader-verdict[data-verdict="blocked"] {
-  background: var(--ds-danger-soft);
-}
-
-.agents-mission-reader-footer {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 18px;
-  border-top: 1px solid var(--ds-separator);
-  background: color-mix(in srgb, var(--ds-text) 2.5%, var(--ds-surface));
+  background: var(--ds-warning-soft);
 }
 
 .agents-managed-worktree-list {

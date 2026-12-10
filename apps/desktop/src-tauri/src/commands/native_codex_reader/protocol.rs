@@ -12,7 +12,7 @@ use crate::commands::agent_tools::{
     AgentNativeToolKind, resolve_native_tool_binary, resolved_shell_path_env,
 };
 use crate::commands::native_session_reader::{
-    NativeHistoryPage, NativePreviewItem, NativePreviewTurn, bounded_text,
+    CodexPreviewMeta, NativeHistoryPage, NativePreviewItem, NativePreviewTurn, bounded_text,
 };
 
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
@@ -64,6 +64,7 @@ pub(super) struct Page<T> {
 struct Turn {
     id: String,
     items: Vec<Value>,
+    status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -250,23 +251,56 @@ impl Reader {
         &mut self,
         id: &str,
         cursor: Option<&str>,
+        include_tool_items: bool,
     ) -> Result<NativeHistoryPage, String> {
+        let items_view = if include_tool_items {
+            "full"
+        } else {
+            "summary"
+        };
         let page: Page<Turn> = self.request("thread/turns/list", json!({
-            "threadId":id, "cursor":cursor, "limit":12, "sortDirection":"desc", "itemsView":"summary",
+            "threadId":id, "cursor":cursor, "limit":12, "sortDirection":"desc", "itemsView":items_view,
         })).await?;
-        let turns = page
-            .data
-            .into_iter()
-            .rev()
-            .map(|turn| NativePreviewTurn {
-                id: turn.id,
-                items: turn.items.iter().filter_map(preview_item).collect(),
-            })
-            .collect();
+        let turns = page.data.into_iter().rev().map(preview_turn).collect();
         Ok(NativeHistoryPage {
             turns,
             next_cursor: page.next_cursor,
         })
+    }
+}
+
+fn preview_turn(turn: Turn) -> NativePreviewTurn {
+    let codex = turn
+        .items
+        .iter()
+        .find_map(|item| {
+            (item["type"] == "userMessage")
+                .then(|| item["clientId"].as_str())
+                .flatten()
+        })
+        .filter(|id| super::super::agent_cli_driver::validate_provider_session_id(id).is_ok())
+        .map(|client_id| CodexPreviewMeta {
+            client_message_id: client_id.to_owned(),
+            status: turn.status,
+            tool_activities: super::super::agent_cli_driver::codex_app_server::replay_activities(
+                &turn.items,
+            ),
+            phases: turn
+                .items
+                .iter()
+                .filter_map(|item| {
+                    let phase = item["phase"].as_str()?;
+                    if !matches!(phase, "commentary" | "partial_answer" | "final_answer") {
+                        return None;
+                    }
+                    Some((item["id"].as_str()?.to_owned(), phase.to_owned()))
+                })
+                .collect(),
+        });
+    NativePreviewTurn {
+        id: turn.id,
+        items: turn.items.iter().filter_map(preview_item).collect(),
+        codex,
     }
 }
 
@@ -416,14 +450,14 @@ mod tests {
             .await
             .unwrap();
         local::check_target(&summary, &discovered.sessions[0].target).unwrap();
-        let latest = reader.turns(&id, None).await.unwrap();
+        let latest = reader.turns(&id, None, false).await.unwrap();
         let earlier = reader
-            .turns(&id, latest.next_cursor.as_deref())
+            .turns(&id, latest.next_cursor.as_deref(), false)
             .await
             .unwrap();
         assert_eq!((earlier.turns.len(), latest.turns.len()), (3, 12));
         assert!(earlier.next_cursor.is_none());
-        let again = reader.turns(&id, None).await.unwrap();
+        let again = reader.turns(&id, None, false).await.unwrap();
         assert_eq!(
             serde_json::to_value(&latest).unwrap(),
             serde_json::to_value(&again).unwrap()

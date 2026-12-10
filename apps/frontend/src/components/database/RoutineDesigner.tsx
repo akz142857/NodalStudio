@@ -15,6 +15,7 @@ import type {
   TableDefinition,
 } from "../../platform/types";
 import type { SchemaDdlTarget } from "../../platform/schema-ddl";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { ActionIcon } from "../ActionIcon";
 import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { DefinitionReader } from "../ObjectDocument";
@@ -414,7 +415,7 @@ function NetworkRoutineDesigner({
   const [activeTab, setActiveTab] = useState<RoutineDesignerTab>("definition");
   const [wrap, setWrap] = useState(true);
   const [scaffoldOpen, setScaffoldOpen] = useState(mode === "create");
-  const [copyFeedback, setCopyFeedback] = useState("");
+  const [copyFeedback, setCopyFeedback] = useState<WorkspaceNotificationMessage>();
   const [pendingAction, setPendingAction] = useState<RoutineDdlAction | undefined>();
   const [executing, setExecuting] = useState(false);
   const [modalError, setModalError] = useState<string | undefined>();
@@ -1162,15 +1163,14 @@ function NetworkRoutineDesigner({
                 compact
                 trailingActions={
                   <>
-                    {copyFeedback ? <span className="obj-editor-toolbar-feedback" role="status">{copyFeedback}</span> : null}
                     <button
                       type="button"
                       onClick={() => {
                         void Promise.resolve()
                           .then(() => navigator.clipboard.writeText(previewSql))
                           .then(
-                            () => setCopyFeedback(t("routineDesigner.copiedDdl")),
-                            () => setCopyFeedback(t("routineDesigner.copyDdlFailed")),
+                            () => setCopyFeedback({ text: t("routineDesigner.copiedDdl"), tone: "success" }),
+                            () => setCopyFeedback({ text: t("routineDesigner.copyDdlFailed"), tone: "error" }),
                           );
                       }}
                     >
@@ -1221,6 +1221,7 @@ function NetworkRoutineDesigner({
           }}
         />
       ) : null}
+      <WorkspaceNotification message={copyFeedback} onDismiss={() => setCopyFeedback(undefined)} />
     </section>
   );
 }

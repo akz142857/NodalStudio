@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import type { DatabaseType, QueryCell } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
 import {
@@ -212,21 +213,14 @@ export function CellValueInspector({
   }, [inspected.isJson, inspected.jsonValue]);
   const [selectedNode, setSelectedNode] = useState<SelectedJsonNode>();
   const [filter, setFilter] = useState("");
-  const [feedback, setFeedback] = useState("");
-  const feedbackTimerRef = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(feedbackTimerRef.current), []);
+  const [feedback, setFeedback] = useState<WorkspaceNotificationMessage>();
 
   async function copyText(text: string, label: string) {
     try {
       await navigator.clipboard.writeText(text);
-      setFeedback(label);
-      window.clearTimeout(feedbackTimerRef.current);
-      feedbackTimerRef.current = window.setTimeout(
-        () => setFeedback((current) => (current === label ? "" : current)),
-        1800,
-      );
+      setFeedback({ text: label, tone: "success" });
     } catch {
-      setFeedback(t("business.unableToCopyCheckClipboardAccessAndRetry"));
+      setFeedback({ text: t("business.unableToCopyCheckClipboardAccessAndRetry"), tone: "error" });
     }
   }
 
@@ -397,7 +391,6 @@ export function CellValueInspector({
                   <span className="cell-inspector-hint">{t("cellInspector.selectNodeHint")}</span>
                 )
               ) : null}
-              {feedback ? <span className="cell-inspector-feedback" role="status">{feedback}</span> : null}
             </div>
             <div className="cell-inspector-meta">
               <span>{t("cellInspector.metaChars", { value0: formatNumber(inspected.charCount) })}</span>
@@ -413,6 +406,7 @@ export function CellValueInspector({
               ) : null}
             </div>
           </footer>
+          <WorkspaceNotification message={feedback} onDismiss={() => setFeedback(undefined)} />
         </section>
       </div>
     </ModalSurface>

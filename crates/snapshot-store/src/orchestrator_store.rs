@@ -4,7 +4,9 @@
 //! worktree paths, human approval flags, and private GitHub task prompts never leak
 //! across devices or accept forged inbound approvals.
 
-use chrono::{Duration, Utc};
+use std::cmp::Ordering;
+
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
@@ -38,6 +40,36 @@ pub struct StoredOrchestratorArtifactRow {
     pub payload_json: String,
     pub content_bytes: i64,
     pub created_at: String,
+}
+
+fn plan_version(payload: &str) -> u64 {
+    #[derive(Deserialize)]
+    struct Revision {
+        #[serde(default)]
+        version: u64,
+    }
+
+    serde_json::from_str::<Revision>(payload).map_or(0, |revision| revision.version)
+}
+
+fn supersedes_plan_snapshot(
+    payload_json: &str,
+    updated_at: &str,
+    saved_payload: &str,
+    saved_updated_at: &str,
+    saved_status: &str,
+) -> bool {
+    match plan_version(payload_json).cmp(&plan_version(saved_payload)) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => {
+            let updated_at = DateTime::parse_from_rfc3339(updated_at).ok();
+            let saved_updated_at = DateTime::parse_from_rfc3339(saved_updated_at).ok();
+            updated_at > saved_updated_at
+                || (updated_at == saved_updated_at
+                    && !matches!(saved_status, "accepted" | "blocked" | "needs_changes"))
+        }
+    }
 }
 
 pub(crate) async fn ensure_orchestrator_tables(
@@ -97,7 +129,7 @@ pub(crate) async fn ensure_orchestrator_tables(
 }
 
 impl LocalSnapshotStore {
-    /// Persists an orchestrator plan locally and enforces per-repo retention limits.
+    /// Persists the latest orchestrator plan snapshot and enforces per-repo retention limits.
     ///
     /// # Errors
     ///
@@ -113,7 +145,26 @@ impl LocalSnapshotStore {
         created_at: &str,
         updated_at: &str,
     ) -> Result<(), SnapshotStoreError> {
-        let mut tx = self.pool.begin().await?;
+        // Serialize the comparison and update across connections, including out-of-order saves.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let saved = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT payload_json, updated_at, status FROM local_orchestrator_plans WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((saved_payload, saved_updated_at, saved_status)) = saved
+            && !supersedes_plan_snapshot(
+                payload_json,
+                updated_at,
+                &saved_payload,
+                &saved_updated_at,
+                &saved_status,
+            )
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO local_orchestrator_plans (
                 id, repo_key, worktree_path, status, payload_json, created_at, updated_at
@@ -356,6 +407,75 @@ impl LocalSnapshotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn older_revisions_and_delayed_snapshots_cannot_replace_the_current_plan() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let created_at = "2026-12-10T00:00:00Z";
+        for (status, version, updated_at) in [
+            ("blocked", 2, "2026-12-10T00:00:00.000000456Z"),
+            ("in_progress", 1, "2026-12-10T00:00:01Z"),
+            (
+                "awaiting_approval",
+                2,
+                "2026-12-10T02:00:00.000000123+02:00",
+            ),
+            ("in_progress", 2, "2026-12-10T02:00:00.000000456+02:00"),
+        ] {
+            store
+                .upsert_orchestrator_plan(
+                    "plan_1",
+                    "repo_a",
+                    "/tmp/repo_a",
+                    status,
+                    &serde_json::json!({ "version": version, "status": status }).to_string(),
+                    created_at,
+                    updated_at,
+                )
+                .await
+                .unwrap();
+        }
+        let latest = store
+            .get_orchestrator_plan("plan_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.status, "blocked");
+        assert_eq!(plan_version(&latest.payload_json), 2);
+        assert_eq!(latest.updated_at, "2026-12-10T00:00:00.000000456Z");
+
+        store
+            .upsert_orchestrator_plan(
+                "plan_1",
+                "repo_a",
+                "/tmp/repo_a",
+                "in_progress",
+                r#"{"version":3}"#,
+                created_at,
+                "2026-12-10T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_orchestrator_plan(
+                "plan_1",
+                "repo_a",
+                "/tmp/repo_a",
+                "accepted",
+                r#"{"version":3}"#,
+                created_at,
+                "2026-12-10T00:00:00.000000123Z",
+            )
+            .await
+            .unwrap();
+        let latest = store
+            .get_orchestrator_plan("plan_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.status, "accepted");
+        assert_eq!(plan_version(&latest.payload_json), 3);
+    }
 
     #[tokio::test]
     async fn persists_plans_and_artifacts_with_lru_retention_and_factory_reset() {

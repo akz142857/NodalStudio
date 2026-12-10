@@ -4,6 +4,8 @@ import type {
   AgentCliSandboxMode,
   AgentNativeTool,
   AgentReasoningEffort,
+  CodexNativeApproval,
+  CodexNativeMessage,
 } from "../components/code-view/agents/agent-types";
 import { invoke } from "./desktop-invoke";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
@@ -31,6 +33,7 @@ export interface OrchestratorRosterMember {
 
 export interface OrchestratorTurnConfig {
   taskId?: string | null;
+  leadRunId?: string;
   repoKey: string;
   leadSessionId: string;
   leadRoleId: string;
@@ -70,6 +73,12 @@ export interface OrchestratorPlanStep {
 
 export interface OrchestratorPlan {
   taskId?: string | null;
+  leadRunId?: string;
+  preflightIssues?: Array<{
+    stepId?: string | null;
+    reason: "lead_assignee" | "engine_unavailable" | "read_only_unsupported" | "assignee_read_only"
+      | "no_independent_verifier" | "no_independent_verification_step";
+  }>;
   id: string;
   repoKey: string;
   worktreePath?: string;
@@ -133,6 +142,7 @@ export interface VerifiedCriterion {
 
 export interface AgentOrchestratorEvent {
   taskId?: string | null;
+  leadRunId?: string;
   contextId: string;
   repoKey: string;
   worktreePath?: string;
@@ -143,7 +153,8 @@ export interface AgentOrchestratorEvent {
     | "delegation_completed"
     | "human_question"
     | "decision_resolved"
-    | "verdict_recorded";
+    | "verdict_recorded"
+    | "verdict_rejected";
   plan?: OrchestratorPlan | null;
   decisionId?: string | null;
   question?: string | null;
@@ -154,6 +165,7 @@ export interface AgentOrchestratorEvent {
   delegationId?: string | null;
   requestId?: string | null;
   planId?: string | null;
+  planVersion?: number;
   stepId?: string | null;
   targetRoleId?: string | null;
   targetRoleLabel?: string | null;
@@ -175,6 +187,7 @@ export interface AgentOrchestratorEvent {
   summary?: string | null;
   verifiedCriteria?: VerifiedCriterion[] | null;
   objectiveChecksPassed?: boolean | null;
+  gateFailures?: string[] | null;
 }
 
 export interface AgentCliTurnEvent {
@@ -188,6 +201,7 @@ export interface AgentCliTurnEvent {
 
 export interface RunAgentCliTurnInput {
   localSessionId?: string;
+  codexAppServerRunId?: string;
   nativeSession?: NativeSessionExecution;
   requestId: string;
   tool: AgentNativeTool;
@@ -227,6 +241,30 @@ export interface AgentCliTurnResult {
   toolActivities?: AgentToolActivity[];
   exitCode: number | null;
   completedAt: string;
+  nativeTurnId?: string;
+  nativeMessages?: CodexNativeMessage[];
+  nativeApprovals?: CodexNativeApproval[];
+}
+
+export type CodexAppServerTurnEvent = { requestId: string } & (
+  | { kind: "started"; turnId: string }
+  | { kind: "message"; item: CodexNativeMessage }
+  | { kind: "approval"; approval: CodexNativeApproval }
+);
+
+export async function listenCodexAppServerTurnEvents(
+  handler: (event: CodexAppServerTurnEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isDesktopRecordStoreAvailable()) return () => undefined;
+  try {
+    return await listen<CodexAppServerTurnEvent>("codex-app-server-turn-event", (event) => handler(event.payload));
+  } catch {
+    return () => undefined;
+  }
+}
+
+export function respondCodexNativeApproval(requestId: string, approvalId: string, approved: boolean): Promise<boolean> {
+  return invoke<boolean>("respond_codex_native_approval", { requestId, approvalId, approved });
 }
 
 export async function listenAgentCliTurnEvents(

@@ -15,6 +15,7 @@ import type {
   ViewDefinition,
 } from "../../platform/types";
 import type { SchemaDdlTarget } from "../../platform/schema-ddl";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { ActionIcon } from "../ActionIcon";
 import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { DefinitionReader } from "../ObjectDocument";
@@ -352,7 +353,7 @@ export function ViewDesigner({
   const [draft, setDraft] = useState<ViewDraft>(initialDraft);
   const [activeTab, setActiveTab] = useState<ViewDesignerTab>("editor");
   const [wrap, setWrap] = useState(true);
-  const [copyFeedback, setCopyFeedback] = useState("");
+  const [copyFeedback, setCopyFeedback] = useState<WorkspaceNotificationMessage>();
   const [pendingAction, setPendingAction] = useState<ViewDdlAction | undefined>();
   const [executing, setExecuting] = useState(false);
   const [modalError, setModalError] = useState<string | undefined>();
@@ -1087,15 +1088,14 @@ export function ViewDesigner({
               compact
               trailingActions={
                 <>
-                  {copyFeedback ? <span className="obj-editor-toolbar-feedback" role="status">{copyFeedback}</span> : null}
                   <button
                     type="button"
                     onClick={() => {
                       void Promise.resolve()
                         .then(() => navigator.clipboard.writeText(previewSql))
                         .then(
-                          () => setCopyFeedback(t("viewDesigner.copiedDdl")),
-                          () => setCopyFeedback(t("viewDesigner.copyDdlFailed")),
+                          () => setCopyFeedback({ text: t("viewDesigner.copiedDdl"), tone: "success" }),
+                          () => setCopyFeedback({ text: t("viewDesigner.copyDdlFailed"), tone: "error" }),
                         );
                     }}
                   >
@@ -1145,6 +1145,7 @@ export function ViewDesigner({
           }}
         />
       ) : null}
+      <WorkspaceNotification message={copyFeedback} onDismiss={() => setCopyFeedback(undefined)} />
     </section>
   );
 }

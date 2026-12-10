@@ -1,39 +1,38 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
-import { useI18n } from "../../i18n";
+import { useI18n, type MessageKey } from "../../i18n";
 import type { AutonomyLevel, OrchestratorMode } from "../../platform/agent-cli-driver";
 import { ActionIcon } from "../ActionIcon";
 
-const MODE_OPTIONS: ReadonlyArray<{
-  key: OrchestratorMode;
-  labelKey:
-    | "agentsWorkspace.orchestrator.modeAuto"
-    | "agentsWorkspace.orchestrator.modeOrchestrate"
-    | "agentsWorkspace.orchestrator.modeDirect";
-  descKey:
-    | "agentsWorkspace.orchestrator.modeAutoDesc"
-    | "agentsWorkspace.orchestrator.modeOrchestrateDesc"
-    | "agentsWorkspace.orchestrator.modeDirectDesc";
-}> = [
-  {
+const MODE_OPTIONS = {
+  auto: {
     key: "auto",
     labelKey: "agentsWorkspace.orchestrator.modeAuto",
+    summaryKey: "agentsWorkspace.orchestrator.modeAutoShort",
     descKey: "agentsWorkspace.orchestrator.modeAutoDesc",
   },
-  {
+  orchestrate: {
     key: "orchestrate",
     labelKey: "agentsWorkspace.orchestrator.modeOrchestrate",
+    summaryKey: "agentsWorkspace.orchestrator.modeOrchestrateShort",
     descKey: "agentsWorkspace.orchestrator.modeOrchestrateDesc",
   },
-  {
+  direct: {
     key: "direct",
     labelKey: "agentsWorkspace.orchestrator.modeDirect",
+    summaryKey: "agentsWorkspace.orchestrator.modeDirect",
     descKey: "agentsWorkspace.orchestrator.modeDirectDesc",
   },
-];
+} as const satisfies Record<OrchestratorMode, {
+  key: OrchestratorMode;
+  labelKey: MessageKey;
+  summaryKey: MessageKey;
+  descKey: MessageKey;
+}>;
 
 const AUTONOMY_STOPS: ReadonlyArray<{
   level: AutonomyLevel;
   index: number;
+  summaryKey: `agentsWorkspace.orchestrator.autonomy${AutonomyLevel}Short`;
   labelKey:
     | "agentsWorkspace.orchestrator.autonomyL1Label"
     | "agentsWorkspace.orchestrator.autonomyL2Label"
@@ -47,27 +46,33 @@ const AUTONOMY_STOPS: ReadonlyArray<{
     level: "L1",
     index: 0,
     labelKey: "agentsWorkspace.orchestrator.autonomyL1Label",
+    summaryKey: "agentsWorkspace.orchestrator.autonomyL1Short",
     descKey: "agentsWorkspace.orchestrator.autonomyL1Desc",
   },
   {
     level: "L2",
     index: 1,
     labelKey: "agentsWorkspace.orchestrator.autonomyL2Label",
+    summaryKey: "agentsWorkspace.orchestrator.autonomyL2Short",
     descKey: "agentsWorkspace.orchestrator.autonomyL2Desc",
   },
   {
     level: "L3",
     index: 2,
     labelKey: "agentsWorkspace.orchestrator.autonomyL3Label",
+    summaryKey: "agentsWorkspace.orchestrator.autonomyL3Short",
     descKey: "agentsWorkspace.orchestrator.autonomyL3Desc",
   },
 ];
 
-export function LeadModeBadge() {
+export function SingleAgentExecutionStatus({ engine }: { engine: string }) {
   const { t } = useI18n();
-  return <span className="agents-lead-mode-badge">
-    <ActionIcon name="git" />{t("agentsWorkspace.orchestrator.modeOrchestrate")}
-  </span>;
+  return (
+    <span className="agents-composer-direct-status"
+      title={t("agentsWorkspace.evidence.engineDirectReason", { engine })}>
+      {t(MODE_OPTIONS.direct.labelKey)}
+    </span>
+  );
 }
 
 export function AgentExecutionPopover({
@@ -93,7 +98,13 @@ export function AgentExecutionPopover({
   const activeStop = AUTONOMY_STOPS.find((s) => s.level === value) ?? AUTONOMY_STOPS[1];
   const lastStop = AUTONOMY_STOPS.length - 1;
   const direct = mode === "direct";
-  const title = t(direct ? "agentsWorkspace.orchestrator.modeDirect" : activeStop.labelKey);
+  const modeOption = MODE_OPTIONS[mode];
+  const modeLabel = t(modeOption.labelKey);
+  const title = direct ? modeLabel : t(activeStop.labelKey);
+  const summary = direct ? modeLabel : t("agentsWorkspace.orchestrator.executionSummary", {
+    policy: t(activeStop.summaryKey),
+    mode: t(modeOption.summaryKey),
+  });
 
   useLayoutEffect(() => {
     if (open) (trackRef.current ?? disclosureRef.current)?.focus({ preventScroll: true });
@@ -153,13 +164,13 @@ export function AgentExecutionPopover({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
-        aria-label={direct ? title : `${t("agentsWorkspace.orchestrator.autonomyLabel")}: ${title} (${activeStop.level})`}
+        title={direct ? undefined : t("agentsWorkspace.orchestrator.executionSummary", { policy: title, mode: modeLabel })}
         data-level={direct ? undefined : value}
         data-open={open ? "true" : "false"}
         onClick={() => setOpen((prev) => !prev)}
       >
         <ActionIcon name={direct ? "comment" : value === "L3" ? "bolt" : "shield"} />
-        <span>{title}</span>
+        <span>{summary}</span>
       </button>
 
       {open && (
@@ -227,7 +238,9 @@ export function AgentExecutionPopover({
                 />
               ))}
             </div>
-            <span className="agents-autonomy-thumb" aria-hidden="true" />
+            <span className="agents-autonomy-thumb-travel" aria-hidden="true">
+              <span className="agents-autonomy-thumb" />
+            </span>
           </div>}
 
           <details className="agents-execution-assignment">
@@ -236,7 +249,7 @@ export function AgentExecutionPopover({
               <ActionIcon name="chevronDown" />
             </summary>
             <div className="agents-execution-options" role="radiogroup" aria-labelledby={`${popoverId}-assignment`}>
-              {MODE_OPTIONS.map(option => {
+              {Object.values(MODE_OPTIONS).map(option => {
                 const id = `${popoverId}-${option.key}`;
                 return <label key={option.key} className="agents-execution-option">
                   <input type="radio" name={`${popoverId}-mode`} value={option.key} checked={option.key === mode}

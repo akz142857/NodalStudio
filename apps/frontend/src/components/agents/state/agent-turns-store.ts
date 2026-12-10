@@ -1,7 +1,7 @@
 import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import { createStore, useStore, type StoreApi } from "zustand";
-import type { AgentCliTurnEvent } from "../../../platform/agent-cli-driver";
-import type { AgentNativeTool } from "../../code-view/agents/agent-types";
+import type { AgentCliTurnEvent, CodexAppServerTurnEvent } from "../../../platform/agent-cli-driver";
+import type { AgentNativeTool, CodexNativeApproval, CodexNativeMessage } from "../../code-view/agents/agent-types";
 
 export const MAX_LIVE_THINKING_CHARS = 24_000;
 export const MAX_LIVE_TOOLS = 20;
@@ -26,6 +26,9 @@ export interface LiveTurnStream {
   lastSignal?: AgentCliTurnEvent["kind"];
   activities?: AgentToolActivity[];
   lastActivityId?: string;
+  nativeTurnId?: string;
+  nativeMessages?: CodexNativeMessage[];
+  nativeApprovals?: CodexNativeApproval[];
 }
 
 export function finishToolActivities(activities: AgentToolActivity[] | undefined): AgentToolActivity[] | undefined {
@@ -36,6 +39,7 @@ export interface AgentTurnsState {
   byRequestId: Record<string, LiveTurnStream>;
   startTurn: (initial: LiveTurnStream) => void;
   applyCliEvent: (ev: AgentCliTurnEvent) => boolean;
+  applyCodexEvent: (ev: CodexAppServerTurnEvent) => void;
   finishTurn: (requestId: string) => LiveTurnStream | null;
   clearAll: () => void;
 }
@@ -91,6 +95,7 @@ export function createAgentTurnsStore(): AgentTurnsStore {
               ...activity,
               label: ev.toolName,
               detail: activity.detail ?? previous.detail,
+              detailTruncated: activity.detail !== undefined ? activity.detailTruncated : previous.detailTruncated,
               exitCode: activity.exitCode ?? previous.exitCode,
             };
           }
@@ -102,6 +107,25 @@ export function createAgentTurnsStore(): AgentTurnsStore {
       }
       set((state) => ({ byRequestId: { ...state.byRequestId, [ev.requestId]: next } }));
       return true;
+    },
+    applyCodexEvent: (ev) => {
+      const current = get().byRequestId[ev.requestId];
+      if (!current || current.tool !== "codex") return;
+      const next = { ...current, lastEventAtMs: Date.now() };
+      if (ev.kind === "started") {
+        next.nativeTurnId = ev.turnId;
+      } else if (ev.kind === "message") {
+        const messages = new Map((current.nativeMessages ?? []).map(item => [item.id, item]));
+        messages.set(ev.item.id, ev.item);
+        next.nativeMessages = [...messages.values()].slice(-32);
+        next.text = next.nativeMessages.filter(item => item.phase === "final_answer" || item.phase === "partial_answer")
+          .map(item => item.text).join("\n\n");
+      } else {
+        const approvals = new Map((current.nativeApprovals ?? []).map(approval => [approval.id, approval]));
+        approvals.set(ev.approval.id, ev.approval);
+        next.nativeApprovals = [...approvals.values()];
+      }
+      set(state => ({ byRequestId: { ...state.byRequestId, [ev.requestId]: next } }));
     },
     finishTurn: (requestId) => {
       const current = get().byRequestId[requestId] ?? null;

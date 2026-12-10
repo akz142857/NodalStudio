@@ -10,6 +10,7 @@ import { useI18n } from "../i18n";
 import type { DatabaseSnapshot, ObjectKey, TableDefinition } from "../platform/types";
 import { ActionIcon } from "./ActionIcon";
 import { Segmented } from "./Segmented";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "./WorkspaceNotification";
 import { ObjectDependencies } from "./SchemaProgramDetails";
 import { SchemaIndexDetails } from "./SchemaIndexDetails";
 import { splitRoutineKeyName } from "./database/routine-sql";
@@ -39,9 +40,17 @@ export function ObjectDocument({ snapshot, object, onClose, onSelect, onSelectTa
   const { t } = useI18n();
   const [section, setSection] = useState<"definition" | "properties" | "dependencies">("definition");
   const [wrap, setWrap] = useState(true);
-  const [copyStatus, setCopyStatus] = useState("");
+  const [copyStatus, setCopyStatus] = useState<WorkspaceNotificationMessage>();
   const definition = resolveObjectDefinition(object);
   const kind = objectKind(object, t);
+  const copyDefinition = async () => {
+    try {
+      await navigator.clipboard.writeText(definition ?? "");
+      setCopyStatus({ text: t("document.copied"), tone: "success" });
+    } catch {
+      setCopyStatus({ text: t("document.copyFailed"), tone: "error" });
+    }
+  };
   return <section className="ds-surface object-document" aria-label={t("document.label")}>
     <header className="object-document-header">
       <button type="button" onClick={onClose}>← {backLabel ?? t("document.diagram")}</button>
@@ -50,14 +59,14 @@ export function ObjectDocument({ snapshot, object, onClose, onSelect, onSelectTa
     </header>
     <div className="object-document-toolbar">
       <Segmented label={t("document.sections")} value={section} onChange={setSection} options={[{ value: "definition", label: t("document.definition") }, { value: "properties", label: t("document.properties") }, { value: "dependencies", label: t("objects.dependencies") }]} />
-      {section === "definition" ? <div className="object-document-actions"><button type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{t("document.wrap")}</button><button type="button" disabled={!definition} onClick={() => { void Promise.resolve().then(() => navigator.clipboard.writeText(definition ?? "")).then(() => setCopyStatus(t("document.copied")), () => setCopyStatus(t("document.copyFailed"))); }}>{t("document.copy")}</button></div> : null}
+      {section === "definition" ? <div className="object-document-actions"><button type="button" aria-pressed={wrap} onClick={() => setWrap(!wrap)}>{t("document.wrap")}</button><button type="button" disabled={!definition} onClick={() => void copyDefinition()}>{t("document.copy")}</button></div> : null}
     </div>
-    {copyStatus ? <p className="object-document-status" role="status">{copyStatus}</p> : null}
     {section === "definition" ? definition ? <DefinitionReader value={definition} wrap={wrap} dialect={snapshot.database.databaseType} /> : <EmptyState compact title={t("objects.unavailable")} icon={<ActionIcon name="document" />} /> : <div className="object-document-content">
       {section === "dependencies" ? <ObjectDependencies snapshot={snapshot} objectKey={object.key} onSelect={onSelect} onSelectTable={onSelectTable} /> : <>
         <ObjectDocumentProperties object={object} />
       </>}
     </div>}
+    <WorkspaceNotification message={copyStatus} onDismiss={() => setCopyStatus(undefined)} />
   </section>;
 }
 

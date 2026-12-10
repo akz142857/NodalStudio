@@ -4,6 +4,7 @@
 .obj-designer {
   container-type: inline-size;
   container-name: obj-designer;
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -501,13 +502,6 @@
   border-color: color-mix(in srgb, var(--ds-accent) 42%, transparent);
   background: var(--ds-accent-soft);
   color: var(--ds-accent);
-}
-
-.obj-editor-toolbar-feedback {
-  font-size: var(--ds-text-caption);
-  color: var(--ds-positive);
-  font-weight: var(--ds-weight-medium);
-  white-space: nowrap;
 }
 
 .obj-editor-host {

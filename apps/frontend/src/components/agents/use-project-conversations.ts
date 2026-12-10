@@ -6,6 +6,7 @@ import {
   migrateLocalAgentRuns, readLocalSessionCursor, saveLocalSessionCursor, type LocalAgentSession, type LocalSessionEngine,
 } from "../../platform/local-agent-sessions";
 import type { AgentRunRecord } from "../code-view/agents/agent-types";
+import { withNativePromptDigests } from "./conversation-timeline";
 import { discoverCodexSessions, readCodexSessionPage } from "./native-codex-reader";
 import {
   discoverExternalAgentSessions, readExternalAgentSessionPage, type NativeHistoryEngine,
@@ -130,13 +131,14 @@ export function useConversationHistory(root: string, session: LocalAgentSession 
     enabled: readable,
     queryFn: async ({ pageParam }) => {
       const page = session!.engine === "codex"
-        ? await readCodexSessionPage(root, session!.providerSessionId!, session!.profile, pageParam)
+        ? await readCodexSessionPage(root, session!.providerSessionId!, session!.profile, pageParam,
+          import.meta.env.DEV && session!.source === "nodal")
         : await readExternalAgentSessionPage(root, session!.localSessionId, pageParam);
       if (pageParam) {
         await saveLocalSessionCursor(root, session!.localSessionId, pageParam, session!.profile);
         client.setQueryData(bookmarkKey, pageParam);
       }
-      return page;
+      return withNativePromptDigests(page);
     },
     getNextPageParam: page => page.nextCursor ?? undefined,
     retry: false, refetchOnWindowFocus: false, staleTime: 15_000,

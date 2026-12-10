@@ -19,7 +19,6 @@ import {
   type ActiveDelegationEntry,
   type MissionReaderTarget,
   type OrchestratorVerdictEntry,
-  type PendingHumanDecision,
 } from "./agent-orchestration";
 import { AgentAvatar, resolveAgentIdentity } from "./avatar";
 import type { AgentTableRef } from "./renderer";
@@ -157,8 +156,7 @@ export interface AgentRightInspectorProps {
   toolLabels: Record<AgentNativeTool, string>;
   activePlan: OrchestratorPlan | null;
   delegations: readonly ActiveDelegationEntry[];
-  pendingPlanApproval: PendingHumanDecision | null;
-  humanQuestions: readonly PendingHumanDecision[];
+  pendingDecisionCount: number;
   activeVerdict: OrchestratorVerdictEntry | null;
   onOpenMissionReader?: (target: MissionReaderTarget) => void;
   onJumpToSession?: (roleId: string) => void;
@@ -223,8 +221,7 @@ export function AgentRightInspector({
   toolLabels,
   activePlan,
   delegations,
-  pendingPlanApproval,
-  humanQuestions,
+  pendingDecisionCount,
   activeVerdict,
   onOpenMissionReader,
   onJumpToSession,
@@ -300,7 +297,6 @@ export function AgentRightInspector({
     + artifacts.commands.length
     + artifacts.tasks.length;
   const runningDelegationsCount = delegations.filter((d) => d.status === "running").length;
-  const openQuestions = humanQuestions.filter((q) => !q.resolved);
   const completedPlanSteps = activePlan
     ? activePlan.steps.filter((s) => s.state === "completed").length
     : 0;
@@ -308,9 +304,7 @@ export function AgentRightInspector({
     && delegations.length === 0
     && changedFiles.length === 0
     && totalArtifactsCount === 0;
-  const missionAttentionCount = (pendingPlanApproval && !pendingPlanApproval.resolved ? 1 : 0)
-    + openQuestions.length
-    + runningDelegationsCount;
+  const missionAttentionCount = pendingDecisionCount + runningDelegationsCount;
   const openChangesInCode = onOpenSessionChanges ?? onOpenCodeMode;
   const changesCodeLabel = t(onOpenSessionChanges ? "agentsWorkspace.sessions.code" : "agentsWorkspace.inspectorReviewInCode");
   const codeChangesButton = openChangesInCode && (
@@ -566,21 +560,6 @@ export function AgentRightInspector({
                           </span>
                         </button>
 
-                        {((pendingPlanApproval && !pendingPlanApproval.resolved) || openQuestions.length > 0) && (
-                          <div className="agents-mission-card-inset">
-                            <button
-                              type="button"
-                              className="agents-mission-attention-pill"
-                              onClick={() => onOpenMissionReader?.({ kind: "plan" })}
-                            >
-                              <span className="agents-orch-inline-dot" data-tone="warn" />
-                              <span>{t("agentsWorkspace.orchestrator.approveInChatHint")}</span>
-                              <span className="agents-mission-row-chevron" aria-hidden="true">
-                                <ActionIcon name="chevronRight" />
-                              </span>
-                            </button>
-                          </div>
-                        )}
                       </div>
 
                       {activeVerdict && (

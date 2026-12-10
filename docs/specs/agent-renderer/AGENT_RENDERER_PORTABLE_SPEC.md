@@ -12,7 +12,7 @@
 | :--- | ---: |
 | `packages/agent-renderer/src/block-parser.ts` | 695 |
 | `packages/agent-renderer/src/mermaid-parser.ts` | 1303 |
-| `packages/agent-renderer/src/message-blocks.ts` | 129 |
+| `packages/agent-renderer/src/message-blocks.ts` | 130 |
 | `packages/agent-renderer/src/shell-utils.ts` | 107 |
 | `packages/agent-renderer/src/host-adapter.tsx` | 334 |
 | `packages/agent-renderer/src/ModalSurface.tsx` | 87 |
@@ -479,6 +479,7 @@ export interface AgentToolActivity {
   category: string;
   phase: "running" | "completed" | "failed" | "unknown";
   detail?: string;
+  detailTruncated?: boolean;
   exitCode?: number;
 }
 

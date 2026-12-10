@@ -15,6 +15,7 @@ import type {
   TableDefinition,
 } from "../../platform/types";
 import type { SchemaDdlTarget } from "../../platform/schema-ddl";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { ActionIcon } from "../ActionIcon";
 import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { DefinitionReader } from "../ObjectDocument";
@@ -350,7 +351,7 @@ export function MySqlEventDesigner({
   const [activeTab, setActiveTab] = useState<DesignerTab>("definition");
   const [wrap, setWrap] = useState(true);
   const [schedulerState, setSchedulerState] = useState<{ key: string; status: string } | undefined>();
-  const [copyFeedback, setCopyFeedback] = useState<string>("");
+  const [copyFeedback, setCopyFeedback] = useState<WorkspaceNotificationMessage>();
   const [pendingAction, setPendingAction] = useState<MySqlEventAction | undefined>();
   const [executing, setExecuting] = useState(false);
   const [modalError, setModalError] = useState<string | undefined>();
@@ -1201,15 +1202,14 @@ export function MySqlEventDesigner({
               compact
               trailingActions={
                 <>
-                  {copyFeedback ? <span className="obj-editor-toolbar-feedback" role="status">{copyFeedback}</span> : null}
                   <button
                     type="button"
                     onClick={() => {
                       void Promise.resolve()
                         .then(() => navigator.clipboard.writeText(previewSql))
                         .then(
-                          () => setCopyFeedback(t("mysqlEvent.copiedDdl")),
-                          () => setCopyFeedback(t("mysqlEvent.copyDdlFailed")),
+                          () => setCopyFeedback({ text: t("mysqlEvent.copiedDdl"), tone: "success" }),
+                          () => setCopyFeedback({ text: t("mysqlEvent.copyDdlFailed"), tone: "error" }),
                         );
                     }}
                   >
@@ -1258,6 +1258,7 @@ export function MySqlEventDesigner({
           }}
         />
       ) : null}
+      <WorkspaceNotification message={copyFeedback} onDismiss={() => setCopyFeedback(undefined)} />
     </section>
   );
 }

@@ -4,6 +4,7 @@ export interface AgentToolActivity {
   category: string;
   phase: "running" | "completed" | "failed" | "unknown";
   detail?: string;
+  detailTruncated?: boolean;
   exitCode?: number;
 }
 

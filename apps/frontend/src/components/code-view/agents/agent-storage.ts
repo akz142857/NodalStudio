@@ -448,6 +448,7 @@ export async function listAgentRuns(repoKey: string): Promise<AgentRunRecord[]> 
 
 export const MAX_PERSISTED_THINKING_CHARS = 24_000;
 const MAX_PERSISTED_TOOLS = 20;
+const MAX_PERSISTED_TOOL_DETAIL_CHARS = 4_096;
 
 function sanitizeRunForPersistence(run: AgentRunRecord): AgentRunRecord {
   let thinkingText = run.thinkingText;
@@ -468,7 +469,10 @@ function sanitizeRunForPersistence(run: AgentRunRecord): AgentRunRecord {
     ? run.toolActivities.slice(-MAX_PERSISTED_TOOLS).map((activity) => ({
       ...activity,
       label: activity.label.slice(0, 240),
-      ...(activity.detail !== undefined ? { detail: activity.detail.slice(0, 512) } : {}),
+      ...(activity.detail && activity.detail.length > MAX_PERSISTED_TOOL_DETAIL_CHARS ? {
+        detail: activity.detail.slice(0, MAX_PERSISTED_TOOL_DETAIL_CHARS),
+        detailTruncated: true,
+      } : {}),
     }))
     : undefined;
   return {

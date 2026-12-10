@@ -169,6 +169,8 @@ pub(crate) struct OrchestratorTurnConfig {
     pub repo_key: String,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub lead_run_id: Option<String>,
     pub lead_session_id: String,
     pub lead_role_id: String,
     pub lead_label: String,
@@ -256,6 +258,10 @@ pub(crate) struct OrchestratorPlan {
     pub repo_key: String,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflight_issues: Vec<PlanPreflightIssue>,
     #[serde(default)]
     pub worktree_path: String,
     #[serde(default)]
@@ -277,6 +283,8 @@ pub(crate) struct OrchestratorPlan {
     pub steps: Vec<OrchestratorPlanStep>,
     #[serde(default)]
     pub last_write_tool: Option<AgentNativeToolKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_writer_role_ids: Vec<String>,
     #[serde(default)]
     pub last_write_fingerprint: Option<String>,
     #[serde(default)]
@@ -289,6 +297,24 @@ pub(crate) struct OrchestratorPlan {
     pub updated_at: String,
     #[serde(skip)]
     pub active_context_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlanPreflightIssue {
+    step_id: Option<String>,
+    reason: PlanPreflightReason,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanPreflightReason {
+    LeadAssignee,
+    EngineUnavailable,
+    ReadOnlyUnsupported,
+    AssigneeReadOnly,
+    NoIndependentVerifier,
+    NoIndependentVerificationStep,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,6 +414,8 @@ struct AgentOrchestratorEvent {
     repo_key: String,
     worktree_path: String,
     lead_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead_run_id: Option<String>,
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<OrchestratorPlan>,
@@ -409,6 +437,8 @@ struct AgentOrchestratorEvent {
     request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_version: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -451,6 +481,8 @@ struct AgentOrchestratorEvent {
     verified_criteria: Option<Vec<VerifiedCriterion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     objective_checks_passed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_failures: Option<Vec<String>>,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -467,6 +499,7 @@ struct PendingDecisionEntry {
     worktree_path: String,
     lead_session_id: String,
     plan_id: Option<String>,
+    plan_version: Option<u64>,
     step_id: Option<String>,
     sender: oneshot::Sender<OrchestratorDecisionPayload>,
 }
@@ -776,14 +809,16 @@ async fn ensure_plan_loaded_from_store(
     let contexts = state.contexts.read().await;
     let changed = normalize_persisted_plan(&mut parsed, &contexts);
     drop(contexts);
+    {
+        let mut plans = state.plans.write().await;
+        if let Some(current) = plans.get(plan_id) {
+            return Some(current.clone());
+        }
+        plans.insert(parsed.id.clone(), parsed.clone());
+    }
     if changed {
         persist_plan(state, &parsed).await;
     }
-    state
-        .plans
-        .write()
-        .await
-        .insert(parsed.id.clone(), parsed.clone());
     Some(parsed)
 }
 
@@ -798,6 +833,7 @@ struct SpecialistCancelDropGuard {
     delegation_id: String,
     request_id: String,
     plan_id: Option<String>,
+    plan_version: Option<u64>,
     step_id: Option<String>,
     target_role_id: String,
     target_role_label: String,
@@ -832,6 +868,7 @@ impl Drop for SpecialistCancelDropGuard {
         let delegation_id = self.delegation_id.clone();
         let request_id = self.request_id.clone();
         let plan_id = self.plan_id.clone();
+        let plan_version = self.plan_version;
         let step_id = self.step_id.clone();
         let target_role_id = self.target_role_id.clone();
         let target_role_label = self.target_role_label.clone();
@@ -852,7 +889,9 @@ impl Drop for SpecialistCancelDropGuard {
                 let mut updated_plan = None;
                 if let Some(ref pid) = plan_id {
                     let mut plans = inner.plans.write().await;
-                    if let Some(plan) = plans.get_mut(pid) {
+                    if let Some(plan) = plans.get_mut(pid)
+                        && plan_version == Some(plan.version)
+                    {
                         let mut changed = false;
                         if let Some(ref sid) = step_id
                             && let Some(step) = plan.steps.iter_mut().find(|s| &s.id == sid)
@@ -884,6 +923,7 @@ impl Drop for SpecialistCancelDropGuard {
                 ev.delegation_id = Some(delegation_id);
                 ev.request_id = Some(request_id);
                 ev.plan_id = plan_id;
+                ev.plan_version = plan_version;
                 ev.step_id = step_id;
                 ev.target_role_id = Some(target_role_id);
                 ev.target_role_label = Some(target_role_label);
@@ -948,8 +988,10 @@ async fn cleanup_context_async(
     {
         let mut plans = inner.plans.write().await;
         for plan in plans.values_mut() {
-            let belongs_to_context = plan.active_context_id.as_deref() == Some(context_id.as_str())
-                || affected_plan_ids.contains(&plan.id);
+            let belongs_to_context = plan.active_context_id.as_deref().map_or_else(
+                || affected_plan_ids.contains(&plan.id),
+                |active| active == context_id.as_str(),
+            );
             if !belongs_to_context {
                 continue;
             }
@@ -1102,9 +1144,10 @@ impl Drop for PendingDecisionDropGuard {
             .lock()
             .ok()
             .and_then(|mut guard| guard.remove(&self.decision_id));
-        if removed.is_none() {
+        let Some(removed) = removed else {
             return;
-        }
+        };
+        let plan_version = removed.plan_version;
         let inner = self.inner.clone();
         let decision_id = self.decision_id.clone();
         let context_id = self.context_id.clone();
@@ -1124,7 +1167,9 @@ impl Drop for PendingDecisionDropGuard {
                 let mut updated_plan = None;
                 if let Some(ref pid) = plan_id {
                     let mut plans = inner.plans.write().await;
-                    if let Some(plan) = plans.get_mut(pid) {
+                    if let Some(plan) = plans.get_mut(pid)
+                        && plan_version.is_none_or(|version| version == plan.version)
+                    {
                         let mut changed = false;
                         if plan.status == "awaiting_approval" {
                             plan.status = "interrupted".to_string();
@@ -1159,6 +1204,7 @@ impl Drop for PendingDecisionDropGuard {
                 );
                 ev.decision_id = Some(decision_id);
                 ev.plan_id = plan_id;
+                ev.plan_version = plan_version;
                 ev.step_id = step_id;
                 ev.approved = Some(false);
                 ev.answer = Some("Request cancelled before decision was resolved.".to_string());
@@ -1439,6 +1485,7 @@ impl AgentOrchestratorState {
             );
             ev.decision_id = Some(decision_id);
             ev.plan_id = entry.plan_id;
+            ev.plan_version = entry.plan_version;
             ev.step_id = entry.step_id;
             ev.approved = Some(false);
             ev.answer = Some("Decision expired because the agent request ended.".to_string());
@@ -2445,6 +2492,7 @@ fn make_event_from_meta(
         repo_key,
         worktree_path,
         lead_session_id,
+        lead_run_id: None,
         kind: kind.to_string(),
         plan: None,
         decision_id: None,
@@ -2456,6 +2504,7 @@ fn make_event_from_meta(
         delegation_id: None,
         request_id: None,
         plan_id: None,
+        plan_version: None,
         step_id: None,
         target_role_id: None,
         target_role_label: None,
@@ -2477,6 +2526,7 @@ fn make_event_from_meta(
         summary: None,
         verified_criteria: None,
         objective_checks_passed: None,
+        gate_failures: None,
     }
 }
 
@@ -2490,6 +2540,7 @@ fn base_event(ctx: &OrchestratorContext, kind: &str) -> AgentOrchestratorEvent {
         kind,
     );
     event.task_id.clone_from(&ctx.config.task_id);
+    event.lead_run_id.clone_from(&ctx.config.lead_run_id);
     event
 }
 
@@ -2785,6 +2836,28 @@ fn validate_plan_dag(steps: &[OrchestratorPlanStep]) -> Result<(), String> {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn is_independent_verifier(
+    role_id: &str,
+    steps: &[OrchestratorPlanStep],
+    writers: &[String],
+) -> bool {
+    !writers.iter().any(|writer| writer == role_id)
+        && !steps
+            .iter()
+            .any(|step| step.mode == StepExecutionMode::Write && step.assignee_role_id == role_id)
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn invalidate_checks_after_write(steps: &mut [OrchestratorPlanStep]) {
+    for step in steps {
+        if step.mode != StepExecutionMode::Write && step.state == "completed" {
+            step.stale = true;
+            step.consecutive_failures = 0;
+        }
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 #[allow(clippy::too_many_lines)]
 async fn handle_tool_plan_upsert(
     state: &McpInner,
@@ -2863,6 +2936,7 @@ async fn handle_tool_plan_upsert(
 
     let mut seen_step_ids = std::collections::HashSet::with_capacity(raw_steps.len());
     let mut steps = Vec::with_capacity(raw_steps.len());
+    let mut preflight_issues = Vec::new();
     for (idx, raw) in raw_steps.iter().enumerate() {
         let step_id = raw
             .get("id")
@@ -2898,6 +2972,28 @@ async fn handle_tool_plan_upsert(
                 .unwrap_or_else(|| json!("read_only")),
         )
         .map_err(|_| format!("Invalid step mode for step {step_id}"))?;
+        let issue = if member.is_lead || member.id == ctx.config.lead_role_id {
+            Some(PlanPreflightReason::LeadAssignee)
+        } else if !member.tool_installed || member.native_tool.is_none() {
+            Some(PlanPreflightReason::EngineUnavailable)
+        } else if mode == StepExecutionMode::Write
+            && member.default_read_only
+            && !member.can_edit_workspace
+        {
+            Some(PlanPreflightReason::AssigneeReadOnly)
+        } else if mode != StepExecutionMode::Write
+            && !member.native_tool.is_some_and(supports_enforced_read_only)
+        {
+            Some(PlanPreflightReason::ReadOnlyUnsupported)
+        } else {
+            None
+        };
+        if let Some(reason) = issue {
+            preflight_issues.push(PlanPreflightIssue {
+                step_id: Some(step_id.clone()),
+                reason,
+            });
+        }
         let depends_on: Vec<String> = raw
             .get("dependsOn")
             .and_then(Value::as_array)
@@ -2990,6 +3086,59 @@ async fn handle_tool_plan_upsert(
     });
     let prev_human_approved = prev.as_ref().is_some_and(|p| p.approved_by_human);
     let has_write_step = steps.iter().any(|s| s.mode == StepExecutionMode::Write);
+    let mut writers = prev
+        .as_ref()
+        .map_or_else(Vec::new, |plan| plan.workspace_writer_role_ids.clone());
+    if let Some(previous) = &prev {
+        // Older persisted plans recorded completed write steps but did not store their authors separately.
+        for step in &previous.steps {
+            if step.mode == StepExecutionMode::Write
+                && step.state == "completed"
+                && !writers.contains(&step.assignee_role_id)
+            {
+                writers.push(step.assignee_role_id.clone());
+            }
+        }
+    }
+    if has_write_step
+        || !writers.is_empty()
+        || prev
+            .as_ref()
+            .is_some_and(|plan| plan.last_write_tool.is_some())
+    {
+        let eligible = |member: &OrchestratorRosterMember| {
+            !member.is_lead
+                && member.id != ctx.config.lead_role_id
+                && member.tool_installed
+                && member.native_tool.is_some_and(supports_enforced_read_only)
+                && is_independent_verifier(&member.id, &steps, &writers)
+        };
+        let reason = if !ctx.config.roster.iter().any(eligible) {
+            Some(PlanPreflightReason::NoIndependentVerifier)
+        } else if steps
+            .iter()
+            .any(|step| step.mode != StepExecutionMode::Write)
+            && !steps.iter().any(|step| {
+                step.mode != StepExecutionMode::Write
+                    && ctx
+                        .config
+                        .roster
+                        .iter()
+                        .any(|member| member.id == step.assignee_role_id && eligible(member))
+            })
+        {
+            Some(PlanPreflightReason::NoIndependentVerificationStep)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            preflight_issues.push(PlanPreflightIssue {
+                step_id: None,
+                reason,
+            });
+        }
+    }
+    let blocked = !preflight_issues.is_empty();
     if unchanged_since_approval
         && has_write_step
         && matches!(
@@ -3016,9 +3165,9 @@ async fn handle_tool_plan_upsert(
     let next_version = prev.as_ref().map_or(1, |p| p.version.saturating_add(1));
 
     let auto_approved_by_human =
-        !needs_human_approval && prev_human_approved && unchanged_since_approval;
+        !blocked && !needs_human_approval && prev_human_approved && unchanged_since_approval;
     let (head_commit_at_approval, diff_fingerprint_at_approval) =
-        if needs_human_approval || unchanged_since_approval {
+        if blocked || needs_human_approval || unchanged_since_approval {
             (
                 prev.as_ref()
                     .and_then(|p| p.head_commit_at_approval.clone()),
@@ -3033,16 +3182,22 @@ async fn handle_tool_plan_upsert(
     let mut plan = OrchestratorPlan {
         id: plan_id.clone(),
         task_id: ctx.config.task_id.clone(),
+        lead_run_id: ctx
+            .config
+            .lead_run_id
+            .clone()
+            .or_else(|| prev.as_ref().and_then(|plan| plan.lead_run_id.clone())),
+        preflight_issues,
         repo_key: ctx.config.repo_key.clone(),
         worktree_path: ctx.worktree_path.clone(),
         version: next_version,
-        approved_version: if needs_human_approval {
+        approved_version: if blocked || needs_human_approval {
             None
         } else {
             Some(next_version)
         },
         approved_by_human: auto_approved_by_human,
-        approved_snapshot: if needs_human_approval {
+        approved_snapshot: if blocked || needs_human_approval {
             None
         } else {
             Some(candidate_snapshot.clone())
@@ -3052,14 +3207,17 @@ async fn handle_tool_plan_upsert(
         acceptance_criteria,
         constraints,
         autonomy_level: ctx.config.autonomy_level,
-        approved: !needs_human_approval,
-        status: if needs_human_approval {
+        approved: !blocked && !needs_human_approval,
+        status: if blocked {
+            "blocked".to_string()
+        } else if needs_human_approval {
             "awaiting_approval".to_string()
         } else {
             "in_progress".to_string()
         },
         steps,
         last_write_tool: prev.as_ref().and_then(|p| p.last_write_tool),
+        workspace_writer_role_ids: writers,
         last_write_fingerprint: prev.as_ref().and_then(|p| p.last_write_fingerprint.clone()),
         head_commit_at_approval,
         diff_fingerprint_at_approval,
@@ -3071,12 +3229,77 @@ async fn handle_tool_plan_upsert(
         active_context_id: Some(ctx.context_id.clone()),
     };
 
-    state
-        .plans
-        .write()
-        .await
-        .insert(plan_id.clone(), plan.clone());
+    let approval = {
+        let mut plans = state.plans.write().await;
+        let current = plans.get(&plan_id);
+        if current.map(|plan| (plan.version, &plan.updated_at))
+            != prev.as_ref().map(|plan| (plan.version, &plan.updated_at))
+        {
+            return Err(format!(
+                "Plan '{plan_id}' changed while this revision was prepared; reload it before retrying."
+            ));
+        }
+        if current.is_some_and(|plan| plan.steps.iter().any(|step| step.state == "running")) {
+            return Err(format!(
+                "Plan '{plan_id}' has a running specialist step. Revise the plan after that step exits."
+            ));
+        }
+        let mut pending = state
+            .pending_decisions
+            .lock()
+            .map_err(|_| "internal::Failed to lock orchestrator decisions.".to_string())?;
+        pending.retain(|_, entry| {
+            entry.plan_id.as_deref() != Some(plan_id.as_str()) || entry.plan_version.is_none()
+        });
+        let approval = (!blocked && needs_human_approval).then(|| {
+            let decision_id = format!("dec_{}", Uuid::new_v4().simple());
+            let (tx, rx) = oneshot::channel::<OrchestratorDecisionPayload>();
+            pending.insert(
+                decision_id.clone(),
+                PendingDecisionEntry {
+                    context_id: ctx.context_id.clone(),
+                    repo_key: ctx.config.repo_key.clone(),
+                    worktree_path: ctx.worktree_path.clone(),
+                    lead_session_id: ctx.config.lead_session_id.clone(),
+                    plan_id: Some(plan_id.clone()),
+                    plan_version: Some(plan.version),
+                    step_id: None,
+                    sender: tx,
+                },
+            );
+            (decision_id, rx)
+        });
+        plans.insert(plan_id.clone(), plan.clone());
+        approval
+    };
+    let mut drop_guard = approval
+        .as_ref()
+        .map(|(decision_id, _)| PendingDecisionDropGuard {
+            inner: state.clone(),
+            decision_id: decision_id.clone(),
+            context_id: ctx.context_id.clone(),
+            repo_key: ctx.config.repo_key.clone(),
+            worktree_path: ctx.worktree_path.clone(),
+            lead_session_id: ctx.config.lead_session_id.clone(),
+            plan_id: Some(plan_id.clone()),
+            step_id: None,
+            armed: true,
+        });
     persist_plan(state, &plan).await;
+
+    if blocked {
+        let mut ev = base_event(ctx, "plan_updated");
+        ev.plan = Some(plan.clone());
+        emit_orchestrator_event(state, ev).await;
+        return Ok(json!({
+            "planId": plan.id,
+            "version": plan.version,
+            "approved": false,
+            "status": "blocked",
+            "preflightIssues": plan.preflight_issues,
+            "plan": plan,
+        }));
+    }
 
     if !needs_human_approval {
         let mut ev = base_event(ctx, "plan_updated");
@@ -3094,45 +3317,19 @@ async fn handle_tool_plan_upsert(
     }
 
     // Pause and ask human to approve plan card (L1 or L2 with write steps).
-    let decision_id = format!("dec_{}", Uuid::new_v4().simple());
-    let (tx, rx) = oneshot::channel::<OrchestratorDecisionPayload>();
-    {
-        let mut guard = state
-            .pending_decisions
-            .lock()
-            .map_err(|_| "internal::Failed to lock orchestrator decisions.".to_string())?;
-        guard.insert(
-            decision_id.clone(),
-            PendingDecisionEntry {
-                context_id: ctx.context_id.clone(),
-                repo_key: ctx.config.repo_key.clone(),
-                worktree_path: ctx.worktree_path.clone(),
-                lead_session_id: ctx.config.lead_session_id.clone(),
-                plan_id: Some(plan_id.clone()),
-                step_id: None,
-                sender: tx,
-            },
-        );
-    }
-    let mut drop_guard = PendingDecisionDropGuard {
-        inner: state.clone(),
-        decision_id: decision_id.clone(),
-        context_id: ctx.context_id.clone(),
-        repo_key: ctx.config.repo_key.clone(),
-        worktree_path: ctx.worktree_path.clone(),
-        lead_session_id: ctx.config.lead_session_id.clone(),
-        plan_id: Some(plan_id.clone()),
-        step_id: None,
-        armed: true,
-    };
+    let (decision_id, rx) =
+        approval.ok_or_else(|| "internal::Plan approval was not created.".to_string())?;
 
     let mut ev = base_event(ctx, "plan_updated");
     ev.plan = Some(plan.clone());
+    ev.plan_version = Some(plan.version);
     ev.decision_id = Some(decision_id.clone());
     emit_orchestrator_event(state, ev).await;
 
     let rx_result = rx.await;
-    drop_guard.disarm();
+    if let Some(guard) = &mut drop_guard {
+        guard.disarm();
+    }
     let (decision, was_interrupted) = match rx_result {
         Ok(payload) => {
             let interrupted = payload.interrupted;
@@ -3181,15 +3378,13 @@ async fn handle_tool_plan_upsert(
     plan.updated_at = Utc::now().to_rfc3339();
     let should_persist = {
         let mut plans = state.plans.write().await;
-        let superseded = plans
-            .get(&plan_id)
-            .is_some_and(|existing| existing.version > plan.version);
-        if superseded {
-            false
-        } else {
+        let is_current = plans.get(&plan_id).is_some_and(|existing| {
+            existing.version == plan.version && existing.status == "awaiting_approval"
+        });
+        if is_current {
             plans.insert(plan_id.clone(), plan.clone());
-            true
         }
+        is_current
     };
     if should_persist {
         persist_plan(state, &plan).await;
@@ -3200,11 +3395,25 @@ async fn handle_tool_plan_upsert(
     if !was_interrupted || context_still_active {
         let mut resolved = base_event(ctx, "decision_resolved");
         resolved.decision_id = Some(decision_id);
-        resolved.plan_id = Some(plan_id);
-        resolved.approved = Some(decision.approved);
-        resolved.answer = decision.answer.clone();
-        resolved.plan = Some(plan.clone());
+        resolved.plan_id = Some(plan_id.clone());
+        resolved.plan_version = Some(plan.version);
+        resolved.approved = Some(should_persist && decision.approved);
+        if should_persist {
+            resolved.answer = decision.answer.clone();
+            resolved.plan = Some(plan.clone());
+        } else {
+            resolved.answer = Some("Plan approval was superseded.".to_string());
+        }
         emit_orchestrator_event(state, resolved).await;
+    }
+
+    if !should_persist {
+        return Ok(json!({
+            "planId": plan_id,
+            "version": plan.version,
+            "approved": false,
+            "status": "superseded",
+        }));
     }
 
     Ok(json!({
@@ -3599,9 +3808,9 @@ async fn handle_tool_step_dispatch(
     }
 
     // Enforce plan approval & snapshot binding BEFORE asking L1 approval or mutating step state.
-    let compare_engine = {
+    let (compare_engine, dispatch_plan_version) = {
         let plans = state.plans.read().await;
-        validate_step_dispatch_against_plan(
+        let compare_engine = validate_step_dispatch_against_plan(
             &plans,
             ctx,
             plan_id.as_deref(),
@@ -3609,7 +3818,12 @@ async fn handle_tool_step_dispatch(
             mode,
             member,
             target_tool,
-        )?
+        )?;
+        let version = plan_id
+            .as_ref()
+            .and_then(|id| plans.get(id))
+            .map(|plan| plan.version);
+        (compare_engine, version)
     };
 
     // Under L1 (Step-by-Step), pause and ask the human to approve EVERY individual dispatch before launching a specialist.
@@ -3617,6 +3831,17 @@ async fn handle_tool_step_dispatch(
         let decision_id = format!("step_dec_{}", Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel::<OrchestratorDecisionPayload>();
         {
+            let plans = state.plans.read().await;
+            if plan_id
+                .as_ref()
+                .and_then(|id| plans.get(id))
+                .map(|plan| plan.version)
+                != dispatch_plan_version
+            {
+                return Err(
+                    "The plan changed before step approval; use the current revision.".to_string(),
+                );
+            }
             let mut guard = state
                 .pending_decisions
                 .lock()
@@ -3629,6 +3854,7 @@ async fn handle_tool_step_dispatch(
                     worktree_path: ctx.worktree_path.clone(),
                     lead_session_id: ctx.config.lead_session_id.clone(),
                     plan_id: plan_id.clone(),
+                    plan_version: dispatch_plan_version,
                     step_id: step_id.clone(),
                     sender: tx,
                 },
@@ -3648,6 +3874,7 @@ async fn handle_tool_step_dispatch(
         let mut ask_ev = base_event(ctx, "human_question");
         ask_ev.decision_id = Some(decision_id.clone());
         ask_ev.plan_id = plan_id.clone();
+        ask_ev.plan_version = dispatch_plan_version;
         ask_ev.step_id = step_id.clone();
         ask_ev.question = Some(format!(
             "Approve dispatch to {} ({:?}, {:?}): {}",
@@ -3683,6 +3910,7 @@ async fn handle_tool_step_dispatch(
         let mut resolved = base_event(ctx, "decision_resolved");
         resolved.decision_id = Some(decision_id);
         resolved.plan_id = plan_id.clone();
+        resolved.plan_version = dispatch_plan_version;
         resolved.step_id = step_id.clone();
         resolved.approved = Some(user_approved);
         resolved.answer = decision.answer.clone();
@@ -3692,6 +3920,7 @@ async fn handle_tool_step_dispatch(
             if let Some(ref pid) = plan_id
                 && let Some(ref sid) = step_id
                 && let Some(plan) = state.plans.write().await.get_mut(pid)
+                && dispatch_plan_version == Some(plan.version)
                 && let Some(step) = plan.steps.iter_mut().find(|s| &s.id == sid)
             {
                 step.state = "blocked".to_string();
@@ -3781,6 +4010,11 @@ async fn handle_tool_step_dispatch(
     // Re-validate plan approval and transition step to "running" / increment attempt AFTER L1 approval.
     let (compare_engine, running_plan_to_persist) = if let Some(ref pid) = plan_id {
         let mut plans = state.plans.write().await;
+        if plans.get(pid).map(|plan| plan.version) != dispatch_plan_version {
+            return Err(format!(
+                "Plan '{pid}' changed before dispatch. Use the current revision."
+            ));
+        }
         let cmp = validate_step_dispatch_against_plan(
             &plans,
             ctx,
@@ -3830,6 +4064,7 @@ async fn handle_tool_step_dispatch(
     start_ev.delegation_id = Some(delegation_id.clone());
     start_ev.request_id = Some(request_id.clone());
     start_ev.plan_id = plan_id.clone();
+    start_ev.plan_version = dispatch_plan_version;
     start_ev.step_id = step_id.clone();
     start_ev.target_role_id = Some(member.id.clone());
     start_ev.target_role_label = Some(member.label.clone());
@@ -3880,6 +4115,7 @@ async fn handle_tool_step_dispatch(
             delegation_id: delegation_id.clone(),
             request_id: request_id.clone(),
             plan_id: plan_id.clone(),
+            plan_version: dispatch_plan_version,
             step_id: step_id.clone(),
             target_role_id: member.id.clone(),
             target_role_label: member.label.clone(),
@@ -3912,6 +4148,7 @@ async fn handle_tool_step_dispatch(
             specialist_using_db_mcp,
             true,
             Some(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
+            None,
         )
         .await;
         specialist_drop_guard.disarm();
@@ -4001,23 +4238,17 @@ async fn handle_tool_step_dispatch(
         .insert(artifact_id.clone(), artifact.clone());
     persist_artifact(state, &ctx.config.repo_key, &artifact).await;
 
-    // Update plan step state & invalidate prior review/verify steps if a write step mutated files.
+    // Evidence collected before a write does not verify what that write did, even if it left the same fingerprint.
     let updated_plan = if let Some(ref pid) = plan_id {
         let mut plans = state.plans.write().await;
         if let Some(plan) = plans.get_mut(pid) {
-            if mode == StepExecutionMode::Write && mutated_workspace {
-                plan.last_write_tool = Some(target_tool);
-                plan.last_write_fingerprint = Some(after_fp.fingerprint.clone());
-                for s in &mut plan.steps {
-                    if matches!(
-                        s.mode,
-                        StepExecutionMode::ReadOnly | StepExecutionMode::Verify
-                    ) && s.state == "completed"
-                        && s.bound_diff_fingerprint.as_deref()
-                            != Some(after_fp.fingerprint.as_str())
-                    {
-                        s.stale = true;
-                        s.consecutive_failures = 0;
+            if mode == StepExecutionMode::Write {
+                invalidate_checks_after_write(&mut plan.steps);
+                if mutated_workspace {
+                    plan.last_write_tool = Some(target_tool);
+                    plan.last_write_fingerprint = Some(after_fp.fingerprint.clone());
+                    if !plan.workspace_writer_role_ids.contains(&member.id) {
+                        plan.workspace_writer_role_ids.push(member.id.clone());
                     }
                 }
             }
@@ -4053,6 +4284,7 @@ async fn handle_tool_step_dispatch(
     done_ev.delegation_id = Some(delegation_id.clone());
     done_ev.request_id = Some(request_id);
     done_ev.plan_id = plan_id;
+    done_ev.plan_version = dispatch_plan_version;
     done_ev.step_id = step_id;
     done_ev.target_role_id = Some(member.id.clone());
     done_ev.target_role_label = Some(member.label.clone());
@@ -4205,6 +4437,7 @@ async fn handle_tool_ask_human(
                 worktree_path: ctx.worktree_path.clone(),
                 lead_session_id: ctx.config.lead_session_id.clone(),
                 plan_id: plan_id.clone(),
+                plan_version: None,
                 step_id: None,
                 sender: tx,
             },
@@ -4324,7 +4557,9 @@ async fn handle_tool_task_verdict(
                 .steps
                 .iter()
                 .any(|s| s.mode == StepExecutionMode::Write)
-                || plan.last_write_fingerprint.is_some();
+                || plan.last_write_fingerprint.is_some()
+                || plan.last_write_tool.is_some()
+                || !plan.workspace_writer_role_ids.is_empty();
 
             if !plan.approved || plan.approved_version != Some(plan.version) {
                 gate_failures.push(format!(
@@ -4421,6 +4656,11 @@ async fn handle_tool_task_verdict(
                             StepExecutionMode::Write => false,
                         };
                         positive_verdict
+                            && is_independent_verifier(
+                                &s.assignee_role_id,
+                                &plan.steps,
+                                &plan.workspace_writer_role_ids,
+                            )
                             && s.state == "completed"
                             && !s.stale
                             && !s.contract_violation
@@ -4429,7 +4669,7 @@ async fn handle_tool_task_verdict(
                     });
                     if !has_fresh_positive_check {
                         gate_failures.push(format!(
-                            "Objective gate failed: plan includes code edits, but no fresh read-only review (VERDICT: APPROVE) or verification (VERDICT: PASS) step matches current diffFingerprint ({}). Dispatch a reviewer or verifier first.",
+                            "Objective gate failed: plan includes code edits, but no fresh independent read-only review (VERDICT: APPROVE) or verification (VERDICT: PASS) step matches current diffFingerprint ({}). Dispatch an independent reviewer or verifier after the writes.",
                             current_fp.fingerprint
                         ));
                     }
@@ -4475,6 +4715,15 @@ async fn handle_tool_task_verdict(
     };
 
     if !gate_failures.is_empty() {
+        let mut ev = base_event(ctx, "verdict_rejected");
+        ev.plan_id = Some(plan_id.clone());
+        ev.plan_version = Some(updated_plan.version);
+        ev.verdict = Some("blocked".to_owned());
+        ev.after_fingerprint = Some(current_fp.fingerprint.clone());
+        ev.gate_failures = Some(gate_failures.clone());
+        ev.verified_criteria = Some(verified_criteria);
+        ev.objective_checks_passed = Some(false);
+        emit_orchestrator_event(state, ev).await;
         return Ok(json!({
             "planId": plan_id,
             "accepted": false,
@@ -4488,19 +4737,20 @@ async fn handle_tool_task_verdict(
 
     let mut ev = base_event(ctx, "verdict_recorded");
     ev.plan_id = Some(plan_id.clone());
+    ev.plan_version = Some(updated_plan.version);
     ev.plan = Some(updated_plan);
     ev.verdict = Some(verdict.clone());
     ev.summary = Some(summary.clone());
     ev.after_fingerprint = Some(current_fp.fingerprint.clone());
     ev.verified_criteria = Some(verified_criteria);
-    ev.objective_checks_passed = Some(true);
+    ev.objective_checks_passed = Some(verdict == "accepted");
     emit_orchestrator_event(state, ev).await;
 
     Ok(json!({
         "planId": plan_id,
         "accepted": verdict == "accepted",
         "verdict": verdict,
-        "objectiveChecksPassed": true,
+        "objectiveChecksPassed": verdict == "accepted",
         "diffFingerprint": current_fp.fingerprint,
     }))
 }
@@ -5261,6 +5511,22 @@ mod tests {
                 default_read_only: false,
                 can_edit_workspace: true,
             },
+            OrchestratorRosterMember {
+                id: "role_verify".into(),
+                label: "独立验证".into(),
+                preset_key: Some("reviewer".into()),
+                mandate: None,
+                is_lead: false,
+                native_tool: Some(AgentNativeToolKind::Codex),
+                model: None,
+                reasoning_effort: None,
+                fast_mode: false,
+                cli_sandbox: None,
+                tool_installed: true,
+                provider_session_id: None,
+                default_read_only: true,
+                can_edit_workspace: false,
+            },
         ]
     }
 
@@ -5268,6 +5534,7 @@ mod tests {
         OrchestratorTurnConfig {
             repo_key: "repo_demo".into(),
             task_id: None,
+            lead_run_id: None,
             lead_session_id: "sess_lead".into(),
             lead_role_id: "lead".into(),
             lead_label: "主智能体".into(),
@@ -5470,12 +5737,124 @@ mod tests {
         let members = roster_body["result"]["structuredContent"]["members"]
             .as_array()
             .unwrap();
-        assert_eq!(members.len(), 3);
+        assert_eq!(members.len(), 4);
         assert_eq!(members[0]["supportsReadOnly"], true);
         assert_eq!(members[1]["supportsReadOnly"], true);
         assert_eq!(members[1]["recommendedForCrossEngineReview"], true);
         assert_eq!(members[2]["supportsReadOnly"], false);
         assert_eq!(members[2]["recommendedForCrossEngineReview"], false);
+    }
+
+    #[tokio::test]
+    async fn lead_only_write_plan_reports_missing_verifier_before_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentOrchestratorState::default();
+        let (ctx_id, _, _) = register_test_context(&state, dir.path()).await;
+        let context = {
+            let mut contexts = state.inner.contexts.write().await;
+            let context = contexts.get_mut(&ctx_id).unwrap();
+            context.config.roster.truncate(1);
+            context.config.lead_run_id = Some("lead-run".into());
+            context.clone()
+        };
+        let result = handle_tool_plan_upsert(&state.inner, &context, json!({
+            "title": "Clean merged local branches",
+            "userRequest": "Clean merged local branches",
+            "acceptanceCriteria": ["Preserve commits"],
+            "steps": [
+                { "id": "cleanup", "title": "Remove merged branch", "mode": "write", "assigneeRoleId": "lead" }
+            ]
+        })).await.unwrap();
+        assert_eq!(result["status"], "blocked");
+        assert_eq!(result["approved"], false);
+        assert_eq!(result["plan"]["leadRunId"], "lead-run");
+        assert_eq!(
+            result["preflightIssues"],
+            json!([
+                { "stepId": "cleanup", "reason": "lead_assignee" },
+                { "stepId": null, "reason": "no_independent_verifier" }
+            ])
+        );
+        assert!(state.inner.pending_decisions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocked_revision_supersedes_pending_approval_for_prior_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentOrchestratorState::default();
+        let (ctx_id, _, _) = register_test_context(&state, dir.path()).await;
+        let ctx = state
+            .inner
+            .contexts
+            .read()
+            .await
+            .get(&ctx_id)
+            .unwrap()
+            .clone();
+        let base = json!({
+            "title": "Fix bug",
+            "userRequest": "Fix bug",
+            "acceptanceCriteria": ["Test suite passes"],
+            "steps": [{
+                "id": "write", "title": "Implement fix", "mode": "write", "assigneeRoleId": "role_dev"
+            }]
+        });
+        let waiting = {
+            let inner = state.inner.clone();
+            let ctx = ctx.clone();
+            let base = base.clone();
+            tokio::spawn(async move { handle_tool_plan_upsert(&inner, &ctx, base).await })
+        };
+        let (approval_id, plan_id) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let pending = state
+                    .inner
+                    .pending_decisions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .next()
+                    .map(|(id, entry)| (id.clone(), entry.plan_id.clone().unwrap()));
+                if let Some(pending) = pending {
+                    break pending;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut revision = base;
+        revision["planId"] = json!(plan_id);
+        revision["steps"].as_array_mut().unwrap().push(json!({
+            "id": "verification", "title": "Verify fix", "mode": "verify", "assigneeRoleId": "role_dev"
+        }));
+        let blocked = handle_tool_plan_upsert(&state.inner, &ctx, revision)
+            .await
+            .unwrap();
+        assert_eq!(blocked["version"], 2);
+        assert_eq!(blocked["status"], "blocked");
+        assert_eq!(
+            blocked["preflightIssues"][0]["reason"],
+            "no_independent_verification_step"
+        );
+        assert!(
+            !state
+                .resolve_decision(&OrchestratorDecisionInput {
+                    decision_id: approval_id,
+                    approved: true,
+                    answer: None,
+                })
+                .unwrap()
+        );
+        let superseded = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(superseded["approved"], false);
+        assert_eq!(superseded["status"], "superseded");
+        assert_eq!(state.inner.plans.read().await[&plan_id].status, "blocked");
     }
 
     #[tokio::test]
@@ -6181,7 +6560,7 @@ mod tests {
                             {
                                 "id": "v1",
                                 "title": "Verify fix",
-                                "assigneeRoleId": "role_dev",
+                                "assigneeRoleId": "role_verify",
                                 "mode": "verify",
                                 "goal": "Run tests"
                             }
@@ -6361,6 +6740,42 @@ mod tests {
             pass_resp["result"]["structuredContent"]["objectiveChecksPassed"],
             true
         );
+
+        // A later write requires fresh verification even when it finishes with the same diff.
+        {
+            let mut plans = state.inner.plans.write().await;
+            let plan = plans.get_mut(&plan_id).unwrap();
+            invalidate_checks_after_write(&mut plan.steps);
+            assert_eq!(
+                plan.steps[1].bound_diff_fingerprint.as_deref(),
+                Some(fp.fingerprint.as_str())
+            );
+        }
+        let rejected = handle_tool_task_verdict(
+            &state.inner,
+            &state.inner.contexts.read().await[&ctx_id],
+            json!({
+                "planId": plan_id,
+                "verdict": "accepted",
+                "summary": "Old review evidence had the same fingerprint",
+                "verifiedCriteria": [
+                    { "criterion": "Unit tests pass", "passed": true, "evidence": "old test run" },
+                    { "criterion": "Zero regressions", "passed": true, "evidence": "old diff review" }
+                ]
+            }),
+        ).await.unwrap();
+        assert_eq!(rejected["accepted"], false);
+        assert!(
+            rejected["gateFailures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| {
+                    reason
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("no fresh independent"))
+                })
+        );
     }
 
     #[tokio::test]
@@ -6390,6 +6805,7 @@ mod tests {
                 worktree_path: dir.path().to_string_lossy().to_string(),
                 lead_session_id: "sess_lead".into(),
                 plan_id: Some("plan_drop".into()),
+                plan_version: None,
                 step_id: Some("s1".into()),
                 sender: tx,
             },
@@ -6399,6 +6815,8 @@ mod tests {
             OrchestratorPlan {
                 id: "plan_drop".into(),
                 task_id: None,
+                lead_run_id: None,
+                preflight_issues: vec![],
                 repo_key: "repo_demo".into(),
                 worktree_path: dir.path().to_string_lossy().to_string(),
                 version: 1,
@@ -6432,6 +6850,7 @@ mod tests {
                     cross_engine: false,
                 }],
                 last_write_tool: None,
+                workspace_writer_role_ids: Vec::new(),
                 last_write_fingerprint: None,
                 head_commit_at_approval: None,
                 diff_fingerprint_at_approval: None,
@@ -6476,6 +6895,7 @@ mod tests {
                 worktree_path: dir.path().to_string_lossy().to_string(),
                 lead_session_id: "sess_lead".into(),
                 plan_id: None,
+                plan_version: None,
                 step_id: None,
                 sender: dead_tx,
             },
@@ -7126,7 +7546,7 @@ mod tests {
                             {
                                 "id": "r1",
                                 "title": "Review",
-                                "assigneeRoleId": "role_dev",
+                                "assigneeRoleId": "role_verify",
                                 "mode": "read_only",
                                 "dependsOn": ["w1"],
                                 "goal": "Review app.rs"

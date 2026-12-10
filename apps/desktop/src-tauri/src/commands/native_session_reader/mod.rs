@@ -29,6 +29,18 @@ pub(crate) struct NativePreviewItem {
 pub(crate) struct NativePreviewTurn {
     pub(super) id: String,
     pub(super) items: Vec<NativePreviewItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) codex: Option<CodexPreviewMeta>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexPreviewMeta {
+    pub(super) client_message_id: String,
+    pub(super) status: Option<String>,
+    pub(super) phases: std::collections::HashMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) tool_activities: Vec<super::agent_cli_driver::AgentCliToolActivity>,
 }
 
 #[derive(Serialize)]
@@ -124,6 +136,7 @@ fn history_page(
             turns.push(NativePreviewTurn {
                 id: item.id.clone(),
                 items: vec![item],
+                codex: None,
             });
         } else if let Some(turn) = turns.last_mut() {
             turn.items.push(item);

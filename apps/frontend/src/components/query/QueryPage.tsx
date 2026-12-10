@@ -12,6 +12,7 @@ import { QueryRunControls } from "./QueryRunControls";
 import { QueryDraftPanel, type QueryDraftSeed } from "./QueryDraftPanel";
 import type { EffectiveSettings, SemanticBundle, TableDefinition } from "../../platform";
 import { ActionIcon } from "../ActionIcon";
+import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
 import { sanitizeLogicalDatabaseName } from "../agents/agent-db-context";
 import "./query-workspace.css";
@@ -219,7 +220,11 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       return stored.draft || stored.previousDraft;
     }) : undefined;
   const [saveName, setSaveName] = useState<string>();
-  const [saveFeedback, setSaveFeedback] = useState<"saved" | "nameTaken" | "storageError">();
+  const [saveFeedback, setSaveFeedback] = useState<{ key: "saved" | "nameTaken" | "storageError" }>();
+  const saveNotification = useMemo<WorkspaceNotificationMessage | undefined>(() => saveFeedback && ({
+    text: bt(`savedQueries.${saveFeedback.key}`),
+    tone: saveFeedback.key === "saved" ? "success" : "error",
+  }), [bt, saveFeedback]);
   const [historyRecord, setHistoryRecord] = useState<{ sourceId: string; entries: QueryHistoryEntry[] }>({ sourceId, entries: [] });
   const history = desktopReady && historyRecord.sourceId === sourceId ? historyRecord.entries : [];
   const [runType, setRunType] = useState<"reading" | "writing">();
@@ -901,12 +906,12 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     if (!onSaveQuery || !canSave || !name.trim()) return;
     const outcome = onSaveQuery(name.trim(), session.draft, savedQuery?.id);
     if ("error" in outcome) {
-      setSaveFeedback(outcome.error);
+      setSaveFeedback({ key: outcome.error });
       return;
     }
     setSession((current) => ({ ...current, savedQuery: { id: outcome.query.id, name: outcome.query.name } }));
     setSaveName(undefined);
-    setSaveFeedback("saved");
+    setSaveFeedback({ key: "saved" });
   }
   function openNameDialog() {
     setSaveName(savedQuery?.name ?? "");
@@ -1170,9 +1175,6 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       {drafting && <span className="query-editor-hint">{bt("business.generateADraftThenReviewItInSQLEditor")}</span>}
       {documentName}{editorActions}
     </div>}
-    {!nonSqlTab && saveName === undefined && saveFeedback && <div className="query-save-feedback" role={saveFeedback === "saved" ? "status" : "alert"}>
-      <ActionIcon name={saveFeedback === "saved" ? "check" : "warning"} />{bt(`savedQueries.${saveFeedback}`)}
-    </div>}
     {projectHandoff && !nonSqlTab && <small className="code-view-query-origin">
       {bt("codeView.queryOrigin", { path: projectHandoff.path, database: projectHandoff.database })}
       {session.origin?.kind === "project" && session.origin.sql !== session.draft ? ` · ${bt("codeView.edited")}` : ""}
@@ -1366,7 +1368,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     {active && saveName !== undefined && onSaveQuery && !pendingOpen ? <ModalSurface label={bt(savedQuery ? "savedQueries.rename" : "savedQueries.save")} onDismiss={closeSaveQuery}><div className="query-dialog-backdrop" role="presentation"><form className="query-dialog query-name-dialog ds-surface" onSubmit={(event) => { event.preventDefault(); if (!hasActiveKeyboardComposition(document.activeElement)) persistQuery(saveName); }}>
       <h3>{bt(savedQuery ? "savedQueries.rename" : "savedQueries.save")}</h3>
       <label className="saved-query-name">{bt("savedQueries.name")}<input data-modal-focus value={saveName} maxLength={120} onChange={(event) => { setSaveName(event.target.value); setSaveFeedback(undefined); }} /></label>
-      {saveFeedback && <p role="alert">{bt(`savedQueries.${saveFeedback}`)}</p>}
+      {saveNotification && <p role="alert">{saveNotification.text}</p>}
       <div><button type="button" onClick={closeSaveQuery}>{bt("business.cancel")}</button>
         <button className="ds-primary" type="submit" disabled={!saveName.trim()}>{bt("savedQueries.saveAction")}</button></div>
     </form></div></ModalSurface> : null}
@@ -1375,5 +1377,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       if (pendingGenerated) { setAppliedDraft({ ...pendingGenerated, previous: session.draft, previousOrigin: session.origin }); setDrafting(false); }
       loadRequestedQuery(pendingOpen.sql, false, currentOpen?.projectHandoff && !pendingGenerated ? { kind: "project", sql: pendingOpen.sql, handoff: currentOpen.projectHandoff } : undefined);
     }}>{bt(currentOpen?.kind && !pendingGenerated ? "savedQueries.openAction" : "business.replace")}</button>{session.draft.trim() && !pendingGenerated && !currentOpen?.kind ? <button type="button" onClick={() => loadRequestedQuery(pendingOpen.sql, true)}>{bt("business.append")}</button> : null}<button type="button" data-modal-focus onClick={closeOpen}>{bt("business.cancel")}</button></div></section></div></ModalSurface> : null}
+    <WorkspaceNotification message={!nonSqlTab && saveName === undefined ? saveNotification : undefined}
+      onDismiss={() => setSaveFeedback(undefined)} />
   </section>;
 }

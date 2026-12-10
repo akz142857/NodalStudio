@@ -743,7 +743,10 @@ fn merge_session_metadata(
     row.task_id = row.task_id.or(prior.task_id);
     row.state = row.state.max(prior.state);
     row.compare_run_id = row.compare_run_id.or(prior.compare_run_id);
-    if row.source == "legacy" || row.updated_at < prior.updated_at {
+    if row.source == "legacy"
+        || row.updated_at < prior.updated_at
+        || (row.source == "codex" && prior.source == "nodal" && !prior.title.trim().is_empty())
+    {
         row.title = prior.title;
     }
     if row.source == "legacy" || (row.source == "nodal" && prior.source == "codex") {
@@ -1134,13 +1137,15 @@ mod tests {
     async fn native_discovery_and_provisional_binding_converge_preserving_links_after_restart() {
         let path = std::env::temp_dir().join(format!("native-{}.sqlite", Uuid::new_v4()));
         let db = LocalSnapshotStore::open_path(&path).await.unwrap();
-        let native = row(Some("thread"), "codex");
+        let mut native = row(Some("thread"), "codex");
+        native.title = "[Nodal Studio Lead Orchestrator Contract]".into();
         let first = db
             .save_local_agent_sessions(vec![update(native.clone(), None)])
             .await
             .unwrap()
             .remove(0);
         let mut draft = row(None, "nodal");
+        draft.title = "Inspect this worktree".into();
         draft.role_id = Some("reviewer".into());
         draft.task_id = Some("task".into());
         let mut created = db
@@ -1158,6 +1163,7 @@ mod tests {
                 .iter()
                 .all(|s| s.local_session_id == first.local_session_id
                     && s.source == "nodal"
+                    && s.title == "Inspect this worktree"
                     && s.role_id.as_deref() == Some("reviewer")
                     && s.task_id.as_deref() == Some("task"))
         );
