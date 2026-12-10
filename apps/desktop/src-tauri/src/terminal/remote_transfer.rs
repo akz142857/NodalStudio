@@ -150,6 +150,10 @@ enum DropEvent {
     Leave,
 }
 
+// `tauri.conf.json` keeps `dragDropEnabled: false` for Windows (WebView2). On
+// macOS and Linux we enable native file drops for SFTP uploads; in-app drags
+// (such as SQL identifiers) use Pointer Events so Wry's macOS drop handler does
+// not intercept them.
 pub(crate) fn enable_file_drop(mut context: Context<Wry>) -> Context<Wry> {
     if let Some(window) = context
         .config_mut()

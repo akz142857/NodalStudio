@@ -653,14 +653,24 @@ export function TerminalWorkspace({
   }, [clearPinnedCloseConfirm, handleClosePane, handleCloseTab, store, t]);
 
   const handlePaneExit = useCallback(
-    (tabId: string, paneId: string, exitCode: number | null, signal?: string) => {
+    (tabId: string, paneId: string, exitCode: number | null, signal: string | undefined, livedMs: number) => {
       const state = store.getState();
       const tab = state.tabs.find((item) => item.id === tabId);
       const ended = state.panes[paneId];
       if (tab?.kind !== "terminal" || !ended) return;
       const isSolePane = collectPaneIds(tab.root).length === 1;
+      const isRemote = Boolean(ended.sshHostId || ended.sessionKind === "ssh");
+      // Always retain diagnostics for SSH disconnects, signals, errors, pinned sole panes,
+      // and immediate local startup crashes; let interactive local `exit`/Ctrl+D close cleanly
+      // even when the shell inherits a non-zero `$?` from the last command.
       const cleanExit = exitCode === 0 && !signal && ended.status !== "error";
-      if (cleanExit && !(isSolePane && tab.pinned)) {
+      const keepOpen = (isSolePane && tab.pinned)
+        || ended.status === "error"
+        || Boolean(signal)
+        || (isRemote
+          ? exitCode !== 0
+          : exitCode !== 0 && exitCode !== null && livedMs < 1500);
+      if (!keepOpen) {
         state.closePane(tabId, paneId);
         return;
       }
@@ -978,7 +988,7 @@ export function TerminalWorkspace({
                         onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
                         onPaneAttention={() => handlePaneAttention(tab.id)}
                         onNotify={showToast}
-                        onPaneExit={(id, exitCode, signal) => handlePaneExit(tab.id, id, exitCode, signal)}
+                        onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tab.id, id, exitCode, signal, livedMs)}
                         onClosePane={(id) => handleClosePane(tab.id, id)}
                         onRestartPane={handleRestartPane}
                         onSearchOpenChange={(id, open) =>

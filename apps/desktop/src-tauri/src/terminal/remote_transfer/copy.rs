@@ -200,7 +200,7 @@ impl<'a> Transfer<'a> {
         (self.notify)(self.progress.clone());
     }
 
-    async fn send_file(&mut self, source: &Dir, name: &str, path: &str) -> Result<()> {
+    async fn send_file(&mut self, stop: &Stop, source: &Dir, name: &str, path: &str) -> Result<()> {
         let local = source
             .open_with(
                 name,
@@ -216,27 +216,33 @@ impl<'a> Transfer<'a> {
         }
         self.check_size(original.len())?;
         let mut local = tokio::fs::File::from_std(local.into_std());
-        let remote = self
-            .client
-            .open(
-                path,
-                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                private_mode(0o600),
-            )
-            .await
-            .map_err(remote_error)?
+        let remote = stop
+            .run(async {
+                self.client
+                    .open(
+                        path,
+                        OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                        private_mode(0o600),
+                    )
+                    .await
+                    .map_err(remote_error)
+            })
+            .await?
             .handle;
-        let copied = self
-            .send_blocks(&mut local, remote.as_ref(), original.len())
+        let copied = stop
+            .run(self.send_blocks(&mut local, remote.as_ref(), original.len()))
             .await;
-        let closed = timed(async {
-            self.client
-                .close(remote)
-                .await
-                .map_err(remote_error)
-                .map(|_| ())
-        })
-        .await;
+        // Close the remote handle even after user cancellation so NFS-backed
+        // staging directories can unlink and rmdir cleanly without residue.
+        let closed = stop
+            .online(timed(async {
+                self.client
+                    .close(remote)
+                    .await
+                    .map_err(remote_error)
+                    .map(|_| ())
+            }))
+            .await;
         copied?;
         closed?;
         let current = local.metadata().await.map_err(local_error)?;
@@ -293,6 +299,7 @@ impl<'a> Transfer<'a> {
 
     async fn upload_entry(
         &mut self,
+        stop: &Stop,
         source: &Dir,
         name: &str,
         path: &str,
@@ -306,19 +313,23 @@ impl<'a> Transfer<'a> {
             stage
                 .entries
                 .push((path.to_owned(), RemotePathKind::Directory));
-            self.client
-                .mkdir(path, private_mode(0o700))
-                .await
-                .map_err(remote_error)?;
+            stop.run(async {
+                self.client
+                    .mkdir(path, private_mode(0o700))
+                    .await
+                    .map_err(remote_error)
+                    .map(|_| ())
+            })
+            .await?;
             for entry in source.entries().map_err(local_error)? {
                 let name = entry.map_err(local_error)?.file_name();
                 let name = name_component(name.to_str().ok_or(Issue::InvalidPath)?)?;
                 let child = join(path, name)?;
-                Box::pin(self.upload_entry(&source, name, &child, depth + 1, stage)).await?;
+                Box::pin(self.upload_entry(stop, &source, name, &child, depth + 1, stage)).await?;
             }
         } else if meta.is_file() {
             stage.entries.push((path.to_owned(), RemotePathKind::File));
-            self.send_file(source, name, path).await?;
+            self.send_file(stop, source, name, path).await?;
         } else {
             return Err(Issue::UnsupportedItem);
         }
@@ -532,7 +543,8 @@ async fn upload_items(
         .map_err(local_error)?;
         let temp = join(&stage.path, name)?;
         let final_path = join(directory, name)?;
-        stop.run(transfer.upload_entry(&parent, name, &temp, 0, stage))
+        transfer
+            .upload_entry(stop, &parent, name, &temp, 0, stage)
             .await?;
         stop.run(available(transfer.client, &final_path)).await?;
         // Standard SFTP rename refuses an existing destination. The POSIX
@@ -630,10 +642,10 @@ fn open_destination(path: &Path) -> Result<Dir> {
     if !path.is_absolute() {
         return Err(Issue::InvalidPath);
     }
-    let flags = rustix::fs::OFlags::RDONLY
-        | rustix::fs::OFlags::DIRECTORY
-        | rustix::fs::OFlags::NOFOLLOW
-        | rustix::fs::OFlags::CLOEXEC;
+    // Follow a symlink on the user-chosen destination itself (e.g. `/tmp` on
+    // macOS); all entries created or moved inside it still enforce no-follow.
+    let flags =
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC;
     let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
         .map_err(|error| local_error(error.into()))?;
     Ok(Dir::from_std_file(std::fs::File::from(fd)))
@@ -715,6 +727,26 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".nodalstudio-transfer-")
         })
+    }
+
+    #[test]
+    fn open_destination_follows_symlinked_directory_and_rejects_files() {
+        let root = tempfile::tempdir().unwrap();
+        let target_dir = root.path().join("real-dir");
+        let file = root.path().join("file.txt");
+        let dir_link = root.path().join("dir-link");
+        let file_link = root.path().join("file-link");
+        fs::create_dir(&target_dir).unwrap();
+        fs::write(&file, b"hello").unwrap();
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+
+        assert!(open_destination(&dir_link).is_ok());
+        assert!(open_destination(&file_link).is_err());
+        assert_eq!(
+            open_destination(Path::new("relative")).err(),
+            Some(Issue::InvalidPath)
+        );
     }
 
     #[test]

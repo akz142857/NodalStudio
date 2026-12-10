@@ -263,7 +263,7 @@ impl PtySession {
             closed: AtomicBool::new(false),
             reaped,
             ssh_resources,
-            screenshot_upload: Default::default(),
+            screenshot_upload: super::screenshot::ScreenshotUploadSlot::default(),
             #[cfg(all(unix, not(feature = "mac-app-store")))]
             _zsh_startup: zsh_startup,
         });

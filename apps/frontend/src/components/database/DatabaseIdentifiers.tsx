@@ -3,7 +3,7 @@ import { useI18n } from "../../i18n";
 import type { DatabaseSnapshot, TableDefinition } from "../../platform";
 import { ActionIcon } from "../ActionIcon";
 import { ColumnComment } from "../ColumnComment";
-import { startSqlIdentifierDrag } from "../query/sql-identifier-drag";
+import { startSqlIdentifierDrag, startSqlIdentifierPointerDrag } from "../query/sql-identifier-drag";
 import "./database-identifiers.css";
 
 function IdentifierTable({ table, snapshot, canDrag }: {
@@ -17,12 +17,16 @@ function IdentifierTable({ table, snapshot, canDrag }: {
   const [hoveredComment, setHoveredComment] = useState<{ anchor: HTMLElement; name: string; text: string }>();
   const commentId = useId();
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const cancelPointerDrag = useRef<(() => void) | undefined>(undefined);
   const qualifiedName = `${table.key.schema}.${table.key.name}`;
   const closeComment = useCallback(() => {
     clearTimeout(hoverTimer.current);
     setHoveredComment(undefined);
   }, []);
-  useEffect(() => () => clearTimeout(hoverTimer.current), []);
+  useEffect(() => () => {
+    clearTimeout(hoverTimer.current);
+    cancelPointerDrag.current?.();
+  }, []);
 
   return <li>
     <button className="database-identifier-table" type="button" aria-expanded={expanded}
@@ -40,7 +44,7 @@ function IdentifierTable({ table, snapshot, canDrag }: {
         {table.columns.map((column) => {
           const comment = column.comment?.trim();
           return <li key={column.name} className="database-identifier-column"
-            draggable={canDrag} data-dragging={draggedColumn === column.name || undefined}
+            data-draggable={canDrag || undefined} data-dragging={draggedColumn === column.name || undefined}
             title={comment ? undefined : `${column.name} · ${column.formattedType}`}
             aria-describedby={hoveredComment?.name === column.name ? commentId : undefined}
             onPointerEnter={comment ? (event) => {
@@ -50,6 +54,13 @@ function IdentifierTable({ table, snapshot, canDrag }: {
               hoverTimer.current = setTimeout(() => setHoveredComment({ anchor, name: column.name, text: comment }), 400);
             } : undefined}
             onPointerLeave={comment ? closeComment : undefined}
+            onPointerDown={canDrag ? (event) => {
+              cancelPointerDrag.current?.();
+              cancelPointerDrag.current = startSqlIdentifierPointerDrag(event.nativeEvent, snapshot.sourceId, column.name, (active) => {
+                if (active) closeComment();
+                setDraggedColumn(active ? column.name : undefined);
+              });
+            } : undefined}
             onDragStart={canDrag ? (event) => {
               closeComment();
               startSqlIdentifierDrag(event.nativeEvent, snapshot.sourceId, column.name);

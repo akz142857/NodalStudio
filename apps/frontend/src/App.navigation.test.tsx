@@ -436,6 +436,23 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(newView.dom).not.toHaveClass("cm-sql-identifier-drop-target");
     fireEvent.drop(newEditor, { dataTransfer });
     expect(newView.state.doc.toString()).toBe("");
+
+    // Pointer-event drag works even when native file-drop intercepts HTML5 drag-and-drop
+    fireEvent.click(within(panel).getByRole("button", { name: "main.orders" }));
+    const sqliteField = within(panel).getByText("total").closest("li")!;
+    vi.spyOn(newView.dom, "getBoundingClientRect").mockReturnValue({
+      left: 300, right: 800, top: 100, bottom: 500, width: 500, height: 400, x: 300, y: 100, toJSON: () => ({}),
+    });
+    const pointerPos = vi.spyOn(newView, "posAtCoords").mockReturnValue(0);
+    fireEvent.pointerDown(sqliteField, { button: 0, pointerId: 1, pointerType: "mouse", clientX: 50, clientY: 120 });
+    fireEvent.pointerMove(document, { pointerId: 1, pointerType: "mouse", clientX: 340, clientY: 160 });
+    expect(sqliteField).toHaveAttribute("data-dragging", "true");
+    expect(newView.dom).toHaveClass("cm-sql-identifier-drop-target");
+    fireEvent.pointerUp(document, { pointerId: 1, pointerType: "mouse", clientX: 340, clientY: 160 });
+    expect(pointerPos).toHaveBeenCalled();
+    expect(newView.state.doc.toString()).toBe('"total"');
+    expect(newView.dom).not.toHaveClass("cm-sql-identifier-drop-target");
+    expect(sqliteField).not.toHaveAttribute("data-dragging");
   });
 
   it("shows the correct MySQL column comment and copies the context row or field name", async () => {

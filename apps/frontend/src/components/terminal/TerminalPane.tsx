@@ -82,7 +82,7 @@ export interface TerminalPaneProps {
   onUpdatePane: (paneId: string, patch: Partial<TerminalPaneModel>) => void;
   onPaneAttention: (paneId: string) => void;
   onNotify?: (message: string) => void;
-  onPaneExit: (paneId: string, exitCode: number | null, signal?: string) => void;
+  onPaneExit: (paneId: string, exitCode: number | null, signal: string | undefined, livedMs: number) => void;
   onClosePane: (paneId: string) => void;
   onRestartPane: (paneId: string) => void;
   onSearchOpenChange: (paneId: string, open: boolean) => void;
@@ -218,7 +218,7 @@ export function TerminalPane({
   const inputVersion = useRef(0);
   const lastImageVersion = useRef<number>(-1);
   const [imageNotice, setImageNotice] = useState<
-    { kind: "uploading" | "cancelling" | "cancelled" | "format" | "size" | "clipboard" | "imageUnavailable" | "retryText" | "offline" | "queueFull" }
+    { kind: "uploading" | "cancelling" | "cancelled" | "format" | "size" | "clipboard" | "clipboardText" | "imageUnavailable" | "retryText" | "offline" | "queueFull" }
     | { kind: "failed"; detail: string }
   >();
   const [deferredImages, setDeferredImages] = useState<{ sessionId: string; paths: string[] }>();
@@ -229,6 +229,11 @@ export function TerminalPane({
     resolvePasteReview.current = undefined;
     setPasteReview(undefined);
     resolve?.(choice);
+    if (!choice && activeRef.current) {
+      requestAnimationFrame(() => {
+        if (activeRef.current) terminalRef.current?.focus();
+      });
+    }
   }, []);
   useLayoutEffect(() => {
     const active = visible && isActive;
@@ -271,7 +276,9 @@ export function TerminalPane({
       const content = await snapshot;
       if (!current() || !stillTargeted()) return;
       if (!content?.text && !content?.image) {
-        setImageNotice({ kind: content?.imageUnavailable ? "imageUnavailable" : "clipboard" });
+        setImageNotice({
+          kind: content?.imageUnavailable ? "imageUnavailable" : withImages ? "clipboard" : "clipboardText",
+        });
         return;
       }
       const { text, image } = content;
@@ -952,6 +959,7 @@ export function TerminalPane({
       }
     };
 
+    const spawnedAt = Date.now();
     const initialCols = Math.max(20, term.cols || 80);
     const initialRows = Math.max(6, term.rows || 24);
     const requestedShell = pane.requestedShell || initialSettings.defaultShell || undefined;
@@ -991,7 +999,7 @@ export function TerminalPane({
         if (resolvePasteReview.current) finishPasteReview();
         previewScanner.reset();
         if (sessionId) localPreviewPortsStore.removeSession(sessionId);
-        onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, event.signal ?? undefined);
+        onPaneExitRef.current(paneIdRef.current, event.exitCode ?? null, event.signal ?? undefined, Date.now() - spawnedAt);
       } else if (event.kind === "error") {
         onUpdatePaneRef.current(paneIdRef.current, { status: "error", errorMessage: event.message });
       }
@@ -1988,8 +1996,13 @@ export function TerminalPane({
             {pane.status === "exited" && <Button type="button" size="small" variant="secondary" onClick={() => {
               const term = terminalRef.current;
               const output = term && recentTerminalOutput(term);
-              if (output) copyText(output);
-              else onNotify?.(t("terminal.noRecentOutput"));
+              if (output) {
+                void writeTerminalClipboard(output, api).then((ok) => {
+                  onNotify?.(eventT(ok ? "terminal.copiedRecentOutput" : "terminal.copyMode.failed"));
+                });
+              } else {
+                onNotify?.(t("terminal.noRecentOutput"));
+              }
             }}>{t("terminal.copyRecentOutput")}</Button>}
             {isFolderRecoveryError && api.pickFolder && (
               <Button type="button" size="small" onClick={() => void handleReauthorizeFolder()}>

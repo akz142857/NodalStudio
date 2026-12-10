@@ -1289,37 +1289,73 @@ paths:
     expect(screen.getAllByRole("tab")).toHaveLength(1);
   });
 
-  it("closes clean exits and retains diagnostics on a late SSH disconnect", async () => {
+  it("shows a text-only clipboard message on local terminals when menu paste cannot read text", async () => {
+    const { api } = createMockTerminalApi();
+    const readText = vi.fn().mockRejectedValueOnce(new Error("Permission denied"));
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+    try {
+      const { container } = render(<Harness api={api} detailsOpen />);
+      await screen.findByText("Running");
+      fireEvent.contextMenu(container.querySelector(".terminal-xterm-host")!);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      expect(await screen.findByText(/No readable text on the clipboard/)).toBeVisible();
+      expect(screen.queryByText(/screenshot/i)).not.toBeInTheDocument();
+    } finally {
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("closes clean or late local exits and retains diagnostics on a late SSH disconnect", async () => {
     const { api, listeners, mocks } = createMockTerminalApi();
-    render(<Harness api={api} />);
+    const nowSpy = vi.spyOn(Date, "now");
+    const base = 1_700_000_000_000;
+    nowSpy.mockReturnValue(base);
+    try {
+      render(<Harness api={api} />);
 
-    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
-    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
-    expect(screen.getAllByRole("tab")).toHaveLength(2);
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+      fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+      expect(screen.getAllByRole("tab")).toHaveLength(2);
 
-    // Clean exit (code 0) closes immediately
-    listeners.get("session-2")?.({ kind: "exit", exitCode: 0 });
-    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+      // Clean exit (code 0) closes immediately
+      listeners.get("session-2")?.({ kind: "exit", exitCode: 0 });
+      await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
 
-    listeners.get("session-1")?.({ kind: "exit", exitCode: 1 });
-    expect(await screen.findByText(/exited with code 1/i)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Restart" })).toBeTruthy();
+      // Immediate local crash (< 1.5s) stays open with Restart banner
+      listeners.get("session-1")?.({ kind: "exit", exitCode: 1 });
+      expect(await screen.findByText(/exited with code 1/i)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Restart" })).toBeTruthy();
 
-    mocks.spawn.mockImplementationOnce((_input, handle) => {
-      listeners.set("ssh-disconnect", handle);
-      return Promise.resolve({ sessionId: "ssh-disconnect", shellName: "example", initialCwd: "", sessionKind: "ssh" });
-    });
-    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
-    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(3));
-    expect(screen.getAllByRole("tab")).toHaveLength(2);
-    listeners.get("ssh-disconnect")?.({ kind: "exit", exitCode: 255 });
-    expect(await screen.findByText(/exited with code 255/i)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Copy recent output" })).toBeVisible();
-    expect(screen.getAllByRole("tab")).toHaveLength(2);
-    act(() => terminalInput[2]("discard after exit"));
-    expect(mocks.write).not.toHaveBeenCalled();
+      // Interactive local shell exiting after > 1.5s with non-zero `$?` closes automatically
+      fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(3));
+      expect(screen.getAllByRole("tab")).toHaveLength(2);
+      nowSpy.mockReturnValue(base + 3000);
+      listeners.get("session-3")?.({ kind: "exit", exitCode: 130 });
+      await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+
+      // Late SSH disconnect (> 1.5s) still retains diagnostics, Reconnect, and Copy recent output
+      mocks.spawn.mockImplementationOnce((_input, handle) => {
+        listeners.set("ssh-disconnect", handle);
+        return Promise.resolve({ sessionId: "ssh-disconnect", shellName: "example", initialCwd: "", sessionKind: "ssh" });
+      });
+      fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+      await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(4));
+      expect(screen.getAllByRole("tab")).toHaveLength(2);
+      nowSpy.mockReturnValue(base + 6000);
+      listeners.get("ssh-disconnect")?.({ kind: "exit", exitCode: 255 });
+      expect(await screen.findByText(/exited with code 255/i)).toBeVisible();
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+      expect(screen.getByRole("button", { name: "Copy recent output" })).toBeVisible();
+      expect(screen.getAllByRole("tab")).toHaveLength(2);
+      act(() => terminalInput[3]("discard after exit"));
+      expect(mocks.write).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("reorders tabs by dragging horizontally with pointer events", async () => {

@@ -164,7 +164,6 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
   const client = useQueryClient();
   const body = useRef<HTMLDivElement>(null);
   const pathInput = useRef<HTMLInputElement>(null);
-  const transferButton = useRef<HTMLButtonElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const treePanelId = useId();
   const [treeWidth, setTreeWidth] = useState(() => readPanelWidth(TREE.key, TREE.initial, TREE.min, TREE.max));
@@ -333,8 +332,9 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
           onClick={() => open(terminalDirectory ?? null, "directory")} />
         <IconButton className="terminal-header-tool" icon="refresh" label={t("terminal.remoteFiles.refresh")}
           onClick={refresh} aria-disabled={reading || undefined} />
-        {transferPlatform && root && <IconButton ref={transferButton} className="terminal-header-tool" icon="more" label={t("terminal.transfer.actions")}
-          aria-haspopup="menu" aria-expanded={Boolean(menu.trigger && menu.trigger === transferButton.current)} onClick={(event) => {
+        {transferPlatform && root && <IconButton className="terminal-header-tool" icon="more" label={t("terminal.transfer.actions")}
+          data-transfer-actions="" aria-haspopup="menu"
+          aria-expanded={menu.trigger?.hasAttribute("data-transfer-actions") ?? false} onClick={(event) => {
             if (menu.trigger === event.currentTarget) menu.close();
             else showMenu(event, t("terminal.transfer.actions"), [...uploadActions(root),
               preview?.path.startsWith("/") && !pending ? downloadAction(preview.path, "file", true) : downloadAction(root, "directory", true)]);

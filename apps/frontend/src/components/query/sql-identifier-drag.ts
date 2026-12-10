@@ -7,6 +7,126 @@ import { quoteIdentifier } from "./query-format";
 const identifierTypePrefix = "application/x-nodalstudio-sql-identifier;source=";
 const identifierType = (sourceId: string) => identifierTypePrefix + encodeURIComponent(sourceId).toLowerCase();
 
+interface PointerDropTarget {
+  view: EditorView;
+  canAccept(sourceId: string): boolean;
+  closeSuggestions(): void;
+  move(point: { x: number; y: number }): void;
+  drop(point: { x: number; y: number }, name: string): void;
+  clear(): void;
+}
+
+const pointerDropTargets = new Set<PointerDropTarget>();
+
+function positionDragImage(image: HTMLDivElement, doc: Document, x: number, y: number) {
+  const maxX = Math.max(0, doc.documentElement.clientWidth - image.offsetWidth);
+  const maxY = Math.max(0, doc.documentElement.clientHeight - image.offsetHeight);
+  image.style.left = `${Math.max(0, Math.min(x, maxX))}px`;
+  image.style.top = `${Math.max(0, Math.min(y, maxY))}px`;
+}
+
+function findPointerDropTarget(doc: Document, point: { x: number; y: number }, sourceId: string): PointerDropTarget | undefined {
+  const hit = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(point.x, point.y) : null;
+  for (const target of pointerDropTargets) {
+    if (!target.view.dom.isConnected || !target.canAccept(sourceId)) continue;
+    if (hit) {
+      if (target.view.dom.contains(hit)) return target;
+      continue;
+    }
+    const rect = target.view.dom.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0
+      && point.x >= rect.left && point.x <= rect.right
+      && point.y >= rect.top && point.y <= rect.bottom) {
+      return target;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Pointer-based drag for SQL identifiers so dragging columns into the SQL editor
+ * keeps working on macOS when Tauri's native file-drop handler is enabled.
+ */
+export function startSqlIdentifierPointerDrag(
+  event: PointerEvent,
+  sourceId: string,
+  name: string,
+  onDragStateChange: (dragging: boolean) => void,
+) {
+  if (event.button !== 0 || event.pointerType === "touch" || !(event.currentTarget instanceof HTMLElement)) {
+    return () => {};
+  }
+  const doc = event.currentTarget.ownerDocument;
+  const view = doc.defaultView ?? window;
+  const pointerId = event.pointerId;
+  const start = { x: event.clientX, y: event.clientY };
+  let dragging = false;
+  let image: HTMLDivElement | undefined;
+  let hovered: PointerDropTarget | undefined;
+
+  const stop = (commitPoint?: { x: number; y: number }) => {
+    doc.removeEventListener("pointermove", onMove, true);
+    doc.removeEventListener("pointerup", onUp, true);
+    doc.removeEventListener("pointercancel", onCancel, true);
+    doc.removeEventListener("keydown", onKeyDown, true);
+    view.removeEventListener("blur", onCancel);
+    image?.remove();
+    image = undefined;
+    const dropTarget = commitPoint ? (findPointerDropTarget(doc, commitPoint, sourceId) ?? hovered) : undefined;
+    hovered?.clear();
+    hovered = undefined;
+    if (dragging) {
+      dragging = false;
+      onDragStateChange(false);
+      if (dropTarget && commitPoint) dropTarget.drop(commitPoint, name);
+    }
+  };
+
+  const onMove = (moveEvent: PointerEvent) => {
+    if (moveEvent.pointerId !== pointerId) return;
+    const point = { x: moveEvent.clientX, y: moveEvent.clientY };
+    if (!dragging) {
+      if (Math.hypot(point.x - start.x, point.y - start.y) < 4) return;
+      dragging = true;
+      onDragStateChange(true);
+      for (const target of pointerDropTargets) {
+        if (target.canAccept(sourceId)) target.closeSuggestions();
+      }
+      image = doc.createElement("div");
+      image.className = "database-identifier-drag-image";
+      image.textContent = name;
+      doc.body.append(image);
+    }
+    moveEvent.preventDefault();
+    if (image) positionDragImage(image, doc, point.x + 10, point.y + 10);
+    const next = findPointerDropTarget(doc, point, sourceId);
+    if (hovered && hovered !== next) hovered.clear();
+    hovered = next;
+    hovered?.move(point);
+  };
+
+  const onUp = (upEvent: PointerEvent) => {
+    if (upEvent.pointerId !== pointerId) return;
+    stop(dragging ? { x: upEvent.clientX, y: upEvent.clientY } : undefined);
+  };
+
+  const onCancel = () => stop();
+
+  const onKeyDown = (keyEvent: KeyboardEvent) => {
+    if (keyEvent.key === "Escape") {
+      keyEvent.preventDefault();
+      stop();
+    }
+  };
+
+  doc.addEventListener("pointermove", onMove, true);
+  doc.addEventListener("pointerup", onUp, true);
+  doc.addEventListener("pointercancel", onCancel, true);
+  doc.addEventListener("keydown", onKeyDown, true);
+  view.addEventListener("blur", onCancel);
+  return () => stop();
+}
+
 export function startSqlIdentifierDrag(event: DragEvent, sourceId: string, name: string) {
   const transfer = event.dataTransfer;
   if (!transfer) return;
@@ -48,6 +168,7 @@ export function sqlIdentifierDrop(snapshot: DatabaseSnapshot | undefined) {
 
   return ViewPlugin.fromClass(class {
     private readonly cursor: HTMLDivElement;
+    private readonly pointerTarget: PointerDropTarget;
     private pointer?: { x: number; y: number };
     private frame?: number;
     private lastFrame?: number;
@@ -57,6 +178,15 @@ export function sqlIdentifierDrop(snapshot: DatabaseSnapshot | undefined) {
       this.cursor.className = "cm-sql-identifier-drop-cursor";
       this.cursor.hidden = true;
       this.cursor.setAttribute("aria-hidden", "true");
+      this.pointerTarget = {
+        view,
+        canAccept: (sourceId) => Boolean(snapshot && snapshot.sourceId === sourceId && !this.view.state.readOnly),
+        closeSuggestions: () => { closeCompletion(this.view); },
+        move: (point) => { this.trackPoint(point); },
+        drop: (point, name) => { this.insertIdentifier(point, name); },
+        clear: () => { this.clear(); },
+      };
+      pointerDropTargets.add(this.pointerTarget);
       view.dom.ownerDocument.addEventListener("dragstart", this.closeSuggestions);
       view.dom.ownerDocument.addEventListener("dragend", this.clear, true);
     }
@@ -96,6 +226,27 @@ export function sqlIdentifierDrop(snapshot: DatabaseSnapshot | undefined) {
       this.frame ??= requestAnimationFrame(this.updatePreview);
     }
 
+    trackPoint(point: { x: number; y: number }) {
+      this.pointer = point;
+      if (!this.cursor.isConnected) this.view.scrollDOM.append(this.cursor);
+      this.view.dom.classList.add("cm-sql-identifier-drop-target");
+      this.queuePreview();
+    }
+
+    insertIdentifier(point: { x: number; y: number }, name: string) {
+      this.clear();
+      if (!snapshot || this.view.state.readOnly) return;
+      const from = this.view.posAtCoords(point, false);
+      const insert = quoteIdentifier(name, snapshot.database.databaseType);
+      this.view.dispatch({
+        changes: { from, insert },
+        selection: { anchor: from + insert.length },
+        annotations: isolateHistory.of("full"),
+        userEvent: "input.drop",
+      });
+      this.view.focus();
+    }
+
     trackDrag(event: DragEvent) {
       const transfer = event.dataTransfer;
       if (!transfer || !transfer.types.some((type) => type.startsWith(identifierTypePrefix))) return false;
@@ -105,10 +256,7 @@ export function sqlIdentifierDrop(snapshot: DatabaseSnapshot | undefined) {
         this.clear();
         return true;
       }
-      this.pointer = { x: event.clientX, y: event.clientY };
-      if (!this.cursor.isConnected) this.view.scrollDOM.append(this.cursor);
-      this.view.dom.classList.add("cm-sql-identifier-drop-target");
-      this.queuePreview();
+      this.trackPoint({ x: event.clientX, y: event.clientY });
       return true;
     }
 
@@ -123,6 +271,7 @@ export function sqlIdentifierDrop(snapshot: DatabaseSnapshot | undefined) {
     };
 
     destroy() {
+      pointerDropTargets.delete(this.pointerTarget);
       this.view.dom.ownerDocument.removeEventListener("dragstart", this.closeSuggestions);
       this.view.dom.ownerDocument.removeEventListener("dragend", this.clear, true);
       this.clear();
@@ -146,15 +295,7 @@ export function sqlIdentifierDrop(snapshot: DatabaseSnapshot | undefined) {
         if (!snapshot || view.state.readOnly) return true;
         const name = draggedIdentifier(transfer, snapshot.sourceId);
         if (!name) return true;
-        const from = view.posAtCoords({ x: event.clientX, y: event.clientY }, false);
-        const insert = quoteIdentifier(name, snapshot.database.databaseType);
-        view.dispatch({
-          changes: { from, insert },
-          selection: { anchor: from + insert.length },
-          annotations: isolateHistory.of("full"),
-          userEvent: "input.drop",
-        });
-        view.focus();
+        this.insertIdentifier({ x: event.clientX, y: event.clientY }, name);
         return true;
       },
     },

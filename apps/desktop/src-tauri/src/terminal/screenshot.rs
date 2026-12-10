@@ -175,6 +175,7 @@ async fn upload(socket: &Path, id: Uuid, bytes: &[u8], extension: &str) -> Resul
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn terminal_prepare_screenshot_upload(
     state: State<'_, TerminalState>,
     session_id: Uuid,
@@ -185,6 +186,7 @@ pub(crate) fn terminal_prepare_screenshot_upload(
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn terminal_cancel_screenshot_upload(
     state: State<'_, TerminalState>,
     session_id: Uuid,
