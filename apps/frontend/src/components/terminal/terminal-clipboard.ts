@@ -1,26 +1,112 @@
+import type { Terminal } from "@xterm/xterm";
 import type { TerminalPlatform } from "../../platform/terminal";
+import { parseOsc52 } from "./terminal-osc";
+
+export interface TerminalClipboardSnapshot {
+  text?: string;
+  image?: Blob;
+  imageUnavailable?: boolean;
+}
+
+export function terminalPasteNeedsReview(text: string, term: Pick<Terminal, "buffer" | "modes">) {
+  return text.length > 32 * 1024
+    || (/[\r\n]/u.test(text) && term.buffer.active.type === "normal" && !term.modes.bracketedPasteMode);
+}
 
 /** The native paste event supplies its own snapshot, including in macOS WebKit. */
-export function pastedImage(data: DataTransfer): File | undefined {
-  return Array.from(data.files).find((file) => file.type.startsWith("image/"))
-    ?? Array.from(data.items).find((item) => item.kind === "file" && item.type.startsWith("image/"))?.getAsFile()
+export function terminalPasteSnapshot(data: DataTransfer, withImages: boolean): TerminalClipboardSnapshot {
+  const text = data.getData?.("text/plain") || undefined;
+  if (!withImages) return { text };
+  const items = Array.from(data.items ?? []);
+  const image = Array.from(data.files ?? []).find((file) => file.type.startsWith("image/"))
+    ?? items.find((item) => item.kind === "file" && item.type.startsWith("image/"))?.getAsFile()
     ?? undefined;
+  const imageUnavailable = !image && (Array.from(data.types ?? []).some((type) => type.startsWith("image/"))
+    || items.some((item) => item.type.startsWith("image/")));
+  return { text, image, imageUnavailable };
 }
 
 /** Menu and Ctrl+Shift+V paste do not carry a native paste event. */
-export async function readTerminalClipboard(withImages: boolean): Promise<string | Blob> {
+export async function readTerminalClipboard(withImages: boolean): Promise<TerminalClipboardSnapshot> {
   const clipboard = navigator.clipboard;
-  if (withImages && clipboard?.read) {
-    const items = await clipboard.read();
-    for (const item of items) {
-      const type = item.types.find((t) => t === "image/png" || t === "image/jpeg")
-        ?? item.types.find((t) => t.startsWith("image/"));
-      if (type) return item.getType(type);
-    }
-    const textItem = items.find((item) => item.types.includes("text/plain"));
-    return textItem ? (await textItem.getType("text/plain")).text() : "";
-  }
-  return clipboard.readText();
+  if (!withImages || !clipboard?.read) return { text: await clipboard.readText() };
+  const items = await clipboard.read();
+  const imageItem = items.find((item) => item.types.some((type) => type.startsWith("image/")));
+  const imageType = imageItem?.types.find((type) => type === "image/png" || type === "image/jpeg")
+    ?? imageItem?.types.find((type) => type.startsWith("image/"));
+  const textItem = items.find((item) => item.types.includes("text/plain"));
+  const [text, image] = await Promise.all([
+    textItem?.getType("text/plain").then((blob) => blob.text()).catch(() => undefined),
+    imageType ? imageItem?.getType(imageType).catch(() => undefined) : undefined,
+  ]);
+  return { text, image, imageUnavailable: Boolean(imageType && !image) };
+}
+
+/** xterm also emits selection changes for search and for programmatic navigation. */
+export function attachTerminalPointerCopy(
+  term: Terminal,
+  host: HTMLElement,
+  enabled: () => boolean,
+  copy: (text: string) => void,
+) {
+  const view = host.ownerDocument.defaultView ?? window;
+  let selecting = false;
+  let changed = false;
+  let frame = 0;
+  const reset = () => {
+    selecting = false;
+    changed = false;
+    if (frame) view.cancelAnimationFrame(frame);
+    frame = 0;
+  };
+  const onDown = (event: MouseEvent) => {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey) return;
+    reset();
+    selecting = true;
+  };
+  const onUp = (event: MouseEvent) => {
+    if (event.button !== 0 || !selecting) return;
+    selecting = false;
+    if (!changed) return;
+    // A path double-click can expand the word selection after mouseup.
+    frame = view.requestAnimationFrame(() => {
+      frame = 0;
+      if (!enabled() || !host.contains(host.ownerDocument.activeElement)) return;
+      const text = term.getSelection();
+      if (text) copy(text);
+    });
+  };
+  const selection = term.onSelectionChange(() => {
+    if (selecting) changed = true;
+  });
+  host.addEventListener("mousedown", onDown, true);
+  view.addEventListener("mouseup", onUp);
+  view.addEventListener("blur", reset);
+  return { dispose() {
+    selection.dispose();
+    host.removeEventListener("mousedown", onDown, true);
+    view.removeEventListener("mouseup", onUp);
+    view.removeEventListener("blur", reset);
+    reset();
+  } };
+}
+
+export function registerTerminalProgramClipboard(
+  term: Terminal,
+  api: TerminalPlatform,
+  allowed: () => boolean,
+  onResult: (ok: boolean) => void,
+) {
+  return term.parser.registerOscHandler(52, (payload) => {
+    const element = term.element;
+    const focused = element?.ownerDocument.activeElement;
+    if (!allowed() || !focused || !element?.ownerDocument.hasFocus() || !element.contains(focused)) return true;
+    const parsed = parseOsc52(payload);
+    if (parsed) void writeTerminalClipboard(parsed.text, api).then((ok) => {
+      if (allowed()) onResult(ok);
+    });
+    return true;
+  });
 }
 
 /**

@@ -85,6 +85,35 @@ export type TerminalRemotePath =
   | { kind: "directory"; path: string; entries: { name: string; kind: "directory" | "file" }[]; truncated: boolean }
   | { kind: "file"; text: string; truncated: boolean };
 
+export type TerminalRemoteTransferRequest =
+  | { kind: "uploadFiles" | "uploadFolders"; directory: string }
+  | { kind: "uploadDrop"; directory: string; token: string }
+  | { kind: "download"; path: string; expected: TerminalRemotePath["kind"] };
+
+export type TerminalRemoteDrop =
+  | { type: "over"; x: number; y: number }
+  | { type: "drop"; x: number; y: number; token: string | null }
+  | { type: "leave" };
+
+export interface TerminalRemoteTransferProgress {
+  bytes: number;
+  items: number;
+}
+
+export interface TerminalRemoteTransferOutcome {
+  completed: number;
+  issue: string | null;
+  item: string | null;
+  residue: string | null;
+}
+
+export interface TerminalRemoteTransferPlatform {
+  listenForDrop(callback: (event: TerminalRemoteDrop) => void): Promise<() => void>;
+  start(sessionId: string, id: string, request: TerminalRemoteTransferRequest,
+    onProgress: (progress: TerminalRemoteTransferProgress) => void): Promise<TerminalRemoteTransferOutcome | null>;
+  cancel(sessionId: string, id: string): Promise<void>;
+}
+
 export type TerminalStreamEvent =
   | { kind: "data"; bytes: Uint8Array | number[]; seq?: number }
   | { kind: "exit"; exitCode?: number | null; signal?: string | null }
@@ -108,8 +137,10 @@ export interface TerminalPlatform {
   pickFolder?(): Promise<string | null>;
   openUrl(url: string): Promise<void>;
   writeClipboardText?(text: string): Promise<void>;
-  uploadScreenshot?(sessionId: string, bytes: Uint8Array): Promise<string>;
-  readRemotePath?: (sessionId: string, path: string, expectedKind?: TerminalRemotePath["kind"]) => Promise<TerminalRemotePath>;
+  uploadScreenshot?(sessionId: string, bytes: Uint8Array, signal?: AbortSignal): Promise<string>;
+  /** Pass null to open the SSH terminal's current working directory. */
+  readRemotePath?: (sessionId: string, path: string | null, expectedKind?: TerminalRemotePath["kind"]) => Promise<TerminalRemotePath>;
+  remoteTransfers?: TerminalRemoteTransferPlatform;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;
 }

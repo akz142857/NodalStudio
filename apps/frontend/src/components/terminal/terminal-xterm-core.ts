@@ -26,6 +26,20 @@ export function clampTerminalFontSize(baseFontSize: number, delta: number) {
   return Math.min(28, Math.max(10, baseFontSize + delta));
 }
 
+export function recentTerminalOutput(term: Terminal) {
+  const buffer = term.buffer.active;
+  const end = Math.min(buffer.length, buffer.baseY + term.rows);
+  const start = Math.max(0, end - 120);
+  const parts: string[] = [];
+  for (let row = start; row < end; row++) {
+    const line = buffer.getLine(row);
+    if (!line) continue;
+    if (row > start && !line.isWrapped) parts.push("\n");
+    parts.push(line.translateToString(!buffer.getLine(row + 1)?.isWrapped));
+  }
+  return parts.join("").replace(/\n+$/u, "");
+}
+
 export function buildTerminalOptions(
   settings: TerminalSettings,
   fontSizeDelta = 0,
@@ -43,6 +57,7 @@ export function buildTerminalOptions(
     scrollback: settings.scrollback,
     macOptionIsMeta: Boolean(settings.optionAsMeta),
     macOptionClickForcesSelection: true,
+    rightClickSelectsWord: false,
     // Apply to ANSI and true-color foregrounds against each cell's background.
     minimumContrastRatio: 4.5,
     theme: readTerminalTheme(settings.palette, {

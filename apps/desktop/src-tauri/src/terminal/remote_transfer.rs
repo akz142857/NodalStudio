@@ -1,0 +1,379 @@
+//! File transfers use the authenticated terminal's SFTP subsystem. Local paths
+//! enter through the system picker or a single-use native drop, never IPC.
+mod copy;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::{
+    AppHandle, Context, DragDropEvent, Emitter, EventTarget, Manager, State, WebviewWindow, Window,
+    WindowEvent, Wry,
+};
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::{Semaphore, watch};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::TerminalState;
+use super::remote_files::RemotePathKind;
+use super::ssh_channel::while_online;
+
+const MAX_SELECTION: usize = 64;
+const DROP_LIFETIME: Duration = Duration::from_secs(20);
+static TRANSFERS: Semaphore = Semaphore::const_new(2);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Issue {
+    Busy,
+    Cancelled,
+    Connection,
+    Offline,
+    Subsystem,
+    DropExpired,
+    InvalidPath,
+    UnsupportedItem,
+    Exists,
+    Limit,
+    Changed,
+    Permission,
+    NoSpace,
+    Timeout,
+    LocalIo,
+    RemoteIo,
+}
+
+type Result<T> = std::result::Result<T, Issue>;
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Outcome {
+    completed: usize,
+    issue: Option<Issue>,
+    item: Option<String>,
+    residue: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Progress {
+    bytes: u64,
+    items: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Request {
+    UploadFiles {
+        directory: String,
+    },
+    UploadFolders {
+        directory: String,
+    },
+    UploadDrop {
+        directory: String,
+        token: Uuid,
+    },
+    Download {
+        path: String,
+        expected: RemotePathKind,
+    },
+}
+
+struct DropSelection {
+    token: Uuid,
+    paths: Vec<PathBuf>,
+    created: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct TransferState {
+    dragging_files: AtomicBool,
+    drop_selection: Mutex<Option<DropSelection>>,
+    jobs: Mutex<HashMap<Uuid, (Uuid, CancellationToken)>>,
+}
+
+struct Job<'a> {
+    state: &'a TransferState,
+    session_id: Uuid,
+    cancel: CancellationToken,
+}
+
+impl Drop for Job<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut jobs) = self.state.jobs.lock() {
+            jobs.remove(&self.session_id);
+        }
+    }
+}
+
+impl TransferState {
+    fn register(&self, session_id: Uuid, id: Uuid) -> Result<Job<'_>> {
+        let mut jobs = self.jobs.lock().map_err(|_| Issue::Busy)?;
+        let std::collections::hash_map::Entry::Vacant(slot) = jobs.entry(session_id) else {
+            return Err(Issue::Busy);
+        };
+        let cancel = CancellationToken::new();
+        slot.insert((id, cancel.clone()));
+        Ok(Job {
+            state: self,
+            session_id,
+            cancel,
+        })
+    }
+
+    fn take_drop(&self, token: Uuid) -> Result<Vec<PathBuf>> {
+        let mut current = self.drop_selection.lock().map_err(|_| Issue::DropExpired)?;
+        if !current
+            .as_ref()
+            .is_some_and(|drop| drop.token == token && drop.created.elapsed() < DROP_LIFETIME)
+        {
+            return Err(Issue::DropExpired);
+        }
+        current
+            .take()
+            .map(|drop| drop.paths)
+            .ok_or(Issue::DropExpired)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum DropEvent {
+    Over { x: f64, y: f64 },
+    Drop { x: f64, y: f64, token: Option<Uuid> },
+    Leave,
+}
+
+// `tauri.conf.json` keeps `dragDropEnabled: false` for Windows (WebView2). On
+// macOS and Linux we enable native file drops for SFTP uploads; in-app drags
+// (such as SQL identifiers) use Pointer Events so Wry's macOS drop handler does
+// not intercept them.
+pub(crate) fn enable_file_drop(mut context: Context<Wry>) -> Context<Wry> {
+    if let Some(window) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|window| window.label == "main")
+    {
+        window.drag_drop_enabled = true;
+    }
+    context
+}
+
+pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
+    if window.label() != "main" {
+        return;
+    }
+    let WindowEvent::DragDrop(event) = event else {
+        return;
+    };
+    let state = window.state::<TransferState>();
+    // Wry forwards AppKit points and GTK widget coordinates for these events.
+    // They already match the WebView's viewport coordinates, including Retina.
+    let event = match event {
+        DragDropEvent::Enter { paths, position } => {
+            state
+                .dragging_files
+                .store(!paths.is_empty(), Ordering::Relaxed);
+            if paths.is_empty() {
+                return;
+            }
+            DropEvent::Over {
+                x: position.x,
+                y: position.y,
+            }
+        }
+        DragDropEvent::Over { position } if state.dragging_files.load(Ordering::Relaxed) => {
+            DropEvent::Over {
+                x: position.x,
+                y: position.y,
+            }
+        }
+        DragDropEvent::Drop { paths, position } => {
+            state.dragging_files.store(false, Ordering::Relaxed);
+            if paths.is_empty() {
+                return;
+            }
+            let token = state.drop_selection.lock().ok().and_then(|mut current| {
+                *current = None;
+                if paths.len() > MAX_SELECTION {
+                    return None;
+                }
+                let token = Uuid::new_v4();
+                *current = Some(DropSelection {
+                    token,
+                    paths: paths.clone(),
+                    created: Instant::now(),
+                });
+                Some(token)
+            });
+            DropEvent::Drop {
+                x: position.x,
+                y: position.y,
+                token,
+            }
+        }
+        DragDropEvent::Leave => {
+            state.dragging_files.store(false, Ordering::Relaxed);
+            DropEvent::Leave
+        }
+        _ => return,
+    };
+    let _ = window.emit_to(
+        EventTarget::webview(window.label()),
+        "terminal-remote-drop",
+        &event,
+    );
+}
+
+struct Stop {
+    user: CancellationToken,
+    session: CancellationToken,
+    offline: watch::Receiver<bool>,
+}
+
+impl Stop {
+    async fn online<T>(&self, action: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.session.cancelled() => Err(Issue::Connection),
+            result = while_online(self.offline.clone(), Issue::Offline, action) => result,
+        }
+    }
+
+    async fn run<T>(&self, action: impl Future<Output = Result<T>>) -> Result<T> {
+        self.online(async {
+            tokio::select! {
+                biased;
+                () = self.user.cancelled() => Err(Issue::Cancelled),
+                result = action => result,
+            }
+        })
+        .await
+    }
+}
+
+async fn choose(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: &Request,
+) -> Result<Option<Vec<PathBuf>>> {
+    let folders = matches!(request, Request::UploadFolders { .. });
+    let download = matches!(request, Request::Download { .. });
+    tokio::task::spawn_blocking(move || {
+        let picker = app.dialog().file().set_parent(&window);
+        let files = if download {
+            picker
+                .set_title("Choose a download folder / 选择下载位置")
+                .blocking_pick_folder()
+                .map(|path| vec![path])
+        } else if folders {
+            picker
+                .set_title("Upload folders / 上传文件夹")
+                .blocking_pick_folders()
+        } else {
+            picker
+                .set_title("Upload files / 上传文件")
+                .blocking_pick_files()
+        };
+        files
+            .map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|path| path.into_path().map_err(|_| Issue::InvalidPath))
+                    .collect()
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|_| Issue::LocalIo)?
+}
+
+#[tauri::command]
+pub(crate) async fn terminal_transfer_remote_files(
+    window: WebviewWindow,
+    terminals: State<'_, TerminalState>,
+    transfers: State<'_, TransferState>,
+    session_id: Uuid,
+    id: Uuid,
+    request: Request,
+    on_progress: Channel<Progress>,
+) -> Result<Option<Outcome>> {
+    if window.label() != "main" {
+        return Err(Issue::Permission);
+    }
+    let app = window.app_handle().clone();
+    match &request {
+        Request::UploadFiles { directory }
+        | Request::UploadFolders { directory }
+        | Request::UploadDrop { directory, .. } => copy::absolute_path(directory)?,
+        Request::Download { path, .. } => {
+            copy::absolute_path(path)?;
+            copy::base_name(path)?;
+        }
+    }
+    let session = terminals.get(session_id).map_err(|_| Issue::Connection)?;
+    let (socket, cancelled) = session.ssh_channel().map_err(|_| Issue::Connection)?;
+    let offline = app.state::<crate::AppState>().subscribe_offline();
+    if crate::ops::is_offline_mode(&app)
+        .await
+        .map_err(|_| Issue::Connection)?
+    {
+        return Err(Issue::Offline);
+    }
+    let job = transfers.register(session_id, id)?;
+    let stop = Stop {
+        user: job.cancel.clone(),
+        session: cancelled,
+        offline,
+    };
+    let paths = if let Request::UploadDrop { token, .. } = request {
+        Some(transfers.take_drop(token)?)
+    } else {
+        // Pickers close through the system UI. Keep the job reserved while one is open.
+        choose(app, window, &request).await?
+    };
+    let Some(paths) = paths else { return Ok(None) };
+    if paths.is_empty() || paths.len() > MAX_SELECTION {
+        return Err(Issue::Limit);
+    }
+    let _permit = TRANSFERS.try_acquire().map_err(|_| Issue::Busy)?;
+    let _ = on_progress.send(Progress { bytes: 0, items: 0 });
+    let sftp = stop.run(copy::open_sftp(&socket)).await?;
+    let progress = move |event| {
+        let _ = on_progress.send(event);
+    };
+    let outcome = match request {
+        Request::UploadFiles { directory }
+        | Request::UploadFolders { directory }
+        | Request::UploadDrop { directory, .. } => {
+            copy::upload(&sftp.client, &stop, &directory, paths, progress).await
+        }
+        Request::Download { path, expected } => {
+            copy::download(&sftp.client, &stop, &path, expected, &paths[0], progress).await
+        }
+    };
+    Ok(Some(outcome))
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn terminal_cancel_remote_transfer(
+    transfers: State<'_, TransferState>,
+    session_id: Uuid,
+    id: Uuid,
+) {
+    if let Ok(jobs) = transfers.jobs.lock()
+        && let Some((active_id, token)) = jobs.get(&session_id)
+        && *active_id == id
+    {
+        token.cancel();
+    }
+}

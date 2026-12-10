@@ -2492,7 +2492,12 @@ fn safe_git_workspace_error(error: &git_workspace::GitWorkspaceError) -> String 
 ///
 /// Panics when Tauri cannot initialize the configured desktop runtime or local store.
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let context = terminal::remote_transfer::enable_file_drop(context);
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.manage(terminal::remote_transfer::TransferState::default());
     #[cfg(target_os = "macos")]
     let builder = builder
         .menu(desktop_menu::menu)
@@ -2595,6 +2600,8 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            terminal::remote_transfer::on_window_event(window, event);
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 startup_window::sync_window_background_for_theme(window, *theme);
             }
@@ -3033,8 +3040,14 @@ pub fn run() {
                 terminal::terminal_revoke_folder_access,
                 terminal::terminal_open_url,
                 terminal::terminal_write_clipboard,
+                terminal::screenshot::terminal_prepare_screenshot_upload,
                 terminal::screenshot::terminal_upload_screenshot,
+                terminal::screenshot::terminal_cancel_screenshot_upload,
                 terminal::remote_files::terminal_read_remote_path,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                terminal::remote_transfer::terminal_transfer_remote_files,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                terminal::remote_transfer::terminal_cancel_remote_transfer,
                 terminal::terminal_resolve_local_path,
                 terminal::terminal_open_local_path,
                 ops::ops_get_catalog,
@@ -3055,7 +3068,7 @@ pub fn run() {
             ];
             handler(invoke)
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build Nodal Studio desktop application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {

@@ -1,10 +1,11 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { useIsFetching, useQueryClient } from "@tanstack/react-query";
+import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
 import { readPanelWidth, writePanelWidth } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
 import type { CodeReviewDirectory, CodeReviewPlatform } from "../../platform/code-review";
-import type { TerminalPlatform, TerminalRemotePath } from "../../platform/terminal";
+import type { TerminalPlatform, TerminalRemotePath, TerminalRemoteTransferPlatform, TerminalRemoteTransferRequest } from "../../platform/terminal";
 import { DirectoryTree } from "../code-view/CodeDirectoryTree";
 import { CodeFileContent, CodeFileViewSwitcher, type CodeFileView } from "../code-view/CodeFileContent";
 import { CodeDocumentBreadcrumb } from "../code-view/CodeFileReview";
@@ -14,9 +15,13 @@ import { navigateFiles } from "../code-view/code-directory-tree-utils";
 import { readCodePreviewPreference } from "../code-view/code-preview-preferences";
 import { codeTextPreview } from "../code-view/code-review-file-types";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
+import { useCodeContextMenu } from "../code-view/use-code-context-menu";
 import "../code-view/code-review.css";
 import { IconButton } from "../IconButton";
 import { isKeyboardComposing } from "../keyboard-composition";
+import { createRemoteTransferStore, reportDropLimit, startRemoteTransfer, type RemoteTransferStore } from "./terminal-remote-transfer-store";
+import { TerminalRemoteTransferStatus } from "./TerminalRemoteTransferStatus";
+import { useTerminalRemoteDrop } from "./use-terminal-remote-drop";
 
 interface Props {
   id: string;
@@ -25,9 +30,14 @@ interface Props {
   focusPathOnOpen: boolean;
   readPath: NonNullable<TerminalPlatform["readRemotePath"]>;
   onCopy: (text: string) => void;
+  visible?: boolean;
+  transferPlatform?: TerminalRemoteTransferPlatform;
+  transferStore?: RemoteTransferStore;
 }
 
-interface PathRequest { path: string; expectedKind?: TerminalRemotePath["kind"] }
+const noTransfers = createRemoteTransferStore();
+type TreeMenuEvent = MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>;
+interface PathRequest { path: string | null; expectedKind?: TerminalRemotePath["kind"] }
 type PathResult = { request: PathRequest; failure?: unknown };
 type RemoteDirectory = Extract<TerminalRemotePath, { kind: "directory" }>;
 type RemoteFile = Extract<TerminalRemotePath, { kind: "file" }>;
@@ -42,6 +52,7 @@ const remoteErrors = {
   connection: "terminal.remoteFiles.connection",
   offline: "terminal.remoteFiles.offline",
   invalidPath: "terminal.remoteFiles.invalidPath",
+  workingDirectoryUnavailable: "terminal.remoteFiles.workingDirectoryUnavailable",
   notText: "terminal.remoteFiles.notText",
   timeout: "terminal.remoteFiles.timeout",
   busy: "terminal.remoteFiles.busy",
@@ -79,12 +90,14 @@ function treeDirectory(directory: RemoteDirectory, relativePath: string): CodeRe
   };
 }
 
-const RemoteFileTree = memo(function RemoteFileTree({ api, projectId, active, onOpen, onRefreshError }: {
+const RemoteFileTree = memo(function RemoteFileTree({ api, projectId, active, onOpen, onRefreshError, onFileMenu, onFolderMenu }: {
   api: Pick<CodeReviewPlatform, "directory">;
   projectId: string;
   active?: string;
   onOpen: (path: string) => void;
   onRefreshError: () => void;
+  onFileMenu?: (event: TreeMenuEvent, path: string) => void;
+  onFolderMenu?: (event: TreeMenuEvent, path: string) => void;
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
@@ -92,6 +105,7 @@ const RemoteFileTree = memo(function RemoteFileTree({ api, projectId, active, on
   return <DirectoryTree api={api} projectId={projectId} path="" active={active}
     focusedKey={focusedKey} onFocusRow={setFocusedKey} onOpen={onOpen} showHidden expanded={expanded}
     emptyMessage={t("terminal.remoteFiles.emptyDirectory")} showLoading={false} onRefreshError={onRefreshError}
+    onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} dropFolders={Boolean(onFolderMenu)}
     onToggle={([path]) => setExpanded((current) => {
       const next = new Set(current);
       if (next.has(path)) next.delete(path);
@@ -144,23 +158,70 @@ function RemotePathLoading({ floating }: { floating: boolean }) {
   </div>;
 }
 
-export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPathOnOpen, readPath, onCopy }: Props) {
+export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPathOnOpen, readPath, onCopy,
+  visible = true, transferPlatform, transferStore = noTransfers }: Props) {
   const { t } = useI18n();
   const client = useQueryClient();
   const body = useRef<HTMLDivElement>(null);
   const pathInput = useRef<HTMLInputElement>(null);
+  const treeRef = useRef<HTMLDivElement>(null);
   const treePanelId = useId();
   const [treeWidth, setTreeWidth] = useState(() => readPanelWidth(TREE.key, TREE.initial, TREE.min, TREE.max));
   const [treeHeight, setTreeHeight] = useState(() => readPanelWidth(STACKED_TREE.key, STACKED_TREE.initial, STACKED_TREE.min, STACKED_TREE.max));
   const [stacked, setStacked] = useState(false);
-  const [request, setRequest] = useState<PathRequest>(() => ({ path: terminalDirectory ?? "~", expectedKind: "directory" }));
-  const [draft, setDraft] = useState(request.path);
+  const [request, setRequest] = useState<PathRequest>(() => ({ path: terminalDirectory ?? null, expectedKind: "directory" }));
+  const [draft, setDraft] = useState(request.path ?? "");
   const [result, setResult] = useState<PathResult>();
   const [root, setRoot] = useState<string>();
   const [preview, setPreview] = useState<FilePreview>();
   const [directoryRefreshError, setDirectoryRefreshError] = useState<string>();
   const projectId = root ? treeId(sessionId, root) : undefined;
   const directoryReading = useIsFetching({ queryKey: codeReviewKeys.directories(projectId ?? treeId(sessionId, "")) }) > 0;
+  const transferring = useStore(transferStore, (jobs) => Boolean(jobs[sessionId] && !jobs[sessionId]?.outcome));
+  const menu = useCodeContextMenu();
+  const showMenu = menu.show;
+
+  const startTransfer = useCallback((request: TerminalRemoteTransferRequest) => {
+    if (!transferPlatform) return;
+    void startRemoteTransfer(transferStore, transferPlatform, sessionId, request).then((outcome) => {
+      if (!outcome?.completed || request.kind === "download") return;
+      const prefix = `ssh:${sessionId}:`;
+      void client.invalidateQueries({ predicate: ({ queryKey: [source, project, kind, path] }) => {
+        if (source !== "code-review" || kind !== "directory" || typeof project !== "string" || !project.startsWith(prefix) || typeof path !== "string") return false;
+        const base = project.slice(prefix.length);
+        return (path ? joinPath(base, path) : base) === request.directory;
+      } });
+    });
+  }, [client, sessionId, transferPlatform, transferStore]);
+
+  const dropFiles = useCallback((directory: string, token: string | null) => {
+    if (token) startTransfer({ kind: "uploadDrop", directory, token });
+    else if (!transferStore.getState()[sessionId] || transferStore.getState()[sessionId]?.outcome) {
+      reportDropLimit(transferStore, sessionId, directory);
+    }
+  }, [sessionId, startTransfer, transferStore]);
+  const dropDirectory = useTerminalRemoteDrop({ platform: transferPlatform, root, tree: treeRef,
+    enabled: visible && !transferring, onDrop: dropFiles });
+
+  const uploadActions = useCallback((directory: string) => [
+    { label: t("terminal.transfer.chooseFiles"), disabled: transferring, run: () => startTransfer({ kind: "uploadFiles", directory }) },
+    { label: t("terminal.transfer.chooseFolders"), disabled: transferring, run: () => startTransfer({ kind: "uploadFolders", directory }) },
+  ], [startTransfer, t, transferring]);
+
+  const downloadAction = useCallback((path: string, expected: TerminalRemotePath["kind"], separatorBefore = false) => ({
+    label: t(expected === "directory" ? "terminal.transfer.downloadFolder" : "terminal.transfer.downloadFile"),
+    disabled: transferring || path === "/", separatorBefore,
+    run: () => startTransfer({ kind: "download", path, expected }),
+  }), [startTransfer, t, transferring]);
+
+  const showFileMenu = useCallback((event: TreeMenuEvent, path: string) => {
+    if (root) showMenu(event, path.split("/").at(-1) ?? path, [downloadAction(joinPath(root, path), "file")]);
+  }, [downloadAction, root, showMenu]);
+  const showFolderMenu = useCallback((event: TreeMenuEvent, path: string) => {
+    if (!root) return;
+    const directory = path ? joinPath(root, path) : root;
+    showMenu(event, directory.split("/").at(-1) || "/", [...uploadActions(directory), downloadAction(directory, "directory", true)]);
+  }, [downloadAction, root, showMenu, uploadActions]);
 
   useLayoutEffect(() => {
     const element = body.current;
@@ -204,10 +265,10 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
         setRoot(node.path);
         setPreview(undefined);
         setDirectoryRefreshError(undefined);
-        setDraft((value) => value === request.path ? node.path : value);
+        setDraft((value) => value === (request.path ?? "") ? node.path : value);
       } else {
         // Wrapping a single generated line can make the reader measure it repeatedly.
-        setPreview({ ...node, path: request.path, wrap: !/^[^\r\n]{4096}/m.test(node.text) });
+        setPreview({ ...node, path: request.path ?? "", wrap: !/^[^\r\n]{4096}/m.test(node.text) });
       }
       setResult({ request });
     }, (failure: unknown) => {
@@ -230,14 +291,14 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
   const failed = !pending && result && "failure" in result ? result : undefined;
   const failureMessage = failed ? errorMessage(failed.failure)
     : projectId && directoryRefreshError === projectId ? "terminal.remoteFiles.directoryRefreshFailed" : undefined;
-  const parent = parentPath(preview?.path ?? root ?? request.path);
+  const parent = parentPath(preview?.path ?? root ?? request.path ?? "");
   const rootPrefix = root && joinPath(root, "");
   const selectedPath = preview && rootPrefix && preview.path.startsWith(rootPrefix) ? preview.path.slice(rootPrefix.length) : undefined;
   const tree = stacked ? STACKED_TREE : TREE;
   const treeSize = stacked ? treeHeight : treeWidth;
 
-  const open = useCallback((path: string, expectedKind?: TerminalRemotePath["kind"]) => {
-    setDraft(path);
+  const open = useCallback((path: string | null, expectedKind?: TerminalRemotePath["kind"]) => {
+    setDraft(path ?? "");
     setRequest({ path, expectedKind });
   }, []);
 
@@ -250,9 +311,9 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!draft) return;
-    const directory = (preview && parentPath(preview.path)) || root || terminalDirectory || "~";
+    const directory = (preview && parentPath(preview.path)) || root || terminalDirectory;
     const absolute = draft.startsWith("/") || draft === "~" || draft.startsWith("~/");
-    open(absolute ? draft : joinPath(directory, draft));
+    open(absolute || !directory ? draft : joinPath(directory, draft));
   }
 
   function refresh() {
@@ -268,9 +329,16 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
         <IconButton className="terminal-header-tool" icon="chevronUp" label={t("terminal.remoteFiles.parent")} disabled={!parent}
           onClick={() => { if (parent) open(parent, "directory"); }} />
         <IconButton className="terminal-header-tool" icon="terminal" label={t("terminal.remoteFiles.terminalDirectory")}
-          disabled={!terminalDirectory} onClick={() => { if (terminalDirectory) open(terminalDirectory, "directory"); }} />
+          onClick={() => open(terminalDirectory ?? null, "directory")} />
         <IconButton className="terminal-header-tool" icon="refresh" label={t("terminal.remoteFiles.refresh")}
           onClick={refresh} aria-disabled={reading || undefined} />
+        {transferPlatform && root && <IconButton className="terminal-header-tool" icon="more" label={t("terminal.transfer.actions")}
+          data-transfer-actions="" aria-haspopup="menu"
+          aria-expanded={menu.trigger?.hasAttribute("data-transfer-actions") ?? false} onClick={(event) => {
+            if (menu.trigger === event.currentTarget) menu.close();
+            else showMenu(event, t("terminal.transfer.actions"), [...uploadActions(root),
+              preview?.path.startsWith("/") && !pending ? downloadAction(preview.path, "file", true) : downloadAction(root, "directory", true)]);
+          }} />}
       </div>
       <div className="terminal-remote-files-location">
         <input
@@ -291,11 +359,13 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
     </form>
     <div ref={body} className="terminal-remote-files-body" data-stacked={stacked || undefined}>
       {root && projectId && <>
-        <div id={treePanelId} className="terminal-remote-files-tree code-review-file-list"
+        <div ref={treeRef} id={treePanelId} className="terminal-remote-files-tree code-review-file-list"
           style={stacked ? { height: treeSize, maxHeight: `${tree.ratio * 100}%` } : { width: treeSize, maxWidth: `${tree.ratio * 100}%` }}
+          onContextMenu={transferPlatform ? (event) => showFolderMenu(event, "") : undefined}
           onKeyDown={navigateFiles}>
           <RemoteFileTree key={projectId} api={directoryApi} projectId={projectId} active={selectedPath}
-            onOpen={openTreeFile} onRefreshError={showDirectoryRefreshError} />
+            onOpen={openTreeFile} onRefreshError={showDirectoryRefreshError}
+            onFileMenu={transferPlatform ? showFileMenu : undefined} onFolderMenu={transferPlatform ? showFolderMenu : undefined} />
         </div>
         <CodePanelDivider orientation={stacked ? "horizontal" : "vertical"} panelId={treePanelId} label={t("codeReview.files")}
           size={treeSize} min={tree.min} max={tree.max} ratio={tree.ratio} growToward="end"
@@ -311,6 +381,11 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
         {preview ? <RemoteFileReader file={preview} selectedPath={selectedPath} onCopy={onCopy} />
           : !pending && !failed && root && <p className="terminal-remote-files-status">{t("terminal.remoteFiles.chooseFile")}</p>}
       </section>
+      {dropDirectory && <div className="terminal-remote-drop-hint" role="status">
+        {t("terminal.transfer.dropTo")} <bdi>{dropDirectory}</bdi>
+      </div>}
     </div>
+    {transferPlatform && <TerminalRemoteTransferStatus store={transferStore} platform={transferPlatform} sessionId={sessionId} />}
+    {visible && menu.surface}
   </>;
 }

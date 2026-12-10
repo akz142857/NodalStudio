@@ -4,7 +4,7 @@ import type {
   CodeWorkspaceChangeEvent,
 } from "./code-review";
 import type { HostTunnelRuntime, OpsPlatform } from "./ops";
-import type { TerminalPlatform, TerminalStreamEvent } from "./terminal";
+import type { TerminalPlatform, TerminalRemoteDrop, TerminalRemoteTransferProgress, TerminalStreamEvent } from "./terminal";
 import { Channel } from "@tauri-apps/api/core";
 
 const terminalTextEncoder = new TextEncoder();
@@ -270,10 +270,36 @@ export class TauriPlatform implements NodalStudioPlatform {
     pickFolder: () => invoke("pick_workspace_path", { kind: "terminalFolder" }),
     openUrl: (url) => invoke("terminal_open_url", { url }),
     writeClipboardText: (text) => invoke("terminal_write_clipboard", { text }),
-    uploadScreenshot: (sessionId, bytes) => invoke("terminal_upload_screenshot", bytes, {
-      headers: { "x-nodal-session-id": sessionId },
-    }),
+    uploadScreenshot: async (sessionId, bytes, signal) => {
+      signal?.throwIfAborted();
+      const uploadId = await invoke<string>("terminal_prepare_screenshot_upload", { sessionId });
+      const cancel = () => {
+        void invoke("terminal_cancel_screenshot_upload", { sessionId, uploadId }).catch(() => {});
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        signal?.throwIfAborted();
+        return await invoke("terminal_upload_screenshot", bytes, {
+          headers: { "x-nodal-session-id": sessionId, "x-nodal-upload-id": uploadId },
+        });
+      } catch (error) {
+        cancel();
+        throw error;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+      }
+    },
     readRemotePath: (sessionId, path, expectedKind) => invoke("terminal_read_remote_path", { sessionId, path, expectedKind }),
+    remoteTransfers: /Mac|Linux/i.test(navigator.platform) ? {
+      listenForDrop: (callback) => listen<TerminalRemoteDrop>("terminal-remote-drop", (event) => callback(event.payload),
+        { target: { kind: "Webview", label: "main" } }),
+      start: (sessionId, id, request, onProgress) => {
+        const progress = new Channel<TerminalRemoteTransferProgress>();
+        progress.onmessage = onProgress;
+        return invoke("terminal_transfer_remote_files", { sessionId, id, request, onProgress: progress });
+      },
+      cancel: (sessionId, id) => invoke("terminal_cancel_remote_transfer", { sessionId, id }),
+    } : undefined,
     resolveLocalPath: (sessionId, path, cwd) => invoke("terminal_resolve_local_path", { sessionId, path, cwd }),
     openLocalPath: (sessionId, path) => invoke("terminal_open_local_path", { sessionId, path }),
   };

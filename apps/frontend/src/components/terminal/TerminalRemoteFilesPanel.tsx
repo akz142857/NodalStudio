@@ -5,11 +5,12 @@ import type { TerminalPlatform } from "../../platform/terminal";
 import { CodePanelDivider } from "../code-view/CodePanelDivider";
 import { IconButton } from "../IconButton";
 import { isKeyboardComposing } from "../keyboard-composition";
+import type { RemoteTransferStore } from "./terminal-remote-transfer-store";
 
 const PANEL = { key: "nodalstudio:terminal:remote-files-width", initial: 680, min: 350, max: 1200, ratio: 0.78 };
 const TerminalRemoteFiles = lazy(() => import("./TerminalRemoteFiles").then(({ TerminalRemoteFiles }) => ({ default: TerminalRemoteFiles })));
 
-export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, terminalDirectory, focusPathOnOpen, readPath, onCopy, onClose }: {
+export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, terminalDirectory, focusPathOnOpen, readPath, onCopy, onClose, transferPlatform, transferStore }: {
   id: string;
   sessionId: string;
   host: string;
@@ -19,6 +20,8 @@ export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, termina
   readPath: NonNullable<TerminalPlatform["readRemotePath"]>;
   onCopy: (text: string) => void;
   onClose: () => void;
+  transferPlatform?: TerminalPlatform["remoteTransfers"];
+  transferStore?: RemoteTransferStore;
 }) {
   const { t } = useI18n();
   const [width, setWidth] = useState(() => readPanelWidth(PANEL.key, PANEL.initial, PANEL.min, PANEL.max));
@@ -40,7 +43,7 @@ export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, termina
       </header>
       <Suspense fallback={<p className="terminal-remote-files-status" role="status">{t("terminal.remoteFiles.loading")}</p>}>
         <TerminalRemoteFiles id={id} sessionId={sessionId} terminalDirectory={terminalDirectory} focusPathOnOpen={focusPathOnOpen}
-          readPath={readPath} onCopy={onCopy} />
+          readPath={readPath} onCopy={onCopy} visible={visible} transferPlatform={transferPlatform} transferStore={transferStore} />
       </Suspense>
     </aside>
   </>;

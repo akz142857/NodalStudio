@@ -2,6 +2,8 @@
 mod links;
 mod process;
 pub(crate) mod remote_files;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod remote_transfer;
 pub(crate) mod screenshot;
 mod session;
 pub(crate) mod shell;
