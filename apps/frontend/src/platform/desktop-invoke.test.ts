@@ -70,11 +70,10 @@ describe("update IPC guard", () => {
     await Promise.all([installation, acknowledgement]);
   });
 
-  it("does not block installation on read-only probes, browser bridge, or background discovery", async () => {
+  it("does not block installation on read-only probes or background discovery", async () => {
     const finishers: Array<() => void> = [];
     const backgroundCommands = [
       "browser_bridge_status",
-      "browser_bridge_pick_element",
       "probe_local_preview_ports",
       "discover_codex_sessions",
       "discover_external_agent_sessions",
@@ -94,6 +93,29 @@ describe("update IPC guard", () => {
     for (const finish of finishers) finish();
   });
 
+  it.each([
+    "browser_bridge_capture_screenshot",
+    "browser_bridge_pick_element",
+    "terminal_write",
+  ])("protects an in-flight %s before restarting", async (command) => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    native.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const active = invoke(command);
+    const installation = invoke("install_update");
+    const blocked = expect(installation).rejects.toMatchObject({ commands: [command] });
+
+    expect(native).not.toHaveBeenCalledWith("install_update");
+    await vi.advanceTimersByTimeAsync(1_500);
+    await blocked;
+    expect(native).not.toHaveBeenCalledWith("install_update");
+
+    finish();
+    await active;
+    native.mockResolvedValueOnce(undefined);
+    await expect(invoke("install_update")).resolves.toBeUndefined();
+  });
+
   it("fails closed for active agent turns, mutating writes, and unknown commands", async () => {
     expect(isUpdateBlockingCommand("run_agent_cli_turn")).toBe(true);
     expect(isUpdateBlockingCommand("send_agent_chat_completion")).toBe(true);
@@ -108,6 +130,7 @@ describe("update IPC guard", () => {
     expect(isUpdateBlockingCommand("snapshot_legacy_agent_sessions")).toBe(true);
     expect(isUpdateBlockingCommand("prepare_upgrade_celebration")).toBe(true);
     expect(isUpdateBlockingCommand("write_unknown_future_command")).toBe(true);
+    expect(isUpdateBlockingCommand("browser_bridge_unknown_future_command")).toBe(true);
 
     expect(isUpdateBlockingCommand("browser_bridge_status")).toBe(false);
     expect(isUpdateBlockingCommand("discover_codex_sessions")).toBe(false);

@@ -15,10 +15,8 @@ const PASS_THROUGH_DURING_INSTALL = new Set<string>([
   "terminal_ack",
 ]);
 
-// Fail-closed classification: only explicitly verified read-only, background discovery,
-// regenerable cache, probe, cancellation, ephemeral browser-bridge, and non-persisting
-// terminal control commands are exempt from blocking an update restart. Every other
-// command (including unknown future commands) remains protected by default.
+// Read-only command families and explicitly listed background or transient commands
+// are exempt from the pre-install wait. Commands outside these exemptions remain protected.
 const NON_BLOCKING_PREFIXES = [
   "get_",
   "list_",
@@ -36,10 +34,11 @@ const NON_BLOCKING_PREFIXES = [
   "probe_",
   "validate_",
   "cancel_",
-  "browser_bridge_",
 ] as const;
 
 const NON_BLOCKING_COMMANDS = new Set<string>([
+  // Status polling can be interrupted. Browser evidence capture must finish before restart.
+  "browser_bridge_status",
   // Background external session discovery (read-only CLI probes + regenerable local cache).
   "discover_codex_sessions",
   "discover_external_agent_sessions",
@@ -78,7 +77,7 @@ const NON_BLOCKING_COMMANDS = new Set<string>([
   "ops_scan_ssh_config",
   "ops_build_ssh_command",
   "ops_test_host",
-  // Non-persisting interactive terminal control commands (transfers & screenshot uploads stay protected).
+  // Transient terminal controls. Input writes, transfers, and screenshot uploads stay protected.
   "terminal_list_profiles",
   "terminal_get_cwd",
   "terminal_report_cwd",
@@ -92,7 +91,6 @@ const NON_BLOCKING_COMMANDS = new Set<string>([
   "terminal_cancel_remote_transfer",
   "terminal_interrupt",
   "terminal_kill",
-  "terminal_write",
   // Other read-only fetches, connection tests, and ephemeral UI helpers.
   "fetch_network_table_row",
   "load_sqlite_table",
