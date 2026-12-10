@@ -292,6 +292,7 @@ describe("startup workspace restoration", () => {
     localStorage.setItem("nodalstudio:last-workspace-mode", "agents");
     const { mount } = setup();
     mount();
+    await act(async () => { await import("./components/agents/AgentsWorkspace"); });
     const workspace = await screen.findByRole("region", { name: "Agents" });
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
     expect(navigation.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
