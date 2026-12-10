@@ -5570,12 +5570,12 @@ mod tests {
                 HeaderValue::from_str(v).unwrap(),
             );
         }
-        let resp = handle_mcp_post(
+        let resp = Box::pin(handle_mcp_post(
             AxumState(inner.clone()),
             AxumPath(context_id.to_string()),
             headers,
             Json(payload),
-        )
+        ))
         .await;
         let status = resp.status();
         let resp_headers = resp.headers().clone();

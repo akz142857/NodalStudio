@@ -1785,7 +1785,7 @@ pub(crate) async fn execute_cli_turn_internal(
         let emit = |event: codex_app_server::Emission<'_>| {
             codex_app_server::emit(&app, &request_id, event);
         };
-        return codex_app_server::run(codex_app_server::Launch {
+        return Box::pin(codex_app_server::run(codex_app_server::Launch {
             emit: &emit,
             active: &cli_state.active,
             child,
@@ -1799,7 +1799,7 @@ pub(crate) async fn execute_cli_turn_internal(
             read_only,
             cancel: cancel_rx,
             approvals: approval_rx,
-        })
+        }))
         .await;
     }
 
