@@ -34,7 +34,7 @@ const nodalCodeHighlighter: CodeHighlighterAdapter = {
   },
 };
 
-export function NodalRendererProvider({ children }: { children: ReactNode }) {
+export function NodalRendererProvider({ children, allowLocalImages = true }: { children: ReactNode; allowLocalImages?: boolean }) {
   const { t } = useI18n();
   const adapter = useMemo<AgentRendererHostAdapter>(
     () => ({
@@ -74,13 +74,13 @@ export function NodalRendererProvider({ children }: { children: ReactNode }) {
       },
       renderIcon: (name) => <ActionIcon name={name} />,
       highlighter: nodalCodeHighlighter,
-      resolveLocalImage: readAgentPreviewImage,
+      resolveLocalImage: allowLocalImages ? readAgentPreviewImage : undefined,
       openExternalUrl: openPlatformExternalUrl,
       renderToolTrace: (tools, running, activities) => (
         <TurnToolActivityBar toolsUsed={tools} running={running} activities={activities} />
       ),
     }),
-    [t],
+    [allowLocalImages, t],
   );
 
   return (
@@ -90,9 +90,9 @@ export function NodalRendererProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function AgentContentCanvas(props: AgentContentCanvasProps) {
+export function AgentContentCanvas({ allowLocalImages, ...props }: AgentContentCanvasProps & { allowLocalImages?: boolean }) {
   return (
-    <NodalRendererProvider>
+    <NodalRendererProvider allowLocalImages={allowLocalImages}>
       <BaseAgentContentCanvas {...props} />
     </NodalRendererProvider>
   );

@@ -964,7 +964,7 @@ export function TerminalPane({
         }
         sessionIdRef.current = result.sessionId;
         sessionKindRef.current = result.sessionKind;
-        screenshotUploadRef.current = result.sessionKind === "ssh" && result.screenshotUploadAvailable === true;
+        screenshotUploadRef.current = result.sessionKind === "ssh" && result.sshChannelAvailable === true;
         lastSentSizeRef.current = {
           sessionId: result.sessionId,
           cols: initialCols,
@@ -973,12 +973,12 @@ export function TerminalPane({
         onUpdatePaneRef.current(paneIdRef.current, {
           sessionId: result.sessionId,
           shellName: result.shellName,
-          cwd: result.initialCwd,
+          cwd: result.sessionKind === "ssh" ? undefined : result.initialCwd,
           sessionKind: result.sessionKind,
           cwdSource: result.cwdSource,
           interruptMode: result.interruptMode,
           jobControl: result.jobControl,
-          screenshotUploadAvailable: screenshotUploadRef.current,
+          sshChannelAvailable: result.sshChannelAvailable,
           status: "running",
           exitCode: undefined,
           lastCommandExitCode: undefined,
@@ -1458,7 +1458,7 @@ export function TerminalPane({
       run: () => { if (menuCodeFile) codeNavigation?.open(menuCodeFile); },
     }] : []),
     {
-      label: pane.sshHostName && pane.status === "running" && pane.screenshotUploadAvailable && api.uploadScreenshot
+      label: pane.sshHostName && pane.status === "running" && pane.sshChannelAvailable && api.uploadScreenshot
         ? t("terminal.screenshot.pasteTo", { value0: pane.sshHostName })
         : t("terminal.paneMenu.paste"),
       leading: <ActionIcon name="paste" />,

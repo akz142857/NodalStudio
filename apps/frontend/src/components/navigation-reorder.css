@@ -5,7 +5,6 @@
 
 [data-navigation-dragging],
 [data-navigation-dragging] [data-navigation-item] { cursor: grabbing; }
-[data-navigation-dragging] .icon-action-tooltip { visibility: hidden; }
 
 @media (prefers-reduced-motion: no-preference) {
   [data-navigation-reorder="vertical"] { --navigation-wiggle-angle: 2.5deg; }

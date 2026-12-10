@@ -1,9 +1,11 @@
 //! Integrated PTY terminal manager and Tauri IPC commands.
 mod links;
 mod process;
+pub(crate) mod remote_files;
 pub(crate) mod screenshot;
 mod session;
 pub(crate) mod shell;
+mod ssh_channel;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -64,7 +66,7 @@ pub(crate) struct TerminalRevokeFolderResult {
 
 pub(crate) struct SshTerminalResources {
     control_dir: Option<tempfile::TempDir>,
-    cancel_upload: tokio_util::sync::CancellationToken,
+    cancellation: tokio_util::sync::CancellationToken,
     _host: PreparedSshHost,
     _askpass: Option<crate::connection_security::OpsAskpass>,
 }
@@ -243,7 +245,7 @@ pub(crate) struct TerminalSpawnResult {
     pub cwd_source: TerminalCwdSource,
     pub interrupt_mode: TerminalInterruptMode,
     pub job_control: bool,
-    pub screenshot_upload_available: bool,
+    pub ssh_channel_available: bool,
 }
 
 #[tauri::command]
@@ -424,7 +426,7 @@ pub(crate) async fn terminal_spawn(
         let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
         let prepared = prepare_ssh_host(&host).await?;
         let mut args = build_ssh_base_args(&prepared.profile, &all_hosts, false);
-        let control_dir = screenshot::configure_master(&mut args);
+        let control_dir = ssh_channel::configure_master(&mut args);
 
         let host_id = host.id;
         let auth = host.auth;
@@ -505,7 +507,7 @@ pub(crate) async fn terminal_spawn(
                 rows,
                 Some(SshTerminalResources {
                     control_dir,
-                    cancel_upload: tokio_util::sync::CancellationToken::new(),
+                    cancellation: tokio_util::sync::CancellationToken::new(),
                     _host: prepared,
                     _askpass: askpass,
                 }),
@@ -667,7 +669,7 @@ pub(crate) async fn terminal_spawn(
         cwd_source: outcome.cwd_source,
         interrupt_mode: outcome.interrupt_mode,
         job_control: outcome.job_control,
-        screenshot_upload_available: outcome.session.can_upload_screenshot(),
+        ssh_channel_available: outcome.session.can_open_ssh_channel(),
     })
 }
 

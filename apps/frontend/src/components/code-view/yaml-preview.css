@@ -40,6 +40,8 @@
 /* Toolbar additions */
 .code-yaml-reader-actions {
   flex-wrap: wrap;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .code-yaml-mode-switcher {

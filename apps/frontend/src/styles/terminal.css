@@ -782,6 +782,130 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   display: flex;
 }
 
+.terminal-remote-files.code-review {
+  container-type: inline-size;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+  border-inline-start: 1px solid var(--ds-separator);
+  background: var(--ds-sidebar);
+}
+
+.terminal-remote-files[hidden] { display: none; }
+
+.terminal-remote-files-header,
+.terminal-remote-files-path {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--ds-space-1);
+  padding: var(--ds-space-1) var(--ds-space-2);
+  border-block-end: 1px solid var(--ds-separator);
+}
+
+.terminal-remote-files-header h2 {
+  min-inline-size: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-remote-files-host {
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  text-align: end;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-remote-files-path input {
+  flex: 1;
+  min-inline-size: 0;
+  block-size: var(--ds-control-height-small);
+  padding-inline: var(--ds-space-1);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font: var(--ds-text-caption) var(--ds-font-mono);
+}
+
+.terminal-remote-files-navigation,
+.terminal-remote-files-location {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  min-inline-size: 0;
+}
+
+.terminal-remote-files-navigation,
+.terminal-remote-files-location > .ds-button {
+  flex: none;
+}
+
+.terminal-remote-files-navigation .icon-button[aria-disabled="true"] { opacity: .5; }
+.terminal-remote-files-location { flex: 1; }
+
+@container (max-width: 21rem) {
+  .terminal-remote-files-path { flex-wrap: wrap; }
+  .terminal-remote-files-location { flex-basis: 100%; }
+}
+
+.terminal-remote-files-body {
+  display: flex;
+  flex: 1;
+  min-block-size: 0;
+}
+
+.terminal-remote-files-body[data-stacked] { flex-direction: column; }
+
+.terminal-remote-files-tree.code-review-file-list {
+  flex: none;
+  min-inline-size: 0;
+  border-inline-end: 1px solid var(--ds-separator);
+}
+
+.terminal-remote-files-body[data-stacked] .terminal-remote-files-tree { border-inline-end: 0; }
+
+.terminal-remote-files-document {
+  position: relative;
+  container-type: inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+  background: var(--ds-surface);
+}
+
+.terminal-remote-files-status {
+  margin: 0;
+  padding: var(--ds-space-2) var(--ds-space-3);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.terminal-remote-files-error {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  border-block-end: 1px solid var(--ds-separator);
+}
+
+.terminal-remote-files-error > .terminal-remote-files-status { color: var(--ds-danger); }
+.terminal-remote-files-error > .ds-button { margin: 0 var(--ds-space-2) var(--ds-space-1); }
+
 .terminal-empty-wrap {
   display: grid;
   flex: 1 1 auto;
@@ -854,6 +978,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .terminal-markdown-preview {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -1539,7 +1664,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   font-variant-numeric: tabular-nums;
 }
 
-.ops-activity-rail .icon-action-tooltip { inset: 0 auto auto calc(100% + 5px); padding: 5px 8px; font-size: var(--ds-text-caption); }
+.ops-activity-rail { --icon-tooltip-placement: side; }
 
 /* Ops SSH Sidebar */
 .ops-ssh-sidebar {
@@ -1617,16 +1742,6 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 .terminal-workspace .terminal-header-tool::before {
   inset: 2px;
   border-radius: var(--ds-radius-control);
-}
-
-.terminal-workspace :is(.ops-sidebar-header-actions, .terminal-session-details > header) .icon-action-tooltip {
-  top: calc(100% + var(--ds-space-1));
-  padding: var(--ds-space-1) var(--ds-space-2);
-  box-shadow: var(--ds-shadow-floating);
-  font-size: var(--ds-text-caption);
-}
-.terminal-workspace :is(.ops-sidebar-header-actions, .terminal-session-details > header) .icon-action-tooltip::before {
-  height: var(--ds-space-1);
 }
 
 .ops-sidebar-search-wrap {

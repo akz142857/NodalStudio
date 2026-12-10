@@ -68,7 +68,7 @@ export interface TerminalSpawnResult {
   cwdSource?: TerminalCwdSource;
   interruptMode?: TerminalInterruptMode;
   jobControl?: boolean;
-  screenshotUploadAvailable?: boolean;
+  sshChannelAvailable?: boolean;
 }
 
 export interface TerminalRevokeFolderResult {
@@ -80,6 +80,10 @@ export interface TerminalLocalPath {
   path: string;
   kind: "file" | "html" | "directory";
 }
+
+export type TerminalRemotePath =
+  | { kind: "directory"; path: string; entries: { name: string; kind: "directory" | "file" }[]; truncated: boolean }
+  | { kind: "file"; text: string; truncated: boolean };
 
 export type TerminalStreamEvent =
   | { kind: "data"; bytes: Uint8Array | number[]; seq?: number }
@@ -105,6 +109,7 @@ export interface TerminalPlatform {
   openUrl(url: string): Promise<void>;
   writeClipboardText?(text: string): Promise<void>;
   uploadScreenshot?(sessionId: string, bytes: Uint8Array): Promise<string>;
+  readRemotePath?: (sessionId: string, path: string, expectedKind?: TerminalRemotePath["kind"]) => Promise<TerminalRemotePath>;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;
 }

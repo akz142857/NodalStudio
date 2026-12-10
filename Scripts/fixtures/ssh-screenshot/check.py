@@ -1,4 +1,4 @@
-"""Run the screenshot integration test against an isolated OpenSSH server over pipes."""
+"""Exercise terminal SSH file reads and screenshot uploads against an isolated OpenSSH server."""
 import getpass
 import os
 from pathlib import Path
@@ -91,7 +91,9 @@ PidFile {root}/pid
         print(f"OpenSSH authenticated. Remote login shell: {shell}. Banner: 20001 bytes.", flush=True)
         subprocess.run([
             "cargo", "test", "--locked", "-p", "nodalstudio-desktop", "--lib",
-            "terminal::screenshot::tests::real_ssh_upload_and_offline_cleanup", "--", "--ignored", "--exact",
+            "--", "--ignored", "--exact", "--test-threads=1",
+            "terminal::remote_files::tests::reads_paths_over_an_existing_ssh_connection",
+            "terminal::screenshot::tests::real_ssh_upload_and_offline_cleanup",
         ], cwd=REPO, env={**os.environ, "NODAL_TEST_SCREENSHOT_FIXTURE": str(root)}, check=True)
     finally:
         (root / "resume").touch()

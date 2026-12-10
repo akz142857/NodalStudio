@@ -1,10 +1,16 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
 import { Text } from "@codemirror/state";
 import { useI18n } from "../../i18n";
 import { AgentContentCanvas, parseAgentDocument } from "../agents/renderer";
 import { IconButton } from "../IconButton";
 import { sourceChanges } from "./code-review-source-changes";
 import "./markdown-content.css";
+
+const MarkdownImageLoading = createContext(true);
+
+export function MarkdownImageLoadingProvider({ allowLinkedImages, children }: { allowLinkedImages: boolean; children: ReactNode }) {
+  return <MarkdownImageLoading value={allowLinkedImages}>{children}</MarkdownImageLoading>;
+}
 
 export function MarkdownContent({
   text,
@@ -21,11 +27,13 @@ export function MarkdownContent({
   renderBlockedImage?: (image: { src: string; alt: string }) => ReactNode;
   headingPrefix?: string;
 }) {
+  const allowLinkedImages = useContext(MarkdownImageLoading);
   return (
     <AgentContentCanvas
       text={text}
       onCopy={onCopy}
-      allowRemoteImages={allowRemoteImages}
+      allowLocalImages={allowLinkedImages}
+      allowRemoteImages={allowLinkedImages && allowRemoteImages}
       renderBlockedImage={renderBlockedImage}
       headingPrefix={headingPrefix}
       generateHeadingIds

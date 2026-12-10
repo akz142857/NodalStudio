@@ -50,6 +50,15 @@ export function isYamlPreviewable(path: string): boolean {
   return yamlPreviewExtensions.has(filename.slice(dot + 1).toLowerCase());
 }
 
+export type CodeTextPreview = "markdown" | "yaml" | "svg";
+
+export function codeTextPreview(path: string, { markdown = true, yaml = true, svg = true } = {}): CodeTextPreview | undefined {
+  if (markdown && isMarkdownPreviewable(path)) return "markdown";
+  if (yaml && isYamlPreviewable(path)) return "yaml";
+  if (svg && fileExtension(path) === "svg") return "svg";
+  return undefined;
+}
+
 const mediaKindByExtension: Record<string, "image" | "video" | "audio" | "pdf"> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image",
   bmp: "image", ico: "image", avif: "image", svg: "image",

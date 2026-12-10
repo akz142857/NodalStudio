@@ -579,36 +579,30 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
 :root[data-reduce-motion="true"] .refresh-button[aria-busy="true"] svg,
 :root[data-reduce-motion="true"] .ds-icon-spinner { animation: none; }
 .icon-action-tooltip {
-  position: absolute;
+  position: fixed;
   z-index: var(--ds-layer-tooltip);
-  top: calc(100% + 10px);
-  right: 0;
+  box-sizing: border-box;
   width: max-content;
-  max-width: min(300px, calc(var(--ds-viewport-width) - 24px));
-  padding: 9px 11px;
+  max-width: min(300px, calc(var(--ds-viewport-width) - 12px));
+  padding: var(--ds-space-1) var(--ds-space-2);
   border: 1px solid var(--ds-border);
   border-radius: var(--ds-radius-menu);
   color: var(--ds-text);
   background: var(--ds-control);
-  box-shadow: var(--ds-shadow-popover);
-  font-size: var(--ds-text-control);
-  line-height: 1.45;
-  text-align: left;
-  white-space: normal;
-}
-.icon-action-tooltip::before { position: absolute; right: 0; bottom: 100%; width: 100%; height: 11px; content: ""; }
-.icon-action-tooltip strong { display: block; font-weight: 600; }
-.icon-action-tooltip > span { display: block; margin-top: 3px; color: var(--ds-secondary); }
-.icon-action-tooltip[data-floating] {
-  position: fixed;
-  inset: auto;
-  padding: var(--ds-space-1) var(--ds-space-2);
-  overflow-wrap: anywhere;
   box-shadow: var(--ds-shadow-floating);
   font-size: var(--ds-text-caption);
-  pointer-events: none;
+  line-height: 1.45;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.icon-action-tooltip[data-floating]::before { content: none; }
+.icon-action-tooltip::before { position: absolute; content: ""; }
+.icon-action-tooltip[data-side="bottom"]::before { inset: auto 0 100%; height: 6px; }
+.icon-action-tooltip[data-side="top"]::before { inset: 100% 0 auto; height: 6px; }
+.icon-action-tooltip[data-side="right"]::before { inset: 0 100% 0 auto; width: 6px; }
+.icon-action-tooltip[data-side="left"]::before { inset: 0 auto 0 100%; width: 6px; }
+.icon-action-tooltip strong { display: block; font-weight: 600; }
+.icon-action-tooltip > span { display: block; margin-top: 3px; color: var(--ds-secondary); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .notification-button b { position: absolute; top: 6px; right: 5px; display: grid; place-items: center; min-width: 15px; height: 15px; padding: 0 3px; border: 1.5px solid var(--ds-sidebar); border-radius: var(--ds-radius-pill); color: var(--ds-on-accent); background: var(--ds-danger-fill); font-size: var(--ds-text-badge); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
 .connection-folder-badge {

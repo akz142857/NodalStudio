@@ -26,6 +26,7 @@ import { useNavigationReorder } from "../use-navigation-reorder";
 import { CODE_SHORTCUTS, codeShortcutEvent, DOUBLE_TAP_MAX_HOLD_MS, DOUBLE_TAP_MAX_INTERVAL_MS, formatCommandShortcut, isRightShiftKeyEvent, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { CodeFileIcon, CodeReviewDraft, CodeReviewReader, type CodeReaderHandle, type DefinitionArrival, type ReadingPosition } from "./CodeReviewReader";
+import { readCodePreviewPreference, saveCodePreviewPreference } from "./code-preview-preferences";
 import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "./CodeProjectsPanel";
 import { CodeReviewChecks } from "./CodeReviewChecks";
 import { PythonDebugPanel } from "./PythonDebugPanel";
@@ -1438,47 +1439,19 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const [groupEditor, setGroupEditor] = useState<GroupEditorTarget>();
   const closedTabs = useRef<string[]>([]);
   const [wordWrap, setWordWrap] = useState(false);
-  const [markdownPreviewEnabled, setMarkdownPreviewEnabled] = useState(() => {
-    try {
-      return window.localStorage.getItem("nodalstudio.code.markdownPreview") !== "false";
-    } catch {
-      return true;
-    }
-  });
+  const [markdownPreviewEnabled, setMarkdownPreviewEnabled] = useState(() => readCodePreviewPreference("markdown"));
   const toggleMarkdownPreview = useCallback(() => {
     setMarkdownPreviewEnabled((current) => {
       const next = !current;
-      try {
-        window.localStorage.setItem("nodalstudio.code.markdownPreview", String(next));
-        syncWorkspaceRecordInBackground({
-          entityType: "user_preference",
-          scopeKey: "global",
-          recordKey: "nodalstudio.code.markdownPreview",
-          payloadJson: JSON.stringify({ value: String(next) }),
-        });
-      } catch { /* ignore storage errors */ }
+      saveCodePreviewPreference("markdown", next);
       return next;
     });
   }, []);
-  const [yamlPreviewEnabled, setYamlPreviewEnabled] = useState(() => {
-    try {
-      return window.localStorage.getItem("nodalstudio.code.yamlPreview") !== "false";
-    } catch {
-      return true;
-    }
-  });
+  const [yamlPreviewEnabled, setYamlPreviewEnabled] = useState(() => readCodePreviewPreference("yaml"));
   const toggleYamlPreview = useCallback(() => {
     setYamlPreviewEnabled((current) => {
       const next = !current;
-      try {
-        window.localStorage.setItem("nodalstudio.code.yamlPreview", String(next));
-        syncWorkspaceRecordInBackground({
-          entityType: "user_preference",
-          scopeKey: "global",
-          recordKey: "nodalstudio.code.yamlPreview",
-          payloadJson: JSON.stringify({ value: String(next) }),
-        });
-      } catch { /* ignore storage errors */ }
+      saveCodePreviewPreference("yaml", next);
       return next;
     });
   }, []);
@@ -4856,7 +4829,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             onKeyDown={navigateFiles}>
             {view === "files" ? <>
               {changes.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
-              <DirectoryTree api={api} project={project} path="" active={active}
+              <DirectoryTree api={api} projectId={project.id} path="" active={active}
                 focusedKey={focusedTreeKey} onFocusRow={(key) => { selectedPasteFolder.current = null; setFocusedTreeKey(key); }}
                 onPickPasteFolder={pasteFinderFiles ? (row, path) => { selectedPasteFolder.current = { row, path }; } : undefined}
                 onOpen={(path, mode, options) => { learnFileAccess(path); open(path, mode, undefined, options); }} onFileMenu={fileMenu}

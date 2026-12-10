@@ -1,9 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
-import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
+import * as agentDriver from "../../platform/agent-cli-driver";
+import type { TerminalPlatform, TerminalRemotePath, TerminalStreamEvent } from "../../platform/terminal";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import { AgentSessionTerminal } from "../agents/AgentSessionTerminal";
+import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { TerminalWorkspace } from "./TerminalWorkspace";
 import type { TerminalWorkspaceProps } from "./TerminalWorkspace";
 
@@ -11,6 +14,7 @@ const terminalOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
 const terminalKey = vi.hoisted(() => [] as Array<(key: { key: string; domEvent: KeyboardEvent }) => void>);
 const keyboardHandlers = vi.hoisted(() => [] as Array<(event: KeyboardEvent) => boolean>);
+const directoryReports = vi.hoisted(() => [] as Array<(payload: string) => boolean>);
 const terminalResets = vi.hoisted(() => vi.fn());
 const inputText = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
 
@@ -23,7 +27,10 @@ vi.mock("@xterm/xterm", () => {
     unicode = { activeVersion: "6" };
     buffer = { active: { type: "normal", viewportY: 0, baseY: 0 }, onBufferChange: () => ({ dispose: () => {} }) };
     parser = {
-      registerOscHandler: () => ({ dispose: () => {} }),
+      registerOscHandler: (code: number, handler: (payload: string) => boolean) => {
+        if (code === 7) directoryReports.push(handler);
+        return { dispose: () => {} };
+      },
       registerEscHandler: () => ({ dispose: () => {} }),
     };
     constructor(options: Record<string, unknown>) {
@@ -145,6 +152,7 @@ afterEach(() => {
   terminalInput.length = 0;
   terminalKey.length = 0;
   keyboardHandlers.length = 0;
+  directoryReports.length = 0;
   terminalResets.mockClear();
 });
 
@@ -580,9 +588,243 @@ describe("TerminalWorkspace", () => {
     }
   });
 
+  it("browses the active SSH terminal's reported directory without writing to its prompt", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({
+      sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester",
+    });
+    let finishRead!: (node: TerminalRemotePath) => void;
+    const readPath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>()
+      .mockResolvedValueOnce({
+        kind: "directory", path: "/srv/project", truncated: false,
+        entries: [{ name: "docs", kind: "directory" }],
+      })
+      .mockResolvedValueOnce({
+        kind: "directory", path: "/srv/project/docs", truncated: false,
+        entries: [{ name: "project notes.md", kind: "file" }, { name: "deploy.md", kind: "file" }],
+      })
+      .mockResolvedValueOnce({ kind: "file", text: "# Project overview\n\n![Cover](https://example.test/cover.png)", truncated: false })
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }))
+      .mockRejectedValueOnce("unavailable");
+    api.readRemotePath = readPath;
+    const client = new QueryClient();
+    render(<QueryClientProvider client={client}><Harness api={api} /></QueryClientProvider>);
+
+    const trigger = await screen.findByRole("button", { name: "Remote files" });
+    act(() => { directoryReports.at(-1)?.("file://home-mini/srv/project"); });
+    act(() => trigger.focus());
+    fireEvent.click(trigger);
+    expect(await screen.findByRole("textbox", { name: "Remote path" })).toHaveFocus();
+    const tree = await screen.findByRole("tree", { name: "Files" });
+    const panel = screen.getByRole("complementary", { name: "Remote files" });
+    fireEvent.click(within(tree).getByRole("button", { name: "docs" }));
+    const file = await within(tree).findByRole("button", { name: "project notes.md" });
+    fireEvent.click(file);
+    const preview = await within(panel).findByRole("article", { name: "Preview" });
+    expect(within(preview).getByRole("heading", { level: 1, name: "Project overview" })).toBeVisible();
+    expect(within(preview).queryByRole("img")).toBeNull();
+    const fileView = () => within(within(panel).getByRole("group", { name: "File view" }));
+    expect(fileView().getByRole("button", { name: "Preview" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(fileView().getByRole("button", { name: "Source" }));
+    const source = await within(panel).findByRole("textbox", { name: "/srv/project/docs/project notes.md" });
+    expect(source).toHaveTextContent("# Project overview");
+    expect(source).toHaveAttribute("aria-readonly", "true");
+    fireEvent.click(fileView().getByRole("button", { name: "Preview" }));
+    expect(await within(panel).findByRole("heading", { name: "Project overview" })).toBeVisible();
+    expect(within(tree).getByRole("button", { name: "docs" })).toHaveAttribute("aria-expanded", "true");
+    expect(file).toHaveAttribute("aria-current", "true");
+
+    const splitter = screen.getByRole("separator", { name: "Resize Remote files" });
+    const treeSplitter = within(panel).getByRole("separator", { name: "Resize Files" });
+    const width = Number(splitter.getAttribute("aria-valuenow"));
+    const treeWidth = Number(treeSplitter.getAttribute("aria-valuenow"));
+    try {
+      fireEvent.keyDown(splitter, { key: "ArrowLeft" });
+      fireEvent.keyDown(treeSplitter, { key: "ArrowRight" });
+      expect(splitter).toHaveAttribute("aria-valuenow", String(width + 16));
+      expect(treeSplitter).toHaveAttribute("aria-valuenow", String(treeWidth + 16));
+      expect(within(tree).getByRole("button", { name: "project notes.md" })).toBeVisible();
+    } finally {
+      localStorage.removeItem("nodalstudio:terminal:remote-files-width");
+      localStorage.removeItem("nodalstudio:terminal:remote-files-tree-width");
+    }
+    const document = within(panel).getByRole("region", { name: "Remote file preview" });
+    const nextFile = within(tree).getByRole("button", { name: "deploy.md" });
+    fireEvent.click(nextFile);
+    expect(within(panel).queryByText("Reading remote path…")).toBeNull();
+    expect(await within(document).findByText("Reading remote path…")).toHaveAttribute("role", "status");
+    expect(within(document).getByText("Project overview")).toBeVisible();
+    expect(within(panel).getByRole("tree", { name: "Files" })).toBe(tree);
+    expect(nextFile).toHaveFocus();
+    expect(file).toHaveAttribute("aria-current", "true");
+    act(() => { finishRead({ kind: "file", text: "Deployment notes", truncated: false }); });
+    expect(await within(document).findByText("Deployment notes")).toBeVisible();
+    expect(within(document).queryByText("Reading remote path…")).toBeNull();
+    expect(nextFile).toHaveAttribute("aria-current", "true");
+
+    fireEvent.change(within(panel).getByRole("textbox", { name: "Remote path" }), { target: { value: "missing.md" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Go" }));
+    expect(await within(document).findByRole("alert")).toHaveTextContent("Could not read this path");
+    expect(within(document).getByText("Deployment notes")).toBeVisible();
+    expect(within(panel).getByRole("tree", { name: "Files" })).toBe(tree);
+    expect(readPath.mock.calls).toEqual([
+      ["ssh-1", "/srv/project", "directory"],
+      ["ssh-1", "/srv/project/docs", "directory"],
+      ["ssh-1", "/srv/project/docs/project notes.md", "file"],
+      ["ssh-1", "/srv/project/docs/deploy.md", "file"],
+      ["ssh-1", "/srv/project/docs/missing.md", undefined],
+    ]);
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    const directoryKey = codeReviewKeys.directory("ssh:ssh-1:/srv/project", "");
+    expect(client.getQueryData(directoryKey)).toBeDefined();
+    const sshTab = screen.getByRole("tab", { selected: true });
+    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: "Remote files" })).toBeNull();
+    expect(screen.queryByRole("complementary", { name: "Remote files" })).toBeNull();
+    expect(client.getQueryData(directoryKey)).toBeDefined();
+
+    fireEvent.click(sshTab);
+    expect(screen.getByRole("complementary", { name: "Remote files" })).toBe(panel);
+    expect(within(panel).getByRole("tree", { name: "Files" })).toBe(tree);
+    expect(within(document).getByText("Deployment notes")).toBeVisible();
+    expect(nextFile).toHaveAttribute("aria-current", "true");
+    expect(readPath).toHaveBeenCalledTimes(5);
+
+    fireEvent.keyDown(within(panel).getByRole("textbox", { name: "Remote path" }), { key: "Escape" });
+    expect(screen.queryByRole("complementary", { name: "Remote files" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Remote files" })).toHaveFocus();
+    expect(client.getQueryData(directoryKey)).toBeUndefined();
+  });
+
+  it("keeps directory rows in place during expansion and when a refresh fails", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({
+      sessionId: "ssh-refresh", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester",
+    });
+    const root = { kind: "directory", path: "/srv", truncated: false,
+      entries: [{ name: "docs", kind: "directory" }] } satisfies TerminalRemotePath;
+    let finishFolder!: (result: TerminalRemotePath) => void;
+    const folder = new Promise<TerminalRemotePath>((resolve) => { finishFolder = resolve; });
+    let readFailed = false;
+    api.readRemotePath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>((_session, path) => {
+      if (readFailed) return Promise.reject(new Error("Folder temporarily unavailable"));
+      return path === "/srv/docs" ? folder : Promise.resolve(root);
+    });
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    const tree = await panel.findByRole("tree", { name: "Files" });
+    const preview = within(panel.getByRole("region", { name: "Remote file preview" }));
+    const docs = within(tree).getByRole("button", { name: "docs" });
+    fireEvent.click(docs);
+    expect(await preview.findByText("Reading remote path…")).toBeVisible();
+    expect(within(tree).queryByRole("status")).toBeNull();
+    act(() => {
+      finishFolder({ kind: "directory", path: "/srv/docs", truncated: false, entries: [{ name: "guide.md", kind: "file" }] });
+    });
+    const guide = await within(tree).findByRole("button", { name: "guide.md" });
+    const refresh = panel.getByRole("button", { name: "Refresh remote files" });
+
+    readFailed = true;
+    fireEvent.click(refresh);
+    expect(await preview.findByRole("alert")).toHaveTextContent("Showing the last listing");
+    expect(panel.getByRole("tree", { name: "Files" })).toBe(tree);
+    expect(docs).toHaveAttribute("aria-expanded", "true");
+    expect(within(tree).getByRole("button", { name: "guide.md" })).toBe(guide);
+    expect(within(tree).queryByRole("alert")).toBeNull();
+
+    readFailed = false;
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh).not.toHaveAttribute("aria-disabled", "true"));
+    expect(preview.queryByRole("alert")).toBeNull();
+    expect(within(tree).getByRole("button", { name: "guide.md" })).toBe(guide);
+  });
+
+  it("uses shared OpenAPI and SVG previews and shows partial remote documents as source", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({
+      sessionId: "ssh-docs", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester",
+    });
+    const openApi = `openapi: 3.0.3
+info:
+  title: Sample API
+  version: 1.0.0
+  description: |
+    ![Workspace diagram](docs/diagram.png)
+
+    ![External diagram](https://example.test/diagram.png)
+paths:
+  /health:
+    get:
+      responses:
+        '200':
+          description: OK
+`;
+    api.readRemotePath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>()
+      .mockResolvedValueOnce({ kind: "directory", path: "/srv", truncated: false,
+        entries: ["api.yaml", "logo.svg", "large.md"].map((name) => ({ name, kind: "file" as const })) })
+      .mockResolvedValueOnce({ kind: "file", text: openApi, truncated: false })
+      .mockResolvedValueOnce({ kind: "file", text: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>', truncated: false })
+      .mockResolvedValueOnce({ kind: "file", text: "# Partial document", truncated: true });
+    const localImage = vi.spyOn(agentDriver, "readAgentPreviewImage").mockResolvedValue("");
+    try {
+      render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+      fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+      const tree = within(await screen.findByRole("tree", { name: "Files" }));
+      const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+
+      fireEvent.click(tree.getByRole("button", { name: "api.yaml" }));
+      const article = await panel.findByRole("article", { name: "Preview" });
+      expect(within(article).getByRole("heading", { level: 1, name: "Sample API" })).toBeVisible();
+      expect(panel.getByRole("button", { name: "API Docs" })).toHaveAttribute("aria-pressed", "true");
+      expect(within(article).getByText("Workspace diagram")).toBeVisible();
+      expect(within(article).queryByRole("img")).toBeNull();
+      expect(localImage).not.toHaveBeenCalled();
+
+      fireEvent.click(tree.getByRole("button", { name: "logo.svg" }));
+      expect(await panel.findByRole("img", { name: "logo.svg" })).toHaveAttribute("src", expect.stringMatching(/^blob:/));
+      expect(panel.getByRole("button", { name: "Zoom in" })).toBeVisible();
+
+      fireEvent.click(tree.getByRole("button", { name: "large.md" }));
+      expect(await panel.findByRole("textbox", { name: "/srv/large.md" })).toHaveTextContent("# Partial document");
+      expect(panel.getByText("Showing the first 512 KiB of the file.")).toBeVisible();
+      expect(panel.queryByRole("button", { name: "Preview" })).toBeNull();
+    } finally {
+      localImage.mockRestore();
+    }
+  });
+
+  it("stacks Files above a readable preview in a narrow SSH panel", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({
+      sessionId: "ssh-narrow", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester",
+    });
+    api.readRemotePath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>()
+      .mockResolvedValueOnce({ kind: "directory", path: "/srv", entries: [{ name: "README.md", kind: "file" }], truncated: false })
+      .mockResolvedValueOnce({ kind: "file", text: "Narrow preview", truncated: false });
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(340);
+    try {
+      render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+      fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+      const tree = await screen.findByRole("tree", { name: "Files" });
+      expect(screen.getByRole("separator", { name: "Resize Files" })).toHaveAttribute("aria-orientation", "horizontal");
+      fireEvent.click(within(tree).getByRole("button", { name: "README.md" }));
+      expect(await screen.findByText("Narrow preview")).toBeVisible();
+    } finally {
+      width.mockRestore();
+    }
+  });
+
   it("uploads successive snapshots in paste order and separates the paths without sending Return", async () => {
     const { api, mocks } = createMockTerminalApi();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
     let finish!: (path: string) => void;
     const upload = vi.fn<NonNullable<TerminalPlatform["uploadScreenshot"]>>()
       .mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }))
@@ -610,7 +852,7 @@ describe("TerminalWorkspace", () => {
     mocks.spawn.mockImplementation((_input, handler) => {
       const sessionId = `ssh-${listeners.size}`;
       listeners.set(sessionId, handler);
-      return Promise.resolve({ sessionId, sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
+      return Promise.resolve({ sessionId, sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
     });
     let finish!: (path: string) => void;
     const upload = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
@@ -642,7 +884,7 @@ describe("TerminalWorkspace", () => {
 
   it("uses one clipboard snapshot for menu paste and never re-reads a native image paste without a File", async () => {
     const { api, mocks } = createMockTerminalApi();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
     const path = "/tmp/nodalstudio-test/screenshot.png";
     const upload = vi.fn().mockResolvedValue(path);
     api.uploadScreenshot = upload;
@@ -690,7 +932,7 @@ describe("TerminalWorkspace", () => {
 
   it("cancels queued pastes on an offline transition and accepts a new explicit paste afterward", async () => {
     const { api, mocks } = createMockTerminalApi();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
     let stop!: (error: Error) => void;
     const upload = vi.fn<NonNullable<TerminalPlatform["uploadScreenshot"]>>()
       .mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { stop = reject; }))
@@ -720,7 +962,7 @@ describe("TerminalWorkspace", () => {
       const { api, listeners, mocks } = createMockTerminalApi();
       mocks.spawn.mockImplementation((_input, handler) => {
         listeners.set("ssh-1", handler);
-        return Promise.resolve({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
+        return Promise.resolve({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
       });
       let finish!: (path: string) => void;
       const upload = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
@@ -763,7 +1005,7 @@ describe("TerminalWorkspace", () => {
     });
     expect(paste(local.container.querySelector(".terminal-xterm-host")!, 5)).toBe(true);
     local.unmount();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: true, shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
     const { container } = render(<Harness api={api} detailsOpen />);
     await screen.findByText("Running");
     const host = container.querySelector(".terminal-xterm-host")!;
@@ -777,7 +1019,7 @@ describe("TerminalWorkspace", () => {
 
   it("keeps text paste available when an SSH session has no upload channel", async () => {
     const { api, mocks } = createMockTerminalApi();
-    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", screenshotUploadAvailable: false, shellName: "dev", initialCwd: "" });
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: false, shellName: "dev", initialCwd: "" });
     const upload = vi.fn();
     api.uploadScreenshot = upload;
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");

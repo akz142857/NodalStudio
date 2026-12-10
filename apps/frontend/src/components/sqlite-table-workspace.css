@@ -336,11 +336,7 @@
 }
 .table-data-footer .icon-button::before { inset: 1px; }
 .table-data-footer .icon-button.table-data-footer-save { color: var(--ds-accent); }
-.table-data-footer .icon-action-tooltip {
-  inset: auto auto calc(100% + 7px) 0;
-}
-.table-data-pagination .icon-action-tooltip { inset-inline: auto 0; }
-.table-data-footer .icon-action-tooltip::before { inset: 100% 0 auto; height: 8px; }
+.table-data-footer { --icon-tooltip-placement: above; }
 
 .table-data-footer .table-data-footer-sql {
   display: flex;

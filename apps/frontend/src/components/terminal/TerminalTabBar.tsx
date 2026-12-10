@@ -6,11 +6,13 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type Ref,
 } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
 import type { TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { collectPaneIds, formatTabTitle } from "./terminal-tree";
 import { useLocalPreviewPorts } from "./terminal-preview-ports";
@@ -35,6 +37,8 @@ export interface TerminalTabBarProps {
   onSplitDown: () => void;
   onOpenSearch: () => void;
   onOpenPreviewUrl?: (url: string) => void;
+  remoteFilesButtonRef?: Ref<HTMLButtonElement>;
+  remoteFiles?: { expanded: boolean; controls: string; onToggle: (event: MouseEvent<HTMLButtonElement>) => void };
 }
 
 function TabRenameInput({
@@ -111,6 +115,8 @@ export function TerminalTabBar({
   onSplitDown,
   onOpenSearch,
   onOpenPreviewUrl,
+  remoteFilesButtonRef,
+  remoteFiles,
 }: TerminalTabBarProps) {
   const { t } = useI18n();
   const previewPorts = useLocalPreviewPorts();
@@ -462,6 +468,17 @@ export function TerminalTabBar({
 
         {tabs.length > 0 && (
           <>
+            {remoteFiles && (
+              <IconButton
+                ref={remoteFilesButtonRef}
+                icon={remoteFiles.expanded ? "folderOpen" : "folder"}
+                className="terminal-bar-button"
+                label={t("terminal.remoteFiles.title")}
+                aria-expanded={remoteFiles.expanded}
+                aria-controls={remoteFiles.expanded ? remoteFiles.controls : undefined}
+                onClick={remoteFiles.onToggle}
+              />
+            )}
             <button
               type="button"
               className="terminal-bar-button"

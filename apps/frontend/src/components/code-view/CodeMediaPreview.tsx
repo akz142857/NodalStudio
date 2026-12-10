@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n } from "../../i18n";
@@ -53,10 +53,13 @@ function useMediaObjectUrl(media: CodeReviewMedia | undefined, inlineSvg?: strin
 
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;
 
+type MediaSource = { inlineSvg: string; source?: never } | {
+  inlineSvg?: never;
+  source: { projectId: string; path: string; readMedia: NonNullable<CodeReviewPlatform["readMedia"]> };
+};
+
 export function CodeMediaPreview({
-  api,
-  projectId,
-  path,
+  source,
   filename,
   kind,
   inlineSvg,
@@ -69,12 +72,8 @@ export function CodeMediaPreview({
   onRefresh,
   onRevealInFinder,
 }: {
-  api: CodeReviewPlatform;
-  projectId: string;
-  path: string;
   filename: string;
   kind: CodeReviewMediaKind;
-  inlineSvg?: string;
   viewSwitcher?: ReactNode;
   heading: ReactNode;
   outline?: ReactNode;
@@ -83,15 +82,14 @@ export function CodeMediaPreview({
   comparison?: string;
   onRefresh?: () => void;
   onRevealInFinder?: () => void;
-}) {
+} & MediaSource) {
   const { t } = useI18n();
   const [zoom, setZoom] = useState<number | "fit">("fit");
   const [dimensions, setDimensions] = useState<{ width: number; height: number }>();
 
   const mediaQuery = useQuery({
-    queryKey: codeReviewKeys.media(projectId, path),
-    queryFn: () => api.readMedia!(projectId, path),
-    enabled: inlineSvg === undefined && Boolean(api.readMedia),
+    queryKey: source ? codeReviewKeys.media(source.projectId, source.path) : ["code-review-inline-svg"],
+    queryFn: source ? () => source.readMedia(source.projectId, source.path) : skipToken,
     retry: false,
     gcTime: 30_000,
   });
@@ -147,8 +145,8 @@ export function CodeMediaPreview({
             title={t(tooLarge ? "codeReview.media.tooLarge" : "codeReview.media.failed")}
             actions={<div className="code-review-media-fallback-actions">
               {onRevealInFinder && <Button size="small" onClick={onRevealInFinder}>{t("codeReview.files.revealFinder")}</Button>}
-              {!tooLarge && <Button size="small" onClick={() => {
-                void mediaQuery.refetch();
+              {!tooLarge && (source || onRefresh) && <Button size="small" onClick={() => {
+                if (source) void mediaQuery.refetch();
                 onRefresh?.();
               }}>{t("codeReview.refresh")}</Button>}
             </div>}

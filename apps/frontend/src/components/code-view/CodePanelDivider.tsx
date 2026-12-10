@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
+import "./code-panel-divider.css";
 
-export function CodePanelDivider({ orientation, panelId, label, size, min, max, ratio, growToward = "start", showTooltip = true, onResize }: {
+export function CodePanelDivider({ orientation, panelId, label, size, min, max, ratio, growToward = "start", showTooltip = true, onResize, onResizeCommit }: {
   orientation: "horizontal" | "vertical";
   panelId: string;
   label: string;
@@ -12,6 +13,7 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
   growToward?: "start" | "end";
   showTooltip?: boolean;
   onResize: (size: number) => void;
+  onResizeCommit?: (size: number) => void;
 }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDivElement>(null);
@@ -23,7 +25,11 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
   const lower = Math.min(min, upper);
   const panelSize = Math.min(size, upper);
   const clamp = (value: number) => Math.min(upper, Math.max(lower, Math.round(value)));
-  const resize = (value: number) => onResize(clamp(value));
+  const resize = (value: number) => {
+    const next = clamp(value);
+    onResize(next);
+    onResizeCommit?.(next);
+  };
   const accessibleLabel = t("navigation.resize", { value0: label });
 
   useLayoutEffect(() => {
@@ -72,7 +78,7 @@ export function CodePanelDivider({ orientation, panelId, label, size, min, max, 
       const active = drag.current;
       if (active?.id !== event.pointerId) return;
       if (active.frame) cancelAnimationFrame(active.frame);
-      if (active.pending !== undefined) onResize(active.pending);
+      if (active.pending !== undefined) resize(active.pending);
       drag.current = undefined;
       delete event.currentTarget.dataset.resizing;
     }}

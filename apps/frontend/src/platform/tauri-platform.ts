@@ -273,6 +273,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     uploadScreenshot: (sessionId, bytes) => invoke("terminal_upload_screenshot", bytes, {
       headers: { "x-nodal-session-id": sessionId },
     }),
+    readRemotePath: (sessionId, path, expectedKind) => invoke("terminal_read_remote_path", { sessionId, path, expectedKind }),
     resolveLocalPath: (sessionId, path, cwd) => invoke("terminal_resolve_local_path", { sessionId, path, cwd }),
     openLocalPath: (sessionId, path) => invoke("terminal_open_local_path", { sessionId, path }),
   };

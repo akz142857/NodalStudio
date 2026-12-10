@@ -1,16 +1,15 @@
 //! Upload clipboard images on a second channel of the selected terminal's SSH connection.
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Manager, State};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::TerminalState;
+use super::ssh_channel::{command, while_online};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const OFFLINE: &str = "[NODAL_TERM_ERR:OFFLINE] Offline mode stopped the screenshot upload.";
@@ -26,35 +25,6 @@ const RECEIVER: &str = concat!(
     r#"printf "%s\n" "$1"; trap - 0 HUP INT TERM"#,
 );
 static UPLOADS: Semaphore = Semaphore::const_new(3);
-
-/// If the OS cannot host a private multiplexing socket, ordinary SSH still works.
-#[cfg(unix)]
-pub(super) fn configure_master(args: &mut Vec<String>) -> Option<tempfile::TempDir> {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new()
-        .prefix("ns")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .ok()?;
-    let socket = dir.path().join("s");
-    let path = socket.to_str()?;
-    // OpenSSH appends a random suffix before it binds and renames the socket.
-    if path.len() + 17 >= 104 || path.contains('%') {
-        return None;
-    }
-    args.extend([
-        "-S".into(),
-        path.into(),
-        "-oControlMaster=auto".into(),
-        "-oControlPersist=no".into(),
-    ]);
-    Some(dir)
-}
-
-#[cfg(not(unix))]
-pub(super) fn configure_master(_args: &mut Vec<String>) -> Option<tempfile::TempDir> {
-    None
-}
 
 fn image_extension(bytes: &[u8]) -> Result<&'static str, String> {
     if bytes.len() > MAX_BYTES {
@@ -90,22 +60,8 @@ async fn verify_receipt(
 }
 
 async fn upload(socket: &Path, id: Uuid, bytes: &[u8], extension: &str) -> Result<String, String> {
-    let mut child = Command::new(crate::ops::tunnel::ssh_binary())
-        .args(["-F", "/dev/null", "-T", "-S"])
-        .arg(socket)
-        // A missing master must never reconnect, resolve a host or ask for credentials.
-        .args([
-            "-oControlMaster=no",
-            "-oProxyCommand=/usr/bin/false",
-            "-oBatchMode=yes",
-            "--",
-            "nodalstudio.invalid",
-        ])
+    let mut child = command(socket)
         .arg(receiver_command(id, extension, bytes.len()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|_| "Could not open the SSH upload channel.")?;
     let mut input = child.stdin.take().ok_or("SSH upload input unavailable.")?;
@@ -136,22 +92,6 @@ async fn upload(socket: &Path, id: Uuid, bytes: &[u8], extension: &str) -> Resul
     Ok(format!("/tmp/nodalstudio-{id}/screenshot.{extension}"))
 }
 
-async fn while_online<T>(
-    mut offline: watch::Receiver<bool>,
-    transfer: impl Future<Output = Result<T, String>>,
-) -> Result<T, String> {
-    if *offline.borrow() {
-        return Err(OFFLINE.into());
-    }
-    tokio::select! {
-        biased;
-        // The watch publishes transitions. Even a quick offline/online toggle
-        // since subscription invalidates this upload.
-        _ = offline.changed() => Err(OFFLINE.into()),
-        result = transfer => result,
-    }
-}
-
 #[tauri::command]
 pub(crate) async fn terminal_upload_screenshot(
     app: AppHandle,
@@ -165,7 +105,7 @@ pub(crate) async fn terminal_upload_screenshot(
         .and_then(|id| id.parse::<Uuid>().ok())
         .ok_or("Missing SSH session ID.")?;
     let session = state.get(session_id)?;
-    let (socket, cancelled) = session.screenshot_channel()?;
+    let (socket, cancelled) = session.ssh_channel()?;
     let _permit = UPLOADS
         .try_acquire()
         .map_err(|_| "Another screenshot upload is in progress. Try again shortly.")?;
@@ -189,7 +129,7 @@ pub(crate) async fn terminal_upload_screenshot(
     tokio::select! {
         biased;
         () = cancelled.cancelled() => Err("The SSH session has ended.".into()),
-        result = while_online(offline, upload(&socket, Uuid::new_v4(), &bytes, extension)) => result,
+        result = while_online(offline, OFFLINE.to_owned(), upload(&socket, Uuid::new_v4(), &bytes, extension)) => result,
     }
 }
 
@@ -198,7 +138,9 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Stdio;
     use std::process::{Command as LocalCommand, Output};
+    use tokio::sync::watch;
 
     const SAMPLE: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\n$(false)";
 
@@ -258,7 +200,7 @@ mod tests {
         let (sender, offline) = watch::channel(false);
         let (started, wait_started) = tokio::sync::oneshot::channel();
         let (mut in_flight, stopped) = tokio::sync::oneshot::channel::<()>();
-        let running = tokio::spawn(while_online(offline, async {
+        let running = tokio::spawn(while_online(offline, OFFLINE.to_owned(), async {
             started.send(()).unwrap();
             stopped.await.map_err(|err| err.to_string())
         }));
@@ -268,13 +210,17 @@ mod tests {
         assert!(running.await.unwrap().unwrap_err().contains("Offline"));
         in_flight.closed().await;
         assert!(
-            while_online(sender.subscribe(), std::future::ready(Ok(())))
-                .await
-                .is_err()
+            while_online(
+                sender.subscribe(),
+                OFFLINE.to_owned(),
+                std::future::ready(Ok(()))
+            )
+            .await
+            .is_err()
         );
         sender.send(false).unwrap();
         assert!(
-            while_online(queued, std::future::ready(Ok(())))
+            while_online(queued, OFFLINE.to_owned(), std::future::ready(Ok(())))
                 .await
                 .is_err()
         );
@@ -385,7 +331,11 @@ mod tests {
             sender.send(true).unwrap();
         };
         let (result, ()) = tokio::join!(
-            while_online(offline, upload(&socket, id, &bytes, extension)),
+            while_online(
+                offline,
+                OFFLINE.to_owned(),
+                upload(&socket, id, &bytes, extension)
+            ),
             stop
         );
         fs::write(fixture.join("resume"), []).unwrap();

@@ -34,6 +34,7 @@ export interface CodeReaderHandle {
 }
 
 const noExtensions: CodeExtension[] = [];
+const noLineComments: LineComment[] = [];
 const vsixMarks: Record<string, Decoration> = {
   keyword: Decoration.mark({ class: "cm-vsix-keyword" }),
   string: Decoration.mark({ class: "cm-vsix-string" }),
@@ -248,7 +249,7 @@ function expandCheckLine(view: EditorView, lineNumber: number) {
 }
 
 export function CodeReviewReader({ path, text, original, sourceBaseline, sourceFileChange, diskBaseline, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
-  onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false }: {
+  onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false, lineCommentsEnabled = true }: {
   path: string;
   text: string;
   original?: string;
@@ -263,13 +264,13 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   footer?: ReactNode;
   dock?: ReactNode;
   comparison: string;
-  readPosition: () => ReadingPosition | undefined;
-  onPosition: (position: ReadingPosition) => void;
+  readPosition?: () => ReadingPosition | undefined;
+  onPosition?: (position: ReadingPosition) => void;
   onDefinition?: (gesture: DefinitionGesture) => void;
   onReferences?: (position: CodeDefinitionPosition, text: string) => Promise<CodeDocumentHighlightRange[]>;
   onBack?: () => void;
   arrival?: DefinitionArrival;
-  onArrival: (found?: boolean) => void;
+  onArrival?: (found?: boolean) => void;
   outline?: ReactNode;
   checkResult?: CheckedFile;
   projectId?: string;
@@ -280,6 +281,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   readerRef?: Ref<CodeReaderHandle>;
   debugSource?: PythonDebugSource;
   wrap?: boolean;
+  lineCommentsEnabled?: boolean;
 }) {
   const { t } = useI18n();
   const host = useRef<HTMLDivElement>(null);
@@ -301,18 +303,19 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   const commentScope = reviewKey || projectId || "default";
   const [commentState, setCommentState] = useState<{ key: string; items: LineComment[] }>(() => ({
     key: `${commentScope}\0${path}`,
-    items: loadLineComments(commentScope, path),
+    items: lineCommentsEnabled ? loadLineComments(commentScope, path) : noLineComments,
   }));
   const currentCommentKey = `${commentScope}\0${path}`;
   useEffect(() => {
+    if (!lineCommentsEnabled) return;
     const sync = () => setCommentState({ key: currentCommentKey, items: loadLineComments(commentScope, path) });
     window.addEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
     return () => window.removeEventListener(LINE_COMMENTS_CHANGED_EVENT, sync);
-  }, [commentScope, currentCommentKey, path]);
-  const lineComments = useMemo(
-    () => (commentState.key === currentCommentKey ? commentState.items : loadLineComments(commentScope, path)),
-    [commentScope, commentState, currentCommentKey, path],
-  );
+  }, [commentScope, currentCommentKey, lineCommentsEnabled, path]);
+  const lineComments = useMemo(() => {
+    if (!lineCommentsEnabled) return noLineComments;
+    return commentState.key === currentCommentKey ? commentState.items : loadLineComments(commentScope, path);
+  }, [commentScope, commentState, currentCommentKey, lineCommentsEnabled, path]);
   const [composerState, setComposerState] = useState<{ key: string; line: number | null }>({ key: currentCommentKey, line: null });
   const composerLine = composerState.key === currentCommentKey ? composerState.line : null;
   const normalizedText = useMemo(() => normalizeReviewText(text), [text]);
@@ -363,7 +366,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
     const phrasesSlot = phrases.current;
     const syntaxSlot = contributedSyntax.current;
     const { readPosition: restore, onPosition: remember } = location.current;
-    const saved = restore();
+    const saved = restore?.();
     const document = normalizedText;
     const autoFirstChange = !saved && normalizedOriginal === undefined && changesRef.current.length > 0
       ? doc.line(Math.min(changesRef.current[0].from, doc.lines)).from
@@ -443,7 +446,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
       active = false;
       setScopes([]);
       const { anchor, head } = view.state.selection.main;
-      remember({ anchor, head, length: view.state.doc.length, scroll: view.scrollSnapshot() });
+      remember?.({ anchor, head, length: view.state.doc.length, scroll: view.scrollSnapshot() });
       editor.current = null;
       view.destroy();
     };
@@ -483,6 +486,10 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   useLayoutEffect(() => {
     const view = editor.current;
     if (!view) return;
+    if (!lineCommentsEnabled) {
+      view.dispatch({ effects: lineCommentsSlot.current.reconfigure([]) });
+      return;
+    }
     view.dispatch({
       effects: lineCommentsSlot.current.reconfigure(
         lineCommentExtension({
@@ -514,7 +521,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
         }),
       ),
     });
-  }, [canNavigate, commentScope, composerLine, currentCommentKey, definitionAt, doc, highlightsAvailable, language, lineComments, normalizedOriginal, normalizedText, onCopy, path, t]);
+  }, [canNavigate, commentScope, composerLine, currentCommentKey, definitionAt, doc, highlightsAvailable, language, lineComments, lineCommentsEnabled, normalizedOriginal, normalizedText, onCopy, path, t]);
 
   useLayoutEffect(() => {
     const view = editor.current;
@@ -570,14 +577,14 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
       const offset = Math.min(line.from + arrival.position.character, line.to);
       const end = Math.min(offset + (arrival.match?.length ?? 0), line.to);
       if (arrival.match !== undefined && (line.number !== arrival.position.line + 1 || doc.sliceString(offset, end) !== arrival.match)) {
-        onArrival(false);
+        onArrival?.(false);
         return;
       }
       view.dispatch({ selection: { anchor: offset, head: end },
         effects: EditorView.scrollIntoView(offset, { y: "center" }) });
     }
     view.focus();
-    onArrival();
+    onArrival?.();
   }, [arrival, changes, language, normalizedText, onArrival]);
 
   function goToChange(direction: "previous" | "next") {

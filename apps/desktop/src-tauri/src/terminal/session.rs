@@ -326,7 +326,7 @@ impl PtySession {
                 };
                 reaped_for_reader.store(true, Ordering::Release);
                 if let Some(session) = session_for_cleanup.upgrade() {
-                    session.cancel_upload();
+                    session.cancel_ssh_channels();
                     session.release_access_guards();
                 }
 
@@ -383,13 +383,13 @@ impl PtySession {
         self.reaped.load(Ordering::Acquire)
     }
 
-    pub(super) fn can_upload_screenshot(&self) -> bool {
+    pub(super) fn can_open_ssh_channel(&self) -> bool {
         self.ssh_resources
             .as_ref()
             .is_some_and(|ssh| ssh.control_dir.is_some())
     }
 
-    pub(super) fn screenshot_channel(
+    pub(super) fn ssh_channel(
         &self,
     ) -> Result<(PathBuf, tokio_util::sync::CancellationToken), String> {
         if self.closed.load(Ordering::Acquire) || self.is_reaped() {
@@ -398,17 +398,17 @@ impl PtySession {
         let ssh = self
             .ssh_resources
             .as_ref()
-            .ok_or("Open a managed SSH terminal to upload images.")?;
+            .ok_or("Open a managed SSH terminal first.")?;
         let dir = ssh
             .control_dir
             .as_ref()
             .ok_or("OpenSSH connection sharing is unavailable on this system.")?;
-        Ok((dir.path().join("s"), ssh.cancel_upload.clone()))
+        Ok((dir.path().join("s"), ssh.cancellation.clone()))
     }
 
-    fn cancel_upload(&self) {
+    fn cancel_ssh_channels(&self) {
         if let Some(ssh) = &self.ssh_resources {
-            ssh.cancel_upload.cancel();
+            ssh.cancellation.cancel();
         }
     }
 
@@ -582,7 +582,7 @@ impl PtySession {
         if self.closed.swap(true, Ordering::AcqRel) {
             return false;
         }
-        self.cancel_upload();
+        self.cancel_ssh_channels();
         self.flow.close();
         if self.is_reaped() {
             self.release_access_guards();

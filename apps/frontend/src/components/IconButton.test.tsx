@@ -32,6 +32,48 @@ describe("IconButton", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
+  it("escapes a clipped panel and flips above the trigger within a scaled viewport", () => {
+    const previousZoom = document.body.style.zoom;
+    document.body.style.zoom = "1.25";
+    const top = window.innerHeight - 28;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute("role") === "tooltip" ? new DOMRect(0, 0, 190, 40) : new DOMRect(4, top, 26, 26);
+    });
+    try {
+      render(<div style={{ overflow: "hidden" }}><IconButton icon="chevronUp" label="Open parent directory" /></div>);
+      hover(screen.getByRole("button", { name: "Open parent directory" }));
+      const tooltip = screen.getByRole("tooltip");
+      expect(tooltip.parentElement).toBe(document.body);
+      expect(tooltip).toHaveStyle({ left: "6px", top: `${(top - 6.25 - 40) / 1.25}px` });
+      expect(tooltip).toHaveAttribute("data-side", "top");
+    } finally {
+      rect.mockRestore();
+      document.body.style.zoom = previousZoom;
+    }
+  });
+
+  it("keeps a dialog tooltip in its top layer and preserves an existing description", () => {
+    const onKeyDown = vi.fn((event: { defaultPrevented: boolean }) => event.defaultPrevented);
+    render(<dialog open onKeyDown={onKeyDown}><div style={{ overflow: "auto" }}>
+      <p id="file-help">Changes are read only.</p>
+      <IconButton icon="refresh" label="Refresh" aria-describedby="file-help" />
+    </div></dialog>);
+    const button = screen.getByRole("button", { name: "Refresh" });
+    fireEvent.focus(button);
+    expect(screen.getByRole("tooltip").parentElement).toBe(screen.getByRole("dialog"));
+    expect(button).toHaveAccessibleDescription("Changes are read only. Refresh");
+    fireEvent.keyDown(button, { key: "Escape" });
+    expect(onKeyDown).toHaveReturnedWith(false);
+    expect(button).toHaveAccessibleDescription("Changes are read only.");
+  });
+
+  it("shows one tooltip when the pointer moves to a different focused toolbar action", () => {
+    render(<><IconButton icon="chevronUp" label="Parent directory" /><IconButton icon="refresh" label="Refresh" /></>);
+    fireEvent.focus(screen.getByRole("button", { name: "Parent directory" }));
+    hover(screen.getByRole("button", { name: "Refresh" }));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Refresh");
+  });
+
   it("explains unavailable actions without triggering them and preserves running state", () => {
     const onClick = vi.fn();
     const { rerender } = render(<IconButton icon="report" label="Export structure document" description="Wait for semantics" disabled onClick={onClick} />);

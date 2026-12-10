@@ -3034,6 +3034,7 @@ pub fn run() {
                 terminal::terminal_open_url,
                 terminal::terminal_write_clipboard,
                 terminal::screenshot::terminal_upload_screenshot,
+                terminal::remote_files::terminal_read_remote_path,
                 terminal::terminal_resolve_local_path,
                 terminal::terminal_open_local_path,
                 ops::ops_get_catalog,

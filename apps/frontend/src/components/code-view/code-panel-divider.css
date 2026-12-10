@@ -1,0 +1,24 @@
+.code-panel-divider {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 5px;
+  background: var(--ds-separator);
+  touch-action: none;
+  user-select: none;
+  transition: background-color var(--ds-motion-fast) var(--ds-ease-out);
+}
+
+.code-review:has(.code-panel-divider[data-resizing]),
+.code-review:has(.code-panel-divider[data-resizing]) * {
+  user-select: none;
+}
+
+.code-panel-divider[aria-orientation="vertical"] {
+  flex-basis: 7px;
+  margin-inline: -3px;
+  background: transparent;
+}
+
+.code-panel-divider[aria-orientation="horizontal"] { cursor: row-resize; }
+.code-panel-divider[aria-orientation="horizontal"]:where(:hover, [data-resizing]) { background: var(--ds-accent); }
+.code-panel-divider[aria-orientation="horizontal"]:focus-visible { outline-offset: var(--ds-focus-inset); }

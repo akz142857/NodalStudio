@@ -1,5 +1,5 @@
 import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
@@ -22,6 +22,7 @@ import { writeTerminalClipboard } from "./terminal-clipboard";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
 import type { TerminalCommandSummary } from "./terminal-command-history";
 import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
+import { TerminalRemoteFilesPanel } from "./TerminalRemoteFilesPanel";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
@@ -36,6 +37,7 @@ import type {
   SplitSide,
   TerminalOpenRequest,
   TerminalPaneController,
+  TerminalPaneModel,
   TerminalTabColor,
   TerminalTabModel,
 } from "./terminal-types";
@@ -68,6 +70,10 @@ const TERMINAL_DETAILS_WIDTH_KEY = "nodalstudio:terminal:details-width";
 const TERMINAL_DETAILS_DEFAULT_WIDTH = 280;
 const TERMINAL_DETAILS_MIN_WIDTH = 220;
 const TERMINAL_DETAILS_MAX_WIDTH = 480;
+
+function remoteFileSession(pane?: TerminalPaneModel) {
+  return pane?.sessionKind === "ssh" && pane.status === "running" && pane.sshChannelAvailable ? pane.sessionId : undefined;
+}
 
 export function TerminalWorkspace({
   api,
@@ -124,6 +130,18 @@ export function TerminalWorkspace({
   const activeTab = tabs.find((tab) => tab.id === activeTabId);
   const activePane = activeTab?.kind === "terminal" ? panes[activeTab.activePaneId] : undefined;
   const remotePane = Boolean(activePane?.sshHostId || activePane?.sessionKind === "ssh");
+  const remoteFilesId = useId();
+  const remoteFilesButton = useRef<HTMLButtonElement>(null);
+  const [remoteFiles, setRemoteFiles] = useState<{ paneId: string; sessionId: string; focusPathOnOpen: boolean }>();
+  const remoteFilesPane = remoteFiles ? panes[remoteFiles.paneId] : undefined;
+  const filesSession = remoteFiles && remoteFileSession(remoteFilesPane) === remoteFiles.sessionId ? remoteFiles : undefined;
+  const activeRemoteSession = remoteFileSession(activePane);
+  const remoteFilesOpen = filesSession !== undefined && filesSession.sessionId === activeRemoteSession;
+  const copyRemoteText = useCallback((text: string) => { void writeTerminalClipboard(text, api); }, [api]);
+  const closeRemoteFiles = useCallback(() => {
+    setRemoteFiles(undefined);
+    remoteFilesButton.current?.focus({ preventScroll: true });
+  }, []);
   const palette = terminalPresetTheme(settings.palette);
   const shellPaletteStyle = palette ? {
     "--ds-terminal-bg": palette.background,
@@ -825,6 +843,14 @@ export function TerminalWorkspace({
           const tab = store.getState().tabs.find((item) => item.id === activeTabId);
           if (tab?.kind === "terminal") store.getState().setSearchPaneId(tab.activePaneId);
         }}
+        remoteFilesButtonRef={remoteFilesButton}
+        remoteFiles={api.readRemotePath && activePane && activeRemoteSession ? {
+          expanded: remoteFilesOpen,
+          controls: remoteFilesId,
+          onToggle: (event) => setRemoteFiles(remoteFilesOpen ? undefined : {
+            paneId: activePane.paneId, sessionId: activeRemoteSession, focusPathOnOpen: event.detail === 0,
+          }),
+        } : undefined}
         onOpenPreviewUrl={(url) => {
           const bridge = getPlatform().browserBridge;
           if (bridge) {
@@ -926,6 +952,11 @@ export function TerminalWorkspace({
             );
           })
         )}
+
+        {filesSession && api.readRemotePath && <TerminalRemoteFilesPanel key={filesSession.sessionId}
+          id={remoteFilesId} sessionId={filesSession.sessionId} visible={visible && remoteFilesOpen}
+          host={remoteFilesPane?.sshHostName || remoteFilesPane?.shellName || "SSH"} terminalDirectory={remoteFilesPane?.cwd}
+          focusPathOnOpen={filesSession.focusPathOnOpen} readPath={api.readRemotePath} onCopy={copyRemoteText} onClose={closeRemoteFiles} />}
 
         {toast && (
           <div className="terminal-toast" role="status" aria-live="polite">

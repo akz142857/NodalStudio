@@ -34,7 +34,7 @@ export function TerminalMarkdownPreview({ api, document, visible, onOpenInCode }
     if (visible) reader.current?.focus({ preventScroll: true });
   }, [visible]);
 
-  const source = file.isError ? undefined : file.data?.after;
+  const source = file.data?.after;
   return <div className="terminal-markdown-preview">
     <header className="terminal-markdown-toolbar">
       <span title={path}>{path}</span>
@@ -47,5 +47,8 @@ export function TerminalMarkdownPreview({ api, document, visible, onOpenInCode }
         : source?.state === "text" ? <MarkdownContent text={source.text} onCopy={copy} />
           : <EmptyState title={t(`codeReview.file.${source?.state ?? "unreadable"}`)} />}
     </div>
+    {file.isRefetchError && source?.state === "text" && (
+      <div className="terminal-toast" role="status">{t("terminal.markdownRefreshFailed")}</div>
+    )}
   </div>;
 }
