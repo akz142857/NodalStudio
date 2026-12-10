@@ -160,6 +160,27 @@ pub(crate) struct GitSwitchBranchResult {
     pub head_sha: String,
 }
 
+/// Output metadata from creating a local Git commit.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitCommitResult {
+    pub commit_sha: String,
+    pub short_sha: String,
+    pub branch: Option<String>,
+    pub summary: String,
+}
+
+/// Output metadata from undoing the most recent local Git commit (`git reset --soft HEAD~1`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GitUndoCommitResult {
+    pub undone_sha: String,
+    pub short_sha: String,
+    pub head_sha: String,
+    pub message: String,
+    pub summary: String,
+}
+
 /// Parses a GitHub or GitHub Enterprise Server remote URL into `(host, owner, repo)`.
 ///
 /// Supports:
@@ -2110,6 +2131,19 @@ async fn run_git_network_command(
     args: &[&str],
     error_prefix: &str,
 ) -> Result<String, String> {
+    run_git_command(repo_root, args, error_prefix, None).await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn run_git_command(
+    repo_root: &Path,
+    args: &[&str],
+    error_prefix: &str,
+    input: Option<&[u8]>,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
     let git_bin = crate::commands::agent_tools::find_binary_on_system("git")
         .unwrap_or_else(|| PathBuf::from("git"));
     let mut cmd = tokio::process::Command::new(git_bin);
@@ -2132,10 +2166,31 @@ async fn run_git_network_command(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let output = tokio::time::timeout(GIT_NETWORK_TIMEOUT, cmd.output())
+    let operation = async {
+        let Some(input) = input else {
+            return cmd.output().await;
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("Git stdin unavailable"))?;
+        let write = async move { stdin.write_all(input).await };
+        let (sent, output) = tokio::join!(write, child.wait_with_output());
+        let output = output?;
+        if output.status.success() {
+            sent?;
+        }
+        Ok(output)
+    };
+    let output = tokio::time::timeout(GIT_NETWORK_TIMEOUT, operation)
         .await
         .map_err(|_| format!("{error_prefix}::Git command timed out"))?
-        .map_err(|err| format!("{error_prefix}::Failed to spawn git: {err}"))?;
+        .map_err(|err| format!("{error_prefix}::Could not run git: {err}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2338,6 +2393,199 @@ pub(crate) async fn code_review_git_push_branch(
     }
 }
 
+#[cfg(not(feature = "mac-app-store"))]
+const PUSH_TARGET_UNCLEAR: &str = "git_push_target_unclear::Configure a single destination for this branch or push explicitly in Terminal.";
+
+#[cfg(not(feature = "mac-app-store"))]
+struct CurrentPushTarget {
+    remote: String,
+    branch: String,
+    publish: bool,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn config_values(config: &git2::Config, key: &str) -> Result<Vec<String>, String> {
+    let mut entries = match config.multivar(key, None) {
+        Ok(entries) => entries,
+        Err(err) if err.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("git_config_failed::{err}")),
+    };
+    let mut values = Vec::new();
+    while let Some(entry) = entries.next() {
+        values.push(
+            entry
+                .map_err(|err| format!("git_config_failed::{err}"))?
+                .value()
+                .map_err(|err| format!("git_config_failed::{err}"))?
+                .into(),
+        );
+    }
+    Ok(values)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn current_push_target(repo: &git2::Repository, branch: &str) -> Result<CurrentPushTarget, String> {
+    let config = repo
+        .config()
+        .map_err(|err| format!("git_config_failed::{err}"))?;
+    let branch_remote = config.get_string(&format!("branch.{branch}.remote")).ok();
+    let tracked = config_values(&config, &format!("branch.{branch}.merge"))?;
+    let fallback = || {
+        if repo.find_remote("origin").is_ok() {
+            return Some("origin".to_owned());
+        }
+        let remotes = repo.remotes().ok()?;
+        (remotes.len() == 1)
+            .then(|| remotes.get(0).ok().flatten().map(str::to_owned))
+            .flatten()
+    };
+    let remote = config
+        .get_string(&format!("branch.{branch}.pushremote"))
+        .or_else(|_| config.get_string("remote.pushdefault"))
+        .ok()
+        .or_else(|| branch_remote.clone())
+        .or_else(fallback)
+        .ok_or(PUSH_TARGET_UNCLEAR)?;
+    let remote = validate_git_remote_name(&remote).map_err(|_| PUSH_TARGET_UNCLEAR.to_owned())?;
+    if remote == "."
+        || repo.find_remote(&remote).is_err()
+        || config
+            .get_bool(&format!("remote.{remote}.mirror"))
+            .unwrap_or(false)
+    {
+        return Err(PUSH_TARGET_UNCLEAR.into());
+    }
+    let triangular = branch_remote.as_ref().is_some_and(|name| name != &remote);
+    let source = format!("refs/heads/{branch}");
+    let configured = config_values(&config, &format!("remote.{remote}.push"))?;
+    let (destination, publish) = if let [spec] = configured.as_slice() {
+        let (from, to) = spec.split_once(':').ok_or(PUSH_TARGET_UNCLEAR)?;
+        if from != source {
+            return Err(PUSH_TARGET_UNCLEAR.into());
+        }
+        (
+            to.strip_prefix("refs/heads/").ok_or(PUSH_TARGET_UNCLEAR)?,
+            false,
+        )
+    } else if configured.is_empty() {
+        let mode = config
+            .get_string("push.default")
+            .unwrap_or_else(|_| "simple".into());
+        let upstream = match tracked.as_slice() {
+            [target] => Some(
+                target
+                    .strip_prefix("refs/heads/")
+                    .ok_or(PUSH_TARGET_UNCLEAR)?,
+            ),
+            [] => None,
+            _ => return Err(PUSH_TARGET_UNCLEAR.into()),
+        };
+        match mode.as_str() {
+            "current" => (branch, upstream.is_none() && !triangular),
+            "simple" if triangular || upstream.is_none_or(|target| target == branch) => {
+                (branch, upstream.is_none() && !triangular)
+            }
+            "upstream" | "tracking" if !triangular && branch_remote.is_some() => {
+                (upstream.ok_or(PUSH_TARGET_UNCLEAR)?, false)
+            }
+            _ => return Err(PUSH_TARGET_UNCLEAR.into()),
+        }
+    } else {
+        return Err(PUSH_TARGET_UNCLEAR.into());
+    };
+    let branch =
+        validate_git_branch_name(destination).map_err(|_| PUSH_TARGET_UNCLEAR.to_owned())?;
+    Ok(CurrentPushTarget {
+        remote,
+        branch,
+        publish,
+    })
+}
+
+/// Pushes only the selected commit to the current branch's configured destination.
+#[tauri::command]
+#[cfg_attr(
+    feature = "mac-app-store",
+    allow(clippy::unused_async, clippy::needless_pass_by_value)
+)]
+pub(crate) async fn code_review_git_push_current(
+    project_id: String,
+    branch: String,
+    expected_head: String,
+    state: State<'_, ReviewState>,
+    app_state: State<'_, crate::AppState>,
+) -> Result<GitPushResult, String> {
+    ensure_online(&app_state)?;
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = (project_id, branch, expected_head, state);
+        Err(SANDBOX_GIT_UNAVAILABLE.into())
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let project = resolve_active_project(&state, &project_id)?;
+        let oid = Oid::from_str(&expected_head).map_err(|_| STALE.to_owned())?;
+        let local = validate_git_branch_name(&branch)?;
+        let checked_branch = local.clone();
+        let (root, target) = tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            if read_head_branch_and_sha(&repo)
+                != (Some(checked_branch.clone()), Some(oid.to_string()))
+            {
+                return Err(STALE.into());
+            }
+            let target = current_push_target(&repo, &checked_branch)?;
+            Ok::<_, String>((project.root.clone(), target))
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())??;
+        push_current_commit(&root, &local, oid, target).await
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn push_current_commit(
+    root: &Path,
+    local: &str,
+    oid: Oid,
+    target: CurrentPushTarget,
+) -> Result<GitPushResult, String> {
+    let refspec = format!("{oid}:refs/heads/{}", target.branch);
+    let mut output = run_git_network_command(
+        root,
+        &[
+            "push",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--",
+            &target.remote,
+            &refspec,
+        ],
+        "git_push_failed",
+    )
+    .await?;
+    if target.publish {
+        let tracking = format!("{}/{}", target.remote, target.branch);
+        if let Err(err) = run_git_network_command(
+            root,
+            &["branch", "--set-upstream-to", &tracking, "--", local],
+            "git_tracking_failed",
+        )
+        .await
+        {
+            output.push('\n');
+            output.push_str(&err);
+        }
+    }
+    Ok(GitPushResult {
+        remote: target.remote,
+        branch: target.branch,
+        head_sha: oid.to_string(),
+        output,
+    })
+}
+
 fn has_dirty_tracked_changes(repo: &git2::Repository) -> Result<bool, String> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(false)
@@ -2486,7 +2734,18 @@ async fn run_git_pull_command(
     }
 
     match run_git_network_command(repo_root, &args, "git_pull_failed").await {
-        Ok(out) => Ok(out),
+        Ok(out) => {
+            if mode == "rebase" {
+                // Git reports success even if it retained the autostash after a restore conflict.
+                let index = git2::Repository::open(repo_root)
+                    .and_then(|repo| repo.index())
+                    .map_err(|err| format!("git_status_failed::{err}"))?;
+                if index.has_conflicts() {
+                    return Err("git_pull_autostash_conflict::Pulled commits, but restoring local changes left conflicts. Resolve them before continuing.".into());
+                }
+            }
+            Ok(out)
+        }
         Err(err) => {
             let lower = err.to_ascii_lowercase();
             if mode == "ff_only"
@@ -2740,6 +2999,350 @@ pub(crate) async fn code_review_git_switch_branch(
         let directory = project.directory()?;
         let repo = open_git(&directory, &project.root)?;
         switch_branch_in_repo(&repo, &branch, create, start_point.as_deref())
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+struct PreparedCommit<'repo> {
+    signature: git2::Signature<'static>,
+    parent: Option<git2::Commit<'repo>>,
+    tree: git2::Tree<'repo>,
+}
+
+fn prepare_commit<'repo>(
+    repo: &'repo git2::Repository,
+    message: &str,
+) -> Result<PreparedCommit<'repo>, String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("git_commit_empty_message::Enter a commit message.".to_owned());
+    }
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err(
+            "git_repo_state_dirty::Finish or abort the active merge/rebase before committing."
+                .to_owned(),
+        );
+    }
+    let signature = repo.signature().map_err(|_| {
+        "git_commit_identity_missing::Configure Git user.name and user.email before committing."
+            .to_owned()
+    })?;
+    let parent = match repo.head() {
+        Ok(head) => Some(
+            head.peel_to_commit()
+                .map_err(|err| format!("git_commit_failed::{err}"))?,
+        ),
+        Err(err) if err.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(err) => return Err(format!("git_commit_failed::{err}")),
+    };
+
+    let mut index = repo
+        .index()
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    index
+        .read(true)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    if index.has_conflicts() {
+        return Err("git_commit_conflicts::Resolve merge conflicts before committing.".to_owned());
+    }
+
+    let tree_id = index
+        .write_tree()
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let has_staged_changes = match &parent {
+        Some(parent_commit) => parent_commit.tree_id() != tree_id,
+        None => !tree.is_empty(),
+    };
+    if !has_staged_changes {
+        return Err(
+            "git_commit_nothing_staged::Stage at least one file before committing.".to_owned(),
+        );
+    }
+
+    Ok(PreparedCommit {
+        signature,
+        parent,
+        tree,
+    })
+}
+
+#[cfg(any(test, feature = "mac-app-store"))]
+fn check_sandbox_commit_policy(repo: &git2::Repository) -> Result<(), String> {
+    const POLICY: &str = "git_commit_policy_unavailable::This repository requires Git hooks or signed commits. Commit in Terminal to apply its policy.";
+    let config = repo
+        .config()
+        .map_err(|err| format!("git_config_failed::{err}"))?;
+    match config.get_bool("commit.gpgsign") {
+        Ok(true) => return Err(POLICY.into()),
+        Ok(false) => {}
+        Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+        Err(err) => return Err(format!("git_config_failed::{err}")),
+    }
+    let hooks = match config.get_path("core.hookspath") {
+        Ok(path) if path.is_absolute() => path,
+        Ok(path) => repo.workdir().ok_or(UNAVAILABLE)?.join(path),
+        Err(err) if err.code() == git2::ErrorCode::NotFound => repo.commondir().join("hooks"),
+        Err(err) => return Err(format!("git_config_failed::{err}")),
+    };
+    for hook in [
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+    ] {
+        match std::fs::metadata(hooks.join(hook)) {
+            Ok(metadata) if metadata.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if metadata.permissions().mode() & 0o111 == 0 {
+                        continue;
+                    }
+                }
+                return Err(POLICY.into());
+            }
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => return Err(POLICY.into()),
+        }
+    }
+    // Newer Git versions may also define hooks directly in configuration.
+    let mut configured_hooks = config
+        .entries(Some("^hook\\."))
+        .map_err(|err| format!("git_config_failed::{err}"))?;
+    if configured_hooks.next().is_some() {
+        return Err(POLICY.into());
+    }
+    Ok(())
+}
+
+fn git_commit_result(commit: &git2::Commit<'_>, branch: Option<String>) -> GitCommitResult {
+    let commit_sha = commit.id().to_string();
+    let short_sha = commit_sha.chars().take(7).collect();
+    let summary = commit.summary().ok().flatten().unwrap_or("").to_owned();
+    GitCommitResult {
+        commit_sha,
+        short_sha,
+        branch,
+        summary,
+    }
+}
+
+#[cfg(any(test, feature = "mac-app-store"))]
+fn commit_in_repo(repo: &git2::Repository, message: &str) -> Result<GitCommitResult, String> {
+    let PreparedCommit {
+        signature,
+        parent,
+        tree,
+    } = prepare_commit(repo, message)?;
+    check_sandbox_commit_policy(repo)?;
+    let normalized = format!("{}\n", message.trim());
+    let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+    let oid = repo
+        .commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            &normalized,
+            &tree,
+            &parents,
+        )
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    let (branch, _) = read_head_branch_and_sha(repo);
+    let commit = repo
+        .find_commit(oid)
+        .map_err(|err| format!("git_commit_failed::{err}"))?;
+    Ok(git_commit_result(&commit, branch))
+}
+
+/// Creates a local staged commit, honoring Git hooks and signing when Git is available.
+#[tauri::command]
+pub(crate) async fn code_review_git_commit(
+    project_id: String,
+    message: String,
+    state: State<'_, ReviewState>,
+) -> Result<GitCommitResult, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    #[cfg(feature = "mac-app-store")]
+    {
+        tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            commit_in_repo(&repo, &message)
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())?
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let (root, branch, previous) = tokio::task::spawn_blocking(move || {
+            let directory = project.directory()?;
+            let repo = open_git(&directory, &project.root)?;
+            let (branch, head) = read_head_branch_and_sha(&repo);
+            Ok::<_, String>((project.root.clone(), branch, head))
+        })
+        .await
+        .map_err(|_| UNAVAILABLE.to_owned())??;
+        commit_with_git(&root, &message, branch, previous).await
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn commit_with_git(
+    root: &Path,
+    message: &str,
+    branch: Option<String>,
+    previous: Option<String>,
+) -> Result<GitCommitResult, String> {
+    let expected = (branch.clone(), previous.clone());
+    let path = root.to_owned();
+    let candidate_message = message.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let repo =
+            git2::Repository::open(&path).map_err(|err| format!("git_commit_failed::{err}"))?;
+        if read_head_branch_and_sha(&repo) != expected {
+            return Err(STALE.into());
+        }
+        let PreparedCommit {
+            signature,
+            parent,
+            tree,
+        } = prepare_commit(&repo, &candidate_message)?;
+        drop((signature, parent, tree));
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())??;
+    run_git_command(
+        root,
+        &["commit", "--file=-"],
+        "git_commit_failed",
+        Some(message.trim().as_bytes()),
+    )
+    .await?;
+    let path = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let repo = git2::Repository::open(&path).map_err(|err| format!("git_commit_result_unavailable::{err}"))?;
+        let reference = branch.as_ref().map_or_else(|| "HEAD".into(), |name| format!("refs/heads/{name}"));
+        let commit = repo.find_reference(&reference).and_then(|head| head.peel_to_commit())
+            .map_err(|err| format!("git_commit_result_unavailable::{err}"))?;
+        let parent = commit.parent_id(0).ok().map(|oid| oid.to_string());
+        if parent != previous {
+            return Err("git_commit_result_unavailable::Git committed, but the branch changed before the result could be verified. Check the log before pushing.".into());
+        }
+        Ok(git_commit_result(&commit, branch))
+    }).await.map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+fn undo_last_commit_in_repo(
+    repo: &git2::Repository,
+    expected_branch: Option<&str>,
+    expected_head: Oid,
+) -> Result<GitUndoCommitResult, String> {
+    let map_error = |err: git2::Error| format!("git_undo_commit_failed::{err}");
+    let mut transaction = repo.transaction().map_err(map_error)?;
+    transaction.lock_ref("HEAD").map_err(map_error)?;
+    let head = repo.find_reference("HEAD").map_err(map_error)?;
+    let target = head.symbolic_target().map_err(map_error)?;
+    let branch = target.and_then(|name| name.strip_prefix("refs/heads/"));
+    if branch != expected_branch || target.is_some() && branch.is_none() {
+        return Err(STALE.into());
+    }
+    let reference = target.unwrap_or("HEAD");
+    if target.is_some() {
+        transaction.lock_ref(reference).map_err(map_error)?;
+    }
+
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err(
+            "git_repo_state_dirty::Finish or abort the active merge/rebase before undoing a commit."
+                .to_owned(),
+        );
+    }
+    let mut index = repo
+        .index()
+        .map_err(|err| format!("git_undo_commit_failed::{err}"))?;
+    index
+        .read(true)
+        .map_err(|err| format!("git_undo_commit_failed::{err}"))?;
+    if index.has_conflicts() {
+        return Err(
+            "git_commit_conflicts::Resolve merge conflicts before undoing a commit.".to_owned(),
+        );
+    }
+    drop(index);
+
+    let head_commit = match repo.head() {
+        Ok(head) => head
+            .peel_to_commit()
+            .map_err(|err| format!("git_undo_commit_failed::{err}"))?,
+        Err(err) if err.code() == git2::ErrorCode::UnbornBranch => {
+            return Err("git_undo_no_commits::No commits to undo.".to_owned());
+        }
+        Err(err) => return Err(format!("git_undo_commit_failed::{err}")),
+    };
+
+    if head_commit.id() != expected_head {
+        return Err(STALE.into());
+    }
+
+    let parent_count = head_commit.parent_count();
+    if parent_count == 0 {
+        return Err("git_undo_root_commit::Cannot undo the initial root commit.".to_owned());
+    }
+    if parent_count > 1 {
+        return Err(
+            "git_undo_merge_commit::Cannot undo a merge commit here. Use Terminal instead."
+                .to_owned(),
+        );
+    }
+
+    let parent = head_commit
+        .parent(0)
+        .map_err(|err| format!("git_undo_commit_failed::{err}"))?;
+    let undone_sha = head_commit.id().to_string();
+    let short_sha = undone_sha.chars().take(7).collect();
+    let head_sha = parent.id().to_string();
+    let message = head_commit.message().unwrap_or("").trim().to_owned();
+    let summary = message.lines().next().unwrap_or("").trim().to_owned();
+
+    transaction
+        .set_target(reference, parent.id(), None, "reset: moving to HEAD~1")
+        .map_err(map_error)?;
+    transaction.commit().map_err(map_error)?;
+
+    Ok(GitUndoCommitResult {
+        undone_sha,
+        short_sha,
+        head_sha,
+        message,
+        summary,
+    })
+}
+
+/// Undoes the most recent local commit via soft reset (`git reset --soft HEAD~1`),
+/// keeping all committed changes staged in the index and preserving working-tree files.
+#[tauri::command]
+pub(crate) async fn code_review_git_undo_commit(
+    project_id: String,
+    expected_branch: Option<String>,
+    expected_head: String,
+    state: State<'_, ReviewState>,
+) -> Result<GitUndoCommitResult, String> {
+    let project = resolve_active_project(&state, &project_id)?;
+    tokio::task::spawn_blocking(move || {
+        let directory = project.directory()?;
+        let repo = open_git(&directory, &project.root)?;
+        let expected = Oid::from_str(&expected_head).map_err(|_| STALE.to_owned())?;
+        undo_last_commit_in_repo(&repo, expected_branch.as_deref(), expected)
     })
     .await
     .map_err(|_| UNAVAILABLE.to_owned())?
@@ -4008,5 +4611,348 @@ mod tests {
             .or_else(|_| switch_branch_in_repo(&repo, "main", false, None))
             .unwrap();
         assert!(back.branch == "master" || back.branch == "main");
+    }
+
+    #[test]
+    fn commits_strictly_staged_changes_and_supports_unborn_head() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let repo_root = sandbox.path().join("commit-repo");
+        fs::create_dir(&repo_root).unwrap();
+        let repo = git2::Repository::init(&repo_root).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test Author").unwrap();
+        config
+            .set_str("user.email", "test@example.invalid")
+            .unwrap();
+
+        config.set_bool("commit.gpgsign", false).unwrap();
+        config.set_str("core.hooksPath", "fixture-hooks").unwrap();
+
+        // Reject empty message and empty/unstaged unborn repo
+        assert!(
+            commit_in_repo(&repo, "   \n ")
+                .unwrap_err()
+                .starts_with("git_commit_empty_message::")
+        );
+        fs::write(repo_root.join("README.md"), "hello\n").unwrap();
+        assert!(
+            commit_in_repo(&repo, "init")
+                .unwrap_err()
+                .starts_with("git_commit_nothing_staged::")
+        );
+
+        // Stage README.md and create initial commit on unborn HEAD
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("README.md")).unwrap();
+        index.write().unwrap();
+
+        let first = commit_in_repo(&repo, "feat: initial commit").unwrap();
+        assert_eq!(first.summary, "feat: initial commit");
+        assert_eq!(first.short_sha.len(), 7);
+        assert!(first.branch.is_some());
+
+        // Reject committing when only unstaged changes exist
+        fs::write(repo_root.join("unstaged.txt"), "unstaged\n").unwrap();
+        assert!(
+            commit_in_repo(&repo, "should fail without staged changes")
+                .unwrap_err()
+                .starts_with("git_commit_nothing_staged::")
+        );
+
+        // Stage one file while leaving unstaged.txt untouched; commit only staged file
+        fs::write(repo_root.join("staged.txt"), "staged\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged.txt")).unwrap();
+        index.write().unwrap();
+
+        let second = commit_in_repo(&repo, "feat: staged only\n\nBody details").unwrap();
+        assert_eq!(second.summary, "feat: staged only");
+        let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head_commit.id().to_string(), second.commit_sha);
+        assert!(head_commit.tree().unwrap().get_name("staged.txt").is_some());
+        assert!(
+            head_commit
+                .tree()
+                .unwrap()
+                .get_name("unstaged.txt")
+                .is_none()
+        );
+
+        // Undo last commit (`git reset --soft HEAD~1`): HEAD moves back to `first`,
+        // staged.txt remains staged in the index, and unstaged.txt stays untouched.
+        let undone = undo_last_commit_in_repo(
+            &repo,
+            second.branch.as_deref(),
+            Oid::from_str(&second.commit_sha).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(undone.undone_sha, second.commit_sha);
+        assert_eq!(undone.head_sha, first.commit_sha);
+        assert_eq!(undone.summary, "feat: staged only");
+        assert_eq!(undone.message, "feat: staged only\n\nBody details");
+        assert_eq!(
+            repo.head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id()
+                .to_string(),
+            first.commit_sha
+        );
+        let idx = repo.index().unwrap();
+        assert!(idx.get_path(Path::new("staged.txt"), 0).is_some());
+        assert_eq!(
+            fs::read_to_string(repo_root.join("unstaged.txt")).unwrap(),
+            "unstaged\n"
+        );
+
+        // Cannot undo root commit
+        assert!(
+            undo_last_commit_in_repo(
+                &repo,
+                first.branch.as_deref(),
+                Oid::from_str(&first.commit_sha).unwrap()
+            )
+            .unwrap_err()
+            .starts_with("git_undo_root_commit::")
+        );
+    }
+    #[test]
+    fn undo_refuses_a_stale_branch_or_commit_before_moving_any_ref() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let (repo, initial) = init_repo_with_commit(root, &[("base.txt", "base")], "base");
+        let branch = read_head_branch_and_sha(&repo).0.unwrap();
+        let second = commit_files(&repo, root, &[("base.txt", "second")], "second");
+        let peer = git2::Repository::open(root).unwrap();
+        let second_commit = peer.find_commit(second).unwrap();
+        let alternate = peer.branch("alternate", &second_commit, false).unwrap();
+        peer.set_head(alternate.get().name().unwrap()).unwrap();
+        assert_eq!(
+            undo_last_commit_in_repo(&repo, Some(&branch), second).unwrap_err(),
+            STALE
+        );
+        assert_eq!(repo.refname_to_id("refs/heads/alternate").unwrap(), second);
+        assert_eq!(
+            repo.refname_to_id(&format!("refs/heads/{branch}")).unwrap(),
+            second
+        );
+        assert_eq!(
+            undo_last_commit_in_repo(&repo, Some("alternate"), initial).unwrap_err(),
+            STALE
+        );
+        let result = undo_last_commit_in_repo(&repo, Some("alternate"), second).unwrap();
+        assert_eq!(result.head_sha, initial.to_string());
+        assert_eq!(
+            repo.refname_to_id(&format!("refs/heads/{branch}")).unwrap(),
+            second
+        );
+    }
+
+    #[test]
+    fn sandbox_commit_refuses_required_signing_and_configured_hooks() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let (repo, _) = init_repo_with_commit(root, &[("base.txt", "base")], "base");
+        fs::write(root.join("staged"), "fixture").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged")).unwrap();
+        index.write().unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test Author").unwrap();
+        config
+            .set_str("user.email", "test@example.invalid")
+            .unwrap();
+        config.set_bool("commit.gpgsign", true).unwrap();
+        assert!(
+            commit_in_repo(&repo, "signed")
+                .unwrap_err()
+                .starts_with("git_commit_policy_unavailable::")
+        );
+        config.set_bool("commit.gpgsign", false).unwrap();
+        config.set_str("core.hooksPath", "custom-hooks").unwrap();
+        install_rejecting_hook(root, "custom-hooks");
+        assert!(
+            commit_in_repo(&repo, "hook")
+                .unwrap_err()
+                .starts_with("git_commit_policy_unavailable::")
+        );
+    }
+
+    fn install_rejecting_hook(base: &Path, hooks_path: &str) {
+        let directory = base.join(hooks_path);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("pre-commit");
+        fs::write(
+            &file,
+            "#!/bin/sh\necho 'fixture hook rejected commit' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[cfg(all(not(feature = "mac-app-store"), unix))]
+    #[tokio::test]
+    async fn desktop_git_commit_honors_the_hook_and_signing_requirement() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let (repo, original) = init_repo_with_commit(root, &[("base.txt", "base")], "base");
+        let branch = read_head_branch_and_sha(&repo).0;
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test Author").unwrap();
+        config
+            .set_str("user.email", "test@example.invalid")
+            .unwrap();
+        config.set_str("core.hooksPath", "custom-hooks").unwrap();
+        install_rejecting_hook(root, "custom-hooks");
+        fs::write(root.join("staged"), "fixture").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("staged")).unwrap();
+        index.write().unwrap();
+        let error = commit_with_git(root, "changes", branch.clone(), Some(original.to_string()))
+            .await
+            .unwrap_err();
+        assert!(error.contains("fixture hook rejected commit"), "{error}");
+        fs::remove_file(root.join("custom-hooks/pre-commit")).unwrap();
+
+        config.set_bool("commit.gpgsign", true).unwrap();
+        config.set_str("gpg.format", "openpgp").unwrap();
+        config
+            .set_str("gpg.program", root.join("missing-gpg").to_str().unwrap())
+            .unwrap();
+        let error = commit_with_git(root, "changes", branch.clone(), Some(original.to_string()))
+            .await
+            .unwrap_err();
+        assert!(error.contains("failed to write commit object"), "{error}");
+        assert_eq!(repo.head().unwrap().target(), Some(original));
+        config.set_bool("commit.gpgsign", false).unwrap();
+        let committed = commit_with_git(root, "changes", branch, Some(original.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(committed.summary, "changes");
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[tokio::test]
+    async fn current_push_honors_tracking_and_refuses_ambiguous_or_bulk_destinations() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let bare_path = sandbox.path().join("origin.git");
+        let remote = git2::Repository::init_bare(&bare_path).unwrap();
+        let work_path = sandbox.path().join("work");
+        fs::create_dir_all(&work_path).unwrap();
+        let (repo, initial) = init_repo_with_commit(&work_path, &[("base.txt", "base")], "base");
+        let branch = read_head_branch_and_sha(&repo).0.unwrap();
+        repo.remote("origin", bare_path.to_str().unwrap()).unwrap();
+        let mut config = repo.config().unwrap();
+        config
+            .set_str(&format!("branch.{branch}.remote"), "origin")
+            .unwrap();
+        config
+            .set_str(
+                &format!("branch.{branch}.merge"),
+                "refs/heads/review-fixture",
+            )
+            .unwrap();
+        config.set_str("push.default", "simple").unwrap();
+        assert!(current_push_target(&repo, &branch).is_err());
+
+        config.set_str("push.default", "upstream").unwrap();
+        let target = current_push_target(&repo, &branch).unwrap();
+        assert_eq!(
+            (
+                target.remote.as_str(),
+                target.branch.as_str(),
+                target.publish
+            ),
+            ("origin", "review-fixture", false)
+        );
+        let applied = push_current_commit(&work_path, &branch, initial, target)
+            .await
+            .unwrap();
+        assert_eq!(applied.branch, "review-fixture");
+        assert_eq!(
+            remote.refname_to_id("refs/heads/review-fixture").unwrap(),
+            initial
+        );
+        assert!(
+            remote
+                .find_reference(&format!("refs/heads/{branch}"))
+                .is_err()
+        );
+
+        config.set_str("push.default", "matching").unwrap();
+        assert!(current_push_target(&repo, &branch).is_err());
+        let mapping = format!("refs/heads/{branch}:refs/heads/deploy");
+        config.set_str("remote.origin.push", &mapping).unwrap();
+        assert_eq!(
+            current_push_target(&repo, &branch).unwrap().branch,
+            "deploy"
+        );
+        config
+            .set_str("remote.origin.push", &format!("+{mapping}"))
+            .unwrap();
+        assert!(current_push_target(&repo, &branch).is_err());
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[tokio::test]
+    async fn pull_refuses_divergence_by_default_and_reports_autostash_conflicts() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let bare_path = sandbox.path().join("origin.git");
+        git2::Repository::init_bare(&bare_path).unwrap();
+        let writer = sandbox.path().join("writer");
+        fs::create_dir_all(&writer).unwrap();
+        let (upstream, _) = init_repo_with_commit(&writer, &[("shared", "base\n")], "base");
+        upstream
+            .remote("origin", bare_path.to_str().unwrap())
+            .unwrap();
+        let branch = read_head_branch_and_sha(&upstream).0.unwrap();
+        let remote_ref = format!("refs/heads/{branch}");
+        run_git_network_command(&writer, &["push", "-u", "origin", &remote_ref], "test")
+            .await
+            .unwrap();
+        let local_path = sandbox.path().join("local");
+        let local = git2::build::RepoBuilder::new()
+            .branch(&branch)
+            .clone(bare_path.to_str().unwrap(), &local_path)
+            .unwrap();
+        let mut config = local.config().unwrap();
+        config.set_str("user.name", "Test Author").unwrap();
+        config
+            .set_str("user.email", "test@example.invalid")
+            .unwrap();
+        config.set_bool("commit.gpgsign", false).unwrap();
+        let original = commit_files(&local, &local_path, &[("local", "local commit\n")], "local");
+        commit_files(
+            &upstream,
+            &writer,
+            &[("shared", "remote version\n")],
+            "remote",
+        );
+        run_git_network_command(&writer, &["push", "origin", &remote_ref], "test")
+            .await
+            .unwrap();
+        let failed = run_git_pull_command(&local_path, "ff_only", "origin", &branch, true)
+            .await
+            .unwrap_err();
+        assert!(failed.starts_with("git_diverged::"), "{failed}");
+        assert_eq!(local.head().unwrap().target(), Some(original));
+
+        fs::write(local_path.join("shared"), "uncommitted local version\n").unwrap();
+        let conflict = run_git_pull_command(&local_path, "rebase", "origin", &branch, true)
+            .await
+            .unwrap_err();
+        assert!(
+            conflict.starts_with("git_pull_autostash_conflict::"),
+            "{conflict}"
+        );
+        let mut refreshed_index = local.index().unwrap();
+        refreshed_index.read(true).unwrap();
+        assert!(refreshed_index.has_conflicts());
+        assert!(local.find_reference("refs/stash").is_ok());
     }
 }

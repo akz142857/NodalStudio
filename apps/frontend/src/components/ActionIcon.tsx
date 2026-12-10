@@ -74,6 +74,7 @@ const paths = {
   sidebarLeft: <>{sidebarOutline}<path d="M9 4.5v15" /></>,
   sidebarRight: <>{sidebarOutline}<path d="M15 4.5v15" /></>,
   search: <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4 4" /></>,
+  filter: <path d="M3.5 6.5h17M6.5 12h11M9.5 17.5h5" />,
   appearance: <><circle cx="12" cy="12" r="8" /><path d="M12 4v16" /><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" stroke="none" /></>,
   canvas: <><rect x="3" y="3" width="7" height="8" rx="1.5" /><rect x="14" y="13" width="7" height="8" rx="1.5" /><path d="M6.5 11v6H14M6 6h1m10 10h1" /></>,
   database: <><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0" /></>,

@@ -331,6 +331,7 @@ pub(super) async fn set_archived(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_codex_session_page(
     project_path: String,
     provider_session_id: String,

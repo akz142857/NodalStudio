@@ -557,13 +557,27 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
 }
 .icon-button:disabled { opacity: .4; cursor: default; }
 .icon-button[aria-busy="true"] { color: var(--ds-accent); }
+.icon-button:disabled[aria-busy="true"] { opacity: 1; cursor: progress; }
+.ds-icon-spinner {
+  display: inline-block;
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border: 1.5px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-top-color: currentColor;
+  border-radius: var(--ds-radius-pill);
+  box-sizing: border-box;
+  animation: icon-refresh-spin 650ms linear infinite;
+}
 .refresh-button[aria-busy="true"] svg { animation: icon-refresh-spin 1.2s linear infinite; }
 @keyframes icon-refresh-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
-  .refresh-button[aria-busy="true"] svg { animation: none; }
+  .refresh-button[aria-busy="true"] svg,
+  .ds-icon-spinner { animation: none; }
   .icon-button { transition: none; }
 }
-:root[data-reduce-motion="true"] .refresh-button[aria-busy="true"] svg { animation: none; }
+:root[data-reduce-motion="true"] .refresh-button[aria-busy="true"] svg,
+:root[data-reduce-motion="true"] .ds-icon-spinner { animation: none; }
 .icon-action-tooltip {
   position: absolute;
   z-index: var(--ds-layer-tooltip);

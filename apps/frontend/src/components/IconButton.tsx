@@ -9,11 +9,12 @@ interface IconButtonProps extends Omit<ComponentPropsWithRef<"button">, "childre
   floatingTooltip?: string;
   icon: ActionIconName;
   iconFilled?: boolean;
+  busy?: boolean;
   children?: ReactNode;
 }
 
 /** A named action with a tooltip for both pointer and keyboard users, including when disabled. */
-export function IconButton({ label, description, floatingTooltip, icon, iconFilled, className = "", children, onFocus, onBlur, onKeyDown, onClick, ...props }: IconButtonProps) {
+export function IconButton({ label, description, floatingTooltip, icon, iconFilled, busy = false, className = "", children, onFocus, onBlur, onKeyDown, onClick, ...props }: IconButtonProps) {
   const tooltipId = useId();
   const anchor = useRef<HTMLSpanElement>(null);
   const tooltip = useRef<HTMLSpanElement>(null);
@@ -65,12 +66,15 @@ export function IconButton({ label, description, floatingTooltip, icon, iconFill
     setDismissed(false);
     hoverTimer.current = setTimeout(() => setHovered(true), 400);
   }} onPointerLeave={() => { cancelHover(); setHovered(false); }}>
-    <button {...props} type={props.type ?? "button"} className={`icon-button ${className}`} aria-label={label} aria-describedby={showTooltip ? tooltipId : undefined}
+    <button {...props} type={props.type ?? "button"} className={`icon-button ${className}`}
+      aria-label={label} aria-describedby={showTooltip ? tooltipId : undefined}
+      aria-busy={busy || props["aria-busy"] || undefined}
+      data-busy={busy ? "true" : undefined}
       onFocus={(event) => { cancelHover(); setFocused(true); setDismissed(false); onFocus?.(event); }}
       onBlur={(event) => { setFocused(false); onBlur?.(event); }}
       onKeyDown={(event) => { if (event.key === "Escape") setDismissed(true); onKeyDown?.(event); }}
       onClick={(event) => { cancelHover(); onClick?.(event); setDismissed(true); }}>
-      <ActionIcon name={icon} filled={iconFilled} />{children}
+      {busy ? <span className="ds-icon-spinner" aria-hidden="true" /> : <ActionIcon name={icon} filled={iconFilled} />}{children}
     </button>
     {floatingTooltip ? showTooltip && createPortal(hint, document.body) : hint}
   </span>;

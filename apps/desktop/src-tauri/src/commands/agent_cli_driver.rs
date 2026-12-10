@@ -1782,8 +1782,10 @@ pub(crate) async fn execute_cli_turn_internal(
     drop(worktree_gate);
 
     if let Some(run_id) = pilot {
-        let emit = |event: codex_app_server::Emission<'_>| codex_app_server::emit(&app, &request_id, event);
-        return codex_app_server::run(codex_app_server::Launch {
+        let emit = |event: codex_app_server::Emission<'_>| {
+            codex_app_server::emit(&app, &request_id, event);
+        };
+        return Box::pin(codex_app_server::run(codex_app_server::Launch {
             emit: &emit,
             active: &cli_state.active,
             child,
@@ -1797,7 +1799,7 @@ pub(crate) async fn execute_cli_turn_internal(
             read_only,
             cancel: cancel_rx,
             approvals: approval_rx,
-        })
+        }))
         .await;
     }
 
@@ -2679,7 +2681,10 @@ mod tests {
                 "item": { "id": "cmd", "type": "command_execution", "command": command, "exit_code": 0 }
             });
             parse_cli_output_line("req", AgentNativeToolKind::Codex, &line.to_string())
-                .pop().unwrap().tool_activity.unwrap()
+                .pop()
+                .unwrap()
+                .tool_activity
+                .unwrap()
         };
         let command = format!("git show {}", "a".repeat(700));
         let activity = parse(&command);
