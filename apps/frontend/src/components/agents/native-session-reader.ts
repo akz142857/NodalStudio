@@ -1,4 +1,6 @@
+import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import { invoke } from "../../platform/desktop-invoke";
+import type { CodexMessagePhase } from "../code-view/agents/agent-types";
 
 export const NATIVE_HISTORY_ENGINES = ["codex", "claude_code", "antigravity"] as const;
 export type NativeHistoryEngine = typeof NATIVE_HISTORY_ENGINES[number];
@@ -14,6 +16,12 @@ export interface NativePreviewItem {
 export interface NativePreviewTurn {
   id: string;
   items: NativePreviewItem[];
+  codex?: {
+    clientMessageId: string;
+    status?: string | null;
+    phases: Record<string, CodexMessagePhase>;
+    toolActivities?: AgentToolActivity[];
+  };
 }
 
 export interface NativeHistoryPage {

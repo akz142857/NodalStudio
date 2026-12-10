@@ -84,11 +84,12 @@ function presentActivity(activity: AgentToolActivity, t: Translate) {
   };
 }
 
-export function TurnToolActivityBar({ toolsUsed, running, activities = [], evidence = false, duration }: {
+export function TurnToolActivityBar({ toolsUsed, running, activities = [], evidence = false, quiet = false, duration }: {
   toolsUsed: readonly string[];
   running: boolean;
   activities?: readonly AgentToolActivity[];
   evidence?: boolean;
+  quiet?: boolean;
   duration?: string | null;
 }) {
   const { t, formatNumber } = useI18n();
@@ -110,7 +111,7 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [], evide
   const title = evidence && !running ? t("agentsWorkspace.evidence.activities", { count: formatNumber(count) })
     : single?.title ?? t("agentsWorkspace.activity.summary", { count: formatNumber(count) });
   const phase = first.phase === "running" && !running ? "unknown" : first.phase;
-  const summaryPhase = single ? phase : active ? "running" : failed > 0 ? "failed" : "unknown";
+  const summaryPhase = quiet && !active ? "unknown" : single ? phase : active ? "running" : failed > 0 ? "failed" : "unknown";
   const status = summaryPhase === "unknown" ? undefined
     : !single && summaryPhase === "failed" ? t("agentsWorkspace.activity.failedCount", { count: formatNumber(failed) })
     : evidence && single?.group === "orchestration" && summaryPhase === "completed"
@@ -140,7 +141,7 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [], evide
         )}
         <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />
       </button>
-      {evidence && failure && !expanded && <span className="agents-evidence-failure">
+      {evidence && !quiet && failure && !expanded && <span className="agents-evidence-failure">
         {t("agentsWorkspace.evidence.failedAction", { action: presentActivity(failure, t).title })}
       </span>}
       {expanded && (

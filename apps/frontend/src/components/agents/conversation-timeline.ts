@@ -4,6 +4,7 @@ import type { NativeHistoryPage, NativePreviewItem } from "./native-session-read
 export interface NativeConversationTurn {
   id: string;
   items: readonly NativePreviewItem[];
+  codex?: NativeHistoryPage["turns"][number]["codex"];
 }
 
 export type ConversationTurn =
@@ -91,15 +92,16 @@ function matchesLegacyPrompt(prompt: string, run: AgentRunRecord): boolean {
 }
 
 export function collectNativeTurns(pages: readonly NativeHistoryPage[]): NativeConversationTurn[] {
-  const turns = new Map<string, Map<string, NativePreviewItem>>();
+  const turns = new Map<string, { items: Map<string, NativePreviewItem>; codex?: NativeConversationTurn["codex"] }>();
   for (const page of [...pages].reverse()) {
     for (const turn of page.turns) {
-      const items = turns.get(turn.id) ?? new Map<string, NativePreviewItem>();
-      for (const item of turn.items) items.set(item.id, item);
-      turns.set(turn.id, items);
+      const stored = turns.get(turn.id) ?? { items: new Map<string, NativePreviewItem>() };
+      for (const item of turn.items) stored.items.set(item.id, item);
+      if (turn.codex) stored.codex = turn.codex;
+      turns.set(turn.id, stored);
     }
   }
-  return [...turns].map(([id, items]) => ({ id, items: [...items.values()] }));
+  return [...turns].map(([id, { items, codex }]) => ({ id, items: [...items.values()], ...(codex ? { codex } : {}) }));
 }
 
 function combinedReplies(replies: readonly string[]): string[] {
@@ -108,6 +110,31 @@ function combinedReplies(replies: readonly string[]): string[] {
 
 function reconcileReply(run: AgentRunRecord, turn: NativeConversationTurn): ConversationTurn {
   const input = turn.items.find((item) => item.role === "user")?.text;
+  if (run.nativeTurnId === turn.id || turn.codex?.clientMessageId === run.id) {
+    const messages = new Map(run.nativeMessages?.map(item => [item.id, item]));
+    for (const item of turn.items) {
+      if (item.role !== "assistant" || !item.text.trim()) continue;
+      messages.set(item.id, { id: item.id, text: item.text, phase: turn.codex?.phases[item.id] ?? messages.get(item.id)?.phase });
+    }
+    const nativeMessages = [...messages.values()];
+    const activities = new Map(turn.codex?.toolActivities?.map(item => [item.id, item]));
+    for (const item of run.toolActivities ?? []) activities.set(item.id, item);
+    const status = turn.codex?.status;
+    const recoveredStatus = run.status === "running"
+      ? status === "completed" ? "completed" : status === "interrupted" ? "cancelled" : status === "failed" ? "failed" : run.status
+      : run.status;
+    const answer = nativeMessages.filter(item => item.phase === "final_answer" || item.phase === "partial_answer")
+      .map(item => item.text).join("\n\n");
+    return {
+      kind: "run",
+      run: {
+        ...run, codexAppServer: true, nativeTurnId: turn.id, nativeMessages, status: recoveredStatus,
+        toolActivities: activities.size ? [...activities.values()] : undefined,
+      },
+      finalReply: answer || undefined,
+      runtimeContext: input === run.prompt ? undefined : input,
+    };
+  }
   const replies = turn.items.filter((item) => item.role === "assistant" && item.text.trim()).map((item) => item.text);
   const lastReply = replies.at(-1);
   return {
@@ -127,12 +154,17 @@ export function mergeConversationTurns(
   const localByReply = new Map<string, number[]>();
   runs.forEach((run, index) => {
     const reply = run.responseText && normalizeText(run.responseText);
-    if (run.status === "running" || !reply || !run.prompt.trim()) return;
+    if (run.status === "running" || run.codexAppServer || !reply || !run.prompt.trim()) return;
     const previous = localByReply.get(reply) ?? [];
     previous.push(index);
     localByReply.set(reply, previous);
   });
-  const matches = nativeTurns.map(({ items }) => {
+  const byRunId = new Map(runs.map((run, index) => [run.id, index]));
+  const byTurnId = new Map(runs.flatMap((run, index) => run.nativeTurnId ? [[run.nativeTurnId, index] as const] : []));
+  const matches = nativeTurns.map(({ id, codex, items }) => {
+    const linked = byTurnId.get(id);
+    const client = codex ? byRunId.get(codex.clientMessageId) : undefined;
+    if (linked !== undefined || client !== undefined) return [...new Set([linked, client].filter(index => index !== undefined))];
     const users = items.filter((item) => item.role === "user");
     if (users.length !== 1 || items[0] !== users[0]) return [];
     const user = users[0];

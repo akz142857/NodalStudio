@@ -27,6 +27,7 @@ import {
   listAgentOrchestratorPlans,
   preserveManagedWorktreeHead,
   listenAgentCliTurnEvents,
+  listenCodexAppServerTurnEvents,
   listenAgentOrchestratorEvents,
   prepareResumeAgentOrchestratorPlan,
   respondAgentOrchestratorDecision,
@@ -1276,6 +1277,28 @@ export function AgentsWorkspace({
     };
   }, [bindProvider, showToast, turnsStore]);
 
+  useEffect(() => {
+    let disposed = false;
+    const listening = listenCodexAppServerTurnEvents((event) => {
+      if (disposed) return;
+      turnsStore.getState().applyCodexEvent(event);
+      if (event.kind !== "approval" || event.approval.status !== "pending") return;
+      const latest = turnsStore.getState().byRequestId[event.requestId];
+      const container = chatStreamRef.current;
+      if (latest && container && currentConversation.current?.localSessionId === latest.sessionId && followChatTailRef.current) {
+        requestAnimationFrame(() => {
+          if (followChatTailRef.current && currentConversation.current?.localSessionId === latest.sessionId) {
+            container.scrollTop = container.scrollHeight;
+          }
+        });
+      }
+    });
+    return () => {
+      disposed = true;
+      void listening.then(unlisten => unlisten());
+    };
+  }, [turnsStore]);
+
   // Hydrate locally persisted SQLite orchestrator plans for the current repository on mount / repo switch.
   useEffect(() => {
     if (!planRepoKey || !isDesktopRecordStoreAvailable()) return;
@@ -1880,7 +1903,12 @@ export function AgentsWorkspace({
   }, [activeSession.id, activeSessionLiveTurn?.runId, activeSessionWorktreePath, activeTool, conversations.links.data,
     legacyEngines.data, linkedHistory.data, runs, selectedLocalSession, useSessionList]);
 
-  const conversationTurns = useMemo(() => mergeConversationTurns(nativeTurns, sessionRuns), [nativeTurns, sessionRuns]);
+  const liveNativeTurnId = useAgentTurns(turnsStore, state => activeSessionLiveTurn
+    ? state.byRequestId[activeSessionLiveTurn.requestId]?.nativeTurnId : undefined);
+  const liveRunForTimeline = activeSessionLiveTurn?.runId;
+  const conversationTurns = useMemo(() => mergeConversationTurns(nativeTurns, liveNativeTurnId
+    ? sessionRuns.map(run => run.id === liveRunForTimeline ? { ...run, nativeTurnId: liveNativeTurnId } : run)
+    : sessionRuns), [nativeTurns, sessionRuns, liveNativeTurnId, liveRunForTimeline]);
   const latestRunId = sessionRuns.at(-1)?.id;
   const latestNativeTurnId = nativeTurns.at(-1)?.id;
 
@@ -3091,6 +3119,11 @@ Task: `
     let effectiveCliSandbox = params.forceReadOnlySandbox || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
+    const codexPilot = import.meta.env.DEV && useIndex && effectiveTurnTool === "codex"
+      && effectiveCliSandbox !== "full_access" && !params.compareBaseCommit && !params.reviewHandoff
+      && (isLeadOrchestrated || effectiveCliSandbox === "workspace_write" || effectiveCliSandbox === "plan_readonly")
+      && (!conversation || conversation.source === "nodal")
+      && (!conversation?.providerSessionId || sessionRuns.some(run => run.codexAppServer));
     if (effectiveCliSandbox === "plan_readonly" && !supportsEnforcedReadOnly(effectiveTurnTool)) {
       showToast(t("agentsWorkspace.progress.readOnlyEngineUnsupported", { engine: NATIVE_TOOL_LABELS[effectiveTurnTool] }), "error");
       return;
@@ -3210,6 +3243,17 @@ Task: `
       setDraftBySession(previous => previous[key] ? previous : { ...previous, [key]: draft.text });
     }
     async function persistResult(run: AgentRunRecord) {
+      const live = turnsStore.getState().byRequestId[requestId];
+      if (run.nativeTurnId || live?.nativeTurnId) {
+        run = {
+          ...run,
+          codexAppServer: true,
+          nativeTurnId: run.nativeTurnId ?? live?.nativeTurnId,
+          nativeMessages: run.nativeMessages ?? live?.nativeMessages,
+          nativeApprovals: (run.nativeApprovals ?? live?.nativeApprovals)?.map(approval =>
+            approval.status === "pending" ? { ...approval, status: "expired" } : approval),
+        };
+      }
       if (repoKeyRef.current === repoKey) {
         setRuns((prev) => [...prev.filter((entry) => entry.id !== run.id), run]);
       }
@@ -3361,6 +3405,7 @@ Task: `
       waitingForCliResult = true;
       const result = await runAgentCliTurn({
         localSessionId: useIndex ? liveId : undefined,
+        codexAppServerRunId: codexPilot ? runId : undefined,
         requestId,
         tool: effectiveTurnTool,
         worktreePath: effectiveWorktreePath,
@@ -3421,6 +3466,9 @@ Task: `
           thinkingText: capturedThinking,
           toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
           toolActivities,
+          nativeTurnId: result.nativeTurnId,
+          nativeMessages: result.nativeMessages,
+          nativeApprovals: result.nativeApprovals,
           durationMs,
           errorCode: "provider_error",
           errorMessage: message,
@@ -3466,6 +3514,9 @@ Task: `
         thinkingText: capturedThinking,
         toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
         toolActivities,
+        nativeTurnId: result.nativeTurnId,
+        nativeMessages: result.nativeMessages,
+        nativeApprovals: result.nativeApprovals,
         targetCommit: queued ? initialRun.targetCommit : treeAfter ? treeAfter.headCommit : initialRun.targetCommit,
         diffFingerprint: turnTaskId ? treeAfter?.fingerprint ?? null : initialRun.diffFingerprint,
         changedFilesSummary: treeAfter ? treeAfter.dirtyFiles.slice(0, 60) : postChangedFiles.length > 0 ? postChangedFiles : undefined,
@@ -5044,7 +5095,8 @@ Task: `
                     )}
                   </div>
                 )}
-                <ActiveAgentRunProgress store={turnsStore} repoKey={repoKey} sessionId={activeConversationId} toolLabels={NATIVE_TOOL_LABELS} />
+                {(!liveNativeTurnId || viewMode !== "chat") && <ActiveAgentRunProgress store={turnsStore} repoKey={repoKey}
+                  sessionId={activeConversationId} toolLabels={NATIVE_TOOL_LABELS} />}
                 {viewMode === "chat" && activeCompareRun && (
                   <AgentComparePanel
                     key={activeCompareRun.id}
@@ -5203,6 +5255,7 @@ Task: `
                         <div className="agents-chat-messages">
                           {conversationTurns.map((entry) => {
                             if (entry.kind === "native") {
+                              if (!entry.turn.items.length) return null;
                               return <div key={`native:${entry.turn.id}`} className="agents-native-turn">
                                 {entry.turn.items.map((item) => {
                                   const user = item.role === "user";
@@ -5230,6 +5283,7 @@ Task: `
                               <AgentTurnBubble
                                 key={`run:${run.id}`}
                                 run={run}
+                                allowNativeApprovals={!readonlyConversation}
                                 runtimeContext={runtimeContext}
                                 progressNotes={progressNotes}
                                 finalReply={finalReply}

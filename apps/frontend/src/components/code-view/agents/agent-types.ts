@@ -223,6 +223,23 @@ export interface AgentContextItemSummary {
   charCount: number;
 }
 
+export type CodexMessagePhase = "commentary" | "partial_answer" | "final_answer";
+
+export interface CodexNativeMessage {
+  id: string;
+  phase?: CodexMessagePhase | null;
+  text: string;
+}
+
+export interface CodexNativeApproval {
+  id: string;
+  itemId: string;
+  kind: "command" | "files";
+  detail: string;
+  cwd?: string | null;
+  status: "pending" | "approved" | "declined" | "expired";
+}
+
 export interface AgentRunRecord {
   id: string;
   repoKey: string;
@@ -255,6 +272,10 @@ export interface AgentRunRecord {
   prompt: string;
   /** Matches the submitted input without storing a second copy of attached context. */
   nativePromptDigest?: string;
+  codexAppServer?: boolean;
+  nativeTurnId?: string;
+  nativeMessages?: CodexNativeMessage[];
+  nativeApprovals?: CodexNativeApproval[];
   contextSummary: AgentContextItemSummary[];
   responseText: string | null;
   thinkingText?: string | null;

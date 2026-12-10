@@ -32,8 +32,9 @@ export function readCodexSessionPage(
   providerSessionId: string,
   profile: string,
   cursor: string | null = null,
+  includeToolItems?: boolean,
 ) {
-  return invoke<NativeHistoryPage>("read_codex_session_page", { projectPath, providerSessionId, profile, cursor });
+  return invoke<NativeHistoryPage>("read_codex_session_page", { projectPath, providerSessionId, profile, cursor, includeToolItems });
 }
 
 export function validateCodexSessionExecution(projectPath: string, session: CodexSessionTarget) {

@@ -41,6 +41,10 @@ use crate::{LocalSnapshotStore, effective_settings};
 use settings_model::AiProviderKind;
 use uuid::Uuid;
 
+#[path = "agent_cli_driver/codex_app_server.rs"]
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) mod codex_app_server;
+
 pub(crate) async fn ensure_remote_ai_allowed(
     store: &LocalSnapshotStore,
     database_source_id: Option<Uuid>,
@@ -90,6 +94,7 @@ const MAX_SESSION_ID_LEN: usize = 128;
 struct ActiveCliEntry {
     cancel_tx: Option<oneshot::Sender<()>>,
     worktree_path: PathBuf,
+    codex_approvals: Option<codex_app_server::ApprovalInbox>,
 }
 
 #[derive(Default)]
@@ -236,6 +241,8 @@ pub(crate) struct RunAgentCliTurnInput {
     pub native_session: Option<NativeSessionExecution>,
     #[cfg(not(feature = "mac-app-store"))]
     pub local_session_id: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    pub codex_app_server_run_id: Option<String>,
     #[serde(default)]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -369,6 +376,15 @@ pub(crate) struct AgentCliTurnResult {
     pub tool_activities: Vec<AgentCliToolActivity>,
     pub exit_code: Option<i32>,
     pub completed_at: String,
+    #[cfg(not(feature = "mac-app-store"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_turn_id: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub native_messages: Vec<codex_app_server::NativeMessage>,
+    #[cfg(not(feature = "mac-app-store"))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub native_approvals: Vec<codex_app_server::NativeApproval>,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -566,6 +582,7 @@ pub(crate) struct CliRuntimeLaunchOptions {
 #[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Debug, Default)]
 pub(crate) struct CliLaunchExtras {
+    pub codex_app_server: bool,
     pub read_only: bool,
     pub headless_specialist: bool,
     pub mcp_endpoints: Vec<ScopedMcpEndpoint>,
@@ -806,7 +823,14 @@ pub(crate) fn prepare_cli_launch(
             args.extend(["--".into(), prompt.into()]);
         }
         AgentNativeToolKind::Codex => {
-            args.push("exec".into());
+            args.push(
+                if extras.codex_app_server {
+                    "app-server"
+                } else {
+                    "exec"
+                }
+                .into(),
+            );
             let mut codex_overrides = codex_runtime_overrides(
                 validated_model,
                 validated_effort,
@@ -843,7 +867,16 @@ pub(crate) fn prepare_cli_launch(
                 codex_overrides.push(format!("mcp_servers.{}.enabled=true", mcp.server_name));
                 extra_env.push((env_key, mcp.bearer_token.clone()));
             }
-            if let Some(sid) = validated_sid {
+            if extras.codex_app_server {
+                for setting in codex_overrides {
+                    args.extend(["-c".into(), setting]);
+                }
+                args.extend([
+                    "--stdio".into(),
+                    "-c".into(),
+                    "analytics.enabled=false".into(),
+                ]);
+            } else if let Some(sid) = validated_sid {
                 args.push("resume".into());
                 for ov in codex_overrides {
                     args.extend(["-c".into(), ov]);
@@ -855,7 +888,9 @@ pub(crate) fn prepare_cli_launch(
                 }
                 args.extend(["--json".into(), "--skip-git-repo-check".into()]);
             }
-            args.extend(["--".into(), prompt.into()]);
+            if !extras.codex_app_server {
+                args.extend(["--".into(), prompt.into()]);
+            }
         }
         AgentNativeToolKind::Opencode => {
             args.extend(["run".into(), "--format".into(), "json".into()]);
@@ -1614,6 +1649,7 @@ pub(crate) async fn execute_cli_turn_internal(
     using_db_mcp: bool,
     headless_specialist: bool,
     timeout_secs: Option<u64>,
+    codex_app_server_run_id: Option<String>,
 ) -> Result<AgentCliTurnResult, String> {
     let app_state = app.state::<AppState>();
     let cli_state = app.state::<AgentCliState>();
@@ -1645,7 +1681,17 @@ pub(crate) async fn execute_cli_turn_internal(
         return Err("invalid_input::A valid project directory is required.".into());
     }
 
+    let read_only = matches!(sandbox_mode.as_deref(), Some("read_only" | "read-only"))
+        || runtime.cli_sandbox.as_deref() == Some("plan_readonly");
+    let pilot = codex_app_server_run_id.filter(|_| {
+        cfg!(debug_assertions)
+            && tool == AgentNativeToolKind::Codex
+            && !headless_specialist
+            && runtime.cli_sandbox.as_deref() != Some("full_access")
+            && (read_only || runtime.cli_sandbox.as_deref() == Some("workspace_write"))
+    });
     let extras = CliLaunchExtras {
+        codex_app_server: pilot.is_some(),
         read_only: matches!(sandbox_mode.as_deref(), Some("read_only" | "read-only")),
         headless_specialist,
         mcp_endpoints,
@@ -1684,7 +1730,11 @@ pub(crate) async fn execute_cli_turn_internal(
     }
     cmd.args(&prepared.args)
         .current_dir(worktree_trimmed)
-        .stdin(Stdio::null())
+        .stdin(if pilot.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1707,13 +1757,8 @@ pub(crate) async fn execute_cli_turn_internal(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("launch_failed::Failed to start CLI agent: {e}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "launch_failed::Could not capture CLI stdout.".to_string())?;
-    let stderr_handle = spawn_stderr_collector(child.stderr.take());
-
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (approval_tx, approval_rx) = tokio::sync::mpsc::unbounded_channel();
     {
         let mut guard = cli_state
             .active
@@ -1724,6 +1769,9 @@ pub(crate) async fn execute_cli_turn_internal(
             ActiveCliEntry {
                 cancel_tx: Some(cancel_tx),
                 worktree_path: PathBuf::from(worktree_trimmed),
+                codex_approvals: pilot
+                    .as_ref()
+                    .map(|_| codex_app_server::ApprovalInbox::new(approval_tx)),
             },
         );
     }
@@ -1733,6 +1781,31 @@ pub(crate) async fn execute_cli_turn_internal(
     };
     drop(worktree_gate);
 
+    if let Some(run_id) = pilot {
+        let emit = |event: codex_app_server::Emission<'_>| codex_app_server::emit(&app, &request_id, event);
+        return codex_app_server::run(codex_app_server::Launch {
+            emit: &emit,
+            active: &cli_state.active,
+            child,
+            request_id: &request_id,
+            run_id: &run_id,
+            cwd: worktree_trimmed,
+            prompt: prompt_trimmed,
+            thread_id: provider_session_id,
+            profile: &profile,
+            session_writer,
+            read_only,
+            cancel: cancel_rx,
+            approvals: approval_rx,
+        })
+        .await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "launch_failed::Could not capture CLI stdout.".to_string())?;
+    let stderr_handle = spawn_stderr_collector(child.stderr.take());
     let mut reader = BufReader::new(stdout).lines();
     let mut accumulated = String::new();
     let mut accumulated_thinking = String::new();
@@ -1907,6 +1980,9 @@ pub(crate) async fn execute_cli_turn_internal(
         tool_activities,
         exit_code: status.code(),
         completed_at: Utc::now().to_rfc3339(),
+        native_turn_id: None,
+        native_messages: vec![],
+        native_approvals: vec![],
     })
 }
 
@@ -2084,6 +2160,7 @@ pub(crate) async fn run_agent_cli_turn(
                 using_db_mcp,
                 false,
                 None,
+                input.codex_app_server_run_id,
             )
             .await
         };
@@ -2121,6 +2198,32 @@ pub(crate) fn cancel_agent_cli_turn(
             return Ok(true);
         }
         Ok(false)
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+pub(crate) fn respond_codex_native_approval(
+    state: State<'_, AgentCliState>,
+    request_id: String,
+    approval_id: String,
+    approved: bool,
+) -> Result<bool, String> {
+    #[cfg(feature = "mac-app-store")]
+    {
+        let _ = (state, request_id, approval_id, approved);
+        Ok(false)
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        let mut active = state
+            .active
+            .lock()
+            .map_err(|_| "internal::Failed to lock CLI agent state.")?;
+        Ok(active
+            .get_mut(&request_id)
+            .and_then(|entry| entry.codex_approvals.as_mut())
+            .is_some_and(|inbox| inbox.respond(approval_id, approved)))
     }
 }
 

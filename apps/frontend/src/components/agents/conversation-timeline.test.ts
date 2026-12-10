@@ -80,6 +80,25 @@ describe("agent conversation timeline", () => {
     expect(mergeConversationTurns([multiple], [run]).map(({ kind }) => kind)).toEqual(["native", "run"]);
   });
 
+  it("replays a Codex pilot turn by client identity while its response is still empty", () => {
+    const active = { ...run, status: "running" as const, responseText: null, completedAt: null };
+    const started = {
+      ...turn, items: [turn.items[0]],
+      codex: { clientMessageId: active.id, status: "inProgress", phases: {} },
+    };
+    expect(mergeConversationTurns([started], [active])).toMatchObject([
+      { kind: "run", run: { id: active.id, nativeTurnId: turn.id, status: "running" } },
+    ]);
+    const restored = { ...turn, codex: {
+      clientMessageId: active.id, status: "completed",
+      phases: { progress: "commentary" as const, result: "final_answer" as const },
+      toolActivities: [{ id: "cmd", label: "command_execution", category: "command_execution", phase: "failed" as const, exitCode: 7 }],
+    } };
+    expect(mergeConversationTurns(collectNativeTurns([{ turns: [restored], nextCursor: null }]), [active])).toMatchObject([
+      { kind: "run", run: { id: active.id, status: "completed", toolActivities: [{ id: "cmd", phase: "failed", exitCode: 7 }] }, finalReply: "4 个分支可清理。" },
+    ]);
+  });
+
   it("does not discard any plausible native match when the same run has another candidate", () => {
     const runWithFinalReply = { ...run, id: "final-only", responseText: "4 个分支可清理。" };
     const finalOnly = { ...turn, id: "another-turn", items: [turn.items[0], turn.items[2]] };

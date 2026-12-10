@@ -4972,6 +4972,31 @@ a.agents-user-brief-ref:hover {
 .agents-native-turn { padding-block-end: var(--ds-space-3); }
 .agents-native-evidence-note { color: var(--ds-secondary); }
 
+.agents-native-progress {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-native-approval small {
+  color: var(--ds-secondary);
+  overflow-wrap: anywhere;
+}
+
+.agents-native-approval pre {
+  margin: 0;
+  max-block-size: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--ds-font-mono);
+}
+
 .agents-evidence-failure {
   font-size: var(--ds-text-caption);
   font-weight: var(--ds-weight-medium);

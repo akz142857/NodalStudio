@@ -2736,6 +2736,7 @@ pub fn run() {
                 commands::agent_tools::launch_native_agent_tool,
                 commands::agent_cli_driver::run_agent_cli_turn,
                 commands::agent_cli_driver::cancel_agent_cli_turn,
+                commands::agent_cli_driver::respond_codex_native_approval,
                 commands::agent_cli_driver::read_agent_preview_image,
                 browser::probe_local_preview_ports,
                 browser::browser_bridge_status,

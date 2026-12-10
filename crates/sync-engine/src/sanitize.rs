@@ -235,6 +235,10 @@ pub fn sanitize_workspace_payload_outbound(
                 obj.remove("thinkingText");
                 obj.remove("toolActivities");
                 obj.remove("nativePromptDigest");
+                obj.remove("codexAppServer");
+                obj.remove("nativeTurnId");
+                obj.remove("nativeMessages");
+                obj.remove("nativeApprovals");
                 retain_portable_tool_names(obj);
             }
         }
@@ -293,6 +297,10 @@ pub fn sanitize_workspace_payload_inbound(
             if let Some(obj) = val.as_object_mut() {
                 obj.remove("toolActivities");
                 obj.remove("nativePromptDigest");
+                obj.remove("codexAppServer");
+                obj.remove("nativeTurnId");
+                obj.remove("nativeMessages");
+                obj.remove("nativeApprovals");
                 retain_portable_tool_names(obj);
                 // Preserve device-local execution details when merging a remote run.
                 if let Some(local) = local_payload {
@@ -303,6 +311,10 @@ pub fn sanitize_workspace_payload_inbound(
                         "nativeProjectId",
                         "toolActivities",
                         "nativePromptDigest",
+                        "codexAppServer",
+                        "nativeTurnId",
+                        "nativeMessages",
+                        "nativeApprovals",
                         "toolsUsed",
                     ] {
                         if let Some(value) = local.get(key) {
@@ -466,19 +478,34 @@ mod tests {
                 "label": "Bash",
                 "detail": "PRIVATE_VALUE=fixture tool /device/private/file",
             }],
+            "codexAppServer": true,
+            "nativeTurnId": "local-turn",
+            "nativeMessages": [{"id": "local-message", "text": "local progress"}],
+            "nativeApprovals": [{"id": "local-approval", "detail": "local command"}],
         });
         let outbound =
             sanitize_workspace_payload_outbound("agent_run", "r", &run.to_string()).unwrap();
         assert_eq!(outbound, json!({"id": "r", "toolsUsed": ["Bash"]}));
 
-        let remote =
-            json!({"id": "r", "toolsUsed": ["forged query"], "toolActivities": [{"id": "remote"}]});
+        let remote = json!({
+            "id": "r", "toolsUsed": ["forged query"], "toolActivities": [{"id": "remote"}],
+            "codexAppServer": true, "nativeTurnId": "remote-turn", "nativeMessages": [],
+            "nativeApprovals": [{"id": "remote-approval"}],
+        });
         let imported = sanitize_workspace_payload_inbound("agent_run", "r", &remote, None, false);
         assert_eq!(imported, json!({"id": "r"}));
         let merged =
             sanitize_workspace_payload_inbound("agent_run", "r", &remote, Some(&run), false);
-        assert_eq!(merged["toolActivities"], run["toolActivities"]);
-        assert_eq!(merged["toolsUsed"], run["toolsUsed"]);
+        for key in [
+            "toolsUsed",
+            "toolActivities",
+            "codexAppServer",
+            "nativeTurnId",
+            "nativeMessages",
+            "nativeApprovals",
+        ] {
+            assert_eq!(merged[key], run[key]);
+        }
     }
 
     #[test]

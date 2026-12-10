@@ -4,6 +4,8 @@ import type {
   AgentCliSandboxMode,
   AgentNativeTool,
   AgentReasoningEffort,
+  CodexNativeApproval,
+  CodexNativeMessage,
 } from "../components/code-view/agents/agent-types";
 import { invoke } from "./desktop-invoke";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
@@ -199,6 +201,7 @@ export interface AgentCliTurnEvent {
 
 export interface RunAgentCliTurnInput {
   localSessionId?: string;
+  codexAppServerRunId?: string;
   nativeSession?: NativeSessionExecution;
   requestId: string;
   tool: AgentNativeTool;
@@ -238,6 +241,30 @@ export interface AgentCliTurnResult {
   toolActivities?: AgentToolActivity[];
   exitCode: number | null;
   completedAt: string;
+  nativeTurnId?: string;
+  nativeMessages?: CodexNativeMessage[];
+  nativeApprovals?: CodexNativeApproval[];
+}
+
+export type CodexAppServerTurnEvent = { requestId: string } & (
+  | { kind: "started"; turnId: string }
+  | { kind: "message"; item: CodexNativeMessage }
+  | { kind: "approval"; approval: CodexNativeApproval }
+);
+
+export async function listenCodexAppServerTurnEvents(
+  handler: (event: CodexAppServerTurnEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isDesktopRecordStoreAvailable()) return () => undefined;
+  try {
+    return await listen<CodexAppServerTurnEvent>("codex-app-server-turn-event", (event) => handler(event.payload));
+  } catch {
+    return () => undefined;
+  }
+}
+
+export function respondCodexNativeApproval(requestId: string, approvalId: string, approved: boolean): Promise<boolean> {
+  return invoke<boolean>("respond_codex_native_approval", { requestId, approvalId, approved });
 }
 
 export async function listenAgentCliTurnEvents(

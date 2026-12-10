@@ -336,6 +336,7 @@ pub(crate) async fn read_codex_session_page(
     provider_session_id: String,
     profile: String,
     cursor: Option<String>,
+    include_tool_items: Option<bool>,
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
@@ -347,7 +348,21 @@ pub(crate) async fn read_codex_session_page(
         let profile = local::profile(Some(&profile))?;
         let mut reader = protocol::Reader::open(&profile).await?;
         local::find_session(&mut reader, &scope, &provider_session_id, &profile).await?;
-        reader.turns(&provider_session_id, cursor.as_deref()).await
+        let include_tools = cfg!(debug_assertions) && include_tool_items.unwrap_or_default();
+        match reader
+            .turns(&provider_session_id, cursor.as_deref(), include_tools)
+            .await
+        {
+            Err(error) if include_tools && error.starts_with("preview_too_large::") => {
+                // A fresh reader starts on a frame boundary after an oversized response.
+                drop(reader);
+                protocol::Reader::open(&profile)
+                    .await?
+                    .turns(&provider_session_id, cursor.as_deref(), false)
+                    .await
+            }
+            result => result,
+        }
     }
     #[cfg(feature = "mac-app-store")]
     {
@@ -356,6 +371,7 @@ pub(crate) async fn read_codex_session_page(
             provider_session_id,
             profile,
             cursor,
+            include_tool_items,
             app,
             review,
             state,

@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import { invoke } from "../../platform/desktop-invoke";
 import {
-  computeWorkspaceDiffFingerprint, listenAgentOrchestratorEvents, respondAgentOrchestratorDecision, runAgentCliTurn,
-  type AgentCliTurnResult, type AgentOrchestratorEvent, type OrchestratorPlan,
+  computeWorkspaceDiffFingerprint, listenAgentOrchestratorEvents, listenCodexAppServerTurnEvents,
+  respondAgentOrchestratorDecision, respondCodexNativeApproval, runAgentCliTurn,
+  type AgentCliTurnResult, type AgentOrchestratorEvent, type CodexAppServerTurnEvent, type OrchestratorPlan,
 } from "../../platform/agent-cli-driver";
 import type { CodeReviewChange, CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform } from "../../platform/terminal";
@@ -24,7 +25,9 @@ vi.mock("../../platform/agent-cli-driver", async (original) => ({
   ...await original<typeof import("../../platform/agent-cli-driver")>(), runAgentCliTurn: vi.fn(),
   computeWorkspaceDiffFingerprint: vi.fn().mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }),
   listenAgentOrchestratorEvents: vi.fn(),
+  listenCodexAppServerTurnEvents: vi.fn(),
   respondAgentOrchestratorDecision: vi.fn(),
+  respondCodexNativeApproval: vi.fn(),
 }));
 vi.mock("../../platform/agent-tools", async (original) => ({
   ...await original<typeof import("../../platform/agent-tools")>(),
@@ -200,6 +203,7 @@ function changeScope() {
 
 describe("project-native Codex conversations", () => {
   let emitOrchestrator: ((event: AgentOrchestratorEvent) => void) | undefined;
+  let emitCodex: ((event: CodexAppServerTurnEvent) => void) | undefined;
 
   beforeEach(() => {
     resetInMemoryAgentStoreForTests();
@@ -213,6 +217,11 @@ describe("project-native Codex conversations", () => {
       return Promise.resolve(() => { if (emitOrchestrator === listener) emitOrchestrator = undefined; });
     });
     vi.mocked(respondAgentOrchestratorDecision).mockResolvedValue(true);
+    vi.mocked(respondCodexNativeApproval).mockResolvedValue(true);
+    vi.mocked(listenCodexAppServerTurnEvents).mockImplementation((listener) => {
+      emitCodex = listener;
+      return Promise.resolve(() => { if (emitCodex === listener) emitCodex = undefined; });
+    });
     vi.mocked(detectNativeAgentTools).mockReset();
     vi.mocked(detectNativeAgentTools).mockResolvedValue([{
       id: "codex", displayName: "Codex", binaryName: "codex", available: true,
@@ -239,6 +248,71 @@ describe("project-native Codex conversations", () => {
       turns.push(turn(2));
       return { requestId: input.requestId, providerSessionId: "native-A", content: "Answer 2", exitCode: 0, completedAt: new Date().toISOString() };
     });
+  });
+
+  it("keeps a Codex native approval, progress and replay linked to the same submitted turn", async () => {
+    discoverable = [];
+    turns = [];
+    const prompt = "Update the disposable fixture";
+    let finish: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId, codexAppServerRunId }) => new Promise(resolve => {
+      if (!codexAppServerRunId) throw new Error("Missing pilot run identity");
+      finish = () => {
+        turns.push({
+          id: "native-turn",
+          items: [
+            { id: "user", role: "user", text: prompt },
+            { id: "progress", role: "assistant", text: "Checking the fixture scope." },
+            { id: "final", role: "assistant", text: "Fixture updated." },
+          ],
+          codex: {
+            clientMessageId: codexAppServerRunId, status: "completed",
+            phases: { progress: "commentary", final: "final_answer" },
+          },
+        });
+        resolve({
+          requestId, providerSessionId: "native-fixture", nativeTurnId: "native-turn",
+          content: "Fixture updated.", exitCode: 0, completedAt: new Date().toISOString(),
+        });
+      };
+    }));
+    const query = client();
+    const code = project(tree);
+    const view = render(workspace(code, query));
+    const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
+    fireEvent.click(await within(roster).findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await within(roster).findByRole("button", { name: "New conversation" }));
+    fireEvent.change(await screen.findByPlaceholderText(/Message Codex/), { target: { value: prompt } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const wire = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    const approval = { id: "approve-fixture", itemId: "command-1", kind: "command" as const,
+      cwd: tree, detail: "printf fixture > fixture.txt", status: "pending" as const };
+    act(() => {
+      emitCodex?.({ requestId: wire.requestId, kind: "started", turnId: "native-turn" });
+      emitCodex?.({ requestId: wire.requestId, kind: "message",
+        item: { id: "progress", phase: "commentary", text: "Checking the fixture scope." } });
+      emitCodex?.({ requestId: "unrelated", kind: "approval", approval: { ...approval, id: "other-approval" } });
+      emitCodex?.({ requestId: wire.requestId, kind: "approval", approval });
+    });
+    expect(screen.getByText("Checking the fixture scope.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
+    expect(respondCodexNativeApproval).toHaveBeenCalledWith(wire.requestId, approval.id, true);
+    await act(() => {
+      emitCodex?.({ requestId: wire.requestId, kind: "approval", approval: { ...approval, status: "approved" } });
+      finish?.();
+      return Promise.resolve();
+    });
+    expect(await screen.findByText("Fixture updated.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+    expect(screen.getByText("Allowed · Run this command")).toBeVisible();
+    view.unmount();
+    render(workspace(code, client()));
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Untitled conversation|Update the disposable fixture/ }));
+    expect(await screen.findByText("Fixture updated.")).toBeVisible();
+    expect(screen.getAllByText(prompt, { selector: ".agents-chat-messages p" })).toHaveLength(1);
+    expect(screen.getByText("Allowed · Run this command")).toBeVisible();
   });
 
   it("places plan approval and questions only inside the turn that requested them", async () => {

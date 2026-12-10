@@ -4148,6 +4148,7 @@ async fn handle_tool_step_dispatch(
             specialist_using_db_mcp,
             true,
             Some(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
+            None,
         )
         .await;
         specialist_drop_guard.disarm();
