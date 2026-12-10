@@ -103,6 +103,19 @@ describe("software update flow", () => {
     fireEvent.click(screen.getByRole("button", { name: "安装并重启" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("请等待正在运行的任务结束，再重试安装更新。");
   });
+  it("reports the specific blocking operation categories when busy commands are provided", async () => {
+    status = { ...status, phase: "ready", availableVersion: "0.1.1", canInstall: true };
+    platform.installUpdate.mockRejectedValueOnce(new UpdateOperationsBusyError(["export_database_file", "run_agent_cli_turn"]));
+    function ChinesePanel() {
+      const i18n = useI18n("zhCn");
+      return <I18nProvider value={i18n}><UpdatePanel platform={platform as unknown as NodalStudioPlatform}
+        runtime={{ kind: "desktop", version: "0.1.0", label: "Test" }} app={defaultAppSettings()} onSave={vi.fn()} /></I18nProvider>;
+    }
+    render(<ChinesePanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "安装并重启…" }));
+    fireEvent.click(screen.getByRole("button", { name: "安装并重启" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("请等待正在运行的任务结束（数据导出、Agent 对话），再重试安装更新。");
+  });
   it("shows real progress and cancels without enabling install", async () => {
     status = { ...status, phase: "downloading", downloadedBytes: 5242880, totalBytes: 10485760 };
     platform.cancelUpdateDownload.mockResolvedValue(undefined);

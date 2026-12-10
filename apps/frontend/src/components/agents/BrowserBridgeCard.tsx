@@ -111,7 +111,10 @@ export function BrowserPreviewPopoverButton({
 
   // Sync bridge status once on mount (so the active green dot reflects Chrome started from Terminal)
   // and whenever the popover opens or the window regains focus while open.
+  const wasOpenRef = useRef(open);
   useEffect(() => {
+    const closing = wasOpenRef.current && !open;
+    wasOpenRef.current = open;
     if (!bridge) return;
     let cancelled = false;
     const sync = () => {
@@ -122,7 +125,7 @@ export function BrowserPreviewPopoverButton({
         })
         .catch(() => {});
     };
-    sync();
+    if (!closing) sync();
     if (!open) {
       return () => {
         cancelled = true;
