@@ -131,8 +131,7 @@ export function useConversationHistory(root: string, session: LocalAgentSession 
     enabled: readable,
     queryFn: async ({ pageParam }) => {
       const page = session!.engine === "codex"
-        ? await readCodexSessionPage(root, session!.providerSessionId!, session!.profile, pageParam,
-          import.meta.env.DEV && session!.source === "nodal")
+        ? await readCodexSessionPage(root, session!.providerSessionId!, session!.profile, pageParam, true)
         : await readExternalAgentSessionPage(root, session!.localSessionId, pageParam);
       if (pageParam) {
         await saveLocalSessionCursor(root, session!.localSessionId, pageParam, session!.profile);

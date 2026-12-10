@@ -227,9 +227,14 @@ export function extractSessionArtifacts(
           scanTextForFileRefs(block.text, files, seenFiles);
           scanTextForTableRefs(block.text, tableLookup, tables, seenTables);
           break;
-        case "paragraph":
         case "blockquote":
         case "callout":
+          if (block.blocks) {
+            scanBlocks(block.blocks, tIdx, depth + 1);
+            break;
+          }
+          // Fall through for single-paragraph callouts.
+        case "paragraph":
           for (const line of block.lines) {
             scanTextForFileRefs(line, files, seenFiles);
             scanTextForTableRefs(line, tableLookup, tables, seenTables);
@@ -242,7 +247,7 @@ export function extractSessionArtifacts(
               scanTextForTableRefs(block.summary, tableLookup, tables, seenTables);
             }
             if (block.body) {
-              scanBlocks(parseAgentDocument(block.body), tIdx, depth + 1);
+              scanBlocks(block.blocks ?? parseAgentDocument(block.body), tIdx, depth + 1);
             }
           }
           break;
@@ -285,13 +290,14 @@ export function extractSessionArtifacts(
                 } else {
                   taskIndexByText.set(normalizedTask, tasks.length);
                   tasks.push({
-                    id: `task-${tIdx}-${depth}-${bIdx}-${iIdx}`,
+                    id: `task-${tIdx}-${depth}-${bIdx}-${iIdx}${depth ? `-${tasks.length}` : ""}`,
                     text: normalizedTask,
                     checked: item.checked,
                   });
                 }
               }
             }
+            if (item.blocks) scanBlocks(item.blocks, tIdx, depth + 1);
           }
           break;
         case "code": {

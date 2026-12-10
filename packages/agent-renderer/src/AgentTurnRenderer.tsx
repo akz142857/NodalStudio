@@ -77,6 +77,7 @@ export function AgentTurnRenderer({
   markdownClassName,
 }: AgentTurnRendererProps) {
   const { renderToolTrace } = useAgentRendererHost();
+  const turnId = useId();
   const typeCounters: Record<AgentMessageBlock["type"], number> = {
     thinking: 0,
     tool_trace: 0,
@@ -89,7 +90,7 @@ export function AgentTurnRenderer({
       {blocks.map((block) => {
         const occ = typeCounters[block.type];
         typeCounters[block.type] = occ + 1;
-        const key = `${block.type}-${occ}`;
+        const key = block.type === "markdown" && block.id ? `markdown-item-${block.id}` : `${block.type}-${occ}`;
         switch (block.type) {
           case "thinking":
             return (
@@ -116,6 +117,8 @@ export function AgentTurnRenderer({
                 onRunInTerminal={onRunInTerminal}
                 worktreePath={worktreePath}
                 className={markdownClassName}
+                generateHeadingIds
+                headingPrefix={`agent-${turnId}-${occ}-`}
               />
             );
           case "error":

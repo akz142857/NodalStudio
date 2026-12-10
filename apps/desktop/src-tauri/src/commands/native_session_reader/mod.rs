@@ -36,7 +36,8 @@ pub(crate) struct NativePreviewTurn {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CodexPreviewMeta {
-    pub(super) client_message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) client_message_id: Option<String>,
     pub(super) status: Option<String>,
     pub(super) phases: std::collections::HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

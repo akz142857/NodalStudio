@@ -16,6 +16,18 @@
   margin: 0;
 }
 
+.agent-renderer-footnotes {
+  margin: 0;
+  border-block-start: 1px solid var(--ds-border);
+  padding: 0.5em 0 0 1.5em;
+  font-size: 0.9em;
+  color: var(--ds-secondary);
+}
+
+.agent-renderer-citation a {
+  color: inherit;
+}
+
 .agent-renderer-h {
   margin: 8px 0 0;
   font-weight: var(--ds-weight-emphasis);
@@ -127,6 +139,18 @@
   text-decoration-thickness: 2px;
 }
 
+.agent-renderer-link-icon {
+  display: inline-block;
+  margin-inline-end: 0.28em;
+  line-height: 0;
+  vertical-align: -0.1em;
+}
+
+.agent-renderer-link-icon svg {
+  width: 1em;
+  height: 1em;
+}
+
 /* Lists & Task Checklists */
 .agent-renderer-list {
   margin: 0;
@@ -149,6 +173,12 @@
   display: inline-flex;
   align-items: baseline;
   gap: 8px;
+}
+
+.agent-renderer-list > li > .agent-renderer-p,
+.agent-renderer-list > li > .agent-code-card,
+.agent-renderer-list > li > .agent-renderer-quote {
+  margin-block-start: 0.4em;
 }
 
 .agent-renderer-task-item {

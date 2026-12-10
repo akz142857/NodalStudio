@@ -11,6 +11,8 @@ export type RendererIconName =
   | "close"
   | "chevronDown"
   | "codeDocument"
+  | "diff"
+  | "github"
   | "database"
   | "table"
   | "info"
@@ -164,6 +166,19 @@ export function DefaultRendererIcon({ name }: { name: RendererIconName }) {
         <svg {...props}>
           <path d="M4 2h5.5L13 5.5V14H4z" />
           <path d="M9 2v4h4" />
+        </svg>
+      );
+    case "diff":
+      return (
+        <svg {...props}>
+          <rect x="2" y="2" width="12" height="12" rx="2" />
+          <path d="M5 6h6M8 3.8v4.4M5 10.8h6" />
+        </svg>
+      );
+    case "github":
+      return (
+        <svg {...props} viewBox="0 0 24 24">
+          <path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.5 5.5 6-.6.6-.6 1.5-.5 2.1V21" />
         </svg>
       );
     case "database":

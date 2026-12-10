@@ -177,10 +177,13 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
             closeTimer.current = window.setTimeout(() => setSubmenu(undefined), 220);
           }}
           onClick={() => { onClose(true); action.run(); }}>
-          {action.checked !== undefined && <span className="schema-menu-check" aria-hidden="true">{action.checked ? "✓" : ""}</span>}
+          {action.checked !== undefined && !(action.checkbox && action.leading)
+            && <span className="schema-menu-check" aria-hidden="true">{action.checked ? "✓" : ""}</span>}
           {action.leading && <span className="schema-menu-leading" aria-hidden="true">{action.leading}</span>}
           <span className="schema-menu-label">{action.label}</span>
           {action.trailing}
+          {action.checked !== undefined && action.checkbox && action.leading
+            && <span className="schema-menu-check" aria-hidden="true">{action.checked ? "✓" : ""}</span>}
         </button>}
     </Fragment>);
   }

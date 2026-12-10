@@ -17,6 +17,7 @@ const keyboardHandlers = vi.hoisted(() => [] as Array<(event: KeyboardEvent) => 
 const directoryReports = vi.hoisted(() => [] as Array<(payload: string) => boolean>);
 const terminalResets = vi.hoisted(() => vi.fn());
 const terminalFit = vi.hoisted(() => vi.fn());
+const terminalMenuFixture = vi.hoisted(() => ({ screen: false, selection: "", line: "" }));
 const inputText = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
 
 vi.mock("@xterm/xterm", () => {
@@ -27,7 +28,16 @@ vi.mock("@xterm/xterm", () => {
     onTerminalData?: (data: string) => void;
     unicode = { activeVersion: "6" };
     modes = { bracketedPasteMode: false };
-    buffer = { active: { type: "normal", viewportY: 0, baseY: 0 }, onBufferChange: () => ({ dispose: () => {} }) };
+    buffer = {
+      active: {
+        type: "normal", viewportY: 0, baseY: 0,
+        getLine: (row: number) => row === 0 && terminalMenuFixture.screen
+          ? { length: 0, isWrapped: false, translateToString: () => terminalMenuFixture.line }
+          : undefined,
+        getNullCell: () => undefined,
+      },
+      onBufferChange: () => ({ dispose: () => {} }),
+    };
     parser = {
       registerOscHandler: (code: number, handler: (payload: string) => boolean) => {
         if (code === 7) directoryReports.push(handler);
@@ -40,13 +50,22 @@ vi.mock("@xterm/xterm", () => {
       terminalOptions.push(this.options);
     }
     loadAddon() {}
-    open() {}
+    open(container: HTMLElement) {
+      if (!terminalMenuFixture.screen) return;
+      const terminalScreen = document.createElement("div");
+      terminalScreen.className = "xterm-screen";
+      terminalScreen.getBoundingClientRect = () => new DOMRect(0, 0, 800, 240);
+      const clearSelection = () => { terminalMenuFixture.selection = ""; };
+      terminalScreen.addEventListener("contextmenu", clearSelection);
+      terminalScreen.addEventListener("mousedown", clearSelection);
+      container.append(terminalScreen);
+    }
     focus() {}
     clear() {}
     reset() { terminalResets(); }
     selectAll() {}
-    hasSelection() { return false; }
-    getSelection() { return ""; }
+    hasSelection() { return Boolean(terminalMenuFixture.selection); }
+    getSelection() { return terminalMenuFixture.selection; }
     paste(text: string) { this.onTerminalData?.(text); }
     write(data: Uint8Array | string, cb?: () => void) {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -157,6 +176,7 @@ afterEach(() => {
   directoryReports.length = 0;
   terminalResets.mockClear();
   terminalFit.mockClear();
+  Object.assign(terminalMenuFixture, { screen: false, selection: "", line: "" });
 });
 
 describe("TerminalWorkspace", () => {
@@ -1591,6 +1611,39 @@ paths:
     // Clicking out-of-band interrupt calls api.interrupt(sessionId)
     fireEvent.click(interruptBtn);
     expect(interrupt).toHaveBeenCalledWith("sandbox-2");
+  });
+
+  it("preserves SSH text selection through the context click and can copy a line without program clipboard access", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-copy", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    const writeClipboardText = vi.fn<NonNullable<TerminalPlatform["writeClipboardText"]>>().mockResolvedValue(undefined);
+    api.writeClipboardText = writeClipboardText;
+    Object.assign(terminalMenuFixture, { screen: true, selection: "Compute Broker", line: "检查 Compute Broker 状态" });
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const target = container.querySelector(".xterm-screen")!;
+
+    fireEvent.mouseDown(target, { button: 2, clientX: 48, clientY: 6 });
+    fireEvent.contextMenu(target, { button: 2, clientX: 48, clientY: 6 });
+    const copy = screen.getByRole("menuitem", { name: "Copy" });
+    const allow = screen.getByRole("menuitemcheckbox", { name: "Allow this session to write to the clipboard" });
+    expect(copy).toBeEnabled();
+    expect(allow).toHaveAttribute("aria-checked", "false");
+    expect(allow.querySelector(".schema-menu-leading svg")).not.toBeNull();
+    fireEvent.click(copy);
+    expect(writeClipboardText).toHaveBeenCalledWith("Compute Broker");
+
+    terminalMenuFixture.selection = "";
+    fireEvent.contextMenu(target, { button: 2, clientX: 48, clientY: 6 });
+    expect(screen.getByRole("menuitem", { name: "Copy" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy This Line" }));
+    expect(writeClipboardText).toHaveBeenLastCalledWith("检查 Compute Broker 状态");
+
+    fireEvent.contextMenu(target, { button: 2, clientX: 48, clientY: 6 });
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Allow this session to write to the clipboard" }));
+    fireEvent.contextMenu(target, { button: 2, clientX: 48, clientY: 6 });
+    expect(screen.getByRole("menuitemcheckbox", { name: "Allow this session to write to the clipboard" }))
+      .toHaveAttribute("aria-checked", "true");
   });
 
   it("renders icons, platform-aware shortcuts, danger styling, and reset/rename actions in the terminal pane context menu", async () => {

@@ -1,4 +1,4 @@
-import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
+import { stripTerminalControlChars, type AgentToolActivity } from "@nodalstudio/agent-renderer";
 import { useState } from "react";
 import { useI18n, type Translate } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
@@ -152,6 +152,7 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [], evide
             const rowStatus = item.group === "orchestration" && itemPhase === "completed"
               ? t("agentsWorkspace.evidence.callReturned") : t(phaseLabels[itemPhase]);
             const truncated = activity.detailTruncated || (!activity.detail && activity.label.length === 240);
+            const output = activity.output && stripTerminalControlChars(activity.output);
             const label = evidence && (!single || item.group === "orchestration");
             const result = (!single || label || !item.detail || itemPhase === "unknown" || activity.exitCode !== undefined) && (
               <span className="agents-tool-activity-status" data-phase={itemPhase}>
@@ -177,6 +178,10 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [], evide
                       <summary>{t(truncated ? "agentsWorkspace.evidence.commandExcerpt" : "agentsWorkspace.evidence.details")}</summary>
                       <code>{item.detail}</code>
                     </details> : <code>{item.detail}</code>)}
+                    {output && <details className="agents-tool-output">
+                      <summary>{t(activity.outputTruncated ? "agentsWorkspace.activity.outputExcerpt" : "agentsWorkspace.activity.output")}</summary>
+                      <pre dir="ltr">{output}</pre>
+                    </details>}
                     {single && !label && result}
                   </div>
                 </div>

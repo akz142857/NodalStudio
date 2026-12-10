@@ -42,6 +42,17 @@ export async function readTerminalClipboard(withImages: boolean): Promise<Termin
   return { text, image, imageUnavailable: Boolean(imageType && !image) };
 }
 
+/** The host owns the context menu. Keep that click out of xterm and remote mouse reporting. */
+export function attachTerminalContextClick(host: HTMLElement, apple: boolean) {
+  const onMouseDown = (event: MouseEvent) => {
+    if (event.button !== 2 && !(apple && event.button === 0 && event.ctrlKey)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  host.addEventListener("mousedown", onMouseDown, true);
+  return { dispose: () => host.removeEventListener("mousedown", onMouseDown, true) };
+}
+
 /** xterm also emits selection changes for search and for programmatic navigation. */
 export function attachTerminalPointerCopy(
   term: Terminal,

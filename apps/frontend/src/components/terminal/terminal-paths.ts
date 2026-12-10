@@ -107,15 +107,9 @@ export function terminalCellAtPoint(term: Terminal, screen: HTMLElement, point: 
   };
 }
 
-function rangeAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: number; clientY: number }, includeLinks: boolean) {
-  const buffer = term.buffer.active;
-  if (!includeLinks && (buffer.type !== "normal" || term.modes.mouseTrackingMode !== "none")) return;
-  const position = terminalCellAtPoint(term, screen, point);
-  if (!position) return;
-  const { column: hitColumn, row: hitRow } = position;
-  const { cols } = term;
-  let firstRow = hitRow;
-  let lastRow = hitRow;
+function wrappedRowRange(buffer: Terminal["buffer"]["active"], row: number, cols: number) {
+  let firstRow = row;
+  let lastRow = row;
   if (cols > maxLogicalLineCells) return;
   while (firstRow > 0 && buffer.getLine(firstRow)?.isWrapped) {
     firstRow -= 1;
@@ -125,7 +119,33 @@ function rangeAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: num
     lastRow += 1;
     if ((lastRow - firstRow + 1) * cols > maxLogicalLineCells) return;
   }
+  return { firstRow, lastRow };
+}
 
+export function terminalTextAtRow(term: Terminal, row: number): string | undefined {
+  const buffer = term.buffer.active;
+  const range = wrappedRowRange(buffer, row, term.cols);
+  if (!range) return;
+  const lines: string[] = [];
+  for (let index = range.firstRow; index <= range.lastRow; index += 1) {
+    const line = buffer.getLine(index);
+    if (!line) return;
+    lines.push(line.translateToString(index === range.lastRow, 0, terminalWrappedRowWidth(buffer, index, term.cols)));
+  }
+  const text = lines.join("");
+  return text.trim() ? text : undefined;
+}
+
+function rangeAtPoint(term: Terminal, screen: HTMLElement, point: { clientX: number; clientY: number }, includeLinks: boolean) {
+  const buffer = term.buffer.active;
+  if (!includeLinks && (buffer.type !== "normal" || term.modes.mouseTrackingMode !== "none")) return;
+  const position = terminalCellAtPoint(term, screen, point);
+  if (!position) return;
+  const { column: hitColumn, row: hitRow } = position;
+  const { cols } = term;
+  const range = wrappedRowRange(buffer, hitRow, cols);
+  if (!range) return;
+  const { firstRow, lastRow } = range;
   let text = "";
   let hit = -1;
   const starts: number[] = [];

@@ -22,11 +22,11 @@ import {
   type InteractiveCliRuntimeOptions,
 } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
-import { attachTerminalPointerCopy, registerTerminalProgramClipboard, writeTerminalClipboard } from "../terminal/terminal-clipboard";
+import { attachTerminalContextClick, attachTerminalPointerCopy, registerTerminalProgramClipboard, writeTerminalClipboard } from "../terminal/terminal-clipboard";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "../terminal/terminal-input";
 import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
 import { TerminalInputPausedBanner } from "../terminal/TerminalInputPausedBanner";
-import { terminalPathAtPoint, type TerminalPath } from "../terminal/terminal-paths";
+import { terminalCellAtPoint, terminalPathAtPoint, terminalTextAtRow, type TerminalPath } from "../terminal/terminal-paths";
 import {
   applyTerminalSettings,
   applyTerminalTheme,
@@ -183,6 +183,7 @@ export function AgentSessionTerminal({
     x: number;
     y: number;
     selection: string;
+    lineText?: string;
     path?: TerminalPath;
     canResolveCodeFile?: boolean;
     codeFile?: CodeFileOpenRequest;
@@ -428,16 +429,7 @@ export function AgentSessionTerminal({
     });
     resizeObserver.observe(container);
 
-    // Intercept right-click mousedown in native capture phase before xterm's own
-    // mousedown listener can clear the selection or forward it to a TUI.
-    const preserveSelectionOnRightClick = (event: globalThis.MouseEvent) => {
-      const isContextClick = event.button === 2 || (apple && event.button === 0 && event.ctrlKey);
-      if (isContextClick && term.hasSelection()) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-    };
-    container.addEventListener("mousedown", preserveSelectionOnRightClick, true);
+    const contextClick = attachTerminalContextClick(container, apple);
 
     let pendingAckBytes = 0;
     let ackFlushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -544,7 +536,7 @@ export function AgentSessionTerminal({
         clearTimeout(ackFlushTimer);
         ackFlushTimer = undefined;
       }
-      container.removeEventListener("mousedown", preserveSelectionOnRightClick, true);
+      contextClick.dispose();
       resizeObserver.disconnect();
       osc52Disposable?.dispose();
       selectionDisposable.dispose();
@@ -700,6 +692,8 @@ export function AgentSessionTerminal({
     event.stopPropagation();
     const term = terminalRef.current;
     const selection = term?.getSelection() ?? "";
+    const terminalScreen = hostRef.current?.querySelector<HTMLElement>(".xterm-screen");
+    const cell = !selection && term && terminalScreen ? terminalCellAtPoint(term, terminalScreen, event) : undefined;
     const hit = pathAtEvent(event);
     const path = hit?.path;
     const nav = codeNavRef.current;
@@ -708,6 +702,7 @@ export function AgentSessionTerminal({
       x: event.clientX,
       y: event.clientY,
       selection,
+      lineText: term && cell ? terminalTextAtRow(term, cell.row) : undefined,
       path,
       canResolveCodeFile,
     };
@@ -727,8 +722,15 @@ export function AgentSessionTerminal({
       {
         label: t("terminal.paneMenu.copy"),
         disabled: !paneMenu?.selection,
+        description: paneMenu?.selection ? undefined : t("terminal.paneMenu.copySelectionHint", { key: usesAppleKeyboard() ? "⌥ Option" : "Shift" }),
+        leading: <ActionIcon name="copy" />,
         run: () => copyText(paneMenu?.selection),
       },
+      ...(paneMenu?.lineText ? [{
+        label: t("terminal.paneMenu.copyLine"),
+        leading: <ActionIcon name="copy" />,
+        run: () => copyText(paneMenu.lineText),
+      }] : []),
       ...(menuPath ? [{ label: t("terminal.paneMenu.copyPath"), run: () => copyText(menuPath.path) }] : []),
       ...(menuPath?.line === undefined ? [] : [{
         label: t("terminal.paneMenu.copyLocation"),
@@ -747,6 +749,7 @@ export function AgentSessionTerminal({
       ...(status === "running" ? [{
         label: t("terminal.clipboard.allowProgram"),
         description: t("terminal.clipboard.allowProgramHint"),
+        leading: <ActionIcon name="paste" />,
         checkbox: true,
         checked: allowProgramClipboard,
         run: () => {
@@ -806,7 +809,7 @@ export function AgentSessionTerminal({
       data-visible={visible ? "true" : "false"}
       onDoubleClick={handleDoubleClick}
       onClick={handleMouseClick}
-      onContextMenu={handleContextMenu}
+      onContextMenuCapture={handleContextMenu}
     >
       {visible && toolbar && onClose && createPortal(
         <Button variant="ghost" size="small" busy={closing} disabled={status === "starting" && !terminalBlocked}
@@ -1012,7 +1015,10 @@ export function AgentSessionTerminal({
           name={t("terminal.title")}
           showName={false}
           actions={menuActions}
-          onClose={() => setPaneMenu(null)}
+          onClose={(restoreFocus) => {
+            setPaneMenu(null);
+            if (restoreFocus) terminalRef.current?.focus();
+          }}
         />
       )}
     </div>

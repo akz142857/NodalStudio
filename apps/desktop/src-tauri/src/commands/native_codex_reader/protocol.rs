@@ -270,7 +270,7 @@ impl Reader {
 }
 
 fn preview_turn(turn: Turn) -> NativePreviewTurn {
-    let codex = turn
+    let client_message_id = turn
         .items
         .iter()
         .find_map(|item| {
@@ -279,24 +279,25 @@ fn preview_turn(turn: Turn) -> NativePreviewTurn {
                 .flatten()
         })
         .filter(|id| super::super::agent_cli_driver::validate_provider_session_id(id).is_ok())
-        .map(|client_id| CodexPreviewMeta {
-            client_message_id: client_id.to_owned(),
-            status: turn.status,
-            tool_activities: super::super::agent_cli_driver::codex_app_server::replay_activities(
-                &turn.items,
-            ),
-            phases: turn
-                .items
-                .iter()
-                .filter_map(|item| {
-                    let phase = item["phase"].as_str()?;
-                    if !matches!(phase, "commentary" | "partial_answer" | "final_answer") {
-                        return None;
-                    }
-                    Some((item["id"].as_str()?.to_owned(), phase.to_owned()))
-                })
-                .collect(),
-        });
+        .map(ToOwned::to_owned);
+    let codex = Some(CodexPreviewMeta {
+        client_message_id,
+        status: turn.status,
+        tool_activities: super::super::agent_cli_driver::codex_app_server::replay_activities(
+            &turn.items,
+        ),
+        phases: turn
+            .items
+            .iter()
+            .filter_map(|item| {
+                let phase = item["phase"].as_str()?;
+                if !matches!(phase, "commentary" | "partial_answer" | "final_answer") {
+                    return None;
+                }
+                Some((item["id"].as_str()?.to_owned(), phase.to_owned()))
+            })
+            .collect(),
+    });
     NativePreviewTurn {
         id: turn.id,
         items: turn.items.iter().filter_map(preview_item).collect(),
@@ -337,6 +338,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_recovers_tool_output_and_message_phases_without_a_nodal_client_id() {
+        let turn = preview_turn(Turn {
+            id: "native-turn".into(),
+            status: Some("completed".into()),
+            items: vec![
+                json!({"id":"user","type":"userMessage","content":[{"type":"text","text":"question"}]}),
+                json!({"id":"tool","type":"commandExecution","command":"printf fixture","aggregatedOutput":"fixture\n","exitCode":0}),
+                json!({"id":"answer","type":"agentMessage","phase":"final_answer","text":"answer"}),
+            ],
+        });
+        assert_eq!(turn.items.len(), 2);
+        let serialized = serde_json::to_value(turn).unwrap();
+        assert!(serialized["codex"].get("clientMessageId").is_none());
+        assert_eq!(serialized["codex"]["phases"]["answer"], "final_answer");
+        assert_eq!(
+            serialized["codex"]["toolActivities"][0]["output"],
+            "fixture\n"
+        );
+    }
+
+    #[test]
     fn preview_keeps_message_identity_and_omits_tool_output_and_attachment_data() {
         let item = preview_item(&json!({"type":"userMessage","id":"item-1","content":[
             {"type":"text","text":"question"},{"type":"image","url":"data:private"},
@@ -356,6 +378,14 @@ mod tests {
                 .is_none()
         );
         assert_eq!(bounded_text("树A🌱B", 3), "树A🌱…");
+    }
+
+    fn fixture_answer(index: usize) -> String {
+        if index == 14 {
+            "## Build report\n\n> Verified locally\n\n| Check | Result |\n| --- | --- |\n| Unit tests | Pass |\n\n```text\nfixture output\n```".into()
+        } else {
+            format!("answer {index}")
+        }
     }
 
     fn write_fixture_thread(profile: &std::path::Path, path: &std::path::Path, session_id: &str) {
@@ -403,11 +433,11 @@ mod tests {
             );
             push(
                 "event_msg",
-                json!({"type":"agent_message","message":format!("answer {n}"),"phase":"final_answer"}),
+                json!({"type":"agent_message","message":fixture_answer(n),"phase":"final_answer"}),
             );
             push(
                 "event_msg",
-                json!({"type":"task_complete","turn_id":turn_id,"last_agent_message":format!("answer {n}")}),
+                json!({"type":"task_complete","turn_id":turn_id,"last_agent_message":fixture_answer(n)}),
             );
         }
     }
@@ -462,10 +492,12 @@ mod tests {
             serde_json::to_value(&latest).unwrap(),
             serde_json::to_value(&again).unwrap()
         );
+        let full = reader.turns(&id, None, true).await.unwrap();
+        assert_eq!(full.turns.last().unwrap().items[1].text, fixture_answer(14));
         for (n, turn) in earlier.turns.iter().chain(&latest.turns).enumerate() {
             assert_eq!(turn.items.len(), 2);
             assert_eq!(turn.items[0].text, format!("user {n}"));
-            assert_eq!(turn.items[1].text, format!("answer {n}"));
+            assert_eq!(turn.items[1].text, fixture_answer(n));
         }
         reader.set_archived(&id, true).await.unwrap();
         let mut other_client = Reader::open_binary(&binary, &profile).await.unwrap();

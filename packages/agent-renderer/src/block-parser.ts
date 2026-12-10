@@ -3,8 +3,7 @@ export type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
 export interface ListItemNode {
   text: string;
   checked?: boolean;
-  depth?: number;
-  ordered?: boolean;
+  blocks?: AgentDocBlock[];
 }
 
 export type AgentDocBlock =
@@ -15,9 +14,9 @@ export type AgentDocBlock =
   | { type: "diagram"; kind: "mermaid"; code: string; unclosed: boolean }
   | { type: "image"; alt: string; src: string }
   | { type: "math"; expression: string; unclosed: boolean }
-  | { type: "disclosure"; summary: string; body: string; kind: "thinking" | "details"; unclosed: boolean; defaultOpen?: boolean }
-  | { type: "callout"; kind: CalloutKind; lines: string[] }
-  | { type: "blockquote"; lines: string[] }
+  | { type: "disclosure"; summary: string; body: string; kind: "thinking" | "details"; unclosed: boolean; defaultOpen?: boolean; blocks?: AgentDocBlock[] }
+  | { type: "callout"; kind: CalloutKind; lines: string[]; blocks?: AgentDocBlock[] }
+  | { type: "blockquote"; lines: string[]; blocks: AgentDocBlock[] }
   | { type: "list"; ordered: boolean; start: number; items: ListItemNode[] }
   | { type: "table"; headers: string[]; alignments: Array<"left" | "center" | "right">; rows: string[][] }
   | { type: "hr" };
@@ -26,9 +25,11 @@ const CALLOUT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i;
 const HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)(.*)$/;
 const HR_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|<hr\b[^>]*\/?>[ \t]*)$/i;
-const UL_RE = /^(\s*)[-*+]\s+(.*)$/;
-const OL_RE = /^(\s*)(\d+)\.\s+(.*)$/;
-const TASK_RE = /^\[([ xX])\]\s+(.*)$/;
+const LIST_MARKER_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])(?:([ \t]+)(.*)|$)/u;
+const TASK_RE = /^\[([ xX])\](?:[ \t]+(.*)|$)/u;
+const REFERENCE_RE = /^ {0,3}\[([^\[\]]+)\]:[ \t]*(.*)$/u;
+const REFERENCE_DESTINATION_RE = /^(?:<([^<>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/u;
+const MAX_CONTAINER_DEPTH = 12;
 const MATH_SINGLE_LINE_RE = /^\$\$((?:(?!\$\$).)+)\$\$$/;
 const MATH_FENCE_RE = /^\$\$\s*$/;
 const THINKING_OPEN_RE = /^<(thinking|thought)>\s*(.*)$/i;
@@ -117,24 +118,45 @@ export function stripHtmlCommentsOutsideCode(text: string): string {
 function leadingIndentColumns(leadingWhitespace: string): number {
   let cols = 0;
   for (const ch of leadingWhitespace) {
-    cols += ch === "\t" ? 2 : 1;
+    cols += ch === "\t" ? 4 - cols % 4 : 1;
   }
   return cols;
 }
 
-function resolveIndentDepth(indentStack: number[], cols: number): number {
-  if (cols <= 0) {
-    indentStack.length = 1;
-    indentStack[0] = 0;
-    return 0;
+function stripIndent(line: string, width: number): string {
+  let column = 0;
+  let offset = 0;
+  while (column < width && /[ \t]/u.test(line[offset] ?? "")) {
+    column += line[offset++] === "\t" ? 4 - column % 4 : 1;
   }
-  while (indentStack.length > 1 && cols < indentStack[indentStack.length - 1]) {
-    indentStack.pop();
-  }
-  if (cols > indentStack[indentStack.length - 1]) {
-    indentStack.push(cols);
-  }
-  return Math.min(4, indentStack.length - 1);
+  return " ".repeat(Math.max(0, column - width)) + line.slice(offset);
+}
+
+function readListMarker(line: string) {
+  const match = LIST_MARKER_RE.exec(line);
+  if (!match) return;
+  const [, spaces, marker, padding = "", content = ""] = match;
+  const indent = leadingIndentColumns(spaces);
+  const contentIndent = leadingIndentColumns(spaces + marker + (padding || " "));
+  const padWidth = contentIndent - indent - marker.length;
+  return {
+    indent,
+    contentIndent: padWidth > 4 ? indent + marker.length + 1 : contentIndent,
+    content: padWidth > 4 ? " ".repeat(padWidth - 1) + content : content,
+    delimit: marker.at(-1),
+    ordered: marker.length > 1,
+    start: marker.length > 1 ? Number.parseInt(marker, 10) : 1,
+  };
+}
+
+export function markdownReferenceKey(label: string): string {
+  return label.trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+interface AgentMarkdownDocument {
+  blocks: AgentDocBlock[];
+  links: Map<string, string>;
+  footnotes: Map<string, AgentDocBlock[]>;
 }
 
 function extractImageDestination(rawDest: string): string {
@@ -238,9 +260,16 @@ function splitTableRow(line: string): string[] {
       i += ticks - 1;
       continue;
     }
-    if (inCodeTicks === 0 && ch === "\\" && trimmed[i + 1] === "|") {
-      current += "|";
-      i += 1;
+    if (ch === "\\") {
+      let end = i + 1;
+      while (trimmed[end] === "\\") end += 1;
+      if (trimmed[end] === "|" && (end - i) % 2 === 1) {
+        current += trimmed.slice(i, end - 1) + "|";
+        i = end;
+      } else {
+        current += trimmed.slice(i, end);
+        i = end - 1;
+      }
       continue;
     }
     if (inCodeTicks === 0 && ch === "|") {
@@ -284,11 +313,13 @@ function isBlockStarter(lines: readonly string[], index: number): boolean {
   if (matchFenceOpen(line)) return true;
   if (HEADING_RE.test(line)) return true;
   if (HR_RE.test(line)) return true;
+  if (/^ {0,3}<!--/u.test(line)) return true;
   if (isStandaloneImageLine(lines, index)) return true;
   if (MATH_FENCE_RE.test(trimmed) || MATH_SINGLE_LINE_RE.test(trimmed)) return true;
   if (THINKING_OPEN_RE.test(trimmed) || DETAILS_OPEN_RE.test(trimmed) || HTML_WRAPPER_ONLY_RE.test(trimmed)) return true;
   if (trimmed.startsWith(">")) return true;
-  if (UL_RE.test(line) || OL_RE.test(line)) return true;
+  const list = readListMarker(line);
+  if (list && list.indent < 4 && (!list.ordered || list.start === 1)) return true;
   if (line.includes("|") && index + 1 < lines.length) {
     const divider = parseTableDivider(lines[index + 1]);
     if (divider !== null && splitTableRow(line).length === divider.length) {
@@ -298,14 +329,68 @@ function isBlockStarter(lines: readonly string[], index: number): boolean {
   return false;
 }
 
-/**
- * Streaming-safe Markdown block parser producing a strongly-typed AST
- * for the unified Nodal Studio rendering engine.
- */
 export function parseAgentDocument(raw: string): AgentDocBlock[] {
-  const normalized = stripHtmlCommentsOutsideCode(raw.replace(/\r\n?/g, "\n"));
-  const lines = normalized.split("\n");
+  return parseAgentMarkdown(raw).blocks;
+}
+
+export function parseAgentMarkdown(raw: string): AgentMarkdownDocument {
+  const document: AgentMarkdownDocument = { blocks: [], links: new Map(), footnotes: new Map() };
+  document.blocks = parseBlocks(raw.replace(/\r\n?/gu, "\n").split("\n"), document, 0);
+  return document;
+}
+
+function parseList(lines: string[], first: number, document: AgentMarkdownDocument, depth: number) {
+  const root = readListMarker(lines[first])!;
+  const items: ListItemNode[] = [];
+  let next = first;
+  while (next < lines.length) {
+    const marker = readListMarker(lines[next]);
+    if (!marker || marker.indent !== root.indent || marker.delimit !== root.delimit || marker.ordered !== root.ordered) break;
+    const task = TASK_RE.exec(marker.content);
+    const body = [task ? task[2] ?? "" : marker.content];
+    let acceptsLazy = !isBlockStarter(body, 0);
+    next += 1;
+    while (next < lines.length) {
+      const line = lines[next];
+      if (!line.trim()) {
+        let afterBlank = next + 1;
+        while (afterBlank < lines.length && !lines[afterBlank].trim()) afterBlank += 1;
+        if (afterBlank === lines.length || leadingIndentColumns(/^[ \t]*/u.exec(lines[afterBlank])![0]) < marker.contentIndent) break;
+        while (next < afterBlank) {
+          body.push("");
+          next += 1;
+        }
+        acceptsLazy = false;
+        continue;
+      } else if (leadingIndentColumns(/^[ \t]*/u.exec(line)![0]) >= marker.contentIndent) {
+        body.push(stripIndent(line, marker.contentIndent));
+        acceptsLazy = acceptsLazy && !isBlockStarter(body, body.length - 1);
+      } else if (!acceptsLazy || isBlockStarter(lines, next) || readListMarker(line)) {
+        break;
+      } else {
+        body.push(line.trimStart());
+      }
+      next += 1;
+    }
+    const childBlocks = parseBlocks(body, document, depth + 1);
+    const plainItem = childBlocks.length === 1 && childBlocks[0].type === "paragraph" && childBlocks[0].lines.length === 1;
+    items.push({
+      text: body[0],
+      ...(task ? { checked: task[1].toLowerCase() === "x" } : {}),
+      ...(!plainItem && childBlocks.length ? { blocks: childBlocks } : {}),
+    });
+    while (next < lines.length && !lines[next].trim()) next += 1;
+  }
+  return { block: { type: "list" as const, ordered: root.ordered, start: root.start, items }, next };
+}
+
+/** A source line belongs to its container before inline syntax is interpreted. */
+function parseBlocks(source: string[], document: AgentMarkdownDocument, depth: number): AgentDocBlock[] {
+  if (depth >= MAX_CONTAINER_DEPTH) return source.length ? [{ type: "paragraph", lines: source }] : [];
+  const lines = [...source];
   const blocks: AgentDocBlock[] = [];
+  let lastCommentClose = lines.length - 1;
+  while (lastCommentClose >= 0 && !lines[lastCommentClose].includes("-->")) lastCommentClose -= 1;
   let i = 0;
 
   while (i < lines.length) {
@@ -314,6 +399,19 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
 
     if (!trimmed) {
       i += 1;
+      continue;
+    }
+
+    const indent = leadingIndentColumns(/^[ \t]*/u.exec(line)![0]);
+    if (indent >= 4) {
+      const code: string[] = [];
+      let end = i;
+      while (end < lines.length && (!lines[end].trim() || leadingIndentColumns(/^[ \t]*/u.exec(lines[end])![0]) >= 4)) {
+        code.push(stripIndent(lines[end++], 4));
+      }
+      while (code.at(-1) === "") code.pop();
+      blocks.push({ type: "code", language: "", code: code.join("\n"), unclosed: false });
+      i = end;
       continue;
     }
 
@@ -331,7 +429,7 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
           i += 1;
           break;
         }
-        codeLines.push(lines[i]);
+        codeLines.push(stripIndent(lines[i], indent));
         i += 1;
       }
       const code = codeLines.join("\n");
@@ -494,6 +592,7 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
         kind: "details",
         summary,
         body: bodyRaw.trim(),
+        blocks: parseBlocks(bodyRaw.trim().split("\n"), document, depth + 1),
         unclosed,
         ...(defaultOpen ? { defaultOpen: true } : {}),
       });
@@ -504,6 +603,42 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
     if (HTML_WRAPPER_ONLY_RE.test(trimmed)) {
       i += 1;
       continue;
+    }
+
+    if (i <= lastCommentClose && trimmed.startsWith("<!--")) {
+      let end = i;
+      while (end < lines.length && !lines[end].includes("-->")) end += 1;
+      if (end < lines.length) {
+        i = end;
+        const tail = lines[i].slice(lines[i].indexOf("-->") + 3).trimStart();
+        if (tail) lines[i] = tail;
+        else i += 1;
+        continue;
+      }
+    }
+
+    const definition = REFERENCE_RE.exec(line);
+    if (definition) {
+      const label = markdownReferenceKey(definition[1]);
+      if (label.startsWith("^") && label.length > 1) {
+        const body = [definition[2]];
+        i += 1;
+        while (i < lines.length && (/^(?: {4}|\t)/u.test(lines[i]) || (!lines[i].trim() && /^(?: {4}|\t)/u.test(lines[i + 1] ?? "")))) {
+          body.push(stripIndent(lines[i++], 4));
+        }
+        const key = label.slice(1);
+        if (!document.footnotes.has(key)) {
+          document.footnotes.set(key, []);
+          document.footnotes.set(key, parseBlocks(body, document, depth + 1));
+        }
+        continue;
+      }
+      const destination = REFERENCE_DESTINATION_RE.exec(definition[2].trim() || (lines[i + 1]?.trim() ?? ""));
+      if (destination && label) {
+        if (!document.links.has(label)) document.links.set(label, destination[1] ?? destination[2]);
+        i += definition[2].trim() ? 1 : 2;
+        continue;
+      }
     }
 
     // Display math block ($$...$$)
@@ -552,6 +687,13 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
       continue;
     }
 
+    const underline = /^ {0,3}(=+|-+)[ \t]*$/u.exec(lines[i + 1] ?? "");
+    if (underline && !isBlockStarter(lines, i) && !readListMarker(line)) {
+      blocks.push({ type: "heading", level: underline[1][0] === "=" ? 1 : 2, text: trimmed });
+      i += 2;
+      continue;
+    }
+
     // Horizontal rule
     if (HR_RE.test(line)) {
       blocks.push({ type: "hr" });
@@ -567,7 +709,7 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
         if (headers.length === alignments.length) {
           const rows: string[][] = [];
           i += 2;
-          while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          while (i < lines.length && lines[i].trim() && lines[i].includes("|") && !isBlockStarter(lines, i)) {
             rows.push(splitTableRow(lines[i]));
             i += 1;
           }
@@ -578,10 +720,25 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
     }
 
     // Blockquote or GitHub-style Callout (> [!NOTE], > [!WARNING], etc.)
-    if (trimmed.startsWith(">")) {
+    if (/^ {0,3}>/u.test(line)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith(">")) {
-        quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+      let closeFence: RegExp | undefined;
+      while (i < lines.length) {
+        const quoted = /^ {0,3}>[ \t]?(.*)$/u.exec(lines[i]);
+        if (quoted) {
+          const content = quoted[1];
+          quoteLines.push(content);
+          if (closeFence) {
+            if (closeFence.test(content)) closeFence = undefined;
+          } else {
+            const fence = matchFenceOpen(content);
+            if (fence) closeFence = new RegExp(`^ {0,3}${fence.fenceChar}{${fence.marker.length},}[ \\t]*$`);
+          }
+        } else {
+          const previous = quoteLines.at(-1);
+          if (closeFence || !previous || isBlockStarter([previous], 0) || isBlockStarter(lines, i) || readListMarker(lines[i])) break;
+          quoteLines.push(lines[i].trimStart());
+        }
         i += 1;
       }
       const firstLine = quoteLines[0]?.trim() ?? "";
@@ -590,94 +747,22 @@ export function parseAgentDocument(raw: string): AgentDocBlock[] {
         const kind = calloutMatch[1].toLowerCase() as CalloutKind;
         const remainder = calloutMatch[2].trim();
         const bodyLines = remainder ? [remainder, ...quoteLines.slice(1)] : quoteLines.slice(1);
-        blocks.push({ type: "callout", kind, lines: bodyLines.filter((l, idx) => idx > 0 || l.trim().length > 0) });
+        const lines = bodyLines.filter((l, idx) => idx > 0 || l.trim().length > 0);
+        const children = parseBlocks(lines, document, depth + 1);
+        blocks.push({
+          type: "callout", kind, lines,
+          ...(children.length === 1 && children[0].type === "paragraph" ? {} : { blocks: children }),
+        });
       } else {
-        blocks.push({ type: "blockquote", lines: quoteLines });
+        blocks.push({ type: "blockquote", lines: quoteLines, blocks: parseBlocks(quoteLines, document, depth + 1) });
       }
       continue;
     }
 
-    // Unordered list (including task checklists and nested UL/OL sub-items)
-    const ulMatch = UL_RE.exec(line);
-    if (ulMatch) {
-      const items: ListItemNode[] = [];
-      const indentStack = [leadingIndentColumns(ulMatch[1])];
-      while (i < lines.length) {
-        const m = UL_RE.exec(lines[i]);
-        if (m) {
-          const depth = resolveIndentDepth(indentStack, leadingIndentColumns(m[1]));
-          const rawItem = m[2];
-          const taskMatch = TASK_RE.exec(rawItem);
-          if (taskMatch) {
-            items.push({
-              text: taskMatch[2],
-              checked: taskMatch[1].toLowerCase() === "x",
-              ...(depth > 0 ? { depth, ordered: false } : {}),
-            });
-          } else {
-            items.push({
-              text: rawItem,
-              ...(depth > 0 ? { depth, ordered: false } : {}),
-            });
-          }
-          i += 1;
-          continue;
-        }
-        const subOrdered = OL_RE.exec(lines[i]);
-        if (subOrdered && leadingIndentColumns(subOrdered[1]) > indentStack[0]) {
-          const depth = resolveIndentDepth(indentStack, leadingIndentColumns(subOrdered[1]));
-          items.push({
-            text: subOrdered[3],
-            ordered: true,
-            depth,
-          });
-          i += 1;
-          continue;
-        }
-        break;
-      }
-      blocks.push({ type: "list", ordered: false, start: 1, items });
-      continue;
-    }
-
-    // Ordered list (preserving nested OL/UL sub-items with accurate depth & list kind)
-    const olMatch = OL_RE.exec(line);
-    if (olMatch) {
-      const parsedStart = Number.parseInt(olMatch[2], 10);
-      const start = Number.isNaN(parsedStart) ? 1 : parsedStart;
-      const items: ListItemNode[] = [];
-      const indentStack = [leadingIndentColumns(olMatch[1])];
-      while (i < lines.length) {
-        const m = OL_RE.exec(lines[i]);
-        if (m) {
-          const depth = resolveIndentDepth(indentStack, leadingIndentColumns(m[1]));
-          items.push({
-            text: m[3],
-            ...(depth > 0 ? { depth, ordered: true } : {}),
-          });
-          i += 1;
-          continue;
-        }
-        const subBullet = UL_RE.exec(lines[i]);
-        if (subBullet && leadingIndentColumns(subBullet[1]) > indentStack[0]) {
-          const depth = resolveIndentDepth(indentStack, leadingIndentColumns(subBullet[1]));
-          const taskMatch = TASK_RE.exec(subBullet[2]);
-          if (taskMatch) {
-            items.push({
-              text: taskMatch[2],
-              checked: taskMatch[1].toLowerCase() === "x",
-              ordered: false,
-              depth,
-            });
-          } else {
-            items.push({ text: subBullet[2], ordered: false, depth });
-          }
-          i += 1;
-          continue;
-        }
-        break;
-      }
-      blocks.push({ type: "list", ordered: true, start, items });
+    if (readListMarker(line)) {
+      const list = parseList(lines, i, document, depth);
+      blocks.push(list.block);
+      i = list.next;
       continue;
     }
 

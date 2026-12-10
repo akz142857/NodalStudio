@@ -360,6 +360,10 @@ pub(crate) struct AgentCliToolActivity {
     detail_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_truncated: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -421,6 +425,12 @@ fn record_tool_activity(
                 previous.detail_truncated
             },
             exit_code: activity.exit_code.or(previous.exit_code),
+            output: activity.output.clone().or_else(|| previous.output.clone()),
+            output_truncated: if activity.output.is_some() {
+                activity.output_truncated
+            } else {
+                previous.output_truncated
+            },
             ..activity.clone()
         };
         return;
@@ -1010,6 +1020,8 @@ fn claude_tool_started(
             detail,
             detail_truncated,
             exit_code: None,
+            output: None,
+            output_truncated: None,
         };
         record_tool_activity(&mut state.claude_tools, &activity);
         event.tool_activity = state
@@ -1185,6 +1197,8 @@ fn codex_tool_event(
         detail,
         detail_truncated,
         exit_code,
+        output: None,
+        output_truncated: None,
     });
     Some(event)
 }
@@ -1354,6 +1368,8 @@ fn antigravity_tool_event(
         detail,
         detail_truncated,
         exit_code,
+        output: None,
+        output_truncated: None,
     });
     event
 }

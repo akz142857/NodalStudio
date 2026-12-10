@@ -235,6 +235,36 @@ struct Items {
 }
 
 impl Items {
+    fn command_output(&mut self, id: &str, delta: &str) -> Option<&AgentCliToolActivity> {
+        let activity = self.activities.iter_mut().find(|activity| {
+            activity.id == id
+                && activity.category == "command_execution"
+                && activity.phase == "running"
+        })?;
+        append_tool_output(activity, delta).then_some(activity)
+    }
+
+    fn answer_text(&self) -> String {
+        let mut answers: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(message.phase, Some("final_answer" | "partial_answer"))
+                    && !message.text.trim().is_empty()
+            })
+            .map(|message| message.text.as_str())
+            .collect();
+        if answers.is_empty()
+            && let Some(message) = self
+                .messages
+                .iter()
+                .rfind(|message| message.phase.is_none() && !message.text.trim().is_empty())
+        {
+            answers.push(&message.text);
+        }
+        answers.join("\n\n")
+    }
+
     fn message(
         &mut self,
         id: &str,
@@ -270,6 +300,41 @@ impl Items {
     }
 }
 
+const MAX_TOOL_OUTPUT_BYTES: usize = 8_192;
+
+fn append_tool_output(activity: &mut AgentCliToolActivity, delta: &str) -> bool {
+    if delta.is_empty() || activity.output_truncated == Some(true) {
+        return false;
+    }
+    let output = activity.output.get_or_insert_with(String::new);
+    let excerpt = bounded(delta, MAX_TOOL_OUTPUT_BYTES.saturating_sub(output.len()));
+    output.push_str(excerpt);
+    if excerpt.len() != delta.len() {
+        activity.output_truncated = Some(true);
+    }
+    true
+}
+
+fn append_tool_content(activity: &mut AgentCliToolActivity, output: &Value, text_kind: &str) {
+    if let Some(text) = output.as_str() {
+        append_tool_output(activity, text);
+    } else if let Some(entries) = output.as_array() {
+        for entry in entries {
+            if entry["type"] == text_kind
+                && let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty())
+            {
+                if activity.output.is_some() {
+                    append_tool_output(activity, "\n\n");
+                }
+                append_tool_output(activity, text);
+                if activity.output_truncated == Some(true) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn activity(item: &Value, terminal: bool) -> Option<AgentCliToolActivity> {
     let id = item["id"].as_str()?;
     let (category, label, detail) = match item["type"].as_str()? {
@@ -288,6 +353,16 @@ fn activity(item: &Value, terminal: bool) -> Option<AgentCliToolActivity> {
             ),
             None,
         ),
+        "dynamicToolCall" => (
+            "dynamic_tool_call",
+            item["tool"].as_str().unwrap_or("tool").into(),
+            None,
+        ),
+        "functionCallOutput" => (
+            "function_call_output",
+            item["name"].as_str().unwrap_or("tool").into(),
+            None,
+        ),
         "subAgentActivity" | "collabAgentToolCall" | "collabToolCall" => {
             ("subagent", "subagent".into(), None)
         }
@@ -297,17 +372,19 @@ fn activity(item: &Value, terminal: bool) -> Option<AgentCliToolActivity> {
     let exit_code = item["exitCode"]
         .as_i64()
         .and_then(|code| i32::try_from(code).ok());
-    let phase = if !terminal {
+    let phase = if !terminal && category != "function_call_output" {
         "running"
     } else if matches!(item["status"].as_str(), Some("failed" | "declined"))
         || exit_code.is_some_and(|code| code != 0)
+        || item["success"].as_bool() == Some(false)
+        || item["result"]["isError"].as_bool() == Some(true)
     {
         "failed"
     } else {
         "completed"
     };
     let (detail, detail_truncated) = tool_detail(detail);
-    Some(AgentCliToolActivity {
+    let mut activity = AgentCliToolActivity {
         id: id.into(),
         label,
         category: category.into(),
@@ -315,7 +392,37 @@ fn activity(item: &Value, terminal: bool) -> Option<AgentCliToolActivity> {
         detail,
         detail_truncated,
         exit_code,
-    })
+        output: None,
+        output_truncated: None,
+    };
+    match category {
+        "command_execution" => {
+            if let Some(output) = item["aggregatedOutput"].as_str() {
+                append_tool_output(&mut activity, output);
+            }
+        }
+        "file_change" if terminal => {
+            if let Some(output) = patch_preview(item) {
+                append_tool_output(&mut activity, &output);
+            }
+        }
+        "mcp_tool_call" if terminal => {
+            append_tool_content(&mut activity, &item["result"]["content"], "text");
+            if activity.output.is_none()
+                && let Some(message) = item["error"]["message"].as_str()
+            {
+                append_tool_output(&mut activity, message);
+            }
+        }
+        "dynamic_tool_call" if terminal => {
+            append_tool_content(&mut activity, &item["contentItems"], "inputText");
+        }
+        "function_call_output" => {
+            append_tool_content(&mut activity, &item["output"], "input_text");
+        }
+        _ => {}
+    }
+    Some(activity)
 }
 
 pub(in crate::commands) fn replay_activities(items: &[Value]) -> Vec<AgentCliToolActivity> {
@@ -626,6 +733,21 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
                     launch.publish(TurnEvent::Message { item });
                 }
             }
+            "item/commandExecution/outputDelta" => {
+                if let (Some(id), Some(delta)) =
+                    (params["itemId"].as_str(), params["delta"].as_str())
+                    && let Some(activity) = items.command_output(id, delta)
+                {
+                    (launch.emit)(Emission::Cli(&AgentCliEventPayload {
+                        request_id: launch.request_id.into(),
+                        kind: "tool".into(),
+                        text: None,
+                        tool_name: Some(activity.label.clone()),
+                        tool_activity: Some(activity.clone()),
+                        provider_session_id: None,
+                    }));
+                }
+            }
             "item/started" | "item/completed" => {
                 let item = &params["item"];
                 let completed = method == "item/completed";
@@ -685,13 +807,7 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
             ));
         }
     }
-    let content = items
-        .messages
-        .iter()
-        .filter(|message| matches!(message.phase, Some("final_answer" | "partial_answer")))
-        .map(|message| message.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let content = items.answer_text();
     let tools_used = items
         .activities
         .iter()
@@ -727,6 +843,10 @@ mod tests {
         items.message("answer", None, None, false);
         assert_eq!(items.messages[0].phase, Some("commentary"));
         assert_eq!(items.messages[1].text, "Hello");
+        items.message("untagged", Some("Older snapshot"), None, false);
+        assert_eq!(items.answer_text(), "Hello");
+        items.messages.remove(1);
+        assert_eq!(items.answer_text(), "Older snapshot");
         let failed = activity(
             &json!({
                 "id":"tool-1","type":"commandExecution","status":"completed","exitCode":7
@@ -741,6 +861,71 @@ mod tests {
         })]);
         assert_eq!(replayed[0].phase, "unknown");
         assert!(replayed[0].detail.is_none());
+    }
+
+    #[test]
+    fn command_output_reconciles_deltas_with_the_final_snapshot_and_bounds_utf8() {
+        let mut items = Items::default();
+        let started = activity(
+            &json!({"id":"command","type":"commandExecution","command":"printf fixture"}),
+            false,
+        )
+        .unwrap();
+        record_tool_activity(&mut items.activities, &started);
+        assert!(items.command_output("different-id", "ignored").is_none());
+        assert_eq!(
+            items
+                .command_output("command", "first\n")
+                .unwrap()
+                .output
+                .as_deref(),
+            Some("first\n")
+        );
+        let second = items.command_output("command", "第二行").unwrap();
+        assert_eq!(second.output.as_deref(), Some("first\n第二行"));
+        let final_item = activity(
+            &json!({"id":"command","type":"commandExecution","aggregatedOutput": "authoritative\n", "exitCode":1}),
+            true,
+        )
+        .unwrap();
+        record_tool_activity(&mut items.activities, &final_item);
+        assert!(items.command_output("command", "ignored").is_none());
+        assert_eq!(
+            items.activities[0].output.as_deref(),
+            Some("authoritative\n")
+        );
+        assert_eq!(items.activities[0].phase, "failed");
+
+        let oversized = "输".repeat(MAX_TOOL_OUTPUT_BYTES);
+        let limited = activity(
+            &json!({"id":"big","type":"commandExecution","aggregatedOutput":oversized}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(limited.output_truncated, Some(true));
+        assert_eq!(limited.output.unwrap().len(), MAX_TOOL_OUTPUT_BYTES / 3 * 3);
+    }
+
+    #[test]
+    fn tool_results_expose_text_without_arguments_images_or_encrypted_data() {
+        let results = replay_activities(&[
+            json!({"id":"mcp","type":"mcpToolCall","arguments":{"secret":"not returned"},"result":{
+                "isError":true,"content":[{"type":"text","text":"mcp result"},{"type":"image","data":"not returned"}]
+            }}),
+            json!({"id":"dynamic","type":"dynamicToolCall","contentItems":[{"type":"inputText","text":"dynamic result"}]}),
+            json!({"id":"function","type":"functionCallOutput","output":[
+                {"type":"encrypted_content","encrypted_content":"not returned"},{"type":"input_text","text":"function result"}
+            ]}),
+        ]);
+        assert_eq!(results[0].phase, "failed");
+        assert_eq!(results[0].output.as_deref(), Some("mcp result"));
+        assert_eq!(results[1].output.as_deref(), Some("dynamic result"));
+        assert_eq!(results[2].output.as_deref(), Some("function result"));
+        assert!(
+            !serde_json::to_string(&results)
+                .unwrap()
+                .contains("not returned")
+        );
     }
 
     #[test]

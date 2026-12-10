@@ -17,7 +17,7 @@ export interface NativePreviewTurn {
   id: string;
   items: NativePreviewItem[];
   codex?: {
-    clientMessageId: string;
+    clientMessageId?: string;
     status?: string | null;
     phases: Record<string, CodexMessagePhase>;
     toolActivities?: AgentToolActivity[];

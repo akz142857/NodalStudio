@@ -6,6 +6,8 @@ export interface AgentToolActivity {
   detail?: string;
   detailTruncated?: boolean;
   exitCode?: number;
+  output?: string;
+  outputTruncated?: boolean;
 }
 
 /**
@@ -28,6 +30,7 @@ export type AgentMessageBlock =
     }
   | {
       type: "markdown";
+      id?: string;
       text: string;
       streaming: boolean;
     }

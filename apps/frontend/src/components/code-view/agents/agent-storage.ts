@@ -467,7 +467,12 @@ function sanitizeRunForPersistence(run: AgentRunRecord): AgentRunRecord {
     : undefined;
   const toolActivities = Array.isArray(run.toolActivities) && run.toolActivities.length > 0
     ? run.toolActivities.slice(-MAX_PERSISTED_TOOLS).map((activity) => ({
-      ...activity,
+      id: activity.id,
+      category: activity.category,
+      phase: activity.phase,
+      exitCode: activity.exitCode,
+      detail: activity.detail,
+      detailTruncated: activity.detailTruncated,
       label: activity.label.slice(0, 240),
       ...(activity.detail && activity.detail.length > MAX_PERSISTED_TOOL_DETAIL_CHARS ? {
         detail: activity.detail.slice(0, MAX_PERSISTED_TOOL_DETAIL_CHARS),
