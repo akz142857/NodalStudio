@@ -987,13 +987,13 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
 }
 
 .workspace:has(> .sidebar[hidden]) > .sidebar-rail-left,
-.workspace:has(> .inspector[hidden]) > .sidebar-rail-right {
+.workspace:not(:has(> .inspector:not([hidden]))) > .sidebar-rail-right {
   background: transparent;
   pointer-events: none;
 }
 
 .workspace:has(> .sidebar[hidden]) > .sidebar-rail-left .vertical-panel-resizer::after,
-.workspace:has(> .inspector[hidden]) > .sidebar-rail-right .vertical-panel-resizer::after {
+.workspace:not(:has(> .inspector:not([hidden]))) > .sidebar-rail-right .vertical-panel-resizer::after {
   background: transparent;
 }
 

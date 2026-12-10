@@ -2,6 +2,7 @@ import { useOntologyDefinitions } from "./components/ontology/use-ontology-defin
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
 import { createCodeReviewStore } from "./components/code-view/code-review-store";
 import { WORKSPACE_LEFT_WIDTH } from "./design-system/workspace-layout";
+import { WorkspaceVisibleContext } from "./design-system/workspace-visibility";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
@@ -167,6 +168,9 @@ const AgentsWorkspace = lazy(() => import("./components/agents/AgentsWorkspace")
 const DdlImportPanel = lazy(() => import("./components/DdlImportPanel").then((module) => ({ default: module.DdlImportPanel })));
 
 type ViewMode = "explore" | "database" | "changes" | "code" | "terminal" | "agents";
+type ModelMode = Extract<ViewMode, "explore" | "changes">;
+type StructureWorkspace = "explore" | "database";
+type RelationshipSearch = { snapshot: DatabaseSnapshot; mode: ModelMode | "database"; table: TableDefinition; question: string; privateAliases?: readonly PersonalAlias[] };
 type AppNotice = { id: string; title: string; message: string; createdAt: string; settingsCategory?: SettingsCategory };
 
 function noticeReason(reason: unknown): string {
@@ -258,6 +262,7 @@ export function App() {
   const latestWorkspace = useRef<{ snapshot: DatabaseSnapshot; view?: SavedView } | undefined>(undefined);
   const [changeSet, setChangeSet] = useState<SchemaChangeSet>();
   const [explicitMode, setMode] = useState<ViewMode | undefined>(undefined);
+  const [lastModelMode, setLastModelMode] = useState<ModelMode>("explore");
   const [modelSubView, setModelSubView] = useState<"er" | "ontology">("er");
   const [workbenchStore] = useState(createDatabaseWorkbenchStore);
   const [preflightOpen, restorePreflightOpen] = useState(false);
@@ -298,11 +303,19 @@ export function App() {
   const [ontologySelection, setOntologySelection] = useState<{ sourceId: string; id: string }>();
   const [ontologyReviewSelection, setOntologyReviewSelection] = useState<{ sourceId: string; id: string }>();
   const [changesView, setChangesView] = useState<"list" | "diagram">("list");
-  const [searchStore] = useState(createSchemaSearchStore);
+  const [modelSearchStore] = useState(createSchemaSearchStore);
+  const [databaseSearchStore] = useState(createSchemaSearchStore);
   const [agentPresenceStore, setAgentPresenceStore] = useState(createAgentPresenceStore);
   const [agentResetVersion, setAgentResetVersion] = useState(0);
-  const { setQuery, setOpen: setSearchOpen } = searchStore.getState();
-  const [relationshipSearch, setRelationshipSearch] = useState<{ snapshot: DatabaseSnapshot; mode: ViewMode; table: TableDefinition; question: string; privateAliases?: readonly PersonalAlias[] }>();
+  const { setQuery: setModelQuery } = modelSearchStore.getState();
+  const closeSchemaSearch = useCallback(() => {
+    modelSearchStore.getState().setOpen(false);
+    databaseSearchStore.getState().setOpen(false);
+  }, [modelSearchStore, databaseSearchStore]);
+  const [relationshipSearches, setRelationshipSearches] = useState<Partial<Record<StructureWorkspace, RelationshipSearch>>>({});
+  const clearRelationshipSearch = useCallback((workspace: StructureWorkspace) => {
+    setRelationshipSearches((current) => current[workspace] ? { ...current, [workspace]: undefined } : current);
+  }, []);
   const [explainRequest, setExplainRequest] = useState(0);
   const [objectDocument, setObjectDocument] = useState<{ snapshot: DatabaseSnapshot; key: ObjectKey }>();
   const [selectedTable, setSelectedTable] = useState<TableDefinition>();
@@ -334,9 +347,9 @@ export function App() {
   const [savedView, setSavedView] = useState<SavedView>();
   const applyView = useCallback((view: SavedView | undefined) => {
     if (activeSemanticSession.current !== semanticSession || (view && view.sourceId !== snapshot?.sourceId)) return;
-    setSavedView(view); setQuery(""); setLocateRequest(undefined);
+    setSavedView(view); setModelQuery(""); setLocateRequest(undefined);
     if (snapshot) { try { if (view && !view.id.startsWith("domain:")) localStorage.setItem(`nodalstudio:last-view:${snapshot.sourceId}`, view.id); else localStorage.removeItem(`nodalstudio:last-view:${snapshot.sourceId}`); } catch { /* Optional navigation preference; layout persistence is authoritative. */ } }
-  }, [semanticSession, setQuery, snapshot]);
+  }, [semanticSession, setModelQuery, snapshot]);
   const refreshOperation = useOperation(snapshot?.sourceId ?? "no-source");
   const [refreshReviewTarget, setRefreshReviewTarget] = useState<string>();
   const runRefresh = refreshOperation.run;
@@ -371,6 +384,9 @@ export function App() {
   const agentsContextDockId = useId();
   const [databaseIdentifiersPanel, setDatabaseIdentifiersPanel] = useState<PanelPreference>({ expanded: false, width: 320 });
   const databaseIdentifiersId = useId();
+  const [codeMounted, setCodeMounted] = useState(false);
+  const [modelMounted, setModelMounted] = useState(false);
+  const [databaseVisited, setDatabaseVisited] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
@@ -430,11 +446,11 @@ export function App() {
   const commandPaletteTrigger = useRef<Element | null>(null);
   const openCommandPalette = useCallback(() => {
     commandPaletteTrigger.current = document.activeElement;
-    setSearchOpen(false);
+    closeSchemaSearch();
     setToolsOpen(false);
     setNoticesOpen(false);
     setCommandPaletteOpen(true);
-  }, [setSearchOpen]);
+  }, [closeSchemaSearch]);
   const [queryDraftSeed, setQueryDraftSeed] = useState<QueryDraftSeed>();
   const [savedQueryCatalog, setSavedQueryCatalog] = useState<{ sourceId: string; queries: SavedQuery[] }>();
   const [rowPanelWidth, setRowPanelWidth] = useState(readRowPanelWidth);
@@ -442,7 +458,7 @@ export function App() {
     setRowPanelWidth(width);
     saveRowPanelWidth(width);
   }, []);
-  const [databaseExport, setDatabaseExport] = useState<{ snapshot: DatabaseSnapshot; target: DatabaseExportTarget }>();
+  const [databaseExport, setDatabaseExport] = useState<{ snapshot: DatabaseSnapshot; target: DatabaseExportTarget; workspace: StructureWorkspace }>();
   const [tableDdlTarget, setTableDdlTarget] = useState<{ sourceId: string; table: TableDefinition }>();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const codeSearchAnchor = useRef<HTMLButtonElement>(null);
@@ -469,6 +485,14 @@ export function App() {
   })();
   const mode: ViewMode = explicitMode ?? initialWorkspaceMode;
   const viewMode = mode === "changes" ? "explore" : mode;
+  const modelVisible = mode === "explore" || mode === "changes";
+  const modelMode = modelVisible ? mode : lastModelMode;
+  const databaseVisible = mode === "database";
+  const searchStore = databaseVisible ? databaseSearchStore : modelSearchStore;
+  // The resolved mode also covers startup restoration and navigation initiated by a workspace.
+  if (modelVisible && snapshot && !modelMounted) setModelMounted(true);
+  if (modelMode !== lastModelMode) setLastModelMode(modelMode);
+  if (databaseVisible && !databaseVisited) setDatabaseVisited(true);
   if (mode !== "database" && agentConnectionRequest) setAgentConnectionRequest(null);
   const globalNote = useGlobalNote(runtime.data?.kind === "desktop");
   const connectionFolder = useQuery({
@@ -535,13 +559,13 @@ export function App() {
   const storedModelChanges = useQuery({
     queryKey: ["model-table-changes", snapshot?.sourceId, previousModelSnapshotId, snapshot?.id],
     queryFn: () => platform.compareSnapshots(previousModelSnapshotId!, snapshot!.id),
-    enabled: mode === "explore" && !historyPreview && !capturedModelChanges && Boolean(previousModelSnapshotId),
+    enabled: modelMode === "explore" && (modelVisible || modelMounted) && !historyPreview && !capturedModelChanges && Boolean(previousModelSnapshotId),
     networkMode: "always",
     refetchOnWindowFocus: false,
     staleTime: Infinity,
     retry: false,
   });
-  const modelChangeSet = mode === "explore" && !historyPreview ? capturedModelChanges ?? storedModelChanges.data : undefined;
+  const modelChangeSet = modelMode === "explore" && !historyPreview ? capturedModelChanges ?? storedModelChanges.data : undefined;
   const modelTableChanges = useMemo(() => snapshot && modelChangeSet
     ? collectModelTableChanges(snapshot, modelChangeSet) : undefined, [modelChangeSet, snapshot]);
   const openChangeReview = useCallback((view: "impact" | "structure" = "impact") => {
@@ -550,10 +574,10 @@ export function App() {
     setReviewEntryView(view);
     setMode("changes");
     setPreflightOpen(false);
-    setRelationshipSearch(undefined);
+    clearRelationshipSearch("explore");
     setToolsOpen(false);
     setRefreshReviewTarget(undefined);
-  }, [setPreflightOpen]);
+  }, [clearRelationshipSearch, setPreflightOpen]);
   useEffect(() => {
     const openReview = () => openChangeReview();
     window.addEventListener("nodalstudio:change-review", openReview);
@@ -711,7 +735,7 @@ export function App() {
     ? snapshot.schemas.find((schema) => schema.name === selectedTable.key.schema)?.tables.find((table) => table.key.name === selectedTable.key.name)
     : undefined;
   const browsableTable = querySupported && !historyPreview ? currentTable : undefined;
-  if (tableDdlTarget && (tableDdlTarget.sourceId !== sourceId || mode !== "database" || !countProfile)) {
+  if (tableDdlTarget && (tableDdlTarget.sourceId !== sourceId || !countProfile)) {
     setTableDdlTarget(undefined);
   }
   const ontologySnapshot = runtime.data?.kind === "desktop" && !historyPreview ? snapshot : undefined;
@@ -729,15 +753,15 @@ export function App() {
   const showRefreshReview = (mode === "explore" || mode === "database") && Boolean(refreshReviewTarget)
     && refreshReviewTarget === ontologySnapshot?.id && pendingReviewCount > 0;
   const ontologyRequiresNewerMySql = ontologySnapshot && requiresNewerMySqlForOntology(ontologySnapshot.database);
-  const showingModelOntology = mode === "explore" && modelSubView === "ontology" && Boolean(ontologySnapshot);
-  const modelInspectorVisible = mode !== "database" && mode !== "code" && mode !== "terminal" && mode !== "agents" && !showingModelOntology;
+  const showingModelOntology = modelMode === "explore" && modelSubView === "ontology" && Boolean(ontologySnapshot);
+  const modelInspectorVisible = modelVisible && !showingModelOntology;
   const inspectorExpanded = mode === "database"
     ? databaseIdentifiersPanel.expanded
     : modelInspectorVisible && (preflightOpen ? preflightDetailsExpanded : rightPanel.expanded);
   const inspectorWidth = mode === "database" ? databaseIdentifiersPanel.width : rightPanel.width;
-  const queryOntologyScope = (mode === "database" || mode === "agents") && ontologySnapshot && !ontologyRequiresNewerMySql
+  const queryOntologyScope = (databaseVisited || agentsMounted) && ontologySnapshot && !ontologyRequiresNewerMySql
     ? { sourceId: ontologySnapshot.sourceId, snapshotId: ontologySnapshot.id } : undefined;
-  const queryOntology = useOntologyDefinitions(platform, queryOntologyScope);
+  const queryOntology = useOntologyDefinitions(platform, queryOntologyScope, databaseVisible || mode === "agents");
   const ontologyDefinitionId = ontologySelection?.sourceId === ontologySnapshot?.sourceId ? ontologySelection?.id : undefined;
   const postgresExport = runtime.data?.kind === "desktop" && snapshot?.database.databaseType === "postgreSql" && !historyPreview;
   const postgresDump = postgresExport && runtime.data?.distribution !== "macAppStore";
@@ -846,19 +870,19 @@ export function App() {
     previousTableAccess.current = { sourceId, key, time: now };
   }, [liveAdaptation, rememberWorkingTable, snapshot]);
 
-  const WorkspaceCanvas = mode === "changes" && changeSet ? SchemaChangesDiagram : SchemaCanvas;
+  const WorkspaceCanvas = modelMode === "changes" && changeSet ? SchemaChangesDiagram : SchemaCanvas;
   const historicalSelection = Boolean(snapshot && selectedTable && !currentTable);
 
   const openSchemaSearch = useCallback(() => {
     leaveSettings(() => {
-      setPreflightOpen(false);
-      setSearchOpen(true);
+      if (modelVisible) setPreflightOpen(false);
+      searchStore.getState().setOpen(true);
       window.requestAnimationFrame(() => {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       });
     });
-  }, [leaveSettings, setPreflightOpen, setSearchOpen]);
+  }, [leaveSettings, modelVisible, searchStore, setPreflightOpen]);
 
   const locateTable = useCallback((table: TableDefinition, target = snapshot) => {
     if (!target) return;
@@ -866,32 +890,32 @@ export function App() {
     setObjectDocument(undefined);
     setModelSubView("er");
     setMode("explore");
-    setRelationshipSearch(undefined);
+    clearRelationshipSearch("explore");
     setPreflightOpen(false);
-    setQuery("");
-    setSearchOpen(false);
+    setModelQuery("");
+    closeSchemaSearch();
     setSavedView(undefined);
     setSelectedTable(table);
     setColumnFocus(undefined);
     setLocateRequest({ sourceId: target.sourceId, snapshotId: target.id,
       nodeId: `${table.key.schema}.${table.key.name}`, revision: ++locateRevision.current });
-  }, [snapshot, setPreflightOpen, setQuery, setSearchOpen, learnTableAccess]);
+  }, [snapshot, clearRelationshipSearch, setPreflightOpen, setModelQuery, closeSchemaSearch, learnTableAccess]);
   const locateColumn = useCallback((table: TableDefinition, columnName: string) => {
     if (!snapshot) return;
     setObjectDocument(undefined);
     setModelSubView("er");
     setMode("explore");
-    setRelationshipSearch(undefined);
+    clearRelationshipSearch("explore");
     setPreflightOpen(false);
-    setQuery("");
-    setSearchOpen(false);
+    setModelQuery("");
+    closeSchemaSearch();
     setSavedView(undefined);
     setSelectedTable(table);
     setColumnFocus({ snapshot, table, name: columnName });
     setRightPanel((panel) => ({ ...panel, expanded: true }));
     setLocateRequest({ sourceId: snapshot.sourceId, snapshotId: snapshot.id,
       nodeId: `${table.key.schema}.${table.key.name}`, revision: ++locateRevision.current });
-  }, [snapshot, setPreflightOpen, setQuery, setSearchOpen, setRightPanel]);
+  }, [snapshot, clearRelationshipSearch, setPreflightOpen, setModelQuery, closeSchemaSearch, setRightPanel]);
   const openRelationshipCreate = useCallback((source: TableDefinition) => {
     if (!snapshot) return;
     locateTable(source);
@@ -1623,7 +1647,7 @@ export function App() {
   function openLatestModel(latest: DatabaseSnapshot) {
     setSnapshot(latest); setHistoryPreview(false); setChangeSet(undefined); setModelSubView("er"); setMode("explore");
     setSavedView(latestWorkspace.current?.snapshot.sourceId === latest.sourceId ? latestWorkspace.current.view : undefined);
-    setQuery(""); setSelectedTable(undefined); setLocateRequest(undefined);
+    setModelQuery(""); setSelectedTable(undefined); setLocateRequest(undefined);
   }
 
   function handleHistorySnapshot(historySnapshot: DatabaseSnapshot, latest: boolean) {
@@ -1662,36 +1686,36 @@ export function App() {
     rememberWorkingTable(table);
     setPreflightOpen(false);
     setLocateRequest(undefined);
-    setSearchOpen(false);
-    setRelationshipSearch(undefined);
+    closeSchemaSearch();
+    clearRelationshipSearch("explore");
     setQueryDraftSeed(undefined);
     workbenchStore.getState().openSqlTab(snapshot.sourceId, {
       title: table.key.name,
       sql: tablePreviewSql(table, 100, snapshot.database.databaseType),
     });
     setMode("database");
-  }, [querySupported, rememberWorkingTable, snapshot, setPreflightOpen, setSearchOpen, workbenchStore]);
+  }, [querySupported, rememberWorkingTable, snapshot, clearRelationshipSearch, setPreflightOpen, closeSchemaSearch, workbenchStore]);
 
   const openSqlInQuery = useCallback((sql: string, title?: string) => {
     if (!snapshot || !querySupported) return;
     setPreflightOpen(false);
     setLocateRequest(undefined);
-    setSearchOpen(false);
-    setRelationshipSearch(undefined);
+    closeSchemaSearch();
+    clearRelationshipSearch("explore");
     setQueryDraftSeed(undefined);
     workbenchStore.getState().openSqlTab(snapshot.sourceId, {
       title: title ?? t("business.queryDetail"),
       sql,
     });
     setMode("database");
-  }, [querySupported, snapshot, setPreflightOpen, setSearchOpen, t, workbenchStore]);
+  }, [querySupported, snapshot, clearRelationshipSearch, setPreflightOpen, closeSchemaSearch, t, workbenchStore]);
 
   function draftFromContext(seed: Omit<QueryDraftSeed, "id">) {
     if (seed.sourceId !== snapshot?.sourceId || seed.snapshotId !== snapshot.id) return;
     setQueryDraftSeed({ ...seed, id: Date.now() });
-    setSearchOpen(false);
-    setRelationshipSearch(undefined);
-    setPreflightOpen(false);
+    closeSchemaSearch();
+    if (viewMode === "explore" || viewMode === "database") clearRelationshipSearch(viewMode);
+    if (modelVisible) setPreflightOpen(false);
     workbenchStore.getState().openAiCanvasTab(seed.sourceId, { title: t("databaseWorkbench.aiCanvas") });
     setMode("database");
   }
@@ -1741,18 +1765,21 @@ export function App() {
   }
 
   function showRelatedTables(table: TableDefinition) {
-    if (!snapshot) return;
+    if (!snapshot || !(modelVisible || databaseVisible)) return;
     rememberWorkingTable(table);
     const query = searchStore.getState().query.trim();
     const privateAliases = searchResultPrivateAliases(query, table);
-    setSearchOpen(false);
-    setRelationshipSearch({
-      snapshot,
-      mode,
-      table,
-      question: query,
-      privateAliases: privateAliases.length ? privateAliases : undefined,
-    });
+    closeSchemaSearch();
+    setRelationshipSearches((current) => ({
+      ...current,
+      [databaseVisible ? "database" : "explore"]: {
+        snapshot,
+        mode,
+        table,
+        question: query,
+        privateAliases: privateAliases.length ? privateAliases : undefined,
+      },
+    }));
   }
 
   function openSearchResultInQuery(result: SchemaSearchResult) {
@@ -1779,9 +1806,6 @@ export function App() {
 
   function openSavedQuery(query?: SavedQuery) {
     if (!sourceId || !querySupported) return;
-    setPreflightOpen(false);
-    setRelationshipSearch(undefined);
-    setQueryDraftSeed(undefined);
     workbenchStore.getState().openSqlTab(
       sourceId,
       query ? { savedQuery: { id: query.id, name: query.name }, sql: query.sql } : undefined,
@@ -1806,20 +1830,16 @@ export function App() {
       || (target === snapshot && historyPreview)
     ))) return;
     if (target.sourceId === snapshot?.sourceId) learnTableAccess(table);
-    setPreflightOpen(false);
-    setLocateRequest(undefined);
-    setQueryDraftSeed(undefined);
-    setRelationshipSearch(undefined);
-    setSelectedTable(table);
-    setColumnFocus(undefined);
     workbenchStore.getState().openTableTab(target.sourceId, table.key.schema, table.key.name, { pin });
     setMode("database");
   }
 
   const documentObject = objectDocument && objectDocument.snapshot === snapshot ? findDocumentObject(snapshot, objectDocument.key) : undefined;
-  const documentVisible = Boolean(documentObject && mode === "explore" && !preflightOpen);
-  const activeRelationshipSearch = relationshipSearch?.snapshot === snapshot && relationshipSearch?.mode === mode
-    && !historyPreview ? relationshipSearch : undefined;
+  const documentVisible = Boolean(documentObject && modelMode === "explore" && !preflightOpen);
+  const activeRelationshipSearch = (modelVisible || databaseVisible) && !historyPreview
+    && Object.values(relationshipSearches).some((search) => search && search.snapshot === snapshot && search.mode === mode);
+  const modelRelationshipSearchOpen = !historyPreview && relationshipSearches.explore?.snapshot === snapshot
+    && relationshipSearches.explore?.mode === modelMode;
   const bindings = settings.app.shortcuts.bindings;
   const desktopShortcuts = runtime.data?.kind === "desktop";
   const quitFromKeyboard = async () => {
@@ -1828,6 +1848,12 @@ export function App() {
   };
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
+  const codeVisible = mode === "code" && hasCodeWorkspace;
+  const terminalVisible = mode === "terminal" && hasTerminalWorkspace;
+  const agentsVisible = mode === "agents";
+  if (codeVisible && !codeMounted) setCodeMounted(true);
+  if (terminalVisible && !terminalMounted) setTerminalMounted(true);
+  if (agentsVisible && !agentsMounted) setAgentsMounted(true);
   const [[codeLabel, codeKey], [agentsLabel, agentsKey], [terminalLabel, terminalKey],
     [modelLabel, modelKey], [databaseLabel, databaseKey]] = WORKSPACE_SHORTCUTS;
   const modeOptions = [
@@ -2008,12 +2034,12 @@ export function App() {
     nonce: number;
   } | null>(null);
   const externalTaskModalNonceRef = useRef(0);
-  const codeInspectorAvailable = mode === "code" && hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
+  const codeHasInspector = hasCodeWorkspace && typeof platform.codeReview?.documentOutline === "function"
     && runtime.data?.distribution !== "macAppStore";
-  const terminalDetailsAvailable = mode === "terminal" && hasTerminalWorkspace;
+  const codeInspectorAvailable = codeVisible && codeHasInspector;
   const workspaceInspector = codeInspectorAvailable
     ? { id: codeOutlineId, expanded: codeOutlineExpanded, label: t(codeOutlineExpanded ? "codeReview.hideInspector" : "codeReview.showInspector") }
-    : terminalDetailsAvailable
+    : terminalVisible
       ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
       : mode === "agents"
         ? { id: agentsContextDockId, expanded: agentsInspectorOpen, label: t("agentsWorkspace.toggleContextDock") }
@@ -2079,7 +2105,6 @@ export function App() {
   function openTerminal() {
     if (!hasTerminalWorkspace) return;
     setToolsOpen(false);
-    setTerminalMounted(true);
     switchWorkspace("terminal");
   }
   function openTerminalAt(target: { cwd?: string; relativePath?: string; title?: string; command?: string }) {
@@ -2087,7 +2112,6 @@ export function App() {
     terminalRequestSeq.current += 1;
     setTerminalOpenRequest({ id: terminalRequestSeq.current, ...target });
     setToolsOpen(false);
-    setTerminalMounted(true);
     switchWorkspace("terminal");
   }
   function openAgentSqlInQuery(sql: string, target = snapshot) {
@@ -2273,10 +2297,10 @@ export function App() {
     ...conversationCommands,
   ];
 
-  function switchWorkspace(next: Exclude<ViewMode, "changes">) {
+  function switchWorkspace(next: ViewMode) {
     setToolsOpen(false);
-    setRefreshReviewTarget(undefined);
-    writeSavedWorkspaceMode(next);
+    closeSchemaSearch();
+    writeSavedWorkspaceMode(next === "changes" ? "explore" : next);
     if (next === "database" && snapshot) {
       const stack = workbenchStore.getState().ensureSource(snapshot.sourceId);
       if (stack.tabs.length === 0 && browsableTable) {
@@ -2284,13 +2308,22 @@ export function App() {
         return;
       }
     }
-    setPreflightOpen(false);
-    setRelationshipSearch(undefined);
-    setLocateRequest(undefined);
-    setSearchOpen(false);
-    if (next !== "code") setCodeFileOpenRequest(undefined);
-    if (next === "agents") setAgentsMounted(true);
     setMode(next);
+  }
+
+  function openModel() {
+    if (modelVisible) {
+      setPreflightOpen(false);
+      clearRelationshipSearch("explore");
+    }
+    switchWorkspace(modelVisible ? "explore" : modelMode);
+  }
+
+  function selectWorkspace(next: TopbarModeValue) {
+    if (next === "code") return openCodeReview();
+    if (next === "terminal") return openTerminal();
+    if (next === "explore") return openModel();
+    switchWorkspace(next);
   }
 
   function runWorkspaceCommand(id: WorkspaceCommandId) {
@@ -2303,10 +2336,12 @@ export function App() {
       return;
     }
     switch (id) {
-      case "open-model": return switchWorkspace("explore");
+      case "open-model": return openModel();
       case "open-ontology":
         setOntologySelection(undefined);
         setObjectDocument(undefined);
+        setPreflightOpen(false);
+        clearRelationshipSearch("explore");
         setModelSubView("ontology");
         return switchWorkspace("explore");
       case "open-database": return switchWorkspace("database");
@@ -2645,8 +2680,8 @@ export function App() {
   });
   const openObjectDocument = useCallback((key: ObjectKey) => {
     if (!snapshot) return;
-    setObjectDocument({ snapshot, key }); setModelSubView("er"); setMode("explore"); setPreflightOpen(false); setRelationshipSearch(undefined);
-  }, [snapshot, setPreflightOpen]);
+    setObjectDocument({ snapshot, key }); setModelSubView("er"); setMode("explore"); setPreflightOpen(false); clearRelationshipSearch("explore");
+  }, [snapshot, clearRelationshipSearch, setPreflightOpen]);
   const closeObjectDocument = useCallback(() => setObjectDocument(undefined), []);
   const openDatabaseObject = useCallback((key: ObjectKey, definition = false, pin = false) => {
     if (!snapshot) return;
@@ -2722,7 +2757,7 @@ export function App() {
             value={viewMode}
             reorderProps={modeNavigation.reorderProps}
             showShortcutBadges={canShowWorkspaceShortcutBadges && workspaceShortcutBadgesVisible}
-            onChange={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
+            onChange={selectWorkspace}
             onOptionContextMenu={(option, event) => {
               event.preventDefault();
               const rect = event.currentTarget.getBoundingClientRect();
@@ -2747,7 +2782,7 @@ export function App() {
             activeValue={viewMode}
             dragState={stashDragState}
             dropTargetRef={stashDropRef}
-            onSelect={(next) => next === "code" ? openCodeReview() : next === "terminal" ? openTerminal() : switchWorkspace(next)}
+            onSelect={selectWorkspace}
             onRestore={restoreMode}
             onRestoreAll={restoreAllModes}
           />
@@ -2767,7 +2802,7 @@ export function App() {
           onOpenGitHubUrl={hasCodeWorkspace ? handleOpenGitHubUrl : undefined}
           onSaveAlias={aliasesLatest ? saveAlias : undefined} onUndoAlias={aliasesLatest ? removeAlias : undefined}
           onChooseAliasTable={aliasesLatest && snapshot ? (term) => {
-            setSearchOpen(false);
+            closeSchemaSearch();
             setAliasDialog({ snapshot, term });
           } : undefined} /></LocalAdaptationEnabled.Provider>}
         <div className="runtime-actions" role="group" aria-label={t("navigation.applicationTools")} data-tauri-drag-region={macosTitlebarOverlay ? "" : undefined}>
@@ -2825,8 +2860,9 @@ export function App() {
               compact={mode !== "code" && mode !== "terminal" && mode !== "agents"}
               contextChips={((): TopbarAgentContextChip[] => {
                 const chips: TopbarAgentContextChip[] = [];
-                if ((mode === "explore" || mode === "database") && selectedTable) {
-                  const tableRef = formatTableId(selectedTable.key.schema, selectedTable.key.name);
+                const contextTable = databaseVisible ? activeDatabaseTable : mode === "explore" ? selectedTable : undefined;
+                if (contextTable) {
+                  const tableRef = formatTableId(contextTable.key.schema, contextTable.key.name);
                   chips.push({
                     id: `table:${tableRef}`,
                     label: t("agentsWorkspace.topbarHub.quickDispatchContextTable", { name: tableRef }),
@@ -2915,6 +2951,7 @@ export function App() {
         }
       >
         <aside className="sidebar" hidden={!leftPanel.expanded || mode === "code" || mode === "terminal" || mode === "agents"}>
+          <WorkspaceVisibleContext.Provider value={modelVisible || databaseVisible}>
           <ConnectionPanel
             key={`${settings.app.connectionDefaults.databaseEngine}:${settings.app.connectionDefaults.sslMode}`}
             enabled={runtime.data?.kind === "desktop"}
@@ -2964,7 +3001,7 @@ export function App() {
               <SchemaTree
                 navigation={runtime.data?.kind === "desktop" && mode === "explore" ? <ModelViewNavigation key={snapshot.id} sourceId={snapshot.sourceId} views={semantics.savedViews} activeView={savedView}
                   disabled={historyPreview || semanticsSnapshot !== snapshot}
-                  onApply={(view) => { setObjectDocument(undefined); setModelSubView("er"); setMode("explore"); setPreflightOpen(false); setRelationshipSearch(undefined); setSearchOpen(false); applyView(view); }}
+                  onApply={(view) => { setObjectDocument(undefined); setModelSubView("er"); setMode("explore"); setPreflightOpen(false); clearRelationshipSearch("explore"); closeSchemaSearch(); applyView(view); }}
                   onDelete={deleteModelView} /> : undefined}
                 snapshot={snapshot}
                 databaseMode={mode === "database"}
@@ -2986,8 +3023,8 @@ export function App() {
                 onPinTable={mode === "database" && (!desktopShortcuts || (querySupported && !historyPreview)) ? (table) => openTable(table, true) : undefined}
                 onOpenTable={querySupported && !historyPreview ? (table) => openTable(table, false) : undefined}
                 onAddPersonalAlias={aliasesLatest ? (table) => setAliasDialog({ snapshot, table }) : undefined}
-                onExportTable={postgresExport ? (table) => setDatabaseExport({ snapshot, target: { kind: "tableData", table } }) : undefined}
-                onDumpSchema={postgresDump ? (schema, dumpMode) => setDatabaseExport({ snapshot, target: { kind: "sqlDump", schema, mode: dumpMode } }) : undefined}
+                onExportTable={postgresExport ? (table) => setDatabaseExport({ snapshot, workspace: databaseVisible ? "database" : "explore", target: { kind: "tableData", table } }) : undefined}
+                onDumpSchema={postgresDump ? (schema, dumpMode) => setDatabaseExport({ snapshot, workspace: databaseVisible ? "database" : "explore", target: { kind: "sqlDump", schema, mode: dumpMode } }) : undefined}
                 onOpenQuery={querySupported ? openTableInQuery : undefined}
                 onAskAgent={desktopShortcuts ? (table) => askAgentAboutTables([table.key], mode === "database" ? "database" : "model") : undefined}
                 runtimeKind={runtime.data?.kind}
@@ -3070,13 +3107,19 @@ export function App() {
               />
             ) : null}
           </ConnectionPanel>
+          </WorkspaceVisibleContext.Provider>
 
         </aside>
-        {databaseExport ? <DatabaseExportDialog platform={platform} snapshot={databaseExport.snapshot} target={databaseExport.target}
-          onClose={() => setDatabaseExport(undefined)} /> : null}
+        {databaseExport ? <WorkspaceVisibleContext.Provider value={databaseExport.workspace === viewMode}>
+          <DatabaseExportDialog platform={platform} snapshot={databaseExport.snapshot} target={databaseExport.target}
+            onClose={() => setDatabaseExport(undefined)} />
+        </WorkspaceVisibleContext.Provider> : null}
         {tableDdlTarget && tableDdlTarget.sourceId === sourceId && countProfile && (
-          <TableDdlDialog platform={platform} profile={countProfile} table={tableDdlTarget.table} onClose={() => setTableDdlTarget(undefined)} />
+          <WorkspaceVisibleContext.Provider value={databaseVisible}>
+            <TableDdlDialog platform={platform} profile={countProfile} table={tableDdlTarget.table} onClose={() => setTableDdlTarget(undefined)} />
+          </WorkspaceVisibleContext.Provider>
         )}
+        <WorkspaceVisibleContext.Provider value={modelVisible || databaseVisible}>
         {pendingTreeEventAction && pendingTreeEventAction.sourceId === sourceId && ddlTarget?.databaseType === "mySql" && ddlTarget.sourceId === sourceId && (
           <MySqlEventConfirmDialog
             action={pendingTreeEventAction.action}
@@ -3263,6 +3306,7 @@ export function App() {
           />
         )}
 
+        </WorkspaceVisibleContext.Provider>
         {mode !== "code" && mode !== "terminal" && mode !== "agents" && <SidebarRail
           side="left"
           expanded={leftPanel.expanded}
@@ -3277,8 +3321,8 @@ export function App() {
 
         <section className={`canvas-placeholder${(snapshot && mode === "explore") || mode === "database" ? " database-workspace" : ""}${mode === "changes" ? " changes-workspace" : ""}`}>
           <div className="canvas-workspace-content" inert={Boolean(activeRelationshipSearch)}>
-          {(terminalMounted || mode === "terminal") && hasTerminalWorkspace && platform.terminal ? (
-            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+          {terminalMounted && platform.terminal ? (
+            <Suspense fallback={terminalVisible ? <div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div> : null}>
               <TerminalWorkspace
                 api={platform.terminal}
                 opsApi={terminalOps}
@@ -3290,7 +3334,7 @@ export function App() {
                 detailsOpen={terminalDetailsExpanded}
                 onCloseDetails={() => setTerminalDetailsExpanded(false)}
                 onOpenTerminalSettings={() => openSettings("terminal")}
-                visible={mode === "terminal"}
+                visible={terminalVisible}
                 settings={settings.app.terminal}
                 browserBridgeSettings={settings.app.browserBridge}
                 activeProjectName={activeCodeProject.data?.name}
@@ -3313,9 +3357,9 @@ export function App() {
               />
             </Suspense>
           ) : null}
-          {agentsMounted || mode === "agents" ? (
+          {agentsMounted ? (
             <LocalAdaptationEnabled.Provider value={liveAdaptation}>
-            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+            <Suspense fallback={agentsVisible ? <div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div> : null}>
               <AgentsWorkspace
                 nativeSessionsEnabled={runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore"}
                 codeReview={platform.codeReview}
@@ -3338,7 +3382,7 @@ export function App() {
                 }
                 allowFinder={runtime.data?.codeFinderActions === true}
                 allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
-                visible={mode === "agents"}
+                visible={agentsVisible}
                 databaseChoices={runtime.data?.kind === "desktop" ? agentDatabaseChoices : undefined}
                 loadDatabaseContext={runtime.data?.kind === "desktop" ? loadAgentDatabaseContext : undefined}
                 onCreateDatabaseConnection={runtime.data?.kind === "desktop" ? () => {
@@ -3439,79 +3483,13 @@ export function App() {
             onSendToAgent={desktopShortcuts ? ({ kind, prompt, notice }) => sendPromptToAgent({ source: kind, prompt, notice }) : undefined}
           />
           </LocalAdaptationEnabled.Provider>
-          {historyPreview && snapshot ? <div className="workspace-history-banner" role="status"><span>{t("navigation.historicalWorkspaceLayoutChangesAreTemporary")}</span><button type="button" onClick={() => { void returnToLatestModel().catch((reason: unknown) => publishNotice({ id: "return-latest-failed", title: t("navigation.unableToOpenLatestModel"), message: noticeReason(reason), createdAt: new Date().toISOString() })); }}>{t("navigation.returnToLatestModel")}</button></div> : null}
-          {snapshot && (mode === "explore" || mode === "changes") && !preflightOpen && !documentVisible ? (
-            <div className="model-subview-toolbar">
-              {ontologySnapshot ? (
-                <Segmented<"er" | "ontology" | "changes">
-                  label={t("navigation.modelView")}
-                  value={mode === "changes" ? "changes" : modelSubView}
-                  onChange={(next) => {
-                    if (next === "changes") return;
-                    if (next === "ontology") setOntologySelection(undefined);
-                    setModelSubView(next);
-                    if (mode !== "explore") setMode("explore");
-                  }}
-                  options={[
-                    { value: "er", label: t("navigation.erModel") },
-                    { value: "ontology", label: t("ontology.title") },
-                  ]}
-                />
-              ) : <div />}
-              <div className="workspace-tools" role="group" aria-label={t("navigation.workspaceActions")}>
-                {ontologySnapshot && <IconButton icon="list" className="review-entry" label={pendingReviewCount
-                  ? t("navigation.reviewChangesWithCount", { count: pendingReviewCount }) : t("navigation.reviewChanges")}
-                  description={t("navigation.reviewChangesHelp")} aria-pressed={mode === "changes" && reviewView === "review"}
-                  onClick={() => openChangeReview()}>
-                  <span className="review-entry-label" aria-hidden="true">{t("navigation.reviewChanges")}</span>
-                  {pendingReviewCount > 0 && <span className="review-entry-count" aria-hidden="true">{i18n.formatNumber(pendingReviewCount)}</span>}
-                </IconButton>}
-                <StructureTools snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform}
-                  open={toolsOpen} onOpenChange={setToolsOpen} onPreviewDdl={(trigger) => setDdlPreviewOpen(true, trigger)} onPreflight={() => setPreflightOpen(true)} />
-              </div>
-            </div>
-          ) : null}
-          {mode === "changes" ? <div className="changes-view-toolbar">
-            <Segmented label={t("navigation.reviewView")} value={reviewView} onChange={setReviewView}
-              options={[{ value: "review", label: t("navigation.currentReview") }, { value: "history", label: t("navigation.historyComparison") }]} />
-          </div> : null}
-          {!preflightOpen && mode === "changes" && reviewView === "history" && changeSet ? (
-            <div className="changes-view-toolbar">
-              <Segmented
-                label={t("navigation.changesView")}
-                value={changesView}
-                options={[{ value: "list", label: t("navigation.changeList") }, { value: "diagram", label: t("navigation.diagram") }]}
-                onChange={setChangesView}
-              />
-              {snapshot ? <ComparisonSnapshotSummary changeSet={changeSet} currentSnapshot={snapshot} platform={platform} runtimeKind={runtime.data?.kind} /> : null}
-            </div>
-          ) : null}
-          {preflightMounted && snapshot ? <SchemaPreflightPanel key={JSON.stringify([snapshot.sourceId, snapshot.id, snapshot.fingerprint])} snapshot={snapshot} active={preflightOpen} detailHost={preflightDetailHost}
-            onShowDetail={() => setPreflightDetailsExpanded(true)}
-            onClose={() => setPreflightOpen(false)} onLocate={(key) => {
-              const table = snapshot.schemas.flatMap((schema) => schema.tables).find((item) => item.key.schema === key.schema && item.key.name === key.name);
-              if (table) locateSearchResult({ schema: key.schema, table, matchingColumns: [] });
-            }} /> : null}
-          {mode === "changes" && reviewView === "review" && snapshot ? (
-            runtime.data?.kind === "desktop" && !historyPreview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><ChangeReviewWorkspace platform={platform} sourceId={snapshot.sourceId} revision={JSON.stringify([snapshot.id, activeProfile?.updatedAt, reviewRefresh, semantics])} onChanged={refreshSemantics} onRefresh={() => void refreshActive()}
-              onOntologyClosed={() => void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) })}
-              snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialView={reviewEntryView}
-              initialItemKey={ontologyReviewSelection?.sourceId === snapshot.sourceId ? `ontology:${ontologyReviewSelection.id}` : undefined}
-              onOpenOntology={ontologySnapshot ? (id) => {
-                setOntologySelection({ sourceId: ontologySnapshot.sourceId, id });
-                setObjectDocument(undefined);
-                setModelSubView("ontology");
-                setMode("explore");
-              } : undefined} onLocate={(key) => {
-              const table = snapshot.schemas.flatMap(s => s.tables).find(t => t.key.schema === key.schema && (t.key.name === key.name || key.name.startsWith(`${t.key.name}.`)));
-              if (table) locateSearchResult({ schema: table.key.schema, table, matchingColumns: [] });
-              return Boolean(table);
-            }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>
-          ) : mode === "agents" || mode === "terminal" || mode === "database" ? null : mode === "code" ? (
-            hasCodeWorkspace && platform.codeReview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+          {codeMounted && hasCodeWorkspace && platform.codeReview ? (
+            <WorkspaceVisibleContext.Provider value={codeVisible}>
+            <div className="workspace-mode-content" hidden={!codeVisible}>
+            <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
               <CodeReviewWorkspace api={platform.codeReview} layoutStore={codeLayoutStore} sidebarId={codeSidebarId} searchAnchor={codeSearchAnchor}
                 sidebarOpen={codeSidebarExpanded} setSidebarOpen={setCodeSidebarExpanded}
-                outlineId={codeOutlineId} outlineOpen={codeInspectorAvailable && codeOutlineExpanded}
+                outlineId={codeOutlineId} outlineOpen={codeHasInspector && codeOutlineExpanded}
                 eslintAvailability={!runtime.data?.localEslint ? "eslintUnavailable"
                   : settings.app.privacy.offlineMode ? "eslintOffline" : "enabled"}
                 extensionsMode={runtime.data?.codeExtensions}
@@ -3543,145 +3521,233 @@ export function App() {
                 externalModalRequest={externalTaskModalRequest}
                 onConsumeExternalModalRequest={() => setExternalTaskModalRequest(null)}
                 onOpenExternalUrl={openExternalUrl} />
-            </Suspense> : null
-          ) : showingModelOntology && ontologySnapshot && !preflightOpen && !documentVisible ? (
-            <div className="model-ontology-host">
-              {!ontologyRequiresNewerMySql ? (
-                <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
-                  <OntologyWorkspace
-                    key={ontologySnapshot.sourceId}
-                    platform={platform}
-                    snapshot={ontologySnapshot}
-                    initialDefinitionId={ontologyDefinitionId}
-                    refreshing={refreshState === "refreshing"}
-                    onRefresh={() => void refreshActive()}
-                    onViewChanges={(id) => {
-                      setOntologyReviewSelection({ sourceId: ontologySnapshot.sourceId, id });
-                      setReviewView("review");
-                      setMode("changes");
-                    }}
-                    onOpenQuery={(draft, target) => {
-                      if (!querySupported || draft.sourceId !== ontologySnapshot.sourceId || draft.snapshotId !== ontologySnapshot.id) return;
-                      setQueryDraftSeed(undefined);
-                      const cachedOntology = queryClient.getQueryData<ConfirmedDefinition[]>(
-                        ontologyDefinitionsKey({ sourceId: ontologySnapshot.sourceId, snapshotId: ontologySnapshot.id }),
-                      );
-                      const definitionName = draft.definitionName
-                        || (cachedOntology ?? queryOntology.data)?.find((entry) => entry.id === target.id)?.definition.name;
-                      workbenchStore.getState().openSqlTab(draft.sourceId, {
-                        title: definitionName ?? t("ontology.title"),
-                        sql: draft.sql,
-                        origin: { kind: "ontology", target, sql: draft.sql },
-                      });
-                      setMode("database");
-                    }}
+            </Suspense>
+            </div>
+            </WorkspaceVisibleContext.Provider>
+          ) : null}
+          {modelMounted || modelVisible ? (
+            <WorkspaceVisibleContext.Provider value={modelVisible}>
+            <div className="workspace-mode-content" hidden={!modelVisible}>
+              {historyPreview && snapshot ? <div className="workspace-history-banner" role="status"><span>{t("navigation.historicalWorkspaceLayoutChangesAreTemporary")}</span><button type="button" onClick={() => { void returnToLatestModel().catch((reason: unknown) => publishNotice({ id: "return-latest-failed", title: t("navigation.unableToOpenLatestModel"), message: noticeReason(reason), createdAt: new Date().toISOString() })); }}>{t("navigation.returnToLatestModel")}</button></div> : null}
+              {snapshot && !preflightOpen && !documentVisible ? (
+                <div className="model-subview-toolbar">
+                  {ontologySnapshot ? (
+                    <Segmented<"er" | "ontology" | "changes">
+                      label={t("navigation.modelView")}
+                      value={modelMode === "changes" ? "changes" : modelSubView}
+                      onChange={(next) => {
+                        if (next === "changes") return;
+                        if (next === "ontology") setOntologySelection(undefined);
+                        setModelSubView(next);
+                        if (modelMode !== "explore") setMode("explore");
+                      }}
+                      options={[
+                        { value: "er", label: t("navigation.erModel") },
+                        { value: "ontology", label: t("ontology.title") },
+                      ]}
+                    />
+                  ) : <div />}
+                  <div className="workspace-tools" role="group" aria-label={t("navigation.workspaceActions")}>
+                    {ontologySnapshot && <IconButton icon="list" className="review-entry" label={pendingReviewCount
+                      ? t("navigation.reviewChangesWithCount", { count: pendingReviewCount }) : t("navigation.reviewChanges")}
+                      description={t("navigation.reviewChangesHelp")} aria-pressed={modelMode === "changes" && reviewView === "review"}
+                      onClick={() => openChangeReview()}>
+                      <span className="review-entry-label" aria-hidden="true">{t("navigation.reviewChanges")}</span>
+                      {pendingReviewCount > 0 && <span className="review-entry-count" aria-hidden="true">{i18n.formatNumber(pendingReviewCount)}</span>}
+                    </IconButton>}
+                    <StructureTools snapshot={snapshot} semantics={semanticsSnapshot === snapshot ? semantics : undefined} platform={platform}
+                      open={toolsOpen} onOpenChange={setToolsOpen} onPreviewDdl={(trigger) => setDdlPreviewOpen(true, trigger)} onPreflight={() => setPreflightOpen(true)} />
+                  </div>
+                </div>
+              ) : null}
+              {modelMode === "changes" ? <div className="changes-view-toolbar">
+                <Segmented label={t("navigation.reviewView")} value={reviewView} onChange={setReviewView}
+                  options={[{ value: "review", label: t("navigation.currentReview") }, { value: "history", label: t("navigation.historyComparison") }]} />
+              </div> : null}
+              {!preflightOpen && modelMode === "changes" && reviewView === "history" && changeSet ? (
+                <div className="changes-view-toolbar">
+                  <Segmented
+                    label={t("navigation.changesView")}
+                    value={changesView}
+                    options={[{ value: "list", label: t("navigation.changeList") }, { value: "diagram", label: t("navigation.diagram") }]}
+                    onChange={setChangesView}
                   />
-                </Suspense>
+                  {snapshot ? <ComparisonSnapshotSummary changeSet={changeSet} currentSnapshot={snapshot} platform={platform} runtimeKind={runtime.data?.kind} /> : null}
+                </div>
+              ) : null}
+              {preflightMounted && snapshot ? <SchemaPreflightPanel key={JSON.stringify([snapshot.sourceId, snapshot.id, snapshot.fingerprint])} snapshot={snapshot} active={preflightOpen} detailHost={preflightDetailHost}
+                onShowDetail={() => setPreflightDetailsExpanded(true)}
+                onClose={() => setPreflightOpen(false)} onLocate={(key) => {
+                  const table = snapshot.schemas.flatMap((schema) => schema.tables).find((item) => item.key.schema === key.schema && item.key.name === key.name);
+                  if (table) locateSearchResult({ schema: key.schema, table, matchingColumns: [] });
+                }} /> : null}
+              {modelMode === "changes" && reviewView === "review" && snapshot ? (
+                runtime.data?.kind === "desktop" && !historyPreview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><ChangeReviewWorkspace platform={platform} sourceId={snapshot.sourceId} revision={JSON.stringify([snapshot.id, activeProfile?.updatedAt, reviewRefresh, semantics])} onChanged={refreshSemantics} onRefresh={() => void refreshActive()}
+                  onOntologyClosed={() => void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) })}
+                  snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialView={reviewEntryView}
+                  initialItemKey={ontologyReviewSelection?.sourceId === snapshot.sourceId ? `ontology:${ontologyReviewSelection.id}` : undefined}
+                  onOpenOntology={ontologySnapshot ? (id) => {
+                    setOntologySelection({ sourceId: ontologySnapshot.sourceId, id });
+                    setObjectDocument(undefined);
+                    setModelSubView("ontology");
+                    setMode("explore");
+                  } : undefined} onLocate={(key) => {
+                  const table = snapshot.schemas.flatMap(s => s.tables).find(t => t.key.schema === key.schema && (t.key.name === key.name || key.name.startsWith(`${t.key.name}.`)));
+                  if (table) locateSearchResult({ schema: table.key.schema, table, matchingColumns: [] });
+                  return Boolean(table);
+                }} /></Suspense> : <p>{i18n.locale === "zh-CN" ? "请返回桌面应用中的最新数据库模型进行复核。" : "Return to the latest connected desktop model to review changes."}</p>
+              ) : showingModelOntology && ontologySnapshot && !preflightOpen && !documentVisible ? (
+                <div className="model-ontology-host">
+                  {!ontologyRequiresNewerMySql ? (
+                    <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
+                      <OntologyWorkspace
+                        key={ontologySnapshot.sourceId}
+                        platform={platform}
+                        snapshot={ontologySnapshot}
+                        initialDefinitionId={ontologyDefinitionId}
+                        refreshing={refreshState === "refreshing"}
+                        onRefresh={() => void refreshActive()}
+                        onViewChanges={(id) => {
+                          setOntologyReviewSelection({ sourceId: ontologySnapshot.sourceId, id });
+                          setReviewView("review");
+                          setMode("changes");
+                        }}
+                        onOpenQuery={(draft, target) => {
+                          if (!querySupported || draft.sourceId !== ontologySnapshot.sourceId || draft.snapshotId !== ontologySnapshot.id) return;
+                          setQueryDraftSeed(undefined);
+                          const cachedOntology = queryClient.getQueryData<ConfirmedDefinition[]>(
+                            ontologyDefinitionsKey({ sourceId: ontologySnapshot.sourceId, snapshotId: ontologySnapshot.id }),
+                          );
+                          const definitionName = draft.definitionName
+                            || (cachedOntology ?? queryOntology.data)?.find((entry) => entry.id === target.id)?.definition.name;
+                          workbenchStore.getState().openSqlTab(draft.sourceId, {
+                            title: definitionName ?? t("ontology.title"),
+                            sql: draft.sql,
+                            origin: { kind: "ontology", target, sql: draft.sql },
+                          });
+                          setMode("database");
+                        }}
+                      />
+                    </Suspense>
+                  ) : (
+                    <EmptyState title={t("ontology.mysqlVersionRequired")} />
+                  )}
+                </div>
+              ) : modelMode === "changes" && !changeSet ? (
+                <ChangesEmptyState snapshot={snapshot} desktop={runtime.data?.kind === "desktop"}
+                  hasPreviousSnapshot={Boolean(recentSnapshots.data?.[1])} loading={recentSnapshots.isPending} error={recentSnapshots.isError}
+                  refreshing={refreshState === "refreshing"}
+                  onHistory={() => { setRightPanel((panel) => ({ ...panel, expanded: true })); window.dispatchEvent(new Event("nodalstudio:inspect-history")); }}
+                  onRefresh={snapshot && !historyPreview ? () => { void refreshActive(); } : undefined}
+                  onRetry={() => { void recentSnapshots.refetch(); }} />
+              ) : modelMode === "changes" && changeSet && snapshot && changesView === "list" ? (
+                <SchemaChangesPanel
+                  key={changeSet.id}
+                  changeSet={changeSet}
+                  currentSnapshot={snapshot}
+                  platform={platform}
+                  runtimeKind={runtime.data?.kind}
+                />
+              ) : snapshot ? (
+                <div className="object-canvas-host" style={documentVisible || preflightOpen ? { visibility: "hidden" } : undefined} inert={documentVisible || preflightOpen || modelRelationshipSearchOpen}>
+                <LocalAdaptationEnabled.Provider value={liveAdaptation}>
+                <DeferredSearchQuery store={modelSearchStore}>{(query) => (
+                  <WorkspaceCanvas
+                    onOpenHistory={modelMode === "explore" ? () => {
+                      setRightPanel((panel) => ({ ...panel, expanded: true }));
+                      window.dispatchEvent(new Event("nodalstudio:inspect-history"));
+                    } : undefined}
+                    latestSnapshotId={recentSnapshots.data?.[0]}
+                    refreshState={refreshState}
+                    interactionPaused={preflightOpen || ddlPreviewOpen || documentVisible || modelRelationshipSearchOpen}
+                    platform={platform}
+                    runtimeKind={runtime.data?.kind}
+                    snapshot={snapshot}
+                    query={query}
+                    changeSet={modelMode === "changes" ? changeSet : undefined}
+                    modelTableChanges={modelTableChanges}
+                    onSelectTable={inspectTable}
+                    selectedTable={selectedTable}
+                    locateRequest={modelMode === "explore" ? locateRequest : undefined}
+                    onLocateComplete={finishLocate}
+                    navigationReady={semanticsSettledSnapshot === snapshot}
+                    semantics={semantics}
+                    onAddTablesToDomain={runtime.data?.kind === "desktop" && modelMode === "explore" && semanticsSnapshot === snapshot ? addTablesToDomain : undefined}
+                    savedView={savedView}
+                    temporaryViewKind={historyPreview ? "historical" : undefined}
+                    temporaryViewLabel={historyPreview ? t("navigation.historicalSnapshot") : undefined}
+                    onApplyView={!historyPreview ? applyView : undefined}
+                    onSaveView={!historyPreview ? saveModelView : undefined}
+                    onDeleteView={!historyPreview ? deleteModelView : undefined}
+                    onSaveLayout={saveCanvasLayout}
+                    layoutLoaded={semanticsSnapshot === snapshot}
+                    canvasSettings={settings.app.canvas}
+                    layoutWorkerTimeoutMs={settings.app.advanced.layoutWorkerTimeoutMs}
+                    highContrastRelations={settings.app.appearance.highContrastRelations}
+                    colorBlindPalette={settings.app.appearance.colorBlindPalette}
+                    renderDegradeThreshold={settings.app.advanced.renderDegradeThreshold}
+                    onOpenQuery={querySupported ? openTableInQuery : undefined}
+                    onOpenSqlQuery={querySupported ? openSqlInQuery : undefined}
+                    onAskAgent={desktopShortcuts ? (keys) => askAgentAboutTables(keys, "model") : undefined}
+                    onValidateLogicalRelationship={runtime.data?.kind === "desktop" ? (input) => platform.validateLogicalRelationship(input) : undefined}
+                    onCreateLogicalRelationship={runtime.data?.kind === "desktop" ? createLogicalRelationship : undefined}
+                    onUpdateLogicalRelationship={runtime.data?.kind === "desktop" ? updateLogicalRelationship : undefined}
+                    onDeleteLogicalRelationship={runtime.data?.kind === "desktop" ? deleteLogicalRelationship : undefined}
+                    onIgnoreRelationshipInference={runtime.data?.kind === "desktop" ? ignoreRelationshipInference : undefined}
+                    onRestoreRelationshipInference={runtime.data?.kind === "desktop" ? restoreRelationshipInference : undefined}
+                    relationshipBatchApi={runtime.data?.kind === "desktop" ? relationshipBatchApi : undefined}
+                    onClearSearch={() => setModelQuery("")}
+                  />
+                )}</DeferredSearchQuery>
+                </LocalAdaptationEnabled.Provider>
+                </div>
               ) : (
-                <EmptyState title={t("ontology.mysqlVersionRequired")} />
+                <>
+                  <div className="canvas-grid" />
+                  <div className="hero-card">
+                    <p className="eyebrow">{t("navigation.eXPLORECHANGESHISTORY")}</p>
+                    <h2>{hasSavedConnections ? t("navigation.selectADatabaseToExplore") : t("navigation.yourDatabaseModelKeptVisible")}</h2>
+                    <p>
+                      {hasSavedConnections
+                        ? t("navigation.chooseASavedConnectionFromTheDatabasePicker")
+                        : t("navigation.connectADatabaseToGenerateAnERMap")}
+                    </p>
+                  </div>
+                </>
               )}
+              {preflightMounted && !preflightOpen && snapshot && modelMode === "explore" ? <div className="preflight-resume ds-surface"><button onClick={() => setPreflightOpen(true)}>{t("preflight.resume")}</button></div> : null}
+              {documentVisible && snapshot && documentObject ? <ObjectDocument key={JSON.stringify([snapshot.id, documentObject.key])} snapshot={snapshot} object={documentObject} onClose={closeObjectDocument} onSelect={openObjectDocument} onSelectTable={locateTable} /> : null}
             </div>
-          ) : mode === "changes" && !changeSet ? (
-            <ChangesEmptyState snapshot={snapshot} desktop={runtime.data?.kind === "desktop"}
-              hasPreviousSnapshot={Boolean(recentSnapshots.data?.[1])} loading={recentSnapshots.isPending} error={recentSnapshots.isError}
-              refreshing={refreshState === "refreshing"}
-              onHistory={() => { setRightPanel((panel) => ({ ...panel, expanded: true })); window.dispatchEvent(new Event("nodalstudio:inspect-history")); }}
-              onRefresh={snapshot && !historyPreview ? () => { void refreshActive(); } : undefined}
-              onRetry={() => { void recentSnapshots.refetch(); }} />
-          ) : mode === "changes" && changeSet && snapshot && changesView === "list" ? (
-            <SchemaChangesPanel
-              key={changeSet.id}
-              changeSet={changeSet}
-              currentSnapshot={snapshot}
-              platform={platform}
-              runtimeKind={runtime.data?.kind}
-            />
-          ) : snapshot ? (
-            <div className="object-canvas-host" style={documentVisible || preflightOpen ? { visibility: "hidden" } : undefined} inert={documentVisible || preflightOpen || Boolean(activeRelationshipSearch)}>
-            <LocalAdaptationEnabled.Provider value={liveAdaptation}>
-            <DeferredSearchQuery store={searchStore}>{(query) => (
-              <WorkspaceCanvas
-                onOpenHistory={mode === "explore" ? () => {
-                  setRightPanel((panel) => ({ ...panel, expanded: true }));
-                  window.dispatchEvent(new Event("nodalstudio:inspect-history"));
-                } : undefined}
-                latestSnapshotId={recentSnapshots.data?.[0]}
-                refreshState={refreshState}
-                interactionPaused={preflightOpen || ddlPreviewOpen || documentVisible || Boolean(activeRelationshipSearch)}
-                platform={platform}
-                runtimeKind={runtime.data?.kind}
-                snapshot={snapshot}
-                query={query}
-                changeSet={mode === "changes" ? changeSet : undefined}
-                modelTableChanges={modelTableChanges}
-                onSelectTable={inspectTable}
-                selectedTable={selectedTable}
-                locateRequest={mode === "explore" ? locateRequest : undefined}
-                onLocateComplete={finishLocate}
-                navigationReady={semanticsSettledSnapshot === snapshot}
-                semantics={semantics}
-                onAddTablesToDomain={runtime.data?.kind === "desktop" && mode === "explore" && semanticsSnapshot === snapshot ? addTablesToDomain : undefined}
-                savedView={savedView}
-                temporaryViewKind={historyPreview ? "historical" : undefined}
-                temporaryViewLabel={historyPreview ? t("navigation.historicalSnapshot") : undefined}
-                onApplyView={!historyPreview ? applyView : undefined}
-                onSaveView={!historyPreview ? saveModelView : undefined}
-                onDeleteView={!historyPreview ? deleteModelView : undefined}
-                onSaveLayout={saveCanvasLayout}
-                layoutLoaded={semanticsSnapshot === snapshot}
-                canvasSettings={settings.app.canvas}
-                layoutWorkerTimeoutMs={settings.app.advanced.layoutWorkerTimeoutMs}
-                highContrastRelations={settings.app.appearance.highContrastRelations}
-                colorBlindPalette={settings.app.appearance.colorBlindPalette}
-                renderDegradeThreshold={settings.app.advanced.renderDegradeThreshold}
-                onOpenQuery={querySupported ? openTableInQuery : undefined}
-                onOpenSqlQuery={querySupported ? openSqlInQuery : undefined}
-                onAskAgent={desktopShortcuts ? (keys) => askAgentAboutTables(keys, "model") : undefined}
-                onValidateLogicalRelationship={runtime.data?.kind === "desktop" ? (input) => platform.validateLogicalRelationship(input) : undefined}
-                onCreateLogicalRelationship={runtime.data?.kind === "desktop" ? createLogicalRelationship : undefined}
-                onUpdateLogicalRelationship={runtime.data?.kind === "desktop" ? updateLogicalRelationship : undefined}
-                onDeleteLogicalRelationship={runtime.data?.kind === "desktop" ? deleteLogicalRelationship : undefined}
-                onIgnoreRelationshipInference={runtime.data?.kind === "desktop" ? ignoreRelationshipInference : undefined}
-                onRestoreRelationshipInference={runtime.data?.kind === "desktop" ? restoreRelationshipInference : undefined}
-                relationshipBatchApi={runtime.data?.kind === "desktop" ? relationshipBatchApi : undefined}
-                onClearSearch={() => setQuery("")}
-              />
-            )}</DeferredSearchQuery>
-            </LocalAdaptationEnabled.Provider>
-            </div>
-          ) : (
-            <>
-              <div className="canvas-grid" />
-              <div className="hero-card">
-                <p className="eyebrow">{t("navigation.eXPLORECHANGESHISTORY")}</p>
-                <h2>{hasSavedConnections ? t("navigation.selectADatabaseToExplore") : t("navigation.yourDatabaseModelKeptVisible")}</h2>
-                <p>
-                  {hasSavedConnections
-                    ? t("navigation.chooseASavedConnectionFromTheDatabasePicker")
-                    : t("navigation.connectADatabaseToGenerateAnERMap")}
-                </p>
-              </div>
-            </>
-          )}
-          {preflightMounted && !preflightOpen && snapshot && mode === "explore" ? <div className="preflight-resume ds-surface"><button onClick={() => setPreflightOpen(true)}>{t("preflight.resume")}</button></div> : null}
-          {documentVisible && snapshot && documentObject ? <ObjectDocument key={JSON.stringify([snapshot.id, documentObject.key])} snapshot={snapshot} object={documentObject} onClose={closeObjectDocument} onSelect={openObjectDocument} onSelectTable={locateTable} /> : null}
+            </WorkspaceVisibleContext.Provider>
+          ) : null}
           </div>
-          {snapshot && activeRelationshipSearch && runtime.data?.kind === "desktop" ? <LocalAdaptationEnabled.Provider value={liveAdaptation}><BusinessExplorer
-            key={JSON.stringify([snapshot.id, activeRelationshipSearch.table.key, activeRelationshipSearch.question])}
-            snapshot={snapshot} semantics={semantics} settings={settings} platform={platform} desktop
-            initialTable={activeRelationshipSearch.table} initialQuestion={activeRelationshipSearch.question}
-            initialPrivateAliases={activeRelationshipSearch.privateAliases}
-            sourceLabel={dataSources.find((source) => source.id === snapshot.sourceId)?.displayName}
-            onDraftQuery={querySupported && snapshot.database.databaseType !== "sqlite" ? draftFromContext : undefined}
-            onClose={() => {
-              setRelationshipSearch(undefined);
-              searchInputRef.current?.focus({ preventScroll: true });
-              setSearchOpen(false);
-            }}
-            onLocate={locateTable}
-            onExplain={(table) => { locateTable(table); setRightPanel((panel) => ({ ...panel, expanded: true })); setExplainRequest((value) => value + 1); }}
-            onOpenSettings={() => openSettings("ai")}
-          /></LocalAdaptationEnabled.Provider> : null}
+          {snapshot && !historyPreview && runtime.data?.kind === "desktop" ? (["explore", "database"] as const).map((workspace) => {
+            const search = relationshipSearches[workspace];
+            if (!search || search.snapshot !== snapshot) return null;
+            const visible = search.mode === mode;
+            return <WorkspaceVisibleContext.Provider key={workspace} value={visible}>
+              <LocalAdaptationEnabled.Provider value={liveAdaptation}>
+              <div className="workspace-mode-content" hidden={!visible}>
+                <BusinessExplorer
+                  key={JSON.stringify([snapshot.id, search.table.key, search.question])}
+                  snapshot={snapshot} semantics={semantics} settings={settings} platform={platform} desktop
+                  initialTable={search.table} initialQuestion={search.question}
+                  initialPrivateAliases={search.privateAliases}
+                  sourceLabel={dataSources.find((source) => source.id === snapshot.sourceId)?.displayName}
+                  onDraftQuery={querySupported && snapshot.database.databaseType !== "sqlite" ? draftFromContext : undefined}
+                  onClose={() => {
+                    clearRelationshipSearch(workspace);
+                    searchInputRef.current?.focus({ preventScroll: true });
+                    closeSchemaSearch();
+                  }}
+                  onLocate={(table) => { clearRelationshipSearch(workspace); locateTable(table); }}
+                  onExplain={(table) => { clearRelationshipSearch(workspace); locateTable(table); setRightPanel((panel) => ({ ...panel, expanded: true })); setExplainRequest((value) => value + 1); }}
+                  onOpenSettings={() => openSettings("ai")}
+                />
+              </div>
+              </LocalAdaptationEnabled.Provider>
+            </WorkspaceVisibleContext.Provider>;
+          }) : null}
         </section>
 
         {(modelInspectorVisible || mode === "database") && <SidebarRail
@@ -3697,19 +3763,19 @@ export function App() {
           onToggle={toggleRightInspector}
         />}
 
-        <aside className="inspector" id={mode === "database" ? databaseIdentifiersId : undefined}
-          aria-label={t(mode === "database" ? "databaseWorkbench.identifiers.title" : "business.inspector")} hidden={!inspectorExpanded}>
-          {mode === "database" && inspectorExpanded && <DatabaseIdentifiers
+        <aside className="inspector" id={databaseIdentifiersId} aria-label={t("databaseWorkbench.identifiers.title")}
+          hidden={!databaseVisible || !databaseIdentifiersPanel.expanded}>
+          {databaseIdentifiersPanel.expanded && <DatabaseIdentifiers
             key={snapshot?.sourceId}
             snapshot={snapshot}
-            canDrag={inSqlEditor && querySupported && !historyPreview}
+            canDrag={activeDatabaseTab?.kind === "sql" && querySupported && !historyPreview}
           />}
-          {/* changeSet is not gated on the view mode here: the canvas overlay is
-              a rendering mode, while the History segment owns time whatever the
-              main area happens to be showing. */}
-          {modelInspectorVisible && documentVisible && documentObject ? <ObjectDocumentProperties key={JSON.stringify(documentObject.key)} object={documentObject} /> : null}
-          <div className="inspector-page" ref={setPreflightDetailHost} hidden={!modelInspectorVisible || !preflightOpen} />
-          <div className="inspector-page" hidden={!modelInspectorVisible || documentVisible || preflightOpen}>
+        </aside>
+        <aside className="inspector" aria-label={t("business.inspector")} hidden={!modelInspectorVisible || !inspectorExpanded}>
+          {documentVisible && documentObject ? <ObjectDocumentProperties key={JSON.stringify(documentObject.key)} object={documentObject} /> : null}
+          <div className="inspector-page" ref={setPreflightDetailHost} hidden={!preflightOpen} />
+          <div className="inspector-page" hidden={showingModelOntology || documentVisible || preflightOpen}>
+          <WorkspaceVisibleContext.Provider value={modelInspectorVisible && inspectorExpanded && !documentVisible && !preflightOpen}>
           <LocalAdaptationEnabled.Provider value={liveAdaptation}>
           <InspectorPanel
             onOpenObject={openObjectDocument}
@@ -3732,9 +3798,9 @@ export function App() {
             onRefreshSemantics={refreshSemantics}
             onApplyView={(view) => {
               setObjectDocument(undefined);
-              setRelationshipSearch(undefined);
+              clearRelationshipSearch("explore");
               setPreflightOpen(false);
-              setSearchOpen(false);
+              closeSchemaSearch();
               setMode("explore");
               applyView(view);
             }}
@@ -3747,6 +3813,7 @@ export function App() {
             onReviewChanges={() => { setReviewView("history"); setMode("changes"); setChangesView("list"); }}
           />
           </LocalAdaptationEnabled.Provider>
+          </WorkspaceVisibleContext.Provider>
           </div>
         </aside>
       </section>
@@ -3842,6 +3909,9 @@ export function App() {
             resizeRowPanel(DEFAULT_ROW_PANEL_WIDTH);
             setModelSubView("er");
             setMode("explore");
+            setPreflightOpen(false);
+            setPreflightMounted(false);
+            setRelationshipSearches({});
             setSnapshot(undefined);
             setChangeSet(undefined);
             setSelectedTable(undefined);

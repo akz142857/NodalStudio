@@ -1,4 +1,5 @@
 import {
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -12,6 +13,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
+import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
@@ -116,6 +118,7 @@ export function CodeTabBar({
   onSubmitGroupEditor,
 }: CodeTabBarProps) {
   const { t } = useI18n();
+  const visible = useContext(WorkspaceVisibleContext);
   const navRef = useRef<HTMLElement>(null);
   const pinnedRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -149,6 +152,9 @@ export function CodeTabBar({
     for (const cleanup of flipCleanupsRef.current) cleanup();
     flipCleanupsRef.current = [];
   }, []);
+  useEffect(() => {
+    if (!visible) cleanupDragRef.current?.();
+  }, [visible]);
 
   // FLIP animation: smoothly glide sibling tabs and the settled dropped tab into their new slots after drag confirmation.
   useLayoutEffect(() => {
@@ -278,7 +284,7 @@ export function CodeTabBar({
 
   // Dismiss popovers on outside pointer-down or Escape.
   useEffect(() => {
-    if (!overviewOpen && !groupEditor) return;
+    if (!visible || (!overviewOpen && !groupEditor)) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (overviewOpen && overviewWrapRef.current && target && !overviewWrapRef.current.contains(target)) {
@@ -304,7 +310,7 @@ export function CodeTabBar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [overviewOpen, groupEditor, onCloseGroupEditor]);
+  }, [overviewOpen, groupEditor, onCloseGroupEditor, visible]);
 
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
     const node = scrollRef.current;
@@ -844,7 +850,7 @@ export function CodeTabBar({
         ) : null}
       </nav>
 
-      {dragState && typeof document !== "undefined" ? createPortal(
+      {visible && dragState && typeof document !== "undefined" ? createPortal(
         <div
           className="code-review-tab-drag-ghost ds-surface"
           style={{

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useMemo, useState } from "react";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
+import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
 import type {
   CaptureSnapshotResult,
@@ -154,7 +155,11 @@ export function DatabaseWorkbench({
 
   const tabs = stack?.tabs ?? EMPTY_TABS;
   const activeTab = stack?.activeTabId ? tabs.find((tab) => tab.id === stack.activeTabId) : undefined;
-  const activeSqlTabId = visible && activeTab?.kind === "sql" ? activeTab.id : undefined;
+  const [openedSourceId, setOpenedSourceId] = useState<string>();
+  if (visible && openedSourceId !== sourceId) setOpenedSourceId(sourceId);
+  const retainActiveTab = visible || (Boolean(sourceId) && openedSourceId === sourceId);
+  const retainedActiveTabId = retainActiveTab ? activeTab?.id : undefined;
+  const activeSqlTabId = retainedActiveTabId && activeTab?.kind === "sql" ? activeTab.id : undefined;
   const [sqlTabVisits, setSqlTabVisits] = useState(() => ({
     tabs,
     activeSqlTabId,
@@ -183,7 +188,7 @@ export function DatabaseWorkbench({
     newProcedure: t("routineDesigner.newProcedureTab"),
   }), [t]);
 
-  const activePendingClose = visible && pendingClose && pendingClose.sourceId === sourceId ? pendingClose : undefined;
+  const activePendingClose = pendingClose && pendingClose.sourceId === sourceId ? pendingClose : undefined;
 
   const requestCloseTab = useCallback((tabId: string) => {
     if (!sourceId) return;
@@ -326,29 +331,25 @@ export function DatabaseWorkbench({
     };
   }, [activeProfile, connectionEnvironment, readOnlyLock, snapshot]);
 
-  // Keep visible active and dirty SQLite table editors mounted so uncommitted row changes survive tab/mode switches
-  // without firing live table reads while Database mode is hidden.
+  // Keep the active tab across mode switches and dirty editors across tab switches.
   const retainedSqliteTabs = useMemo(() => {
     if (!sourceId || !snapshot || !liveSqlite || !sqliteBinding) return [];
     return tabs
-      .filter((tab): tab is DatabaseTableTab => tab.kind === "table" && ((visible && tab.id === activeTab?.id) || Boolean(tab.dirty)))
+      .filter((tab): tab is DatabaseTableTab => tab.kind === "table" && (tab.id === retainedActiveTabId || Boolean(tab.dirty)))
       .map((tab) => ({ tab, table: findTable(snapshot, tab.schema, tab.name) }))
       .filter((entry): entry is { tab: DatabaseTableTab; table: TableDefinition } => isEditableSqliteTable(entry.table, liveSqlite, sqliteBinding));
-  }, [activeTab?.id, liveSqlite, snapshot, sourceId, sqliteBinding, tabs, visible]);
+  }, [retainedActiveTabId, liveSqlite, snapshot, sourceId, sqliteBinding, tabs]);
 
-  // Keep visible active and dirty network table editors mounted so uncommitted row edits survive tab/mode switches.
   const retainedNetworkTabs = useMemo(() => {
     if (!sourceId || !snapshot || !isDesktop || !querySupported || historyPreview || snapshot.database.databaseType === "sqlite") {
       return [];
     }
     return tabs
-      .filter((tab): tab is DatabaseTableTab => tab.kind === "table" && ((visible && tab.id === activeTab?.id) || Boolean(tab.dirty)))
+      .filter((tab): tab is DatabaseTableTab => tab.kind === "table" && (tab.id === retainedActiveTabId || Boolean(tab.dirty)))
       .map((tab) => ({ tab, table: findTable(snapshot, tab.schema, tab.name) }))
       .filter((entry): entry is { tab: DatabaseTableTab; table: TableDefinition } => Boolean(entry.table));
-  }, [activeTab?.id, historyPreview, isDesktop, querySupported, snapshot, sourceId, tabs, visible]);
+  }, [retainedActiveTabId, historyPreview, isDesktop, querySupported, snapshot, sourceId, tabs]);
 
-  // Keep visible active and dirty MySQL Event designer tabs mounted (keyed by stable tab.id)
-  // so unsaved event edits survive tab/mode switches and create->edit preserves post-create feedback.
   const retainedEventTabs = useMemo<Array<{
     tab: DatabaseObjectTab;
     mode: "create" | "edit";
@@ -363,7 +364,7 @@ export function DatabaseWorkbench({
       event?: ProgramDefinition;
     }> = [];
     for (const tab of tabs) {
-      if (tab.kind !== "object" || !((visible && tab.id === activeTab?.id) || Boolean(tab.dirty))) continue;
+      if (tab.kind !== "object" || !(tab.id === retainedActiveTabId || Boolean(tab.dirty))) continue;
       if (tab.createEvent) {
         entries.push({ tab, mode: "create", schema: tab.key.schema });
         continue;
@@ -384,9 +385,8 @@ export function DatabaseWorkbench({
       }
     }
     return entries;
-  }, [activeTab?.id, pendingCreatedEvents, snapshot, sourceId, tabs, visible]);
+  }, [retainedActiveTabId, pendingCreatedEvents, snapshot, sourceId, tabs]);
 
-  // Keep visible active and dirty View designer tabs mounted so unsaved view edits survive tab/mode switches.
   const retainedViewTabs = useMemo<Array<{
     tab: DatabaseObjectTab;
     mode: "create" | "edit";
@@ -403,7 +403,7 @@ export function DatabaseWorkbench({
       defaultMaterialized?: boolean;
     }> = [];
     for (const tab of tabs) {
-      if (tab.kind !== "object" || !((visible && tab.id === activeTab?.id) || Boolean(tab.dirty))) continue;
+      if (tab.kind !== "object" || !(tab.id === retainedActiveTabId || Boolean(tab.dirty))) continue;
       if (tab.createView) {
         entries.push({
           tab,
@@ -431,9 +431,8 @@ export function DatabaseWorkbench({
       }
     }
     return entries;
-  }, [activeTab?.id, historyPreview, isDesktop, pendingCreatedViews, querySupported, snapshot, sourceId, tabs, visible]);
+  }, [retainedActiveTabId, historyPreview, isDesktop, pendingCreatedViews, querySupported, snapshot, sourceId, tabs]);
 
-  // Keep visible active and dirty Routine (Function / Procedure) designer tabs mounted.
   const retainedRoutineTabs = useMemo<Array<{
     tab: DatabaseObjectTab;
     mode: "create" | "edit";
@@ -450,7 +449,7 @@ export function DatabaseWorkbench({
       program?: ProgramDefinition;
     }> = [];
     for (const tab of tabs) {
-      if (tab.kind !== "object" || !((visible && tab.id === activeTab?.id) || Boolean(tab.dirty))) continue;
+      if (tab.kind !== "object" || !(tab.id === retainedActiveTabId || Boolean(tab.dirty))) continue;
       if (tab.createRoutine) {
         entries.push({ tab, mode: "create", routineKind: tab.createRoutine, schema: tab.key.schema });
         continue;
@@ -484,7 +483,7 @@ export function DatabaseWorkbench({
       }
     }
     return entries;
-  }, [activeTab?.id, pendingCreatedRoutines, snapshot, sourceId, tabs, visible]);
+  }, [retainedActiveTabId, pendingCreatedRoutines, snapshot, sourceId, tabs]);
 
   const activeHandledBySqlite = Boolean(
     activeTab?.kind === "table"
@@ -512,7 +511,7 @@ export function DatabaseWorkbench({
   );
 
   function renderActiveTabBody() {
-    if (!visible) return null;
+    if (!retainActiveTab) return null;
     if (!snapshot || !sourceId) {
       return (
         <EmptyState
@@ -758,12 +757,13 @@ export function DatabaseWorkbench({
   }
 
   return (
+    <WorkspaceVisibleContext.Provider value={visible}>
     <section
       className="database-workbench"
       aria-label={t("navigation.database")}
       hidden={!visible}
     >
-      {visible && snapshot && sourceId ? (
+      {retainActiveTab && snapshot && sourceId ? (
         <DatabaseTabBar
           tabs={tabs}
           activeTabId={activeTab?.id}
@@ -802,7 +802,7 @@ export function DatabaseWorkbench({
                 platform={platform}
                 target={{ sourceId: snapshot!.sourceId, table: table.key.name }}
                 binding={sqliteBinding!}
-                activeTable={isTabActive}
+                activeTable={tab.id === retainedActiveTabId}
                 pageVisible={isTabActive}
                 environment={connectionEnvironment}
                 readOnlyLock={readOnlyLock}
@@ -1067,5 +1067,6 @@ export function DatabaseWorkbench({
         </ModalSurface>
       ) : null}
     </section>
+    </WorkspaceVisibleContext.Provider>
   );
 }

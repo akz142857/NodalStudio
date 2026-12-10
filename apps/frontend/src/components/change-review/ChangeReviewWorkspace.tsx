@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
+import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
 import type { DatabaseSnapshot, NodalStudioPlatform, ObjectKey, SchemaChangeSet } from "../../platform";
 import type { ChangeReviewEvent, ChangeReviewItem, ChangeReviewRequest, ChangeReviewWorkspace as Workspace } from "../../platform/change-review-types";
@@ -18,6 +19,7 @@ export function ChangeReviewWorkspace(props: Props) {
 }
 function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRefresh, snapshot, initialView, initialItemKey, onOpenOntology, onOntologyClosed }: Props) {
   const { locale, formatDate, t } = useI18n();
+  const workspaceVisible = useContext(WorkspaceVisibleContext);
   const { activeTask, attachModelEvidence } = useActiveTask();
   const [evidenceNotice, setEvidenceNotice] = useState<string | null>(null);
   const evidenceTimerRef = useRef<number | undefined>(undefined);
@@ -51,8 +53,17 @@ function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRe
     finally { if (mounted.current && epoch === requestEpoch.current) setLoading(false); }
   }, [platform, sourceId, tab, query, itemKey, cursor, pageKey]);
   useEffect(() => { mounted.current = true; queueMicrotask(() => { if (mounted.current) void reload(); }); return () => { mounted.current = false; }; }, [reload, revision]);
-  useEffect(() => { const timer = window.setInterval(() => { if (!working.current && !document.hidden) void reload(); }, 10000); return () => clearInterval(timer); }, [reload]);
-  useEffect(() => { if (preview && !dialog.current?.open) dialog.current?.showModal(); }, [preview]);
+  useEffect(() => {
+    if (!workspaceVisible) return;
+    const timer = window.setInterval(() => { if (!document.hidden) void reload(); }, 10000);
+    return () => clearInterval(timer);
+  }, [reload, workspaceVisible]);
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!workspaceVisible || !preview || !element) return;
+    if (!element.open) element.showModal();
+    return () => element.close();
+  }, [preview, workspaceVisible]);
   const labels: Record<string, string> = {
     restore: tr("Restore archived statement", "恢复归档说明"), seenBatch: tr("Mark selected structure reviewed", "批量标为已查看"),
     confirm: tr("Confirm this description", "确认这条说明"), archive: tr("Archive statement", "归档本条理解"), defer: tr("Defer", "暂缓处理"),

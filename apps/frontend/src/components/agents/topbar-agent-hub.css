@@ -10,6 +10,7 @@
 .topbar-agent-hub-trigger {
   --hub-pill-bg: var(--toolbar-material-fill, var(--ds-surface));
   --hub-cutout-bg: var(--ds-surface);
+  --hub-avatar-size: calc(var(--ds-toolbar-height) - 12px / var(--ui-scale, 1));
 
   display: inline-flex;
   align-items: center;
@@ -40,6 +41,13 @@
 
 .topbar-agent-hub-trigger[data-has-status="true"] {
   padding-inline: calc(5px / var(--ui-scale, 1)) calc(10px / var(--ui-scale, 1));
+}
+
+.topbar-agent-hub-trigger[data-has-status="false"]:has(.topbar-agent-avatar-slot:only-child) {
+  --hub-avatar-size: calc(var(--ds-toolbar-height) - 4px);
+
+  width: var(--ds-toolbar-height);
+  padding-inline: 0;
 }
 
 .topbar-agent-hub-trigger:hover {
@@ -110,7 +118,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 26%;
+  border-radius: 50%;
   box-shadow:
     0 0 0 1.5px var(--hub-cutout-bg),
     1.5px 0.5px 3px color-mix(in srgb, var(--ds-text) 14%, transparent);
@@ -118,6 +126,10 @@
     margin 220ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow var(--ds-motion-fast) ease;
+}
+
+.topbar-agent-avatar-slot:only-child {
+  box-shadow: none;
 }
 
 .topbar-agent-avatar-slot:nth-child(1) {
@@ -137,16 +149,22 @@
 }
 
 .topbar-agent-avatar-slot .agent-avatar {
-  width: calc(var(--ds-toolbar-height) - 12px / var(--ui-scale, 1));
-  height: calc(var(--ds-toolbar-height) - 12px / var(--ui-scale, 1));
+  width: var(--hub-avatar-size);
+  height: var(--hub-avatar-size);
 }
 
 .topbar-agent-avatar-slot .agent-avatar-frame {
+  border-radius: 50%;
   box-shadow: none;
 }
 
 .topbar-agent-avatar-slot .agent-avatar-badge {
   box-shadow: 0 0 0 1.5px var(--hub-cutout-bg);
+}
+
+.topbar-agent-avatar-slot:only-child .agent-avatar-badge {
+  right: 0;
+  bottom: 0;
 }
 
 .topbar-agent-avatar-slot + .topbar-agent-avatar-slot {
@@ -161,7 +179,7 @@
   margin-inline-start: -5px;
 }
 
-.topbar-agent-hub-trigger:hover .topbar-agent-avatar-slot {
+.topbar-agent-hub-trigger:hover .topbar-agent-avatar-slot:not(:only-child) {
   transform: translateY(-0.5px);
 }
 

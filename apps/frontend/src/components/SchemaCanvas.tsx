@@ -22,7 +22,8 @@ import {
   type NodeChange,
   type NodeTypes,
 } from "@xyflow/react";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { WorkspaceVisibleContext } from "../design-system/workspace-visibility";
 import type {
   DatabaseSnapshot,
   AppSettings,
@@ -183,7 +184,7 @@ function SchemaCanvasInner({
   readOnlyPreview = false,
   temporaryViewLabel,
   temporaryViewKind,
-  interactionPaused = false,
+  interactionPaused: pausedByOverlay = false,
   snapshot,
   query,
   changeSet,
@@ -223,6 +224,8 @@ function SchemaCanvasInner({
   onAskAgent,
 }: SchemaCanvasProps) {
   const { t: bt, locale } = useI18n();
+  const workspaceVisible = useContext(WorkspaceVisibleContext);
+  const interactionPaused = pausedByOverlay || !workspaceVisible;
   const eventBt = useEventTranslator(bt);
   const canvasId = useId();
   const crowsFootIdPrefix = `nodal-cf-${canvasId.replace(/[^A-Za-z0-9_-]/g, "")}`;
@@ -243,9 +246,9 @@ function SchemaCanvasInner({
   if (locateKey && previousLocate !== locateKey) { setPreviousLocate(locateKey); setFocusNodeId(undefined); }
   const [boxSelectMode, setBoxSelectMode] = useState(false);
   const [canvasLocked, setCanvasLocked] = useState(false);
-  const spacePanMode = useKeyPress("Space");
+  const spacePanMode = useKeyPress(interactionPaused ? null : "Space") && !interactionPaused;
   const appleKeyboard = usesAppleKeyboard();
-  const controlPressed = useKeyPress(appleKeyboard ? null : "Control", { preventDefault: false });
+  const controlPressed = useKeyPress(appleKeyboard || interactionPaused ? null : "Control", { preventDefault: false }) && !interactionPaused;
   const theme = useResolvedTheme();
   const { fitView, getNodes, getViewport, setViewport, zoomIn, zoomOut } = useReactFlow<TableNodeType, FieldEdge>();
   const flowStore = useStoreApi<TableNodeType, FieldEdge>();
@@ -342,7 +345,7 @@ function SchemaCanvasInner({
   }, [nodes]);
   const layoutReady = readyGraph === graph;
   useEffect(() => {
-    if (!locateRequest || locateRequest.sourceId !== snapshot.sourceId || locateRequest.snapshotId !== snapshot.id) return;
+    if (interactionPaused || !locateRequest || locateRequest.sourceId !== snapshot.sourceId || locateRequest.snapshotId !== snapshot.id) return;
     const key = JSON.stringify(locateRequest);
     if (handledLocate.current === key) return;
     // A sidebar jump leaves an isolated relationship view before waiting for
@@ -359,7 +362,7 @@ function SchemaCanvasInner({
       onLocateComplete?.(locateRequest);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [locateRequest, snapshot.sourceId, snapshot.id, focusNodeId, navigationReady, layoutReady, nodesInitialized, query, savedView, getNodes, setNodes, fitView, onLocateComplete]);
+  }, [interactionPaused, locateRequest, snapshot.sourceId, snapshot.id, focusNodeId, navigationReady, layoutReady, nodesInitialized, query, savedView, getNodes, setNodes, fitView, onLocateComplete]);
   const [edges, setEdges, onEdgesChange] = useEdgesState(graph.edges);
   const pendingGeometryCommit = useRef(false);
   const draggingRef = useRef(false);
@@ -1008,7 +1011,7 @@ function SchemaCanvasInner({
         {controls?.createAction && <div className="workspace-selection-tools">{controls.createAction}</div>}
       </>} />
     {controls?.notice}
-    {controls?.selectionCreateAction && !geometryGestureActive && !exportRendering && !interactionPaused ?
+    {controls?.selectionCreateAction && !geometryGestureActive && !exportRendering && !pausedByOverlay ?
       <SelectionSaveToolbar nodeIds={selectedNodes.map((node) => node.id)}>{controls.selectionCreateAction}</SelectionSaveToolbar> : null}
     {layoutActions("status")}
   </>;
@@ -1094,8 +1097,8 @@ function SchemaCanvasInner({
         nodesDraggable={!spacePanMode && !canvasInteraction.layoutEditingDisabled}
         nodesConnectable={!canvasLocked}
         elementsSelectable={!canvasLocked && !spacePanMode && !activeRelationshipSource && !relationshipRebindSourceSelection}
-        selectionKeyCode="Shift"
-        multiSelectionKeyCode={multiSelectionKeys}
+        selectionKeyCode={interactionPaused ? null : "Shift"}
+        multiSelectionKeyCode={interactionPaused ? null : multiSelectionKeys}
         selectionMode={SelectionMode.Partial}
         selectionOnDrag={boxSelecting}
         deleteKeyCode={null}
@@ -1104,7 +1107,7 @@ function SchemaCanvasInner({
         nodeClickDistance={6}
         paneClickDistance={6}
         panOnDrag={boxSelectMode && !canvasLocked ? [1, 2] : true}
-        panActivationKeyCode="Space"
+        panActivationKeyCode={interactionPaused ? null : "Space"}
         panOnScroll
         panOnScrollMode={PanOnScrollMode.Free}
         panOnScrollSpeed={1}

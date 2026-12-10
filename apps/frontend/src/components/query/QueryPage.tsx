@@ -1,4 +1,5 @@
 import { useContext } from "react";
+import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import type { CodeQueryHandoff } from "../../platform/code-view";
 import { ProjectSqlSave } from "../code-view/ProjectSqlSave";
@@ -135,6 +136,8 @@ interface QueryPageProps {
 }
 
 export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onConsumeOpenRequest, settings, semantics, selectedTable, draftSeed, connectionName, connectionRevision, onOpenAiSettings, onLocateTable, onLocateColumn, onCreateRelationship, ontology, ontologyPanel, ontologyActive = false, onOntologyActiveChange, ddlTarget, connectionEnvironment, connectionReadOnlyLock = false, globalReadOnlyStatus, onSchemaDdlCommitted, savedQueries, onSaveQuery, onOpenProjectFile, onSendToAgent, sessionKeyOverride, workbenchTabMode, active = true, onActivityChange, onDirtyChange, onSavedQueryChange, onOpenAiCanvas, onOpenSqlFromCanvas }: QueryPageProps) {
+  const workspaceVisible = useContext(WorkspaceVisibleContext);
+  const interactive = active && workspaceVisible;
   const { t: bt } = useI18n();
   const globalReadOnlyLocked = Boolean(globalReadOnlyStatus?.enabled);
   const readOnlyLock = connectionReadOnlyLock || globalReadOnlyLocked;
@@ -332,8 +335,8 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }
   useLayoutEffect(() => { stageQuerySession(sessionKey, session); }, [sessionKey, session]);
   useLayoutEffect(() => {
-    if (!active) flushQueryDraft(sessionKey);
-  }, [active, sessionKey]);
+    if (!interactive) flushQueryDraft(sessionKey);
+  }, [interactive, sessionKey]);
   useEffect(() => {
     const flush = () => flushQueryDraft(sessionKey);
     window.addEventListener("pagehide", flush);
@@ -341,18 +344,18 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }, [sessionKey]);
   useLayoutEffect(() => () => flushQueryDraft(sessionKey), [sessionKey]);
   useLayoutEffect(() => {
-    if (!active || !restoreEditorFocus.current || document.activeElement !== document.body) return;
+    if (!interactive || !restoreEditorFocus.current || document.activeElement !== document.body) return;
     const frame = requestAnimationFrame(() => {
       if (document.activeElement === document.body) editorRef.current?.focus();
     });
     return () => cancelAnimationFrame(frame);
-  }, [active]);
+  }, [interactive]);
   const activity = applyingDdl || runType === "writing" ? "writing" : cancelling ? "cancelling" : executing ? "running" : session.outcome;
   const notifyActivity = useEffectEvent(() => onActivityChange?.(activity));
   useEffect(() => { notifyActivity(); }, [activity]);
   useEffect(() => {
-    if (!active) stopResizeRef.current?.();
-  }, [active]);
+    if (!interactive) stopResizeRef.current?.();
+  }, [interactive]);
   const matchingSavedQuery = savedQuery ? savedQueries?.find((query) => query.id === savedQuery.id) : undefined;
   const isDirty = savedQuery
     ? (matchingSavedQuery ? session.draft !== matchingSavedQuery.sql : Boolean(session.draft.trim()))
@@ -386,10 +389,10 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     if (executing) startedAt.current = performance.now();
   }, [executing]);
   useEffect(() => {
-    if (!executing || !active) return;
+    if (!executing || !interactive) return;
     const timer = window.setInterval(() => setElapsedMs(performance.now() - startedAt.current), 100);
     return () => window.clearInterval(timer);
-  }, [active, executing]);
+  }, [interactive, executing]);
   const detachedExecutionMessage = useEffectEvent((write: boolean) =>
     bt(write ? "queryExecution.writeDetached" : "queryExecution.executionDetached"));
   useLayoutEffect(() => () => {
@@ -416,7 +419,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     report: SqlClassificationReport,
     options: WriteSqlConfirmOptions,
   ) {
-    if (!active || !activeWriteConfirm || !snapshot || !desktopReady || executing || activeQuery.current || ddlInFlight.current) return;
+    if (!interactive || !activeWriteConfirm || !snapshot || !desktopReady || executing || activeQuery.current || ddlInFlight.current) return;
     if (writeBlockReason) {
       setPendingWriteConfirm(undefined);
       setSession((current) => ({ ...current, outcome: "failed", writeExecution: undefined, message: writeBlockReason, activeTab: "message", outputCollapsed: false }));
@@ -596,7 +599,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }
 
   async function run(sqlText: string, review = false, fromExplain = false) {
-    if (!active || !snapshot || !desktopReady || nonSqlTab || executing || activeQuery.current || ddlInFlight.current || editorBlocked) return;
+    if (!interactive || !snapshot || !desktopReady || nonSqlTab || executing || activeQuery.current || ddlInFlight.current || editorBlocked) return;
     if (!fromExplain) {
       setLastExplainedSql(undefined);
     }
@@ -730,7 +733,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }
 
   async function runCanvasSql(sqlText: string, turnId: string) {
-    if (!active || !snapshot || !desktopReady || executing || activeQuery.current || ddlInFlight.current || activeDdlPreview || pendingOpen || choice) return;
+    if (!interactive || !snapshot || !desktopReady || executing || activeQuery.current || ddlInFlight.current || activeDdlPreview || pendingOpen || choice) return;
     const plan = planSqlExecution(sqlText, dialect);
     if (plan.kind !== "query") {
       const message = plan.kind === "multiple" ? bt("queryExecution.multipleStatements")
@@ -810,7 +813,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }
 
   async function applyDdl(request: SchemaDdlInput) {
-    if (!active || request !== activeDdlPreview || activeQuery.current || ddlInFlight.current) return;
+    if (!interactive || request !== activeDdlPreview || activeQuery.current || ddlInFlight.current) return;
     const revision = sourceRevision.current;
     const requestKey = schemaDdlTargetKey(request);
     const isCurrent = () => sourceRevision.current === revision && currentDdlTargetKey.current === requestKey;
@@ -924,7 +927,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   }
   const handleSaveShortcut = useEffectEvent((event: KeyboardEvent) => {
     const modifier = appleKeyboard ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-    if (!active || !modifier || event.key.toLowerCase() !== "s" || event.shiftKey || event.altKey || isKeyboardComposing(event) || event.defaultPrevented) return;
+    if (!interactive || !modifier || event.key.toLowerCase() !== "s" || event.shiftKey || event.altKey || isKeyboardComposing(event) || event.defaultPrevented) return;
     if (!pageRef.current || pageRef.current.closest("[inert], [hidden], [aria-hidden='true']")
       || document.querySelector("dialog[open], [aria-modal='true']")) return;
     event.preventDefault();
@@ -1097,7 +1100,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
   return <section ref={pageRef} className="query-page" aria-label={bt("business.queryWorkspace")} data-focus-output={focusOutput || undefined} style={{ "--query-output-height": outputHeight } as CSSProperties}
     onFocusCapture={(event) => { restoreEditorFocus.current = event.target instanceof Element && Boolean(event.target.closest(".cm-editor")); }}
     onKeyDownCapture={(event) => {
-    if (!active || event.defaultPrevented || (event.target instanceof Element && event.target.closest("dialog, [aria-modal='true']"))) return;
+    if (!interactive || event.defaultPrevented || (event.target instanceof Element && event.target.closest("dialog, [aria-modal='true']"))) return;
     const modifier = workbenchTabMode ? (appleKeyboard ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) : event.metaKey !== event.ctrlKey;
     if (!modifier || event.altKey || isKeyboardComposing(event.nativeEvent, event.target)) return;
     const key = event.key.toLowerCase();
@@ -1334,7 +1337,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       </div> : null}
     </section>
 
-    {active && activeDdlPreview && <SchemaDdlDialog request={activeDdlPreview} environment={connectionEnvironment} onCancel={() => setDdlPreview(undefined)} onConfirm={() => void applyDdl(activeDdlPreview)} />}
+    {interactive && activeDdlPreview && <SchemaDdlDialog request={activeDdlPreview} environment={connectionEnvironment} onCancel={() => setDdlPreview(undefined)} onConfirm={() => void applyDdl(activeDdlPreview)} />}
     {active && activeWriteConfirm ? (
       <WriteSqlConfirmDialog
         report={activeWriteConfirm.report}

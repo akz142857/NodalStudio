@@ -190,9 +190,9 @@ function transport() {
 
 const client = () => new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
 
-function workspace(codeReview: CodeReviewPlatform, queryClient: QueryClient, onOpen = vi.fn(), offlineMode = false) {
+function workspace(codeReview: CodeReviewPlatform, queryClient: QueryClient, onOpen = vi.fn(), offlineMode = false, visible = true) {
   return <QueryClientProvider client={queryClient}>
-    <AgentsWorkspace nativeSessionsEnabled codeReview={codeReview} offlineMode={offlineMode}
+    <AgentsWorkspace nativeSessionsEnabled codeReview={codeReview} offlineMode={offlineMode} visible={visible}
       managedWorktrees={[]} onOpenWorktreeChanges={onOpen} />
   </QueryClientProvider>;
 }
@@ -250,7 +250,7 @@ describe("project-native Codex conversations", () => {
     });
   });
 
-  it("keeps a Codex native approval, progress and replay linked to the same submitted turn", async () => {
+  it("keeps a Codex native approval, progress and replay linked through a workspace switch", async () => {
     discoverable = [];
     turns = [];
     const prompt = "Update the disposable fixture";
@@ -278,7 +278,8 @@ describe("project-native Codex conversations", () => {
     }));
     const query = client();
     const code = project(tree);
-    const view = render(workspace(code, query));
+    const openWorktree = vi.fn();
+    const view = render(workspace(code, query, openWorktree));
     const roster = await screen.findByRole("list", { name: "Project Agent Roster" });
     fireEvent.click(await within(roster).findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
     fireEvent.click(await within(roster).findByRole("button", { name: "New conversation" }));
@@ -298,11 +299,21 @@ describe("project-native Codex conversations", () => {
     expect(screen.getByText("Checking the fixture scope.")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(respondCodexNativeApproval).toHaveBeenCalledWith(wire.requestId, approval.id, true);
+    const composer = screen.getByPlaceholderText(/Message Codex/);
+    const conversation = screen.getByRole("tab", { selected: true, name: prompt });
+    fireEvent.change(composer, { target: { value: "Follow-up draft" } });
+    view.rerender(workspace(code, query, openWorktree, false, false));
+    expect(composer).not.toBeVisible();
     await act(() => {
       emitCodex?.({ requestId: wire.requestId, kind: "approval", approval: { ...approval, status: "approved" } });
       finish?.();
       return Promise.resolve();
     });
+    view.rerender(workspace(code, query, openWorktree));
+    expect(screen.getByRole("tab", { selected: true, name: prompt })).toBe(conversation);
+    expect(screen.getByPlaceholderText(/Message Codex/)).toBe(composer);
+    expect(composer).toHaveValue("Follow-up draft");
+    expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("Fixture updated.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
     expect(screen.getByText("Allowed · Run this command")).toBeVisible();

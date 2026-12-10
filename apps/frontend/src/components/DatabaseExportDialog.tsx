@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../design-system/Button";
+import { WorkspaceVisibleContext } from "../design-system/workspace-visibility";
 import { useI18n } from "../i18n";
 import type { DatabaseSnapshot, NodalStudioPlatform, TableDefinition } from "../platform";
 import type { DatabaseExport, DatabaseExportProgress, DatabaseExportReceipt, DumpMode, TableExportFormat } from "../platform/database-export";
@@ -43,6 +44,7 @@ export function DatabaseExportDialog({ platform, snapshot, target, onClose }: {
   onClose: () => void;
 }) {
   const { t, locale, formatNumber } = useI18n();
+  const workspaceVisible = useContext(WorkspaceVisibleContext);
   const dialog = useRef<HTMLDialogElement>(null);
   const title = useId();
   const active = useRef<string | undefined>(undefined);
@@ -56,15 +58,16 @@ export function DatabaseExportDialog({ platform, snapshot, target, onClose }: {
   const objectName = target.kind === "tableData" ? `${target.table.key.schema}.${target.table.key.name}` : target.schema;
   const scope = `${snapshot.database.name} / ${objectName}`;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!workspaceVisible) return;
     const element = dialog.current;
     const previous = document.activeElement;
     element?.showModal();
     return () => {
       element?.close();
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+      if (previous instanceof HTMLElement && previous.isConnected && !previous.closest("[hidden], [inert]")) previous.focus();
     };
-  }, []);
+  }, [workspaceVisible]);
   useEffect(() => () => {
     if (active.current) {
       void platform.cancelDatabaseExport(active.current).catch(() => {});

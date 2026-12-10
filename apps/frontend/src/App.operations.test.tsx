@@ -122,6 +122,16 @@ describe("App snapshot operation feedback", () => {
     expect(screen.getByRole("button", { name: "Current review" })).toHaveAttribute("aria-pressed", "true");
     await waitFor(() => expect(loadQueue).toHaveBeenCalledWith(updated.sourceId, expect.objectContaining({ view: "structure" })));
     expect(screen.queryByRole("button", { name: "View changes" })).not.toBeInTheDocument();
+    const filter = await screen.findByRole("textbox", { name: "Find an item" });
+    fireEvent.change(filter, { target: { value: "orders" } });
+    const navigation = within(screen.getByRole("group", { name: "View mode" }));
+    fireEvent.click(navigation.getByRole("button", { name: "Database" }));
+    expect(filter).not.toBeVisible();
+    fireEvent.click(navigation.getByRole("button", { name: "Model" }));
+    expect(screen.getByRole("button", { name: "Current review" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: /^All structure changes/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("textbox", { name: "Find an item" })).toBe(filter);
+    expect(filter).toHaveValue("orders");
     fireEvent.click(screen.getByRole("button", { name: "Load other source" }));
     expect(screen.getByRole("button", { name: "Review changes" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Review changes (3 pending)" })).not.toBeInTheDocument();
@@ -134,9 +144,27 @@ describe("App snapshot operation feedback", () => {
     const collapse = screen.queryByRole("button",{name:"Collapse right inspector"});
     if (collapse) fireEvent.click(collapse);
     fireEvent.click(screen.getByRole("button",{name:"Open schema history"}));
-    expect(document.querySelector(".inspector")).not.toHaveAttribute("hidden");
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeVisible();
     expect(await screen.findByRole("region",{name:"Schema history"})).toBeVisible();
     expect(screen.getByRole("region",{name:"Viewing snapshot details"})).toHaveTextContent(reportSnapshot.fingerprint);
+  });
+  it("keeps the active ontology definition draft when leaving Model", async () => {
+    vi.spyOn(getPlatform(), "listOntology").mockResolvedValue([]);
+    await mount();
+    const navigation = within(screen.getByRole("group", { name: "View mode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ontology" }));
+    const add = await screen.findByRole("button", { name: "New Definition" });
+    await waitFor(() => expect(add).toBeEnabled());
+    fireEvent.click(add);
+    const draft = screen.getByLabelText("Definition Name");
+    fireEvent.change(draft, { target: { value: "Unfinished order definition" } });
+    fireEvent.click(navigation.getByRole("button", { name: "Agents" }));
+    expect(draft).toBeInTheDocument();
+    expect(draft).not.toBeVisible();
+    fireEvent.click(navigation.getByRole("button", { name: "Model" }));
+    expect(screen.getByRole("button", { name: "Ontology" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("textbox", { name: "Definition Name" })).toBe(draft);
+    expect(draft).toHaveValue("Unfinished order definition");
   });
   it("keeps normal refreshes quiet, reports errors, blocks duplicates and retries with the current source", async () => {
     const platform = await mount(); let reject!: (reason: Error) => void;

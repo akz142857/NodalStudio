@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
 import { undoDepth } from "@codemirror/commands";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import { defaultEffectiveSettings, getPlatform, type DatabaseSnapshot, type QueryExecutionResult, type SemanticBundle } from "../../platform";
@@ -215,6 +215,34 @@ describe("DatabaseWorkbench", () => {
     expect(editor.state.selection.main.head).toBe(6);
     expect(undoDepth(editor.state)).toBe(historyDepth);
     expect(await screen.findByRole("cell", { name: "2" })).toBeVisible();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("retains the active table preview and completes its read while Database is hidden", async () => {
+    const platform = getPlatform();
+    let complete!: () => void;
+    const execute = vi.spyOn(platform, "executeReadonlyQuery").mockImplementation(({ queryId }) => new Promise((resolve) => {
+      complete = () => resolve({ queryId, columns: [{ name: "id", databaseType: "int8" }], rows: [[{ kind: "number", value: 42 }]],
+        rowCount: 1, durationMs: 1, truncated: false, notices: [] });
+    }));
+    const cancel = vi.spyOn(platform, "cancelQuery").mockResolvedValue(true);
+    const { store, rerenderWith } = renderWorkbench();
+    act(() => { store.getState().openTableTab(snapshotWithView.sourceId, "public", "orders"); });
+    await waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+    const preview = screen.getByRole("region", { name: "Table data" });
+    const tabs = screen.getByRole("tablist", { name: "Open database tabs" });
+    rerenderWith({ visible: false });
+    expect(preview).toBeInTheDocument();
+    expect(preview).not.toBeVisible();
+    await act(() => {
+      complete();
+      return Promise.resolve();
+    });
+    rerenderWith({ visible: true });
+    expect(screen.getByRole("tablist", { name: "Open database tabs" })).toBe(tabs);
+    expect(screen.getByRole("region", { name: "Table data" })).toBe(preview);
+    expect(await within(preview).findByRole("cell", { name: "42" })).toBeVisible();
+    expect(execute).toHaveBeenCalledTimes(1);
     expect(cancel).not.toHaveBeenCalled();
   });
 

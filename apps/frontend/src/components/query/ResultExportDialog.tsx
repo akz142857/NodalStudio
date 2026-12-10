@@ -1,6 +1,7 @@
 import { Button } from "../../design-system/Button";
+import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useRef, useState } from "react";
 import type { DatabaseType, NodalStudioPlatform, QueryExecutionResult, QueryExportInput } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
 import { incompleteCell } from "./result-profile";
@@ -9,6 +10,7 @@ import { incompleteCell } from "./result-profile";
 
 export function ResultExportDialog({ result, selected, platform, dialect, tableName, currentTablePage, onClose }: { result: QueryExecutionResult; selected: number[]; platform: NodalStudioPlatform; dialect?: DatabaseType; tableName?: string; currentTablePage?: boolean; onClose: () => void }) {
   const { t: bt, formatNumber, locale } = useI18n();
+  const workspaceVisible = useContext(WorkspaceVisibleContext);
   const formats = [
   { value: "csv", name: "CSV", description: bt("business.spreadsheetText"), extension: ".csv" },
   { value: "json", name: "JSON", description: bt("business.structuredData"), extension: ".json" },
@@ -25,11 +27,12 @@ export function ResultExportDialog({ result, selected, platform, dialect, tableN
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
   const [saved, setSaved] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!workspaceVisible) return;
     const el = dialog.current; const previous = document.activeElement;
     el?.showModal(); el?.querySelector<HTMLInputElement>('input[name="export-format"]:checked')?.focus();
-    return () => { el?.close(); if (previous instanceof HTMLElement && previous.isConnected) previous.focus(); };
-  }, []);
+    return () => { el?.close(); if (previous instanceof HTMLElement && previous.isConnected && !previous.closest("[hidden], [inert]")) previous.focus(); };
+  }, [workspaceVisible]);
   const indices = scope === "all" ? result.rows.map((_,i) => i) : selected;
   const incomplete = indices.reduce((n,i) => n + result.rows[i].filter(incompleteCell).length,0);
   async function save() {

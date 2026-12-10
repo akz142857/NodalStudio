@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { defaultEffectiveSettings, getPlatform, type CaptureSnapshotResult, type DatabaseSnapshot, type DataSourceProfile } from "./platform";
+import { defaultEffectiveSettings, getPlatform, type CaptureSnapshotResult, type DatabaseSnapshot, type DataSourceProfile, type TerminalPlatform } from "./platform";
 import { reportSemantics, reportSnapshot } from "./test/schema-report-fixture";
 
 const saved = { ...reportSnapshot, sourceId: "startup-source" };
@@ -28,7 +29,7 @@ function setup(autoConnect = false) {
     }
     return value;
   };
-  vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Startup runtime", version: "test" });
+  const readRuntime = vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Startup runtime", version: "test" });
   const listSources = vi.spyOn(platform, "listDataSources").mockResolvedValue([{ id: saved.sourceId } as DataSourceProfile]);
   const readSettings = vi.spyOn(platform, "getSettings").mockImplementation((id) => Promise.resolve(settings(id)));
   vi.spyOn(platform, "getSemantics").mockResolvedValue(reportSemantics);
@@ -36,7 +37,7 @@ function setup(autoConnect = false) {
   const read = vi.spyOn(platform, "getSnapshot").mockResolvedValue(saved);
   const capture = vi.spyOn(platform, "capturePostgresSnapshot").mockResolvedValue({ snapshot: saved, stored: false, changeSet: null });
   const mount = () => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
-  return { read, capture, mount, listSources, readSettings };
+  return { read, capture, mount, listSources, readSettings, readRuntime };
 }
 
 describe("startup workspace restoration", () => {
@@ -169,7 +170,67 @@ describe("startup workspace restoration", () => {
     }
   });
 
-  it("supports Cmd/Ctrl+N temporary draft files in Code mode when no projects exist", async () => {
+  it("keeps terminal tabs and sessions alive after leaving Terminal restored at startup", async () => {
+    const { mount, listSources, readSettings, readRuntime } = setup();
+    const platform = getPlatform();
+    const preferences = defaultEffectiveSettings();
+    preferences.app.legacyStorageMigrationVersion = 3;
+    preferences.app.general.reopenLastWorkspace = false;
+    listSources.mockResolvedValue([]);
+    readSettings.mockResolvedValue(preferences);
+    readRuntime.mockResolvedValue({ kind: "desktop", label: "Startup runtime", version: "test", terminalAvailable: true });
+    localStorage.setItem("nodalstudio:last-workspace-mode", "terminal");
+
+    let sessionCount = 0;
+    const spawn = vi.fn<TerminalPlatform["spawn"]>(() => Promise.resolve({
+      sessionId: `startup-terminal-${++sessionCount}`, shellName: "zsh", sessionKind: "local", initialCwd: "/workspace",
+    }));
+    const kill = vi.fn().mockResolvedValue(undefined);
+    const noop = () => Promise.resolve();
+    const terminal: TerminalPlatform = {
+      listProfiles: () => Promise.resolve([]), spawn, kill, write: noop, resize: noop, ack: noop, openUrl: noop,
+      getCwd: () => Promise.resolve("/workspace"),
+    };
+    Object.defineProperty(platform, "terminal", { configurable: true, value: terminal });
+    Object.defineProperty(platform, "codeReview", {
+      configurable: true,
+      value: { current: vi.fn().mockResolvedValue(null) },
+    });
+    try {
+      const { container } = mount();
+      const navigation = within(await screen.findByRole("group", { name: "View mode" }));
+      await waitFor(() => expect(navigation.getByRole("button", { name: "Terminal" })).toHaveAttribute("aria-pressed", "true"));
+      fireEvent.click(await screen.findByRole("button", { name: "New Terminal" }));
+      fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
+      await waitFor(() => expect(spawn).toHaveBeenCalledTimes(3));
+      const tabList = screen.getByRole("tablist", { name: "Terminal tabs" });
+      const tabs = within(tabList).getAllByRole("tab");
+      const active = within(tabList).getByRole("tab", { selected: true });
+      const panes = [...container.querySelectorAll(".terminal-xterm-host")];
+      expect(tabs).toHaveLength(2);
+      expect(panes).toHaveLength(3);
+
+      for (const name of ["Code", "Agents", "Model", "Database"]) {
+        fireEvent.click(navigation.getByRole("button", { name }));
+        expect(navigation.getByRole("button", { name })).toHaveAttribute("aria-pressed", "true");
+        expect(tabList).toBeInTheDocument();
+        expect(tabList).not.toBeVisible();
+
+        fireEvent.click(navigation.getByRole("button", { name: "Terminal" }));
+        expect(screen.getByRole("tablist", { name: "Terminal tabs" })).toBe(tabList);
+        expect(within(tabList).getAllByRole("tab")).toEqual(tabs);
+        expect(within(tabList).getByRole("tab", { selected: true })).toBe(active);
+        expect([...container.querySelectorAll(".terminal-xterm-host")]).toEqual(panes);
+      }
+      expect(spawn).toHaveBeenCalledTimes(3);
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(platform, "terminal");
+      Reflect.deleteProperty(platform, "codeReview");
+    }
+  });
+
+  it("keeps temporary Code draft editors alive and scopes their shortcuts to Code", async () => {
     const platform = getPlatform();
     const savedAppSettings = defaultEffectiveSettings();
     savedAppSettings.app.legacyStorageMigrationVersion = 3;
@@ -203,8 +264,43 @@ describe("startup workspace restoration", () => {
       fireEvent.keyDown(window, { key: "n", metaKey: apple, ctrlKey: !apple });
       const draft = await screen.findByRole("textbox", { name: "Untitled-1" });
       expect(draft).toHaveFocus();
+      const editor = EditorView.findFromDOM(draft.closest<HTMLElement>(".cm-editor")!)!;
+      act(() => editor.dispatch({ changes: { from: 0, insert: "Unsaved Code draft" }, selection: { anchor: 7 }, userEvent: "input.type" }));
+      fireEvent.keyDown(window, { key: "n", metaKey: apple, ctrlKey: !apple });
+      const secondDraft = await screen.findByRole("textbox", { name: "Untitled-2" });
+      const secondEditor = EditorView.findFromDOM(secondDraft.closest<HTMLElement>(".cm-editor")!)!;
+      act(() => secondEditor.dispatch({ changes: { from: 0, insert: "Another draft" }, selection: { anchor: 3 } }));
+      const navigation = within(screen.getByRole("group", { name: "View mode" }));
+      fireEvent.click(navigation.getByRole("button", { name: "Model" }));
+      expect(secondDraft).toBeInTheDocument();
+      expect(secondDraft).not.toBeVisible();
+      expect(fireEvent.keyDown(window, { key: "Tab", ctrlKey: true })).toBe(true);
+      fireEvent.click(navigation.getByRole("button", { name: "Code" }));
+      expect(screen.getByRole("textbox", { name: "Untitled-2" })).toBe(secondDraft);
+      expect(secondEditor.state.doc.toString()).toBe("Another draft");
+      expect(secondEditor.state.selection.main.head).toBe(3);
+      fireEvent.keyDown(window, { key: "Tab", ctrlKey: true });
+      const restored = screen.getByRole("textbox", { name: "Untitled-1" });
+      const restoredEditor = EditorView.findFromDOM(restored.closest<HTMLElement>(".cm-editor")!)!;
+      expect(restoredEditor.state.doc.toString()).toBe("Unsaved Code draft");
     } finally {
       Reflect.deleteProperty(platform, "codeReview");
+    }
+  });
+
+  it("keeps Agents mounted when its startup workspace is restored directly", async () => {
+    localStorage.setItem("nodalstudio:last-workspace-mode", "agents");
+    const { mount } = setup();
+    mount();
+    const workspace = await screen.findByRole("region", { name: "Agents" });
+    const navigation = within(screen.getByRole("group", { name: "View mode" }));
+    expect(navigation.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
+    for (const name of ["Model", "Database"]) {
+      fireEvent.click(navigation.getByRole("button", { name }));
+      expect(workspace).toBeInTheDocument();
+      expect(workspace).not.toBeVisible();
+      fireEvent.click(navigation.getByRole("button", { name: "Agents" }));
+      expect(screen.getByRole("region", { name: "Agents" })).toBe(workspace);
     }
   });
 

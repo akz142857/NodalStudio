@@ -426,6 +426,7 @@
 }
 
 .canvas-workspace-content { display: contents; }
+.workspace-mode-content:not([hidden]) { display: contents; }
 
 .canvas-grid {
   position: absolute;

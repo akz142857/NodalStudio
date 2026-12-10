@@ -272,7 +272,12 @@ describe("App schema changes", () => {
     expect(await screen.findByText("Before before-f → After after-fi")).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "Diagram" }));
-    expect(screen.getByText("Diagram: after · forward")).toBeVisible();
+    const diagram = screen.getByText("Diagram: after · forward");
+    expect(diagram).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Database" }));
+    expect(diagram).not.toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    expect(screen.getByText("Diagram: after · forward")).toBe(diagram);
     fireEvent.click(screen.getByRole("button", { name: "Model" }));
     expect(screen.getByText("Diagram: after · no comparison")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Expand right inspector" }));

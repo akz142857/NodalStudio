@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { WorkspaceVisibleContext } from "../design-system/workspace-visibility";
 import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu } from "./popup-layout";
 
 type MenuItem = {
@@ -33,13 +34,20 @@ function items(menu: HTMLElement | null) {
   ) ?? []);
 }
 
-/** Object actions live outside the scrolling sidebar; all coordinates respect UI zoom. */
-export function SchemaObjectMenu({ x = 0, y = 0, anchor, origin, name, actions, onClose, showName = true, className, align = "end", portalHost }: MenuPosition & {
+type Props = MenuPosition & {
   name: string; actions: SchemaObjectMenuAction[]; onClose: (restoreFocus: boolean) => void;
   showName?: boolean; className?: string; align?: "start" | "end";
   portalHost?: HTMLElement;
   origin?: HTMLElement;
-}) {
+};
+
+/** Object actions live outside the scrolling sidebar; all coordinates respect UI zoom. */
+export function SchemaObjectMenu(props: Props) {
+  const visible = useContext(WorkspaceVisibleContext);
+  return visible ? <ObjectMenuSurface {...props} /> : null;
+}
+
+function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClose, showName = true, className, align = "end", portalHost }: Props) {
   const { t: bt } = useI18n();
   const surface = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);

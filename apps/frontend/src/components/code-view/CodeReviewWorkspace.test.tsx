@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { codeShortcutEvent, type CodeShortcut } from "../command-shortcuts";
 import type { CodeDefinitionRequest, CodeDefinitionResult, CodeDocumentHighlightRange, CodeDocumentOutlineRequest, CodeReviewCompactFolders,
   CodeChangeComparison, CodeDocumentOutlineResult, CodeFileOpenRequest, CodeLanguageStatus, CodeReviewChange, CodeReviewChanges, CodeReviewDirectory, CodeReviewPlatform, CodeReviewProject,
@@ -3499,11 +3500,14 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
     unstaged = [];
     return Promise.resolve();
   });
-  const gitCommit = vi.fn().mockImplementation((_id: string, message: string) => {
-    staged = [];
-    head = "deadbeef123456";
-    return Promise.resolve({ commitSha: "deadbeef123456", shortSha: "deadbee", branch: "main", summary: message.split("\n")[0] });
-  });
+  let finishCommit!: () => void;
+  const gitCommit = vi.fn<NonNullable<CodeReviewPlatform["gitCommit"]>>().mockImplementation((_id, message) => new Promise((resolve) => {
+    finishCommit = () => {
+      staged = [];
+      head = "deadbeef123456";
+      resolve({ commitSha: "deadbeef123456", shortSha: "deadbee", branch: "main", summary: message.split("\n")[0] });
+    };
+  }));
   const gitUndoCommit = vi.fn().mockImplementation(() => {
     head = "abc1234";
     staged = [{ path: "README.md", previousPath: null, kind: "modified", staged: true, indexOnly: false, evidence: "e1", comparison: "staged" }];
@@ -3541,7 +3545,17 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
     }),
   };
 
-  renderWorkspace(api);
+  const client = new QueryClient();
+  const setSidebarOpen = vi.fn();
+  const workspace = (visible: boolean) => <QueryClientProvider client={client}>
+    <WorkspaceVisibleContext.Provider value={visible}>
+      <div hidden={!visible}>
+        <CodeReviewWorkspace api={api} sidebarId="project-sidebar" sidebarOpen setSidebarOpen={setSidebarOpen}
+          outlineId="code-outline" outlineOpen={false} />
+      </div>
+    </WorkspaceVisibleContext.Provider>
+  </QueryClientProvider>;
+  const view = render(workspace(true));
   const actionsBar = within(await screen.findByRole("region", { name: "Git actions" }));
   // Strictly Git-compliant: unstaged-only changes cannot be committed before staging.
   expect(actionsBar.getByRole("button", { name: "Commit" })).toBeDisabled();
@@ -3559,10 +3573,21 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
 
   fireEvent.change(input, { target: { value: "feat: commit staged only" } });
   expect(commitBtn).toBeEnabled();
+  view.rerender(workspace(false));
+  expect(input).not.toBeVisible();
+  view.rerender(workspace(true));
+  expect(commitPopover.getByRole("textbox", { name: "Commit message" })).toBe(input);
+  expect(input).toHaveValue("feat: commit staged only");
   fireEvent.click(commitPopover.getByRole("button", { name: "Commit & Push (⌘⇧↵)" }));
 
   await waitFor(() => expect(gitCommit).toHaveBeenCalledWith(project.id, "feat: commit staged only"));
+  view.rerender(workspace(false));
+  await act(() => {
+    finishCommit();
+    return Promise.resolve();
+  });
   await waitFor(() => expect(gitPush).toHaveBeenCalledWith(project.id, "main", "deadbeef123456"));
+  view.rerender(workspace(true));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Commit changes" })).toBeNull());
   expect(actionsBar.getByRole("button", { name: "Commit" })).toBeDisabled();
 

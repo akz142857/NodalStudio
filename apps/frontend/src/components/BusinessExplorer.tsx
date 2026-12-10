@@ -2,7 +2,8 @@ import { databaseAdaptation, useAdaptation } from "../platform/local-adaptation"
 import { matchingPersonalAliases, redactPersonalAliasText, useAliasesStateFor, type PersonalAlias } from "../platform/search-aliases";
 import { localDiscoveryOrder } from "../graph/personalized-discovery";
 import { useI18n, useEventTranslator } from "../i18n";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { WorkspaceVisibleContext } from "../design-system/workspace-visibility";
 import type { DatabaseSnapshot, DiscoveryOperation, EffectiveSettings, NodalStudioPlatform, SemanticBundle, TableDefinition } from "../platform";
 import { discoverTables, findKnownPath, knownRelationships, neighborhood, objectId, objectLabel } from "../graph/business-discovery";
 import type { QueryDraftSeed } from "./query/QueryDraftPanel";
@@ -35,10 +36,11 @@ function ExplorerSession({ snapshot, semantics, settings, platform, desktop, ini
   const { t: bt } = useI18n();
   const eventBt = useEventTranslator(bt);
   const contextual = Boolean(initialTable && initialQuestion);
+  const visible = useContext(WorkspaceVisibleContext);
   const backButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (contextual) backButton.current?.focus({ preventScroll: true });
-  }, [contextual]);
+    if (visible && contextual) backButton.current?.focus({ preventScroll: true });
+  }, [contextual, visible]);
   const [question, setQuestion] = useState(initialQuestion); const [searched, setSearched] = useState(Boolean(initialQuestion));
   const [terms, setTerms] = useState<string[]>([]); const [limit, setLimit] = useState(5);
   const [localDomain, setLocalDomain] = useState(""); const [aiDomain, setAiDomain] = useState("");

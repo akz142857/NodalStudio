@@ -171,6 +171,21 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     expect(screen.queryByRole("listbox", { name: "Schema search results" })).not.toBeInTheDocument();
   });
 
+  it("keeps independent schema searches for Model and Database", async () => {
+    await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Load navigation fixture" }));
+    const navigation = within(screen.getByRole("group", { name: "View mode" }));
+    const input = screen.getByRole("combobox", { name: "Search schema" });
+    fireEvent.change(input, { target: { value: "orders" } });
+    fireEvent.click(navigation.getByRole("button", { name: "Database" }));
+    expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "customers" } });
+    fireEvent.click(navigation.getByRole("button", { name: "Model" }));
+    expect(input).toHaveValue("orders");
+    fireEvent.click(navigation.getByRole("button", { name: "Database" }));
+    expect(input).toHaveValue("customers");
+  });
+
   it.each([
     { engine: "SQLite", schema: "main", quote: '"', view: "recent_orders", group: "Views" },
     { engine: "MySQL", schema: "public", quote: "`", view: "recent_orders", group: "Views" },
@@ -1764,7 +1779,7 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
       await mount();
       fireEvent.click(screen.getByRole("button", { name: "Load navigation fixture" }));
       fireEvent.click(screen.getByRole("button", { name: "Inspect total field" }));
-      const inspector = document.querySelector<HTMLElement>(".inspector")!;
+      const inspector = screen.getByRole("complementary", { name: "Inspector" });
       const highlighted = () => inspector.querySelector<HTMLElement>('[data-column-focus="true"]');
       expect(inspector).toBeVisible();
       expect(highlighted()).toHaveTextContent("Calculated order total");
@@ -1935,6 +1950,13 @@ describe("App sidebar object navigation", { timeout: 45_000 }, () => {
     const search = await screen.findByRole("searchbox", {name: "Search findings"});
     fireEvent.change(search,{target:{value:"orders"}});
     expect(canvas).toBeInTheDocument(); expect(canvas).not.toBeVisible();
+    const navigation = within(screen.getByRole("group", { name: "View mode" }));
+    fireEvent.click(navigation.getByRole("button", { name: "Database" }));
+    expect(search).toBeInTheDocument();
+    expect(search).not.toBeVisible();
+    fireEvent.click(navigation.getByRole("button", { name: "Model" }));
+    expect(screen.getByRole("searchbox", { name: "Search findings" })).toBe(search);
+    expect(search).toHaveValue("orders");
     fireEvent.click(screen.getByRole("button",{name:"Back to diagram"}));
     expect(screen.getByRole("region",{name:"Navigation canvas"})).toBe(canvas);
     fireEvent.click(screen.getByRole("button",{name:"Return to preflight"}));

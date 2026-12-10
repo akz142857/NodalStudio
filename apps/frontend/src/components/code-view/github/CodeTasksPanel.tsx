@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -11,6 +12,7 @@ import {
 import { createPortal } from "react-dom";
 import { Button } from "../../../design-system/Button";
 import { EmptyState } from "../../../design-system/EmptyState";
+import { WorkspaceVisibleContext } from "../../../design-system/workspace-visibility";
 import { useI18n } from "../../../i18n";
 import {
   makeGitHubItemKey,
@@ -197,6 +199,7 @@ export function CodeTasksPanel({
   onTaskItemUpdated,
 }: CodeTasksPanelProps) {
   const { t, locale } = useI18n();
+  const workspaceVisible = useContext(WorkspaceVisibleContext);
   const baseId = useId();
   const tabPanelId = `${baseId}-tabpanel`;
   const tabIdFor = (tab: PrimaryTab) => `${baseId}-tab-${tab}`;
@@ -842,7 +845,7 @@ export function CodeTasksPanel({
   };
 
   useEffect(() => {
-    if (!sourcePopoverOpen) return;
+    if (!workspaceVisible || !visible || !sourcePopoverOpen) return;
     const handlePointerDown = (event: globalThis.MouseEvent) => {
       if (sourcePopoverRef.current && !sourcePopoverRef.current.contains(event.target as Node)) {
         setSourcePopoverOpen(false);
@@ -857,10 +860,10 @@ export function CodeTasksPanel({
       window.removeEventListener("mousedown", handlePointerDown);
       window.removeEventListener("keydown", handleKey);
     };
-  }, [sourcePopoverOpen]);
+  }, [sourcePopoverOpen, visible, workspaceVisible]);
 
   useEffect(() => {
-    if (!rowMenu) return;
+    if (!workspaceVisible || !visible || !rowMenu) return;
     const firstItem = rowMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
     firstItem?.focus();
     const handlePointerDown = (event: globalThis.MouseEvent) => {
@@ -882,7 +885,7 @@ export function CodeTasksPanel({
       window.removeEventListener("scroll", handleDismiss, true);
       window.removeEventListener("resize", handleDismiss);
     };
-  }, [rowMenu]);
+  }, [rowMenu, visible, workspaceVisible]);
 
   const handleRowMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const { key } = event;
@@ -1540,7 +1543,7 @@ export function CodeTasksPanel({
         )}
       </div>
 
-      {rowMenu &&
+      {workspaceVisible && visible && rowMenu &&
         typeof document !== "undefined" &&
         createPortal(
           <div

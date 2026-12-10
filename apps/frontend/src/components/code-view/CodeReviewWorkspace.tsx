@@ -6,6 +6,7 @@ import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
+import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
 import {
   resolveCodeProjectRepoKey,
@@ -358,6 +359,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   onSendAttachmentToAgent?: (payload: CodeReviewAgentHandoffPayload) => void;
 } & CodeSidebarProps & CodeOutlineProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps) {
   const { t, locale } = useI18n();
+  const visible = useContext(WorkspaceVisibleContext);
   const client = useQueryClient();
   const [layoutStore] = useState(() => suppliedLayoutStore ?? createCodeReviewStore());
   const workspace = useRef<HTMLElement>(null);
@@ -728,7 +730,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
   }, [setSidebarOpen]);
   useEffect(() => () => cancelAnimationFrame(focusProjectsFrameRef.current), []);
   useEffect(() => {
-    if (project.isPending || project.data || projectBusy) return;
+    if (!visible || project.isPending || project.data || projectBusy) return;
     const open = () => {
       if (savedProjects?.length) focusProjectsFilter();
       else manage({ kind: "add", quickOpen: true });
@@ -737,7 +739,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     return () => {
       window.removeEventListener("nodalstudio:code-quick-open", open);
     };
-  }, [project.isPending, project.data, projectBusy, manage, savedProjects, focusProjectsFilter]);
+  }, [visible, project.isPending, project.data, projectBusy, manage, savedProjects, focusProjectsFilter]);
   const consumePendingTaskUrl = useEffectEvent(() => onConsumePendingTaskUrl?.());
   useEffect(() => {
     if (!pendingTaskUrl) {
@@ -943,6 +945,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   renderOutline: (outline?: React.ReactNode) => React.ReactNode;
 } & CodeSidebarProps) {
   const { t } = useI18n();
+  const visible = useContext(WorkspaceVisibleContext);
   const [remembered] = useState(() => scratchContexts.get(api));
   const [tabState, setTabState] = useState<CodeTabState>(() => (
     remembered?.tabState ?? createInitialTabState([], loadPreviewModePreference())
@@ -1030,6 +1033,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   };
 
   useEffect(() => {
+    if (!visible) return;
     const cycle = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
       if (event.target instanceof Element && event.target.closest("dialog[open], [aria-modal=true]")) return;
@@ -1042,9 +1046,10 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     };
     window.addEventListener("keydown", cycle);
     return () => window.removeEventListener("keydown", cycle);
-  }, [active, openTabs]);
+  }, [active, openTabs, visible]);
 
   useEffect(() => {
+    if (!visible) return;
     const find = () => {
       if (readerRef.current) {
         readerRef.current.openFind();
@@ -1054,7 +1059,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     };
     window.addEventListener("nodalstudio:code-find", find);
     return () => window.removeEventListener("nodalstudio:code-find", find);
-  }, [focusProjectsFilter, hasSavedProjects]);
+  }, [focusProjectsFilter, hasSavedProjects, visible]);
 
   const selectTabByIndexRef = useRef<(index: number, selectLastIfFewer?: boolean) => boolean>(() => false);
   const shortcutActions = useRef<Partial<Record<CodeShortcut, () => void | boolean>>>({});
@@ -1086,6 +1091,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     };
   });
   useEffect(() => {
+    if (!visible) return;
     const shortcuts = Object.keys(CODE_SHORTCUTS) as CodeShortcut[];
     const listeners = shortcuts.map((shortcut) => {
       const name = codeShortcutEvent(shortcut);
@@ -1105,7 +1111,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
       window.removeEventListener("nodalstudio:code-select-tab", onSelectTab);
       listeners.forEach(({ name, run }) => window.removeEventListener(name, run));
     };
-  }, []);
+  }, [visible]);
 
   const displayPathFor = (key: string) => {
     const draft = drafts.get(key);
@@ -1332,6 +1338,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   returnToFilesNonce?: number;
 }) {
   const { t, formatNumber } = useI18n();
+  const visible = useContext(WorkspaceVisibleContext);
   const adaptFiles = useContext(LocalAdaptationEnabled);
   function learnFileAccess(path: string) {
     if (adaptFiles && !path.startsWith("\0")) recordAdaptation({ type: "repository", repoKey: project.key }, "file", path);
@@ -1702,6 +1709,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   });
 
   useEffect(() => {
+    if (!visible) return;
     let pressedAt: number | undefined;
     let lastTapAt: number | undefined;
     const reset = () => { pressedAt = undefined; lastTapAt = undefined; };
@@ -1745,9 +1753,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       window.removeEventListener("blur", reset);
       document.removeEventListener("visibilitychange", reset);
     };
-  }, []);
+  }, [visible]);
 
   useEffect(() => {
+    if (!visible) return;
     let frame = 0;
     const showQuickOpen = () => {
       if (api.paths) {
@@ -1784,10 +1793,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       window.removeEventListener("nodalstudio:code-quick-open", showQuickOpen);
       window.removeEventListener("keydown", cycle);
     };
-  }, [active, api, currentTabState, openTabs, quickOpen, setEditorNotice, setSidebarOpen, view]);
+  }, [active, api, currentTabState, openTabs, quickOpen, setEditorNotice, setSidebarOpen, view, visible]);
 
   useLayoutEffect(() => {
-    if (!pendingFocus.current) return;
+    if (!visible || !pendingFocus.current) return;
     const focus = pendingFocus.current;
     const target = focus === "tab" ? detail.current?.querySelector<HTMLElement>(".code-review-tabs [aria-current]")
       : focus === "checks" ? detail.current?.querySelector<HTMLElement>(".code-checks-filters input")
@@ -1798,7 +1807,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (!target) return;
     pendingFocus.current = undefined;
     target.focus();
-  }, [active, dock, sidebarOpen, view, openTabs.length, changed.length]);
+  }, [active, dock, sidebarOpen, view, openTabs.length, changed.length, visible]);
 
   const focusProjectSearch = useCallback(() => {
     if (!canSearchContent) return false;
@@ -1813,6 +1822,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [canSearchContent, setSidebarOpen, setView, sidebarOpen]);
 
   useEffect(() => {
+    if (!visible) return;
     function find() {
       if (readerRef.current) {
         readerRef.current.openFind();
@@ -1840,7 +1850,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }
     window.addEventListener("nodalstudio:code-find", find);
     return () => window.removeEventListener("nodalstudio:code-find", find);
-  }, [canCompare, changed.length, focusProjectSearch, setSidebarOpen, setView, sidebarOpen, view]);
+  }, [canCompare, changed.length, focusProjectSearch, setSidebarOpen, setView, sidebarOpen, view, visible]);
 
   const { refetch } = changes;
   const projectId = project.id;
@@ -2562,13 +2572,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [client, projectId, refreshChanges, refreshFileTree]);
 
   useEffect(() => {
+    if (!visible) return;
     refreshRef.current = refreshProject;
     window.addEventListener("nodalstudio:code-refresh", refreshProject);
     return () => {
       refreshRef.current = undefined;
       window.removeEventListener("nodalstudio:code-refresh", refreshProject);
     };
-  }, [refreshProject, refreshRef]);
+  }, [refreshProject, refreshRef, visible]);
   useEffect(() => () => refreshVerifyAbort.current?.abort(), []);
 
   const open = (path: string, mode?: ReadingMode, comparison?: CodeChangeComparison | null, options?: { preview?: boolean }) => {
@@ -2948,6 +2959,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     };
   });
   useEffect(() => {
+    if (!visible) return;
     const shortcuts = Object.keys(CODE_SHORTCUTS) as CodeShortcut[];
     const listeners = shortcuts.map((shortcut) => {
       const name = codeShortcutEvent(shortcut);
@@ -2967,7 +2979,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       window.removeEventListener("nodalstudio:code-select-tab", onSelectTab);
       listeners.forEach(({ name, run }) => window.removeEventListener(name, run));
     };
-  }, []);
+  }, [visible]);
 
   const query = filter.trim().toLocaleLowerCase();
   const reviewStates = { pending: 0, reviewed: 0, needsChanges: 0, recheck: 0 };

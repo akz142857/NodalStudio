@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useContext, useLayoutEffect, useRef, type ReactNode } from "react";
 import { hasActiveKeyboardComposition, isKeyboardComposing } from "../components/keyboard-composition";
+import { WorkspaceVisibleContext } from "./workspace-visibility";
 
 const focusable = 'button, input, select, textarea, a[href], summary, [contenteditable="true"], [tabindex]';
 const nativeModal = typeof HTMLDialogElement !== "undefined" && typeof HTMLDialogElement.prototype.showModal === "function";
@@ -12,10 +13,11 @@ export function ModalSurface({ children, label, labelledBy, describedBy, onDismi
   describedBy?: string;
   onDismiss: () => void;
 }) {
+  const visible = useContext(WorkspaceVisibleContext);
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = ref.current;
-    if (!dialog) return;
+    if (!dialog || !visible) return;
     const previous = document.activeElement;
     if (nativeModal) dialog.showModal();
     const initial = dialog.querySelector<HTMLElement>("[data-modal-focus]:not(:disabled)");
@@ -24,12 +26,12 @@ export function ModalSurface({ children, label, labelledBy, describedBy, onDismi
     return () => {
       const restore = dialog.contains(document.activeElement) || document.activeElement === document.body;
       if (nativeModal) dialog.close();
-      if (restore && previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+      if (restore && previous instanceof HTMLElement && previous.isConnected && !previous.closest("[hidden], [inert]")) previous.focus({ preventScroll: true });
     };
-  }, []);
+  }, [visible]);
 
-  return <dialog ref={ref} className="ds-modal-root" open={nativeModal ? undefined : true} tabIndex={nativeModal ? undefined : -1}
-    aria-label={label} aria-labelledby={labelledBy} aria-describedby={describedBy} aria-modal="true"
+  return <dialog ref={ref} className="ds-modal-root" hidden={!visible} open={nativeModal ? undefined : visible} tabIndex={nativeModal ? undefined : -1}
+    aria-label={label} aria-labelledby={labelledBy} aria-describedby={describedBy} aria-modal={visible || undefined}
     onCancel={(event) => {
       event.preventDefault();
       if (!hasActiveKeyboardComposition(document.activeElement)) onDismiss();
