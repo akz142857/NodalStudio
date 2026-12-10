@@ -123,6 +123,7 @@ pub(crate) struct PtySession {
     closed: AtomicBool,
     reaped: Arc<AtomicBool>,
     ssh_resources: Option<super::SshTerminalResources>,
+    pub(super) screenshot_upload: super::screenshot::ScreenshotUploadSlot,
     #[cfg(all(unix, not(feature = "mac-app-store")))]
     _zsh_startup: Option<tempfile::TempDir>,
 }
@@ -262,6 +263,7 @@ impl PtySession {
             closed: AtomicBool::new(false),
             reaped,
             ssh_resources,
+            screenshot_upload: Default::default(),
             #[cfg(all(unix, not(feature = "mac-app-store")))]
             _zsh_startup: zsh_startup,
         });

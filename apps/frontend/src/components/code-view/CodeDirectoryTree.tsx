@@ -183,7 +183,7 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
 
 const noChangedPaths: ChangedPaths = new Map();
 
-export function DirectoryTree({ api, projectId, path, depth = 0, active, focusedKey, onFocusRow, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths = noChangedPaths, expanded, onToggle, inlineEdit, emptyMessage, showLoading = true, onRefreshError, readDirectory = true }: {
+export function DirectoryTree({ api, projectId, path, depth = 0, active, focusedKey, onFocusRow, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths = noChangedPaths, expanded, onToggle, inlineEdit, emptyMessage, showLoading = true, onRefreshError, readDirectory = true, dropFolders }: {
   api: Pick<CodeReviewPlatform, "directory">;
   projectId: string;
   path: string;
@@ -206,6 +206,7 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
   showLoading?: boolean;
   onRefreshError?: () => void;
   readDirectory?: boolean;
+  dropFolders?: boolean;
 }) {
   const { t } = useI18n();
   const directory = useQuery({
@@ -276,6 +277,7 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
         aria-selected={entry.directory ? undefined : entry.path === active}>
         {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <button type="button" data-code-row="" tabIndex={tabbable ? 0 : -1}
           data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
+          data-code-drop-folder={dropFolders && entry.directory && onDisk ? tail : undefined}
           aria-current={!entry.directory && entry.path === active ? "true" : undefined}
           data-folder-change={entry.directory ? kind : undefined}
           data-has-status={status ? "true" : undefined}
@@ -322,7 +324,7 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
           onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}
           showHidden={showHidden} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
           inlineEdit={inlineEdit} emptyMessage={emptyMessage} showLoading={showLoading} onRefreshError={onRefreshError}
-          readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} />}
+          readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} dropFolders={dropFolders} />}
       </li>;
   };
   return <>

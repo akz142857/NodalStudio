@@ -18,11 +18,11 @@ const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 static READS: Semaphore = Semaphore::const_new(4);
 
-// The path is stdin data. Only an app-generated nonce and numeric limits enter
-// the command string. NUL separates names without parsing ls output or globbing
-// the user's path. The nonce lets us skip any login banner on stdout.
+// The path is stdin data. NUL separates names without parsing ls output or
+// globbing the user's path. The nonce lets us skip any login banner on stdout.
+const READ_INPUT_PATH: &str = "path=$(cat && printf .); path=${path%.};";
+const TERMINAL_CWD: &str = include_str!("remote-cwd.sh");
 const READ_PATH: &str = concat!(
-    r#"set -eu; unset CDPATH; path=$(cat && printf .); path=${path%.}; "#,
     r#"case "$path" in ""|"~") path=$HOME;; "~/"*) path="$HOME/${path#??}";; /*) ;; *) path="./$path";; esac; "#,
     r#"case "$4" in d|a) if [ -d "$path" ]; then "#,
     r#"cd -P "$path"; test -r .; printf "%s\000d\000" "$1"; pwd -P; printf "\000"; "#,
@@ -39,6 +39,7 @@ pub(crate) enum RemoteFilesError {
     Connection,
     Offline,
     InvalidPath,
+    WorkingDirectoryUnavailable,
     Unavailable,
     NotText,
     Timeout,
@@ -72,16 +73,37 @@ pub(crate) enum RemotePath {
     },
 }
 
-fn remote_command(nonce: &str, expected_kind: Option<RemotePathKind>) -> String {
+fn remote_command(
+    nonce: &str,
+    expected_kind: Option<RemotePathKind>,
+    from_terminal: bool,
+) -> String {
     let kind = match expected_kind {
         Some(RemotePathKind::Directory) => 'd',
         Some(RemotePathKind::File) => 'f',
         None => 'a',
     };
-    format!(
-        "sh -c '{READ_PATH}' sh {nonce} {} {} {kind}",
+    let args = format!(
+        "sh {nonce} {} {} {kind}",
         MAX_ENTRIES + 1,
         MAX_PREVIEW_BYTES + 1
+    );
+    if !from_terminal {
+        return format!("sh -c 'set -eu; unset CDPATH; {READ_INPUT_PATH} {READ_PATH}' {args}");
+    }
+
+    let read_from_terminal = r#"cwd=$(terminal_cwd && printf .) || exit 3
+cwd=${cwd%.}
+if [ -z "$path" ]; then path=$cwd; else path=${cwd%/}/$path; fi"#;
+    // Keep the script on one line for csh/tcsh and encode backslashes for
+    // shells that interpret them inside single quotes, such as fish.
+    let script = format!("set -eu; unset CDPATH\n{TERMINAL_CWD}\n{READ_INPUT_PATH}\n{read_from_terminal}\n{READ_PATH}")
+        .replace('\\', "\\0134")
+        .replace('\'', "\\0047")
+        .replace('\n', "\\0012")
+        .replace('!', "\\0041");
+    format!(
+        r#"sh -c 'script=$(printf "%b" "$1"); shift; exec sh -c "$script" "$@"' sh '{script}' {args}"#
     )
 }
 
@@ -176,19 +198,22 @@ fn decode_response(
 
 async fn read_path(
     socket: &Path,
-    path: &str,
+    path: Option<&str>,
     expected_kind: Option<RemotePathKind>,
 ) -> Result<RemotePath, RemoteFilesError> {
+    let from_terminal = path.is_none_or(|path| {
+        !matches!(path, "" | "~") && !path.starts_with('/') && !path.starts_with("~/")
+    });
     let nonce = Uuid::new_v4().simple().to_string();
     let mut child = command(socket)
-        .arg(remote_command(&nonce, expected_kind))
+        .arg(remote_command(&nonce, expected_kind, from_terminal))
         .spawn()
         .map_err(|_| RemoteFilesError::Connection)?;
     let mut input = child.stdin.take().ok_or(RemoteFilesError::Connection)?;
     let output = child.stdout.take().ok_or(RemoteFilesError::Connection)?;
     let send = async move {
         input
-            .write_all(path.as_bytes())
+            .write_all(path.unwrap_or_default().as_bytes())
             .await
             .map_err(|_| RemoteFilesError::Connection)?;
         drop(input);
@@ -213,6 +238,7 @@ async fn read_path(
         .map_err(|_| RemoteFilesError::Connection)?;
     match status.code() {
         Some(0) => decode_response(&bytes, &nonce, expected_kind),
+        Some(3) if from_terminal => Err(RemoteFilesError::WorkingDirectoryUnavailable),
         Some(255) | None => Err(RemoteFilesError::Connection),
         _ => Err(RemoteFilesError::Unavailable),
     }
@@ -223,10 +249,13 @@ pub(crate) async fn terminal_read_remote_path(
     app: AppHandle,
     state: State<'_, TerminalState>,
     session_id: Uuid,
-    path: String,
+    path: Option<String>,
     expected_kind: Option<RemotePathKind>,
 ) -> Result<RemotePath, RemoteFilesError> {
-    if path.len() > 4_096 || path.contains('\0') {
+    if path
+        .as_deref()
+        .is_some_and(|path| path.len() > 4_096 || path.contains('\0'))
+    {
         return Err(RemoteFilesError::InvalidPath);
     }
     let session = state
@@ -250,7 +279,7 @@ pub(crate) async fn terminal_read_remote_path(
                 .await
                 .map_err(|_| RemoteFilesError::Busy)?
                 .map_err(|_| RemoteFilesError::Unavailable)?;
-            tokio::time::timeout(READ_TIMEOUT, read_path(&socket, &path, expected_kind))
+            tokio::time::timeout(READ_TIMEOUT, read_path(&socket, path.as_deref(), expected_kind))
                 .await
                 .map_err(|_| RemoteFilesError::Timeout)?
         }) => result,
@@ -291,13 +320,9 @@ mod tests {
         std::fs::write(root.join(".hidden"), "").unwrap();
         std::fs::create_dir(root.join("docs")).unwrap();
 
-        let listing = read_path(
-            &socket,
-            root.to_str().unwrap(),
-            Some(RemotePathKind::Directory),
-        )
-        .await
-        .unwrap();
+        let listing = read_path(&socket, root.to_str(), Some(RemotePathKind::Directory))
+            .await
+            .unwrap();
         assert_eq!(
             listing,
             RemotePath::Directory {
@@ -321,29 +346,56 @@ mod tests {
         );
         let file = root.join(file_name);
         assert_eq!(
-            read_path(&socket, file.to_str().unwrap(), Some(RemotePathKind::File)).await,
+            read_path(&socket, file.to_str(), Some(RemotePathKind::File)).await,
             Ok(RemotePath::File {
                 text: text.into(),
                 truncated: false,
             })
         );
         assert_eq!(
-            read_path(
-                &socket,
-                file.to_str().unwrap(),
-                Some(RemotePathKind::Directory)
-            )
-            .await,
+            read_path(&socket, file.to_str(), Some(RemotePathKind::Directory)).await,
             Err(RemoteFilesError::Unavailable)
         );
         assert_eq!(
-            read_path(&socket, root.to_str().unwrap(), Some(RemotePathKind::File)).await,
+            read_path(&socket, root.to_str(), Some(RemotePathKind::File)).await,
             Err(RemoteFilesError::Unavailable)
         );
         let missing = root.join("missing");
         assert_eq!(
-            read_path(&socket, missing.to_str().unwrap(), None).await,
+            read_path(&socket, missing.to_str(), None).await,
             Err(RemoteFilesError::Unavailable)
+        );
+
+        let worktree = fixture
+            .join("remote worktree '远程'")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            read_path(&socket, None, Some(RemotePathKind::Directory)).await,
+            Ok(RemotePath::Directory {
+                path: worktree.to_str().unwrap().to_owned(),
+                entries: vec![RemoteEntry {
+                    name: "README.md".into(),
+                    kind: RemotePathKind::File
+                }],
+                truncated: false,
+            })
+        );
+        assert_eq!(
+            read_path(&socket, Some("README.md"), Some(RemotePathKind::File)).await,
+            Ok(RemotePath::File {
+                text: "# SSH worktree\n".into(),
+                truncated: false
+            })
+        );
+        assert_eq!(
+            read_path(
+                &fixture.join("command-only"),
+                None,
+                Some(RemotePathKind::Directory)
+            )
+            .await,
+            Err(RemoteFilesError::WorkingDirectoryUnavailable)
         );
     }
 }

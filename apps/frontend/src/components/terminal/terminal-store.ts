@@ -462,6 +462,7 @@ export function createTerminalStore() {
             sessionId: undefined,
             status: "starting",
             exitCode: undefined,
+            exitSignal: undefined,
             errorCode: undefined,
             errorMessage: undefined,
             requestedCwd: existing.cwd ?? existing.requestedCwd,

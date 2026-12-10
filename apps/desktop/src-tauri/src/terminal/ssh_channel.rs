@@ -34,6 +34,19 @@ pub(super) fn configure_master(_args: &mut Vec<String>) -> Option<tempfile::Temp
 }
 
 pub(super) fn command(socket: &Path) -> Command {
+    let mut command = channel(socket);
+    command.args(["--", "nodalstudio.invalid"]);
+    command
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn sftp_command(socket: &Path) -> Command {
+    let mut command = channel(socket);
+    command.args(["-s", "--", "nodalstudio.invalid", "sftp"]);
+    command
+}
+
+fn channel(socket: &Path) -> Command {
     let mut command = Command::new(crate::ops::tunnel::ssh_binary());
     command
         .args(["-F", "/dev/null", "-T", "-S"])
@@ -43,8 +56,6 @@ pub(super) fn command(socket: &Path) -> Command {
             "-oControlMaster=no",
             "-oProxyCommand=/usr/bin/false",
             "-oBatchMode=yes",
-            "--",
-            "nodalstudio.invalid",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

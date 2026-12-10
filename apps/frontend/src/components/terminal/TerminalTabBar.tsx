@@ -38,7 +38,7 @@ export interface TerminalTabBarProps {
   onOpenSearch: () => void;
   onOpenPreviewUrl?: (url: string) => void;
   remoteFilesButtonRef?: Ref<HTMLButtonElement>;
-  remoteFiles?: { expanded: boolean; controls: string; onToggle: (event: MouseEvent<HTMLButtonElement>) => void };
+  remoteFiles?: { expanded: boolean; transferring?: boolean; controls: string; onToggle: (event: MouseEvent<HTMLButtonElement>) => void };
 }
 
 function TabRenameInput({
@@ -253,6 +253,8 @@ export function TerminalTabBar({
       <div
         key={tab.id}
         role="tab"
+        id={`terminal-tab-${tab.id}`}
+        aria-controls={`terminal-panel-${tab.id}`}
         tabIndex={selected ? 0 : -1}
         aria-selected={selected}
         className="terminal-tab"
@@ -474,6 +476,7 @@ export function TerminalTabBar({
                 icon={remoteFiles.expanded ? "folderOpen" : "folder"}
                 className="terminal-bar-button"
                 label={t("terminal.remoteFiles.title")}
+                busy={remoteFiles.transferring}
                 aria-expanded={remoteFiles.expanded}
                 aria-controls={remoteFiles.expanded ? remoteFiles.controls : undefined}
                 onClick={remoteFiles.onToggle}

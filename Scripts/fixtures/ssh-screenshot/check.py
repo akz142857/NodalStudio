@@ -1,4 +1,4 @@
-"""Exercise terminal SSH file reads and screenshot uploads against an isolated OpenSSH server."""
+"""Exercise terminal SSH file reads, transfers and screenshot uploads against OpenSSH."""
 import getpass
 import os
 from pathlib import Path
@@ -32,14 +32,30 @@ def write_large_png(path):
 
 def run(root):
     write_large_png(root / "large.png")
+    worktree = root / "remote worktree '远程'"
+    worktree.mkdir()
+    (worktree / "README.md").write_text("# SSH worktree\n")
+    changed = root / "terminal-changed-directory"
     sshd = shutil.which("sshd") or "/usr/sbin/sshd"
     for key in ("host", "client"):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", root / key], check=True)
     (root / "known").write_text("fixture " + (root / "host.pub").read_text())
     shell = shutil.which("tcsh") or "/bin/sh"
+    sftp_server = next(path for path in (
+        shutil.which("sftp-server"), "/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server",
+    ) if path and os.access(path, os.X_OK))
     # Force a long stdout banner and pass the exact app command through the login shell.
     executable(root / "login", f"""
 export PATH={shlex.quote(str(root))}:/usr/bin:/bin
+if test -n "${{SSH_TTY:-}}"; then
+    export NODAL_FIXTURE_WORKTREE={shlex.quote(str(worktree))}
+    export NODAL_FIXTURE_CHANGED={shlex.quote(str(changed))}
+    touch {shlex.quote(str(root / "terminal-ready"))}
+    exec /bin/sh -i
+fi
+if test "$SSH_ORIGINAL_COMMAND" = {shlex.quote(sftp_server)}; then
+    exec {shlex.quote(sftp_server)}
+fi
 printf '%20000s\\n' banner
 exec {shlex.quote(shell)} -c "$SSH_ORIGINAL_COMMAND"
 """)
@@ -62,6 +78,7 @@ exec /bin/cat "$@"
     config.write_text(f"""HostKey {root}/host
 AuthorizedKeysFile {root}/client.pub
 ForceCommand {root}/login
+Subsystem sftp {sftp_server}
 UsePAM no
 StrictModes no
 PasswordAuthentication no
@@ -71,34 +88,52 @@ AllowTcpForwarding no
 LogLevel ERROR
 PidFile {root}/pid
 """)
-    master = subprocess.Popen([
+    ssh = [
         "ssh", "-F", "/dev/null", "-oIdentitiesOnly=yes", "-oIdentityAgent=none",
         "-i", root / "client", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
         f"-oUserKnownHostsFile={root}/known", "-oGlobalKnownHostsFile=/dev/null",
         f"-oProxyCommand={shlex.quote(sshd)} -i -e -f {shlex.quote(str(config))}",
-        "-S", root / "master", "-oControlMaster=auto", "-oControlPersist=no",
-        "-N", "--", f"{getpass.getuser()}@fixture",
-    ])
+        "-oControlMaster=auto", "-oControlPersist=no",
+    ]
+    target = f"{getpass.getuser()}@fixture"
+    master = subprocess.Popen([
+        *ssh, "-S", root / "master", "-tt", "--", target,
+    ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    command_only = None
     try:
+        command_only = subprocess.Popen([*ssh, "-S", root / "command-only", "-N", "--", target])
         for _ in range(200):
-            if (root / "master").exists():
+            if all((root / name).exists() for name in ("master", "command-only", "terminal-ready")):
                 break
-            if master.poll() is not None:
+            if master.poll() is not None or command_only.poll() is not None:
                 raise RuntimeError("SSH authentication failed")
             time.sleep(0.05)
         else:
             raise TimeoutError("SSH master did not start")
+        master.stdin.write(b'cd "$NODAL_FIXTURE_WORKTREE" && touch "$NODAL_FIXTURE_CHANGED"\n')
+        master.stdin.flush()
+        for _ in range(120):
+            if changed.exists():
+                break
+            time.sleep(0.05)
+        else:
+            raise TimeoutError("The SSH terminal did not enter the worktree")
         print(f"OpenSSH authenticated. Remote login shell: {shell}. Banner: 20001 bytes.", flush=True)
         subprocess.run([
             "cargo", "test", "--locked", "-p", "nodalstudio-desktop", "--lib",
             "--", "--ignored", "--exact", "--test-threads=1",
             "terminal::remote_files::tests::reads_paths_over_an_existing_ssh_connection",
+            "terminal::remote_transfer::copy::tests::transfers_files_and_folders_over_the_terminal_connection",
             "terminal::screenshot::tests::real_ssh_upload_and_offline_cleanup",
         ], cwd=REPO, env={**os.environ, "NODAL_TEST_SCREENSHOT_FIXTURE": str(root)}, check=True)
     finally:
         (root / "resume").touch()
+        if command_only is not None:
+            command_only.terminate()
         master.terminate()
         master.wait(timeout=5)
+        if command_only is not None:
+            command_only.wait(timeout=5)
 
 
 if __name__ == "__main__":

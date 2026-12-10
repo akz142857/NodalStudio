@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import * as agentDriver from "../../platform/agent-cli-driver";
-import type { TerminalPlatform, TerminalRemotePath, TerminalStreamEvent } from "../../platform/terminal";
+import type { TerminalPlatform, TerminalRemoteDrop, TerminalRemotePath, TerminalRemoteTransferOutcome, TerminalStreamEvent } from "../../platform/terminal";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import { AgentSessionTerminal } from "../agents/AgentSessionTerminal";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
@@ -25,6 +25,7 @@ vi.mock("@xterm/xterm", () => {
     options: Record<string, unknown> = {};
     onTerminalData?: (data: string) => void;
     unicode = { activeVersion: "6" };
+    modes = { bracketedPasteMode: false };
     buffer = { active: { type: "normal", viewportY: 0, baseY: 0 }, onBufferChange: () => ({ dispose: () => {} }) };
     parser = {
       registerOscHandler: (code: number, handler: (payload: string) => boolean) => {
@@ -699,6 +700,113 @@ describe("TerminalWorkspace", () => {
     expect(client.getQueryData(directoryKey)).toBeUndefined();
   });
 
+  it("opens remote files at the live terminal directory even when the shell has not reported it", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({
+      sessionId: "ssh-cwd", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester",
+    });
+    const read = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>()
+      .mockResolvedValueOnce({ kind: "directory", path: "/work/project", entries: [{ name: "src", kind: "directory" }], truncated: false })
+      .mockResolvedValueOnce({ kind: "directory", path: "/work/another-project", entries: [{ name: "docs", kind: "directory" }], truncated: false })
+      .mockRejectedValueOnce("workingDirectoryUnavailable")
+      .mockResolvedValueOnce({ kind: "directory", path: "/Users/tester", entries: [], truncated: false });
+    api.readRemotePath = read;
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    const trigger = await screen.findByRole("button", { name: "Remote files" });
+    fireEvent.click(trigger);
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    expect(await panel.findByRole("treeitem", { name: "src" })).toBeVisible();
+    expect(panel.getByRole("textbox", { name: "Remote path" })).toHaveValue("/work/project");
+    expect(read).toHaveBeenCalledExactlyOnceWith("ssh-cwd", null, "directory");
+
+    fireEvent.click(panel.getByRole("button", { name: "Open terminal’s working directory" }));
+    expect(await panel.findByRole("treeitem", { name: "docs" })).toBeVisible();
+    expect(panel.getByRole("textbox", { name: "Remote path" })).toHaveValue("/work/another-project");
+    expect(read).toHaveBeenNthCalledWith(2, "ssh-cwd", null, "directory");
+
+    fireEvent.click(panel.getByRole("button", { name: "Close remote files" }));
+    fireEvent.click(trigger);
+    const reopened = within(screen.getByRole("complementary", { name: "Remote files" }));
+    expect(await reopened.findByRole("alert")).toHaveTextContent("Could not determine the terminal’s current directory");
+    expect(reopened.getByRole("textbox", { name: "Remote path" })).toHaveValue("");
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenLastCalledWith("ssh-cwd", null, "directory");
+
+    fireEvent.click(reopened.getByRole("button", { name: "Open home directory" }));
+    expect(await reopened.findByText("This directory is empty.")).toBeVisible();
+    expect(read).toHaveBeenLastCalledWith("ssh-cwd", "~", "directory");
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("uploads a native drop to its folder and offers download without opening a preview", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-transfer", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester" });
+    let uploaded = false;
+    const read = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>((_session, path) => Promise.resolve(path === "/work/project/docs" ? {
+      kind: "directory", path, truncated: false,
+      entries: uploaded ? [{ name: "diagram.bin", kind: "file" }] : [],
+    } : { kind: "directory", path: "/work/project", truncated: false,
+      entries: [{ name: "docs", kind: "directory" }, { name: "data.bin", kind: "file" }] }));
+    api.readRemotePath = read;
+    let onDrop: ((event: TerminalRemoteDrop) => void) | undefined;
+    let finish!: (outcome: TerminalRemoteTransferOutcome) => void;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>()
+      .mockImplementationOnce((_session, _id, _request, progress) => {
+        progress({ bytes: 1024, items: 1 });
+        return new Promise((resolve) => { finish = resolve; });
+      })
+      .mockResolvedValueOnce({ completed: 0, issue: "exists", item: "data.bin", residue: null });
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: (callback) => {
+      onDrop = callback;
+      return Promise.resolve(() => { if (onDrop === callback) onDrop = undefined; });
+    } };
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    const folder = await panel.findByRole("button", { name: "docs" });
+    const file = panel.getByRole("button", { name: "data.bin" });
+    fireEvent.click(folder);
+    await panel.findByText("This directory is empty.");
+    await waitFor(() => expect(onDrop).toBeDefined());
+
+    const hitTest = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+    const elementFromPoint = vi.fn().mockReturnValue(file);
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: elementFromPoint });
+    try {
+      act(() => { onDrop?.({ type: "drop", x: 200, y: 200, token: "test-token" }); });
+      expect(start).not.toHaveBeenCalled();
+      elementFromPoint.mockReturnValue(folder);
+      act(() => { onDrop?.({ type: "over", x: 200, y: 200 }); });
+      expect(folder).toHaveAttribute("data-remote-drop-active");
+      expect(panel.getByText("/work/project/docs")).toBeVisible();
+      act(() => { onDrop?.({ type: "drop", x: 200, y: 200, token: "test-token" }); });
+      expect(start).toHaveBeenCalledWith("ssh-transfer", expect.any(String),
+        { kind: "uploadDrop", directory: "/work/project/docs", token: "test-token" }, expect.any(Function));
+      expect(folder).not.toHaveAttribute("data-remote-drop-active");
+      expect(panel.getByRole("button", { name: "Cancel transfer" })).toBeEnabled();
+      uploaded = true;
+      act(() => { finish({ completed: 1, issue: null, item: "diagram.bin", residue: null }); });
+      expect(await panel.findByRole("button", { name: "diagram.bin" })).toBeVisible();
+      expect(panel.getByRole("button", { name: "docs" })).toBe(folder);
+      expect(folder).toHaveAttribute("aria-expanded", "true");
+      expect(read.mock.calls.map(([, path]) => path)).toEqual([null, "/work/project/docs", "/work/project/docs"]);
+
+      fireEvent.keyDown(file, { key: "F10", shiftKey: true });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Download file to…" }));
+      expect(start).toHaveBeenLastCalledWith("ssh-transfer", expect.any(String),
+        { kind: "download", path: "/work/project/data.bin", expected: "file" }, expect.any(Function));
+      expect(await panel.findByRole("alert")).toHaveTextContent("An item with the same name already exists");
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      if (hitTest) Object.defineProperty(document, "elementFromPoint", hitTest);
+      else Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
+
   it("keeps directory rows in place during expansion and when a refresh fails", async () => {
     const { api, mocks } = createMockTerminalApi();
     mocks.spawn.mockResolvedValueOnce({
@@ -822,7 +930,7 @@ paths:
     }
   });
 
-  it("uploads successive snapshots in paste order and separates the paths without sending Return", async () => {
+  it("queues native text behind pending screenshots and separates the screenshot paths", async () => {
     const { api, mocks } = createMockTerminalApi();
     mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
     let finish!: (path: string) => void;
@@ -837,14 +945,71 @@ paths:
       const file = { type: "image/png", size: 1, arrayBuffer: () => Promise.resolve(new Uint8Array([byte]).buffer) };
       expect(fireEvent.paste(host, { clipboardData: { files: [file], items: [] } })).toBe(false);
     }
-    await waitFor(() => expect(upload).toHaveBeenCalledExactlyOnceWith("ssh-1", new Uint8Array([1])));
+    await waitFor(() => expect(upload).toHaveBeenCalledExactlyOnceWith("ssh-1", new Uint8Array([1]), expect.any(AbortSignal)));
+    expect(fireEvent.paste(host, { clipboardData: { files: [], items: [], getData: () => " note" } })).toBe(false);
     expect(mocks.write).not.toHaveBeenCalled();
     await act(() => { finish("/tmp/first.png"); return Promise.resolve(); });
-    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(2));
-    expect(upload.mock.calls[1]).toEqual(["ssh-1", new Uint8Array([2])]);
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(3));
+    expect(upload.mock.calls[1]).toEqual(["ssh-1", new Uint8Array([2]), expect.any(AbortSignal)]);
     expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
-      .toEqual([["ssh-1", "/tmp/first.png"], ["ssh-1", " /tmp/second.jpg"]]);
-    expect(fireEvent.paste(host, { clipboardData: { files: [], items: [], getData: () => "hello" } })).toBe(true);
+      .toEqual([["ssh-1", "/tmp/first.png"], ["ssh-1", " /tmp/second.jpg"], ["ssh-1", " note"]]);
+  });
+
+  it("reviews multiline terminal paste before sending and lets the user cancel", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const host = container.querySelector(".terminal-xterm-host")!;
+    const text = "line one\r\nline two\r\n";
+    const paste = () => fireEvent.paste(host, { clipboardData: { getData: () => text, items: [], files: [] } });
+    expect(paste()).toBe(false);
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Review terminal paste" })).getByRole("button", { name: "Cancel" }));
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(paste()).toBe(false);
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Review terminal paste" })).getByRole("button", { name: "Paste text" }));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+    expect(inputText(mocks.write.mock.calls[0][1])).toBe(text);
+  });
+
+  it("offers plain text when an SSH paste contains both text and an image", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
+    const upload = vi.fn().mockResolvedValue("/tmp/image.png");
+    api.uploadScreenshot = upload;
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    fireEvent.paste(container.querySelector(".terminal-xterm-host")!, {
+      clipboardData: { getData: () => "text", items: [], files: [{ type: "image/png", size: 1 }] },
+    });
+    const review = await screen.findByRole("dialog", { name: "Review terminal paste" });
+    expect(within(review).getByRole("button", { name: "Upload image to dev" })).toBeVisible();
+    expect(upload).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled();
+    fireEvent.click(within(review).getByRole("button", { name: "Paste text" }));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+    expect(inputText(mocks.write.mock.calls[0][1])).toBe("text");
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("cancels a screenshot upload without submitting its path and continues with queued text", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: true, shellName: "dev", initialCwd: "" });
+    const upload = vi.fn<NonNullable<TerminalPlatform["uploadScreenshot"]>>((_id, _bytes, signal) =>
+      new Promise<string>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true })));
+    api.uploadScreenshot = upload;
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const host = container.querySelector(".terminal-xterm-host")!;
+    fireEvent.paste(host, { clipboardData: { items: [], files: [{
+      type: "image/png", size: 1, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)),
+    }] } });
+    await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+    fireEvent.paste(host, { clipboardData: { getData: () => "after cancel", items: [], files: [] } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel screenshot upload" }));
+    expect(await screen.findByText("Screenshot upload cancelled.")).toBeVisible();
+    expect(upload.mock.calls[0][2]?.aborted).toBe(true);
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+    expect(inputText(mocks.write.mock.calls[0][1])).toBe("after cancel");
   });
 
   it("never sends a late upload result into a changed prompt or replacement SSH session", async () => {
@@ -869,13 +1034,13 @@ paths:
       terminalInput[0]("\r");
     });
     await act(() => { finish("/tmp/first.jpg"); return Promise.resolve(); });
-    expect(screen.getByText(/Terminal input changed/)).toHaveTextContent("/tmp/first.jpg");
+    expect(screen.getByText(/Image ready/)).toHaveTextContent("/tmp/first.jpg");
     expect(mocks.write.mock.calls.map(([, data]) => inputText(data))).toEqual(["\r"]);
     fireEvent.click(screen.getByRole("button", { name: "Insert path" }));
     paste();
     await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
     act(() => listeners.get("ssh-0")?.({ kind: "exit", exitCode: 1 }));
-    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
     await screen.findByText("Running");
     await act(() => { finish("/tmp/stale.jpg"); return Promise.resolve(); });
     expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
@@ -899,7 +1064,7 @@ paths:
       const host = container.querySelector(".terminal-xterm-host")!;
       expect(read).not.toHaveBeenCalled();
       fireEvent.contextMenu(host);
-      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Paste \(images upload to/ }));
       await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
       fireEvent.paste(host, { clipboardData: { files: [], items: [], types: ["image/png"] } });
       expect(await screen.findByText(/This paste contained no readable image/)).toBeVisible();
@@ -908,7 +1073,7 @@ paths:
       expect(read).toHaveBeenCalledTimes(1);
       read.mockRejectedValueOnce(new Error("Permission denied"));
       fireEvent.contextMenu(host);
-      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Paste \(images upload to/ }));
       expect(await screen.findByText(/No readable text or image/)).toBeVisible();
       expect(readText).not.toHaveBeenCalled();
       expect(upload).toHaveBeenCalledTimes(1);
@@ -916,7 +1081,7 @@ paths:
       let grantRead!: (items: unknown[]) => void;
       read.mockImplementationOnce(() => new Promise((resolve) => { grantRead = resolve; }));
       fireEvent.contextMenu(host);
-      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Paste \(images upload to/ }));
       act(() => {
         terminalKey[0]({ key: "\r", domEvent: new KeyboardEvent("keydown", { key: "Enter" }) });
         terminalInput[0]("\r");
@@ -985,7 +1150,7 @@ paths:
       await waitFor(() => expect(upload).toHaveBeenCalledTimes(3));
       await act(() => { finish("/tmp/manual2.png"); return Promise.resolve(); });
       expect(mocks.write.mock.calls.map(([, data]) => inputText(data)).at(-1)).toBe("\x15");
-      expect(screen.getByText(/Terminal input changed/)).toHaveTextContent("/tmp/manual1.png /tmp/manual2.png");
+      expect(screen.getByText(/Image ready/)).toHaveTextContent("/tmp/manual1.png /tmp/manual2.png");
       fireEvent.click(screen.getByRole("button", { name: "Insert path" }));
       expect(mocks.write.mock.calls.map(([, data]) => inputText(data)).at(-1)).toBe("/tmp/manual1.png /tmp/manual2.png");
     } finally {
@@ -1102,7 +1267,29 @@ paths:
     expect(mocks.kill).toHaveBeenCalledWith("session-2");
   });
 
-  it("closes pane automatically on interactive exit and keeps banner only on immediate startup crash", async () => {
+  it("confirms closing other tabs when an SSH session would be ended", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-active", sessionKind: "ssh", shellName: "review host", initialCwd: "" });
+    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+    await screen.findByText("SSH · review host");
+    const closeOthers = () => {
+      fireEvent.contextMenu(screen.getAllByRole("tab")[0]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Close Others" }));
+    };
+    closeOthers();
+    const dialog = screen.getByRole("dialog", { name: "Close other terminal tabs?" });
+    expect(mocks.kill).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    closeOthers();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close Others" }));
+    await waitFor(() => expect(mocks.kill).toHaveBeenCalledWith("ssh-active"));
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+  });
+
+  it("closes clean exits and retains diagnostics on a late SSH disconnect", async () => {
     const { api, listeners, mocks } = createMockTerminalApi();
     render(<Harness api={api} />);
 
@@ -1115,22 +1302,24 @@ paths:
     listeners.get("session-2")?.({ kind: "exit", exitCode: 0 });
     await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
 
-    // Immediate non-zero exit right after spawn (< 1.5s) keeps the tab open with Restart/Close banner
     listeners.get("session-1")?.({ kind: "exit", exitCode: 1 });
     expect(await screen.findByText(/exited with code 1/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Restart" })).toBeTruthy();
 
-    // After running for > 1.5s, even a non-zero exit (e.g. zsh `exit` inheriting `$?=1`) closes automatically
-    const nowSpy = vi.spyOn(Date, "now");
-    const base = Date.now();
-    nowSpy.mockReturnValue(base);
+    mocks.spawn.mockImplementationOnce((_input, handle) => {
+      listeners.set("ssh-disconnect", handle);
+      return Promise.resolve({ sessionId: "ssh-disconnect", shellName: "example", initialCwd: "", sessionKind: "ssh" });
+    });
     fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
     await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(3));
     expect(screen.getAllByRole("tab")).toHaveLength(2);
-    nowSpy.mockReturnValue(base + 3000);
-    listeners.get("session-3")?.({ kind: "exit", exitCode: 1 });
-    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
-    nowSpy.mockRestore();
+    listeners.get("ssh-disconnect")?.({ kind: "exit", exitCode: 255 });
+    expect(await screen.findByText(/exited with code 255/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy recent output" })).toBeVisible();
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    act(() => terminalInput[2]("discard after exit"));
+    expect(mocks.write).not.toHaveBeenCalled();
   });
 
   it("reorders tabs by dragging horizontally with pointer events", async () => {

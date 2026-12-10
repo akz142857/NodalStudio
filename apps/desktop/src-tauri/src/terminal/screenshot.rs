@@ -1,11 +1,13 @@
 //! Upload clipboard images on a second channel of the selected terminal's SSH connection.
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::ipc::{InvokeBody, Request};
 use tauri::{AppHandle, Manager, State};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::TerminalState;
@@ -25,6 +27,86 @@ const RECEIVER: &str = concat!(
     r#"printf "%s\n" "$1"; trap - 0 HUP INT TERM"#,
 );
 static UPLOADS: Semaphore = Semaphore::const_new(3);
+
+#[derive(Default)]
+pub(super) struct ScreenshotUploadSlot(Mutex<Option<UploadTicket>>);
+
+struct UploadTicket {
+    id: Uuid,
+    created: Instant,
+    started: bool,
+    cancel: CancellationToken,
+}
+
+struct UploadJob<'a> {
+    slot: &'a ScreenshotUploadSlot,
+    id: Uuid,
+    cancel: CancellationToken,
+}
+
+impl ScreenshotUploadSlot {
+    fn reserve(&self) -> Result<Uuid, String> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| "Could not prepare screenshot upload.")?;
+        if slot.as_ref().is_some_and(|ticket| {
+            ticket.started || ticket.created.elapsed() < Duration::from_mins(1)
+        }) {
+            return Err("A screenshot upload is already pending in this session.".into());
+        }
+        let id = Uuid::new_v4();
+        *slot = Some(UploadTicket {
+            id,
+            created: Instant::now(),
+            started: false,
+            cancel: CancellationToken::new(),
+        });
+        Ok(id)
+    }
+
+    fn start(&self, id: Uuid) -> Result<UploadJob<'_>, String> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| "Could not start screenshot upload.")?;
+        let ticket = slot
+            .as_mut()
+            .filter(|ticket| {
+                ticket.id == id
+                    && !ticket.started
+                    && ticket.created.elapsed() < Duration::from_mins(1)
+            })
+            .ok_or("Screenshot upload was cancelled or expired.")?;
+        ticket.started = true;
+        Ok(UploadJob {
+            slot: self,
+            id,
+            cancel: ticket.cancel.clone(),
+        })
+    }
+
+    fn cancel(&self, id: Uuid) {
+        if let Ok(mut slot) = self.0.lock()
+            && let Some(ticket) = slot.as_ref().filter(|ticket| ticket.id == id)
+        {
+            ticket.cancel.cancel();
+            if !ticket.started {
+                *slot = None;
+            }
+        }
+    }
+}
+
+impl Drop for UploadJob<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.0.lock()
+            && slot.as_ref().is_some_and(|ticket| ticket.id == self.id)
+        {
+            *slot = None;
+        }
+    }
+}
 
 fn image_extension(bytes: &[u8]) -> Result<&'static str, String> {
     if bytes.len() > MAX_BYTES {
@@ -93,18 +175,43 @@ async fn upload(socket: &Path, id: Uuid, bytes: &[u8], extension: &str) -> Resul
 }
 
 #[tauri::command]
+pub(crate) fn terminal_prepare_screenshot_upload(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+) -> Result<Uuid, String> {
+    let session = state.get(session_id)?;
+    session.ssh_channel()?;
+    session.screenshot_upload.reserve()
+}
+
+#[tauri::command]
+pub(crate) fn terminal_cancel_screenshot_upload(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+    upload_id: Uuid,
+) {
+    if let Ok(session) = state.get(session_id) {
+        session.screenshot_upload.cancel(upload_id);
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn terminal_upload_screenshot(
     app: AppHandle,
     state: State<'_, TerminalState>,
     request: Request<'_>,
 ) -> Result<String, String> {
-    let session_id = request
-        .headers()
-        .get("x-nodal-session-id")
-        .and_then(|id| id.to_str().ok())
-        .and_then(|id| id.parse::<Uuid>().ok())
-        .ok_or("Missing SSH session ID.")?;
+    let header_id = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|id| id.to_str().ok())
+            .and_then(|id| id.parse::<Uuid>().ok())
+    };
+    let session_id = header_id("x-nodal-session-id").ok_or("Missing SSH session ID.")?;
+    let id = header_id("x-nodal-upload-id").ok_or("Missing screenshot upload ID.")?;
     let session = state.get(session_id)?;
+    let job = session.screenshot_upload.start(id)?;
     let (socket, cancelled) = session.ssh_channel()?;
     let _permit = UPLOADS
         .try_acquire()
@@ -129,6 +236,7 @@ pub(crate) async fn terminal_upload_screenshot(
     tokio::select! {
         biased;
         () = cancelled.cancelled() => Err("The SSH session has ended.".into()),
+        () = job.cancel.cancelled() => Err("Screenshot upload was cancelled.".into()),
         result = while_online(offline, OFFLINE.to_owned(), upload(&socket, Uuid::new_v4(), &bytes, extension)) => result,
     }
 }
@@ -143,6 +251,24 @@ mod tests {
     use tokio::sync::watch;
 
     const SAMPLE: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\n$(false)";
+
+    #[test]
+    fn screenshot_cancellation_is_scoped_to_the_reserved_upload() {
+        let slot = ScreenshotUploadSlot::default();
+        let pending = slot.reserve().unwrap();
+        slot.cancel(pending);
+        assert!(slot.start(pending).is_err());
+
+        let active = slot.reserve().unwrap();
+        let job = slot.start(active).unwrap();
+        slot.cancel(pending);
+        assert!(!job.cancel.is_cancelled());
+        slot.cancel(active);
+        assert!(job.cancel.is_cancelled());
+        assert!(slot.reserve().is_err());
+        drop(job);
+        assert!(slot.reserve().is_ok());
+    }
 
     fn receive_with_shell(shell: &str, id: Uuid, expected: usize) -> Output {
         use std::io::Write;

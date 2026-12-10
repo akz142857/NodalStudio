@@ -1,8 +1,10 @@
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
+import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
+import { ModalSurface } from "../../design-system/ModalSurface";
 import { useResolvedTheme } from "../../design-system/theme";
 import { readPanelWidth, writePanelWidth } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
@@ -23,6 +25,7 @@ import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } f
 import type { TerminalCommandSummary } from "./terminal-command-history";
 import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
 import { TerminalRemoteFilesPanel } from "./TerminalRemoteFilesPanel";
+import { createRemoteTransferStore } from "./terminal-remote-transfer-store";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
@@ -137,7 +140,17 @@ export function TerminalWorkspace({
   const filesSession = remoteFiles && remoteFileSession(remoteFilesPane) === remoteFiles.sessionId ? remoteFiles : undefined;
   const activeRemoteSession = remoteFileSession(activePane);
   const remoteFilesOpen = filesSession !== undefined && filesSession.sessionId === activeRemoteSession;
-  const copyRemoteText = useCallback((text: string) => { void writeTerminalClipboard(text, api); }, [api]);
+  const [remoteTransferStore] = useState(createRemoteTransferStore);
+  const transferring = useStore(remoteTransferStore, (jobs) => {
+    const job = activeRemoteSession ? jobs[activeRemoteSession] : undefined;
+    return Boolean(job && !job.outcome);
+  });
+  useEffect(() => {
+    const connected = new Set(Object.values(panes).map(remoteFileSession));
+    const jobs = remoteTransferStore.getState();
+    const remaining = Object.entries(jobs).filter(([session]) => connected.has(session));
+    if (remaining.length !== Object.keys(jobs).length) remoteTransferStore.setState(Object.fromEntries(remaining), true);
+  }, [panes, remoteTransferStore]);
   const closeRemoteFiles = useCallback(() => {
     setRemoteFiles(undefined);
     remoteFilesButton.current?.focus({ preventScroll: true });
@@ -155,6 +168,7 @@ export function TerminalWorkspace({
   const [toast, setToast] = useState<string | undefined>(undefined);
   const [commandsByPane, setCommandsByPane] = useState<Record<string, TerminalCommandSummary[]>>({});
   const [failuresOnly, setFailuresOnly] = useState(false);
+  const [closeOthersConfirm, setCloseOthersConfirm] = useState<{ keep: string; targets: string[]; active: number }>();
   const [tabMenu, setTabMenu] = useState<{
     x: number;
     y: number;
@@ -171,6 +185,13 @@ export function TerminalWorkspace({
     setToast(message);
     toastTimerRef.current = window.setTimeout(() => setToast(undefined), 2000);
   }, []);
+
+  const copyWorkspaceText = useCallback((text: string, success?: string) => {
+    void writeTerminalClipboard(text, api).then((ok) => {
+      if (!ok) showToast(t("terminal.copyMode.failed"));
+      else if (success) showToast(success);
+    });
+  }, [api, showToast, t]);
 
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
@@ -632,26 +653,27 @@ export function TerminalWorkspace({
   }, [clearPinnedCloseConfirm, handleClosePane, handleCloseTab, store, t]);
 
   const handlePaneExit = useCallback(
-    (tabId: string, paneId: string, exitCode: number | null, livedMs: number) => {
+    (tabId: string, paneId: string, exitCode: number | null, signal?: string) => {
       const state = store.getState();
       const tab = state.tabs.find((item) => item.id === tabId);
-      if (tab?.kind !== "terminal") return;
+      const ended = state.panes[paneId];
+      if (tab?.kind !== "terminal" || !ended) return;
       const isSolePane = collectPaneIds(tab.root).length === 1;
-      // Keep the pane open only for pinned single-pane tabs or immediate startup crashes
-      // (non-zero exit within 1.5s of spawn). Interactive `exit` / Ctrl+D closes immediately
-      // even when the shell inherits a non-zero `$?` from the previous command.
-      const immediateCrash = exitCode !== 0 && exitCode !== null && livedMs < 1500;
-      if (!immediateCrash && !(isSolePane && tab.pinned)) {
-        const toKill = store.getState().closePane(tabId, paneId);
-        killSessions(toKill);
+      const cleanExit = exitCode === 0 && !signal && ended.status !== "error";
+      if (cleanExit && !(isSolePane && tab.pinned)) {
+        state.closePane(tabId, paneId);
         return;
       }
-      store.getState().updatePane(paneId, {
-        status: "exited",
+      state.updatePane(paneId, {
+        sessionId: undefined,
+        sshChannelAvailable: false,
+        status: ended.status === "error" ? "error" : "exited",
         exitCode,
+        exitSignal: signal,
       });
+      if (!cleanExit) handlePaneAttention(tabId);
     },
-    [killSessions, store],
+    [handlePaneAttention, store],
   );
 
   const handleRestartPane = useCallback(
@@ -780,6 +802,19 @@ export function TerminalWorkspace({
   const canCloseOthers = Boolean(
     menuTab && tabs.some((item) => item.id !== menuTab.id && !item.pinned),
   );
+  const closeOthers = (id: string) => {
+    const state = store.getState();
+    const others = state.tabs.filter((tab) => tab.id !== id && !tab.pinned);
+    const active = others
+      .flatMap((tab) => tab.kind === "terminal" ? collectPaneIds(tab.root) : [])
+      .filter((paneId) => {
+        const pane = state.panes[paneId];
+        return pane?.status === "running" && (pane.sshHostId || pane.sessionKind === "ssh"
+          || controllersRef.current.get(paneId)?.isCommandRunning?.());
+      }).length;
+    if (active > 0) setCloseOthersConfirm({ keep: id, targets: others.map((tab) => tab.id), active });
+    else killSessions(state.closeOtherTabs(id));
+  };
 
   const sshHostSessions = useMemo(() => {
     const counts: Record<string, { running: number; spawning: number }> = {};
@@ -846,6 +881,7 @@ export function TerminalWorkspace({
         remoteFilesButtonRef={remoteFilesButton}
         remoteFiles={api.readRemotePath && activePane && activeRemoteSession ? {
           expanded: remoteFilesOpen,
+          transferring,
           controls: remoteFilesId,
           onToggle: (event) => setRemoteFiles(remoteFilesOpen ? undefined : {
             paneId: activePane.paneId, sessionId: activeRemoteSession, focusPathOnOpen: event.detail === 0,
@@ -892,7 +928,8 @@ export function TerminalWorkspace({
           tabs.map((tab) => {
             const tabVisible = visible && tab.id === activeTabId;
             if (tab.kind === "markdown") return (
-              <div key={tab.id} role="tabpanel" className="terminal-tab-panel" hidden={tab.id !== activeTabId}>
+              <div key={tab.id} id={`terminal-panel-${tab.id}`} aria-labelledby={`terminal-tab-${tab.id}`}
+                role="tabpanel" className="terminal-tab-panel" hidden={tab.id !== activeTabId}>
                 {codeReview && <TerminalMarkdownPreview api={codeReview} document={tab.document} visible={tabVisible}
                   onOpenInCode={codeNavigation?.open} />}
               </div>
@@ -903,6 +940,8 @@ export function TerminalWorkspace({
               <div
                 key={tab.id}
                 role="tabpanel"
+                id={`terminal-panel-${tab.id}`}
+                aria-labelledby={`terminal-tab-${tab.id}`}
                 className="terminal-tab-panel terminal-shell-panel"
                 style={shellPaletteStyle}
                 hidden={tab.id !== activeTabId}
@@ -923,7 +962,7 @@ export function TerminalWorkspace({
                         pane={pane}
                         settings={settings}
                         colorMode={palette ? undefined : colorMode}
-                        visible={tabVisible}
+                        visible={tabVisible && (!tab.zoomedPaneId || tab.zoomedPaneId === paneId)}
                         isActive={tab.activePaneId === pane.paneId}
                         isSplit={isSplit}
                         isZoomed={tab.zoomedPaneId === pane.paneId}
@@ -938,7 +977,8 @@ export function TerminalWorkspace({
                         onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
                         onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
                         onPaneAttention={() => handlePaneAttention(tab.id)}
-                        onPaneExit={(id, exitCode, livedMs) => handlePaneExit(tab.id, id, exitCode, livedMs)}
+                        onNotify={showToast}
+                        onPaneExit={(id, exitCode, signal) => handlePaneExit(tab.id, id, exitCode, signal)}
                         onClosePane={(id) => handleClosePane(tab.id, id)}
                         onRestartPane={handleRestartPane}
                         onSearchOpenChange={(id, open) =>
@@ -956,7 +996,8 @@ export function TerminalWorkspace({
         {filesSession && api.readRemotePath && <TerminalRemoteFilesPanel key={filesSession.sessionId}
           id={remoteFilesId} sessionId={filesSession.sessionId} visible={visible && remoteFilesOpen}
           host={remoteFilesPane?.sshHostName || remoteFilesPane?.shellName || "SSH"} terminalDirectory={remoteFilesPane?.cwd}
-          focusPathOnOpen={filesSession.focusPathOnOpen} readPath={api.readRemotePath} onCopy={copyRemoteText} onClose={closeRemoteFiles} />}
+          focusPathOnOpen={filesSession.focusPathOnOpen} readPath={api.readRemotePath} onCopy={copyWorkspaceText} onClose={closeRemoteFiles}
+          transferPlatform={api.remoteTransfers} transferStore={remoteTransferStore} />}
 
         {toast && (
           <div className="terminal-toast" role="status" aria-live="polite">
@@ -1105,8 +1146,7 @@ export function TerminalWorkspace({
                               const ctrl = controllersRef.current.get(activePane.paneId);
                               const read = ctrl?.readCommandOutput?.(cmd.id);
                               if (read?.ok) {
-                                void writeTerminalClipboard(read.text, api);
-                                showToast(t("terminal.history.copied"));
+                                copyWorkspaceText(read.text, t("terminal.history.copied"));
                               } else {
                                 showToast(t("terminal.history.outputEvicted"));
                               }
@@ -1143,14 +1183,10 @@ export function TerminalWorkspace({
           }}
           onTogglePin={() => store.getState().togglePinTab(menuTab.id)}
           onCopyTabId={() => {
-            void writeTerminalClipboard(menuTab.id, api);
-            showToast(t("terminal.copiedTabId", { value0: menuTab.id }));
+            copyWorkspaceText(menuTab.id, t("terminal.copiedTabId", { value0: menuTab.id }));
           }}
           onClose={() => handleCloseTab(menuTab.id, true)}
-          onCloseOthers={() => {
-            const toKill = store.getState().closeOtherTabs(menuTab.id);
-            killSessions(toKill);
-          }}
+          onCloseOthers={() => closeOthers(menuTab.id)}
           onChangeTitle={() => store.getState().setRenamingTabId(menuTab.id)}
           onSelectColor={(color) => store.getState().setTabColor(menuTab.id, color)}
           onDismiss={(restoreFocus) => {
@@ -1162,6 +1198,25 @@ export function TerminalWorkspace({
           }}
         />
       )}
+
+      {visible && closeOthersConfirm && <ModalSurface label={t("terminal.confirmCloseOthers.title")} onDismiss={() => setCloseOthersConfirm(undefined)}>
+        <div className="terminal-dialog-backdrop">
+          <div className="ds-surface terminal-dialog">
+            <h2>{t("terminal.confirmCloseOthers.title")}</h2>
+            <p>{t("terminal.confirmCloseOthers.active", { count: closeOthersConfirm.active })}</p>
+            <div className="terminal-dialog-actions">
+              <Button type="button" variant="ghost" data-modal-focus onClick={() => setCloseOthersConfirm(undefined)}>{t("ops.cancel")}</Button>
+              <Button type="button" variant="danger" onClick={() => {
+                const state = store.getState();
+                setCloseOthersConfirm(undefined);
+                if (!state.tabs.some((tab) => tab.id === closeOthersConfirm.keep)) return;
+                state.selectTab(closeOthersConfirm.keep);
+                killSessions(closeOthersConfirm.targets.flatMap((tab) => state.closeTab(tab)));
+              }}>{t("terminal.menu.closeOthers")}</Button>
+            </div>
+          </div>
+        </div>
+      </ModalSurface>}
 
       {visiblePinnedCloseHint && createPortal(
         <div className="quit-shortcut-hint" role="status">

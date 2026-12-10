@@ -3,7 +3,7 @@ import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
 import type { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Button } from "../../design-system/Button";
 import { useEventTranslator, useI18n } from "../../i18n";
 import type { CodeFileOpenRequest } from "../../platform/code-review";
@@ -22,10 +22,9 @@ import {
   type InteractiveCliRuntimeOptions,
 } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
-import { writeTerminalClipboard } from "../terminal/terminal-clipboard";
+import { attachTerminalPointerCopy, registerTerminalProgramClipboard, writeTerminalClipboard } from "../terminal/terminal-clipboard";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "../terminal/terminal-input";
 import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
-import { parseOsc52 } from "../terminal/terminal-osc";
 import { TerminalInputPausedBanner } from "../terminal/TerminalInputPausedBanner";
 import { terminalPathAtPoint, type TerminalPath } from "../terminal/terminal-paths";
 import {
@@ -125,6 +124,26 @@ export function AgentSessionTerminal({
   const providerSessionIdRef = useRef(providerSessionId);
   const nativeSessionRef = useRef(nativeSession);
   const localSessionIdRef = useRef(localSessionId);
+  const visibleRef = useRef(visible);
+  const programClipboardSession = useRef<string | undefined>(undefined);
+  const [allowProgramClipboard, setAllowProgramClipboard] = useState(false);
+  const [clipboardFeedback, setClipboardFeedback] = useState<"failed" | "programCopied">();
+
+  useLayoutEffect(() => {
+    visibleRef.current = visible;
+  }, [visible]);
+
+  useEffect(() => {
+    if (!clipboardFeedback) return;
+    const timer = window.setTimeout(() => setClipboardFeedback(undefined), 2200);
+    return () => window.clearTimeout(timer);
+  }, [clipboardFeedback]);
+
+  const copyText = useCallback((text: string | undefined) => {
+    if (text) void writeTerminalClipboard(text, terminalApi).then((ok) => {
+      if (!ok && visibleRef.current) setClipboardFeedback("failed");
+    });
+  }, [terminalApi]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -264,6 +283,8 @@ export function AgentSessionTerminal({
   useEffect(() => {
     if (!terminalApi || !cwd || !hostRef.current || terminalBlocked) return;
     setInputPaused(false);
+    programClipboardSession.current = undefined;
+    setAllowProgramClipboard(false);
     let disposed = false;
     const container = hostRef.current;
     const apple = usesAppleKeyboard();
@@ -321,21 +342,13 @@ export function AgentSessionTerminal({
       if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
     });
 
-    const osc52Disposable = term.parser?.registerOscHandler(52, (payload) => {
-      const parsed = parseOsc52(payload);
-      if (parsed) {
-        void writeTerminalClipboard(parsed.text, terminalApi);
-      }
-      return true;
-    });
+    const osc52Disposable = registerTerminalProgramClipboard(term, terminalApi,
+      () => Boolean(visibleRef.current && sessionIdRef.current && sessionIdRef.current === programClipboardSession.current),
+      (ok) => setClipboardFeedback(ok ? "programCopied" : "failed"),
+    );
 
-    const selectionDisposable = term.onSelectionChange(() => {
-      if (!settingsRef.current.copyOnSelect || !term.hasSelection()) return;
-      const selection = term.getSelection();
-      if (selection) {
-        void writeTerminalClipboard(selection, terminalApi);
-      }
-    });
+    const selectionDisposable = attachTerminalPointerCopy(term, container,
+      () => visibleRef.current && settingsRef.current.copyOnSelect, copyText);
 
     term.attachCustomKeyEventHandler((event) => {
       const composition = terminalCompositionKeyResult(event);
@@ -375,12 +388,7 @@ export function AgentSessionTerminal({
           if (key === "0") { event.preventDefault(); adjustFontSize("reset"); return false; }
           if (key === "c") {
             event.preventDefault();
-            if (term.hasSelection()) {
-              const selection = term.getSelection();
-              if (selection) {
-                void writeTerminalClipboard(selection, terminalApi);
-              }
-            }
+            if (term.hasSelection()) copyText(term.getSelection());
             return false;
           }
           if (key === "v") return true;
@@ -401,12 +409,7 @@ export function AgentSessionTerminal({
         if (key === "e") { event.preventDefault(); if (!event.repeat) setComposeOpen((prev) => !prev); return false; }
         if (key === "c") {
           event.preventDefault();
-          if (term.hasSelection()) {
-            const selection = term.getSelection();
-            if (selection) {
-              void writeTerminalClipboard(selection, terminalApi);
-            }
-          }
+          if (term.hasSelection()) copyText(term.getSelection());
           return false;
         }
         if (key === "v") { event.preventDefault(); if (!event.repeat) void pasteFromClipboard(); return false; }
@@ -553,6 +556,7 @@ export function AgentSessionTerminal({
       webglAddonRef.current = null;
       const sid = sessionIdRef.current;
       sessionIdRef.current = null;
+      programClipboardSession.current = undefined;
       if (sid) {
         void terminalApi.kill(sid).catch(() => undefined);
       }
@@ -562,7 +566,7 @@ export function AgentSessionTerminal({
       fitAddonRef.current = null;
       searchAddonRef.current = null;
     };
-    }, [clearTerminal, cliSandbox, cwd, eventT, pasteFromClipboard, restartToken, terminalApi, terminalBlocked, tool]);
+    }, [clearTerminal, cliSandbox, copyText, cwd, eventT, pasteFromClipboard, restartToken, terminalApi, terminalBlocked, tool]);
 
   // Apply theme updates dynamically without restarting the CLI session.
   useEffect(() => {
@@ -717,11 +721,6 @@ export function AgentSessionTerminal({
   }, [cwd, pathAtEvent]);
 
   const menuActions = useMemo<SchemaObjectMenuAction[]>(() => {
-    const copyText = (text: string | undefined) => {
-      if (text) {
-        void writeTerminalClipboard(text, terminalApi ?? undefined);
-      }
-    };
     const menuPath = paneMenu?.path;
     const menuCodeFile = paneMenu?.codeFile;
     return [
@@ -745,6 +744,19 @@ export function AgentSessionTerminal({
         disabled: inputPaused,
         run: () => { void pasteFromClipboard(); },
       },
+      ...(status === "running" ? [{
+        label: t("terminal.clipboard.allowProgram"),
+        description: t("terminal.clipboard.allowProgramHint"),
+        checkbox: true,
+        checked: allowProgramClipboard,
+        run: () => {
+          const sid = sessionIdRef.current;
+          if (!sid) return;
+          const allowed = programClipboardSession.current !== sid;
+          programClipboardSession.current = allowed ? sid : undefined;
+          setAllowProgramClipboard(allowed);
+        },
+      }] : []),
       ...(onInjectContext ? [{
         label: t("agentsWorkspace.injectContext"),
         disabled: !canInjectContext,
@@ -770,7 +782,8 @@ export function AgentSessionTerminal({
         run: () => setRestartToken((n) => n + 1),
       },
     ];
-  }, [canInjectContext, clearTerminal, codeNavigation, inputPaused, onInjectContext, paneMenu, pasteFromClipboard, t, terminalApi]);
+  }, [allowProgramClipboard, canInjectContext, clearTerminal, codeNavigation, copyText, inputPaused,
+    onInjectContext, paneMenu, pasteFromClipboard, status, t]);
 
   if (!terminalApi) {
     return (
@@ -885,6 +898,9 @@ export function AgentSessionTerminal({
         </div>
       )}
       <div ref={hostRef} className="agent-session-xterm" />
+      {clipboardFeedback && visible && <div className="terminal-toast" role="status">
+        {t(clipboardFeedback === "failed" ? "terminal.copyMode.failed" : "terminal.clipboard.programCopied")}
+      </div>}
       {status === "running" && !terminalBlocked && (
         <div className="agent-session-compose-dock" data-open={composeOpen ? "true" : "false"}>
           {composeOpen ? (

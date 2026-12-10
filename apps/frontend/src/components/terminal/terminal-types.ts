@@ -57,6 +57,7 @@ export interface TerminalPaneModel {
   fallbackToContainer?: boolean;
   status: "starting" | "running" | "exited" | "error";
   exitCode?: number | null;
+  exitSignal?: string;
   errorCode?: TerminalErrorCode;
   errorMessage?: string;
   restartNonce: number;
@@ -107,6 +108,7 @@ export interface TerminalPaneController {
   pasteCommand?(command: string): boolean;
   isBracketedPasteEnabled?(): boolean;
   isAtShellPrompt?(): boolean;
+  isCommandRunning?(): boolean;
   selectAll(): void;
   openSearch(): void;
   getLastCommandOutput?(): string | undefined;

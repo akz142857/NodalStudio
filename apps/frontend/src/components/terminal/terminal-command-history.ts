@@ -500,6 +500,7 @@ export function createTerminalCommandHistory(
       return extractTextBetween(boundaries.start, boundaries.end);
     },
     isAtPrompt: () => Boolean(prompt && !prompt.isDisposed && !running && term.buffer.active.type === "normal"),
+    isCommandRunning: () => Boolean(running),
     cwdAt(row: number, column: number, length: number) {
       if (term.buffer.active.type !== "normal") return;
       prune();
