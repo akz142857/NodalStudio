@@ -264,4 +264,56 @@ describe("BrowserPreviewPopoverButton", () => {
     });
     expect(screen.queryByRole("checkbox")).toBeNull();
   });
+
+  it("does not trigger an extra bridge status probe when toggling agent browser access or closing the popover", async () => {
+    const getStatus = vi.fn((): Promise<BrowserBridgeStatus> => Promise.resolve({
+      supported: true,
+      state: "disconnected",
+      debugPort: null,
+      browserName: null,
+      profileMode: null,
+      allowedOrigins: [],
+      detectedBinaries: [{ name: "Google Chrome", path: "/Applications/Chrome", kind: "chrome" }],
+      pages: [],
+    }));
+    const { bridge } = createMockBridge({ getStatus });
+    const basePlatform = new WebPlatform();
+    vi.spyOn(platformModule, "getPlatform").mockReturnValue(
+      Object.assign(basePlatform, { browserBridge: bridge }),
+    );
+    const onEnableChange = vi.fn();
+
+    const { rerender } = render(
+      <BrowserPreviewPopoverButton
+        enableBrowserMcp={false}
+        onEnableBrowserMcpChange={onEnableChange}
+        browserMcpMode="observe_only"
+        onBrowserMcpModeChange={vi.fn()}
+        onAttachEvidence={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Browser" }));
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(onEnableChange).toHaveBeenCalledWith(true);
+
+    rerender(
+      <BrowserPreviewPopoverButton
+        enableBrowserMcp
+        onEnableBrowserMcpChange={onEnableChange}
+        browserMcpMode="observe_only"
+        onBrowserMcpModeChange={vi.fn()}
+        onAttachEvidence={vi.fn()}
+      />,
+    );
+
+    // Close the popover; status must not be re-fetched on close.
+    fireEvent.click(screen.getByRole("button", { name: "Browser" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(getStatus).toHaveBeenCalledTimes(2);
+  });
 });

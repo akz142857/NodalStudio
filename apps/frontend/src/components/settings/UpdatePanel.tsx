@@ -2,7 +2,7 @@ import { useI18n } from "../../i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AppSettings, NodalStudioPlatform, RuntimeInfo, UpdateStatus } from "../../platform";
-import { UpdateOperationsBusyError } from "../../platform/desktop-invoke";
+import { classifyUpdateBusyCommand, UpdateOperationsBusyError, type UpdateBusyOperationCategory } from "../../platform/desktop-invoke";
 import { assertUpdateCanRestart } from "../../platform/update-guard";
 import { Button } from "../../design-system/Button";
 import { ActionIcon } from "../ActionIcon";
@@ -167,6 +167,25 @@ function DirectUpdatePanel({ platform, runtime, app, onCheckForUpdates, managed,
     {confirm ? <InstallConfirmation version={status?.availableVersion ?? ""} onCancel={() => setConfirm(false)} onInstall={async () => { assertUpdateCanRestart(); await platform.installUpdate(); }} /> : null}
   </>;
 }
+const busyCategoryKeys = {
+  agent: "updates.activeOperation.agent",
+  ai: "updates.activeOperation.ai",
+  query: "updates.activeOperation.query",
+  export: "updates.activeOperation.export",
+  importBackup: "updates.activeOperation.importBackup",
+  sync: "updates.activeOperation.sync",
+  git: "updates.activeOperation.git",
+  save: "updates.activeOperation.save",
+} as const satisfies Record<Exclude<UpdateBusyOperationCategory, "other">, string>;
+
+function formatBusyInstallError(error: UpdateOperationsBusyError, t: ReturnType<typeof useI18n>["t"]): string {
+  const categories = [...new Set(error.commands.map(classifyUpdateBusyCommand))]
+    .filter((category): category is Exclude<UpdateBusyOperationCategory, "other"> => category !== "other");
+  if (!categories.length) return t("updates.activeOperations");
+  const operations = categories.map((category) => t(busyCategoryKeys[category])).join(t("updates.activeOperation.separator"));
+  return t("updates.activeOperationsDetail", { operations });
+}
+
 function InstallConfirmation({ version, onCancel, onInstall }: { version: string; onCancel: () => void; onInstall: () => Promise<void> }) {
   const { t } = useI18n();
 
@@ -184,7 +203,7 @@ function InstallConfirmation({ version, onCancel, onInstall }: { version: string
     if (pending.current) return;
     pending.current = true; setBusy(true); setError("");
     try { await onInstall(); }
-    catch (e) { setError(e instanceof UpdateOperationsBusyError ? t("updates.activeOperations") : reason(e)); setBusy(false); pending.current = false; }
+    catch (e) { setError(e instanceof UpdateOperationsBusyError ? formatBusyInstallError(e, t) : reason(e)); setBusy(false); pending.current = false; }
   }
   return createPortal(<dialog ref={dialog} className="ds-surface update-confirmation" aria-labelledby="update-install-title" aria-describedby="update-install-description" aria-busy={busy} onKeyDown={(e) => e.stopPropagation()} onCancel={(e) => { e.preventDefault(); if (!pending.current) onCancel(); }}>
     <h2 id="update-install-title">{t("updates.installNodalStudio")}{" "}{version}?</h2>
