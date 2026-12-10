@@ -6,10 +6,12 @@ import type { AgentRunRecord, CodexNativeApproval } from "../../code-view/agents
 import { Button } from "../../../design-system/Button";
 import { AgentUserPromptContent } from "../AgentUserPromptContent";
 import { TurnToolActivityBar } from "../TurnToolActivityBar";
+import { codexAnswerItems } from "../conversation-timeline";
 import {
   AgentTurnRenderer,
   buildTurnMessageBlocks,
   formatTurnDuration,
+  type AgentMessageBlock,
   type AgentTableRef,
 } from "../renderer";
 import { useLiveTurnForRun, type AgentTurnsStore } from "../state/agent-turns-store";
@@ -112,9 +114,10 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   const isLiveThisRun = liveTurn !== null;
   const codexTurn = Boolean(liveTurn?.nativeTurnId || run.codexAppServer);
   const nativeApprovals = liveTurn?.nativeApprovals ?? run.nativeApprovals;
-  const nativeProgress = (liveTurn?.nativeMessages ?? run.nativeMessages)?.filter(
-    item => item.phase !== "final_answer" && item.phase !== "partial_answer" && item.text.trim(),
-  ) ?? [];
+  const nativeMessages = liveTurn?.nativeMessages ?? run.nativeMessages ?? [];
+  const nativeAnswers = codexAnswerItems(nativeMessages);
+  const nativeProgress = nativeMessages.filter((item) =>
+    item.phase !== "final_answer" && item.phase !== "partial_answer" && !nativeAnswers.includes(item) && item.text.trim());
   const latestNativeProgress = nativeProgress.at(-1)?.text;
 
   const liveSnapshot = liveTurn
@@ -131,7 +134,14 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   const turnBlocks = buildTurnMessageBlocks(savedReply, liveSnapshot);
   const trace = turnBlocks.find((block) => block.type === "tool_trace");
   const thinking = turnBlocks.find((block) => block.type === "thinking");
-  const messageBlocks = turnBlocks.filter((block) => block.type !== "tool_trace" && block.type !== "thinking");
+  const messageBlocks: AgentMessageBlock[] = nativeAnswers.length
+    ? [
+      ...nativeAnswers.map((item, index): AgentMessageBlock => ({
+        type: "markdown", id: item.id, text: item.text, streaming: isLiveThisRun && index === nativeAnswers.length - 1,
+      })),
+      ...turnBlocks.filter((block) => block.type === "error"),
+    ]
+    : turnBlocks.filter((block) => block.type !== "tool_trace" && block.type !== "thinking");
   const duration = formatTurnDuration(run.durationMs ?? (run.completedAt ? Date.parse(run.completedAt) - Date.parse(run.startedAt) : null));
   const runWorktreePath = run.worktreePath ?? activeWorktreePath;
   const openRunFile = onOpenFilePath ? (target: { relativePath: string; line?: number; column?: number }) => onOpenFilePath(target, runWorktreePath) : undefined;
@@ -189,11 +199,16 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
         {isLiveThisRun && thinking && <AgentTurnRenderer blocks={[thinking]}
           onCopy={(text) => onCopy(text, t("codeReview.copied"))} markdownClassName="agents-chat-markdown" />}
         {isLiveThisRun && codexTurn && (latestNativeProgress
-          ? <div className="agents-native-progress">{latestNativeProgress}</div>
+          ? <div className="agents-native-progress">
+            <AgentTurnRenderer blocks={[{ type: "markdown", text: latestNativeProgress, streaming: false }]}
+              onCopy={(text) => onCopy(text, t("codeReview.copied"))} onOpenFilePath={openRunFile}
+              markdownClassName="agents-chat-markdown" worktreePath={runWorktreePath} />
+          </div>
           : !trace && !messageBlocks.length && !nativeApprovals?.length
             ? <div className="agents-native-progress" role="status">{t("agentsWorkspace.progress.waiting", { tool: "Codex" })}</div>
             : null)}
-        {isLiveThisRun && !codexTurn && trace && <TurnToolActivityBar toolsUsed={trace.tools} running activities={trace.activities} evidence />}
+        {trace && <TurnToolActivityBar toolsUsed={trace.tools} running={isLiveThisRun}
+          activities={trace.activities} evidence quiet={codexTurn} duration={duration} />}
         {Boolean(progressNotes?.length) && <details className="agents-turn-context">
           <summary>{t("agentsWorkspace.evidence.progressNotes")}</summary>
           <AgentTurnRenderer blocks={buildTurnMessageBlocks({ responseText: progressNotes?.join("\n\n") }, null)}
@@ -215,8 +230,6 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
         {nativeApprovals?.map(approval => <CodexApprovalCard key={approval.id} approval={approval}
           requestId={allowNativeApprovals ? liveTurn?.requestId : undefined} />)}
         {outcome}
-        {trace && (!isLiveThisRun || codexTurn) && <TurnToolActivityBar toolsUsed={trace.tools} running={isLiveThisRun}
-          activities={trace.activities} evidence quiet={codexTurn} duration={duration} />}
         {!isLiveThisRun && nativeProgress.length > 0 && <details className="agents-turn-context">
           <summary>{t("agentsWorkspace.evidence.progressNotes")}</summary>
           <AgentTurnRenderer blocks={buildTurnMessageBlocks({ responseText: nativeProgress.map(item => item.text).join("\n\n") }, null)}

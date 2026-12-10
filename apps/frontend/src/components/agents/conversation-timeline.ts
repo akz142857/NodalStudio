@@ -1,4 +1,4 @@
-import type { AgentRunRecord } from "../code-view/agents/agent-types";
+import type { AgentRunRecord, CodexNativeMessage } from "../code-view/agents/agent-types";
 import type { NativeHistoryPage, NativePreviewItem } from "./native-session-reader";
 
 export interface NativeConversationTurn {
@@ -108,6 +108,13 @@ function combinedReplies(replies: readonly string[]): string[] {
   return ["\n\n", "\n", ""].map((separator) => replies.join(separator));
 }
 
+/** Older app-server sessions do not tag the assistant's final message. */
+export function codexAnswerItems(messages: readonly CodexNativeMessage[]): CodexNativeMessage[] {
+  const answers = messages.filter((item) =>
+    (item.phase === "final_answer" || item.phase === "partial_answer") && item.text.trim());
+  return answers.length ? answers : messages.filter((item) => !item.phase && item.text.trim()).slice(-1);
+}
+
 function reconcileReply(run: AgentRunRecord, turn: NativeConversationTurn): ConversationTurn {
   const input = turn.items.find((item) => item.role === "user")?.text;
   if (run.nativeTurnId === turn.id || turn.codex?.clientMessageId === run.id) {
@@ -118,13 +125,20 @@ function reconcileReply(run: AgentRunRecord, turn: NativeConversationTurn): Conv
     }
     const nativeMessages = [...messages.values()];
     const activities = new Map(turn.codex?.toolActivities?.map(item => [item.id, item]));
-    for (const item of run.toolActivities ?? []) activities.set(item.id, item);
+    for (const item of run.toolActivities ?? []) {
+      const recovered = activities.get(item.id);
+      activities.set(item.id, {
+        ...recovered,
+        ...item,
+        output: item.output ?? recovered?.output,
+        outputTruncated: item.output !== undefined ? item.outputTruncated : recovered?.outputTruncated,
+      });
+    }
     const status = turn.codex?.status;
     const recoveredStatus = run.status === "running"
       ? status === "completed" ? "completed" : status === "interrupted" ? "cancelled" : status === "failed" ? "failed" : run.status
       : run.status;
-    const answer = nativeMessages.filter(item => item.phase === "final_answer" || item.phase === "partial_answer")
-      .map(item => item.text).join("\n\n");
+    const answer = codexAnswerItems(nativeMessages).map(item => item.text).join("\n\n");
     return {
       kind: "run",
       run: {
@@ -163,7 +177,7 @@ export function mergeConversationTurns(
   const byTurnId = new Map(runs.flatMap((run, index) => run.nativeTurnId ? [[run.nativeTurnId, index] as const] : []));
   const matches = nativeTurns.map(({ id, codex, items }) => {
     const linked = byTurnId.get(id);
-    const client = codex ? byRunId.get(codex.clientMessageId) : undefined;
+    const client = codex?.clientMessageId ? byRunId.get(codex.clientMessageId) : undefined;
     if (linked !== undefined || client !== undefined) return [...new Set([linked, client].filter(index => index !== undefined))];
     const users = items.filter((item) => item.role === "user");
     if (users.length !== 1 || items[0] !== users[0]) return [];

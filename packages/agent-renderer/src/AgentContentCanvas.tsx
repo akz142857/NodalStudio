@@ -1,5 +1,7 @@
-import { Fragment, useMemo, type ReactNode } from "react";
-import { parseAgentDocument, type AgentDocBlock, type CalloutKind } from "./block-parser";
+import { parser, Strikethrough } from "@lezer/markdown";
+import { Fragment, useId, useMemo, type ReactNode } from "react";
+import { AgentLink, agentLinkTarget } from "./AgentLink";
+import { markdownReferenceKey, parseAgentMarkdown, type AgentDocBlock, type CalloutKind } from "./block-parser";
 import { CodeBlockCard } from "./CodeBlockCard";
 import { DiagramBlockCard } from "./DiagramBlockCard";
 import { useAgentRendererHost, type RendererIconName } from "./host-adapter";
@@ -7,6 +9,8 @@ import { ImageBlockCard } from "./ImageBlockCard";
 import "./agent-renderer.css";
 
 const MAX_INLINE_DEPTH = 6;
+const inlineParser = parser.configure(Strikethrough);
+const emphasisTags = { Emphasis: "em", StrongEmphasis: "strong", Strikethrough: "del" } as const;
 
 const FILE_PATH_REF_RE = /^((?:\/(?!\/)|[a-zA-Z]:[\\/]|[a-zA-Z0-9_@.+[\]()-]+[\\/])(?:[a-zA-Z0-9_@.+[\]()-]+[\\/])*[a-zA-Z0-9_@.+[\]()-]+\.[a-zA-Z0-9]{1,10})(?::(\d+)(?::(\d+))?)?$/;
 const BARE_FILE_LINE_REF_RE = /^([a-zA-Z0-9_@.-]+\.[a-zA-Z0-9]{1,10}):(\d+)(?::(\d+))?$/;
@@ -163,21 +167,6 @@ function matchKnownTable(raw: string, lookup: TableLookup | null): AgentTableRef
   return lookup.byBare.get(lower) ?? null;
 }
 
-function safeHref(raw: string): string | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith("#")) return trimmed;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
-      return parsed.href;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
 function safeImageSrc(raw: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
@@ -199,13 +188,14 @@ function slugifyHeading(text: string): string {
 }
 
 function decodeHtmlEntities(raw: string): string {
-  return raw
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, "\"")
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&nbsp;/gi, "\u00A0");
+  const entities: Record<string, string> = { amp: "&", quot: "\"", apos: "'", lt: "<", gt: ">", nbsp: "\u00a0" };
+  return raw.replace(/&(amp|quot|apos|lt|gt|nbsp|#[0-9]{1,7}|#x[a-f0-9]{1,6});/giu, (_, name: string) => {
+    const entity = name.toLowerCase();
+    if (!entity.startsWith("#")) return entities[entity];
+    const hex = entity.startsWith("#x");
+    const point = Number.parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10);
+    return point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff) ? String.fromCodePoint(point) : "\ufffd";
+  });
 }
 
 function readHtmlAttribute(attrs: string, name: string): string | undefined {
@@ -265,6 +255,10 @@ interface InlineHandlers {
   generateHeadingIds: boolean;
   enableCitations: boolean;
   useNativeCheckboxes: boolean;
+  streaming: boolean;
+  links: ReadonlyMap<string, string>;
+  footnotes: ReadonlyMap<string, number>;
+  footnotePrefix: string;
 }
 
 function renderInline(
@@ -276,10 +270,39 @@ function renderInline(
   const { onOpenFilePath, onOpenExternalUrl, onLocateTable, tableLookup, renderIcon } = handlers;
   if (depth >= MAX_INLINE_DEPTH || !text) return [text];
   const nodes: ReactNode[] = [];
+  const syntax = new Map(inlineParser.parseInline(text, 0).map((node) => [
+    node.from, { end: node.to, type: inlineParser.nodeSet.types[node.type].name },
+  ]));
   let cursor = 0;
   let tokenIndex = 0;
 
   while (cursor < text.length) {
+    const token = syntax.get(cursor);
+    if (token?.type === "HardBreak") {
+      nodes.push(<br key={`${keyPrefix}-break-${tokenIndex++}`} />);
+      cursor = token.end;
+      continue;
+    }
+    if (text[cursor] === "\n") {
+      nodes.push(" ");
+      cursor += 1;
+      continue;
+    }
+    if (token && Object.hasOwn(emphasisTags, token.type)) {
+      const Tag = emphasisTags[token.type as keyof typeof emphasisTags];
+      const count = Tag === "em" ? 1 : 2;
+      const key = `${keyPrefix}-${Tag}-${tokenIndex++}`;
+      nodes.push(<Tag key={key}>{renderInline(text.slice(cursor + count, token.end - count), key, handlers, depth + 1)}</Tag>);
+      cursor = token.end;
+      continue;
+    }
+    if (text.startsWith("<!--", cursor)) {
+      const end = text.indexOf("-->", cursor + 4);
+      if (end >= 0) {
+        cursor = end + 3;
+        continue;
+      }
+    }
     // Backslash escape (including \$ for literal currency)
     if (text[cursor] === "\\" && cursor + 1 < text.length && /[\\`*_{}[\]()#+\-.!~|$]/.test(text[cursor + 1])) {
       nodes.push(text[cursor + 1]);
@@ -343,23 +366,12 @@ function renderInline(
             cursor = closeParen + 1;
             continue;
           }
-          const href = safeHref(rawUrl);
-          if (href && !href.startsWith("#")) {
-            const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
+          const target = agentLinkTarget(rawUrl);
+          if (target && !target.href.startsWith("#")) {
             nodes.push(
-              <a
-                key={`${keyPrefix}-imga-${tokenIndex++}`}
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="agent-renderer-link"
-                onClick={interceptExternal ? (event) => {
-                  event.preventDefault();
-                  onOpenExternalUrl?.(href);
-                } : undefined}
-              >
+              <AgentLink key={`${keyPrefix}-imga-${tokenIndex++}`} target={target} onOpenExternalUrl={onOpenExternalUrl}>
                 {alt || rawUrl}
-              </a>,
+              </AgentLink>,
             );
             cursor = closeParen + 1;
             continue;
@@ -376,13 +388,12 @@ function renderInline(
     }
 
     // Inline code (`...`) — auto-links repo file references and live database tables
-    if (text[cursor] === "`") {
+    if (text[cursor] === "`" && token?.type === "InlineCode") {
       let ticks = 1;
       while (text[cursor + ticks] === "`") ticks += 1;
-      const fence = "`".repeat(ticks);
-      const close = text.indexOf(fence, cursor + ticks);
+      const close = token.end - ticks;
       if (close !== -1) {
-        const code = text.slice(cursor + ticks, close).replace(/^ (.+) $/, "$1");
+        const code = text.slice(cursor + ticks, close).replace(/\n/gu, " ").replace(/^ (?=.*\S)(.*) $/u, "$1");
         const fileTarget = onOpenFilePath ? parseCodeFileRef(code) : null;
         if (fileTarget && onOpenFilePath) {
           nodes.push(
@@ -419,40 +430,38 @@ function renderInline(
       }
     }
 
-    // Link [label](url) with balanced brackets and parentheses
+    // Inline links, reference-style links, and footnote references.
     if (text[cursor] === "[") {
       const closeBracket = findBalancedEnd(text, cursor, "[", "]");
-      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = findBalancedEnd(text, closeBracket + 1, "(", ")");
-        if (closeParen !== -1) {
-          const label = text.slice(cursor + 1, closeBracket);
-          const rawDest = text.slice(closeBracket + 2, closeParen).trim();
-          const rawUrl = rawDest.startsWith("<") && rawDest.includes(">")
+      if (closeBracket !== -1) {
+        const label = text.slice(cursor + 1, closeBracket);
+        const next = text[closeBracket + 1];
+        const closeParen = next === "(" ? findBalancedEnd(text, closeBracket + 1, "(", ")") : -1;
+        const refEnd = next === "[" ? findBalancedEnd(text, closeBracket + 1, "[", "]") : -1;
+        const reference = markdownReferenceKey(refEnd >= 0 ? text.slice(closeBracket + 2, refEnd) || label : label);
+        const footnote = reference.startsWith("^") && next !== "(" && refEnd < 0
+          ? handlers.footnotes.get(reference.slice(1)) : undefined;
+        if (footnote !== undefined) {
+          nodes.push(<sup key={`${keyPrefix}-footnote-${tokenIndex++}`} className="agent-renderer-citation">
+            <a href={`#${handlers.footnotePrefix}-${footnote}`} role="doc-noteref">{footnote}</a>
+          </sup>);
+          cursor = closeBracket + 1;
+          continue;
+        }
+        const rawDest = closeParen < 0 ? handlers.links.get(reference) : text.slice(closeBracket + 2, closeParen).trim();
+        if (rawDest !== undefined) {
+          const end = Math.max(closeParen, refEnd, closeBracket) + 1;
+          const rawUrl = decodeHtmlEntities(rawDest.startsWith("<") && rawDest.includes(">")
             ? rawDest.slice(1, rawDest.indexOf(">"))
-            : (rawDest.split(/\s+/)[0] ?? "");
-          const rawSafeLink = safeHref(rawUrl);
-          const href = rawSafeLink?.startsWith("#") && handlers.headingPrefix
-            ? `#${handlers.headingPrefix}${rawSafeLink.slice(1)}`
-            : rawSafeLink;
-          if (href) {
-            const external = !href.startsWith("#");
-            const interceptExternal = Boolean(external && onOpenExternalUrl && /^https?:\/\//i.test(href));
+            : closeParen < 0 ? rawDest : (rawDest.split(/\s+/u)[0] ?? ""));
+          const target = agentLinkTarget(rawUrl, handlers.headingPrefix);
+          if (target) {
             nodes.push(
-              <a
-                key={`${keyPrefix}-a-${tokenIndex++}`}
-                href={href}
-                target={external ? "_blank" : undefined}
-                rel={external ? "noopener noreferrer" : undefined}
-                className="agent-renderer-link"
-                onClick={interceptExternal ? (event) => {
-                  event.preventDefault();
-                  onOpenExternalUrl?.(href);
-                } : undefined}
-              >
+              <AgentLink key={`${keyPrefix}-a-${tokenIndex++}`} target={target} onOpenExternalUrl={onOpenExternalUrl}>
                 {renderInline(label, `${keyPrefix}-al-${tokenIndex}`, handlers, depth + 1)}
-              </a>,
+              </AgentLink>,
             );
-            cursor = closeParen + 1;
+            cursor = end;
             continue;
           }
           const localTarget = parseLocalLinkRef(rawUrl);
@@ -476,45 +485,12 @@ function renderInline(
                 </code>,
               );
             }
-            cursor = closeParen + 1;
-            continue;
+          } else {
+            nodes.push(<Fragment key={`${keyPrefix}-label-${tokenIndex++}`}>{label}</Fragment>);
           }
-        }
-      }
-    }
-
-    // Bold (**...** or word-bounded __...__ to avoid corrupting Python __init__)
-    if ((text.startsWith("**", cursor) || text.startsWith("__", cursor)) && cursor + 2 < text.length) {
-      const delim = text.slice(cursor, cursor + 2);
-      const prevChar = cursor > 0 ? text[cursor - 1] : "";
-      const isIntraWordUnderscore = delim === "__" && /[a-zA-Z0-9_]/.test(prevChar);
-      if (!isIntraWordUnderscore) {
-        const close = text.indexOf(delim, cursor + 2);
-        const nextChar = close !== -1 ? (text[close + 2] ?? "") : "";
-        const closingIntraWord = delim === "__" && /[a-zA-Z0-9_]/.test(nextChar);
-        if (close !== -1 && close > cursor + 2 && !closingIntraWord) {
-          nodes.push(
-            <strong key={`${keyPrefix}-b-${tokenIndex++}`}>
-              {renderInline(text.slice(cursor + 2, close), `${keyPrefix}-bl-${tokenIndex}`, handlers, depth + 1)}
-            </strong>,
-          );
-          cursor = close + 2;
+          cursor = end;
           continue;
         }
-      }
-    }
-
-    // Strikethrough (~~...~~)
-    if (text.startsWith("~~", cursor) && cursor + 2 < text.length) {
-      const close = text.indexOf("~~", cursor + 2);
-      if (close !== -1 && close > cursor + 2) {
-        nodes.push(
-          <del key={`${keyPrefix}-d-${tokenIndex++}`}>
-            {renderInline(text.slice(cursor + 2, close), `${keyPrefix}-dl-${tokenIndex}`, handlers, depth + 1)}
-          </del>,
-        );
-        cursor = close + 2;
-        continue;
       }
     }
 
@@ -600,20 +576,6 @@ function renderInline(
       }
     }
 
-    // Italic (*...*)
-    if (text[cursor] === "*" && text[cursor + 1] !== "*" && text[cursor + 1] !== " ") {
-      const close = text.indexOf("*", cursor + 1);
-      if (close !== -1 && close > cursor + 1 && text[close - 1] !== " ") {
-        nodes.push(
-          <em key={`${keyPrefix}-i-${tokenIndex++}`}>
-            {renderInline(text.slice(cursor + 1, close), `${keyPrefix}-il-${tokenIndex}`, handlers, depth + 1)}
-          </em>,
-        );
-        cursor = close + 1;
-        continue;
-      }
-    }
-
     // Safe GitHub-flavored inline HTML tags & autolinks (<https://...>)
     if (text[cursor] === "<") {
       const slice = text.slice(cursor);
@@ -676,29 +638,10 @@ function renderInline(
             nodes.push(<time key={key} dateTime={datetime} title={datetime} className="agent-renderer-time">{display}</time>);
           } else if (tag === "a") {
             const rawHref = readHtmlAttribute(attrs, "href") ?? "";
-            const rawSafe = safeHref(rawHref);
-            const href = rawSafe?.startsWith("#") && handlers.headingPrefix
-              ? `#${handlers.headingPrefix}${rawSafe.slice(1)}`
-              : rawSafe;
+            const target = agentLinkTarget(rawHref, handlers.headingPrefix);
             const children = renderInline(inner, `${key}-in`, handlers, depth + 1);
-            if (href) {
-              const external = !href.startsWith("#");
-              const interceptExternal = Boolean(external && onOpenExternalUrl && /^https?:\/\//i.test(href));
-              nodes.push(
-                <a
-                  key={key}
-                  href={href}
-                  target={external ? "_blank" : undefined}
-                  rel={external ? "noopener noreferrer" : undefined}
-                  className="agent-renderer-link"
-                  onClick={interceptExternal ? (event) => {
-                    event.preventDefault();
-                    onOpenExternalUrl?.(href);
-                  } : undefined}
-                >
-                  {children}
-                </a>,
-              );
+            if (target) {
+              nodes.push(<AgentLink key={key} target={target} onOpenExternalUrl={onOpenExternalUrl}>{children}</AgentLink>);
             } else {
               nodes.push(<Fragment key={key}>{children}</Fragment>);
             }
@@ -722,23 +665,12 @@ function renderInline(
       const close = text.indexOf(">", cursor + 1);
       if (close !== -1) {
         const candidate = text.slice(cursor + 1, close);
-        const href = safeHref(candidate);
-        if (href && !href.startsWith("#")) {
-          const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
+        const target = agentLinkTarget(candidate);
+        if (target && !target.href.startsWith("#")) {
           nodes.push(
-            <a
-              key={`${keyPrefix}-auto-${tokenIndex++}`}
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="agent-renderer-link"
-              onClick={interceptExternal ? (event) => {
-                event.preventDefault();
-                onOpenExternalUrl?.(href);
-              } : undefined}
-            >
-              {candidate}
-            </a>,
+            <AgentLink key={`${keyPrefix}-auto-${tokenIndex++}`} target={target} onOpenExternalUrl={onOpenExternalUrl}>
+              {target.review ? target.href : candidate}
+            </AgentLink>,
           );
           cursor = close + 1;
           continue;
@@ -763,23 +695,10 @@ function renderInline(
           break;
         }
       }
-      const href = safeHref(rawUrl);
-      if (href && !href.startsWith("#")) {
-        const interceptExternal = Boolean(onOpenExternalUrl && /^https?:\/\//i.test(href));
+      const target = agentLinkTarget(rawUrl);
+      if (target && !target.href.startsWith("#")) {
         nodes.push(
-          <a
-            key={`${keyPrefix}-url-${tokenIndex++}`}
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="agent-renderer-link"
-            onClick={interceptExternal ? (event) => {
-              event.preventDefault();
-              onOpenExternalUrl?.(href);
-            } : undefined}
-          >
-            {rawUrl}
-          </a>,
+          <AgentLink key={`${keyPrefix}-url-${tokenIndex++}`} target={target} onOpenExternalUrl={onOpenExternalUrl}>{rawUrl}</AgentLink>,
         );
         cursor += rawUrl.length;
         continue;
@@ -790,12 +709,13 @@ function renderInline(
     let next = cursor + 1;
     while (
       next < text.length
-      && !/[\\`*_[~$!<]/.test(text[next])
+      && !syntax.has(next)
+      && !/[\\`*_[~$!<\n]/.test(text[next])
       && !(text[next] === "h" && (text.startsWith("https://", next) || text.startsWith("http://", next)))
     ) {
       next += 1;
     }
-    nodes.push(text.slice(cursor, next));
+    nodes.push(decodeHtmlEntities(text.slice(cursor, next)));
     cursor = next;
   }
 
@@ -817,123 +737,6 @@ function calloutIcon(kind: CalloutKind): "info" | "ai" | "warning" | "error" {
   }
 }
 
-interface NestedListGroup {
-  ordered: boolean;
-  start: number;
-  entries: NestedListEntry[];
-}
-
-interface NestedListEntry {
-  text: string;
-  checked?: boolean;
-  children: NestedListGroup[];
-}
-
-function buildNestedListTree(
-  items: ReadonlyArray<{ text: string; checked?: boolean; depth?: number; ordered?: boolean }>,
-  rootOrdered: boolean,
-  rootStart: number,
-): NestedListGroup {
-  const root: NestedListGroup = { ordered: rootOrdered, start: rootStart, entries: [] };
-  const stack: Array<{ depth: number; group: NestedListGroup }> = [{ depth: 0, group: root }];
-
-  for (const item of items) {
-    const depth = Math.max(0, item.depth ?? 0);
-    const ordered = item.ordered ?? rootOrdered;
-    while (stack.length > 1 && depth < stack[stack.length - 1].depth) {
-      stack.pop();
-    }
-    const top = stack[stack.length - 1];
-    if (depth > top.depth) {
-      const parentEntry = top.group.entries[top.group.entries.length - 1];
-      if (parentEntry) {
-        const lastChild = parentEntry.children[parentEntry.children.length - 1];
-        if (lastChild && lastChild.ordered === ordered) {
-          const entry: NestedListEntry = { text: item.text, checked: item.checked, children: [] };
-          lastChild.entries.push(entry);
-          stack.push({ depth, group: lastChild });
-          continue;
-        }
-        const childGroup: NestedListGroup = {
-          ordered,
-          start: 1,
-          entries: [{ text: item.text, checked: item.checked, children: [] }],
-        };
-        parentEntry.children.push(childGroup);
-        stack.push({ depth, group: childGroup });
-        continue;
-      }
-    } else if (depth === top.depth && top.group.ordered !== ordered && stack.length > 1) {
-      stack.pop();
-      const parentTop = stack[stack.length - 1];
-      const parentEntry = parentTop.group.entries[parentTop.group.entries.length - 1];
-      if (parentEntry) {
-        const siblingGroup: NestedListGroup = {
-          ordered,
-          start: 1,
-          entries: [{ text: item.text, checked: item.checked, children: [] }],
-        };
-        parentEntry.children.push(siblingGroup);
-        stack.push({ depth, group: siblingGroup });
-        continue;
-      }
-    }
-    top.group.entries.push({ text: item.text, checked: item.checked, children: [] });
-  }
-
-  return root;
-}
-
-function renderListGroup(
-  group: NestedListGroup,
-  keyPrefix: string,
-  handlers: InlineHandlers,
-  nested = false,
-): ReactNode {
-  const ListTag = group.ordered ? "ol" : "ul";
-  return (
-    <ListTag
-      key={keyPrefix}
-      className={`agent-renderer-list ${group.ordered ? "agent-renderer-list--ordered" : ""} ${nested ? "agent-renderer-list--nested" : ""}`}
-      start={group.ordered && group.start !== 1 ? group.start : undefined}
-    >
-      {group.entries.map((entry, idx) => (
-        <li
-          key={`${keyPrefix}-li-${idx}`}
-          className={entry.checked !== undefined ? "agent-renderer-task-item" : undefined}
-        >
-          <span className="agent-renderer-list-item-row">
-            {entry.checked !== undefined && (
-              handlers.useNativeCheckboxes ? (
-                <input
-                  type="checkbox"
-                  className="agent-renderer-task-input"
-                  checked={entry.checked}
-                  readOnly
-                  tabIndex={-1}
-                  aria-hidden="true"
-                />
-              ) : (
-                <span
-                  className="agent-renderer-task-box"
-                  data-checked={entry.checked ? "true" : "false"}
-                  aria-hidden="true"
-                >
-                  {entry.checked && handlers.renderIcon("check")}
-                </span>
-              )
-            )}
-            <span>{renderInline(entry.text, `${keyPrefix}-it-${idx}`, handlers)}</span>
-          </span>
-          {entry.children.map((child, childIdx) =>
-            renderListGroup(child, `${keyPrefix}-li-${idx}-c-${childIdx}`, handlers, true),
-          )}
-        </li>
-      ))}
-    </ListTag>
-  );
-}
-
 function renderBlock(
   block: AgentDocBlock,
   index: number,
@@ -947,6 +750,9 @@ function renderBlock(
   nestingDepth = 0,
 ): ReactNode {
   const key = `b-${index}`;
+  const renderNested = (block: AgentDocBlock, index: number) => renderBlock(
+    block, index, onCopy, handlers, onOpenSqlInQuery, onRunInTerminal, calloutLabels, disclosureLabels, worktreePath, nestingDepth + 1,
+  );
   switch (block.type) {
     case "heading": {
       const Tag = `h${block.level}` as const;
@@ -961,12 +767,7 @@ function renderBlock(
     case "paragraph":
       return (
         <p key={key} className="agent-renderer-p">
-          {block.lines.map((line, lineIdx) => (
-            <Fragment key={`${key}-l-${lineIdx}`}>
-              {lineIdx > 0 && <br />}
-              {renderInline(line.replace(/(?: {2,}|\\)$/, ""), `${key}-${lineIdx}`, handlers)}
-            </Fragment>
-          ))}
+          {renderInline(block.lines.join("\n"), key, handlers)}
         </p>
       );
     case "code":
@@ -976,6 +777,7 @@ function renderBlock(
           language={block.language}
           code={block.code}
           unclosed={block.unclosed}
+          isStreaming={handlers.streaming}
           onCopy={onCopy}
           onOpenSqlInQuery={onOpenSqlInQuery}
           onRunInTerminal={onRunInTerminal}
@@ -988,6 +790,7 @@ function renderBlock(
           language="diff"
           code={block.code}
           unclosed={block.unclosed}
+          isStreaming={handlers.streaming}
           isDiff
           onCopy={onCopy}
         />
@@ -1030,21 +833,8 @@ function renderBlock(
       const label = block.summary
         || (block.kind === "thinking" ? disclosureLabels.thinking : disclosureLabels.details);
       const renderedBody = block.body
-        ? block.kind === "details" && nestingDepth < 6
-          ? parseAgentDocument(block.body).map((nestedBlock, nestedIdx) =>
-              renderBlock(
-                nestedBlock,
-                nestedIdx,
-                onCopy,
-                handlers,
-                onOpenSqlInQuery,
-                onRunInTerminal,
-                calloutLabels,
-                disclosureLabels,
-                worktreePath,
-                nestingDepth + 1,
-              ),
-            )
+        ? block.blocks
+          ? block.blocks.map(renderNested)
           : block.body
               .split(/\n{2,}/)
               .map((para) => para.trim())
@@ -1087,11 +877,7 @@ function renderBlock(
           </div>
           {block.lines.length > 0 && (
             <div className="agent-renderer-callout-body">
-              {block.lines.map((line, lineIdx) => (
-                <p key={`${key}-cl-${lineIdx}`}>
-                  {renderInline(line, `${key}-c-${lineIdx}`, handlers)}
-                </p>
-              ))}
+              {block.blocks ? block.blocks.map(renderNested) : <p>{renderInline(block.lines.join("\n"), key, handlers)}</p>}
             </div>
           )}
         </aside>
@@ -1099,16 +885,32 @@ function renderBlock(
     case "blockquote":
       return (
         <blockquote key={key} className="agent-renderer-quote">
-          {block.lines.map((line, lineIdx) => (
-            <p key={`${key}-q-${lineIdx}`}>
-              {renderInline(line, `${key}-ql-${lineIdx}`, handlers)}
-            </p>
-          ))}
+          {block.blocks.map(renderNested)}
         </blockquote>
       );
     case "list": {
-      const tree = buildNestedListTree(block.items, block.ordered, block.start);
-      return renderListGroup(tree, key, handlers);
+      const Tag = block.ordered ? "ol" : "ul";
+      return (
+        <Tag key={key} start={block.ordered && block.start !== 1 ? block.start : undefined}
+          className={`agent-renderer-list ${block.ordered ? "agent-renderer-list--ordered" : ""} ${nestingDepth ? "agent-renderer-list--nested" : ""}`}>
+          {block.items.map((item, index) => {
+            const first = item.blocks?.[0];
+            const text = first?.type === "paragraph" ? first.lines.join("\n") : first ? "" : item.text;
+            const children = first?.type === "paragraph" ? item.blocks?.slice(1) : item.blocks;
+            return <li key={index} className={item.checked !== undefined ? "agent-renderer-task-item" : undefined}>
+              {(text || item.checked !== undefined) && <span className="agent-renderer-list-item-row">
+                {item.checked !== undefined && (handlers.useNativeCheckboxes
+                  ? <input type="checkbox" className="agent-renderer-task-input" checked={item.checked} readOnly tabIndex={-1} aria-hidden="true" />
+                  : <span className="agent-renderer-task-box" data-checked={item.checked} aria-hidden="true">
+                    {item.checked && handlers.renderIcon("check")}
+                  </span>)}
+                <span>{renderInline(text, `${key}-it-${index}`, handlers)}</span>
+              </span>}
+              {children?.map(renderNested)}
+            </li>;
+          })}
+        </Tag>
+      );
     }
     case "table":
       return (
@@ -1117,7 +919,7 @@ function renderBlock(
             <thead>
               <tr>
                 {block.headers.map((header, hIdx) => (
-                  <th key={`${key}-th-${hIdx}`} style={{ textAlign: block.alignments[hIdx] ?? "left" }}>
+                  <th key={`${key}-th-${hIdx}`} scope="col" style={{ textAlign: block.alignments[hIdx] ?? "left" }}>
                     {renderInline(header, `${key}-h-${hIdx}`, handlers)}
                   </th>
                 ))}
@@ -1166,7 +968,9 @@ export function AgentContentCanvas({
 }: AgentContentCanvasProps) {
   const { messages, renderIcon, openExternalUrl } = useAgentRendererHost();
   const effectiveOpenExternalUrl = onOpenExternalUrl ?? (useHostExternalUrl ? openExternalUrl : undefined);
-  const blocks = useMemo(() => parseAgentDocument(text), [text]);
+  const document = useMemo(() => parseAgentMarkdown(text), [text]);
+  const footnotePrefix = `agent-note-${useId()}`;
+  const footnotes = useMemo(() => new Map([...document.footnotes.keys()].map((key, index) => [key, index + 1])), [document]);
   const tableLookup = useMemo(() => buildTableLookup(knownTables), [knownTables]);
   const handlers = useMemo<InlineHandlers>(
     () => ({
@@ -1181,13 +985,21 @@ export function AgentContentCanvas({
       generateHeadingIds,
       enableCitations,
       useNativeCheckboxes,
+      streaming: isStreaming,
+      links: document.links,
+      footnotes,
+      footnotePrefix,
     }),
     [
       allowRemoteImages,
       effectiveOpenExternalUrl,
+      document.links,
       enableCitations,
       generateHeadingIds,
+      footnotes,
+      footnotePrefix,
       headingPrefix,
+      isStreaming,
       onLocateTable,
       onOpenFilePath,
       renderIcon,
@@ -1207,7 +1019,7 @@ export function AgentContentCanvas({
       className={className ? `agent-renderer ${className}` : "agent-renderer"}
       data-streaming={isStreaming ? "true" : "false"}
     >
-      {blocks.map((block, index) =>
+      {document.blocks.map((block, index) =>
         renderBlock(
           block,
           index,
@@ -1220,6 +1032,15 @@ export function AgentContentCanvas({
           worktreePath,
         ),
       )}
+      {footnotes.size > 0 && <ol className="agent-renderer-footnotes" role="doc-endnotes">
+        {[...document.footnotes].map(([label, blocks]) => (
+          <li key={label} id={`${footnotePrefix}-${footnotes.get(label)}`}>
+            {blocks.map((block, index) =>
+              renderBlock(block, index, onCopy, handlers, onOpenSqlInQuery, onRunInTerminal, calloutLabels, disclosureLabels, worktreePath),
+            )}
+          </li>
+        ))}
+      </ol>}
       {isStreaming && <span className="agent-renderer-caret" aria-hidden="true" />}
     </div>
   );

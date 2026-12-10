@@ -2,6 +2,7 @@ import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import { createStore, useStore, type StoreApi } from "zustand";
 import type { AgentCliTurnEvent, CodexAppServerTurnEvent } from "../../../platform/agent-cli-driver";
 import type { AgentNativeTool, CodexNativeApproval, CodexNativeMessage } from "../../code-view/agents/agent-types";
+import { codexAnswerItems } from "../conversation-timeline";
 
 export const MAX_LIVE_THINKING_CHARS = 24_000;
 export const MAX_LIVE_TOOLS = 20;
@@ -97,6 +98,8 @@ export function createAgentTurnsStore(): AgentTurnsStore {
               detail: activity.detail ?? previous.detail,
               detailTruncated: activity.detail !== undefined ? activity.detailTruncated : previous.detailTruncated,
               exitCode: activity.exitCode ?? previous.exitCode,
+              output: activity.output ?? previous.output,
+              outputTruncated: activity.output !== undefined ? activity.outputTruncated : previous.outputTruncated,
             };
           }
           next.activities = calls;
@@ -118,8 +121,7 @@ export function createAgentTurnsStore(): AgentTurnsStore {
         const messages = new Map((current.nativeMessages ?? []).map(item => [item.id, item]));
         messages.set(ev.item.id, ev.item);
         next.nativeMessages = [...messages.values()].slice(-32);
-        next.text = next.nativeMessages.filter(item => item.phase === "final_answer" || item.phase === "partial_answer")
-          .map(item => item.text).join("\n\n");
+        next.text = codexAnswerItems(next.nativeMessages).map(item => item.text).join("\n\n");
       } else {
         const approvals = new Map((current.nativeApprovals ?? []).map(approval => [approval.id, approval]));
         approvals.set(ev.approval.id, ev.approval);

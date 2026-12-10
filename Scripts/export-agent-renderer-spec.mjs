@@ -52,6 +52,7 @@ const PACKAGE_MANIFEST_FILES = [
   "CodeBlockCard.tsx",
   "DiagramBlockCard.tsx",
   "ImageBlockCard.tsx",
+  "AgentLink.tsx",
   "AgentContentCanvas.tsx",
   "AgentTurnRenderer.tsx",
   "agent-renderer.css",

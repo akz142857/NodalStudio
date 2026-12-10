@@ -28,13 +28,14 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 - **OpenCode**：对 `part.type ∈ {"reasoning", "thinking"}` 若不以 `\n` 结尾则自动补 `\n`，防止多段推理黏连成一行。
 - **Antigravity**：`step_type` 必须 `to_ascii_lowercase()` 匹配（兼容大写枚举如 `PLANNER_THOUGHT`）；同一 `step_update` 若已发射 `thought_delta`/`thinking_delta`，则 `text_delta` 分支不得重复发射 `thinking`。
 - `AgentCliTurnResult` 返回有界的 `thinkingText`、`toolsUsed` 和 `toolActivities`，供前端在 RPC 结束时固化回合内容。
+- Codex 命令输出按活动 ID 接收增量，以完成事件的输出快照为准。每项最多展示 8 KiB 的文本。历史预览从原生会话读取结果，NodalStudio 持久化记录只保留工具元数据。
 
 ---
 
 ## 3. 核心状态不变式（State Invariants）
 
 1. **按块类型生成稳定 React Key**：
-   - `AgentTurnRenderer` 必须按 `block.type` 维护独立计数器生成 key（`thinking-0`、`tool_trace-0`、`markdown-0`、`error-0`）。
+   - Codex 正文按原生消息 ID 生成稳定 key，每条消息拥有自己的 Markdown 边界。通用块按 `block.type` 的独立计数器生成 key。
    - 严禁使用数组索引 `${block.type}-${index}`，否则流式途中新出现 `tool_trace` 会把 `markdown-0` 变成 `markdown-1`，导致整棵 `AgentContentCanvas` 卸载重挂载（丢失代码折叠、Mermaid 视图模式并重复触发图片 IPC）。
 2. **空白回复守卫**：
    - `buildTurnMessageBlocks` 必须校验 `replyText.trim()` 非空才生成 `markdown` 块。

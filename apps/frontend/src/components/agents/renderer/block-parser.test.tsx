@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
+import { createHash, webcrypto } from "node:crypto";
 import {
   AgentContentCanvas as StandaloneAgentContentCanvas,
   AgentRendererProvider,
   AgentTurnRenderer as StandaloneAgentTurnRenderer,
   DEFAULT_RENDERER_MESSAGES_ZH,
 } from "@nodalstudio/agent-renderer";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as externalLinks from "../../../platform/open-external-url";
 import {
   AgentContentCanvas,
   AgentTurnRenderer,
@@ -113,6 +115,23 @@ describe("parseAgentDocument", () => {
       code: "fn main() {\n    println!(\"hi\");",
       unclosed: true,
     });
+  });
+
+  it("hides standalone comments after a paragraph and retains comments inside code", () => {
+    const blocks = parseAgentDocument("Visible\n<!--\n## Hidden\n-->\n\n```html\n<!-- literal -->\n```");
+    expect(blocks).toEqual([
+      { type: "paragraph", lines: ["Visible"] },
+      { type: "code", language: "html", code: "<!-- literal -->", unclosed: false },
+    ]);
+  });
+
+  it("ends a quoted code fence at the quote boundary and allows lazy paragraph continuation", () => {
+    const blocks = parseAgentDocument("> ```sh\n> echo ok\nOutside the quote\n\n> Quoted prose\ncontinued prose");
+    expect(blocks).toMatchObject([
+      { type: "blockquote", blocks: [{ type: "code", language: "sh", code: "echo ok" }] },
+      { type: "paragraph", lines: ["Outside the quote"] },
+      { type: "blockquote", blocks: [{ type: "paragraph", lines: ["Quoted prose", "continued prose"] }] },
+    ]);
   });
 
   it("handles C# headings, fence metadata, 1-hyphen GFM tables, Windows paths, and 0-start ordered lists", () => {
@@ -303,6 +322,47 @@ describe("AgentContentCanvas", () => {
     // Bracketed-paste breakout & ANSI escape stripping
     expect(stripTerminalControlChars("echo hi\x1b[201~\r\nrm -rf /")).toBe("echo hi\nrm -rf /");
     expect(sanitizeShellSnippet("$ echo ok\x1b[31m\x1b[0m")).toBe("echo ok");
+  });
+
+  it("renders GitHub and Codex diff links inside historical replies and opens the requested diff line", async () => {
+    vi.stubGlobal("crypto", webcrypto);
+    const onOpenExternalUrl = vi.spyOn(externalLinks, "openPlatformExternalUrl").mockImplementation(() => {});
+    try {
+      const pr = "https://github.com/akz142857/NodalStudio/pull/26";
+      const path = "apps/frontend/src/platform/desktop-invoke.ts";
+      const review = (url: string, side: string, line: number) =>
+        `codex://review?${new URLSearchParams({ pr: url, path, side, line: String(line) })}`;
+      const responseText = [
+        `**PR #26 未合并。** [PR #26](${pr})`,
+        "",
+        `- **更新重启保护**。 [PR 差异](${review(pr, "right", 39)})`,
+        `- [原始行](${review(pr, "left", 8)})`,
+        `- [无效的审查链接](${review("https://github.com.example.org/pull/26", "right", 39)})`,
+        "- [危险链接](javascript:alert(1))",
+      ].join("\n");
+      const { container } = render(<AgentTurnRenderer
+        blocks={buildTurnMessageBlocks({ responseText }, null)}
+        onCopy={vi.fn()}
+      />);
+      const prLink = screen.getByRole("link", { name: "PR #26" });
+      const diff = screen.getByRole("link", { name: "PR 差异" });
+      const original = screen.getByRole("link", { name: "原始行" });
+      expect(prLink.querySelector("svg")).toBeInTheDocument();
+      expect(diff.querySelector("svg")).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "无效的审查链接" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "危险链接" })).not.toBeInTheDocument();
+      expect(container).not.toHaveTextContent("codex://review");
+      const hash = createHash("sha256").update(path).digest("hex");
+      await waitFor(() => {
+        expect(diff).toHaveAttribute("href", `${pr}/files#diff-${hash}R39`);
+        expect(original).toHaveAttribute("href", `${pr}/files#diff-${hash}L8`);
+      });
+      fireEvent.click(diff);
+      expect(onOpenExternalUrl).toHaveBeenCalledWith(`${pr}/files#diff-${hash}R39`);
+    } finally {
+      onOpenExternalUrl.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders offline Mermaid diagrams with Preview/Source toggle and supports ER, Sequence, and State syntax", () => {

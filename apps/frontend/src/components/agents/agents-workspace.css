@@ -5018,7 +5018,28 @@ a.agents-user-brief-ref:hover {
   max-block-size: 240px;
   overflow: auto;
 }
-.agents-turn-context summary, .agents-evidence-command summary { cursor: pointer; }
+.agents-turn-context summary, .agents-evidence-command summary, .agents-tool-output summary { cursor: pointer; }
+
+.agents-tool-output {
+  min-width: 0;
+  color: var(--ds-secondary);
+}
+
+.agents-tool-output pre {
+  max-height: 240px;
+  margin: 4px 0 0;
+  padding: 8px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  color: var(--ds-text);
+  background: var(--ds-sidebar);
+  border-radius: var(--ds-radius-control);
+  font-family: var(--ds-font-mono);
+}
 
 .agents-tool-activity-status {
   display: inline-flex;

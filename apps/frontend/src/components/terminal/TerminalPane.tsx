@@ -22,9 +22,9 @@ import {
   localPreviewPortsStore,
 } from "./terminal-preview-ports";
 import { attachTerminalLinks, type TerminalLinkContext, type TerminalLinkHit } from "./terminal-links";
-import { attachTerminalPointerCopy, readTerminalClipboard, registerTerminalProgramClipboard, terminalPasteNeedsReview, terminalPasteSnapshot, writeTerminalClipboard, type TerminalClipboardSnapshot } from "./terminal-clipboard";
+import { attachTerminalContextClick, attachTerminalPointerCopy, readTerminalClipboard, registerTerminalProgramClipboard, terminalPasteNeedsReview, terminalPasteSnapshot, writeTerminalClipboard, type TerminalClipboardSnapshot } from "./terminal-clipboard";
 import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal-osc";
-import { terminalCellAtPoint, terminalLinkAtPoint, terminalPathAtPoint, type TerminalPath } from "./terminal-paths";
+import { terminalCellAtPoint, terminalLinkAtPoint, terminalPathAtPoint, terminalTextAtRow, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance, recentTerminalOutput } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
 import { TerminalInputPausedBanner } from "./TerminalInputPausedBanner";
@@ -380,6 +380,7 @@ export function TerminalPane({
   const [copyFeedback, setCopyFeedback] = useState<"copied" | "failed" | "empty">();
   const [paneMenu, setPaneMenu] = useState<{
     x: number; y: number; selection: string; path?: TerminalPath; canResolveCodeFile: boolean; codeFile?: CodeFileOpenRequest;
+    lineText?: string;
     canStartCopyMode: boolean;
     commandActions?: {
       previous: boolean;
@@ -478,17 +479,7 @@ export function TerminalPane({
         container.style.removeProperty("--terminal-row-height");
       } });
     }
-    const preserveSelectionOnRightClick = (event: globalThis.MouseEvent) => {
-      const isContextClick = event.button === 2 || (apple && event.button === 0 && event.ctrlKey);
-      if (isContextClick && term.hasSelection()) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-    };
-    container.addEventListener("mousedown", preserveSelectionOnRightClick, true);
-    disposables.push({
-      dispose: () => container.removeEventListener("mousedown", preserveSelectionOnRightClick, true),
-    });
+    disposables.push(attachTerminalContextClick(container, apple));
     const history = createTerminalCommandHistory(
       term,
       (lastCommandExitCode) => {
@@ -1368,10 +1359,12 @@ export function TerminalPane({
   }
 
   function handlePaneContextMenu(event: MouseEvent<HTMLDivElement>) {
+    if (!event.currentTarget.contains(event.target as Node)) return;
     event.preventDefault();
     event.stopPropagation();
-    onFocusPane(pane.paneId);
     const terminal = terminalRef.current;
+    const selection = terminal?.getSelection() ?? "";
+    onFocusPane(pane.paneId);
     const screen = hostRef.current?.querySelector<HTMLElement>(".xterm-screen");
     const link = terminal && screen ? terminalLinkAtPoint(terminal, screen, event) : undefined;
     const hit = link?.reference.kind === "path" && /[./\\~]/u.test(link.reference.path.path) ? link : undefined;
@@ -1397,7 +1390,8 @@ export function TerminalPane({
     const menu = {
       x: event.clientX,
       y: event.clientY,
-      selection: terminalRef.current?.getSelection() ?? "",
+      selection,
+      lineText: !selection && terminal && cell ? terminalTextAtRow(terminal, cell.row) : undefined,
       path,
       canResolveCodeFile,
       canStartCopyMode: terminalRef.current?.buffer.active.type === "normal",
@@ -1532,8 +1526,14 @@ export function TerminalPane({
       leading: <ActionIcon name="copy" />,
       trailing: menuShortcut("Mod+C", "Ctrl+Shift+C"),
       disabled: !paneMenu?.selection,
+      description: paneMenu?.selection ? undefined : t("terminal.paneMenu.copySelectionHint", { key: copyModeApple ? "⌥ Option" : "Shift" }),
       run: () => copyText(paneMenu?.selection),
     },
+    ...(paneMenu?.lineText ? [{
+      label: t("terminal.paneMenu.copyLine"),
+      leading: <ActionIcon name="copy" />,
+      run: () => copyText(paneMenu.lineText),
+    }] : []),
     ...(canSendAgent && paneMenu?.selection?.trim() ? [{
       label: t("terminal.paneMenu.sendSelectionToAgent"),
       leading: <ActionIcon name="ai" />,
@@ -1569,6 +1569,7 @@ export function TerminalPane({
     ...(pane.status === "running" ? [{
       label: t("terminal.clipboard.allowProgram"),
       description: t("terminal.clipboard.allowProgramHint"),
+      leading: <ActionIcon name="paste" />,
       checkbox: true,
       checked: allowProgramClipboard,
       run: () => {
@@ -1733,7 +1734,7 @@ export function TerminalPane({
       data-split={(isSplit && !isZoomed) || undefined}
       onMouseDownCapture={() => onFocusPane(pane.paneId)}
       onDoubleClick={handleDoubleClick}
-      onContextMenu={handlePaneContextMenu}
+      onContextMenuCapture={handlePaneContextMenu}
     >
       {(isSplit || remote || allowProgramClipboard) && (
         <div className="terminal-pane-identity">

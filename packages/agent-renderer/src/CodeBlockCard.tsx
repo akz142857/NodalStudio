@@ -14,6 +14,7 @@ export interface CodeBlockCardProps {
   language: string;
   code: string;
   unclosed?: boolean;
+  isStreaming?: boolean;
   isDiff?: boolean;
   onCopy: (text: string) => void;
   onOpenSqlInQuery?: (sql: string) => void;
@@ -43,6 +44,7 @@ export function CodeBlockCard({
   language,
   code,
   unclosed = false,
+  isStreaming = unclosed,
   isDiff = false,
   onCopy,
   onOpenSqlInQuery,
@@ -125,7 +127,7 @@ export function CodeBlockCard({
             {isDiff ? messages.diff : formatCodeLanguageLabel(language)}
           </span>
           <span className="agent-code-card-lines">{lineCount}L</span>
-          {unclosed && (
+          {unclosed && isStreaming && (
             <span className="agent-code-card-live" aria-hidden="true" />
           )}
         </div>

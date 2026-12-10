@@ -349,7 +349,7 @@ pub(crate) async fn read_codex_session_page(
         let profile = local::profile(Some(&profile))?;
         let mut reader = protocol::Reader::open(&profile).await?;
         local::find_session(&mut reader, &scope, &provider_session_id, &profile).await?;
-        let include_tools = cfg!(debug_assertions) && include_tool_items.unwrap_or_default();
+        let include_tools = include_tool_items.unwrap_or_default();
         match reader
             .turns(&provider_session_id, cursor.as_deref(), include_tools)
             .await

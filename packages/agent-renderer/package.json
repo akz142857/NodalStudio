@@ -11,6 +11,9 @@
     "./styles.css": "./src/agent-renderer.css",
     "./tokens.css": "./src/tokens-default.css"
   },
+  "dependencies": {
+    "@lezer/markdown": "^1.8.2"
+  },
   "files": [
     "src"
   ]

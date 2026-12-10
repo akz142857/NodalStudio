@@ -15,7 +15,7 @@ import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../Wor
 import { isUntitledConversation, useProjectConversations, useConversationHistory, useLinkedRunHistory, sessionHistoryKey, sessionRunsKey } from "./use-project-conversations";
 import { validateCodexSessionExecution } from "./native-codex-reader";
 import { NATIVE_HISTORY_ENGINES } from "./native-session-reader";
-import { collectNativeTurns, fingerprintSubmittedPrompt, mergeConversationTurns, splitNodalPrompt } from "./conversation-timeline";
+import { collectNativeTurns, fingerprintSubmittedPrompt, mergeConversationTurns } from "./conversation-timeline";
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import {
   cancelAgentCliTurn,
@@ -68,12 +68,10 @@ import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "../c
 import "../code-view/code-review.css";
 import {
   AgentContentCanvas,
-  AgentTurnRenderer,
-  buildTurnMessageBlocks,
   type AgentTableRef,
 } from "./renderer";
-import { AgentUserPromptContent } from "./AgentUserPromptContent";
 import { AgentTurnBubble } from "./sections/AgentTurnBubble";
+import { NativeHistoryTurn } from "./sections/NativeHistoryTurn";
 import { ActiveAgentRunProgress } from "./sections/AgentRunProgress";
 import { AgentRosterRowSnippet } from "./sections/AgentRosterRowSnippet";
 import {
@@ -5255,25 +5253,8 @@ Task: `
                         <div className="agents-chat-messages">
                           {conversationTurns.map((entry) => {
                             if (entry.kind === "native") {
-                              if (!entry.turn.items.length) return null;
-                              return <div key={`native:${entry.turn.id}`} className="agents-native-turn">
-                                {entry.turn.items.map((item) => {
-                                  const user = item.role === "user";
-                                  const { prompt, context } = user
-                                    ? splitNodalPrompt(item.text) : { prompt: item.text, context: undefined };
-                                  return <article key={item.id} className="agents-native-message" data-role={item.role}>
-                                    <strong>{user ? t("agentsWorkspace.sessions.user") : selectedConversationEngineLabel}</strong>
-                                    {user ? <AgentUserPromptContent prompt={prompt} {...historyMessageProps} />
-                                      : <AgentTurnRenderer blocks={buildTurnMessageBlocks({ responseText: item.text }, null)}
-                                        markdownClassName="agents-chat-markdown" {...historyMessageProps} />}
-                                    {context && <details className="agents-turn-context">
-                                      <summary>{t("agentsWorkspace.evidence.runtimeContext")}</summary>
-                                      <pre>{context}</pre>
-                                    </details>}
-                                  </article>;
-                                })}
-                                <small className="agents-native-evidence-note">{t("agentsWorkspace.evidence.unavailable")}</small>
-                              </div>;
+                              return <NativeHistoryTurn key={`native:${entry.turn.id}`} turn={entry.turn}
+                                engineLabel={selectedConversationEngineLabel} {...historyMessageProps} />;
                             }
                             const { run, runtimeContext, progressNotes, finalReply } = entry;
                             const runPlans = plansByRunId.get(run.id);

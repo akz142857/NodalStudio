@@ -10,18 +10,19 @@
 
 | Module | Lines |
 | :--- | ---: |
-| `packages/agent-renderer/src/block-parser.ts` | 695 |
+| `packages/agent-renderer/src/block-parser.ts` | 780 |
 | `packages/agent-renderer/src/mermaid-parser.ts` | 1303 |
-| `packages/agent-renderer/src/message-blocks.ts` | 130 |
+| `packages/agent-renderer/src/message-blocks.ts` | 133 |
 | `packages/agent-renderer/src/shell-utils.ts` | 107 |
-| `packages/agent-renderer/src/host-adapter.tsx` | 334 |
+| `packages/agent-renderer/src/host-adapter.tsx` | 349 |
 | `packages/agent-renderer/src/ModalSurface.tsx` | 87 |
-| `packages/agent-renderer/src/CodeBlockCard.tsx` | 217 |
+| `packages/agent-renderer/src/CodeBlockCard.tsx` | 219 |
 | `packages/agent-renderer/src/DiagramBlockCard.tsx` | 883 |
 | `packages/agent-renderer/src/ImageBlockCard.tsx` | 150 |
-| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 1226 |
-| `packages/agent-renderer/src/AgentTurnRenderer.tsx` | 133 |
-| `packages/agent-renderer/src/agent-renderer.css` | 1140 |
+| `packages/agent-renderer/src/AgentLink.tsx` | 91 |
+| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 1047 |
+| `packages/agent-renderer/src/AgentTurnRenderer.tsx` | 136 |
+| `packages/agent-renderer/src/agent-renderer.css` | 1170 |
 | `packages/agent-renderer/src/tokens-default.css` | 105 |
 | `packages/agent-renderer/src/core.ts` | 42 |
 | `packages/agent-renderer/src/index.ts` | 29 |
@@ -59,13 +60,14 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 - **OpenCode**：对 `part.type ∈ {"reasoning", "thinking"}` 若不以 `\n` 结尾则自动补 `\n`，防止多段推理黏连成一行。
 - **Antigravity**：`step_type` 必须 `to_ascii_lowercase()` 匹配（兼容大写枚举如 `PLANNER_THOUGHT`）；同一 `step_update` 若已发射 `thought_delta`/`thinking_delta`，则 `text_delta` 分支不得重复发射 `thinking`。
 - `AgentCliTurnResult` 返回有界的 `thinkingText`、`toolsUsed` 和 `toolActivities`，供前端在 RPC 结束时固化回合内容。
+- Codex 命令输出按活动 ID 接收增量，以完成事件的输出快照为准。每项最多展示 8 KiB 的文本。历史预览从原生会话读取结果，NodalStudio 持久化记录只保留工具元数据。
 
 ---
 
 ## 3. 核心状态不变式（State Invariants）
 
 1. **按块类型生成稳定 React Key**：
-   - `AgentTurnRenderer` 必须按 `block.type` 维护独立计数器生成 key（`thinking-0`、`tool_trace-0`、`markdown-0`、`error-0`）。
+   - Codex 正文按原生消息 ID 生成稳定 key，每条消息拥有自己的 Markdown 边界。通用块按 `block.type` 的独立计数器生成 key。
    - 严禁使用数组索引 `${block.type}-${index}`，否则流式途中新出现 `tool_trace` 会把 `markdown-0` 变成 `markdown-1`，导致整棵 `AgentContentCanvas` 卸载重挂载（丢失代码折叠、Mermaid 视图模式并重复触发图片 IPC）。
 2. **空白回复守卫**：
    - `buildTurnMessageBlocks` 必须校验 `replyText.trim()` 非空才生成 `markdown` 块。
@@ -86,41 +88,41 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 
 `parseAgentDocument(raw: string): AgentDocBlock[]` 必须保证**线性扫描、无回溯灾难（ReDoS-free）、对任意截断的流式前缀均能产出合法 AST**。
 
-### 1.1 支持的 13 种块类型与优先级
+### 1.1 块类型与优先级
 
 扫描按以下优先级依次匹配，未命中则归入 `paragraph`（直到遇到 `isBlockStarter`）：
 
 1. **代码 / Diff / Mermaid 围栏（```` ``` ```` 或 `~~~`）**：
    - 遵循 CommonMark §4.5：反引号围栏的 info string 禁止包含反引号。
    - `diff`/`patch` → `diff`；`mermaid`/`mmd` → `diagram`；其余 → `code`。
-   - 流式未闭合时标记 `unclosed: true`。
+   - 流式未闭合时标记 `unclosed: true`。围栏正文只去掉开栏的容器缩进。四列缩进的独立代码也输出 `code`。
 2. **XML 思考披露块（`<thinking>...</thinking>` / `<thought>...</thought>`）**：
    - 扫描闭合标签时必须追踪内部代码围栏状态（围栏内的 `</thinking>` 不提前闭合）。
    - 若闭合标签同行后方存在正文（如 `<thinking>检查完</thinking>结论如下`），**必须将剩余正文回填到当前行继续解析**，严禁丢弃。
 3. **HTML 详情披露块（`<details><summary>...</summary>...</details>`）**：
    - 支持单行 `<details><summary>标题</summary>正文</details>`、同行 `<summary>` 及行内 `</details>`。
    - 同样具备代码围栏感知与闭合后同行剩余正文回填。
-   - 渲染层对 `kind === "details"` 的 `body` 递归调用 `parseAgentDocument`（深度上限 `nestingDepth < 2`），使 `<details>` 内的代码块、列表、表格正常渲染而非退化为纯 `<p>`。
+   - 块级解析将详情正文转成子块，代码、列表和表格沿用同一份文档结构和引用定义。
 4. **块级公式（`$$...$$`）**：
    - 单行正则使用非贪婪排除 `/^\$\$((?:(?!\$\$).)+)\$\$$/`，避免 `$$a=1$$ and $$b=2$$` 被错误吞并成一整块。
    - 多行 `$$\n...\n$$` 支持流式 `unclosed: true`。
 5. **独立图片块（`![alt](dest)`）**：
    - 使用平衡方括号/圆括号解析（支持 `page_(1).png`）。
    - 自动剥离尖括号 `<path with spaces.png>` 与可选 Markdown 标题 `"Title"` / `'Title'`。
-6. **ATX 标题（`#`..`######`）**：线性剥离尾随闭合 `#`，保留 `# C#` 等合法技术标题。
+6. **标题**：支持 ATX（`#`..`######`）及 Setext。ATX 剥离尾随闭合 `#`，保留 `# C#` 等合法技术标题。
 7. **水平分割线（`---` / `***` / `___`）**。
-8. **GFM 表格**：支持转义管道 `\|` 与行内代码内的 `|`，要求表头列数与对齐分隔行列数严格一致。
-9. **引用与 GitHub Callout**：`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]` 识别为 `callout`，其余为 `blockquote`。
+8. **GFM 表格**：表头与分隔行列数必须一致。表格单元格支持转义管道和行内代码。缺列补空，遇到下一段块结构时结束。
+9. **引用与 GitHub Callout**：`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]` 识别为 `callout`，其余为 `blockquote`。引用正文递归保留段落、列表、围栏和子引用。
 10. **嵌套有序/无序/任务列表**：
-    - 通过相对缩进列栈 `indentStack` 归一化 2 空格、3 空格（`1. `）、4 空格与 Tab 缩进，深度封顶 `4`。
-    - 允许有序列表下嵌套无序/任务子项，也允许无序列表下嵌套有序子项，仅在 `depth > 0` 时标记 `ordered`。
-    - 渲染层通过 `buildNestedListTree` 将扁平项重组为**真正的嵌套 `<ol>` / `<ul>` DOM 树**，保证 `1. 第一步\n   - 细节 A\n   - 细节 B\n2. 第二步` 序号严格为 `1.`、`2.` 且任务复选框对齐不偏移。
+    - 以标记之后的正文缩进为边界，保留列表项的续行、段落、子列表和代码。支持 `1.` 和 `1)`，并保留嵌套有序列表的起始编号。
+    - 列表项 AST 直接保存子块。容器递归上限为 12 层，超过上限的内容仍以文本呈现。
+11. **参考链接与脚注定义**：块级解析收集定义，行内渲染解析全文的引用并为脚注生成消息内锚点。
 
 ---
 
 ## 2. 行内渲染器与防误判守卫（`AgentContentCanvas.tsx`）
 
-行内解析器深度上限 `MAX_INLINE_DEPTH = 6`，扫描顺序与关键防线如下：
+行内强调、删除线、代码跨度和显式换行由 `@lezer/markdown` 识别。普通源行折叠为软换行。业务链接、公式和安全 HTML 由渲染层处理，行内递归上限为 6。
 
 | 语法 | 精确防误判规则 |
 | :--- | :--- |
@@ -128,7 +130,7 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 | **行内图片 `![alt](src)`** | 优先于 `[label](url)` 匹配；本地路径渲染为可点击文件芯片，外部安全 URL 渲染为链接，Base64 仅显示 `alt` 占位标签，绝不输出裸 `!` 或 Base64 文本 |
 | **行内代码 `` `...` ``** | 自动识别仓库路径 `path/to/file.ts:42:5` 与已知数据库表名（可点击定位） |
 | **平衡链接 `[label](url)`** | 平衡括号解析；严格校验协议（仅放行 `http:`、`https:`、`mailto:`，拒绝 `javascript:` 与协议相对 `//`）；本地路径与 `file://` 路由至文件打开回调 |
-| **粗体 `**` / `__`** | `__...__` 强制单词边界校验，避免破坏 Python `__init__`、`__main__` |
+| **粗体与斜体** | 按 CommonMark 的分隔符规则处理混合嵌套与下划线，保留 Python `__init__`、`__main__` 等标识符 |
 | **行内 `$$...$$`** | 优先于单 `$` 解析；若为孤立 `$$` 直接消费两个 `$` 避免误落入单 `$` 分支 |
 | **行内数学 `$...$`** | 开 `$` 前不能是 `[A-Za-z0-9\\]`，后不能是 `$`/空格；扫描闭 `$` 跳过 `\$` 且禁跨行；闭 `$` 前不能是空格，后不能是 `[A-Za-z0-9_{$]`；排除 `{...}` 模板与 `/^\d[\d,.]*(?:[kKmMbB%]|[-–~/,+(]|$)/` 货币区间 |
 | **引用角标 `[1]`** | 仅匹配 `1..99`（拒 `[0]`）；前字符不能是 `[A-Za-z0-9_$\])]`；后方否定前瞻 `(?!\(|\[|:|\.[A-Za-z_]|[A-Za-z0-9_=])`（排除数组下标 `arr[1]`、`rows[12].id`、引用定义 `[1]: url`，保留句末 `[1].`） |
@@ -138,7 +140,7 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 ## 3. 产物提取联动规则
 
 任何基于 `parseAgentDocument` 做右侧产物归集（文件、数据表、SQL、Shell 命令、任务清单）的系统，必须：
-- 对 `block.type === "disclosure"` 且 `block.kind === "details"` 递归解析 `block.body`（深度 `< 2`），避免折叠详情中的产物丢失；`kind === "thinking"` 默认不污染产物栏。
+- 扫描列表项、引用和 Callout 的子块。对 `block.type === "disclosure"` 且 `block.kind === "details"` 递归解析 `block.body`（深度 `< 2`），折叠思考内容留在消息内。
 - 对 `block.type === "image"` 且非 `data:`/`blob:`/`http(s):`/`javascript:` 的本地路径，归集进文件产物列表。
 
 ---
@@ -481,6 +483,8 @@ export interface AgentToolActivity {
   detail?: string;
   detailTruncated?: boolean;
   exitCode?: number;
+  output?: string;
+  outputTruncated?: boolean;
 }
 
 /**
@@ -503,6 +507,7 @@ export type AgentMessageBlock =
     }
   | {
       type: "markdown";
+      id?: string;
       text: string;
       streaming: boolean;
     }
@@ -733,6 +738,8 @@ export type RendererIconName =
   | "close"
   | "chevronDown"
   | "codeDocument"
+  | "diff"
+  | "github"
   | "database"
   | "table"
   | "info"
@@ -886,6 +893,19 @@ export function DefaultRendererIcon({ name }: { name: RendererIconName }) {
         <svg {...props}>
           <path d="M4 2h5.5L13 5.5V14H4z" />
           <path d="M9 2v4h4" />
+        </svg>
+      );
+    case "diff":
+      return (
+        <svg {...props}>
+          <rect x="2" y="2" width="12" height="12" rx="2" />
+          <path d="M5 6h6M8 3.8v4.4M5 10.8h6" />
+        </svg>
+      );
+    case "github":
+      return (
+        <svg {...props} viewBox="0 0 24 24">
+          <path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.5 5.5 6-.6.6-.6 1.5-.5 2.1V21" />
         </svg>
       );
     case "database":
