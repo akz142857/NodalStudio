@@ -161,7 +161,7 @@ struct Transfer<'a> {
 
 impl<'a> Transfer<'a> {
     fn new(client: &'a RawSftpSession, notify: &'a mut (dyn FnMut(Progress) + Send)) -> Self {
-        let progress = Progress { bytes: 0, items: 0 };
+        let progress = Progress::default();
         notify(progress.clone());
         Self {
             client,

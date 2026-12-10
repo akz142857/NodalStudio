@@ -870,6 +870,7 @@ export function TerminalPane({
     const controller: TerminalPaneController = {
       focus: () => term.focus(),
       fit: () => {
+        if (!container.offsetWidth || !container.offsetHeight) return;
         try {
           fitAddon.fit();
           sendResizeIfChanged(sessionIdRef.current, term.cols, term.rows);

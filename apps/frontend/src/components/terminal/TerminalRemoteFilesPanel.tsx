@@ -18,7 +18,7 @@ export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, termina
   terminalDirectory?: string;
   focusPathOnOpen: boolean;
   readPath: NonNullable<TerminalPlatform["readRemotePath"]>;
-  onCopy: (text: string) => void;
+  onCopy: (text: string, success?: string) => void;
   onClose: () => void;
   transferPlatform?: TerminalPlatform["remoteTransfers"];
   transferStore?: RemoteTransferStore;

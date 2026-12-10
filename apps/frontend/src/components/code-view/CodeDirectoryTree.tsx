@@ -255,6 +255,7 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
       const status = kind ? t(entry.directory ? folderStatusMessage[kind] : `codeReview.kind.${kind}`) : undefined;
       const onDisk = present.has(key);
       const isOpen = expanded.has(entry.path);
+      const isCurrent = entry.path === active;
       const rename = inlineEdit?.rename?.path === entry.path && onDisk ? inlineEdit : undefined;
       const { names, paths, tail } = folderRow(entry, changedPaths, showHidden,
         Boolean(compact && onDisk && !directory.isPlaceholderData && !directory.isError), inlineEdit);
@@ -274,11 +275,11 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
         ? true : isRoot && index === 0 && !visible.some((item) => !item.directory && item.path === active);
       return <li key={key} role="treeitem" aria-label={rename ? undefined : label} aria-expanded={entry.directory ? isOpen : undefined}
         className={rename ? "code-review-tree-inline-edit" : undefined}
-        aria-selected={entry.directory ? undefined : entry.path === active}>
+        aria-selected={entry.directory && !isCurrent ? undefined : isCurrent}>
         {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <button type="button" data-code-row="" tabIndex={tabbable ? 0 : -1}
           data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
           data-code-drop-folder={dropFolders && entry.directory && onDisk ? tail : undefined}
-          aria-current={!entry.directory && entry.path === active ? "true" : undefined}
+          aria-current={isCurrent || undefined}
           data-folder-change={entry.directory ? kind : undefined}
           data-has-status={status ? "true" : undefined}
           ref={reveal && paths.includes(reveal.path) ? revealRow : undefined}

@@ -98,6 +98,7 @@ export type TerminalRemoteDrop =
 export interface TerminalRemoteTransferProgress {
   bytes: number;
   items: number;
+  localDirectory?: string;
 }
 
 export interface TerminalRemoteTransferOutcome {
@@ -105,6 +106,7 @@ export interface TerminalRemoteTransferOutcome {
   issue: string | null;
   item: string | null;
   residue: string | null;
+  localDirectory?: string;
 }
 
 export interface TerminalRemoteTransferPlatform {

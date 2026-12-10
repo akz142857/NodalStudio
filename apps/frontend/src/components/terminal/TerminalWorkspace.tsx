@@ -180,6 +180,16 @@ export function TerminalWorkspace({
   const toastTimerRef = useRef<number | undefined>(undefined);
   const controllersRef = useRef(new Map<string, TerminalPaneController>());
 
+  useLayoutEffect(() => {
+    if (!visible) return;
+    const state = store.getState();
+    const tab = state.tabs.find((item) => item.id === state.activeTabId);
+    if (tab?.kind !== "terminal") return;
+    // Refit after the files panel changes the layout, before xterm's next paint.
+    const paneIds = tab.zoomedPaneId ? [tab.zoomedPaneId] : collectPaneIds(tab.root);
+    for (const paneId of paneIds) controllersRef.current.get(paneId)?.fit();
+  }, [remoteFilesOpen, store, visible]);
+
   const showToast = useCallback((message: string) => {
     window.clearTimeout(toastTimerRef.current);
     setToast(message);

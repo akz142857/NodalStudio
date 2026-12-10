@@ -16,6 +16,7 @@ const terminalKey = vi.hoisted(() => [] as Array<(key: { key: string; domEvent: 
 const keyboardHandlers = vi.hoisted(() => [] as Array<(event: KeyboardEvent) => boolean>);
 const directoryReports = vi.hoisted(() => [] as Array<(payload: string) => boolean>);
 const terminalResets = vi.hoisted(() => vi.fn());
+const terminalFit = vi.hoisted(() => vi.fn());
 const inputText = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
 
 vi.mock("@xterm/xterm", () => {
@@ -74,7 +75,7 @@ vi.mock("@xterm/xterm", () => {
 });
 
 vi.mock("@xterm/addon-fit", () => ({
-  FitAddon: class { fit() {} },
+  FitAddon: class { fit() { terminalFit(); } },
 }));
 
 vi.mock("@xterm/addon-search", () => ({
@@ -155,6 +156,7 @@ afterEach(() => {
   keyboardHandlers.length = 0;
   directoryReports.length = 0;
   terminalResets.mockClear();
+  terminalFit.mockClear();
 });
 
 describe("TerminalWorkspace", () => {
@@ -700,6 +702,72 @@ describe("TerminalWorkspace", () => {
     expect(client.getQueryData(directoryKey)).toBeUndefined();
   });
 
+  it("fits the visible terminal during the remote files layout change", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-fit", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "SSH", initialCwd: "/work" });
+    api.readRemotePath = vi.fn().mockResolvedValue({ kind: "directory", path: "/work", entries: [], truncated: false });
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    const trigger = await screen.findByRole("button", { name: "Remote files" });
+    const terminal = screen.getByRole("tabpanel").querySelector(".terminal-xterm-host")!;
+    Object.defineProperties(terminal, { offsetWidth: { value: 500 }, offsetHeight: { value: 360 } });
+
+    terminalFit.mockClear();
+    fireEvent.click(trigger);
+    expect(terminalFit).toHaveBeenCalledTimes(1);
+    await screen.findByText("This directory is empty.");
+
+    terminalFit.mockClear();
+    fireEvent.click(trigger);
+    expect(terminalFit).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("complementary", { name: "Remote files" })).toBeNull();
+  });
+
+  it("selects a folder and its transfer target after opening a file that cannot be previewed", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-folder-selection", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/workspace" });
+    const folder = "/workspace/temp/Harness";
+    const image = `${folder}/mermaid-diagram.png`;
+    const readPath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>()
+      .mockResolvedValueOnce({ kind: "directory", path: "/workspace", truncated: false, entries: [{ name: "temp", kind: "directory" }] })
+      .mockResolvedValueOnce({ kind: "directory", path: "/workspace/temp", truncated: false, entries: [{ name: "Harness", kind: "directory" }] })
+      .mockResolvedValueOnce({ kind: "directory", path: folder, truncated: false, entries: [{ name: "mermaid-diagram.png", kind: "file" }] })
+      .mockRejectedValueOnce("notText");
+    api.readRemotePath = readPath;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>().mockResolvedValue(null);
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: vi.fn().mockResolvedValue(() => {}) };
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    const address = panel.getByRole("textbox", { name: "Remote path" });
+    const preview = within(panel.getByRole("region", { name: "Remote file preview" }));
+    const temp = await panel.findByRole("button", { name: "temp" });
+    fireEvent.click(temp);
+    const harness = await panel.findByRole("button", { name: "Harness" });
+    fireEvent.click(harness);
+    expect(address).toHaveValue(folder);
+    fireEvent.click(await panel.findByRole("button", { name: "mermaid-diagram.png" }));
+    expect(address).toHaveValue(image);
+    expect(await preview.findByRole("alert")).toHaveTextContent("Preview is available for UTF-8 text files.");
+
+    fireEvent.click(harness);
+    expect(address).toHaveValue(folder);
+    expect(preview.queryByRole("alert")).toBeNull();
+    expect(harness).toHaveAttribute("aria-current", "true");
+    expect(temp).toHaveAttribute("aria-expanded", "true");
+    expect(readPath.mock.calls.map(([, path]) => path)).toEqual([null, "/workspace/temp", folder, image]);
+    expect(panel.getByRole("button", { name: "Upload" })).toHaveAttribute("title", `Upload to ${folder}`);
+    const download = panel.getByRole("button", { name: "Download folder to…" });
+    expect(download).toHaveAttribute("title", folder);
+    fireEvent.click(download);
+    expect(start).toHaveBeenCalledWith("ssh-folder-selection", expect.any(String),
+      { kind: "download", path: folder, expected: "directory" }, expect.any(Function));
+    await waitFor(() => expect(download).toBeEnabled());
+  });
+
   it("opens remote files at the live terminal directory even when the shell has not reported it", async () => {
     const { api, mocks } = createMockTerminalApi();
     mocks.spawn.mockResolvedValueOnce({
@@ -805,6 +873,99 @@ describe("TerminalWorkspace", () => {
       if (hitTest) Object.defineProperty(document, "elementFromPoint", hitTest);
       else Reflect.deleteProperty(document, "elementFromPoint");
     }
+  });
+
+  it("refreshes the upload folder on a conflict even when its first listing is still in flight", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-upload-conflict", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/work" });
+    const emptyFolder = { kind: "directory", path: "/work/docs", truncated: false, entries: [] } satisfies TerminalRemotePath;
+    const updatedFolder = { ...emptyFolder, entries: [{ name: "report.pdf", kind: "file" as const }] };
+    let finishFirstListing!: (result: TerminalRemotePath) => void;
+    const firstListing = new Promise<TerminalRemotePath>((resolve) => { finishFirstListing = resolve; });
+    let listingCount = 0;
+    const read = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>((_session, path) => {
+      if (path === "/work/docs") return ++listingCount === 1 ? firstListing : Promise.resolve(updatedFolder);
+      return Promise.resolve({ kind: "directory", path: "/work", truncated: false, entries: [{ name: "docs", kind: "directory" }] });
+    });
+    api.readRemotePath = read;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>()
+      .mockResolvedValue({ completed: 0, issue: "exists", item: "report.pdf", residue: null });
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: vi.fn().mockResolvedValue(() => {}) };
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    const docs = await panel.findByRole("button", { name: "docs" });
+    fireEvent.click(docs);
+    await waitFor(() => expect(listingCount).toBe(1));
+    fireEvent.contextMenu(docs);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Upload files…" }));
+
+    expect(await panel.findByRole("alert")).toHaveTextContent("An item with the same name already exists");
+    const report = await panel.findByRole("button", { name: "report.pdf" });
+    await act(async () => {
+      finishFirstListing(emptyFolder);
+      await firstListing;
+    });
+    expect(report).toBeVisible();
+    expect(docs).toHaveAttribute("aria-expanded", "true");
+    expect(start).toHaveBeenCalledWith("ssh-upload-conflict", expect.any(String),
+      { kind: "uploadFiles", directory: "/work/docs" }, expect.any(Function));
+    expect(read.mock.calls.map(([, path]) => path)).toEqual([null, "/work/docs", "/work/docs"]);
+
+    fireEvent.click(panel.getByRole("button", { name: "Show remote folder" }));
+    await waitFor(() => expect(panel.getByRole("button", { name: "report.pdf" })).toHaveFocus());
+    expect(panel.getByRole("textbox", { name: "Remote path" })).toHaveValue("/work/docs");
+  });
+
+  it("shows the local download location, retries a conflict and copies the actual saved path", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-download", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/srv" });
+    let finishPreview!: (result: TerminalRemotePath) => void;
+    const pendingPreview = new Promise<TerminalRemotePath>((resolve) => { finishPreview = resolve; });
+    api.readRemotePath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>((_session, path) => {
+      if (path === "/srv/docs/guide.md") return pendingPreview;
+      return Promise.resolve(path === "/srv/docs"
+        ? { kind: "directory", path, truncated: false, entries: [{ name: "guide.md", kind: "file" }] }
+        : { kind: "directory", path: "/srv", truncated: false, entries: [{ name: "docs", kind: "directory" }] });
+    });
+    const copy = vi.fn().mockResolvedValue(undefined);
+    api.writeClipboardText = copy;
+    let finish!: (outcome: TerminalRemoteTransferOutcome) => void;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>()
+      .mockResolvedValueOnce({ completed: 0, issue: "exists", item: "guide.md", residue: null, localDirectory: "/Users/tester/Downloads" })
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce((_session, _id, _request, progress) => {
+        progress({ bytes: 0, items: 0, localDirectory: "/Users/tester/Documents" });
+        progress({ bytes: 1024, items: 1 });
+        return new Promise((resolve) => { finish = resolve; });
+      });
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: vi.fn().mockResolvedValue(() => {}) };
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    fireEvent.click(await panel.findByRole("button", { name: "docs" }));
+    fireEvent.click(await panel.findByRole("button", { name: "guide.md" }));
+    expect(panel.getByRole("button", { name: "Upload" })).toHaveAttribute("title", "Upload to /srv/docs");
+    fireEvent.click(panel.getByRole("button", { name: "Download file to…" }));
+    act(() => { finishPreview({ kind: "file", text: "# Guide", truncated: false }); });
+    expect(await panel.findByText("/Users/tester/Downloads")).toBeVisible();
+    fireEvent.click(panel.getByRole("button", { name: "Choose another folder…" }));
+    fireEvent.click(await panel.findByRole("button", { name: "Choose another folder…" }));
+    expect(start).toHaveBeenCalledTimes(3);
+    expect(start).toHaveBeenLastCalledWith("ssh-download", expect.any(String),
+      { kind: "download", path: "/srv/docs/guide.md", expected: "file" }, expect.any(Function));
+    expect(panel.getByText("/Users/tester/Documents")).toBeVisible();
+    expect(panel.getByText("1.0 KiB transferred · 1 entries processed")).toBeVisible();
+
+    act(() => { finish({ completed: 1, issue: null, item: "guide.md", residue: null }); });
+    expect(await panel.findByText("Saved to")).toBeVisible();
+    fireEvent.click(panel.getByRole("button", { name: "Copy saved path" }));
+    expect(copy).toHaveBeenCalledWith("/Users/tester/Documents/guide.md");
+    expect(await screen.findByText("Saved path copied")).toBeVisible();
   });
 
   it("keeps directory rows in place during expansion and when a refresh fails", async () => {

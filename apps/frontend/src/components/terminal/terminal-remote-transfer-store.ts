@@ -3,9 +3,9 @@ import type { TerminalRemoteTransferOutcome, TerminalRemoteTransferPlatform, Ter
 
 interface Transfer {
   id: string;
-  direction: "upload" | "download";
-  target: string;
+  request: TerminalRemoteTransferRequest;
   progress?: TerminalRemoteTransferProgress;
+  localDirectory?: string;
   outcome?: TerminalRemoteTransferOutcome;
   cancelling?: boolean;
 }
@@ -31,10 +31,7 @@ export async function startRemoteTransfer(store: RemoteTransferStore, platform: 
   const active = store.getState()[sessionId];
   if (active && !active.outcome) return null;
   const id = crypto.randomUUID();
-  const transfer: Transfer = request.kind === "download"
-    ? { id, direction: "download", target: request.path }
-    : { id, direction: "upload", target: request.directory };
-  store.setState({ [sessionId]: transfer });
+  store.setState({ [sessionId]: { id, request } });
 
   function update(patch: Partial<Transfer>) {
     const latest = store.getState()[sessionId];
@@ -43,17 +40,22 @@ export async function startRemoteTransfer(store: RemoteTransferStore, platform: 
 
   let outcome: TerminalRemoteTransferOutcome | null;
   try {
-    outcome = await platform.start(sessionId, id, request, (progress) => update({ progress }));
+    outcome = await platform.start(sessionId, id, request, (progress) => {
+      update(progress.localDirectory ? { progress, localDirectory: progress.localDirectory } : { progress });
+    });
   } catch (error) {
     outcome = transferFailure(typeof error === "string" ? error : "remoteIo");
   }
   if (outcome) update({ outcome });
-  else if (store.getState()[sessionId]?.id === id) discardRemoteTransfer(store, sessionId);
+  else if (store.getState()[sessionId]?.id === id) {
+    if (active) store.setState({ [sessionId]: active });
+    else discardRemoteTransfer(store, sessionId);
+  }
   return outcome;
 }
 
 export function reportDropLimit(store: RemoteTransferStore, sessionId: string, directory: string) {
-  store.setState({ [sessionId]: { id: crypto.randomUUID(), direction: "upload", target: directory, outcome: transferFailure("limit") } });
+  store.setState({ [sessionId]: { id: crypto.randomUUID(), request: { kind: "uploadFiles", directory }, outcome: transferFailure("limit") } });
 }
 
 export async function cancelRemoteTransfer(store: RemoteTransferStore, platform: TerminalRemoteTransferPlatform, sessionId: string) {

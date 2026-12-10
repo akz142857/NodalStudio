@@ -57,13 +57,17 @@ pub(crate) struct Outcome {
     issue: Option<Issue>,
     item: Option<String>,
     residue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_directory: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Progress {
     bytes: u64,
     items: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_directory: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -345,12 +349,20 @@ pub(crate) async fn terminal_transfer_remote_files(
         return Err(Issue::Limit);
     }
     let _permit = TRANSFERS.try_acquire().map_err(|_| Issue::Busy)?;
-    let _ = on_progress.send(Progress { bytes: 0, items: 0 });
+    let local_directory = if matches!(&request, Request::Download { .. }) {
+        paths[0].to_str().map(str::to_owned)
+    } else {
+        None
+    };
+    let _ = on_progress.send(Progress {
+        local_directory: local_directory.clone(),
+        ..Progress::default()
+    });
     let sftp = stop.run(copy::open_sftp(&socket)).await?;
     let progress = move |event| {
         let _ = on_progress.send(event);
     };
-    let outcome = match request {
+    let mut outcome = match request {
         Request::UploadFiles { directory }
         | Request::UploadFolders { directory }
         | Request::UploadDrop { directory, .. } => {
@@ -360,6 +372,7 @@ pub(crate) async fn terminal_transfer_remote_files(
             copy::download(&sftp.client, &stop, &path, expected, &paths[0], progress).await
         }
     };
+    outcome.local_directory = local_directory;
     Ok(Some(outcome))
 }
 
