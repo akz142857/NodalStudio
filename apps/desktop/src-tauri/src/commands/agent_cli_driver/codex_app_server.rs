@@ -68,7 +68,7 @@ struct Event<'a> {
 
 pub(super) enum Emission<'a> {
     Native(TurnEvent<'a>),
-    Cli(AgentCliEventPayload),
+    Cli(&'a AgentCliEventPayload),
 }
 
 pub(super) fn emit(app: &AppHandle, request_id: &str, event: Emission<'_>) {
@@ -429,6 +429,7 @@ fn remember(launch: &Launch<'_>, id: &str, pending: bool) -> bool {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, String> {
     let mut wire = Wire {
         input: launch.child.stdin.take().ok_or(TRANSPORT_CLOSED)?,
@@ -490,7 +491,7 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
             thread_id,
         )?);
     }
-    (launch.emit)(Emission::Cli(session_event(launch.request_id, thread_id)));
+    (launch.emit)(Emission::Cli(&session_event(launch.request_id, thread_id)));
     let mut params = json!({
         "threadId":thread_id, "cwd":launch.cwd, "input":[{"type":"text","text":launch.prompt}],
         "clientUserMessageId":launch.run_id, "approvalPolicy":policy, "approvalsReviewer":"user"
@@ -522,10 +523,10 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
                 cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_TIMEOUT);
                 continue;
             }
-            _ = async { tokio::time::sleep_until(cancel_deadline.expect("enabled cancellation deadline")).await }, if cancel_deadline.is_some() => {
+            () = async { tokio::time::sleep_until(cancel_deadline.expect("enabled cancellation deadline")).await }, if cancel_deadline.is_some() => {
                 return Err("cancelled::Request cancelled by user.".into());
             }
-            _ = tokio::time::sleep_until(start_deadline), if turn_id.is_none() => {
+            () = tokio::time::sleep_until(start_deadline), if turn_id.is_none() => {
                 return Err("stream_failed::Codex did not acknowledge the turn.".into());
             }
             Some((approval_id, approved)) = launch.approvals.recv(), if cancel_deadline.is_none() => {
@@ -647,7 +648,7 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
                         items.patches.insert(activity.id.clone(), patch);
                     }
                     record_tool_activity(&mut items.activities, &activity);
-                    (launch.emit)(Emission::Cli(AgentCliEventPayload {
+                    (launch.emit)(Emission::Cli(&AgentCliEventPayload {
                         request_id: launch.request_id.into(),
                         kind: "tool".into(),
                         text: None,
@@ -840,6 +841,7 @@ mod tests {
         subagent: bool,
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn probe(
         root: &Path,
         thread_id: Option<String>,
@@ -873,7 +875,7 @@ mod tests {
             let mut seen = seen.lock().unwrap();
             match event {
                 Emission::Native(TurnEvent::Started { turn_id }) => {
-                    seen.root_turn = Some(turn_id.into())
+                    seen.root_turn = Some(turn_id.into());
                 }
                 Emission::Native(TurnEvent::Approval { approval })
                     if approval.status == "pending" =>
@@ -903,9 +905,9 @@ mod tests {
                 }
                 Emission::Cli(event) => {
                     if event.provider_session_id.is_some() {
-                        seen.thread = event.provider_session_id;
+                        seen.thread.clone_from(&event.provider_session_id);
                     }
-                    if let Some(activity) = event.tool_activity {
+                    if let Some(activity) = &event.tool_activity {
                         if activity.category == "subagent" {
                             seen.subagent = true;
                         }
@@ -929,7 +931,7 @@ mod tests {
                         }
                     }
                 }
-                _ => {}
+                Emission::Native(_) => {}
             }
         };
         let result = tokio::time::timeout(
@@ -957,6 +959,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires an authenticated local Codex CLI and model access"]
+    #[allow(clippy::too_many_lines)]
     async fn installed_app_server_runs_and_replays_the_shared_scenarios() {
         let fixture = tempfile::TempDir::new().unwrap();
         let root = fixture.path();

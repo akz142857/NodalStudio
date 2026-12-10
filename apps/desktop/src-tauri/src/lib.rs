@@ -2691,6 +2691,7 @@ pub fn run() {
                 code_view::github_git::code_review_pr_diff_file_content,
                 code_view::github_git::code_review_git_fetch_ref,
                 code_view::github_git::code_review_git_push_branch,
+                code_view::github_git::code_review_git_push_current,
                 code_view::github_git::code_review_git_fetch,
                 code_view::github_git::code_review_git_pull,
                 code_view::github_git::code_review_git_switch_branch,

@@ -336,10 +336,10 @@ export interface CodeReviewPlatform {
   restoreFiles?(projectId: string, input: CodeRestoreChanges): Promise<{ restored: number }>;
   gitFetch?(projectId: string, remote?: string): Promise<CodeGitSyncResult>;
   gitPull?(projectId: string, strategy?: "ff_only" | "rebase"): Promise<CodeGitSyncResult>;
-  gitPush?(projectId: string, remote: string, branch: string, setUpstream?: boolean): Promise<CodeGitSyncResult>;
+  gitPush?(projectId: string, branch: string, expectedHead: string): Promise<CodeGitSyncResult>;
   gitSwitchBranch?(projectId: string, branch: string, create?: boolean, startPoint?: string): Promise<CodeGitSwitchBranchResult>;
   gitCommit?(projectId: string, message: string): Promise<CodeGitCommitResult>;
-  gitUndoCommit?(projectId: string): Promise<CodeGitUndoCommitResult>;
+  gitUndoCommit?(projectId: string, expectedBranch: string | null, expectedHead: string): Promise<CodeGitUndoCommitResult>;
   directory(projectId: string, path: string, compact?: CodeReviewCompactFolders): Promise<CodeReviewDirectory>;
   createEntry?(projectId: string, directory: string, name: string, kind: CodeNewEntryKind): Promise<string>;
   renameEntry?(projectId: string, path: string, newName: string): Promise<string>;

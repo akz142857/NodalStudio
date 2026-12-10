@@ -1990,6 +1990,15 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
 
   const formatGitSyncError = useCallback((err: unknown): { text: string; diverged?: boolean } => {
     const raw = err instanceof Error ? err.message : String(err);
+    if (raw === "codeReviewStale") {
+      return { text: t("codeReview.gitSync.branchChanged") };
+    }
+    if (raw.startsWith("git_push_target_unclear::")) {
+      return { text: t("codeReview.gitSync.pushTargetUnclear") };
+    }
+    if (raw.startsWith("git_commit_policy_unavailable::")) {
+      return { text: t("codeReview.gitSync.commitPolicyUnavailable") };
+    }
     if (raw.startsWith("git_dirty_worktree::")) {
       return { text: t("codeReview.gitSync.dirtyWorktree") };
     }
@@ -2068,6 +2077,15 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         });
       }
     } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      if (raw.startsWith("git_pull_autostash_conflict::")) {
+        await invalidateAfterGitChange();
+        if (!workspaceDisposedRef.current) {
+          setGitDivergedNotice(null);
+          onProjectNotice({ text: t("codeReview.gitSync.autostashConflict"), tone: "warning" });
+        }
+        return;
+      }
       if (!workspaceDisposedRef.current) {
         const parsed = formatGitSyncError(err);
         if (parsed.diverged) {
@@ -2082,13 +2100,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, invalidateAfterGitChange, onProjectNotice, projectId, t]);
 
   const handleGitPush = useCallback(async () => {
-    if (!api.gitPush || !canRemoteGitSync || !git?.branch || gitSyncInFlightRef.current) return;
-    const remote = git.upstream?.includes("/") ? git.upstream.split("/")[0] : "origin";
+    if (!api.gitPush || !canRemoteGitSync || !git?.branch || !git.head || gitSyncInFlightRef.current) return;
     gitSyncInFlightRef.current = true;
     onProjectNotice(null);
     setGitSyncAction("push");
     try {
-      const result = await api.gitPush(projectId, remote, git.branch, !git.upstream);
+      const result = await api.gitPush(projectId, git.branch, git.head);
       if (workspaceDisposedRef.current) return;
       setGitDivergedNotice(null);
       await refetch();
@@ -2107,7 +2124,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       gitSyncInFlightRef.current = false;
       if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
-  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, git?.upstream, onProjectNotice, projectId, refetch, t]);
+  }, [api, canRemoteGitSync, formatGitSyncError, git?.branch, git?.head, onProjectNotice, projectId, refetch, t]);
 
   const handleGitSwitchBranch = useCallback(async (branchName: string, create = false) => {
     if (!api.gitSwitchBranch || gitSyncInFlightRef.current) return;
@@ -2148,15 +2165,15 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       await invalidateAfterGitChange();
       if (workspaceDisposedRef.current) return true;
 
-      const pushBranch = result.branch ?? git?.branch ?? null;
+      const pushBranch = result.branch;
       if (pushAfter && api.gitPush && canRemoteGitSync && pushBranch) {
-        const remote = git?.upstream?.includes("/") ? git.upstream.split("/")[0] : "origin";
         setGitSyncAction("push");
-        const pushResult = await api.gitPush(projectId, remote, pushBranch, !git?.upstream);
+        const pushResult = await api.gitPush(projectId, pushBranch, result.commitSha);
         if (workspaceDisposedRef.current) return true;
         await refetch();
         if (!workspaceDisposedRef.current) {
           onGlobalNotice?.({
+            tone: "success",
             text: t("codeReview.gitSync.committedAndPushed", {
               sha: result.shortSha,
               remote: pushResult.remote,
@@ -2166,6 +2183,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         }
       } else if (!workspaceDisposedRef.current) {
         onGlobalNotice?.({
+          tone: "success",
           text: t("codeReview.gitSync.committed", {
             sha: result.shortSha,
             summary: result.summary,
@@ -2180,7 +2198,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
           text: committed
             ? `${t("codeReview.gitSync.committed", { sha: committed.shortSha, summary: committed.summary })} · ${parsed.text}`
             : parsed.text,
-          error: true,
+          tone: "error",
         });
       }
       return Boolean(committed);
@@ -2188,14 +2206,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       gitSyncInFlightRef.current = false;
       if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
-  }, [api, canRemoteGitSync, commitMessage, formatGitSyncError, git?.branch, git?.upstream, invalidateAfterGitChange, onGlobalNotice, projectId, refetch, t]);
+  }, [api, canRemoteGitSync, commitMessage, formatGitSyncError, invalidateAfterGitChange, onGlobalNotice, projectId, refetch, t]);
 
   const handleGitUndoCommit = useCallback(async () => {
     if (!api.gitUndoCommit || !git?.head || gitSyncInFlightRef.current) return;
     gitSyncInFlightRef.current = true;
     setGitSyncAction("undo");
     try {
-      const result = await api.gitUndoCommit(projectId);
+      const result = await api.gitUndoCommit(projectId, git.branch, git.head);
       if (workspaceDisposedRef.current) return;
       setGitDivergedNotice(null);
       if (result.message) {
@@ -2204,19 +2222,20 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       await invalidateAfterGitChange();
       if (!workspaceDisposedRef.current) {
         onGlobalNotice?.({
+          tone: "success",
           text: t("codeReview.gitSync.undidCommit", { sha: result.shortSha }),
         });
       }
     } catch (err) {
       if (!workspaceDisposedRef.current) {
         const parsed = formatGitSyncError(err);
-        onGlobalNotice?.({ text: parsed.text, error: true });
+        onGlobalNotice?.({ text: parsed.text, tone: "error" });
       }
     } finally {
       gitSyncInFlightRef.current = false;
       if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
-  }, [api, formatGitSyncError, git?.head, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
+  }, [api, formatGitSyncError, git?.branch, git?.head, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
 
   useEffect(() => {
     if ((view !== "changes" && view !== "files") || !canRemoteGitSync || !api.gitFetch || gitSyncInFlightRef.current) return;

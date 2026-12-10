@@ -322,17 +322,18 @@ it("shows Git pull results in the workspace notification and lets users dismiss 
     directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
   });
 
-  const actions = within(await screen.findByRole("group", { name: "Changes actions" }));
-  const pull = await actions.findByRole("button", { name: "Pull" });
-  await waitFor(() => expect(pull).toBeEnabled());
-  fireEvent.click(pull);
+  const pull = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Git sync actions" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: /Git sync actions/ })).getByRole("menuitem", { name: "Pull" }));
+  };
+  await pull();
   const feedback = () => container.querySelector(".workspace-notification[data-tone]");
   await waitFor(() => expect(feedback()).toHaveTextContent("Pulled latest changes on master"));
   expect(feedback()?.parentElement).toHaveClass("code-review");
   expect(container.querySelector(".code-review-notice")).toBeNull();
   expect(gitPull).toHaveBeenCalledWith(project.id, "ff_only");
 
-  fireEvent.click(pull);
+  await pull();
   const dismiss = await screen.findByRole("button", { name: "Dismiss notification" });
   expect(feedback()).toHaveTextContent("Remote unavailable");
   expect(screen.getByText("Remote unavailable")).toHaveAttribute("aria-live", "assertive");
@@ -3460,11 +3461,17 @@ it("shows branch switching and sync controls in the Files footer and consolidate
   expect(moreMenu.getByRole("menuitem", { name: "Push" })).toBeVisible();
   fireEvent.keyDown(moreMenu.getByRole("menuitem", { name: "Fetch remote" }), { key: "Escape" });
 
+  gitPull.mockRejectedValueOnce("git_pull_autostash_conflict::fixture");
+  fireEvent.click(screen.getByRole("button", { name: "Git sync actions" }));
+  fireEvent.click(within(screen.getByRole("menu", { name: /Git sync actions/ })).getByRole("menuitem", { name: "Pull with rebase" }));
+  expect(await screen.findByText("Pull completed, but restoring your local changes left conflicts. Resolve them before continuing.")).toBeVisible();
+  expect(gitPull).toHaveBeenCalledWith(project.id, "rebase");
+
   // Switch to Files view and verify bottom Git status bar supports branch filter/create and sync actions.
   fireEvent.click(projectNavigator().getByRole("button", { name: "Files" }));
   const footer = within(await screen.findByRole("region", { name: "Git branch and sync" }));
   fireEvent.click(footer.getByRole("button", { name: "Push 1↑" }));
-  await waitFor(() => expect(gitPush).toHaveBeenCalledWith(project.id, "origin", "main", false));
+  await waitFor(() => expect(gitPush).toHaveBeenCalledWith(project.id, "main", "abc1234"));
 
   fireEvent.click(footer.getByRole("button", { name: "Pull 2↓" }));
   await waitFor(() => expect(gitPull).toHaveBeenCalledWith(project.id, "ff_only"));
@@ -3482,6 +3489,7 @@ it("shows branch switching and sync controls in the Files footer and consolidate
 
 it("commits strictly staged changes from the Changes bottom bar popover and supports commit and push", async () => {
   const project = { id: "git-commit", key: "git-commit", name: "Git Commit", git: "ready", baseline: "abc1234" } as const;
+  let head = "abc1234";
   let staged: CodeReviewChange[] = [];
   let unstaged: CodeReviewChange[] = [
     { path: "README.md", previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "e1", comparison: "unstaged" },
@@ -3493,9 +3501,11 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
   });
   const gitCommit = vi.fn().mockImplementation((_id: string, message: string) => {
     staged = [];
+    head = "deadbeef123456";
     return Promise.resolve({ commitSha: "deadbeef123456", shortSha: "deadbee", branch: "main", summary: message.split("\n")[0] });
   });
   const gitUndoCommit = vi.fn().mockImplementation(() => {
+    head = "abc1234";
     staged = [{ path: "README.md", previousPath: null, kind: "modified", staged: true, indexOnly: false, evidence: "e1", comparison: "staged" }];
     return Promise.resolve({ undoneSha: "deadbeef123456", shortSha: "deadbee", headSha: "abc1234", message: "feat: commit staged only", summary: "feat: commit staged only" });
   });
@@ -3516,7 +3526,7 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
       unstaged,
       git: {
         branch: "main",
-        head: "abc1234",
+        head,
         baseline: "abc1234",
         baselineChanged: false,
         indexRevision: "rev-1",
@@ -3552,7 +3562,7 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
   fireEvent.click(commitPopover.getByRole("button", { name: "Commit & Push (⌘⇧↵)" }));
 
   await waitFor(() => expect(gitCommit).toHaveBeenCalledWith(project.id, "feat: commit staged only"));
-  await waitFor(() => expect(gitPush).toHaveBeenCalledWith(project.id, "origin", "main", false));
+  await waitFor(() => expect(gitPush).toHaveBeenCalledWith(project.id, "main", "deadbeef123456"));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Commit changes" })).toBeNull());
   expect(actionsBar.getByRole("button", { name: "Commit" })).toBeDisabled();
 
@@ -3560,7 +3570,7 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
   fireEvent.click(actionsBar.getByRole("button", { name: "Git sync actions" }));
   const menu = within(screen.getByRole("menu", { name: /Git sync actions/ }));
   fireEvent.click(menu.getByRole("menuitem", { name: "Undo last commit" }));
-  await waitFor(() => expect(gitUndoCommit).toHaveBeenCalledWith(project.id));
+  await waitFor(() => expect(gitUndoCommit).toHaveBeenCalledWith(project.id, "main", "deadbeef123456"));
   const reopenedTrigger = await actionsBar.findByRole("button", { name: /Commit\s*1/ });
   fireEvent.click(reopenedTrigger);
   const restoredPopover = within(await screen.findByRole("region", { name: "Commit changes" }));
