@@ -261,6 +261,77 @@ describe("TopbarModeStash", () => {
     expect(trigger).toHaveFocus();
   });
 
+  it("supports one-press press-drag-release selection while preserving normal click toggle", () => {
+    const onSelect = vi.fn();
+    const onRestore = vi.fn();
+    const onRestoreAll = vi.fn();
+    const ref = createRef<HTMLButtonElement>();
+
+    render(
+      <TopbarModeStash
+        items={stashedItems}
+        activeValue="code"
+        dragState={{ dragging: false, overTarget: false }}
+        dropTargetRef={ref}
+        onSelect={onSelect}
+        onRestore={onRestore}
+        onRestoreAll={onRestoreAll}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: "App Drawer (2 stashed)" });
+
+    // 1) Press-down on trigger opens immediately -> drag to Database -> release selects & closes in one press.
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 1, isPrimary: true });
+    const dialog = screen.getByRole("dialog", { name: "Stashed workspaces" });
+    const dbBtn = within(dialog).getByRole("button", { name: "Database" });
+    fireEvent.pointerMove(dbBtn, { pointerId: 1 });
+    expect(dbBtn).toHaveAttribute("data-drag-hover", "true");
+    fireEvent.pointerUp(dbBtn, { pointerId: 1 });
+    expect(onSelect).toHaveBeenCalledWith("database");
+    expect(screen.queryByRole("dialog", { name: "Stashed workspaces" })).not.toBeInTheDocument();
+
+    // 2) Normal full click (pointerDown -> pointerUp -> click on trigger) opens and stays open; next click closes.
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 2, isPrimary: true });
+    fireEvent.pointerUp(trigger, { pointerId: 2 });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "Stashed workspaces" })).toBeVisible();
+
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 3, isPrimary: true });
+    fireEvent.pointerUp(trigger, { pointerId: 3 });
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("dialog", { name: "Stashed workspaces" })).not.toBeInTheDocument();
+
+    // 3) Press-down -> drag outside menu -> release cancels and closes without selecting.
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 4, isPrimary: true });
+    expect(screen.getByRole("dialog", { name: "Stashed workspaces" })).toBeVisible();
+    fireEvent.pointerMove(document.body, { pointerId: 4 });
+    fireEvent.pointerUp(document.body, { pointerId: 4 });
+    expect(screen.queryByRole("dialog", { name: "Stashed workspaces" })).not.toBeInTheDocument();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // 4) Press-down -> drag onto Pin / Restore all -> release runs action and closes.
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 5, isPrimary: true });
+    const pinBtn = within(screen.getByRole("dialog", { name: "Stashed workspaces" }))
+      .getByRole("button", { name: "Move Model back to main bar" });
+    fireEvent.pointerMove(pinBtn, { pointerId: 5 });
+    expect(pinBtn).toHaveAttribute("data-drag-hover", "true");
+    fireEvent.pointerUp(pinBtn, { pointerId: 5 });
+    expect(onRestore).toHaveBeenCalledWith("explore", "Model");
+    expect(screen.queryByRole("dialog", { name: "Stashed workspaces" })).not.toBeInTheDocument();
+
+    // 5) Escape during press-drag cancels without selecting on pointerUp.
+    fireEvent.pointerDown(trigger, { button: 0, pointerId: 6, isPrimary: true });
+    const modelBtn = within(screen.getByRole("dialog", { name: "Stashed workspaces" }))
+      .getByRole("button", { name: "Model" });
+    fireEvent.pointerMove(modelBtn, { pointerId: 6 });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Stashed workspaces" })).not.toBeInTheDocument();
+    fireEvent.pointerUp(modelBtn, { pointerId: 6 });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onRestoreAll).not.toHaveBeenCalled();
+  });
+
   it("supports keyboard navigation in right-click context menu and disables stashing the last mode", () => {
     const onStash = vi.fn();
     const onRestoreAll = vi.fn();

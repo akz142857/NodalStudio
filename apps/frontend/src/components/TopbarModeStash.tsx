@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { useI18n } from "../i18n";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { focusMenuItem, handleMenuNavigation, placeViewportMenu } from "./popup-layout";
@@ -38,10 +38,34 @@ function TopbarModeStashInner<T extends string>({
   const { t } = useI18n();
   const popoverId = useId();
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [pressDragging, setPressDragging] = useState(false);
+  const [dragHoveredAction, setDragHoveredAction] = useState<string | null>(null);
+  const cancelPressDragRef = useRef<(() => void) | null>(null);
+  const suppressClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | undefined>(undefined);
+  const latestRef = useRef({ items, onSelect, onRestore, onRestoreAll });
+
+  useLayoutEffect(() => {
+    latestRef.current = { items, onSelect, onRestore, onRestoreAll };
+  });
 
   const isPopoverOpen = open && items.length > 0 && !dragState.dragging;
   const activeStashed = items.find((item) => item.value === activeValue);
+
+  useEffect(() => () => {
+    cancelPressDragRef.current?.();
+    if (suppressClickTimerRef.current !== undefined) {
+      window.clearTimeout(suppressClickTimerRef.current);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (items.length === 0 || dragState.dragging) {
+      cancelPressDragRef.current?.();
+    }
+  }, [items.length, dragState.dragging]);
 
   useEffect(() => {
     if (!isPopoverOpen) return;
@@ -54,11 +78,15 @@ function TopbarModeStashInner<T extends string>({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        cancelPressDragRef.current?.();
         setOpen(false);
         dropTargetRef.current?.focus();
       }
     };
-    const onBlur = () => setOpen(false);
+    const onBlur = () => {
+      cancelPressDragRef.current?.();
+      setOpen(false);
+    };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("blur", onBlur);
@@ -68,6 +96,152 @@ function TopbarModeStashInner<T extends string>({
       window.removeEventListener("blur", onBlur);
     };
   }, [isPopoverOpen, dropTargetRef]);
+
+  const executeStashAction = (actionKey: string, closeOnPin = false) => {
+    const { items: currentItems, onSelect: select, onRestore: restore, onRestoreAll: restoreAll } = latestRef.current;
+    if (actionKey === "restore-all") {
+      setOpen(false);
+      restoreAll();
+      return true;
+    }
+    if (actionKey.startsWith("open:")) {
+      const value = actionKey.slice("open:".length);
+      const target = currentItems.find((item) => item.value === value);
+      if (!target) return false;
+      setOpen(false);
+      select(target.value);
+      return true;
+    }
+    if (actionKey.startsWith("pin:")) {
+      const value = actionKey.slice("pin:".length);
+      const target = currentItems.find((item) => item.value === value);
+      if (!target) return false;
+      if (closeOnPin || currentItems.length <= 1) setOpen(false);
+      restore(target.value, target.label);
+      return true;
+    }
+    return false;
+  };
+
+  const resolveHitElement = (event: PointerEvent): Element | null => {
+    if (
+      typeof document.elementFromPoint === "function"
+      && (event.clientX !== 0 || event.clientY !== 0)
+    ) {
+      const hit = document.elementFromPoint(event.clientX, event.clientY);
+      if (hit) return hit;
+    }
+    return event.target instanceof Element ? event.target : null;
+  };
+
+  const hitActionKey = (event: PointerEvent): string | null => {
+    const popover = popoverRef.current;
+    if (!popover) return null;
+    const hit = resolveHitElement(event);
+    const button = hit?.closest<HTMLButtonElement>("[data-stash-action]");
+    if (!button || !popover.contains(button)) return null;
+    return button.dataset.stashAction ?? null;
+  };
+
+  const isOverTrigger = (event: PointerEvent): boolean => {
+    const trigger = dropTargetRef.current;
+    if (!trigger) return false;
+    const hit = resolveHitElement(event);
+    if (hit && trigger.contains(hit)) return true;
+    if (event.clientX !== 0 || event.clientY !== 0) {
+      const rect = trigger.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        return event.clientX >= rect.left && event.clientX <= rect.right
+          && event.clientY >= rect.top && event.clientY <= rect.bottom;
+      }
+    }
+    return false;
+  };
+
+  const handleTriggerPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0 || event.isPrimary === false || event.ctrlKey) return;
+    if (items.length === 0 || dragState.dragging) return;
+    // If popover is already open, let normal click toggle it closed cleanly.
+    if (isPopoverOpen) return;
+
+    cancelPressDragRef.current?.();
+    if (suppressClickTimerRef.current !== undefined) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = undefined;
+    }
+
+    const activePointerId = event.pointerId;
+    let movedOffTrigger = false;
+    let lastHovered: string | null = null;
+
+    suppressClickRef.current = true;
+    setOpen(true);
+    setPressDragging(true);
+    setDragHoveredAction(null);
+
+    const scheduleSuppressReset = () => {
+      if (suppressClickTimerRef.current !== undefined) {
+        window.clearTimeout(suppressClickTimerRef.current);
+      }
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressClickRef.current = false;
+        suppressClickTimerRef.current = undefined;
+      }, 0);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onPointerMove, true);
+      window.removeEventListener("pointerup", onPointerUp, true);
+      window.removeEventListener("pointercancel", onPointerCancel, true);
+      cancelPressDragRef.current = null;
+      setPressDragging(false);
+      setDragHoveredAction(null);
+    };
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== activePointerId) return;
+      const actionKey = hitActionKey(moveEvent);
+      if (actionKey !== lastHovered) {
+        lastHovered = actionKey;
+        setDragHoveredAction(actionKey);
+      }
+      if (actionKey !== null || !isOverTrigger(moveEvent)) {
+        movedOffTrigger = true;
+      }
+    };
+
+    const onPointerUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== activePointerId) return;
+      const finalAction = hitActionKey(upEvent) ?? (upEvent.clientX === 0 && upEvent.clientY === 0 ? lastHovered : null);
+      const releasedOnTrigger = isOverTrigger(upEvent);
+      cleanup();
+      scheduleSuppressReset();
+
+      if (finalAction) {
+        executeStashAction(finalAction, true);
+        return;
+      }
+      if (movedOffTrigger && !releasedOnTrigger) {
+        setOpen(false);
+      }
+    };
+
+    const onPointerCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== activePointerId) return;
+      cleanup();
+      scheduleSuppressReset();
+      setOpen(false);
+    };
+
+    cancelPressDragRef.current = () => {
+      cleanup();
+      scheduleSuppressReset();
+    };
+
+    window.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("pointercancel", onPointerCancel, true);
+  };
 
   const dropOnly = items.length === 0 && dragState.dragging;
   const triggerLabel = dropOnly
@@ -91,7 +265,13 @@ function TopbarModeStashInner<T extends string>({
         data-drop-active={dragState.dragging && dragState.overTarget ? "true" : undefined}
         data-drop-only={dropOnly ? "true" : undefined}
         data-active={activeStashed && !dragState.dragging ? "true" : undefined}
+        onPointerDown={handleTriggerPointerDown}
+        onDragStart={(event) => event.preventDefault()}
         onClick={() => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
+            return;
+          }
           if (items.length === 0 || dragState.dragging) return;
           setOpen((current) => !current);
         }}
@@ -109,25 +289,28 @@ function TopbarModeStashInner<T extends string>({
 
       {isPopoverOpen && (
         <div
+          ref={popoverRef}
           id={popoverId}
           className="topbar-mode-stash-popover"
           role="dialog"
           aria-label={t("navigation.stashMenuLabel")}
+          data-press-dragging={pressDragging ? "true" : undefined}
+          onDragStart={(event) => event.preventDefault()}
         >
-          <p className="topbar-mode-stash-heading">{t("navigation.stashMenuTitle")}</p>
           <ul className="topbar-mode-stash-list">
             {items.map((item) => {
               const isCurrent = item.value === activeValue;
+              const openKey = `open:${item.value}`;
+              const pinKey = `pin:${item.value}`;
               return (
                 <li key={item.value} className="topbar-mode-stash-row">
                   <button
                     type="button"
                     className={`topbar-mode-stash-open${isCurrent ? " is-active" : ""}`}
                     aria-current={isCurrent ? "page" : undefined}
-                    onClick={() => {
-                      setOpen(false);
-                      onSelect(item.value);
-                    }}
+                    data-stash-action={openKey}
+                    data-drag-hover={dragHoveredAction === openKey ? "true" : undefined}
+                    onClick={() => executeStashAction(openKey)}
                   >
                     <ActionIcon name={item.icon} className="topbar-mode-stash-item-icon" />
                     <span className="topbar-mode-stash-item-label">{item.label}</span>
@@ -138,10 +321,9 @@ function TopbarModeStashInner<T extends string>({
                     className="topbar-mode-stash-pin"
                     aria-label={t("navigation.stashMoveToBar", { name: item.label })}
                     title={t("navigation.stashMoveToBar", { name: item.label })}
-                    onClick={() => {
-                      if (items.length <= 1) setOpen(false);
-                      onRestore(item.value, item.label);
-                    }}
+                    data-stash-action={pinKey}
+                    data-drag-hover={dragHoveredAction === pinKey ? "true" : undefined}
+                    onClick={() => executeStashAction(pinKey)}
                   >
                     <ActionIcon name="pin" />
                     <span>{t("navigation.stashPinShort")}</span>
@@ -154,10 +336,9 @@ function TopbarModeStashInner<T extends string>({
             <button
               type="button"
               className="topbar-mode-stash-restore-all"
-              onClick={() => {
-                setOpen(false);
-                onRestoreAll();
-              }}
+              data-stash-action="restore-all"
+              data-drag-hover={dragHoveredAction === "restore-all" ? "true" : undefined}
+              onClick={() => executeStashAction("restore-all")}
             >
               <ActionIcon name="reset" />
               <span>{t("navigation.stashRestoreAll")}</span>
