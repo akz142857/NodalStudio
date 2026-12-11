@@ -2382,12 +2382,29 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   padding-inline: 5px;
   font-size: var(--ds-text-caption);
   white-space: nowrap;
+  transition: opacity var(--ds-motion-fast) ease;
 }
 
 .ops-host-new-session svg {
   flex: none;
   width: 15px;
   height: 15px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ops-host-row:not(:hover, :focus-within) .ops-host-row-actions {
+    gap: 0;
+  }
+
+  .ops-host-row:not(:hover, :focus-within) .ds-button.ops-host-new-session {
+    max-width: 0;
+    min-width: 0;
+    padding-inline: 0;
+    border-width: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 @container ops-sidebar (max-width: 20rem) {
