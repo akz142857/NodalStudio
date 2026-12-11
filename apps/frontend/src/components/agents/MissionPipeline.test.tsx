@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { computeWorkspaceDiffFingerprint, getAgentOrchestratorArtifact } from "../../platform/agent-cli-driver";
 import {
@@ -63,44 +63,59 @@ it("starts planning a task explicitly from Mission", async () => {
   await waitFor(() => expect(start).toHaveBeenCalledOnce());
 });
 
-it("creates a task from the project board and opens its saved brief before starting a plan", async () => {
+it("creates a task from the board and starts planning only when requested", async () => {
   vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
   const open = vi.fn();
+  const start = vi.fn();
   render(<QueryClientProvider client={new QueryClient()}>
-    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-form-example"
-      plansNeedingApproval={new Set()} tasks={[]} onOpenTask={open} />
+    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-form-example" tasks={[]} onOpenTask={open} onStartTask={start} />
   </QueryClientProvider>);
   fireEvent.click(screen.getByRole("button", { name: "New Task" }));
   fireEvent.change(screen.getByLabelText("Task name"), { target: { value: "CSV export" } });
   fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Export the selected rows" } });
   fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Include the column headers" } });
-  fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+  fireEvent.click(screen.getByRole("button", { name: "Create and start" }));
   await waitFor(() => expect(open).toHaveBeenCalledWith(expect.objectContaining({
     title: "CSV export", goal: "Export the selected rows", acceptanceCriteria: "Include the column headers",
     stage: "plan", deviceWorktreePath: null,
   })));
   expect(await listAgentTasks("task-form-example")).toHaveLength(1);
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({ title: "CSV export" }));
 });
 
-it("keeps prior attempts off the board and links a finished task to its verification", async () => {
+it("moves a task through implementation, local tests and delivery based on actual step states", async () => {
   const task: AgentTaskRecord = {
     id: "task", repoKey: "repo", title: "CSV export", goal: "Export selected rows", acceptanceCriteria: "Headers",
     stage: "plan", revision: 1, deviceWorktreePath: "/workspace/task", baseCommit: null, targetCommit: null,
     isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
   };
-  vi.mocked(getAgentPipeline).mockResolvedValue({
-    ...submission(run),
-    runs: [
-      { ...run, state: "failed" },
-      { ...run, id: "retry", attempt: 2, state: "completed" },
-      { ...run, id: "test", stepId: "test", engine: "local_test", writes: false, state: "completed" },
-    ],
-  });
+  const prior: PipelineRun = { ...run, state: "failed" };
+  const implementation: PipelineRun = { ...run, id: "retry", attempt: 2, state: "running" };
+  // Local tests take a write lock for build output, but belong to the checks lane.
+  const test: PipelineRun = { ...run, id: "test", stepId: "test", engine: "local_test", writes: true, state: "queued" };
+  const working = { ...submission(run), runs: [prior, implementation, test] };
+  vi.mocked(getAgentPipeline).mockResolvedValue(working);
   const open = vi.fn();
-  render(<QueryClientProvider client={new QueryClient()}>
-    <ProjectPipelineBoard projectPath="/workspace" repoKey="repo"
-      plansNeedingApproval={new Set()} tasks={[task]} onOpenTask={open} />
+  const client = new QueryClient();
+  render(<QueryClientProvider client={client}>
+    <ProjectPipelineBoard projectPath="/workspace" repoKey="repo" tasks={[task]} onOpenTask={open} planningTasks={["repo:task"]} />
   </QueryClientProvider>);
+  expect((await screen.findByRole("button", { name: /CSV export.*Implementing/ }))
+    .closest("[data-stage]")).toHaveAttribute("data-stage", "build");
+  const checkStarted: ProjectPipeline = {
+    ...working,
+    runs: [prior, { ...implementation, state: "completed" }, { ...test, state: "running" }],
+    events: [...working.events, { sequence: 43, atMs: 2000, planId: "plan", planVersion: 1, runId: "test", kind: "started" }],
+  };
+  act(() => { client.setQueryData(["agent-pipeline", "/workspace", "repo"], checkStarted); });
+  expect((await screen.findByRole("button", { name: /CSV export.*Checking/ }))
+    .closest("[data-stage]")).toHaveAttribute("data-stage", "check");
+  expect(within(screen.getByRole("log")).getByText("Checking · Local tests")).toBeVisible();
+  act(() => {
+    client.setQueryData(["agent-pipeline", "/workspace", "repo"], {
+      ...checkStarted, runs: [prior, { ...implementation, state: "completed" }, { ...test, state: "completed" }],
+    });
+  });
   const card = await screen.findByRole("button", { name: /CSV export.*Steps finished.*2 \/ 2 steps complete/ });
   expect(card.closest("[data-stage]")).toHaveAttribute("data-stage", "deliver");
   fireEvent.click(card);
@@ -271,7 +286,7 @@ it("opens the worker saved under the selected pipeline run", async () => {
   render(<QueryClientProvider client={new QueryClient()}>
     <MissionPipeline projectPath="/workspace" repoKey="repo" taskId="task" onOpenConversation={onOpen} />
   </QueryClientProvider>);
-  fireEvent.click(await screen.findByRole("button", { name: "Open worker conversation" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Find worker conversation in sidebar" }));
   await waitFor(() => expect(onOpen).toHaveBeenCalledWith(session));
   expect(openAgentPipelineConversation).toHaveBeenCalledWith("/workspace", "repo", "run");
 });

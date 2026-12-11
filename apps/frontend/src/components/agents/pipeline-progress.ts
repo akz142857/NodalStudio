@@ -1,4 +1,4 @@
-import type { PipelineHandoff, PipelinePlan, PipelineRun } from "../../platform/agent-pipeline";
+import { isPipelineImplementation, type PipelineHandoff, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
 
 export const pipelineStages = ["plan", "build", "check", "deliver"] as const;
 export type PipelineStage = typeof pipelineStages[number];
@@ -14,13 +14,15 @@ export function currentPipelineRuns(runs: readonly PipelineRun[]) {
 }
 
 export function pipelineProgress({
-  submission, runs, handoff, planning, planApproval, linkedPr, done, loading, unavailable,
+  submission, runs, handoff, planning, planApproval, humanQuestion, planningBlocked, linkedPr, done, loading, unavailable,
 }: {
   submission?: PipelinePlan;
   runs: readonly PipelineRun[];
   handoff?: PipelineHandoff | null;
   planning?: boolean;
   planApproval?: boolean;
+  humanQuestion?: boolean;
+  planningBlocked?: boolean;
   linkedPr?: boolean;
   done?: boolean;
   loading?: boolean;
@@ -31,18 +33,20 @@ export function pipelineProgress({
   const interrupted = runs.find(run => run.state === "interrupted" && !run.recoveredAtMs);
   const problem = runs.find(run => run.state === "failed") ?? runs.find(run => run.state === "blocked")
     ?? runs.find(run => run.state === "cancelled" || run.state === "interrupted");
-  const work = approval ?? interrupted ?? problem ?? active.find(run => run.writes) ?? active[0]
-    ?? runs.find(run => run.writes && run.state === "queued") ?? runs.find(run => run.state === "queued");
-  const stage: PipelineStage = work?.writes ? "build" : "check";
+  const work = approval ?? interrupted ?? problem ?? active.find(isPipelineImplementation) ?? active[0]
+    ?? runs.find(run => isPipelineImplementation(run) && run.state === "queued") ?? runs.find(run => run.state === "queued");
+  const stage: PipelineStage = work && isPipelineImplementation(work) ? "build" : "check";
   if (done) return { stage: "deliver", status: "finished", tone: "success" } as const;
   if (planApproval) return { stage: "plan", status: "planApproval", tone: "warning" } as const;
-  if (planning) return { stage: "plan", status: "planning", tone: "active" } as const;
+  if (humanQuestion) return { stage: "plan", status: "question", tone: "warning" } as const;
+  if (planning && (!submission || problem)) return { stage: "plan", status: "planning", tone: "active" } as const;
+  if (planningBlocked) return { stage: "plan", status: "planningBlocked", tone: "danger" } as const;
   if (unavailable) return { stage: "plan", status: "unavailable", tone: "warning" } as const;
   if (!submission && linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
   if (!submission) return loading
     ? { stage: "plan", status: "loading", tone: "neutral" } as const
     : { stage: "plan", status: "new", tone: "neutral" } as const;
-  if (approval) return { stage: approval.writes ? "plan" : stage, status: "approval", tone: "warning" } as const;
+  if (approval) return { stage: isPipelineImplementation(approval) ? "plan" : stage, status: "approval", tone: "warning" } as const;
   if (interrupted) return { stage, status: "interrupted", tone: "warning" } as const;
   if (problem) {
     if (problem.state === "failed") return { stage, status: "rework", tone: "danger" } as const;

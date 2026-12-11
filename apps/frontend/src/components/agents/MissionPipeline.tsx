@@ -28,9 +28,11 @@ export interface MissionPipelineProps {
   onStart?: (previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure) => Promise<void>;
   onOpenDraftPr?: (proof: PipelineDraftPrProof) => void;
   onOpenConversation?: (session: LocalAgentSession) => void;
-  onOpenPlanConversation?: () => Promise<void>;
   planApprovalPending?: boolean;
+  humanQuestion?: boolean;
+  decisionPanel?: ReactNode;
   planning?: boolean;
+  planningError?: string;
   startBlockedReason?: string;
   task?: AgentTaskRecord;
   taskBrief?: ReactNode;
@@ -75,7 +77,7 @@ function StepReport({ run, artifactId, worktreePath }: { run: PipelineRun; artif
 
 export function MissionPipeline({
   projectPath, repoKey, taskId, activePlan, onStart, onOpenDraftPr, onOpenConversation, task, offline = false,
-  onOpenPlanConversation, planApprovalPending, planning, startBlockedReason, taskBrief,
+  planApprovalPending, humanQuestion, decisionPanel, planning, planningError, startBlockedReason, taskBrief,
 }: MissionPipelineProps) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -124,7 +126,6 @@ export function MissionPipeline({
     },
     networkMode: "always",
   });
-  const openPlan = useMutation({ mutationFn: async () => { await onOpenPlanConversation?.(); }, networkMode: "always" });
   const limits = pipeline.data?.limits;
   const testCommand = pipeline.data?.testCommand;
   const packaging = pipeline.data?.packaging;
@@ -135,13 +136,16 @@ export function MissionPipeline({
   const evidence = handoff.data?.planId === submission?.planId && handoff.data?.planVersion === submission?.planVersion
     ? handoff.data : null;
   const history = pipeline.data?.events.filter(event => event.planId === submission?.planId) ?? [];
+  const blockedPlan = activePlan?.status === "blocked" && (activePlan.id !== submission?.planId
+    || activePlan.version !== submission?.planVersion) ? activePlan : null;
   const canPause = latestRuns.some(run => run.state === "awaiting_approval" || run.state === "queued");
-  const canRevise = (evidence?.phase === "stale" || latestRuns.some(run => ["failed", "blocked", "cancelled"].includes(run.state) || run.recoveredAtMs))
+  const canRevise = Boolean(blockedPlan || evidence?.phase === "stale" || latestRuns.some(run => ["failed", "blocked", "cancelled"].includes(run.state) || run.recoveredAtMs))
     && !latestRuns.some(run => ["claimed", "running"].includes(run.state)
       || (run.state === "interrupted" && !run.recoveredAtMs));
   const progress = pipelineProgress({
     submission, runs: latestRuns, handoff: evidence, planning: planning || start.isPending,
-    planApproval: planApprovalPending, linkedPr: Boolean(task?.externalRef?.linkedPrNumber),
+    planApproval: planApprovalPending, humanQuestion, linkedPr: Boolean(task?.externalRef?.linkedPrNumber),
+    planningBlocked: Boolean(blockedPlan || (!submission && planningError)),
     done: task?.stage === "done", loading: pipeline.isPending, unavailable: pipeline.isError && !pipeline.data,
   });
   const review = evidence?.steps.find(step => step.verdict === "APPROVE");
@@ -151,7 +155,7 @@ export function MissionPipeline({
   const pendingStep = latestRuns.find(run => run.state === "awaiting_approval" && run.decisionId);
   const interruptedStep = latestRuns.find(run => run.state === "interrupted" && !run.recoveredAtMs);
   const nextStep = pendingStep ?? interruptedStep;
-  const startAvailable = !planApprovalPending && !planning && (!submission || canRevise)
+  const startAvailable = !planApprovalPending && !humanQuestion && !planning && (!submission || canRevise)
     && !pipeline.isPending && !pipeline.isError && task?.stage !== "done";
 
   const currentRunIds = new Set(latestRuns.map(run => run.id));
@@ -216,15 +220,18 @@ export function MissionPipeline({
       <div>
         <h3>{t(`agentPipeline.progress.${progress.status}`)}</h3>
         <p>{t(`agentPipeline.next.${progress.status}`)}</p>
+        {planningError && <p role="alert">{planningError}</p>}
+        {blockedPlan?.preflightIssues?.length ? <ul>
+          {blockedPlan.preflightIssues.map((issue, index) =>
+            <li key={`${issue.stepId ?? ""}:${issue.reason}:${index}`}>{t(`agentsWorkspace.evidence.preflight.${issue.reason}`)}</li>)}
+        </ul> : null}
       </div>
       <div className="agents-task-actions">
         {startAvailable && onStart && <Button variant="primary" busy={start.isPending}
-          onClick={() => start.mutate({ previousPlan: submission?.planId })}>
-          {t(start.isPending ? "agentPipeline.preparing" : submission ? "agentPipeline.revise" : "agentPipeline.start")}
+          onClick={() => start.mutate({ previousPlan: blockedPlan?.id ?? submission?.planId })}>
+          {t(start.isPending ? "agentPipeline.preparing" : blockedPlan || submission ? "agentPipeline.revise" : "agentPipeline.start")}
         </Button>}
         {startAvailable && !onStart && startBlockedReason && <p>{startBlockedReason}</p>}
-        {planApprovalPending && onOpenPlanConversation && <Button variant="primary" busy={openPlan.isPending}
-          onClick={() => openPlan.mutate()}>{t("agentPipeline.board.openPlanConversation")}</Button>}
         {submission?.paused && canPause && <Button variant="primary" busy={actions.isPending} onClick={() => actions.mutate({
           kind: "pause", planId: submission.planId, planVersion: submission.planVersion, paused: false,
         })}>{t("agentPipeline.unpause")}</Button>}
@@ -234,6 +241,7 @@ export function MissionPipeline({
           </Button>}
       </div>
     </div>
+    {decisionPanel}
     <ol className="agents-pipeline-track" aria-label={t("agentPipeline.title")}>
       {pipelineStages.map((stage, index) => {
         const complete = index < currentStage || (index === currentStage && (verified || progress.status === "finished"));
@@ -253,7 +261,6 @@ export function MissionPipeline({
     <div className="agents-mission-group-card task-mission-evidence">
       {pipeline.isError && <p role="alert">{t("agentPipeline.loadFailed")}</p>}
       {handoff.isError && <p role="alert">{t("agentPipeline.board.evidenceUnavailable")}</p>}
-      {openPlan.isError && <p role="alert">{String(openPlan.error)}</p>}
       {start.isError && <p role="alert">{String(start.error)}</p>}
       {actions.isError && <p role="alert">{String(actions.error)}</p>}
       {recovery.isError && <p role="alert">{String(recovery.error)}</p>}

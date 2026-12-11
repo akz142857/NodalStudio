@@ -35,10 +35,14 @@ export interface PipelineRun {
   resultJson: string | null;
 }
 
+export function isPipelineImplementation(run: Pick<PipelineRun, "engine" | "writes">) {
+  return run.writes && run.engine !== "local_test";
+}
+
 export function pipelineRunDisplayState(run: PipelineRun): PipelineRunState | "checking" | "cancelling" {
   if (run.state !== "running") return run.state;
   if (run.cancelRequested) return "cancelling";
-  return run.writes ? "running" : "checking";
+  return isPipelineImplementation(run) ? "running" : "checking";
 }
 
 interface PipelineRunResult {

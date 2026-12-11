@@ -113,6 +113,12 @@ function transport() {
     await Promise.resolve(); // The transport always replies on a later microtask.
     const args = rawArgs as Record<string, unknown> | undefined;
     switch (command) {
+      case "get_agent_pipeline": return {
+        plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
+      };
+      case "get_agent_pipeline_handoff": return null;
+      case "code_review_create_managed_worktree":
+        return { path: tree, name: "task-fixture", branch: "nodal/task-fixture", head: "b-base", reused: false };
       case "discover_codex_sessions": {
         if (discoveryError) throw new Error(discoveryError);
         const sessions = args?.archived ? nativeArchived : discoverable;
@@ -250,6 +256,88 @@ describe("project-native Codex conversations", () => {
       turns.push(turn(2));
       return { requestId: input.requestId, providerSessionId: "native-A", content: "Answer 2", exitCode: 0, completedAt: new Date().toISOString() };
     });
+  });
+
+  it("starts in the pipeline and opens chat only after selecting a sidebar conversation control", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const code = project(tree);
+    const view = render(workspace(code, query));
+    const role = await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ });
+    expect(await screen.findByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    const canvas = () => view.container.querySelector(".agents-workspace-session-canvas");
+    expect(canvas()).not.toBeVisible();
+
+    const expand = screen.getByRole("button", { name: "Expand conversations for Taoist Brows" });
+    fireEvent.click(expand);
+    expect(canvas()).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
+    expect(canvas()).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Task pipeline" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back to task pipeline" }));
+    expect(canvas()).not.toBeVisible();
+
+    fireEvent.click(role);
+    expect(canvas()).toBeVisible();
+    view.rerender(workspace(code, query, undefined, false, false));
+    view.rerender(workspace(code, query));
+    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    expect(canvas()).not.toBeVisible();
+  });
+
+  it("plans a task and accepts approval on the pipeline while keeping chat closed", async () => {
+    discoverable = [];
+    const task = {
+      id: "pipeline-fixture", repoKey: "repo", title: "Export selected rows", goal: "Export selected rows to CSV",
+      acceptanceCriteria: "Include the headers", stage: "plan" as const, revision: 1, deviceWorktreePath: null,
+      baseCommit: "b-base", targetCommit: null, isWorktreeSnapshot: false, diffFingerprint: null,
+      contextPaths: [], createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z",
+    };
+    await saveAgentTask(task);
+    let finish: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId }) => new Promise(resolve => {
+      finish = () => resolve({ requestId, providerSessionId: null, content: "Queued", exitCode: 0, completedAt: new Date().toISOString() });
+    }));
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const view = render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Export selected rows.*Ready to plan/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    expect(invoke).toHaveBeenCalledWith("code_review_create_managed_worktree", expect.objectContaining({
+      projectId: "code", authorizeCreatedCheckout: true,
+    }));
+    const config = vi.mocked(runAgentCliTurn).mock.calls[0][0].orchestration;
+    if (!config?.leadRunId || !emitOrchestrator) throw new Error("Expected an active planning turn");
+    expect(config.roster).toEqual(expect.arrayContaining([
+      expect.objectContaining({ nativeTool: "codex", presetKey: "developer", canEditWorkspace: true }),
+      expect.objectContaining({ nativeTool: "codex", presetKey: "reviewer", defaultReadOnly: true, canEditWorkspace: false }),
+    ]));
+    expect(view.container.querySelector(".agents-workspace-session-canvas")).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: "Lead is preparing the plan" })).toBeVisible();
+    const event = { contextId: "pipeline-context", repoKey: config.repoKey, leadSessionId: config.leadSessionId, leadRunId: config.leadRunId };
+    const plan: OrchestratorPlan = {
+      id: "pipeline-plan", repoKey: config.repoKey, taskId: task.id, leadRunId: config.leadRunId, version: 1,
+      title: "Plan CSV export", userRequest: task.goal, acceptanceCriteria: [task.acceptanceCriteria],
+      constraints: [], autonomyLevel: "L2", approved: false, status: "awaiting_approval", steps: [],
+      createdAt: task.createdAt, updatedAt: task.updatedAt,
+    };
+    act(() => {
+      emitOrchestrator?.({ ...event, kind: "human_question", decisionId: "pipeline-question", question: "Which rows should be exported?", options: ["Selected rows"] });
+      emitOrchestrator?.({ ...event, kind: "plan_updated", plan, decisionId: "pipeline-approval" });
+    });
+    const decisions = screen.getByRole("region", { name: "Decision Needed" });
+    fireEvent.click(within(decisions).getByRole("button", { name: "Selected rows" }));
+    fireEvent.click(within(decisions).getByRole("button", { name: "View Full Plan" }));
+    const details = await screen.findByRole("dialog", { name: plan.title });
+    fireEvent.keyDown(details, { key: "Escape" });
+    fireEvent.click(within(decisions).getByRole("button", { name: "Approve & Run" }));
+    expect(respondAgentOrchestratorDecision).toHaveBeenCalledWith({ decisionId: "pipeline-question", approved: true, answer: "Selected rows" });
+    expect(respondAgentOrchestratorDecision).toHaveBeenCalledWith({ decisionId: "pipeline-approval", approved: true, answer: null });
+    expect(view.container.querySelector(".agents-workspace-session-canvas")).not.toBeVisible();
+    await act(() => { finish?.(); return Promise.resolve(); });
   });
 
   it("keeps a Codex native approval, progress and replay linked through a workspace switch", async () => {

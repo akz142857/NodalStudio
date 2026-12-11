@@ -6,7 +6,6 @@ import { getPlatform } from "../../platform";
 import { pipelineRunDisplayState, readPipelineResult, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
 import type { LocalAgentSession } from "../../platform/local-agent-sessions";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
-import { PipelineActivity } from "./PipelineActivity";
 import { PipelineConversationButton } from "./PipelineConversationButton";
 import { currentPipelineRuns } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
@@ -79,7 +78,6 @@ export function ProjectPipelineOverview({
     approval: runs.filter(run => run.state === "awaiting_approval").length,
   });
   const byTask = new Map(tasks.map(task => [task.id, task]));
-  const taskByVersion = new Map(plans.map(plan => [`${plan.planId}:${plan.planVersion}`, byTask.get(plan.taskId)]));
 
   return <details className="agents-mission-group agents-task-disclosure">
     <summary>{t("agentPipeline.projectRuns")}</summary>
@@ -130,8 +128,6 @@ export function ProjectPipelineOverview({
           </Button>}
         </div>;
       })}
-      <PipelineActivity events={pipeline.data?.events ?? []} runs={allRuns}
-        taskTitle={event => taskByVersion.get(`${event.planId}:${event.planVersion}`)?.title} />
     </div>
   </details>;
 }

@@ -27,6 +27,7 @@ interface Props {
   onScopeChange: (all: boolean) => void;
   selectedRoleId?: string;
   selectedId?: string;
+  locatedId?: string;
   compareId: string | null;
   taskTitles: Map<string, string>;
   getDraft: (id: string) => string | undefined;
@@ -222,6 +223,7 @@ export function ConversationList(p: Props) {
         const meta = [row.engine, row.detail].filter(Boolean).join(" · ");
         return <li key={row.id} className="agents-session-child-row" data-selected={selectedId === row.id} data-running={running || undefined}>
           <button type="button" role={archived ? undefined : "tab"} aria-selected={archived ? undefined : selectedId === row.id}
+            data-local-conversation={archived ? undefined : row.session?.localSessionId}
             className={compact ? "agents-session-child-primary agents-session-child--compact" : "agents-session-child-primary"}
             tabIndex={archived ? undefined : row.id === tabStop ? 0 : -1}
             aria-haspopup={archived && row.session ? "menu" : undefined}
@@ -307,7 +309,7 @@ export function ConversationList(p: Props) {
               <ActionIcon name="add" />{t("agentsWorkspace.sessions.new")}
             </Button>}
             <RoleConversations root={p.root} path={archivePath} roleId={role.id}
-              excludedEngines={p.excludedEngines} fallback={groups.get(key)} toRow={sessionRow}
+              excludedEngines={p.excludedEngines} fallback={groups.get(key)} locatedId={p.locatedId} toRow={sessionRow}
               renderRows={items => renderRows(items, false, role.label)} />
           </div>}
         </li>;
@@ -387,12 +389,13 @@ export function ConversationList(p: Props) {
   </>;
 }
 
-function RoleConversations({ root, path, roleId, excludedEngines, fallback, toRow, renderRows }: {
+function RoleConversations({ root, path, roleId, excludedEngines, fallback, locatedId, toRow, renderRows }: {
   root: string;
   path: string | null;
   roleId: string;
   excludedEngines?: readonly LocalSessionEngine[];
   fallback?: ConversationRow[];
+  locatedId?: string;
   toRow: (session: LocalAgentSession) => ConversationRow;
   renderRows: (items?: ConversationRow[]) => ReactNode;
 }) {
@@ -405,8 +408,9 @@ function RoleConversations({ root, path, roleId, excludedEngines, fallback, toRo
   });
   const sessions = history.data?.pages.flat().filter(s => !s.compareRunId && !excludedEngines?.includes(s.engine));
   const rows = sessions?.map(toRow);
+  const locatedRow = fallback?.find(row => row.id === locatedId);
   return <>
-    {renderRows(rows ?? fallback)}
+    {renderRows(rows && locatedRow && !rows.some(row => row.id === locatedId) ? [...rows, locatedRow] : rows ?? fallback)}
     {history.error && <small className="agents-session-notice" role="status">{t("agentsWorkspace.sessions.localUnavailable")}</small>}
     {history.hasNextPage && <Button size="small" variant="ghost" disabled={history.isFetching}
       onClick={() => void history.fetchNextPage()}>{t("agentsWorkspace.sessions.more")}</Button>}

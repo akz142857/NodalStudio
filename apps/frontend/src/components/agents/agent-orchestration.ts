@@ -58,6 +58,7 @@ export function buildOrchestratorTurnConfig(params: {
   autonomyLevel: AutonomyLevel;
   preferCrossEngineReview: boolean;
   contextFiles: readonly string[];
+  backgroundProjectPath?: string;
 }): OrchestratorTurnConfig {
   const effectiveDefaults: AgentWorkspaceDefaults = params.workspaceDefaults ?? {
     nativeTool: params.defaultNativeTool,
@@ -70,7 +71,8 @@ export function buildOrchestratorTurnConfig(params: {
   const roster: OrchestratorRosterMember[] = params.sessions.map((session) => {
     const resolved = resolveEffectiveAgentRuntime(session, effectiveDefaults, params.defaultNativeTool);
     const tool = resolved.tool;
-    const caps = deriveRoleCapabilities(session);
+    const caps = params.backgroundProjectPath && resolved.cliSandbox === "plan_readonly"
+      ? { defaultReadOnly: true, canEditWorkspace: false } : deriveRoleCapabilities(session);
     const toolInstalled = params.nativeTools.some((status) => status.id === tool && isInstalledAgentCli(status));
     const sessionToolKey = `${params.sessionScopeKey(session.id)}:${tool}`;
     return {
@@ -93,6 +95,7 @@ export function buildOrchestratorTurnConfig(params: {
 
   return {
     taskId: params.taskId ?? null,
+    ...(params.backgroundProjectPath ? { backgroundProjectPath: params.backgroundProjectPath } : {}),
     ...(params.leadRunId ? { leadRunId: params.leadRunId } : {}),
     repoKey: params.repoKey,
     leadSessionId: params.leadConversationId ?? params.leadSession.id,

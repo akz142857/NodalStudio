@@ -256,12 +256,9 @@ describe("AgentsWorkspace Agent Roster", () => {
       expect(createdAgentName).not.toBe("Taoist Brows");
     });
 
-    // Hover pill opens the hanging Staff ID Pass directly in 1 click (no "..." button)
-    const passBtn = screen.getByRole("button", { name: `View Agent Pass: ${createdAgentName}` });
-    fireEvent.click(passBtn);
-    expect(screen.getByRole("dialog", { name: /NODAL STUDIO/ })).toBeTruthy();
-    expect(screen.getByLabelText("Name")).not.toHaveFocus();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    // Hover opens the agent chat directly. The pass stays in the agent menu.
+    fireEvent.click(screen.getByRole("button", { name: `Chat with ${createdAgentName}` }));
+    expect(screen.queryByRole("dialog", { name: /NODAL STUDIO/ })).not.toBeInTheDocument();
 
     // Right-click context menu stays clean & single-level (Pass / Shuffle / Pin / danger Remove)
     fireEvent.contextMenu(screen.getByRole("tab", { name: new RegExp(createdAgentName) }));
@@ -270,7 +267,10 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.getByRole("menuitem", { name: "Pin" })).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "Remove agent" })).toHaveAttribute("data-danger", "true");
     expect(screen.queryByRole("menuitem", { name: "Engine" })).toBeNull();
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("menuitem", { name: "View Agent Pass" }));
+    expect(screen.getByRole("dialog", { name: /NODAL STUDIO/ })).toBeTruthy();
+    expect(screen.getByLabelText("Name")).not.toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     // Right Inspector opens on Mission Control by default and switches cleanly to Context to mount DB tables
     expect(screen.getByLabelText("Shared Context Dock")).toBeTruthy();

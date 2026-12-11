@@ -322,6 +322,7 @@
 }
 
 .agents-workspace-main {
+  position: relative;
   min-width: 0;
   min-height: 0;
   height: 100%;
@@ -1607,6 +1608,16 @@
   color: var(--ds-accent);
 }
 
+.agents-canvas-overlay {
+  position: absolute;
+  inset: var(--ds-workspace-toolbar-height) 0 0;
+  pointer-events: none;
+}
+
+.agents-canvas-overlay > .agent-profile-drawer-backdrop {
+  pointer-events: auto;
+}
+
 .agents-workspace-session-canvas {
   position: relative;
   flex: 1 1 0;
@@ -2789,7 +2800,7 @@ a.agents-user-brief-ref:hover {
   background: transparent;
 }
 
-.ds-surface :is(.agents-workspace-roster-btn, .agents-workspace-roster-pass-btn):focus-visible {
+.ds-surface :is(.agents-workspace-roster-btn, .agents-workspace-roster-chat-btn):focus-visible {
   outline: 1px solid var(--ds-secondary);
   outline-offset: -1px;
 }
@@ -2845,8 +2856,8 @@ a.agents-user-brief-ref:hover {
   font-weight: var(--ds-weight-medium);
 }
 
-/* Hover "Pass / 工牌" pill that seamlessly replaces the engine pill in-place */
-.ds-surface .agents-workspace-roster-pass-btn {
+/* The conversation action takes the place of the engine label on hover. */
+.ds-surface .agents-workspace-roster-chat-btn {
   position: absolute;
   right: 11px;
   top: 9px;
@@ -2877,35 +2888,27 @@ a.agents-user-brief-ref:hover {
     color var(--ds-motion-fast);
 }
 
-.ds-surface .agents-workspace-roster-pass-btn svg {
+.ds-surface .agents-workspace-roster-chat-btn svg {
   width: 11px;
   height: 11px;
   flex: none;
 }
 
-.agents-workspace-roster-row:hover .agents-workspace-roster-pass-btn,
-.agents-workspace-roster-row[data-pass-open="true"] .agents-workspace-roster-pass-btn,
-.ds-surface .agents-workspace-roster-pass-btn:focus-visible {
+.agents-workspace-roster-row:hover .agents-workspace-roster-chat-btn,
+.ds-surface .agents-workspace-roster-chat-btn:focus-visible {
   opacity: 1;
   transform: scale(1);
   pointer-events: auto;
 }
 
 .agents-workspace-roster-row:hover .agents-workspace-roster-tool,
-.agents-workspace-roster-row[data-pass-open="true"] .agents-workspace-roster-tool,
-.agents-workspace-roster-row:has(.agents-workspace-roster-pass-btn:focus-visible) .agents-workspace-roster-tool {
+.agents-workspace-roster-row:has(.agents-workspace-roster-chat-btn:focus-visible) .agents-workspace-roster-tool {
   opacity: 0;
 }
 
-.ds-surface .agents-workspace-roster-pass-btn:hover {
+.ds-surface .agents-workspace-roster-chat-btn:hover {
   border-color: var(--ds-border);
   background: var(--ds-subtle);
-}
-
-.ds-surface .agents-workspace-roster-pass-btn[data-active="true"] {
-  border-color: var(--ds-border);
-  background: var(--ds-text);
-  color: var(--ds-surface);
 }
 
 @media (prefers-contrast: more), (forced-colors: active) {
@@ -2913,7 +2916,7 @@ a.agents-user-brief-ref:hover {
     --agent-roster-selection: color-mix(in srgb, var(--ds-sidebar), var(--ds-text) 20%);
   }
 
-  .ds-surface :is(.agents-workspace-roster-btn, .agents-workspace-roster-pass-btn):focus-visible {
+  .ds-surface :is(.agents-workspace-roster-btn, .agents-workspace-roster-chat-btn):focus-visible {
     outline: var(--ds-focus-ring);
     outline-offset: var(--ds-focus-inset);
   }
@@ -2925,7 +2928,7 @@ a.agents-user-brief-ref:hover {
     outline-offset: -1px;
   }
 
-  .ds-surface .agents-workspace-roster-pass-btn[data-active="true"] { border-color: Highlight; }
+  .ds-surface .agents-workspace-roster-chat-btn[data-active="true"] { border-color: Highlight; }
 }
 
 .agents-workspace-roster-empty {
@@ -6185,6 +6188,41 @@ a.agents-user-brief-ref:hover {
   width: min(100%, 290px);
 }
 
+.agents-pipeline-activity {
+  display: grid;
+  gap: 6px;
+  padding: 10px 14px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-field);
+}
+
+.agents-pipeline-activity h3 {
+  margin: 0;
+  font-size: var(--ds-text-heading);
+}
+
+.agents-pipeline-activity-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agents-pipeline-activity-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-pipeline-activity-list time {
+  font-variant-numeric: tabular-nums;
+}
+
 .agents-pipeline-lanes,
 .agents-pipeline-cards,
 .agents-pipeline-track {
@@ -6257,6 +6295,10 @@ a.agents-user-brief-ref:hover {
 .ds-surface .agents-pipeline-card:hover {
   border-color: var(--ds-accent);
   background: var(--ds-accent-soft);
+}
+
+.ds-surface .agents-pipeline-card[data-running="true"] {
+  border-inline-start: 3px solid var(--ds-accent);
 }
 
 .agents-pipeline-card small {
