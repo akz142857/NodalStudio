@@ -11,12 +11,13 @@ import {
   type CodeBlockCardProps,
   type CodeHighlighterAdapter,
 } from "@nodalstudio/agent-renderer";
-import { useMemo, type ReactNode } from "react";
+import { useContext, useMemo, type ReactNode } from "react";
 import { useI18n } from "../../../i18n";
 import { readAgentPreviewImage } from "../../../platform/agent-cli-driver";
 import { openPlatformExternalUrl } from "../../../platform/open-external-url";
 import { ActionIcon } from "../../ActionIcon";
 import { TurnToolActivityBar } from "../TurnToolActivityBar";
+import { NativeConversationImageScope } from "./native-image-context";
 import {
   getCachedLanguageSupport,
   highlightCodeToLines,
@@ -36,6 +37,7 @@ const nodalCodeHighlighter: CodeHighlighterAdapter = {
 
 export function NodalRendererProvider({ children, allowLocalImages = true }: { children: ReactNode; allowLocalImages?: boolean }) {
   const { t } = useI18n();
+  const conversation = useContext(NativeConversationImageScope);
   const adapter = useMemo<AgentRendererHostAdapter>(
     () => ({
       messages: {
@@ -74,13 +76,13 @@ export function NodalRendererProvider({ children, allowLocalImages = true }: { c
       },
       renderIcon: (name) => <ActionIcon name={name} />,
       highlighter: nodalCodeHighlighter,
-      resolveLocalImage: allowLocalImages ? readAgentPreviewImage : undefined,
+      resolveLocalImage: allowLocalImages ? (path, src) => readAgentPreviewImage(path, src, conversation) : undefined,
       openExternalUrl: openPlatformExternalUrl,
       renderToolTrace: (tools, running, activities) => (
         <TurnToolActivityBar toolsUsed={tools} running={running} activities={activities} />
       ),
     }),
-    [allowLocalImages, t],
+    [allowLocalImages, conversation, t],
   );
 
   return (

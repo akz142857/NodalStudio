@@ -2,7 +2,7 @@
 //! (`claude`, `codex`, `opencode`) — reuses local subscriptions with zero API keys.
 
 use base64::Engine as _;
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 #[cfg(not(feature = "mac-app-store"))]
 use chrono::Utc;
@@ -1076,30 +1076,7 @@ fn parse_claude_json(
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_array())
     {
-        for item in items {
-            let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if item_type == "thinking"
-                && !state.saw_claude_thinking_delta
-                && let Some(thinking) = item
-                    .get("thinking")
-                    .or_else(|| item.get("text"))
-                    .and_then(|v| v.as_str())
-                && !thinking.is_empty()
-            {
-                events.push(thinking_event(request_id, format!("{thinking}\n")));
-            } else if item_type == "text"
-                && !state.saw_claude_text_delta
-                && let Some(text) = item.get("text").and_then(|v| v.as_str())
-                && !text.is_empty()
-            {
-                events.push(delta_event(request_id, text.into()));
-            } else if item_type == "tool_use" {
-                events.extend(claude_tool_started(request_id, item, state));
-            }
-        }
-        // Reset per-assistant-message delta flags for subsequent multi-step tool turns.
-        state.saw_claude_thinking_delta = false;
-        state.saw_claude_text_delta = false;
+        parse_claude_assistant(request_id, items, state, events);
     } else if kind == "user"
         && let Some(items) = inner
             .pointer("/message/content")
@@ -1139,6 +1116,57 @@ fn parse_claude_json(
             tool_activity: None,
             provider_session_id: None,
         });
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn parse_claude_assistant(
+    request_id: &str,
+    items: &[serde_json::Value],
+    state: &mut CliParseState,
+    events: &mut Vec<AgentCliEventPayload>,
+) {
+    for item in items {
+        match item["type"].as_str() {
+            Some("thinking") if !state.saw_claude_thinking_delta => {
+                if let Some(thinking) = item
+                    .get("thinking")
+                    .or_else(|| item.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    events.push(thinking_event(request_id, format!("{thinking}\n")));
+                }
+            }
+            Some("text") if !state.saw_claude_text_delta => {
+                if let Some(text) = item["text"].as_str().filter(|text| !text.is_empty()) {
+                    events.push(delta_event(request_id, text.into()));
+                }
+            }
+            Some("tool_use") => events.extend(claude_tool_started(request_id, item, state)),
+            #[cfg(not(feature = "mac-app-store"))]
+            Some("image") => {
+                if let Some(src) = super::native_session_reader::images::claude_image(item) {
+                    events.push(image_event(request_id, src));
+                }
+            }
+            _ => (),
+        }
+    }
+    // Reset per-assistant-message delta flags for subsequent multi-step tool turns.
+    state.saw_claude_thinking_delta = false;
+    state.saw_claude_text_delta = false;
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn image_event(request_id: &str, src: String) -> AgentCliEventPayload {
+    AgentCliEventPayload {
+        request_id: request_id.into(),
+        kind: "image".into(),
+        text: Some(src),
+        tool_name: None,
+        tool_activity: None,
+        provider_session_id: None,
     }
 }
 
@@ -2245,7 +2273,7 @@ pub(crate) fn respond_codex_native_approval(
     }
 }
 
-const MAX_PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const PREVIEW_ACCESS_DENIED: &str =
     "permission_denied::Image preview is restricted to authorized project workspaces.";
 
@@ -2259,7 +2287,7 @@ fn preview_image_extension_allowed(path: &Path) -> bool {
     )
 }
 
-fn sniff_preview_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn sniff_preview_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Some("image/png");
     }
@@ -2489,13 +2517,16 @@ fn open_nested_dir_nofollow(root: &Dir, relative_parent: &Path) -> Result<Dir, S
             return Err(PREVIEW_ACCESS_DENIED.into());
         }
         current = current
-            .open_dir(segment)
+            .open_dir_nofollow(segment)
             .map_err(|_| PREVIEW_ACCESS_DENIED.to_string())?;
     }
     Ok(current)
 }
 
-fn read_preview_image_data_uri_in_root(root: &Path, image_path: &str) -> Result<String, String> {
+pub(super) fn read_preview_image_data_uri_in_root(
+    root: &Path,
+    image_path: &str,
+) -> Result<String, String> {
     let parsed = parse_preview_image_path(image_path)?;
     let relative = resolve_relative_preview_path(root, &parsed)?;
     if !preview_image_extension_allowed(&relative) {
@@ -2559,27 +2590,106 @@ fn read_preview_image_data_uri_in_root(root: &Path, image_path: &str) -> Result<
     Ok(format!("data:{sniffed_mime};base64,{encoded}"))
 }
 
+#[cfg(not(feature = "mac-app-store"))]
+fn native_artifact_path(
+    engine: &str,
+    profile: &Path,
+    session_id: &str,
+    image_path: &str,
+) -> Option<PathBuf> {
+    let session = uuid::Uuid::parse_str(session_id).ok()?;
+    let path = parse_preview_image_path(image_path).ok()?;
+    let relative = strip_root_prefix_lexically(&path, profile)?;
+    let parts = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let same_session = |part: &str| uuid::Uuid::parse_str(part).ok() == Some(session);
+    let is_date_part = |s: &str, width| s.len() == width && s.bytes().all(|ch| ch.is_ascii_digit());
+    let matches = match (engine, parts.as_slice()) {
+        ("codex", ["visualizations", year, month, day, id, ..]) => {
+            parts.len() > 5
+                && is_date_part(year, 4)
+                && is_date_part(month, 2)
+                && is_date_part(day, 2)
+                && same_session(id)
+        }
+        ("codex", ["generated_images", id, ..]) | ("antigravity", ["brain", id, ..]) => {
+            parts.len() > 2 && same_session(id)
+        }
+        ("claude_code", ["image-cache", id, ..]) => parts.len() > 2 && same_session(id),
+        _ => false,
+    };
+    matches.then_some(relative)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeImageConversation {
+    project_path: String,
+    local_session_id: String,
+}
+
 #[tauri::command]
 pub(crate) async fn read_agent_preview_image(
     app: AppHandle,
     review: State<'_, crate::code_view::review::ReviewState>,
     browser_state: State<'_, crate::browser::BrowserBridgeState>,
+    state: State<'_, crate::AppState>,
     worktree_path: Option<String>,
     image_path: String,
+    conversation: Option<NativeImageConversation>,
 ) -> Result<String, String> {
     let screenshot_dir = browser_state.screenshot_dir();
     let authorized_root = review.authorized_project_root(&app, worktree_path.as_deref());
-    tokio::task::spawn_blocking(move || {
+    let requested_path = image_path.clone();
+    let preview = tokio::task::spawn_blocking(move || {
         if screenshot_dir.is_dir()
-            && let Ok(uri) = read_preview_image_data_uri_in_root(&screenshot_dir, &image_path)
+            && let Ok(uri) = read_preview_image_data_uri_in_root(&screenshot_dir, &requested_path)
         {
             return Ok(uri);
         }
         let root = authorized_root.ok_or_else(|| PREVIEW_ACCESS_DENIED.to_string())?;
-        read_preview_image_data_uri_in_root(&root, &image_path)
+        read_preview_image_data_uri_in_root(&root, &requested_path)
     })
     .await
-    .map_err(|_| "internal::Failed to read preview image.".to_string())?
+    .map_err(|_| "internal::Failed to read preview image.".to_string())?;
+    #[cfg(not(feature = "mac-app-store"))]
+    if preview.is_err()
+        && let Some(conversation) = conversation
+    {
+        use super::local_agent_sessions::{engine_profile, repository_for};
+        let repository = repository_for(&app, &review, &conversation.project_path)?;
+        let row = state
+            .store
+            .manageable_local_agent_session(&repository, &conversation.local_session_id)
+            .await
+            .map_err(crate::safe_store_error)?
+            .ok_or(PREVIEW_ACCESS_DENIED)?;
+        let profile = PathBuf::from(engine_profile(&row.engine));
+        if Path::new(&row.profile) == profile
+            && let Some(id) = row.provider_session_id.as_deref()
+            && let Some(relative) = native_artifact_path(&row.engine, &profile, id, &image_path)
+        {
+            return tokio::task::spawn_blocking(move || {
+                read_preview_image_data_uri_in_root(&profile, &relative.to_string_lossy())
+            })
+            .await
+            .map_err(|_| "internal::Failed to read conversation image.".to_string())?;
+        }
+    }
+    #[cfg(feature = "mac-app-store")]
+    if let Some(NativeImageConversation {
+        project_path,
+        local_session_id,
+    }) = conversation
+    {
+        let _ = (state, image_path, project_path, local_session_id);
+    }
+    preview
 }
 
 #[cfg(test)]
@@ -2603,6 +2713,38 @@ mod tests {
         assert!(SessionWriter::acquire_local(Codex, &id).is_ok());
     }
     use super::*;
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn restricts_native_artifacts_to_the_selected_session() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let id = uuid::Uuid::new_v4().to_string();
+        let prefix = format!("visualizations/2026/12/10/{id}");
+        let matching = profile.join(&prefix).join("report.png");
+        assert_eq!(
+            native_artifact_path("codex", profile, &id, matching.to_str().unwrap()),
+            Some(PathBuf::from(&prefix).join("report.png"))
+        );
+        assert!(
+            native_artifact_path(
+                "codex",
+                profile,
+                &uuid::Uuid::new_v4().to_string(),
+                matching.to_str().unwrap()
+            )
+            .is_none()
+        );
+        let traversal = profile.join(&prefix).join("../report.png");
+        assert!(native_artifact_path("codex", profile, &id, traversal.to_str().unwrap()).is_none());
+        let brain = profile.join("brain").join(&id).join("report.png");
+        assert!(
+            native_artifact_path("antigravity", profile, &id, brain.to_str().unwrap()).is_some()
+        );
+        assert!(
+            native_artifact_path("claude_code", profile, &id, brain.to_str().unwrap()).is_none()
+        );
+    }
 
     #[test]
     fn validates_session_id_against_flag_injection() {

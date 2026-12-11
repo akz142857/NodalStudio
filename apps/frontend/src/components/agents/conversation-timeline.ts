@@ -9,7 +9,8 @@ export interface NativeConversationTurn {
 
 export type ConversationTurn =
   | { kind: "native"; turn: NativeConversationTurn }
-  | { kind: "run"; run: AgentRunRecord; runtimeContext?: string; progressNotes?: string[]; finalReply?: string };
+  | { kind: "run"; run: AgentRunRecord; runtimeContext?: string; progressNotes?: string[]; finalReply?: string;
+      inputImages?: (string | null)[]; outputImages?: (string | null)[] };
 
 const contractStart = "[Nodal Studio Lead Orchestrator Contract]";
 const contractEnd = "[/Nodal Studio Lead Orchestrator Contract]";
@@ -117,6 +118,9 @@ export function codexAnswerItems(messages: readonly CodexNativeMessage[]): Codex
 
 function reconcileReply(run: AgentRunRecord, turn: NativeConversationTurn): ConversationTurn {
   const input = turn.items.find((item) => item.role === "user")?.text;
+  const inputImages = turn.items.flatMap((item) => item.role === "user" ? item.images ?? [] : []);
+  const outputImages = turn.items.flatMap((item) => item.role === "assistant" ? item.images ?? [] : []);
+  const images = { ...(inputImages.length ? { inputImages } : {}), ...(outputImages.length ? { outputImages } : {}) };
   if (run.nativeTurnId === turn.id || turn.codex?.clientMessageId === run.id) {
     const messages = new Map(run.nativeMessages?.map(item => [item.id, item]));
     for (const item of turn.items) {
@@ -141,6 +145,7 @@ function reconcileReply(run: AgentRunRecord, turn: NativeConversationTurn): Conv
     const answer = codexAnswerItems(nativeMessages).map(item => item.text).join("\n\n");
     return {
       kind: "run",
+      ...images,
       run: {
         ...run, codexAppServer: true, nativeTurnId: turn.id, nativeMessages, status: recoveredStatus,
         toolActivities: activities.size ? [...activities.values()] : undefined,
@@ -153,6 +158,7 @@ function reconcileReply(run: AgentRunRecord, turn: NativeConversationTurn): Conv
   const lastReply = replies.at(-1);
   return {
     kind: "run",
+    ...images,
     run,
     runtimeContext: input === run.prompt ? undefined : input,
     progressNotes: replies.slice(0, -1),

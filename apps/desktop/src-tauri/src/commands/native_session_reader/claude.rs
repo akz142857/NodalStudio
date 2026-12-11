@@ -10,7 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::{
     ExternalSession, MAX_MESSAGE_CHARS, NativePreviewItem, PAGE_SIZE, ProjectScope,
-    SESSION_UNAVAILABLE, bounded_text,
+    SESSION_UNAVAILABLE, bounded_text, images,
 };
 
 const SAMPLE_BYTES: u64 = 64 * 1024;
@@ -70,7 +70,6 @@ fn message_text(entry: &Value, role: &str) -> Option<String> {
                 .iter()
                 .filter_map(|block| match block["type"].as_str()? {
                     "text" => block["text"].as_str(),
-                    "image" if role == "user" => Some("[image]"),
                     "document" if role == "user" => Some("[document]"),
                     _ => None,
                 });
@@ -319,10 +318,36 @@ pub(super) fn read(path: &Path, id: &str) -> Result<Vec<NativePreviewItem>, Stri
             id: id.to_owned(),
             parent: entry["parentUuid"].as_str().map(str::to_owned),
             item: role.and_then(|role| {
-                message_text(&entry, role).map(|text| NativePreviewItem {
+                if entry["isMeta"].as_bool() == Some(true) {
+                    return None;
+                }
+                let mut images = entry["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "image")
+                    .take(images::MAX_IMAGES)
+                    .map(images::claude_image)
+                    .collect::<Vec<_>>();
+                let mut text = message_text(&entry, role).unwrap_or_default();
+                if role == "user"
+                    && images.is_empty()
+                    && let Some(path) = text
+                        .trim()
+                        .strip_prefix("[Image: source: ")
+                        .and_then(|source| source.strip_suffix(']'))
+                        .filter(|source| {
+                            source.len() <= 4096 && !source.chars().any(char::is_control)
+                        })
+                {
+                    images.push(Some(path.to_owned()));
+                    text.clear();
+                }
+                (!text.is_empty() || !images.is_empty()).then(|| NativePreviewItem {
                     id: id.to_owned(),
                     role,
                     text,
+                    images,
                 })
             }),
             message: role.is_some(),
@@ -358,6 +383,25 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn keeps_images_in_input_and_output_messages_without_text() {
+        let mut transcript = tempfile::NamedTempFile::new().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        for role in ["user", "assistant"] {
+            writeln!(transcript, "{}", json!({"type":role,"sessionId":id,"uuid":role,
+                "message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":images::TEST_PNG}}]}
+            })).unwrap();
+        }
+        let items = read(transcript.path(), &id).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].role, items[1].role), ("user", "assistant"));
+        assert!(
+            items
+                .iter()
+                .all(|item| item.text.is_empty() && item.images[0].is_some())
+        );
+    }
 
     #[test]
     fn discovers_verified_project_transcripts_and_reads_the_active_message_chain() {

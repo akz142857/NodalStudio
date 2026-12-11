@@ -10,6 +10,7 @@ export interface NativePreviewItem {
   id: string;
   role: "user" | "assistant";
   text: string;
+  images?: (string | null)[];
   promptDigests?: string[];
 }
 

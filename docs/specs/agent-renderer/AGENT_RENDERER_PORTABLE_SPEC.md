@@ -18,11 +18,11 @@
 | `packages/agent-renderer/src/ModalSurface.tsx` | 87 |
 | `packages/agent-renderer/src/CodeBlockCard.tsx` | 219 |
 | `packages/agent-renderer/src/DiagramBlockCard.tsx` | 883 |
-| `packages/agent-renderer/src/ImageBlockCard.tsx` | 150 |
+| `packages/agent-renderer/src/ImageBlockCard.tsx` | 160 |
 | `packages/agent-renderer/src/AgentLink.tsx` | 91 |
-| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 1047 |
+| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 1059 |
 | `packages/agent-renderer/src/AgentTurnRenderer.tsx` | 136 |
-| `packages/agent-renderer/src/agent-renderer.css` | 1170 |
+| `packages/agent-renderer/src/agent-renderer.css` | 1177 |
 | `packages/agent-renderer/src/tokens-default.css` | 105 |
 | `packages/agent-renderer/src/core.ts` | 42 |
 | `packages/agent-renderer/src/index.ts` | 29 |
@@ -127,7 +127,7 @@ Agent 渲染系统将单轮交互划分为两层正交模型，避免 UI 层直�
 | 语法 | 精确防误判规则 |
 | :--- | :--- |
 | **反斜杠转义** | 字符类 `/[\\`*_{}[\]()#+\-.!~|$]/`（**必须包含 `$`**），确保 `\$100` 渲染为字面 `$100` |
-| **行内图片 `![alt](src)`** | 优先于 `[label](url)` 匹配；本地路径渲染为可点击文件芯片，外部安全 URL 渲染为链接，Base64 仅显示 `alt` 占位标签，绝不输出裸 `!` 或 Base64 文本 |
+| **行内图片 `![alt](src)`** | 优先匹配图片语法。受支持的内嵌图片和宿主允许解析的本地图片共用预览及放大交互。远程图片遵循宿主的图片加载设置。预览失败时显示替代文字或文件入口 |
 | **行内代码 `` `...` ``** | 自动识别仓库路径 `path/to/file.ts:42:5` 与已知数据库表名（可点击定位） |
 | **平衡链接 `[label](url)`** | 平衡括号解析；严格校验协议（仅放行 `http:`、`https:`、`mailto:`，拒绝 `javascript:` 与协议相对 `//`）；本地路径与 `file://` 路由至文件打开回调 |
 | **粗体与斜体** | 按 CommonMark 的分隔符规则处理混合嵌套与下划线，保留 Python `__init__`、`__main__` 等标识符 |

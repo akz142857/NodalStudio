@@ -12,7 +12,7 @@ use crate::commands::agent_tools::{
     AgentNativeToolKind, resolve_native_tool_binary, resolved_shell_path_env,
 };
 use crate::commands::native_session_reader::{
-    CodexPreviewMeta, NativeHistoryPage, NativePreviewItem, NativePreviewTurn, bounded_text,
+    CodexPreviewMeta, NativeHistoryPage, NativePreviewItem, NativePreviewTurn, bounded_text, images,
 };
 
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
@@ -261,11 +261,16 @@ impl Reader {
         let page: Page<Turn> = self.request("thread/turns/list", json!({
             "threadId":id, "cursor":cursor, "limit":12, "sortDirection":"desc", "itemsView":items_view,
         })).await?;
-        let turns = page.data.into_iter().rev().map(preview_turn).collect();
-        Ok(NativeHistoryPage {
-            turns,
-            next_cursor: page.next_cursor,
+        tokio::task::spawn_blocking(move || {
+            let mut history = NativeHistoryPage {
+                turns: page.data.into_iter().rev().map(preview_turn).collect(),
+                next_cursor: page.next_cursor,
+            };
+            history.limit_inline_images();
+            history
         })
+        .await
+        .map_err(|_| "reader_unavailable::Could not prepare the Codex history.".into())
     }
 }
 
@@ -307,8 +312,13 @@ fn preview_turn(turn: Turn) -> NativePreviewTurn {
 
 fn preview_item(item: &Value) -> Option<NativePreviewItem> {
     let id = item.get("id")?.as_str()?.to_owned();
+    let mut images = Vec::new();
     let (role, content) = match item.get("type")?.as_str()? {
         "agentMessage" => ("assistant", item.get("text")?.as_str()?.to_owned()),
+        "imageGeneration" => {
+            images.push(Some(images::codex_output(item)?));
+            ("assistant", String::new())
+        }
         "userMessage" => {
             let content: Vec<_> = item
                 .get("content")?
@@ -316,13 +326,43 @@ fn preview_item(item: &Value) -> Option<NativePreviewItem> {
                 .iter()
                 .filter_map(|part| match part.get("type")?.as_str()? {
                     "text" => part.get("text")?.as_str(),
-                    "image" | "localImage" => Some("[image]"),
+                    "image" | "localImage" => {
+                        if images.len() < images::MAX_IMAGES {
+                            images.push(images::codex_input(part));
+                        }
+                        None
+                    }
                     "audio" | "localAudio" => Some("[audio]"),
                     "skill" | "mention" => part.get("name")?.as_str(),
                     _ => None,
                 })
                 .collect();
-            ("user", content.join("\n"))
+            let text = content.join("\n");
+            if text.starts_with("# Files mentioned by the user:")
+                && !images.is_empty()
+                && images.iter().all(Option::is_none)
+            {
+                let attachments = text
+                    .split_once("\n## My request:")
+                    .map_or("", |(header, _)| header);
+                let sources = attachments
+                    .lines()
+                    .filter_map(|line| {
+                        let (name, path) = line.trim_start_matches('#').trim().split_once(": ")?;
+                        let path = path.trim();
+                        (name.starts_with("codex-clipboard-")
+                            && Path::new(path).file_name()?.to_str()? == name)
+                            .then_some(path)
+                    })
+                    .take(images::MAX_IMAGES + 1)
+                    .collect::<Vec<_>>();
+                if sources.len() == images.len() {
+                    for (image, path) in images.iter_mut().zip(sources) {
+                        *image = images::codex_clipboard_file(path);
+                    }
+                }
+            }
+            ("user", text)
         }
         _ => return None,
     };
@@ -330,6 +370,7 @@ fn preview_item(item: &Value) -> Option<NativePreviewItem> {
         id,
         role,
         text: bounded_text(&content, 32_768),
+        images,
     })
 }
 
@@ -368,8 +409,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             (item.id.as_str(), item.role, item.text.as_str()),
-            ("item-1", "user", "question\n[image]\n[audio]\ncontext")
+            ("item-1", "user", "question\n[audio]\ncontext")
         );
+        assert_eq!(item.images, vec![None]);
         assert!(
             preview_item(&json!({"type":"reasoning","id":"x","content":["private"]})).is_none()
         );
@@ -427,9 +469,14 @@ mod tests {
                 "turn_context",
                 json!({"turn_id":turn_id,"cwd":path,"approval_policy":"never","sandbox_policy":{"type":"read-only"},"model":"test","summary":"auto"}),
             );
+            let images = if n == 14 {
+                vec![format!("data:image/png;base64,{}", images::TEST_PNG)]
+            } else {
+                Vec::new()
+            };
             push(
                 "event_msg",
-                json!({"type":"user_message","message":format!("user {n}"),"images":[],"local_images":[],"text_elements":[]}),
+                json!({"type":"user_message","message":format!("user {n}"),"images":images,"local_images":[],"text_elements":[]}),
             );
             push(
                 "event_msg",
@@ -494,6 +541,11 @@ mod tests {
         );
         let full = reader.turns(&id, None, true).await.unwrap();
         assert_eq!(full.turns.last().unwrap().items[1].text, fixture_answer(14));
+        assert!(
+            full.turns.last().unwrap().items[0].images[0]
+                .as_deref()
+                .is_some_and(|src| src.starts_with("data:image/png;"))
+        );
         for (n, turn) in earlier.turns.iter().chain(&latest.turns).enumerate() {
             assert_eq!(turn.items.len(), 2);
             assert_eq!(turn.items[0].text, format!("user {n}"));

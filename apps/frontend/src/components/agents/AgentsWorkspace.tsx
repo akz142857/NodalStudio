@@ -72,6 +72,7 @@ import {
 } from "./renderer";
 import { AgentTurnBubble } from "./sections/AgentTurnBubble";
 import { NativeHistoryTurn } from "./sections/NativeHistoryTurn";
+import { NativeConversationImageScope } from "./renderer/native-image-context";
 import { ActiveAgentRunProgress } from "./sections/AgentRunProgress";
 import { AgentRosterRowSnippet } from "./sections/AgentRosterRowSnippet";
 import {
@@ -2533,6 +2534,10 @@ export function AgentsWorkspace({
     onLocateTable,
     worktreePath: activeSessionWorktreePath,
   };
+  const localImageSessionId = selectedLocalSession?.localSessionId;
+  const imageConversation = useMemo(() => localImageSessionId
+    ? { projectPath: sessionProjectRoot, localSessionId: localImageSessionId }
+    : undefined, [localImageSessionId, sessionProjectRoot]);
 
   const syncComposerHeight = useCallback(() => {
     const el = composerRef.current;
@@ -3242,6 +3247,7 @@ Task: `
     }
     async function persistResult(run: AgentRunRecord) {
       const live = turnsStore.getState().byRequestId[requestId];
+      if (live?.outputImages?.length) run = { ...run, outputImages: live.outputImages };
       if (run.nativeTurnId || live?.nativeTurnId) {
         run = {
           ...run,
@@ -5250,13 +5256,14 @@ Task: `
                           </div>
                         </div>
                       ) : (
+                        <NativeConversationImageScope.Provider value={imageConversation}>
                         <div className="agents-chat-messages">
                           {conversationTurns.map((entry) => {
                             if (entry.kind === "native") {
                               return <NativeHistoryTurn key={`native:${entry.turn.id}`} turn={entry.turn}
                                 engineLabel={selectedConversationEngineLabel} {...historyMessageProps} />;
                             }
-                            const { run, runtimeContext, progressNotes, finalReply } = entry;
+                            const { run, runtimeContext, progressNotes, finalReply, inputImages, outputImages } = entry;
                             const runPlans = plansByRunId.get(run.id);
                             const standaloneDelegations = repoOrchestration.delegations.filter((item) => !item.planId && item.leadRunId === run.id);
                             const decisions = !readonlyConversation ? turnDecisions.get(run.id) : undefined;
@@ -5268,6 +5275,8 @@ Task: `
                                 runtimeContext={runtimeContext}
                                 progressNotes={progressNotes}
                                 finalReply={finalReply}
+                                inputImages={inputImages}
+                                outputImages={outputImages}
                                 outcome={(runPlans || standaloneDelegations.length > 0 || decisions) && <>
                                   {runPlans?.map((runPlan) => <OrchestratorChatStrip
                                     key={runPlan.id}
@@ -5337,6 +5346,7 @@ Task: `
                           })}
                           <div ref={streamEndRef} />
                         </div>
+                        </NativeConversationImageScope.Provider>
                       )}
                       </div>
                     </div>

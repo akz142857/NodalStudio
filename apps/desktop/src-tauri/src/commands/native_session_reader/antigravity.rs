@@ -11,7 +11,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use super::{
     ExternalSession, MAX_MESSAGE_CHARS, NativePreviewItem, PAGE_SIZE, ProjectScope,
-    SESSION_UNAVAILABLE, bounded_text,
+    SESSION_UNAVAILABLE, bounded_text, images,
 };
 use crate::commands::agent_cli_driver::validate_provider_session_id;
 use crate::commands::agent_tools::{
@@ -306,6 +306,7 @@ struct Replay {
     message_id: Option<String>,
     remaining_chars: usize,
     total_bytes: usize,
+    image_bytes: usize,
 }
 
 impl Replay {
@@ -321,15 +322,16 @@ impl Replay {
             _ => return Ok(()),
         };
         let content = &update["content"];
+        let image = content["type"] == "image";
         let text = match content["type"].as_str() {
             Some("text") => content["text"].as_str(),
-            Some("image") if role == "user" => Some("[image]"),
             Some("audio") if role == "user" => Some("[audio]"),
             _ => None,
         };
-        let Some(text) = text.filter(|text| !text.is_empty()) else {
+        let text = text.unwrap_or_default();
+        if text.is_empty() && !image {
             return Ok(());
-        };
+        }
         let message_id = update["messageId"].as_str();
         if self.items.last().is_none_or(|item| item.role != role)
             || self.message_id.as_deref() != message_id
@@ -340,7 +342,17 @@ impl Replay {
                 id: self.items.len().to_string(),
                 role,
                 text: String::new(),
+                images: Vec::new(),
             });
+        }
+        if image
+            && let Some(item) = self.items.last_mut()
+            && item.images.len() < images::MAX_IMAGES
+        {
+            let src = images::acp_image(content)
+                .filter(|src| self.image_bytes + src.len() <= 64 * 1024 * 1024);
+            self.image_bytes += src.as_ref().map_or(0, String::len);
+            item.images.push(src);
         }
         if self.remaining_chars > 0
             && let Some(item) = self.items.last_mut()
@@ -384,6 +396,36 @@ pub(super) async fn read(id: &str, cwd: &Path) -> Result<Vec<NativePreviewItem>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_input_and_output_images_in_their_own_acp_messages() {
+        let mut replay = Replay::default();
+        for (kind, id) in [
+            ("user_message_chunk", "question"),
+            ("agent_message_chunk", "answer"),
+        ] {
+            replay
+                .observe(
+                    "wanted",
+                    &json!({"method":"session/update","params":{
+                        "sessionId":"wanted", "update":{"sessionUpdate":kind,"messageId":id,
+                        "content":{"type":"image","mimeType":"image/png","data":images::TEST_PNG}}
+                    }}),
+                )
+                .unwrap();
+        }
+        assert_eq!(replay.items.len(), 2);
+        assert_eq!(
+            (replay.items[0].role, replay.items[1].role),
+            ("user", "assistant")
+        );
+        assert!(
+            replay
+                .items
+                .iter()
+                .all(|item| item.text.is_empty() && item.images[0].is_some())
+        );
+    }
 
     #[test]
     fn reassembles_acp_message_chunks_and_discards_other_sessions_and_tools() {

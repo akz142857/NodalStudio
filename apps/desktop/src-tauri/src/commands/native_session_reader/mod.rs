@@ -8,6 +8,8 @@ use crate::{AppState, code_view::review::ReviewState};
 mod antigravity;
 #[cfg(not(feature = "mac-app-store"))]
 mod claude;
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) mod images;
 
 #[cfg(not(feature = "mac-app-store"))]
 use super::local_agent_sessions::{
@@ -23,6 +25,8 @@ pub(crate) struct NativePreviewItem {
     pub(super) id: String,
     pub(super) role: &'static str,
     pub(super) text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) images: Vec<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -152,10 +156,34 @@ fn history_page(
     };
     let start = end.saturating_sub(12);
     let next_cursor = (start > 0).then(|| turns[start].id.clone());
-    Ok(NativeHistoryPage {
+    let mut page = NativeHistoryPage {
         turns: turns.drain(start..end).collect(),
         next_cursor,
-    })
+    };
+    page.limit_inline_images();
+    Ok(page)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+impl NativeHistoryPage {
+    pub(super) fn limit_inline_images(&mut self) {
+        let mut remaining: usize = 16 * 1024 * 1024;
+        for image in self
+            .turns
+            .iter_mut()
+            .rev()
+            .flat_map(|turn| &mut turn.items)
+            .flat_map(|item| &mut item.images)
+        {
+            if let Some(src) = image.as_ref().filter(|src| src.starts_with("data:")) {
+                if let Some(next) = remaining.checked_sub(src.len()) {
+                    remaining = next;
+                } else {
+                    *image = None;
+                }
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -310,11 +338,13 @@ mod tests {
                             id: format!("q{turn}"),
                             role: "user",
                             text: "Question".into(),
+                            images: Vec::new(),
                         },
                         NativePreviewItem {
                             id: format!("a{turn}"),
                             role: "assistant",
                             text: "Answer".into(),
+                            images: Vec::new(),
                         },
                     ]
                 })

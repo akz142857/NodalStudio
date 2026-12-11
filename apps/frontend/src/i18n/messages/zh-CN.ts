@@ -4336,6 +4336,8 @@ export const zhCN = {
   "agentsWorkspace.renderer.diagramKind.er": "ER 图",
   "agentsWorkspace.renderer.diagramKind.state": "状态图",
   "agentsWorkspace.renderer.imagePreview": "图片预览",
+  "agentsWorkspace.renderer.messageImage": "会话图片",
+  "agentsWorkspace.renderer.imageUnavailable": "历史记录中的图片不可用",
   "agentsWorkspace.inspectorTabsLabel": "检查器视图",
   "agentsWorkspace.inspectorTab.mission": "任务",
   "agentsWorkspace.inspectorTab.context": "上下文",

@@ -5,7 +5,7 @@ import { markdownReferenceKey, parseAgentMarkdown, type AgentDocBlock, type Call
 import { CodeBlockCard } from "./CodeBlockCard";
 import { DiagramBlockCard } from "./DiagramBlockCard";
 import { useAgentRendererHost, type RendererIconName } from "./host-adapter";
-import { ImageBlockCard } from "./ImageBlockCard";
+import { ImageBlockCard, canPreviewImage } from "./ImageBlockCard";
 import "./agent-renderer.css";
 
 const MAX_INLINE_DEPTH = 6;
@@ -249,6 +249,8 @@ interface InlineHandlers {
   onLocateTable?: AgentContentCanvasProps["onLocateTable"];
   tableLookup: TableLookup | null;
   renderIcon: (name: RendererIconName) => ReactNode;
+  allowLocalImages: boolean;
+  worktreePath?: string | null;
   allowRemoteImages: boolean;
   renderBlockedImage?: AgentContentCanvasProps["renderBlockedImage"];
   headingPrefix?: string;
@@ -321,6 +323,12 @@ function renderInline(
           const rawUrl = rawDest.startsWith("<") && rawDest.includes(">")
             ? rawDest.slice(1, rawDest.indexOf(">")).trim()
             : rawDest.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+          if (canPreviewImage(rawUrl, handlers.allowLocalImages)) {
+            nodes.push(<ImageBlockCard key={`${keyPrefix}-img-${tokenIndex++}`} inline alt={alt}
+              src={rawUrl} worktreePath={handlers.worktreePath} onOpenFilePath={onOpenFilePath} />);
+            cursor = closeParen + 1;
+            continue;
+          }
           const localTarget = parseLocalLinkRef(rawUrl);
           if (localTarget) {
             const label = alt || localTarget.relativePath.split(/[\\/]/).pop() || localTarget.relativePath;
@@ -966,7 +974,7 @@ export function AgentContentCanvas({
   useHostExternalUrl = true,
   className,
 }: AgentContentCanvasProps) {
-  const { messages, renderIcon, openExternalUrl } = useAgentRendererHost();
+  const { messages, renderIcon, openExternalUrl, resolveLocalImage } = useAgentRendererHost();
   const effectiveOpenExternalUrl = onOpenExternalUrl ?? (useHostExternalUrl ? openExternalUrl : undefined);
   const document = useMemo(() => parseAgentMarkdown(text), [text]);
   const footnotePrefix = `agent-note-${useId()}`;
@@ -979,6 +987,8 @@ export function AgentContentCanvas({
       onLocateTable,
       tableLookup,
       renderIcon,
+      allowLocalImages: Boolean(resolveLocalImage),
+      worktreePath,
       allowRemoteImages,
       renderBlockedImage,
       headingPrefix,
@@ -1004,7 +1014,9 @@ export function AgentContentCanvas({
       onOpenFilePath,
       renderIcon,
       renderBlockedImage,
+      resolveLocalImage,
       tableLookup,
+      worktreePath,
       useNativeCheckboxes,
     ],
   );

@@ -4334,6 +4334,8 @@ export const en = {
   "agentsWorkspace.renderer.diagramKind.er": "ER",
   "agentsWorkspace.renderer.diagramKind.state": "State",
   "agentsWorkspace.renderer.imagePreview": "Image Preview",
+  "agentsWorkspace.renderer.messageImage": "Conversation image",
+  "agentsWorkspace.renderer.imageUnavailable": "Image unavailable in this history",
   "agentsWorkspace.inspectorTabsLabel": "Inspector sections",
   "agentsWorkspace.inspectorTab.mission": "Mission",
   "agentsWorkspace.inspectorTab.context": "Context",

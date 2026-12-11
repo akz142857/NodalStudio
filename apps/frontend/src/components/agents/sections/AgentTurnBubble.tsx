@@ -5,6 +5,7 @@ import { respondCodexNativeApproval } from "../../../platform/agent-cli-driver";
 import type { AgentRunRecord, CodexNativeApproval } from "../../code-view/agents/agent-types";
 import { Button } from "../../../design-system/Button";
 import { AgentProgressMessages } from "../AgentProgressMessages";
+import { AgentMessageImages } from "../AgentMessageImages";
 import { AgentUserPromptContent } from "../AgentUserPromptContent";
 import { TurnToolActivityBar } from "../TurnToolActivityBar";
 import { codexAnswerItems } from "../conversation-timeline";
@@ -22,6 +23,8 @@ export interface AgentTurnBubbleProps {
   runtimeContext?: string;
   progressNotes?: readonly string[];
   finalReply?: string;
+  inputImages?: readonly (string | null)[];
+  outputImages?: readonly (string | null)[];
   outcome?: ReactNode;
   repoKey: string;
   sessionId: string;
@@ -93,6 +96,8 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   runtimeContext,
   progressNotes,
   finalReply,
+  inputImages,
+  outputImages,
   outcome,
   repoKey,
   sessionId,
@@ -116,6 +121,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   const codexTurn = Boolean(liveTurn?.nativeTurnId || run.codexAppServer);
   const nativeApprovals = liveTurn?.nativeApprovals ?? run.nativeApprovals;
   const nativeMessages = liveTurn?.nativeMessages ?? run.nativeMessages ?? [];
+  const replyImages = [...(outputImages ?? []), ...(liveTurn?.outputImages ?? run.outputImages ?? [])];
   const nativeAnswers = codexAnswerItems(nativeMessages);
   const nativeProgress = nativeMessages.filter((item) =>
     item.phase !== "final_answer" && item.phase !== "partial_answer" && !nativeAnswers.includes(item) && item.text.trim());
@@ -152,7 +158,8 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   const openRunFile = onOpenFilePath ? (target: { relativePath: string; line?: number; column?: number }) => onOpenFilePath(target, runWorktreePath) : undefined;
   const runInTurnWorktree = onRunInTerminal ? (command: string) => onRunInTerminal(command, runWorktreePath) : undefined;
   const isCompactReceipt = !outcome && !runtimeContext && turnBlocks.length === 0 && !isLiveThisRun
-    && !recordedProgress.length && !nativeApprovals?.length && run.status !== "failed" && run.status !== "cancelled";
+    && !inputImages?.length && !replyImages.length && !recordedProgress.length && !nativeApprovals?.length
+    && run.status !== "failed" && run.status !== "cancelled";
 
   if (isCompactReceipt) {
     return (
@@ -181,6 +188,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
           onRunInTerminal={runInTurnWorktree}
           worktreePath={runWorktreePath}
         />
+        <AgentMessageImages images={inputImages} worktreePath={runWorktreePath} text={run.prompt} />
         {run.attachedEvidenceSummaries && run.attachedEvidenceSummaries.length > 0 && (
           <div className="agents-turn-evidence-chips">
             {run.attachedEvidenceSummaries.map((item, idx) => (
@@ -209,7 +217,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
             <AgentProgressMessages messages={[latestNativeProgress]}
               onCopy={(text) => onCopy(text, t("codeReview.copied"))} onOpenFilePath={openRunFile} worktreePath={runWorktreePath} />
           </div>
-          : !trace && !recordedProgress.length && !messageBlocks.length && !nativeApprovals?.length
+          : !trace && !recordedProgress.length && !messageBlocks.length && !nativeApprovals?.length && !replyImages.length
             ? <div className="agents-native-progress" role="status">{t("agentsWorkspace.progress.waiting", { tool: "Codex" })}</div>
             : null)}
         {(trace || recordedProgress.length > 0) && <TurnToolActivityBar toolsUsed={trace?.tools ?? []} running={isLiveThisRun}
@@ -229,6 +237,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
             markdownClassName="agents-chat-markdown"
           />
         ) : null}
+        <AgentMessageImages images={replyImages} worktreePath={runWorktreePath} text={replyText} />
         {nativeApprovals?.map(approval => <CodexApprovalCard key={approval.id} approval={approval}
           requestId={allowNativeApprovals ? liveTurn?.requestId : undefined} />)}
         {outcome}

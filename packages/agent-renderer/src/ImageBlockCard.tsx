@@ -22,16 +22,24 @@ function isLocalImagePath(src: string): boolean {
   return /\.(?:png|jpe?g|webp|gif)$/i.test(clean);
 }
 
+export function canPreviewImage(src: string, allowLocal: boolean): boolean {
+  return isInlineSafeImageSrc(src) || (allowLocal && isLocalImagePath(src));
+}
+
 export function ImageBlockCard({
   alt,
   src,
   worktreePath,
   onOpenFilePath,
+  inline = false,
+  showCaption = true,
 }: {
   alt: string;
   src: string;
   worktreePath?: string | null;
   onOpenFilePath?: (target: { relativePath: string }) => void;
+  inline?: boolean;
+  showCaption?: boolean;
 }) {
   const { messages, renderIcon, resolveLocalImage } = useAgentRendererHost();
   const trimmedSrc = src.trim();
@@ -76,8 +84,9 @@ export function ImageBlockCard({
   const modalTitle = alt || fallbackLabel;
 
   if (!effectiveSrc || currentFailed) {
+    const Fallback = inline ? "span" : "div";
     return (
-      <div className="agent-image-fallback">
+      <Fallback className="agent-image-fallback" data-inline={inline || undefined}>
         {renderIcon("codeDocument")}
         <span className="agent-image-fallback-copy">
           <strong>{alt || fallbackLabel}</strong>
@@ -92,12 +101,13 @@ export function ImageBlockCard({
             {messages.viewDetails}
           </button>
         )}
-      </div>
+      </Fallback>
     );
   }
 
+  const Card = inline ? "span" : "figure";
   return (
-    <figure className="agent-image-card">
+    <Card className="agent-image-card" data-inline={inline || undefined}>
       <button
         type="button"
         className="agent-image-trigger"
@@ -111,7 +121,7 @@ export function ImageBlockCard({
           onError={() => setLoadState({ key: requestKey, dataUri: null, failed: true })}
         />
       </button>
-      {alt && <figcaption className="agent-image-caption">{alt}</figcaption>}
+      {alt && showCaption && !inline && <figcaption className="agent-image-caption">{alt}</figcaption>}
 
       {isLightboxOpen && (
         <ModalSurface
@@ -145,6 +155,6 @@ export function ImageBlockCard({
           </div>
         </ModalSurface>
       )}
-    </figure>
+    </Card>
   );
 }

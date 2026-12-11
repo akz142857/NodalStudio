@@ -192,7 +192,7 @@ export interface AgentOrchestratorEvent {
 
 export interface AgentCliTurnEvent {
   requestId: string;
-  kind: "session" | "delta" | "thinking" | "tool" | "done" | "error";
+  kind: "session" | "delta" | "thinking" | "tool" | "image" | "done" | "error";
   text?: string | null;
   toolName?: string | null;
   toolActivity?: Omit<AgentToolActivity, "label">;
@@ -384,13 +384,14 @@ export function computeWorkspaceDiffFingerprint(
 export function readAgentPreviewImage(
   worktreePath: string | null,
   imagePath: string,
+  conversation?: { projectPath: string; localSessionId: string },
 ): Promise<string> {
   if (!isDesktopRecordStoreAvailable()) {
     return Promise.reject(
       new Error("desktop_only::Local image previews require the Nodal Studio desktop app."),
     );
   }
-  return invoke<string>("read_agent_preview_image", { worktreePath, imagePath });
+  return invoke<string>("read_agent_preview_image", { worktreePath, imagePath, conversation });
 }
 
 export interface ManagedWorktreeHygieneEntry {

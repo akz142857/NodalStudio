@@ -28,6 +28,7 @@ export interface LiveTurnStream {
   activities?: AgentToolActivity[];
   lastActivityId?: string;
   nativeTurnId?: string;
+  outputImages?: string[];
   nativeMessages?: CodexNativeMessage[];
   nativeApprovals?: CodexNativeApproval[];
 }
@@ -79,6 +80,13 @@ export function createAgentTurnsStore(): AgentTurnsStore {
       if (ev.kind === "delta" && ev.text) next.text += ev.text;
       if (ev.kind === "thinking" && ev.text) next.thinkingText = appendBoundedThinking(current.thinkingText, ev.text);
       if (ev.kind === "done" && ev.text) next.text = ev.text;
+      if (ev.kind === "image" && ev.text) {
+        const images = current.outputImages ?? [];
+        if (images.length < 4 && !images.includes(ev.text)
+          && images.reduce((total, image) => total + image.length, ev.text.length) <= 16 * 1024 * 1024) {
+          next.outputImages = [...images, ev.text];
+        }
+      }
       if (ev.kind === "tool" && ev.toolName) {
         const recentTools = current.toolsUsed.filter((name) => name !== ev.toolName);
         next.toolsUsed = [...recentTools.slice(-(MAX_LIVE_TOOLS - 1)), ev.toolName];

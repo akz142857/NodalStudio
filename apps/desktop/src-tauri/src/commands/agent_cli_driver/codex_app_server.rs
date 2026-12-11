@@ -613,6 +613,7 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
     let mut cancel_deadline = None;
     let mut interrupts_sent = false;
     let mut items = Items::default();
+    let mut image_count = 0;
     let mut receipts: Vec<NativeApproval> = Vec::new();
     let mut requests: HashMap<String, Value> = HashMap::new();
     let status = loop {
@@ -761,6 +762,13 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
                         );
                         launch.publish(TurnEvent::Message { item });
                     }
+                } else if completed
+                    && image_count < crate::commands::native_session_reader::images::MAX_IMAGES
+                    && let Some(src) =
+                        crate::commands::native_session_reader::images::codex_output(item)
+                {
+                    image_count += 1;
+                    (launch.emit)(Emission::Cli(&super::image_event(launch.request_id, src)));
                 } else if let Some(activity) = activity(item, completed) {
                     if !completed
                         && item["type"] == "fileChange"

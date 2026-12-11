@@ -2054,6 +2054,16 @@
   overflow-wrap: anywhere;
 }
 
+.agents-message-images {
+  display: grid;
+  gap: var(--ds-space-2);
+  min-width: 0;
+}
+
+.agents-chat-bubble-user .agents-message-images:not(:first-child) {
+  margin-block-start: var(--ds-space-2);
+}
+
 .agents-chat-user-markdown .agent-renderer-p {
   margin: 0 0 8px;
 }

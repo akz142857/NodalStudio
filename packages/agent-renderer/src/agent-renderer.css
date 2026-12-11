@@ -982,6 +982,13 @@ ul.agent-renderer-list:not(.agent-renderer-list--nested) {
   color: var(--ds-secondary);
 }
 
+.agent-image-card[data-inline],
+.agent-image-fallback[data-inline] {
+  display: inline-flex;
+  vertical-align: middle;
+  max-inline-size: 100%;
+}
+
 .agent-image-fallback svg {
   width: 14px;
   height: 14px;

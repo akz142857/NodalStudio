@@ -1,10 +1,14 @@
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as cliDriver from "../../../platform/agent-cli-driver";
 import type { AgentRunRecord } from "../../code-view/agents/agent-types";
 import { listAgentRuns, resetInMemoryAgentStoreForTests, saveAgentRun } from "../../code-view/agents/agent-storage";
 import { AgentTurnBubble } from "../sections/AgentTurnBubble";
 import { NativeHistoryTurn } from "../sections/NativeHistoryTurn";
 import { createAgentTurnsStore } from "../state/agent-turns-store";
+import { NativeConversationImageScope } from "./native-image-context";
+
+const imageUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAdsAAAAASUVORK5CYII=";
 
 const markdown = [
   "验证结果",
@@ -132,6 +136,46 @@ describe("Codex conversation rendering parity", () => {
     expectRichMarkdown(container);
     expectCommandOutput(container);
     expect(within(container).queryByRole("button", { name: /Send to Terminal|Open in Query/ })).toBeNull();
+  });
+
+  it.each(["Codex", "Claude Code", "Antigravity"])("renders pasted and generated images in %s history, including image-only messages", (engineLabel) => {
+    const view = render(<NativeHistoryTurn engineLabel={engineLabel} onCopy={vi.fn()} turn={{
+      id: "images", items: [
+        { id: "pasted", role: "user", text: "", images: [imageUri] },
+        { id: "generated", role: "assistant", text: "", images: [imageUri, null] },
+      ],
+      codex: engineLabel === "Codex" ? { phases: {} } : undefined,
+    }} />);
+    for (const name of ["You", engineLabel]) {
+      expect(within(view.getByRole("article", { name })).getByRole("img", { name: "Conversation image" })).toHaveAttribute("src", imageUri);
+    }
+    expect(view.getByText("Image unavailable in this history")).toBeVisible();
+  });
+
+  it("uses the selected conversation when loading an output file outside the worktree", async () => {
+    const spy = vi.spyOn(cliDriver, "readAgentPreviewImage").mockResolvedValue(imageUri);
+    try {
+      const conversation = { projectPath: "/workspace", localSessionId: "local" };
+      const path = "/profile/visualizations/2026/12/10/session/report.png";
+      const view = render(<NativeConversationImageScope.Provider value={conversation}>
+        <NativeHistoryTurn engineLabel="Codex" worktreePath="/workspace" onCopy={vi.fn()} turn={{
+          id: "report", items: [{ id: "answer", role: "assistant", text: `Preview ![Report](${path}).` }],
+        }} />
+      </NativeConversationImageScope.Provider>);
+      expect(await view.findByRole("img", { name: "Report" })).toHaveAttribute("src", imageUri);
+      expect(spy).toHaveBeenCalledWith("/workspace", path, conversation);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("keeps live image events out of reply text", () => {
+    const live = renderLiveTurn();
+    act(() => {
+      live.store.getState().applyCliEvent({ requestId: live.requestId, kind: "image", text: imageUri });
+    });
+    expect(live.getByRole("img", { name: "Conversation image" })).toBeVisible();
+    expect(live.store.getState().byRequestId[live.requestId].text).toBe("");
   });
 
   it("groups native progress and tool output above the reply and copies the reply by itself", () => {

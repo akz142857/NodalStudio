@@ -307,7 +307,7 @@ fn scope_for(
 }
 
 // Read-only cache queries do not need to enumerate all Git worktrees and branches.
-fn repository_for(
+pub(super) fn repository_for(
     app: &AppHandle,
     review: &ReviewState,
     project_root: &str,

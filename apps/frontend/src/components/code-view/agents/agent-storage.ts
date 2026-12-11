@@ -485,6 +485,8 @@ function sanitizeRunForPersistence(run: AgentRunRecord): AgentRunRecord {
     thinkingText,
     toolsUsed,
     toolActivities,
+    // Inline pixels are already owned by the native transcript. Persist file references only.
+    outputImages: run.outputImages?.filter((src) => typeof src === "string" && src.length <= 4_096 && !src.startsWith("data:")).slice(0, 4),
   };
 }
 
