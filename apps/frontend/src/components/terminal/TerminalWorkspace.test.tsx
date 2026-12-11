@@ -1627,9 +1627,12 @@ paths:
     fireEvent.contextMenu(target, { button: 2, clientX: 48, clientY: 6 });
     const copy = screen.getByRole("menuitem", { name: "Copy" });
     const allow = screen.getByRole("menuitemcheckbox", { name: "Allow this session to write to the clipboard" });
+    const paste = screen.getByRole("menuitem", { name: /^Paste/ });
     expect(copy).toBeEnabled();
     expect(allow).toHaveAttribute("aria-checked", "false");
     expect(allow.querySelector(".schema-menu-leading svg")).not.toBeNull();
+    expect(allow.querySelector(".schema-menu-leading svg")?.innerHTML)
+      .not.toBe(paste.querySelector(".schema-menu-leading svg")?.innerHTML);
     fireEvent.click(copy);
     expect(writeClipboardText).toHaveBeenCalledWith("Compute Broker");
 

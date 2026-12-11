@@ -749,7 +749,7 @@ export function AgentSessionTerminal({
       ...(status === "running" ? [{
         label: t("terminal.clipboard.allowProgram"),
         description: t("terminal.clipboard.allowProgramHint"),
-        leading: <ActionIcon name="paste" />,
+        leading: <ActionIcon name="clipboardWrite" />,
         checkbox: true,
         checked: allowProgramClipboard,
         run: () => {

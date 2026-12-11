@@ -27,6 +27,7 @@ const paths = {
   chart: <><path d="M4 20V10m8 10V4m8 16v-7" /></>,
   copy: <><rect x="8" y="8" width="12" height="13" rx="2" /><path d="M16 8V3H3v13h5" /></>,
   paste: <><rect x="8" y="2.5" width="8" height="3.5" rx="1" /><path d="M8 4H6a2 2 0 0 0-2 2v13.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" /></>,
+  clipboardWrite: <><rect x="8" y="2.5" width="8" height="3.5" rx="1" /><path d="M8 4H6a2 2 0 0 0-2 2v13.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M12 9v8m-3-3 3 3 3-3" /></>,
   selectAll: <><rect x="3.5" y="3.5" width="17" height="17" rx="2" strokeDasharray="3.5 2.5" /><path d="M8 9h8M8 12h8M8 15h5" /></>,
   eraser: <><path d="M20.5 19.5h-13L3.8 15.8a1.5 1.5 0 0 1 0-2.1l8.1-8.1a1.5 1.5 0 0 1 2.1 0l4.9 4.9a1.5 1.5 0 0 1 0 2.1L12 19.5" /><path d="m8 9.5 7 7" /></>,
   reset: <path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9M4.5 4.5V9H9" />,

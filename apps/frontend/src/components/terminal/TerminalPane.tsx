@@ -1569,7 +1569,7 @@ export function TerminalPane({
     ...(pane.status === "running" ? [{
       label: t("terminal.clipboard.allowProgram"),
       description: t("terminal.clipboard.allowProgramHint"),
-      leading: <ActionIcon name="paste" />,
+      leading: <ActionIcon name="clipboardWrite" />,
       checkbox: true,
       checked: allowProgramClipboard,
       run: () => {
