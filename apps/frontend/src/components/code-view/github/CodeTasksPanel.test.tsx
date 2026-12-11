@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
 import { useGitHubSyncStore } from "../../../lib/github-sync";
 import * as agentCliDriver from "../../../platform/agent-cli-driver";
+import * as agentPipeline from "../../../platform/agent-pipeline";
 import type {
   GitHubAccountSummary,
   GitHubCommentItem,
@@ -18,7 +19,7 @@ import * as agentStorage from "../agents/agent-storage";
 import { resetInMemoryAgentStoreForTests } from "../agents/agent-storage";
 import type { AgentTaskRecord } from "../agents/agent-types";
 import { CodeAgentDispatchModal } from "./CodeAgentDispatchModal";
-import { CodeDraftPrModal } from "./CodeDraftPrModal";
+import { CodeDraftPrModal, type CodeDraftPrModalProps } from "./CodeDraftPrModal";
 import { CodeReviewSummaryModal } from "./CodeReviewSummaryModal";
 import { CodeStartWorkModal } from "./CodeStartWorkModal";
 import { CodeTaskDetail } from "./CodeTaskDetail";
@@ -938,6 +939,93 @@ describe("CodeDraftPrModal", () => {
     expect(screen.getByText(/Draft PR #204 created\./)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Draft PR Ready" })).toBeDisabled();
     saveSpy.mockRestore();
+  });
+
+  describe("publishing a verified pipeline checkout", () => {
+    const proof: agentPipeline.PipelineDraftPrProof = {
+      projectPath: "/project", planId: "plan-1", planVersion: 2, branch: "feat/42-fix-login",
+      headSha: "0123456789abcdef0123456789abcdef01234567", diffFingerprint: "diff-1", testsPassed: true,
+    };
+    const handoff: agentPipeline.PipelineHandoff = {
+      planId: proof.planId, planVersion: proof.planVersion, phase: "ready_for_pr", branch: proof.branch,
+      headSha: proof.headSha, checkout: { headCommit: proof.headSha.slice(0, 12), fingerprint: proof.diffFingerprint, dirtyFiles: [] },
+      criteria: [], steps: [], localTestRequired: true,
+    };
+    const task: AgentTaskRecord = {
+      id: "task-pipeline", repoKey: "repo-1", title: "Fix login", goal: "Repair callback",
+      acceptanceCriteria: "", stage: "test", revision: 1, deviceWorktreePath: "/project/worktrees/task-42",
+      baseCommit: "111111111111", targetCommit: handoff.checkout.headCommit, isWorktreeSnapshot: true,
+      diffFingerprint: proof.diffFingerprint, contextPaths: [],
+      createdAt: "2026-12-06T00:00:00Z", updatedAt: "2026-12-06T00:00:00Z",
+      externalRef: {
+        provider: "github", host: "github.com", repoId: "github.com/octocat/hello-world",
+        owner: "octocat", repo: "hello-world", kind: "issue", number: 42,
+        url: "https://github.com/octocat/hello-world/issues/42",
+      },
+    };
+
+    function preview() {
+      const onPublished = vi.fn<CodeDraftPrModalProps["onPublished"]>();
+      renderWithI18n(<CodeDraftPrModal projectId="proj-1" repoKey={task.repoKey} host="github.com"
+        owner="octocat" repo="hello-world" defaultHeadBranch={proof.branch}
+        task={task} pipelineProof={proof} onPublished={onPublished} onDismiss={vi.fn()} />);
+      return onPublished;
+    }
+
+    beforeEach(() => {
+      vi.mocked(githubApi.codeReviewReadPrTemplate).mockResolvedValue(null);
+      vi.mocked(githubApi.codeReviewGitPushBranch).mockResolvedValue({
+        remote: "origin", branch: proof.branch, headSha: proof.headSha, output: "",
+      });
+      vi.spyOn(agentPipeline, "getAgentPipelineHandoff").mockResolvedValue(handoff);
+    });
+
+    afterEach(() => vi.mocked(agentPipeline.getAgentPipelineHandoff).mockRestore());
+
+    it.each([true, false])("uses the GitHub head for stored proof (matches tested commit: %s)", async (matches) => {
+      const headSha = matches ? proof.headSha : "a".repeat(40);
+      const result: GitHubDraftPrResult = {
+        number: 205, url: "https://github.com/octocat/hello-world/pull/205", title: task.title,
+        isDraft: true, reusedExisting: false, headSha,
+      };
+      vi.mocked(githubApi.githubCreateDraftPr).mockResolvedValue(result);
+      const onPublished = preview();
+      fireEvent.click(screen.getByRole("button", { name: "Publish Draft PR" }));
+      await screen.findByText("Draft PR #205 created.");
+
+      expect(githubApi.codeReviewGitPushBranch).toHaveBeenCalledExactlyOnceWith(
+        "proj-1", "origin", proof.branch, false, proof.headSha,
+      );
+      const createPr = vi.mocked(githubApi.githubCreateDraftPr);
+      expect(createPr).toHaveBeenCalledTimes(1);
+      const [submitted] = createPr.mock.calls[0];
+      expect(submitted).toMatchObject({ head: proof.branch, base: "main" });
+      expect(submitted.body).toContain(proof.headSha.slice(0, 12));
+      expect(onPublished).toHaveBeenCalledTimes(1);
+      const [published, linked] = onPublished.mock.calls[0];
+      expect(published).toEqual(result);
+      expect(linked?.externalRef).toMatchObject({
+        linkedPrNumber: result.number, headSha, pipelineVerifiedHeadSha: matches ? proof.headSha : null,
+      });
+      expect(await agentStorage.listAgentTasks(task.repoKey)).toMatchObject([linked]);
+      if (!matches) {
+        expect(screen.getByText("GitHub published a different head than the verified commit. Check the PR before continuing.")).toBeVisible();
+      }
+    });
+
+    it("rechecks local proof after pushing and stops when it has expired", async () => {
+      vi.mocked(agentPipeline.getAgentPipelineHandoff).mockResolvedValueOnce(handoff)
+        .mockResolvedValueOnce({ ...handoff, phase: "stale" });
+      const onPublished = preview();
+      fireEvent.click(screen.getByRole("button", { name: "Publish Draft PR" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("The verified plan, branch or commit changed.");
+      expect(agentPipeline.getAgentPipelineHandoff).toHaveBeenCalledTimes(2);
+      expect(githubApi.codeReviewGitPushBranch).toHaveBeenCalledTimes(1);
+      expect(githubApi.githubCreateDraftPr).not.toHaveBeenCalled();
+      expect(onPublished).not.toHaveBeenCalled();
+      expect(await agentStorage.listAgentTasks(task.repoKey)).toEqual([]);
+    });
   });
 });
 

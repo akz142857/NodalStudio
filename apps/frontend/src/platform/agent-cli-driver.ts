@@ -35,6 +35,8 @@ export interface OrchestratorTurnConfig {
   taskId?: string | null;
   leadRunId?: string;
   repoKey: string;
+  backgroundProjectPath?: string;
+  backgroundTaskRevision?: number;
   leadSessionId: string;
   leadRoleId: string;
   leadLabel: string;
@@ -174,6 +176,8 @@ export interface AgentOrchestratorEvent {
   title?: string | null;
   goal?: string | null;
   status?: string | null;
+  background?: boolean;
+  testExitCode?: number;
   crossEngine?: boolean | null;
   contractViolation?: boolean | null;
   violationReason?: string | null;

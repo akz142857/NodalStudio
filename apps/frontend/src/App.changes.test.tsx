@@ -48,9 +48,46 @@ vi.mock("./components/SchemaCanvas", () => ({
     </button>)}
   </>,
 }));
+vi.mock("./components/agents/AgentsWorkspace", async () => {
+  const { TaskMission } = await import("./components/agents/TaskMission");
+  return {
+    AgentsWorkspace: ({ onOpenModelComparison }: {
+      onOpenModelComparison?: (after: DatabaseSnapshot, changes: SchemaChangeSet) => void;
+    }) => <TaskMission repoKey="repo" runs={[]} onOpenModelComparison={onOpenModelComparison} task={{
+      id: "migration", repoKey: "repo", title: "Migrate orders", goal: "Migrate orders", acceptanceCriteria: "Review structure",
+      stage: "review", revision: 1, deviceWorktreePath: null, baseCommit: null, targetCommit: null, diffFingerprint: null,
+      isWorktreeSnapshot: false, contextPaths: [], createdAt: fixture.after.capturedAt, updatedAt: fixture.after.capturedAt,
+      attachedEvidence: { schemaComparison: {
+        sourceId: fixture.before.sourceId, beforeId: fixture.before.id, beforeFingerprint: fixture.before.fingerprint,
+        afterId: fixture.after.id, afterFingerprint: fixture.after.fingerprint, headCommit: null, diffFingerprint: null,
+      } },
+    }} />,
+  };
+});
 
 describe("App schema changes", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("opens the exact stored Model comparison from Mission", async () => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Desktop runtime", version: "test" });
+    vi.spyOn(platform, "getSnapshot").mockImplementation(id => Promise.resolve(id === fixture.before.id ? fixture.before : fixture.after));
+    const compare = vi.spyOn(platform, "compareSnapshots").mockResolvedValue(fixture.changeSet);
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><App /></QueryClientProvider>);
+    await screen.findByText("Desktop runtime");
+    fireEvent.click(screen.getByRole("button", { name: "Capture fixture" }));
+    const navigation = screen.getByRole("group", { name: "View mode" });
+    fireEvent.click(within(navigation).getByRole("button", { name: "Agents" }));
+    fireEvent.click(await screen.findByText(/Verification ·.*review/i));
+    fireEvent.click(screen.getByRole("button", { name: "Open Model comparison" }));
+
+    const comparison = await screen.findByRole("region", { name: "Schema comparison" });
+    expect(comparison).toBeVisible();
+    const operations = within(comparison).getByRole("list", { name: "All schema changes" });
+    expect(within(operations).getByRole("button", { name: /public\.orders/ })).toBeVisible();
+    expect(compare).toHaveBeenCalledWith(fixture.before.id, fixture.after.id);
+    expect(within(navigation).getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
+  });
 
   it.each(["mySql", "sqlite"])("opens Ontology from the %s model", { timeout: 10_000 }, async (databaseType) => {
     const platform = getPlatform();

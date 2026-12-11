@@ -77,6 +77,9 @@ use crate::AppState;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use crate::LocalSnapshotStore;
 
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) mod pipeline;
+
 #[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) const ORCHESTRATOR_EVENT_NAME: &str = "agent-orchestrator-event";
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -168,6 +171,10 @@ pub(crate) struct OrchestratorRosterMember {
 pub(crate) struct OrchestratorTurnConfig {
     pub repo_key: String,
     #[serde(default)]
+    pub background_project_path: Option<String>,
+    #[serde(default)]
+    pub background_task_revision: Option<u64>,
+    #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default)]
     pub lead_run_id: Option<String>,
@@ -256,6 +263,8 @@ pub(crate) struct OrchestratorPlanStep {
 pub(crate) struct OrchestratorPlan {
     pub id: String,
     pub repo_key: String,
+    #[serde(default)]
+    pub background: bool,
     #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +396,8 @@ struct OrchestratorDecisionPayload {
 pub(crate) struct OrchestratorContext {
     pub context_id: String,
     pub worktree_path: String,
+    pub background_worktree_identity: Option<String>,
+    pub background_test_command: Option<snapshot_store::pipeline_store::PipelineTestCommand>,
     pub lead_tool: AgentNativeToolKind,
     pub config: OrchestratorTurnConfig,
     pub attached_database_source_id: Option<Uuid>,
@@ -455,6 +466,10 @@ struct AgentOrchestratorEvent {
     goal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cross_engine: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -768,6 +783,9 @@ fn normalize_persisted_plan(
     plan: &mut OrchestratorPlan,
     active_contexts: &HashMap<String, OrchestratorContext>,
 ) -> bool {
+    if plan.background && plan.approved {
+        return false;
+    }
     let is_live = plan
         .active_context_id
         .as_deref()
@@ -948,6 +966,8 @@ pub(crate) struct AgentOrchestratorState {
     server: OnceCell<RunningMcpServer>,
     #[cfg(any(test, not(feature = "mac-app-store")))]
     inner: McpInner,
+    #[cfg(not(feature = "mac-app-store"))]
+    pipeline_shutdown: CancellationToken,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -998,6 +1018,9 @@ async fn cleanup_context_async(
             let mut changed = false;
             if plan.active_context_id.as_deref() == Some(context_id.as_str()) {
                 plan.active_context_id = None;
+            }
+            if plan.background && plan.approved {
+                continue;
             }
             if plan.status == "awaiting_approval" {
                 plan.status = "interrupted".to_string();
@@ -1348,12 +1371,36 @@ impl AgentOrchestratorState {
         if lifecycle.is_cancelled() {
             return Err("factory_reset::Agent sessions are closing for factory reset.".into());
         }
+        #[cfg(not(feature = "mac-app-store"))]
+        let (background_worktree_identity, background_test_command) =
+            if let Some(ref project_path) = config.background_project_path {
+                let app = app
+                    .as_ref()
+                    .ok_or("A desktop project is required for the queue.")?;
+                let checkout = crate::file_access::normalize_path(Path::new(&worktree_path));
+                let identity =
+                    pipeline::checkout_identity(app, project_path, &config.repo_key, &checkout)
+                        .await?;
+                let command = app
+                    .state::<AppState>()
+                    .store
+                    .pipeline_test_command(&config.repo_key)
+                    .await
+                    .map_err(crate::safe_store_error)?;
+                (Some(identity), command)
+            } else {
+                (None, None)
+            };
+        #[cfg(feature = "mac-app-store")]
+        let (background_worktree_identity, background_test_command) = (None, None);
         let (port, token) = self.ensure_started(app).await?;
         let context_id = format!("ctx_{}", Uuid::new_v4().simple());
         let cancel_token = CancellationToken::new();
         let ctx = OrchestratorContext {
             context_id: context_id.clone(),
             worktree_path,
+            background_worktree_identity,
+            background_test_command,
             lead_tool,
             config,
             attached_database_source_id,
@@ -2513,6 +2560,8 @@ fn make_event_from_meta(
         title: None,
         goal: None,
         status: None,
+        background: None,
+        test_exit_code: None,
         cross_engine: None,
         contract_violation: None,
         violation_reason: None,
@@ -2920,6 +2969,11 @@ async fn handle_tool_plan_upsert(
 
     let prev = if let Some(ref pid) = existing_plan {
         let found = ensure_plan_loaded_from_store(state, pid).await;
+        if found.as_ref().is_some_and(|plan| plan.background)
+            && ctx.config.background_project_path.is_none()
+        {
+            return Err("Revise this plan from the project queue.".into());
+        }
         if let Some(ref p) = found
             && (p.repo_key != ctx.config.repo_key
                 || p.worktree_path != ctx.worktree_path
@@ -2944,6 +2998,10 @@ async fn handle_tool_plan_upsert(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map_or_else(|| format!("step_{}", idx + 1), ToString::to_string);
+        #[cfg(not(feature = "mac-app-store"))]
+        if ctx.config.background_project_path.is_some() && step_id == pipeline::TEST_STEP_ID {
+            continue;
+        }
         if !seen_step_ids.insert(step_id.clone()) {
             return Err(format!("Duplicate step id '{step_id}' in plan."));
         }
@@ -2994,7 +3052,8 @@ async fn handle_tool_plan_upsert(
                 reason,
             });
         }
-        let depends_on: Vec<String> = raw
+        #[allow(unused_mut)]
+        let mut depends_on: Vec<String> = raw
             .get("dependsOn")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -3005,6 +3064,10 @@ async fn handle_tool_plan_upsert(
                     .collect()
             })
             .unwrap_or_default();
+        #[cfg(not(feature = "mac-app-store"))]
+        if ctx.config.background_project_path.is_some() {
+            depends_on.retain(|id| id != pipeline::TEST_STEP_ID);
+        }
         let goal = raw
             .get("goal")
             .and_then(Value::as_str)
@@ -3070,6 +3133,29 @@ async fn handle_tool_plan_upsert(
         });
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    if ctx.config.background_project_path.is_some() && preflight_issues.is_empty() {
+        pipeline::prepare_delivery_steps(
+            ctx.background_test_command.as_ref(),
+            &mut steps,
+            prev.as_ref(),
+        )?;
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    if ctx.config.background_project_path.is_some() {
+        for step in steps
+            .iter_mut()
+            .filter(|step| step.mode != StepExecutionMode::Write)
+        {
+            if step.state == "completed" {
+                step.state = "pending".into();
+                step.artifact_id = None;
+                step.bound_diff_fingerprint = None;
+                step.specialist_verdict = None;
+                step.stale = false;
+            }
+        }
+    }
     validate_plan_dag(&steps)?;
 
     let candidate_snapshot = build_plan_snapshot(
@@ -3115,9 +3201,10 @@ async fn handle_tool_plan_upsert(
         };
         let reason = if !ctx.config.roster.iter().any(eligible) {
             Some(PlanPreflightReason::NoIndependentVerifier)
-        } else if steps
-            .iter()
-            .any(|step| step.mode != StepExecutionMode::Write)
+        } else if (ctx.config.background_project_path.is_some()
+            || steps
+                .iter()
+                .any(|step| step.mode != StepExecutionMode::Write))
             && !steps.iter().any(|step| {
                 step.mode != StepExecutionMode::Write
                     && ctx
@@ -3181,6 +3268,7 @@ async fn handle_tool_plan_upsert(
 
     let mut plan = OrchestratorPlan {
         id: plan_id.clone(),
+        background: ctx.config.background_project_path.is_some(),
         task_id: ctx.config.task_id.clone(),
         lead_run_id: ctx
             .config
@@ -3218,7 +3306,13 @@ async fn handle_tool_plan_upsert(
         steps,
         last_write_tool: prev.as_ref().and_then(|p| p.last_write_tool),
         workspace_writer_role_ids: writers,
-        last_write_fingerprint: prev.as_ref().and_then(|p| p.last_write_fingerprint.clone()),
+        last_write_fingerprint: if ctx.config.background_project_path.is_some()
+            && !unchanged_since_approval
+        {
+            None
+        } else {
+            prev.as_ref().and_then(|p| p.last_write_fingerprint.clone())
+        },
         head_commit_at_approval,
         diff_fingerprint_at_approval,
         total_dispatches: prev.as_ref().map_or(0, |p| p.total_dispatches),
@@ -3302,6 +3396,10 @@ async fn handle_tool_plan_upsert(
     }
 
     if !needs_human_approval {
+        #[cfg(not(feature = "mac-app-store"))]
+        if plan.background {
+            pipeline::queue_approved_plan(state, ctx, &plan).await?;
+        }
         let mut ev = base_event(ctx, "plan_updated");
         ev.plan = Some(plan.clone());
         emit_orchestrator_event(state, ev).await;
@@ -3310,6 +3408,7 @@ async fn handle_tool_plan_upsert(
             "version": plan.version,
             "approved": true,
             "approvedByHuman": plan.approved_by_human,
+            "queued": plan.background,
             "status": plan.status,
             "autoApprovedReason": if has_write_step { "autonomy_policy_or_prior_approval" } else { "read_only_plan_auto_approved_under_l2" },
             "plan": plan,
@@ -3356,7 +3455,9 @@ async fn handle_tool_plan_upsert(
         plan.last_write_fingerprint = None;
         // Grant fresh dispatch budget on explicit human approval of a revised plan so
         // human-authorized revisions never deadlock against a prior circuit breaker.
-        plan.total_dispatches = 0;
+        if !plan.background {
+            plan.total_dispatches = 0;
+        }
         for step in &mut plan.steps {
             step.consecutive_failures = 0;
             if step.state != "completed" {
@@ -3390,6 +3491,12 @@ async fn handle_tool_plan_upsert(
         persist_plan(state, &plan).await;
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    let queue_result = if should_persist && plan.approved && plan.background {
+        pipeline::queue_approved_plan(state, ctx, &plan).await
+    } else {
+        Ok(())
+    };
     let context_still_active = !ctx.cancel_token.is_cancelled()
         && state.contexts.read().await.contains_key(&ctx.context_id);
     if !was_interrupted || context_still_active {
@@ -3416,11 +3523,14 @@ async fn handle_tool_plan_upsert(
         }));
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    queue_result?;
     Ok(json!({
         "planId": plan.id,
         "version": plan.version,
         "approved": decision.approved,
         "approvedByHuman": plan.approved_by_human,
+        "queued": plan.approved && plan.background,
         "status": plan.status,
         "humanFeedback": decision.answer,
         "plan": plan,
@@ -3685,12 +3795,33 @@ enum WorktreeStepLockGuard {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+struct PreparedStepDispatch<'a> {
+    member: &'a OrchestratorRosterMember,
+    target_tool: AgentNativeToolKind,
+    mode: StepExecutionMode,
+    title: String,
+    goal: String,
+    plan_id: Option<String>,
+    step_id: Option<String>,
+    plan_version: Option<u64>,
+    acceptance_criteria: Vec<String>,
+    constraints: Vec<String>,
+    focus_paths: Vec<String>,
+    compare_engine: AgentNativeToolKind,
+    #[cfg(not(feature = "mac-app-store"))]
+    pipeline: Option<&'a pipeline::Execution>,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 #[allow(clippy::too_many_lines)]
 async fn handle_tool_step_dispatch(
     state: &McpInner,
     ctx: &OrchestratorContext,
     args: Value,
 ) -> Result<Value, String> {
+    if ctx.config.background_project_path.is_some() {
+        return Err("The project queue dispatches the steps of an approved plan.".into());
+    }
     let target_input = args
         .get("targetRoleId")
         .and_then(Value::as_str)
@@ -3803,8 +3934,12 @@ async fn handle_tool_step_dispatch(
         );
 
     // Hydrate plan from SQLite if it was persisted across a restart.
-    if let Some(ref pid) = plan_id {
-        let _ = ensure_plan_loaded_from_store(state, pid).await;
+    if let Some(ref pid) = plan_id
+        && ensure_plan_loaded_from_store(state, pid)
+            .await
+            .is_some_and(|plan| plan.background)
+    {
+        return Err("This plan is owned by the project queue.".into());
     }
 
     // Enforce plan approval & snapshot binding BEFORE asking L1 approval or mutating step state.
@@ -3947,6 +4082,64 @@ async fn handle_tool_step_dispatch(
         emit_orchestrator_event(state, resolved).await;
     }
 
+    execute_prepared_step(
+        state,
+        ctx,
+        PreparedStepDispatch {
+            member,
+            target_tool,
+            mode,
+            title,
+            goal,
+            plan_id,
+            step_id,
+            plan_version: dispatch_plan_version,
+            acceptance_criteria,
+            constraints,
+            focus_paths,
+            compare_engine,
+            #[cfg(not(feature = "mac-app-store"))]
+            pipeline: None,
+        },
+    )
+    .await
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(clippy::too_many_lines)]
+async fn execute_prepared_step(
+    state: &McpInner,
+    ctx: &OrchestratorContext,
+    dispatch: PreparedStepDispatch<'_>,
+) -> Result<Value, String> {
+    let PreparedStepDispatch {
+        member,
+        target_tool,
+        mode,
+        title,
+        goal,
+        plan_id,
+        step_id,
+        plan_version: dispatch_plan_version,
+        acceptance_criteria,
+        constraints,
+        focus_paths,
+        compare_engine,
+        #[cfg(not(feature = "mac-app-store"))]
+        pipeline,
+    } = dispatch;
+
+    #[cfg(not(feature = "mac-app-store"))]
+    let from_pipeline = pipeline.is_some();
+    #[cfg(feature = "mac-app-store")]
+    let from_pipeline = false;
+    #[cfg(not(feature = "mac-app-store"))]
+    let local_test = pipeline
+        .and_then(|execution| execution.test_command.as_ref())
+        .is_some();
+    #[cfg(feature = "mac-app-store")]
+    let local_test = false;
+
     // Acquire per-worktree RwLock: `Write` steps run exclusively against both other writes and
     // active `ReadOnly`/`Verify` fingerprint windows, while `ReadOnly`/`Verify` steps share the
     // read lock and run freely in parallel with each other.
@@ -3962,10 +4155,20 @@ async fn handle_tool_step_dispatch(
                 .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
                 .clone()
         };
-        match mode {
-            StepExecutionMode::Write => WorktreeStepLockGuard::Write(rwlock.write_owned().await),
-            StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
-                WorktreeStepLockGuard::Read(rwlock.read_owned().await)
+        let acquire = async {
+            match (mode, local_test) {
+                (StepExecutionMode::Write, _) | (_, true) => {
+                    WorktreeStepLockGuard::Write(rwlock.write_owned().await)
+                }
+                (StepExecutionMode::ReadOnly | StepExecutionMode::Verify, false) => {
+                    WorktreeStepLockGuard::Read(rwlock.read_owned().await)
+                }
+            }
+        };
+        tokio::select! {
+            guard = acquire => guard,
+            () = ctx.cancel_token.cancelled(), if from_pipeline => {
+                return Err("cancelled::The pipeline step was cancelled.".into());
             }
         }
     };
@@ -3980,7 +4183,8 @@ async fn handle_tool_step_dispatch(
         })?;
         let mut endpoints = Vec::new();
         let mut db_guard = None;
-        if ctx.allow_dynamic_db_tools
+        if !local_test
+            && ctx.allow_dynamic_db_tools
             && let Some(source_id) = ctx.attached_database_source_id
         {
             let port = *state.bound_port.read().await;
@@ -4025,7 +4229,7 @@ async fn handle_tool_step_dispatch(
             target_tool,
         )?;
         let snapshot_plan = if let Some(plan) = plans.get_mut(pid) {
-            if protect_write && plan_workspace_changed(plan, &before_fp) {
+            if (protect_write || from_pipeline) && plan_workspace_changed(plan, &before_fp) {
                 return Err("Workspace changed since plan approval. Refresh the plan and obtain approval before dispatching writes.".into());
             }
 
@@ -4042,7 +4246,7 @@ async fn handle_tool_step_dispatch(
             if plan.status == "interrupted" {
                 plan.status = "in_progress".to_string();
             }
-            plan.active_context_id = Some(ctx.context_id.clone());
+            plan.active_context_id = (!from_pipeline).then(|| ctx.context_id.clone());
             plan.updated_at = Utc::now().to_rfc3339();
             Some(plan.clone())
         } else {
@@ -4058,6 +4262,12 @@ async fn handle_tool_step_dispatch(
     let cross_engine = target_tool != compare_engine;
 
     let delegation_id = format!("dlg_{}", Uuid::new_v4().simple());
+    #[cfg(not(feature = "mac-app-store"))]
+    let request_id = pipeline.map_or_else(
+        || format!("orch_{}", Uuid::new_v4().simple()),
+        |execution| execution.run_id.clone(),
+    );
+    #[cfg(feature = "mac-app-store")]
     let request_id = format!("orch_{}", Uuid::new_v4().simple());
 
     let mut start_ev = base_event(ctx, "delegation_started");
@@ -4078,7 +4288,29 @@ async fn handle_tool_step_dispatch(
     emit_orchestrator_event(state, start_ev).await;
 
     #[cfg(not(feature = "mac-app-store"))]
-    let turn_result = {
+    let mut native_evidence = super::agent_cli_driver::NativeTurnEvidence::default();
+    #[cfg(feature = "mac-app-store")]
+    let native_evidence = super::agent_cli_driver::NativeTurnEvidence::default();
+
+    #[cfg(not(feature = "mac-app-store"))]
+    let turn_result = if let Some(execution) = pipeline
+        && let Some(command) = execution.test_command.as_ref()
+    {
+        Box::pin(super::agent_cli_driver::pipeline_test::run_configured_test(
+            &app,
+            &request_id,
+            &ctx.worktree_path,
+            command,
+            pipeline::ProcessLaunch {
+                execution,
+                before: &before_fp,
+                model: None,
+                evidence: None,
+            },
+            Duration::from_secs(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
+        ))
+        .await
+    } else {
         let mut specialist_prompt = build_specialist_prompt(
             member,
             &ctx.config.lead_label,
@@ -4149,6 +4381,12 @@ async fn handle_tool_step_dispatch(
             true,
             Some(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
             None,
+            pipeline.map(|execution| pipeline::ProcessLaunch {
+                execution,
+                before: &before_fp,
+                model: member.model.as_deref(),
+                evidence: Some(&mut native_evidence),
+            }),
         )
         .await;
         specialist_drop_guard.disarm();
@@ -4164,17 +4402,19 @@ async fn handle_tool_step_dispatch(
         compute_dirty_files_delta(&before_fp.dirty_files, &after_fp.dirty_files);
     let mutated_workspace = before_fp.fingerprint != after_fp.fingerprint;
 
-    let (status_str, raw_content, provider_session_id, err_msg) = match turn_result {
+    let (status_str, raw_content, provider_session_id, exit_code, err_msg) = match turn_result {
         Ok(res) => (
-            "completed".to_string(),
+            "completed",
             res.content,
             res.provider_session_id,
+            res.exit_code,
             None,
         ),
         Err(err) => (
-            "failed".to_string(),
+            "failed",
             format!("Specialist execution failed: {err}"),
             None,
+            native_evidence.exit_code,
             Some(err),
         ),
     };
@@ -4198,15 +4438,31 @@ async fn handle_tool_step_dispatch(
         None
     };
 
-    let final_status = if contract_violation {
-        "contract_violation".to_string()
-    } else {
-        status_str
-    };
-    let specialist_verdict = if final_status == "completed" && !contract_violation {
+    let specialist_verdict = if local_test && status_str == "completed" && !contract_violation {
+        Some(if exit_code == Some(0) { "PASS" } else { "FAIL" }.to_string())
+    } else if status_str == "completed" && !contract_violation {
         parse_specialist_verdict(mode, &raw_content)
     } else {
         None
+    };
+    let final_status = if contract_violation {
+        "contract_violation".to_string()
+    } else if from_pipeline && status_str == "failed" {
+        if err_msg
+            .as_deref()
+            .is_some_and(|message| message.starts_with("cancelled::"))
+        {
+            "cancelled".to_string()
+        } else {
+            "blocked".to_string()
+        }
+    } else if from_pipeline
+        && (mode == StepExecutionMode::ReadOnly && specialist_verdict.as_deref() != Some("APPROVE")
+            || mode == StepExecutionMode::Verify && specialist_verdict.as_deref() != Some("PASS"))
+    {
+        "failed".to_string()
+    } else {
+        status_str.to_owned()
     };
 
     let artifact_id = format!("art_{}", Uuid::new_v4().simple());
@@ -4238,10 +4494,20 @@ async fn handle_tool_step_dispatch(
         .insert(artifact_id.clone(), artifact.clone());
     persist_artifact(state, &ctx.config.repo_key, &artifact).await;
 
+    #[cfg(not(feature = "mac-app-store"))]
+    let owns_result = match pipeline {
+        Some(execution) => execution.owns_result().await,
+        None => true,
+    };
+    #[cfg(feature = "mac-app-store")]
+    let owns_result = true;
+
     // Evidence collected before a write does not verify what that write did, even if it left the same fingerprint.
-    let updated_plan = if let Some(ref pid) = plan_id {
+    let updated_plan = if owns_result && let Some(ref pid) = plan_id {
         let mut plans = state.plans.write().await;
-        if let Some(plan) = plans.get_mut(pid) {
+        if let Some(plan) = plans.get_mut(pid)
+            && dispatch_plan_version == Some(plan.version)
+        {
             if mode == StepExecutionMode::Write {
                 invalidate_checks_after_write(&mut plan.steps);
                 if mutated_workspace {
@@ -4290,9 +4556,15 @@ async fn handle_tool_step_dispatch(
     done_ev.target_role_label = Some(member.label.clone());
     done_ev.target_tool = Some(target_tool);
     done_ev.mode = Some(mode);
-    done_ev.title = Some(title);
+    done_ev.title = Some(title.clone());
     done_ev.goal = Some(goal);
     done_ev.status = Some(final_status.clone());
+    done_ev.background = from_pipeline.then_some(true);
+    done_ev.test_exit_code = if local_test && owns_result {
+        exit_code
+    } else {
+        None
+    };
     done_ev.cross_engine = Some(cross_engine);
     done_ev.contract_violation = Some(contract_violation);
     done_ev.violation_reason = violation_reason.clone();
@@ -4301,7 +4573,7 @@ async fn handle_tool_step_dispatch(
     done_ev.after_fingerprint = Some(after_fp.fingerprint.clone());
     done_ev.dirty_files_delta = Some(dirty_files_delta.clone());
     done_ev.artifact = Some(artifact);
-    done_ev.provider_session_id = provider_session_id;
+    done_ev.provider_session_id.clone_from(&provider_session_id);
     done_ev.plan = updated_plan;
     emit_orchestrator_event(state, done_ev).await;
 
@@ -4327,6 +4599,7 @@ async fn handle_tool_step_dispatch(
         "artifactId": artifact_id,
         "targetRoleId": member.id,
         "targetRoleLabel": member.label,
+        "title": title,
         "engine": target_tool,
         "mode": mode,
         "status": final_status,
@@ -4336,6 +4609,17 @@ async fn handle_tool_step_dispatch(
         "violationReason": violation_reason,
         "beforeFingerprint": before_fp.fingerprint,
         "afterFingerprint": after_fp.fingerprint,
+        "headCommit": after_fp.head_commit,
+        "providerSessionId": provider_session_id,
+        "exitCode": exit_code,
+        "executionStatus": status_str,
+        "providerFailure": native_evidence.provider_failure,
+        "usage": native_evidence.usage,
+        "toolOutcomes": native_evidence.tool_outcomes,
+        "localTest": (local_test && status_str == "completed").then(|| json!({
+            "exitCode": exit_code,
+            "passed": exit_code == Some(0) && !contract_violation
+        })),
         "mutatedWorkspace": mutated_workspace,
         "dirtyFilesDelta": dirty_files_delta,
         "truncated": truncated,
@@ -4543,6 +4827,9 @@ async fn handle_tool_task_verdict(
         let plan = plans
             .get_mut(&plan_id)
             .ok_or_else(|| format!("Plan '{plan_id}' not found."))?;
+        if plan.background {
+            return Err("The project queue owns verdicts for this plan.".into());
+        }
         if plan.repo_key != ctx.config.repo_key
             || plan.worktree_path != ctx.worktree_path
             || plan.task_id != ctx.config.task_id
@@ -5442,15 +5729,16 @@ pub(crate) async fn compute_workspace_diff_fingerprint(
 
 pub(crate) fn close_on_exit(app: &AppHandle) {
     #[cfg(not(feature = "mac-app-store"))]
-    if let Some(state) = tauri::Manager::try_state::<AgentOrchestratorState>(app)
-        && let Ok(mut pending) = state.inner.pending_decisions.lock()
-    {
-        for (_, entry) in pending.drain() {
-            let _ = entry.sender.send(OrchestratorDecisionPayload {
-                approved: false,
-                answer: Some("Application shutting down.".to_string()),
-                interrupted: true,
-            });
+    if let Some(state) = tauri::Manager::try_state::<AgentOrchestratorState>(app) {
+        state.pipeline_shutdown.cancel();
+        if let Ok(mut pending) = state.inner.pending_decisions.lock() {
+            for (_, entry) in pending.drain() {
+                let _ = entry.sender.send(OrchestratorDecisionPayload {
+                    approved: false,
+                    answer: Some("Application shutting down.".to_string()),
+                    interrupted: true,
+                });
+            }
         }
     }
     #[cfg(feature = "mac-app-store")]
@@ -5533,6 +5821,8 @@ mod tests {
     fn sample_config() -> OrchestratorTurnConfig {
         OrchestratorTurnConfig {
             repo_key: "repo_demo".into(),
+            background_project_path: None,
+            background_task_revision: None,
             task_id: None,
             lead_run_id: None,
             lead_session_id: "sess_lead".into(),
@@ -5605,6 +5895,8 @@ mod tests {
             OrchestratorContext {
                 context_id: context_id.clone(),
                 worktree_path: dir.to_string_lossy().to_string(),
+                background_worktree_identity: None,
+                background_test_command: None,
                 lead_tool: AgentNativeToolKind::Codex,
                 config: sample_config(),
                 attached_database_source_id: None,
@@ -6413,6 +6705,8 @@ mod tests {
             OrchestratorContext {
                 context_id: other_ctx_id.clone(),
                 worktree_path: other_dir.path().to_string_lossy().to_string(),
+                background_worktree_identity: None,
+                background_test_command: None,
                 lead_tool: AgentNativeToolKind::Codex,
                 config: sample_config(),
                 attached_database_source_id: None,
@@ -6814,6 +7108,7 @@ mod tests {
             "plan_drop".into(),
             OrchestratorPlan {
                 id: "plan_drop".into(),
+                background: false,
                 task_id: None,
                 lead_run_id: None,
                 preflight_issues: vec![],
@@ -7693,7 +7988,7 @@ mod tests {
             HeaderValue::from_static("application/json, text/event-stream"),
         );
 
-        let resp = handle_mcp_post(
+        let resp = Box::pin(handle_mcp_post(
             AxumState(state.inner.clone()),
             AxumPath(ctx_id),
             headers,
@@ -7717,7 +8012,7 @@ mod tests {
                     }
                 }
             })),
-        )
+        ))
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let content_type = resp

@@ -1053,6 +1053,8 @@ mod tests {
             ActiveCliEntry {
                 cancel_tx: Some(cancel_tx),
                 worktree_path: root.into(),
+                background: false,
+                read_only,
                 codex_approvals: Some(ApprovalInbox::new(approval_tx)),
             },
         );

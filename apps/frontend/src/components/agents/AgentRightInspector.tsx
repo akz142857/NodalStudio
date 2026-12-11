@@ -131,6 +131,7 @@ export interface AgentRightInspectorProps {
   activeTab?: InspectorTab;
   conversationInspector?: boolean;
   taskDetails?: ReactNode;
+  projectPipeline?: ReactNode;
   onActiveTabChange?: (tab: InspectorTab) => void;
   databaseContext: ReactNode;
   projectName: string;
@@ -197,6 +198,7 @@ export function AgentRightInspector({
   activeTab: controlledTab,
   conversationInspector,
   taskDetails,
+  projectPipeline,
   onActiveTabChange,
   databaseContext,
   projectName,
@@ -495,6 +497,7 @@ export function AgentRightInspector({
       >
         {activeTab === "mission" && (conversationInspector ? (
           <div className="agents-mission-stack">
+            {projectPipeline}
             {taskDetails}
             {workspaceChangesGroup}
           </div>

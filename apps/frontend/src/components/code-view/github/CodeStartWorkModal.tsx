@@ -27,11 +27,12 @@ export interface CodeStartWorkModalProps {
   defaultBaseBranch?: string;
   existingLocalTask?: AgentTaskRecord | null;
   canLaunchAgent?: boolean;
+  canQueue?: boolean;
   onStarted: (
     task: AgentTaskRecord,
     worktreePath: string,
     warning?: string,
-    launchAgent?: boolean,
+    launchAgent?: boolean | "queue",
   ) => void;
   onDismiss: () => void;
 }
@@ -55,6 +56,7 @@ export function CodeStartWorkModal({
   defaultBaseBranch,
   existingLocalTask = null,
   canLaunchAgent = false,
+  canQueue = false,
   onStarted,
   onDismiss,
 }: CodeStartWorkModalProps) {
@@ -66,6 +68,7 @@ export function CodeStartWorkModal({
   const [branchName, setBranchName] = useState(() => suggestTaskBranchName(item, branchPattern));
   const [assignToMe, setAssignToMe] = useState(false);
   const [launchAgentAfter, setLaunchAgentAfter] = useState(false);
+  const [queueAfter, setQueueAfter] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [assignWarning, setAssignWarning] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -197,7 +200,7 @@ export function CodeStartWorkModal({
 
       await saveAgentTask(task);
       if (mountedRef.current) {
-        onStarted(task, wt.path, nonBlockingWarning, canLaunchAgent && launchAgentAfter);
+        onStarted(task, wt.path, nonBlockingWarning, canQueue && launchAgentAfter && queueAfter ? "queue" : canLaunchAgent && launchAgentAfter);
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -320,6 +323,12 @@ export function CodeStartWorkModal({
               onChange={(event) => setLaunchAgentAfter(event.target.checked)}
             />
             <span>{t("codeReview.tasks.startWorkAndLaunchAgent")}</span>
+          </label>
+        )}
+        {canQueue && launchAgentAfter && (
+          <label className="code-task-modal-checkbox">
+            <input type="checkbox" checked={queueAfter} disabled={submitting} onChange={event => setQueueAfter(event.target.checked)} />
+            <span>{t("agentPipeline.start")}</span>
           </label>
         )}
 

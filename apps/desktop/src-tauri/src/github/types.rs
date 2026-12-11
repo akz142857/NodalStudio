@@ -170,7 +170,17 @@ pub struct GitHubTaskStatusSnapshot {
     pub requested_reviewers: Vec<String>,
     pub check_state: Option<String>,
     pub checks: Vec<GitHubCheckItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_synced_at: Option<String>,
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub merge_confirmed: bool,
     pub updated_at: String,
     pub fetched_at: String,
     pub from_cache: bool,
@@ -559,7 +569,12 @@ mod tests {
                 conclusion: None,
                 details_url: Some("https://github.com/org/repo/runs/1".into()),
             }],
+            checks_error: None,
+            checks_synced_at: None,
             head_sha: Some("deadbeef".into()),
+            merge_commit_sha: None,
+            base_branch: None,
+            merge_confirmed: false,
             updated_at: "2026-12-06T00:01:00Z".into(),
             fetched_at: "2026-12-06T00:02:00Z".into(),
             from_cache: true,

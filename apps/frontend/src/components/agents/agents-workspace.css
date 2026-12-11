@@ -19,6 +19,15 @@
   grid-template-columns: auto minmax(0, 1fr);
 }
 
+.agents-workspace[data-pipeline-open="true"] {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.agents-workspace[data-pipeline-open="true"] .agents-workspace-right,
+.agents-workspace-session-canvas[hidden] {
+  display: none;
+}
+
 @media (width <= 1080px) {
   .agents-workspace {
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -6077,6 +6086,347 @@ a.agents-user-brief-ref:hover {
 .agents-task-error {
   color: var(--ds-danger);
   overflow-wrap: anywhere;
+}
+
+.agents-pipeline-page {
+  container: agent-pipeline / inline-size;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--ds-sidebar);
+}
+
+.agents-pipeline-content {
+  box-sizing: border-box;
+  display: grid;
+  align-content: start;
+  gap: 22px;
+  max-width: 1280px;
+  margin-inline: auto;
+  padding: 28px clamp(16px, 3cqi, 36px) 40px;
+}
+
+.agents-pipeline-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.agents-pipeline-heading h2,
+.agents-pipeline-detail > h2 {
+  margin: 2px 0 6px;
+  color: var(--ds-text);
+  font-size: var(--ds-text-display);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.agents-pipeline-heading p {
+  margin: 0;
+  color: var(--ds-secondary);
+  line-height: 1.5;
+}
+
+.agents-pipeline-form {
+  padding: 18px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  background: var(--ds-field);
+}
+
+.agents-pipeline-form label {
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-pipeline-form label > :is(input, textarea) {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 34px;
+  font-weight: normal;
+}
+
+.agents-pipeline-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.agents-pipeline-metrics > div {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 13px 15px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-field);
+}
+
+.agents-pipeline-metrics > div[data-metric="attention"] { background: var(--ds-warning-soft); }
+.agents-pipeline-metrics > div[data-metric="active"] { background: var(--ds-accent-soft); }
+
+.agents-pipeline-metrics dt {
+  color: var(--ds-secondary);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-pipeline-metrics dd {
+  margin: 0;
+  font-size: var(--ds-text-display);
+  font-weight: var(--ds-weight-emphasis);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.agents-pipeline-search {
+  box-sizing: border-box;
+  width: min(100%, 290px);
+}
+
+.agents-pipeline-lanes,
+.agents-pipeline-cards,
+.agents-pipeline-track {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agents-pipeline-lanes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.agents-pipeline-lanes > li {
+  --pipeline-lane: var(--ds-secondary);
+
+  display: grid;
+  align-content: start;
+  gap: 9px;
+  min-width: 0;
+  min-height: 110px;
+  padding: 10px;
+  border: 1px solid var(--ds-border);
+  border-block-start: 3px solid var(--pipeline-lane);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-subtle);
+}
+
+.agents-pipeline-lanes > li[data-stage="plan"] { --pipeline-lane: var(--ds-warning); }
+.agents-pipeline-lanes > li[data-stage="build"] { --pipeline-lane: var(--ds-accent); }
+.agents-pipeline-lanes > li[data-stage="check"] { --pipeline-lane: var(--ds-logical); }
+.agents-pipeline-lanes > li[data-stage="deliver"] { --pipeline-lane: var(--ds-positive); }
+
+.agents-pipeline-lanes h3 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+  margin: 0;
+  font-size: var(--ds-text-heading);
+}
+
+.agents-pipeline-lanes h3 > span {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.agents-pipeline-cards {
+  display: grid;
+  gap: 7px;
+}
+
+.ds-surface .agents-pipeline-card {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-menu);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  cursor: pointer;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.ds-surface .agents-pipeline-card:hover {
+  border-color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.agents-pipeline-card small {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-pipeline-task {
+  gap: 12px;
+}
+
+.agents-pipeline-task-status,
+.agents-pipeline-state {
+  --pipeline-color: var(--ds-secondary);
+  --pipeline-fill: var(--ds-subtle);
+
+  color: var(--pipeline-color);
+  background: var(--pipeline-fill);
+}
+
+:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="warning"] {
+  --pipeline-color: var(--ds-warning);
+  --pipeline-fill: var(--ds-warning-soft);
+}
+
+:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="danger"] {
+  --pipeline-color: var(--ds-danger);
+  --pipeline-fill: var(--ds-danger-soft);
+}
+
+:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="active"] {
+  --pipeline-color: var(--ds-accent);
+  --pipeline-fill: var(--ds-accent-soft);
+}
+
+:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="success"] {
+  --pipeline-color: var(--ds-positive);
+  --pipeline-fill: var(--ds-positive-soft);
+}
+
+.agents-pipeline-state {
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: var(--ds-radius-control);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-pipeline-task-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--ds-border);
+  border-inline-start: 3px solid var(--pipeline-color);
+  border-radius: var(--ds-radius-group);
+}
+
+.agents-pipeline-task-status h3 {
+  margin: 0;
+  font-size: var(--ds-text-lead);
+}
+
+.agents-pipeline-task-status p {
+  margin: 5px 0 0;
+  color: var(--ds-text);
+  line-height: 1.45;
+}
+
+.agents-pipeline-track {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 12px 5px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-field);
+}
+
+.agents-pipeline-track li {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  padding-inline: 3px;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  text-align: center;
+}
+
+.agents-pipeline-track li + li::before {
+  position: absolute;
+  inset: 12px calc(50% + 15px) auto calc(-50% + 15px);
+  height: 2px;
+  background: var(--ds-border);
+  content: "";
+}
+
+.agents-pipeline-track li > span {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--ds-subtle);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-pipeline-track li[data-state="current"] {
+  color: var(--ds-text);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-pipeline-track li[data-state="current"] > span {
+  background: var(--ds-accent-fill);
+  color: var(--ds-on-accent);
+}
+
+.agents-pipeline-track li[data-state="complete"] > span,
+.agents-pipeline-proofs > div {
+  background: var(--ds-positive-soft);
+  color: var(--ds-positive);
+}
+
+.agents-pipeline-track svg,
+.agents-pipeline-proofs svg {
+  width: 15px;
+  height: 15px;
+}
+
+.agents-pipeline-proofs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agents-pipeline-proofs > div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: var(--ds-radius-control);
+}
+
+.agents-pipeline-run {
+  justify-items: start;
+  padding: 8px;
+  border-radius: var(--ds-radius-control);
+}
+
+.agents-pipeline-run[data-attention="true"] {
+  background: var(--ds-warning-soft);
+}
+
+@container agent-pipeline (width < 760px) {
+  .agents-pipeline-lanes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container agent-pipeline (width < 400px) {
+  .agents-pipeline-lanes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agents-pipeline-metrics > div {
+    padding: 10px;
+  }
 }
 
 .agents-task-actions {

@@ -24,6 +24,7 @@ mod knowledge;
 pub mod local_agent_sessions;
 pub mod ontology;
 pub mod orchestrator_store;
+pub mod pipeline_store;
 pub mod relationship_batches;
 mod snapshot_history;
 pub mod sync_state;
@@ -34,7 +35,7 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 11;
+const LOCAL_SCHEMA_VERSION: i64 = 14;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -53,6 +54,8 @@ pub enum SnapshotStoreError {
     ReviewConflict(String),
     #[error("{0}")]
     OntologyConflict(String),
+    #[error("{0}")]
+    OrchestratorConflict(String),
     #[error("local database backup failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -905,13 +908,19 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM ignored_relationship_inferences) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM ontology_definitions) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM local_orchestrator_plans) +
-              (SELECT COALESCE(SUM(content_bytes), 0) FROM local_orchestrator_artifacts) AS semantic_bytes,
+              (SELECT COALESCE(SUM(content_bytes), 0) FROM local_orchestrator_artifacts) +
+              (SELECT COALESCE(SUM(LENGTH(execution_json)), 0) FROM local_pipeline_plans) +
+              (SELECT COALESCE(SUM(LENGTH(dependencies_json) + COALESCE(LENGTH(start_json), 0) + COALESCE(LENGTH(result_json), 0)), 0) FROM local_pipeline_runs) +
+              (SELECT COALESCE(SUM(LENGTH(kind) + COALESCE(LENGTH(detail), 0)), 0) FROM local_pipeline_events) AS semantic_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM canvas_layouts) AS layout_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM sync_queue) AS sync_queue_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM app_settings) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM data_source_settings) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM project_settings) +
-              (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM organization_policy) AS settings_bytes,
+              (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM organization_policy) +
+              (SELECT COALESCE(SUM(LENGTH(limits_json)), 0) FROM local_pipeline_settings) +
+              (SELECT COALESCE(SUM(LENGTH(command_json)), 0) FROM local_pipeline_test_commands) +
+              (SELECT COALESCE(SUM(LENGTH(config_json)), 0) FROM local_pipeline_packaging) AS settings_bytes,
               (SELECT COUNT(*) FROM schema_snapshots) AS snapshot_count,
               (SELECT COUNT(*) FROM sync_queue WHERE state IN ('pending', 'conflict')) AS pending_sync_count
             ",
@@ -1201,6 +1210,12 @@ impl LocalSnapshotStore {
             "DELETE FROM local_agent_legacy_snapshot WHERE raw_json != '{}'",
             "DELETE FROM local_orchestrator_plans",
             "DELETE FROM local_orchestrator_artifacts",
+            "DELETE FROM local_pipeline_events",
+            "DELETE FROM local_pipeline_runs",
+            "DELETE FROM local_pipeline_plans",
+            "DELETE FROM local_pipeline_settings",
+            "DELETE FROM local_pipeline_test_commands",
+            "DELETE FROM local_pipeline_packaging",
             "DELETE FROM query_history",
             "DELETE FROM write_audit_log",
             "DELETE FROM data_source_settings",
@@ -2684,6 +2699,7 @@ impl LocalSnapshotStore {
         self.initialize_relationship_batches().await?;
         self.initialize_sync_tables().await?;
         orchestrator_store::ensure_orchestrator_tables(&self.pool).await?;
+        pipeline_store::ensure_tables(&self.pool).await?;
         local_agent_sessions::ensure_tables(&self.pool).await?;
         self.initialize_extension_tables().await?;
         self.remove_retired_project_tables().await?;

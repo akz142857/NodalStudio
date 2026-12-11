@@ -134,6 +134,7 @@ import { ActiveTaskBar } from "./components/github/ActiveTaskBar";
 import { GitHubSyncCoordinator } from "./components/github/GitHubSyncCoordinator";
 import type { ParsedGitHubUrl } from "./components/github/github-url";
 import type { AgentTaskRecord } from "./components/code-view/agents/agent-types";
+import type { PipelineDraftPrProof } from "./platform/agent-pipeline";
 import "./components/github/github.css";
 
 const platform = getPlatform();
@@ -2025,6 +2026,7 @@ export function App() {
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
     worktree?: { repoKey: string; path: string; view: "local" | "branch" };
     task?: AgentTaskRecord;
+    pipelineProof?: PipelineDraftPrProof;
     nonce: number;
   } | null>(null);
   const externalTaskModalNonceRef = useRef(0);
@@ -2062,12 +2064,14 @@ export function App() {
   function requestExternalTaskModal(
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree",
     task?: AgentTaskRecord,
+    pipelineProof?: PipelineDraftPrProof,
   ) {
     if (!hasCodeWorkspace) return;
     externalTaskModalNonceRef.current += 1;
     setExternalTaskModalRequest({
       kind,
       task,
+      pipelineProof,
       nonce: externalTaskModalNonceRef.current,
     });
     openCodeReview();
@@ -2698,7 +2702,7 @@ export function App() {
       repoKey={resolveCodeProjectRepoKey(activeCodeProject.data) ?? undefined}
       onOpenTaskBrief={(task) => requestExternalTaskModal("brief", task)}
       onOpenCodeChanges={handleOpenActiveTaskChanges}
-      onOpenDraftPr={(task) => requestExternalTaskModal("draftPr", task)}
+      onOpenDraftPr={(task, proof) => requestExternalTaskModal("draftPr", task, proof)}
       onOpenReviewSummary={(task) => requestExternalTaskModal("reviewSummary", task)}
       onCleanWorktree={(task) => requestExternalTaskModal("cleanWorktree", task)}
       onOpenExternalUrl={openExternalUrl}
@@ -3409,6 +3413,7 @@ export function App() {
                 worktreeInspectRequest={worktreeInspectRequest}
                 onConsumeWorktreeInspect={(nonce) => setWorktreeInspectRequest((request) => request?.nonce === nonce ? null : request)}
                 onOpenWorktreeChanges={platform.codeReview?.switchWorktree ? openManagedWorktreeChanges : undefined}
+                onOpenModelComparison={runtime.data?.kind === "desktop" ? handleComparison : undefined}
                 setContextDockOpen={updateAgentsInspectorOpen}
                 onContextDockCompactChange={updateAgentsInspectorLayout}
                 onOpenModelSettings={() => openSettings("model-connections")}

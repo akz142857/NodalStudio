@@ -1,0 +1,277 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, expect, it, vi } from "vitest";
+import { computeWorkspaceDiffFingerprint, getAgentOrchestratorArtifact } from "../../platform/agent-cli-driver";
+import {
+  getAgentPipeline, getAgentPipelineHandoff, inspectAgentPipelineRecovery, openAgentPipelineConversation, updateAgentPipeline,
+  type PipelineRun, type ProjectPipeline,
+} from "../../platform/agent-pipeline";
+import { listAgentTasks } from "../code-view/agents/agent-storage";
+import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { MissionPipeline } from "./MissionPipeline";
+import { ProjectPipelineBoard } from "./ProjectPipelineBoard";
+import { ProjectPipelineOverview } from "./ProjectPipelineOverview";
+
+vi.mock("../../platform", () => ({
+  getPlatform: () => ({ getRuntimeInfo: () => Promise.resolve({ distribution: "community" }) }),
+}));
+
+vi.mock("../../platform/agent-cli-driver", () => ({
+  computeWorkspaceDiffFingerprint: vi.fn(),
+  getAgentOrchestratorArtifact: vi.fn(),
+}));
+
+vi.mock("../../platform/agent-pipeline", async original => ({
+  ...await original<typeof import("../../platform/agent-pipeline")>(),
+  getAgentPipeline: vi.fn(),
+  getAgentPipelineHandoff: vi.fn().mockResolvedValue(null),
+  updateAgentPipeline: vi.fn(),
+  inspectAgentPipelineRecovery: vi.fn(),
+  openAgentPipelineConversation: vi.fn(),
+  onAgentPipelineChange: vi.fn().mockResolvedValue(() => undefined),
+}));
+
+const run: PipelineRun = {
+  id: "run", planId: "plan", planVersion: 1, stepId: "implementation",
+  engine: "claude_code", writes: true, attempt: 1, state: "awaiting_approval", decisionId: "decision",
+  cancelRequested: false, updatedAtMs: 1000, recoveredAtMs: null, resultJson: null,
+};
+const limits = { project: 2, codex: 2, claude_code: 2, antigravity: 2 };
+
+function submission(step: PipelineRun): ProjectPipeline {
+  return {
+    limits,
+    plans: [{ planId: "plan", planVersion: 1, taskId: "task", repoKey: "repo", worktreePath: "/workspace/task", paused: false }],
+    runs: [step],
+    events: [{ atMs: 1000, kind: "submitted", planId: "plan", planVersion: 1, runId: null, sequence: 42 }],
+  };
+}
+
+function renderPipeline(onStart?: () => Promise<void>) {
+  render(<QueryClientProvider client={new QueryClient()}>
+    <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" onStart={onStart} />
+  </QueryClientProvider>);
+}
+
+beforeEach(() => vi.clearAllMocks());
+
+it("starts planning a task explicitly from Mission", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
+  const start = vi.fn().mockResolvedValue(undefined);
+  renderPipeline(start);
+  fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
+  await waitFor(() => expect(start).toHaveBeenCalledOnce());
+});
+
+it("creates a task from the project board and opens its saved brief before starting a plan", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
+  const open = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-form-example"
+      plansNeedingApproval={new Set()} tasks={[]} onOpenTask={open} />
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "New Task" }));
+  fireEvent.change(screen.getByLabelText("Task name"), { target: { value: "CSV export" } });
+  fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Export the selected rows" } });
+  fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Include the column headers" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+  await waitFor(() => expect(open).toHaveBeenCalledWith(expect.objectContaining({
+    title: "CSV export", goal: "Export the selected rows", acceptanceCriteria: "Include the column headers",
+    stage: "plan", deviceWorktreePath: null,
+  })));
+  expect(await listAgentTasks("task-form-example")).toHaveLength(1);
+});
+
+it("keeps prior attempts off the board and links a finished task to its verification", async () => {
+  const task: AgentTaskRecord = {
+    id: "task", repoKey: "repo", title: "CSV export", goal: "Export selected rows", acceptanceCriteria: "Headers",
+    stage: "plan", revision: 1, deviceWorktreePath: "/workspace/task", baseCommit: null, targetCommit: null,
+    isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
+  };
+  vi.mocked(getAgentPipeline).mockResolvedValue({
+    ...submission(run),
+    runs: [
+      { ...run, state: "failed" },
+      { ...run, id: "retry", attempt: 2, state: "completed" },
+      { ...run, id: "test", stepId: "test", engine: "local_test", writes: false, state: "completed" },
+    ],
+  });
+  const open = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProjectPipelineBoard projectPath="/workspace" repoKey="repo"
+      plansNeedingApproval={new Set()} tasks={[task]} onOpenTask={open} />
+  </QueryClientProvider>);
+  const card = await screen.findByRole("button", { name: /CSV export.*Steps finished.*2 \/ 2 steps complete/ });
+  expect(card.closest("[data-stage]")).toHaveAttribute("data-stage", "deliver");
+  fireEvent.click(card);
+  expect(open).toHaveBeenCalledWith(task);
+});
+
+it("keeps step approval bound to its decision and refreshes with the event cursor", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission(run));
+  vi.mocked(updateAgentPipeline).mockImplementation(() => {
+    vi.mocked(getAgentPipeline).mockResolvedValue({ ...submission({ ...run, state: "queued" }), events: [] });
+    return Promise.resolve(true);
+  });
+  renderPipeline();
+  fireEvent.click(await screen.findByRole("button", { name: "Approve step" }));
+  expect(await screen.findByText("Claude Code · Queued")).toBeVisible();
+  expect(updateAgentPipeline).toHaveBeenCalledWith("/workspace", "repo", {
+    kind: "decide", decisionId: "decision", approved: true,
+  });
+  expect(getAgentPipeline).toHaveBeenLastCalledWith("/workspace", "repo", 42);
+});
+
+it("requires the reviewed fingerprint before an interrupted step is released", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "interrupted" }));
+  vi.mocked(inspectAgentPipelineRecovery).mockResolvedValue({
+    workspace: { headCommit: "selected-head", fingerprint: "verified-fingerprint", dirtyFiles: ["source.ts"] },
+    requiresReapproval: true,
+  });
+  vi.mocked(updateAgentPipeline).mockResolvedValue(true);
+  renderPipeline();
+  fireEvent.click(await screen.findByRole("button", { name: "Review interrupted run" }));
+  expect(await screen.findByText(/verified-fingerprint/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Resume step" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Confirm review" }));
+  await waitFor(() => expect(updateAgentPipeline).toHaveBeenCalledWith("/workspace", "repo", {
+    kind: "recover", runId: "run", fingerprint: "verified-fingerprint", retry: false,
+  }));
+});
+
+it("shows the persisted report and flags a changed checkout", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({
+    ...run,
+    state: "completed",
+    resultJson: JSON.stringify({
+      artifactId: "report", headCommit: "first-head", afterFingerprint: "first-diff",
+      executionStatus: "completed", exitCode: 0,
+      toolOutcomes: [{ category: "command_execution", phase: "failed", exitCode: 1 }],
+    }),
+  }));
+  vi.mocked(getAgentOrchestratorArtifact).mockResolvedValue({
+    id: "report", planId: "plan", stepId: run.stepId, delegationId: "delegation",
+    targetRoleId: "builder", targetRoleLabel: "Builder", targetTool: "claude_code",
+    mode: "write", title: "Implementation", content: "Saved worker report",
+    beforeFingerprint: "before", afterFingerprint: "first-diff", contractViolation: false,
+    dirtyFilesDelta: [], crossEngine: true, createdAt: "2026-12-11",
+  });
+  vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({
+    headCommit: "current-head", fingerprint: "different-diff", dirtyFiles: [],
+  });
+  renderPipeline();
+  fireEvent.click(await screen.findByText("Step report"));
+  expect(await screen.findByText("Saved worker report")).toBeVisible();
+  expect(await screen.findByText("This report describes an earlier version of the worktree.")).toBeVisible();
+  expect(screen.getByText("Native CLI turn completed · Exit code 0")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /View run evidence.*Failed/ }));
+  expect(screen.getByText("Exit code 1")).toBeVisible();
+});
+
+it.each([
+  ["rate_limit", "Engine rate limit reached"],
+  ["connection", "Temporary engine connection failure"],
+])("shows a blocked run with its %s diagnostic", async (providerFailure, message) => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({
+    ...run, state: "blocked",
+    resultJson: JSON.stringify({ providerFailure, error: "cli_failed::Engine detail at host::port" }),
+  }));
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
+    planId: "plan", planVersion: 1, phase: "blocked", branch: null, headSha: null,
+    checkout: { headCommit: null, fingerprint: "diff", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [],
+  });
+  renderPipeline();
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(await screen.findByText("Execution blocked")).toBeVisible();
+  expect(screen.getByText("Engine detail at host::port")).toBeVisible();
+  expect(screen.queryByText("Needs rework")).not.toBeInTheDocument();
+});
+
+it("rechecks delivery readiness before showing the existing draft PR preview", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
+  const ready = {
+    planId: "plan", planVersion: 1, phase: "ready_for_pr" as const, branch: "nodal/task",
+    headSha: "0123456789abcdef0123456789abcdef01234567",
+    checkout: { headCommit: "0123456", fingerprint: "tested-diff", dirtyFiles: [] },
+    criteria: [], localTestRequired: true, steps: [],
+  };
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue(ready);
+  const openDraft = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" onOpenDraftPr={openDraft} />
+  </QueryClientProvider>);
+  const button = await screen.findByRole("button", { name: "Draft PR" });
+  fireEvent.click(button);
+  await waitFor(() => expect(openDraft).toHaveBeenCalledWith(expect.objectContaining({
+    headSha: ready.headSha,
+  })));
+  openDraft.mockClear();
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({ ...ready, phase: "stale" });
+  fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent(/verified plan, branch or commit changed/);
+  expect(openDraft).not.toHaveBeenCalled();
+});
+
+it("filters project workers without changing the live project counts", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({
+    ...submission({ ...run, state: "running" }),
+    runs: [
+      { ...run, state: "running" },
+      { ...run, id: "review", stepId: "review", engine: "codex", state: "queued" },
+      { ...run, id: "test", stepId: "test", engine: "local_test", writes: false, state: "running" },
+    ],
+  });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProjectPipelineOverview projectPath="/workspace" repoKey="repo" tasks={[]} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByText("Workers and activity"));
+  expect(await screen.findByText(/2 running · 1 queued/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Run status"), { target: { value: "checking" } });
+  expect(screen.getByText("Local tests · Checking")).toBeVisible();
+  expect(screen.queryByText("Claude Code · Running")).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Run status"), { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText("Engine"), { target: { value: "claude_code" } });
+  expect(screen.getByText("Claude Code · Running")).toBeVisible();
+  expect(screen.queryByText("Codex · Queued")).not.toBeInTheDocument();
+  expect(screen.getByText(/2 running · 1 queued/)).toBeVisible();
+});
+
+it("counts native usage once per run across attempts and leaves missing reports unknown", async () => {
+  const measured: PipelineRun = { ...run, startedAtMs: 100, state: "failed",
+    resultJson: JSON.stringify({ usage: { totalTokens: 107 } }) };
+  vi.mocked(getAgentPipeline).mockResolvedValue({
+    ...submission(measured),
+    runs: [
+      measured, measured,
+      { ...measured, id: "retry", attempt: 2, state: "completed", resultJson: null },
+      { ...measured, id: "gemini", engine: "antigravity", stepId: "refinement", resultJson: null },
+    ],
+  });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProjectPipelineOverview projectPath="/workspace" repoKey="repo" tasks={[]} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByText("Workers and activity"));
+  fireEvent.click(await screen.findByText("Reported token usage"));
+  expect(screen.getByText("Claude Code · 107 tokens · Unreported runs 1")).toBeVisible();
+  expect(screen.getByText("Gemini · Tokens unreported")).toBeVisible();
+});
+
+it("opens the worker saved under the selected pipeline run", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({
+    ...run, state: "completed", resultJson: JSON.stringify({ providerSessionId: "provider-run" }),
+  }));
+  const session = {
+    localSessionId: "worker", repositoryId: "repo", providerSessionId: "provider-run", title: "Implementation",
+    engine: "claude_code" as const, source: "nodal" as const, profile: "profile", cwd: "/workspace/task",
+    worktreePath: "/workspace/task", branch: "task", roleId: "builder", taskId: "task", compareRunId: null, updatedAt: 1000,
+  };
+  vi.mocked(openAgentPipelineConversation).mockResolvedValue(session);
+  const onOpen = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <MissionPipeline projectPath="/workspace" repoKey="repo" taskId="task" onOpenConversation={onOpen} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Open worker conversation" }));
+  await waitFor(() => expect(onOpen).toHaveBeenCalledWith(session));
+  expect(openAgentPipelineConversation).toHaveBeenCalledWith("/workspace", "repo", "run");
+});

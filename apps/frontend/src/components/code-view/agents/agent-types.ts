@@ -156,6 +156,7 @@ export interface GitHubExternalRef {
   headSha?: string | null;
   linkedPrNumber?: number | null;
   linkedPrUrl?: string | null;
+  pipelineVerifiedHeadSha?: string | null;
 }
 
 /** Identities of the two captured snapshots and the task checkout at attachment time. */

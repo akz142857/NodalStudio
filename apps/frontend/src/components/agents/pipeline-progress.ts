@@ -1,0 +1,66 @@
+import type { PipelineHandoff, PipelinePlan, PipelineRun } from "../../platform/agent-pipeline";
+
+export const pipelineStages = ["plan", "build", "check", "deliver"] as const;
+export type PipelineStage = typeof pipelineStages[number];
+
+export function currentPipelineRuns(runs: readonly PipelineRun[]) {
+  const attempts = new Map<string, PipelineRun>();
+  for (const run of runs) {
+    const key = `${run.planId}:${run.planVersion}:${run.stepId}`;
+    const previous = attempts.get(key);
+    if (!previous || run.attempt > previous.attempt) attempts.set(key, run);
+  }
+  return [...attempts.values()];
+}
+
+export function pipelineProgress({
+  submission, runs, handoff, planning, planApproval, linkedPr, done, loading, unavailable,
+}: {
+  submission?: PipelinePlan;
+  runs: readonly PipelineRun[];
+  handoff?: PipelineHandoff | null;
+  planning?: boolean;
+  planApproval?: boolean;
+  linkedPr?: boolean;
+  done?: boolean;
+  loading?: boolean;
+  unavailable?: boolean;
+}) {
+  const active = runs.filter(run => run.state === "running" || run.state === "claimed");
+  const approval = runs.find(run => run.state === "awaiting_approval");
+  const interrupted = runs.find(run => run.state === "interrupted" && !run.recoveredAtMs);
+  const problem = runs.find(run => run.state === "failed") ?? runs.find(run => run.state === "blocked")
+    ?? runs.find(run => run.state === "cancelled" || run.state === "interrupted");
+  const work = approval ?? interrupted ?? problem ?? active.find(run => run.writes) ?? active[0]
+    ?? runs.find(run => run.writes && run.state === "queued") ?? runs.find(run => run.state === "queued");
+  const stage: PipelineStage = work?.writes ? "build" : "check";
+  if (done) return { stage: "deliver", status: "finished", tone: "success" } as const;
+  if (planApproval) return { stage: "plan", status: "planApproval", tone: "warning" } as const;
+  if (planning) return { stage: "plan", status: "planning", tone: "active" } as const;
+  if (unavailable) return { stage: "plan", status: "unavailable", tone: "warning" } as const;
+  if (!submission && linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
+  if (!submission) return loading
+    ? { stage: "plan", status: "loading", tone: "neutral" } as const
+    : { stage: "plan", status: "new", tone: "neutral" } as const;
+  if (approval) return { stage: approval.writes ? "plan" : stage, status: "approval", tone: "warning" } as const;
+  if (interrupted) return { stage, status: "interrupted", tone: "warning" } as const;
+  if (problem) {
+    if (problem.state === "failed") return { stage, status: "rework", tone: "danger" } as const;
+    if (problem.state === "cancelled") return { stage, status: "cancelled", tone: "neutral" } as const;
+    if (problem.state === "interrupted") return { stage, status: "recovered", tone: "warning" } as const;
+    return { stage, status: "blocked", tone: "danger" } as const;
+  }
+  if (active.length) return { stage, status: stage === "build" ? "building" : "checking", tone: "active" } as const;
+  if (submission.paused && runs.some(run => run.state === "queued")) {
+    return { stage, status: "paused", tone: "warning" } as const;
+  }
+  if (work) return { stage, status: "queued", tone: "neutral" } as const;
+  if (handoff?.phase === "stale") return { stage: "check", status: "stale", tone: "warning" } as const;
+  if (linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
+  if (handoff?.phase === "ready_for_pr") return { stage: "deliver", status: "draft", tone: "success" } as const;
+  if (handoff?.phase === "verified") return { stage: "deliver", status: "verified", tone: "success" } as const;
+  if (runs.length && runs.every(run => run.state === "completed")) {
+    return { stage: "deliver", status: "results", tone: "neutral" } as const;
+  }
+  return { stage: "plan", status: "queued", tone: "neutral" } as const;
+}

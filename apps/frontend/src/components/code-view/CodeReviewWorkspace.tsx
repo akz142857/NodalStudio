@@ -126,6 +126,7 @@ import {
   saveAgentTask,
 } from "./agents/agent-storage";
 import type { AgentTaskRecord, GitHubExternalRef } from "./agents/agent-types";
+import type { PipelineDraftPrProof } from "../../platform/agent-pipeline";
 import { CodeAgentDispatchModal } from "./github/CodeAgentDispatchModal";
 import { CodeDraftPrModal } from "./github/CodeDraftPrModal";
 import { CodeReviewSummaryModal } from "./github/CodeReviewSummaryModal";
@@ -296,11 +297,13 @@ interface CodeGitHubTasksProps {
     sessionLabel?: string;
     worktreePath?: string | null;
     autoStart?: boolean;
+    background?: boolean;
   }) => void;
   externalModalRequest?: {
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
     worktree?: { repoKey: string; path: string; view: "local" | "branch" };
     task?: AgentTaskRecord;
+    pipelineProof?: PipelineDraftPrProof;
     nonce: number;
   } | null;
   onConsumeExternalModalRequest?: () => void;
@@ -3532,6 +3535,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     defaultHeadBranch?: string;
     task?: AgentTaskRecord | null;
     detail?: GitHubTaskDetail | null;
+    pipelineProof?: PipelineDraftPrProof;
   } | null>(null);
   const [reviewSummaryModalState, setReviewSummaryModalState] = useState<{
     detail: GitHubTaskDetail;
@@ -3920,7 +3924,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     });
   }, [findMatchingTaskForDetail, gitRemotes, primaryBranchName, repoBinding?.accountId, repoBinding?.remoteName, resolveAccountLogin, resolveTaskHeadBranch, selectedGitHubTask?.binding?.accountId, selectedGitHubTask?.binding?.remoteName]);
 
-  const openDraftPrForTask = useCallback((task: AgentTaskRecord) => {
+  const openDraftPrForTask = useCallback((task: AgentTaskRecord, pipelineProof?: PipelineDraftPrProof) => {
     const ext = task.externalRef;
     const fallbackRemote = gitRemotes.find((r) => r.name === "origin") ?? gitRemotes[0];
     const host = ext?.host ?? repoBinding?.host ?? fallbackRemote?.host;
@@ -3937,9 +3941,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       accountId,
       accountLogin: resolveAccountLogin(accountId, host),
       defaultBaseBranch: primaryBranchName,
-      defaultHeadBranch: resolveTaskHeadBranch(task, null),
+      defaultHeadBranch: pipelineProof?.branch ?? resolveTaskHeadBranch(task, null),
       task,
       detail: null,
+      pipelineProof,
     });
   }, [gitRemotes, primaryBranchName, repoBinding?.accountId, repoBinding?.host, repoBinding?.owner, repoBinding?.remoteName, repoBinding?.repo, resolveAccountLogin, resolveTaskHeadBranch]);
 
@@ -4307,6 +4312,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     task?: AgentTaskRecord | null;
     worktreePath?: string | null;
     autoStart?: boolean;
+    background?: boolean;
   }) => {
     const { prompt, mode, detail, autoStart = false } = payload;
     const localTask = payload.task ?? findLocalTaskForRef(detail.item);
@@ -4343,6 +4349,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         sessionLabel,
         worktreePath: resolvedWorktreePath,
         autoStart,
+        ...(payload.background ? { background: true } : {}),
       });
     } else {
       onSendToAgent?.(prompt, noticeText);
@@ -4427,7 +4434,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const processExternalModalRequest = useEffectEvent((request: NonNullable<CodeGitHubTasksProps["externalModalRequest"]>) => {
     if (lastExternalModalNonceRef.current === request.nonce) return;
     lastExternalModalNonceRef.current = request.nonce;
-    const { kind, task, worktree } = request;
+    const { kind, task, worktree, pipelineProof } = request;
     const ext = task?.externalRef;
     if (kind === "changes") {
       if (canCompare) setView("changes");
@@ -4475,7 +4482,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       };
       setSelectedGitHubTask({ item: synthesized, binding: repoBinding });
     } else if (kind === "draftPr" && task) {
-      openDraftPrForTask(task);
+      openDraftPrForTask(task, pipelineProof);
     } else if (kind === "reviewSummary" && task) {
       void openReviewSummaryForTask(task);
     } else if (kind === "cleanWorktree" && task) {
@@ -5382,6 +5389,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         defaultBaseBranch={startWorkDetail.item.baseRef ?? primaryBranchName}
         existingLocalTask={findLocalTaskForRef(startWorkDetail.item)}
         canLaunchAgent={Boolean(onSendGitHubTaskToAgent || onSendToAgent)}
+        canQueue={Boolean(onSendGitHubTaskToAgent && gitNetworkCliAvailable && !offlineMode)}
         onStarted={(task, worktreePath, warning, launchAgent) => {
           const startedDetail = startWorkDetail;
           setStartWorkDetail(null);
@@ -5407,6 +5415,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               task,
               worktreePath,
               autoStart: true,
+              background: launchAgent === "queue",
             });
           }
         }}
@@ -5450,6 +5459,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         defaultHeadBranch={draftPrModalState.defaultHeadBranch}
         task={draftPrModalState.task}
         detail={draftPrModalState.detail}
+        pipelineProof={draftPrModalState.pipelineProof}
         gitNetworkCliAvailable={gitNetworkCliAvailable}
         onOpenExternalUrl={onOpenExternalUrl}
         onPublished={(_result, updatedTask) => {
