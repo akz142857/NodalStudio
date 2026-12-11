@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ai-context"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "schema-diff",
  "schema-model",
@@ -1428,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "extension-model"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "chrono",
  "schema-diff",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "git-workspace"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -3021,14 +3021,14 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "macos-fs"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "macos-window"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "block2",
  "objc2",
@@ -3211,7 +3211,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mysql-adapter"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "schema-model",
  "sqlx",
@@ -3276,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "nodalstudio-cloud-api"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "axum",
  "chrono",
@@ -3296,7 +3296,7 @@ dependencies = [
 
 [[package]]
 name = "nodalstudio-desktop"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "ai-context",
  "axum",
@@ -3935,7 +3935,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-adapter"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "schema-model",
  "sqlx",
@@ -4071,7 +4071,7 @@ checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
 
 [[package]]
 name = "query-engine"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "chrono",
  "futures-util",
@@ -4674,7 +4674,7 @@ dependencies = [
 
 [[package]]
 name = "schema-diff"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "chrono",
  "schema-model",
@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "schema-model"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "chrono",
  "hex",
@@ -4810,7 +4810,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-model"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "chrono",
  "schema-model",
@@ -5040,7 +5040,7 @@ dependencies = [
 
 [[package]]
 name = "settings-model"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -5158,7 +5158,7 @@ dependencies = [
 
 [[package]]
 name = "snapshot-store"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "chrono",
  "extension-model",
@@ -5255,7 +5255,7 @@ dependencies = [
 
 [[package]]
 name = "sqlite-adapter"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "futures-util",
  "schema-model",
@@ -5501,7 +5501,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storekit-bridge"
-version = "1.8.8"
+version = "1.8.9"
 
 [[package]]
 name = "string_cache"
@@ -5595,7 +5595,7 @@ dependencies = [
 
 [[package]]
 name = "sync-engine"
-version = "1.8.8"
+version = "1.8.9"
 dependencies = [
  "chrono",
  "serde",
