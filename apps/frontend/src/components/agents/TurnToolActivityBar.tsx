@@ -1,5 +1,5 @@
 import { stripTerminalControlChars, type AgentToolActivity } from "@nodalstudio/agent-renderer";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useI18n, type Translate } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 
@@ -84,13 +84,14 @@ function presentActivity(activity: AgentToolActivity, t: Translate) {
   };
 }
 
-export function TurnToolActivityBar({ toolsUsed, running, activities = [], evidence = false, quiet = false, duration }: {
+export function TurnToolActivityBar({ toolsUsed, running, activities = [], evidence = false, quiet = false, duration, progress }: {
   toolsUsed: readonly string[];
   running: boolean;
   activities?: readonly AgentToolActivity[];
   evidence?: boolean;
   quiet?: boolean;
   duration?: string | null;
+  progress?: ReactNode;
 }) {
   const { t, formatNumber } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -102,15 +103,17 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [], evide
     })),
   ];
   const first = rows[0];
-  if (!first) return null;
+  if (!first && !progress) return null;
 
   const active = running && rows.some((activity) => activity.phase === "running");
   const count = rows.length;
   const failed = rows.filter((activity) => activity.phase === "failed").length;
   const single = count === 1 ? presentActivity(first, t) : undefined;
-  const title = evidence && !running ? t("agentsWorkspace.evidence.activities", { count: formatNumber(count) })
+  const progressLabel = t("agentsWorkspace.evidence.progressNotes");
+  const toolTitle = evidence && !running ? t("agentsWorkspace.evidence.activities", { count: formatNumber(count) })
     : single?.title ?? t("agentsWorkspace.activity.summary", { count: formatNumber(count) });
-  const phase = first.phase === "running" && !running ? "unknown" : first.phase;
+  const title = first ? (progress ? t("agentsWorkspace.activity.turn") : toolTitle) : progressLabel;
+  const phase = first?.phase === "running" && !running ? "unknown" : first?.phase ?? "unknown";
   const summaryPhase = quiet && !active ? "unknown" : single ? phase : active ? "running" : failed > 0 ? "failed" : "unknown";
   const status = summaryPhase === "unknown" ? undefined
     : !single && summaryPhase === "failed" ? t("agentsWorkspace.activity.failedCount", { count: formatNumber(failed) })
@@ -130,7 +133,7 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [], evide
         aria-label={status ? `${title} ${status}` : title}
         onClick={() => setExpanded((open) => !open)}
       >
-        <ActionIcon name={single?.icon ?? "list"} />
+        <ActionIcon name={progress ? "list" : single?.icon ?? "list"} />
         <span>{title}</span>
         {evidence && current && !single && <span className="agents-tool-activity-status">
           {t(`agentsWorkspace.evidence.group.${current.item.group}`)} · {current.item.title}
@@ -144,7 +147,11 @@ export function TurnToolActivityBar({ toolsUsed, running, activities = [], evide
       {evidence && !quiet && failure && !expanded && <span className="agents-evidence-failure">
         {t("agentsWorkspace.evidence.failedAction", { action: presentActivity(failure, t).title })}
       </span>}
-      {expanded && (
+      {expanded && progress && <div className="agents-tool-progress">
+        {first && <div className="agents-evidence-group">{progressLabel}</div>}
+        {progress}
+      </div>}
+      {expanded && first && (
         <ul className="agents-tool-activity-list">
           {entries.map(({ activity, item }, index) => {
             const itemPhase = activity.phase === "running" && !running ? "unknown" : activity.phase;

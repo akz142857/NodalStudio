@@ -1,11 +1,15 @@
-import { Fragment } from "react";
-import type { AgentTurnRendererProps } from "@nodalstudio/agent-renderer";
 import { useI18n } from "../../../i18n";
+import { ActionIcon } from "../../ActionIcon";
+import type { CodexNativeMessage } from "../../code-view/agents/agent-types";
+import { AgentProgressMessages } from "../AgentProgressMessages";
 import { AgentUserPromptContent } from "../AgentUserPromptContent";
-import { splitNodalPrompt, type NativeConversationTurn } from "../conversation-timeline";
-import { AgentTurnRenderer, buildTurnMessageBlocks } from "../renderer";
+import { TurnToolActivityBar } from "../TurnToolActivityBar";
+import { codexAnswerItems, splitNodalPrompt, type NativeConversationTurn } from "../conversation-timeline";
+import { AgentTurnRenderer, type AgentTurnRendererProps } from "../renderer";
 
 type HistoryMessageProps = Pick<AgentTurnRendererProps, "onCopy" | "onOpenFilePath" | "knownTables" | "onLocateTable" | "worktreePath">;
+type HistoryGroup = { id: string; role: "user"; text: string }
+  | { id: string; role: "assistant"; messages: CodexNativeMessage[] };
 
 export function NativeHistoryTurn({ turn, engineLabel, ...messageProps }: HistoryMessageProps & {
   turn: NativeConversationTurn;
@@ -13,38 +17,57 @@ export function NativeHistoryTurn({ turn, engineLabel, ...messageProps }: Histor
 }) {
   const { t } = useI18n();
   const activities = turn.codex?.toolActivities ?? [];
-  const firstAnswer = turn.items.findIndex((item) => {
-    const phase = turn.codex?.phases[item.id];
-    return item.role === "assistant" && (phase === "partial_answer" || phase === "final_answer");
-  });
-  const lastReply = turn.items.reduce((last, item, index) => item.role === "assistant" ? index : last, -1);
-  const tracePosition = firstAnswer >= 0 ? firstAnswer : lastReply >= 0 ? lastReply : turn.items.length;
-  const trace = activities.length > 0 && <AgentTurnRenderer
-    blocks={buildTurnMessageBlocks({ toolActivities: activities }, null)}
-    {...messageProps}
-  />;
-  if (!turn.items.length && !trace) return null;
-  return <div className="agents-native-turn">
-    {turn.items.map((item, index) => {
-      const user = item.role === "user";
-      const { prompt, context } = user ? splitNodalPrompt(item.text) : { prompt: item.text, context: undefined };
-      return <Fragment key={item.id}>
-        {index === tracePosition && trace}
-        <article className="agents-native-message" data-role={item.role}>
-          <strong>{user ? t("agentsWorkspace.sessions.user") : engineLabel}</strong>
-          {user ? <AgentUserPromptContent prompt={prompt} {...messageProps} /> : <AgentTurnRenderer
-            blocks={buildTurnMessageBlocks({ responseText: item.text }, null)}
-            markdownClassName="agents-chat-markdown"
-            {...messageProps}
-          />}
+  const groups: HistoryGroup[] = [];
+  let activityIndex = -1;
+  for (const item of turn.items) {
+    if (item.role === "user") {
+      groups.push({ id: item.id, role: "user", text: item.text });
+      continue;
+    }
+    if (!item.text.trim()) continue;
+    const message = { id: item.id, phase: turn.codex?.phases[item.id], text: item.text };
+    const previous = groups.at(-1);
+    if (previous?.role === "assistant") previous.messages.push(message);
+    else groups.push({ id: item.id, role: "assistant", messages: [message] });
+    activityIndex = groups.length - 1;
+  }
+  if (activityIndex < 0 && activities.length > 0) {
+    activityIndex = groups.length;
+    groups.push({ id: `tools:${turn.id}`, role: "assistant", messages: [] });
+  }
+  if (!groups.length) return null;
+
+  return <div className="agents-chat-turn">
+    {groups.map((group, index) => {
+      if (group.role === "user") {
+        const { prompt, context } = splitNodalPrompt(group.text);
+        return <article key={group.id} className="agents-chat-bubble-user" data-role="user" aria-label={t("agentsWorkspace.sessions.user")}>
+          <AgentUserPromptContent prompt={prompt} {...messageProps} />
           {context && <details className="agents-turn-context">
             <summary>{t("agentsWorkspace.evidence.runtimeContext")}</summary>
             <pre>{context}</pre>
           </details>}
-        </article>
-      </Fragment>;
+        </article>;
+      }
+      const answers = turn.codex ? codexAnswerItems(group.messages) : group.messages;
+      const progress = group.messages.filter((message) => !answers.includes(message));
+      const replyText = answers.map(({ text }) => text).join("\n\n");
+      return <article key={group.id} className="agents-chat-bubble-assistant" data-role="assistant"
+        aria-label={engineLabel || t("agentsWorkspace.sessions.assistant")}>
+        <TurnToolActivityBar toolsUsed={[]} activities={index === activityIndex ? activities : undefined} running={false}
+          progress={progress.length > 0 ? <AgentProgressMessages messages={progress} {...messageProps} /> : null} />
+        {answers.length > 0 && <AgentTurnRenderer
+          blocks={answers.map(({ id, text }) => ({ id, text, type: "markdown", streaming: false }))}
+          markdownClassName="agents-chat-markdown"
+          {...messageProps}
+        />}
+        {replyText && <div className="agents-chat-reply-actions">
+          <button type="button" className="agents-chat-reply-action" onClick={() => messageProps.onCopy(replyText)}>
+            <ActionIcon name="copy" />
+            <span>{t("agentsWorkspace.sessions.copyReply")}</span>
+          </button>
+        </div>}
+      </article>;
     })}
-    {tracePosition === turn.items.length && trace}
-    {!trace && <small className="agents-native-evidence-note">{t("agentsWorkspace.evidence.unavailable")}</small>}
   </div>;
 }

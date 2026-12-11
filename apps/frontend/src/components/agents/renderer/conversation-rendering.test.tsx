@@ -93,7 +93,7 @@ function expectRichMarkdown(container: HTMLElement) {
 
 function expectCommandOutput(container: HTMLElement) {
   const view = within(container);
-  fireEvent.click(view.getByRole("button", { name: /Run command/ }));
+  fireEvent.click(view.getByRole("button", { name: /Run command|Turn activity/ }));
   fireEvent.click(view.getByText("Tool output"));
   expect(view.getByText("Exit code 7")).toBeVisible();
   const output = container.querySelector(".agents-tool-output pre");
@@ -106,6 +106,8 @@ afterEach(cleanup);
 describe("Codex conversation rendering parity", () => {
   it("renders streamed Markdown and command output through the live turn", () => {
     const live = renderLiveTurn();
+    expect(live.getByRole("article", { name: "You" })).toHaveClass("agents-chat-bubble-user");
+    expect(live.getByRole("article", { name: "Lead" })).toHaveClass("agents-chat-bubble-assistant");
     live.message("progress", "正在 **检查**。", "commentary");
     expect(live.container.querySelector(".agents-native-progress strong")).toHaveTextContent("检查");
     live.message("answer", markdown, "final_answer");
@@ -130,6 +132,52 @@ describe("Codex conversation rendering parity", () => {
     expectRichMarkdown(container);
     expectCommandOutput(container);
     expect(within(container).queryByRole("button", { name: /Send to Terminal|Open in Query/ })).toBeNull();
+  });
+
+  it("groups native progress and tool output above the reply and copies the reply by itself", () => {
+    const onCopy = vi.fn();
+    const view = render(<NativeHistoryTurn engineLabel="Codex" onCopy={onCopy} turn={{
+      id: "native-turn",
+      items: [
+        { id: "user", role: "user", text: "Check the layout" },
+        { id: "progress", role: "assistant", text: "Checking the **layout**." },
+        { id: "browser", role: "assistant", text: '::browser-complete{title="Verified both conversation views"}' },
+        { id: "answer", role: "assistant", text: "## Layout verified" },
+      ],
+      codex: { phases: { progress: "commentary", browser: "commentary", answer: "final_answer" }, toolActivities: [activity] },
+    }} />);
+    const user = view.getByRole("article", { name: "You" });
+    const assistant = view.getByRole("article", { name: "Codex" });
+    expect(user).toHaveClass("agents-chat-bubble-user");
+    expect(assistant).toHaveClass("agents-chat-bubble-assistant");
+    expect(view.getAllByRole("article")).toEqual([user, assistant]);
+    const reply = within(assistant);
+    const activityToggle = reply.getByRole("button", { name: /Turn activity/ });
+    expect(activityToggle).toHaveAttribute("aria-expanded", "false");
+    expect(reply.getByRole("heading", { name: "Layout verified" })).toBeVisible();
+    expect(reply.queryByText(/Checking the/)).not.toBeInTheDocument();
+    fireEvent.click(activityToggle);
+    expect(reply.getByText("Browser · Verified both conversation views")).toBeVisible();
+    expect(reply.getByText("layout", { selector: "strong" })).toBeVisible();
+    expect(reply.queryByText(/::browser-complete/u)).not.toBeInTheDocument();
+    fireEvent.click(reply.getByRole("button", { name: "Copy reply" }));
+    expect(onCopy).toHaveBeenCalledWith("## Layout verified");
+  });
+
+  it("keeps history messages ordered across a user follow-up within the native turn", () => {
+    const view = render(<NativeHistoryTurn engineLabel="Codex" onCopy={vi.fn()} turn={{
+      id: "steered-turn",
+      items: [
+        { id: "user", role: "user", text: "Check the build" },
+        { id: "first", role: "assistant", text: "Build succeeded" },
+        { id: "follow-up", role: "user", text: "Check the installer as well" },
+        { id: "second", role: "assistant", text: "Installer verified" },
+      ],
+      codex: { phases: { first: "partial_answer", second: "final_answer" } },
+    }} />);
+    expect(view.getAllByRole("article").map((article) => article.dataset.role)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(view.getAllByRole("article", { name: "Codex" })[0]).toHaveTextContent("Build succeeded");
+    expect(view.getAllByRole("article", { name: "Codex" })[1]).toHaveTextContent("Installer verified");
   });
 
   it("keeps incomplete fences inside their own native message when another item starts", () => {
