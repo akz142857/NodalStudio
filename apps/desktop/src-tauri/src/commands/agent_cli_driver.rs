@@ -1679,10 +1679,7 @@ fn build_lead_orchestrator_prompt(cfg: &OrchestratorTurnConfig, user_prompt: &st
 const GRACEFUL_INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 #[cfg(not(feature = "mac-app-store"))]
-async fn interrupt_then_kill_child(
-    child: &mut tokio::process::Child,
-    grace: std::time::Duration,
-) {
+async fn interrupt_then_kill_child(child: &mut tokio::process::Child, grace: std::time::Duration) {
     #[cfg(unix)]
     if let Some(pid) = child
         .id()

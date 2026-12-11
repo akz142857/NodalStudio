@@ -715,7 +715,10 @@ mod tests {
         ] {
             let encoded = serde_json::to_string(&icon).expect("serialize tag icon");
             assert_eq!(encoded, wire);
-            assert_eq!(serde_json::from_str::<OpsTagIcon>(&encoded).expect("deserialize tag icon"), icon);
+            assert_eq!(
+                serde_json::from_str::<OpsTagIcon>(&encoded).expect("deserialize tag icon"),
+                icon
+            );
         }
 
         let mut dup = host;
