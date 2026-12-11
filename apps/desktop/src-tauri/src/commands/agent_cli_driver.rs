@@ -1676,6 +1676,30 @@ fn build_lead_orchestrator_prompt(cfg: &OrchestratorTurnConfig, user_prompt: &st
 }
 
 #[cfg(not(feature = "mac-app-store"))]
+const GRACEFUL_INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn interrupt_then_kill_child(
+    child: &mut tokio::process::Child,
+    grace: std::time::Duration,
+) {
+    #[cfg(unix)]
+    if let Some(pid) = child
+        .id()
+        .and_then(|value| i32::try_from(value).ok())
+        .and_then(rustix::process::Pid::from_raw)
+        && rustix::process::kill_process(pid, rustix::process::Signal::INT).is_ok()
+        && tokio::time::timeout(grace, child.wait()).await.is_ok()
+    {
+        return;
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+#[cfg(not(feature = "mac-app-store"))]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn execute_cli_turn_internal(
     app: AppHandle,
@@ -1869,8 +1893,7 @@ pub(crate) async fn execute_cli_turn_internal(
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                interrupt_then_kill_child(&mut child, GRACEFUL_INTERRUPT_TIMEOUT).await;
                 let _ = app.emit(
                     CLI_TURN_EVENT_NAME,
                     AgentCliEventPayload {
@@ -3803,5 +3826,32 @@ mod tests {
         let uri =
             read_preview_image_data_uri_in_root(dir.path(), &png_path.to_string_lossy()).unwrap();
         assert!(uri.starts_with("data:image/png;base64,"));
+    }
+
+    #[cfg(all(unix, not(feature = "mac-app-store")))]
+    #[tokio::test]
+    async fn interrupt_then_kill_sends_sigint_and_falls_back_to_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("flushed");
+        let mut graceful = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'echo ok > \"$1\"; exit 0' INT; while :; do sleep 0.05; done",
+                "sh",
+            ])
+            .arg(&marker)
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        interrupt_then_kill_child(&mut graceful, std::time::Duration::from_secs(2)).await;
+        assert!(marker.is_file());
+
+        let mut stubborn = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' INT; while :; do sleep 0.05; done"])
+            .spawn()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        interrupt_then_kill_child(&mut stubborn, std::time::Duration::from_millis(120)).await;
+        assert!(stubborn.try_wait().unwrap().is_some());
     }
 }

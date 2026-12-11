@@ -7,11 +7,13 @@ import { isKeyboardComposing } from "../keyboard-composition";
 import { composerMentionReferences, mapComposerMentions, removeComposerToken } from "./composer-references";
 import type { createAgentMessageQueue, MessageQueue, QueuedMessage } from "./state/agent-message-queue";
 
-export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusComposer }: {
+export function AgentMessageQueue({ queueKey, queue, store, canResume, liveRunning, onSendNow, onFocusComposer }: {
   queueKey: string;
   queue?: MessageQueue;
   store: ReturnType<typeof createAgentMessageQueue>;
   canResume: boolean;
+  liveRunning?: boolean;
+  onSendNow?: (id: string) => void;
   onFocusComposer: () => void;
 }) {
   const { t } = useI18n();
@@ -169,17 +171,28 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
                       {sending && <span role="status">{` · ${t("agentsWorkspace.queue.sending")}`}</span>}
                     </span>
                   </div>
-                  <Button size="small" variant="ghost" className="agents-message-queue-more"
-                    ref={(element) => {
-                      if (element) actions.current.set(message.id, element);
-                      else actions.current.delete(message.id);
-                    }}
-                    disabled={sending}
-                    aria-label={t("agentsWorkspace.queue.actions", { message: brief.slice(0, 65) })}
-                    aria-haspopup="menu" aria-expanded={menuMessage?.id === message.id}
-                    onClick={(event) => setMenu({ id: message.id, anchor: event.currentTarget })}>
-                    <ActionIcon name="more" />
-                  </Button>
+                  <div className="agents-message-queue-row-actions">
+                    {onSendNow && (
+                      <Button size="small" variant="ghost" className="agents-message-queue-send-now"
+                        disabled={sending || Boolean(editingId) || !canResume}
+                        title={t(liveRunning ? "agentsWorkspace.queue.interruptAndSend" : "agentsWorkspace.queue.sendNow")}
+                        aria-label={t(liveRunning ? "agentsWorkspace.queue.interruptAndSendFor" : "agentsWorkspace.queue.sendNowFor", { message: brief.slice(0, 65) })}
+                        onClick={() => onSendNow(message.id)}>
+                        <ActionIcon name={liveRunning ? "bolt" : "play"} />
+                      </Button>
+                    )}
+                    <Button size="small" variant="ghost" className="agents-message-queue-more"
+                      ref={(element) => {
+                        if (element) actions.current.set(message.id, element);
+                        else actions.current.delete(message.id);
+                      }}
+                      disabled={sending}
+                      aria-label={t("agentsWorkspace.queue.actions", { message: brief.slice(0, 65) })}
+                      aria-haspopup="menu" aria-expanded={menuMessage?.id === message.id}
+                      onClick={(event) => setMenu({ id: message.id, anchor: event.currentTarget })}>
+                      <ActionIcon name="more" />
+                    </Button>
+                  </div>
                 </>
               )}
             </li>
@@ -192,6 +205,12 @@ export function AgentMessageQueue({ queueKey, queue, store, canResume, onFocusCo
           onClose={(restoreFocus) => { setMenu(undefined); if (restoreFocus) menu.anchor.focus(); }}
           actions={[
             { label: t("agentsWorkspace.queue.edit"), leading: <ActionIcon name="edit" />, disabled: Boolean(editingId), run: () => store.getState().edit(queueKey, menu.id) },
+            ...(onSendNow ? [{
+              label: t(liveRunning ? "agentsWorkspace.queue.interruptAndSend" : "agentsWorkspace.queue.sendNow"),
+              leading: <ActionIcon name={liveRunning ? "bolt" : "play"} />,
+              disabled: Boolean(editingId) || !canResume,
+              run: () => onSendNow(menu.id),
+            }] : []),
             { label: t("agentsWorkspace.queue.remove"), leading: <ActionIcon name="trash" />, danger: true, run: () => store.getState().remove(queueKey, menu.id) },
           ]} />
       )}

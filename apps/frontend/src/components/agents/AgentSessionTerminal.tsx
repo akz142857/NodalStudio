@@ -728,7 +728,7 @@ export function AgentSessionTerminal({
       },
       ...(paneMenu?.lineText ? [{
         label: t("terminal.paneMenu.copyLine"),
-        leading: <ActionIcon name="copy" />,
+        leading: <ActionIcon name="textLine" />,
         run: () => copyText(paneMenu.lineText),
       }] : []),
       ...(menuPath ? [{ label: t("terminal.paneMenu.copyPath"), run: () => copyText(menuPath.path) }] : []),

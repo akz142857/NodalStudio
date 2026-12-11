@@ -259,14 +259,11 @@ pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
         };
         let all_hosts = catalog.hosts.clone();
         for host in &catalog.hosts {
-            if host.auto_connect_tunnels
-                && host.tunnels.iter().any(|rule| rule.enabled)
-                && let Err(error) = state
+            if host.auto_connect_tunnels && host.tunnels.iter().any(|rule| rule.enabled) {
+                let _ = state
                     .tunnels
-                    .connect(app_handle.clone(), host, &all_hosts)
-                    .await
-            {
-                state.tunnels.record_error(&app_handle, host.id, error);
+                    .connect(app_handle.clone(), host, &all_hosts, None)
+                    .await;
             }
         }
     });
@@ -321,7 +318,7 @@ pub(crate) async fn ops_save_host(
 ) -> Result<SshHostProfile, String> {
     let lock = Arc::clone(&state.catalog_lock);
     let app_clone = app.clone();
-    let (saved, all_hosts) = tauri::async_runtime::spawn_blocking(move || {
+    let (saved, all_hosts, restart) = tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock
             .lock()
             .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
@@ -331,11 +328,20 @@ pub(crate) async fn ops_save_host(
         #[cfg(feature = "sandboxed-ops-ssh")]
         tunnel::validate_sandbox_host(&profile)?;
 
-        let endpoint_changed = catalog
+        let existing = catalog
             .hosts
             .iter()
-            .find(|existing| existing.id == profile.id)
-            .is_some_and(|existing| !can_reuse_saved_secret(existing, &profile));
+            .find(|existing| existing.id == profile.id);
+        let endpoint_changed =
+            existing.is_some_and(|existing| !can_reuse_saved_secret(existing, &profile));
+        let restart = existing.is_some_and(|existing| {
+            endpoint_changed
+                || existing.tunnels != profile.tunnels
+                || existing.known_hosts_path != profile.known_hosts_path
+                || existing.auto_reconnect != profile.auto_reconnect
+                || input.clear_secret
+                || input.secret.as_ref().is_some_and(|value| !value.is_empty())
+        });
 
         // Never persist credential presence in JSON; compute dynamically on read.
         profile.has_saved_secret = false;
@@ -353,19 +359,13 @@ pub(crate) async fn ops_save_host(
 
         catalog.save(&path)?;
         hydrate_credential_state(&mut saved);
-        Ok::<_, String>((saved, catalog.hosts))
+        Ok::<_, String>((saved, catalog.hosts, restart))
     })
     .await
     .map_err(|error| format!("Could not save SSH host: {error}"))??;
 
-    if state.tunnels.is_active(saved.id) {
-        if saved.tunnels.iter().any(|rule| rule.enabled) {
-            if let Err(error) = state.tunnels.connect(app.clone(), &saved, &all_hosts).await {
-                state.tunnels.record_error(&app, saved.id, error);
-            }
-        } else {
-            state.tunnels.disconnect(&app, saved.id);
-        }
+    if restart {
+        state.tunnels.reconfigure(&app, &saved, &all_hosts).await;
     }
 
     Ok(saved)
@@ -531,10 +531,14 @@ pub(crate) async fn ops_connect_tunnel(
     app: AppHandle,
     state: State<'_, OpsState>,
     host_id: Uuid,
+    rule_ids: Option<Vec<Uuid>>,
 ) -> Result<HostTunnelRuntime, String> {
     ensure_online(&app).await?;
     let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
-    state.tunnels.connect(app, &host, &all_hosts).await
+    state
+        .tunnels
+        .connect(app, &host, &all_hosts, rule_ids.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -634,7 +638,7 @@ mod tests {
     use super::ssh_config::parse_ssh_config_text;
     use super::tunnel::{
         build_copyable_ssh_command, build_test_args, build_tunnel_args, preflight_local_ports,
-        validate_test_input,
+        select_tunnel_rules, validate_test_input,
     };
     use std::net::TcpListener;
     use uuid::Uuid;
@@ -702,6 +706,18 @@ mod tests {
         assert_eq!(reloaded.hosts[0].name, "Dragonfly");
         assert_eq!(reloaded.hosts[0].tunnels.len(), 2);
 
+        for (icon, wire) in [
+            (OpsTagIcon::Home, "\"home\""),
+            (OpsTagIcon::Work, "\"work\""),
+            (OpsTagIcon::Office, "\"office\""),
+            (OpsTagIcon::Laptop, "\"laptop\""),
+            (OpsTagIcon::Cpu, "\"cpu\""),
+        ] {
+            let encoded = serde_json::to_string(&icon).expect("serialize tag icon");
+            assert_eq!(encoded, wire);
+            assert_eq!(serde_json::from_str::<OpsTagIcon>(&encoded).expect("deserialize tag icon"), icon);
+        }
+
         let mut dup = host;
         dup.tunnels.push(PortForwardRule {
             id: Uuid::new_v4(),
@@ -752,8 +768,8 @@ Host prod-api
     #[test]
     fn tunnel_args_and_copyable_command_format_cleanly() {
         let host = sample_host();
-        let (args, rule_ids) = build_tunnel_args(&host, std::slice::from_ref(&host)).expect("args");
-        assert_eq!(rule_ids.len(), 2);
+        let args =
+            build_tunnel_args(&host, std::slice::from_ref(&host), &host.tunnels).expect("args");
         assert!(args.contains(&"-N".to_owned()));
         assert!(args.contains(&"-L".to_owned()));
         assert!(args.contains(&"127.0.0.1:6002:127.0.0.1:6002".to_owned()));
@@ -773,6 +789,28 @@ Host prod-api
             assert!(cmd.contains("StrictHostKeyChecking=yes"));
             assert!(cmd.contains("IdentityAgent=none"));
         }
+    }
+
+    #[test]
+    fn manual_tunnel_launch_uses_only_requested_rules_without_changing_saved_flags() {
+        let mut host = sample_host();
+        host.tunnels[0].enabled = false;
+        let local = host.tunnels[0].id;
+        let dynamic = host.tunnels[1].id;
+
+        let configured = select_tunnel_rules(&host, None).expect("configured rules");
+        assert_eq!(
+            configured.iter().map(|rule| rule.id).collect::<Vec<_>>(),
+            [dynamic]
+        );
+
+        let selected = select_tunnel_rules(&host, Some(&[local])).expect("manual rule");
+        let args = build_tunnel_args(&host, std::slice::from_ref(&host), &selected).expect("args");
+        assert!(args.iter().any(|arg| arg == "-L"));
+        assert!(!args.iter().any(|arg| arg == "-D"));
+        assert!(!host.tunnels[0].enabled);
+        assert!(select_tunnel_rules(&host, Some(&[local, Uuid::new_v4()])).is_err());
+        assert!(select_tunnel_rules(&host, Some(&[])).is_err());
     }
 
     #[test]

@@ -107,13 +107,21 @@ export function registerTerminalProgramClipboard(
   api: TerminalPlatform,
   allowed: () => boolean,
   onResult: (ok: boolean) => void,
+  onBlocked?: (text: string) => void,
 ) {
   return term.parser.registerOscHandler(52, (payload) => {
+    const canWrite = allowed();
+    if (!canWrite && !onBlocked) return true;
     const element = term.element;
     const focused = element?.ownerDocument.activeElement;
-    if (!allowed() || !focused || !element?.ownerDocument.hasFocus() || !element.contains(focused)) return true;
+    if (!focused || !element?.ownerDocument.hasFocus() || !element.contains(focused)) return true;
     const parsed = parseOsc52(payload);
-    if (parsed) void writeTerminalClipboard(parsed.text, api).then((ok) => {
+    if (!parsed) return true;
+    if (!canWrite) {
+      onBlocked?.(parsed.text);
+      return true;
+    }
+    void writeTerminalClipboard(parsed.text, api).then((ok) => {
       if (allowed()) onResult(ok);
     });
     return true;

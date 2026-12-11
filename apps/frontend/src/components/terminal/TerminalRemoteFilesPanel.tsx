@@ -10,13 +10,14 @@ import type { RemoteTransferStore } from "./terminal-remote-transfer-store";
 const PANEL = { key: "nodalstudio:terminal:remote-files-width", initial: 680, min: 350, max: 1200, ratio: 0.78 };
 const TerminalRemoteFiles = lazy(() => import("./TerminalRemoteFiles").then(({ TerminalRemoteFiles }) => ({ default: TerminalRemoteFiles })));
 
-export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, terminalDirectory, focusPathOnOpen, readPath, onCopy, onClose, transferPlatform, transferStore }: {
+export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, terminalDirectory, focusPathOnOpen, uploadFilesOnOpen, readPath, onCopy, onClose, transferPlatform, transferStore }: {
   id: string;
   sessionId: string;
   host: string;
   visible: boolean;
   terminalDirectory?: string;
   focusPathOnOpen: boolean;
+  uploadFilesOnOpen?: boolean;
   readPath: NonNullable<TerminalPlatform["readRemotePath"]>;
   onCopy: (text: string, success?: string) => void;
   onClose: () => void;
@@ -42,7 +43,7 @@ export function TerminalRemoteFilesPanel({ id, sessionId, host, visible, termina
         <IconButton className="terminal-header-tool" icon="close" label={t("terminal.remoteFiles.close")} onClick={onClose} />
       </header>
       <Suspense fallback={<p className="terminal-remote-files-status" role="status">{t("terminal.remoteFiles.loading")}</p>}>
-        <TerminalRemoteFiles id={id} sessionId={sessionId} terminalDirectory={terminalDirectory} focusPathOnOpen={focusPathOnOpen}
+        <TerminalRemoteFiles id={id} sessionId={sessionId} terminalDirectory={terminalDirectory} focusPathOnOpen={focusPathOnOpen} uploadFilesOnOpen={uploadFilesOnOpen}
           readPath={readPath} onCopy={onCopy} visible={visible} transferPlatform={transferPlatform} transferStore={transferStore} />
       </Suspense>
     </aside>

@@ -11,6 +11,11 @@ export const OPS_TAG_ICONS = [
   "flame",
   "globe",
   "terminal",
+  "home",
+  "work",
+  "office",
+  "laptop",
+  "cpu",
 ] as const;
 
 export type OpsTagIcon = (typeof OPS_TAG_ICONS)[number];
@@ -68,6 +73,7 @@ export interface HostTunnelRuntime {
   hostId: string;
   state: TunnelConnectionState;
   activeRuleIds: string[];
+  connectedRuleIds?: string[];
   connectedAt?: number | null;
   lastError?: string | null;
   recentLogs: string[];
@@ -112,7 +118,7 @@ export interface OpsPlatform {
   deleteTag(tagId: string): Promise<boolean>;
   scanSshConfig(): Promise<SshConfigCandidate[]>;
   pickPrivateKey(): Promise<string | null>;
-  connectTunnel(hostId: string): Promise<HostTunnelRuntime>;
+  connectTunnel(hostId: string, ruleIds?: string[]): Promise<HostTunnelRuntime>;
   disconnectTunnel(hostId: string): Promise<void>;
   disconnectAllTunnels(): Promise<void>;
   getTunnelStatuses(): Promise<HostTunnelRuntime[]>;

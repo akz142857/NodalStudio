@@ -1898,6 +1898,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   height: 100%;
   min-height: 0;
   overflow: hidden;
+  container: ops-sidebar / inline-size;
   background: var(--ds-sidebar);
   user-select: none;
 }
@@ -2201,14 +2202,8 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   align-items: center;
   gap: 8px;
   padding: 7px 8px;
-  cursor: pointer;
   border-radius: 0;
   transition: background-color var(--ds-motion-fast) ease;
-}
-
-.ops-host-row:focus-visible {
-  outline: var(--ds-focus-ring);
-  outline-offset: -2px;
 }
 
 .ops-host-status-dot {
@@ -2331,18 +2326,6 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   font-variant-numeric: tabular-nums;
 }
 
-.ops-host-session-count {
-  flex: none;
-  padding: 0 5px;
-  border-radius: var(--ds-radius-pill);
-  background: color-mix(in srgb, var(--ds-positive) 14%, transparent);
-  color: var(--ds-positive);
-  font-size: var(--ds-text-caption);
-  font-weight: var(--ds-weight-emphasis);
-  line-height: 1.35;
-  font-variant-numeric: tabular-nums;
-}
-
 .ops-host-endpoint {
   flex: 1 1 auto;
   min-width: 0;
@@ -2354,17 +2337,11 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   white-space: nowrap;
 }
 
-.ops-host-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-
 .ops-host-action-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 24px;
   height: 24px;
   min-height: 0;
@@ -2386,7 +2363,44 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   height: 14px;
 }
 
-.ops-tunnel-toggle-btn[data-active] {
+.ops-host-row-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--ds-space-2);
+}
+
+.ops-host-row-actions .ops-host-action-btn {
+  width: var(--ds-control-height-small);
+  height: var(--ds-control-height-small);
+  border-radius: var(--ds-radius-control);
+}
+
+.ds-button.ops-host-new-session {
+  gap: 4px;
+  min-width: var(--ds-control-height-small);
+  padding-inline: 5px;
+  font-size: var(--ds-text-caption);
+  white-space: nowrap;
+}
+
+.ops-host-new-session svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+
+@container ops-sidebar (max-width: 20rem) {
+  .ops-host-row-actions {
+    gap: 2px;
+  }
+
+  .ops-host-new-session-label {
+    display: none;
+  }
+}
+
+.ops-host-group-action.ops-tunnel-stop-btn {
   color: var(--ds-positive);
   background: var(--ds-positive-soft);
 }
@@ -2420,23 +2434,31 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   white-space: nowrap;
 }
 
-.ops-host-tunnels-wrap {
+.ops-host-group {
   border-top: 1px solid color-mix(in srgb, var(--ds-separator) 65%, transparent);
-  padding: 0;
 }
 
-.ops-host-tunnels-summary {
+.ops-host-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 4px;
+  padding: 3px 6px;
+}
+
+.ops-host-group-summary {
   display: flex;
   align-items: center;
   gap: 4px;
-  width: 100%;
   min-height: 0;
-  padding: 5px 8px;
+  padding: 4px 3px;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--ds-radius-small);
   background: transparent;
-  color: var(--ds-tertiary);
+  color: var(--ds-secondary);
   font-size: var(--ds-text-caption);
+  white-space: nowrap;
   text-align: left;
   cursor: pointer;
   transition:
@@ -2444,22 +2466,58 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
     color var(--ds-motion-fast) ease;
 }
 
-.ops-host-tunnels-summary:hover {
+.ops-host-group-summary:hover {
   color: var(--ds-text);
   background: var(--ds-hover);
 }
 
-.ops-host-tunnels-summary:focus-visible {
+.ops-host-group-summary:focus-visible {
   outline: var(--ds-focus-ring);
   outline-offset: -2px;
 }
 
-.ops-host-tunnels-summary svg {
+.ops-host-group-summary svg {
   width: 12px;
   height: 12px;
+  flex: none;
 }
 
-.ops-tunnel-chip-list {
+.ds-button.ops-host-group-action {
+  flex: none;
+  gap: 4px;
+  min-height: 24px;
+  margin-inline-start: auto;
+  padding-inline: 6px;
+  font-size: var(--ds-text-caption);
+  white-space: nowrap;
+}
+
+.ops-host-group-action svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.ops-tunnel-group-head {
+  flex-wrap: nowrap;
+}
+
+.ops-tunnel-group-head .ops-host-group-summary {
+  min-width: 0;
+}
+
+.ops-tunnel-group-head .ops-host-group-summary span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ops-tunnel-group-head .ops-host-group-action[aria-hidden="true"] {
+  visibility: hidden;
+}
+
+.ops-host-session-list,
+.ops-tunnel-list {
   list-style: none;
   margin: 0;
   padding: 2px 6px 6px;
@@ -2468,18 +2526,224 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   gap: 3px;
 }
 
-.ops-tunnel-chip {
+.ops-host-session-list[hidden] {
+  display: none;
+}
+
+.ops-host-session-group .ops-host-group-summary {
+  min-height: var(--ds-control-height-small);
+  font-weight: var(--ds-weight-medium);
+}
+
+.ops-host-session-list {
+  gap: 2px;
+}
+
+.ops-host-session {
+  --ops-session-detail-color: var(--ds-secondary);
+
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 5px;
-  border-radius: var(--ds-radius-small);
-  background: var(--ds-subtle);
+  gap: 2px;
+  padding-inline-end: 3px;
+  border-radius: var(--ds-radius-control);
+  color: var(--ds-text);
+  transition: background-color var(--ds-motion-fast) ease;
+}
+
+.ops-host-session[data-current] {
+  color: var(--ds-selection-text);
+  background: var(--ds-selection);
+}
+
+.ops-host-session:not([data-current]):hover {
+  background: var(--ds-hover);
+}
+
+.ops-ssh-sidebar[data-window-focused] .ops-host-session:has(.ops-host-session-target:focus-visible) {
+  --ops-session-detail-color: currentColor;
+
+  color: var(--ds-on-accent);
+  background: var(--ds-accent-fill);
+}
+
+.ops-host-session-target {
+  display: flex;
+  align-self: stretch;
+  align-items: center;
+  gap: var(--ds-space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: var(--ds-control-height);
+  padding: var(--ds-space-1) var(--ds-space-2);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  font-size: var(--ds-text-control);
+  cursor: pointer;
+}
+
+.ops-host-session .ops-host-session-target:is(:hover, :active) {
+  background: transparent;
+}
+
+.ops-host-session-target:focus-visible {
+  outline: none;
+}
+
+.ops-host-session-target .ops-host-status-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.ops-ssh-sidebar[data-window-focused] .ops-host-session-target:focus-visible .ops-host-status-dot {
+  box-shadow: 0 0 0 1px currentcolor;
+}
+
+.ops-host-session-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ops-host-session-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ops-host-session-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 4px;
+  color: var(--ops-session-detail-color);
   font-size: var(--ds-text-caption);
 }
 
-.ops-tunnel-chip[data-disabled] {
-  opacity: 0.5;
+.ops-host-session .ops-host-action-btn {
+  width: var(--ds-control-height-small);
+  height: var(--ds-control-height-small);
+  color: var(--ops-session-detail-color);
+}
+
+.ops-host-session .ops-host-action-btn::before {
+  content: none;
+}
+
+.ops-host-session .ops-host-action-btn:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ops-host-session:not(:hover, :focus-within) .ops-host-session-close {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .ops-host-session[data-current] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .ops-ssh-sidebar[data-window-focused] .ops-host-session:has(.ops-host-session-target:focus-visible) {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+}
+
+.ops-tunnel-list {
+  gap: 1px;
+}
+
+.ops-tunnel-list-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-1);
+  min-height: 38px;
+  padding: 3px var(--ds-space-1);
+  border-radius: var(--ds-radius-control);
+  color: var(--ds-text);
+  font-size: var(--ds-text-caption);
+  transition: background-color var(--ds-motion-fast) ease;
+}
+
+.ops-tunnel-list-row + .ops-tunnel-list-row::before {
+  position: absolute;
+  inset-block-start: -1px;
+  inset-inline: 50px var(--ds-space-1);
+  border-block-start: 1px solid var(--ds-separator);
+  content: "";
+  pointer-events: none;
+}
+
+.ops-tunnel-list-row:has(:focus-visible):not([data-selected]) {
+  background: var(--ds-hover);
+}
+
+.ops-tunnel-list-row:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: -2px;
+}
+
+.ops-tunnel-list-row[data-selected] {
+  color: var(--ds-selection-text);
+  background: var(--ds-selection);
+}
+
+.ops-tunnel-row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ds-control-height-small);
+  min-height: var(--ds-control-height-small);
+  flex: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ops-tunnel-list-row:hover:not([data-selected]) {
+    background: var(--ds-hover);
+  }
+
+  .ops-tunnel-list-row:not(:hover, :focus-within) .ops-tunnel-quick-start {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .ops-tunnel-list-row[data-selected] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+}
+
+.ops-tunnel-selection {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: var(--ds-space-1);
+}
+
+.ops-tunnel-selection:has(input:not(:disabled)) {
+  cursor: pointer;
+}
+
+.ops-tunnel-checkbox {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  width: var(--ds-space-6);
+  flex: none;
 }
 
 .ops-tunnel-chip-check {
@@ -2490,6 +2754,61 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   flex: none;
 }
 
+.ops-tunnel-selection input {
+  padding: 0;
+}
+
+.ops-tunnel-kind-marker {
+  width: 14px;
+  color: var(--ds-secondary);
+  font-family: var(--ds-font-mono);
+  text-align: center;
+  flex: none;
+}
+
+.ops-tunnel-info {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 1px 0;
+}
+
+.ops-tunnel-rule-name {
+  font-weight: var(--ds-weight-medium);
+  font-size: var(--ds-text-control);
+}
+
+.ops-tunnel-rule-map {
+  color: var(--ds-secondary);
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+}
+
+.ops-tunnel-rule-name,
+.ops-tunnel-rule-map {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.ops-tunnel-route-compact {
+  display: none;
+}
+
+@container ops-sidebar (max-width: 20rem) {
+  .ops-tunnel-route-full {
+    display: none;
+  }
+
+  .ops-tunnel-route-compact {
+    display: inline;
+  }
+}
+
+/* Ops Host & Tag Editor Modals (aligned with NodalStudio ConnectionPanel & Settings design system) */
 .ops-tunnel-kind-badge {
   display: inline-flex;
   align-items: center;
@@ -2514,42 +2833,6 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   color: var(--ds-warning);
 }
 
-.ops-tunnel-endpoint-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  padding: 1px 3px;
-  border: 0;
-  border-radius: var(--ds-radius-small);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-
-.ops-tunnel-endpoint-btn:hover {
-  background: var(--ds-hover);
-}
-
-.ops-tunnel-rule-name {
-  color: var(--ds-text);
-  font-weight: var(--ds-weight-medium);
-  font-size: var(--ds-text-caption);
-}
-
-.ops-tunnel-rule-map {
-  color: var(--ds-secondary);
-  font-family: var(--ds-font-mono);
-  font-size: var(--ds-text-caption);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
-}
-
-/* Ops Host & Tag Editor Modals (aligned with NodalStudio ConnectionPanel & Settings design system) */
 .ops-modal-backdrop {
   position: fixed;
   inset: 0;

@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import * as agentDriver from "../../platform/agent-cli-driver";
+import type { OpsPlatform } from "../../platform/ops";
 import type { TerminalPlatform, TerminalRemoteDrop, TerminalRemotePath, TerminalRemoteTransferOutcome, TerminalStreamEvent } from "../../platform/terminal";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import { AgentSessionTerminal } from "../agents/AgentSessionTerminal";
@@ -15,6 +16,7 @@ const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
 const terminalKey = vi.hoisted(() => [] as Array<(key: { key: string; domEvent: KeyboardEvent }) => void>);
 const keyboardHandlers = vi.hoisted(() => [] as Array<(event: KeyboardEvent) => boolean>);
 const directoryReports = vi.hoisted(() => [] as Array<(payload: string) => boolean>);
+const programClipboardWrites = vi.hoisted(() => [] as Array<(payload: string) => boolean>);
 const terminalResets = vi.hoisted(() => vi.fn());
 const terminalFit = vi.hoisted(() => vi.fn());
 const terminalMenuFixture = vi.hoisted(() => ({ screen: false, selection: "", line: "" }));
@@ -25,6 +27,7 @@ vi.mock("@xterm/xterm", () => {
     cols = 80;
     rows = 24;
     options: Record<string, unknown> = {};
+    element?: HTMLElement;
     onTerminalData?: (data: string) => void;
     unicode = { activeVersion: "6" };
     modes = { bracketedPasteMode: false };
@@ -41,6 +44,7 @@ vi.mock("@xterm/xterm", () => {
     parser = {
       registerOscHandler: (code: number, handler: (payload: string) => boolean) => {
         if (code === 7) directoryReports.push(handler);
+        if (code === 52) programClipboardWrites.push(handler);
         return { dispose: () => {} };
       },
       registerEscHandler: () => ({ dispose: () => {} }),
@@ -51,9 +55,11 @@ vi.mock("@xterm/xterm", () => {
     }
     loadAddon() {}
     open(container: HTMLElement) {
+      this.element = container;
       if (!terminalMenuFixture.screen) return;
       const terminalScreen = document.createElement("div");
       terminalScreen.className = "xterm-screen";
+      terminalScreen.tabIndex = 0;
       terminalScreen.getBoundingClientRect = () => new DOMRect(0, 0, 800, 240);
       const clearSelection = () => { terminalMenuFixture.selection = ""; };
       terminalScreen.addEventListener("contextmenu", clearSelection);
@@ -158,7 +164,7 @@ function createMockTerminalApi() {
   return { api, listeners, mocks: { spawn, kill, getCwd, write, ack } };
 }
 
-function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "detailsOpen" | "detailsId" | "onCloseDetails" | "settings" | "onOpenTerminalSettings"> & { visible?: boolean }) {
+function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "opsApi" | "detailsOpen" | "detailsId" | "onCloseDetails" | "settings" | "onOpenTerminalSettings"> & { visible?: boolean }) {
   const i18n = useI18n("en");
   return (
     <I18nProvider value={i18n}>
@@ -174,6 +180,7 @@ afterEach(() => {
   terminalKey.length = 0;
   keyboardHandlers.length = 0;
   directoryReports.length = 0;
+  programClipboardWrites.length = 0;
   terminalResets.mockClear();
   terminalFit.mockClear();
   Object.assign(terminalMenuFixture, { screen: false, selection: "", line: "" });
@@ -828,6 +835,149 @@ describe("TerminalWorkspace", () => {
     expect(mocks.write).not.toHaveBeenCalled();
   });
 
+  it("moves a host into Connected and manages independent SSH sessions from its card", async () => {
+    const { api, mocks, listeners } = createMockTerminalApi();
+    const launchLocal = mocks.spawn.getMockImplementation()!;
+    let sshSessions = 0;
+    mocks.spawn.mockImplementation((input, onEvent) => {
+      if (!input.sshHostId) return launchLocal(input, onEvent);
+      const sessionId = `ssh-home-${++sshSessions}`;
+      listeners.set(sessionId, onEvent);
+      return Promise.resolve({ sessionId, sessionKind: "ssh", shellName: "HomeMini", initialCwd: "", sshChannelAvailable: true });
+    });
+    const opsApi: OpsPlatform = {
+      getCatalog: vi.fn().mockResolvedValue({
+        tags: [], runtimes: [], hosts: [{
+          id: "home-mini", name: "HomeMini", host: "home-mini.local", port: 22, username: "tester", auth: "agent",
+          tagIds: [], pinned: false, autoConnectTunnels: false, autoReconnect: false, notifyOnStatusChange: false, tunnels: [],
+        }],
+      }),
+      onTunnelStatus: vi.fn().mockResolvedValue(() => {}),
+      saveHost: vi.fn(), deleteHost: vi.fn(), duplicateHost: vi.fn(), saveTag: vi.fn(), deleteTag: vi.fn(),
+      scanSshConfig: vi.fn(), pickPrivateKey: vi.fn(), connectTunnel: vi.fn(), disconnectTunnel: vi.fn(),
+      disconnectAllTunnels: vi.fn(), getTunnelStatuses: vi.fn(), buildSshCommand: vi.fn(), testHost: vi.fn(),
+    };
+    render(<Harness api={api} opsApi={opsApi} />);
+
+    const sidebar = within(screen.getByRole("complementary", { name: "SSH Hosts and Tunnels" }));
+    const newSession = await sidebar.findByRole("button", { name: "New SSH session for HomeMini" });
+    expect(sidebar.queryByRole("region", { name: "Connected" })).toBeNull();
+    fireEvent.click(newSession);
+
+    const connected = within(await sidebar.findByRole("region", { name: "Connected" }));
+    fireEvent.click(connected.getByRole("button", { name: "1 session" }));
+    expect(connected.queryByRole("list", { name: "SSH sessions for HomeMini" })).toBeNull();
+    fireEvent.click(connected.getByRole("button", { name: "New SSH session for HomeMini" }));
+
+    const sessions = within(connected.getByRole("list", { name: "SSH sessions for HomeMini" }));
+    expect(connected.getByRole("button", { name: "2 sessions" })).toHaveAttribute("aria-expanded", "true");
+    expect(sidebar.getByRole("button", { name: "New SSH session for HomeMini" })).toBeVisible();
+    expect(await screen.findByRole("tab", { name: "HomeMini 2" })).toHaveAttribute("aria-selected", "true");
+
+    const firstSession = sessions.getByRole("button", { name: "HomeMini" });
+    const secondSession = sessions.getByRole("button", { name: "HomeMini 2" });
+    firstSession.focus();
+    fireEvent.keyDown(firstSession, { key: "ArrowDown" });
+    expect(secondSession).toHaveFocus();
+    fireEvent.keyDown(secondSession, { key: "ArrowUp" });
+    expect(firstSession).toHaveFocus();
+    expect(secondSession).toHaveAttribute("aria-current", "true");
+
+    fireEvent.click(firstSession);
+    const firstTab = screen.getByRole("tab", { name: "HomeMini" });
+    expect(firstTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(sessions.getByRole("button", { name: "Close SSH session HomeMini 2" }));
+    expect(connected.getByRole("button", { name: "1 session" })).toBeVisible();
+    expect(mocks.kill).toHaveBeenCalledWith("ssh-home-2");
+    expect(mocks.kill).not.toHaveBeenCalledWith("ssh-home-1");
+
+    fireEvent.click(connected.getByRole("button", { name: "Actions for HomeMini" }));
+    const split = screen.getByRole("menuitem", { name: "New Session in Split Pane" });
+    fireEvent.click(split);
+    expect(connected.getByRole("button", { name: "2 sessions" })).toBeVisible();
+    expect(sessions.getAllByText("Split")).toHaveLength(2);
+    expect(screen.getByRole("tab", { selected: true })).toBe(firstTab);
+    expect(sessions.getByRole("button", { name: "HomeMini 2" })).toHaveAttribute("aria-current", "true");
+    fireEvent.click(sessions.getByRole("button", { name: "HomeMini" }));
+    expect(screen.getByRole("tab", { selected: true })).toBe(firstTab);
+    expect(sessions.getByRole("button", { name: "HomeMini" })).toHaveAttribute("aria-current", "true");
+
+    await waitFor(() => expect(sshSessions).toBe(3));
+    act(() => listeners.get("ssh-home-3")?.({ kind: "exit", exitCode: 255 }));
+    fireEvent.click(await sessions.findByRole("button", { name: "Retry SSH session HomeMini 2" }));
+    await waitFor(() => expect(sshSessions).toBe(4));
+    expect(connected.getByRole("button", { name: "2 sessions" })).toBeVisible();
+    expect(sessions.getByRole("button", { name: "HomeMini 2" })).toHaveAttribute("aria-current", "true");
+
+    fireEvent.click(sessions.getByRole("button", { name: "Close SSH session HomeMini 2" }));
+    fireEvent.click(sessions.getByRole("button", { name: "Close SSH session HomeMini" }));
+    expect(sidebar.queryByRole("region", { name: "Connected" })).toBeNull();
+    expect(sidebar.getByRole("button", { name: "New SSH session for HomeMini" })).toBeVisible();
+  });
+
+  it("uploads files from the SSH pane menu into the current remote directory", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-menu-upload", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester" });
+    const directory = "/work/current";
+    let uploaded = false;
+    const read = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>().mockImplementation(() => Promise.resolve({
+      kind: "directory", path: directory, truncated: false,
+      entries: uploaded ? [{ name: "report.pdf", kind: "file" }] : [],
+    }));
+    api.readRemotePath = read;
+    let finish!: (outcome: TerminalRemoteTransferOutcome) => void;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>()
+      .mockImplementation((_session, _id, _request, progress) => {
+        progress({ bytes: 1024, items: 0 });
+        return new Promise((resolve) => { finish = resolve; });
+      });
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: vi.fn().mockResolvedValue(() => {}) };
+    const { container } = render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    await screen.findByRole("button", { name: "Remote files" });
+    const terminal = container.querySelector(".terminal-xterm-host")!;
+    fireEvent.contextMenu(terminal);
+    expect(screen.getByRole("menuitem", { name: "Paste" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Upload files…" }));
+
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    expect(await panel.findByRole("button", { name: "Cancel transfer" })).toBeEnabled();
+    expect(read).toHaveBeenNthCalledWith(1, "ssh-menu-upload", null, "directory");
+    expect(start).toHaveBeenCalledExactlyOnceWith("ssh-menu-upload", expect.any(String),
+      { kind: "uploadFiles", directory }, expect.any(Function));
+
+    uploaded = true;
+    act(() => { finish({ completed: 1, issue: null, item: "report.pdf", residue: null }); });
+    expect(await panel.findByRole("button", { name: "report.pdf" })).toBeVisible();
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("discards an SSH menu upload when its remote files panel is closed before the directory loads", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-menu-dismiss", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester" });
+    let resolveDirectory!: (result: TerminalRemotePath) => void;
+    const pendingPath = new Promise<TerminalRemotePath>((resolve) => { resolveDirectory = resolve; });
+    const read = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>().mockReturnValue(pendingPath);
+    api.readRemotePath = read;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>().mockResolvedValue(null);
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: vi.fn().mockResolvedValue(() => {}) };
+    const { container } = render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+
+    await screen.findByRole("button", { name: "Remote files" });
+    fireEvent.contextMenu(container.querySelector(".terminal-xterm-host")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Upload files…" }));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Close remote files" }));
+    await act(async () => {
+      resolveDirectory({ kind: "directory", path: "/work/current", truncated: false, entries: [] });
+      await pendingPath;
+    });
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it("uploads a native drop to its folder and offers download without opening a preview", async () => {
     const { api, mocks } = createMockTerminalApi();
     mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-transfer", sessionKind: "ssh", sshChannelAvailable: true,
@@ -1245,7 +1395,7 @@ paths:
       const host = container.querySelector(".terminal-xterm-host")!;
       expect(read).not.toHaveBeenCalled();
       fireEvent.contextMenu(host);
-      fireEvent.click(screen.getByRole("menuitem", { name: /^Paste \(images upload to/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
       await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
       fireEvent.paste(host, { clipboardData: { files: [], items: [], types: ["image/png"] } });
       expect(await screen.findByText(/This paste contained no readable image/)).toBeVisible();
@@ -1254,7 +1404,7 @@ paths:
       expect(read).toHaveBeenCalledTimes(1);
       read.mockRejectedValueOnce(new Error("Permission denied"));
       fireEvent.contextMenu(host);
-      fireEvent.click(screen.getByRole("menuitem", { name: /^Paste \(images upload to/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
       expect(await screen.findByText(/No readable text or image/)).toBeVisible();
       expect(readText).not.toHaveBeenCalled();
       expect(upload).toHaveBeenCalledTimes(1);
@@ -1262,7 +1412,7 @@ paths:
       let grantRead!: (items: unknown[]) => void;
       read.mockImplementationOnce(() => new Promise((resolve) => { grantRead = resolve; }));
       fireEvent.contextMenu(host);
-      fireEvent.click(screen.getByRole("menuitem", { name: /^Paste \(images upload to/ }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
       act(() => {
         terminalKey[0]({ key: "\r", domEvent: new KeyboardEvent("keydown", { key: "Enter" }) });
         terminalInput[0]("\r");
@@ -1368,6 +1518,8 @@ paths:
     mocks.spawn.mockResolvedValue({ sessionId: "ssh-1", sessionKind: "ssh", sshChannelAvailable: false, shellName: "dev", initialCwd: "" });
     const upload = vi.fn();
     api.uploadScreenshot = upload;
+    api.readRemotePath = vi.fn();
+    api.remoteTransfers = { start: vi.fn(), cancel: vi.fn(), listenForDrop: vi.fn() };
     const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const read = vi.fn();
     const readText = vi.fn().mockResolvedValue("text for SSH");
@@ -1379,6 +1531,7 @@ paths:
       const image = { type: "image/png", size: 1, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) };
       expect(fireEvent.paste(host, { clipboardData: { files: [image], items: [] } })).toBe(true);
       fireEvent.contextMenu(host);
+      expect(screen.queryByRole("menuitem", { name: "Upload files…" })).toBeNull();
       fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
       await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
       expect(inputText(mocks.write.mock.calls[0][1])).toBe("text for SSH");
@@ -1647,6 +1800,42 @@ paths:
     fireEvent.contextMenu(target, { button: 2, clientX: 48, clientY: 6 });
     expect(screen.getByRole("menuitemcheckbox", { name: "Allow this session to write to the clipboard" }))
       .toHaveAttribute("aria-checked", "true");
+  });
+
+  it("offers a foreground SSH program selection as a one-time copy when program writes are off", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValue({ sessionId: "ssh-osc-copy", sessionKind: "ssh", shellName: "dev", initialCwd: "" });
+    const writeClipboardText = vi.fn<NonNullable<TerminalPlatform["writeClipboardText"]>>().mockResolvedValue(undefined);
+    api.writeClipboardText = writeClipboardText;
+    Object.assign(terminalMenuFixture, { screen: true, selection: "", line: "remote program output" });
+    const { container } = render(<Harness api={api} detailsOpen />);
+    await screen.findByText("Running");
+    const terminalScreen = container.querySelector<HTMLElement>(".xterm-screen")!;
+    const emitCopy = () => programClipboardWrites[0](`c;${btoa("remote selection")}`);
+
+    emitCopy();
+    fireEvent.contextMenu(terminalScreen, { button: 2, clientX: 48, clientY: 6 });
+    expect(screen.queryByRole("menuitem", { name: "Copy Program Selection" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    terminalScreen.focus();
+    act(() => { emitCopy(); });
+    expect(writeClipboardText).not.toHaveBeenCalled();
+    fireEvent.contextMenu(terminalScreen, { button: 2, clientX: 48, clientY: 6 });
+    expect(screen.getByRole("menuitemcheckbox", { name: "Allow this session to write to the clipboard" }))
+      .toHaveAttribute("aria-checked", "false");
+    const copyProgramSelection = screen.getByRole("menuitem", { name: "Copy Program Selection" });
+    const copyLine = screen.getByRole("menuitem", { name: "Copy This Line" });
+    const programGlyph = copyProgramSelection.querySelector(".schema-menu-leading svg");
+    const lineGlyph = copyLine.querySelector(".schema-menu-leading svg");
+    expect(programGlyph).not.toBeNull();
+    expect(lineGlyph).not.toBeNull();
+    expect(programGlyph?.innerHTML).not.toBe(lineGlyph?.innerHTML);
+    fireEvent.click(copyProgramSelection);
+    await waitFor(() => expect(writeClipboardText).toHaveBeenCalledWith("remote selection"));
+
+    fireEvent.contextMenu(terminalScreen, { button: 2, clientX: 48, clientY: 6 });
+    expect(screen.queryByRole("menuitem", { name: "Copy Program Selection" })).toBeNull();
   });
 
   it("renders icons, platform-aware shortcuts, danger styling, and reset/rename actions in the terminal pane context menu", async () => {

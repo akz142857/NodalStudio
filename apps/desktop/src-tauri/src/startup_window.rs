@@ -1,8 +1,21 @@
+#[cfg(target_os = "macos")]
+use macos_window::{FullscreenEvent, FullscreenObserver};
+#[cfg(target_os = "macos")]
+use objc2::{MainThreadMarker, rc::Retained};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSApplication, NSWindow};
 use tauri::utils::config::WindowConfig;
 use tauri::window::Color;
 use tauri::{
     App, LogicalSize, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, Theme, WebviewWindow,
 };
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static FULLSCREEN_OBSERVER: std::cell::RefCell<Option<FullscreenObserver>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
 
 fn parse_window_theme(theme: &str) -> Option<Theme> {
     match theme {
@@ -62,8 +75,55 @@ pub(super) fn show_main_window(app: &App) -> tauri::Result<()> {
     }
     window.show()?;
     #[cfg(target_os = "macos")]
-    restore_titlebar_controls(&window.as_ref().window());
+    {
+        observe_fullscreen(&window);
+        restore_titlebar_controls(&window.as_ref().window());
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn native_window(
+    window: &tauri::Window,
+    main_thread: MainThreadMarker,
+) -> Option<Retained<NSWindow>> {
+    let pointer = window.ns_window().ok()?;
+    NSApplication::sharedApplication(main_thread)
+        .windows()
+        .iter()
+        .find(|candidate| {
+            Retained::as_ptr(candidate).cast::<std::ffi::c_void>() == pointer.cast_const()
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn observe_fullscreen(window: &WebviewWindow) {
+    use tauri::Emitter;
+
+    let Some(native) = MainThreadMarker::new()
+        .and_then(|main_thread| native_window(&window.as_ref().window(), main_thread))
+    else {
+        return;
+    };
+    // Reserve the inset as the exit animation starts. A window resize can arrive after
+    // AppKit has already put the traffic lights back on screen.
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    let observer = FullscreenObserver::new(native, move |event| {
+        let fullscreen = matches!(event, FullscreenEvent::Entered);
+        let _ = app.emit_to(label.as_str(), "nodalstudio-window-fullscreen", fullscreen);
+        if matches!(event, FullscreenEvent::Exited)
+            && let Some(window) = app.get_webview_window(&label)
+        {
+            restore_titlebar_controls(&window.as_ref().window());
+        }
+    });
+    FULLSCREEN_OBSERVER.set(Some(observer));
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn remove_fullscreen_observer() {
+    FULLSCREEN_OBSERVER.set(None);
 }
 
 #[cfg(target_os = "macos")]
@@ -122,21 +182,16 @@ pub(super) fn restore_titlebar_controls(window: &tauri::Window) {
 
 #[cfg(target_os = "macos")]
 fn align_titlebar_controls(window: &tauri::Window) {
-    use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_app_kit::{NSApplication, NSWindowButton, NSWindowStyleMask};
+    use objc2_app_kit::{NSWindowButton, NSWindowStyleMask};
 
     // Match the 44-point overlay in app-shell.css. Keep the native spacing
     // between the three buttons and use their actual window coordinates.
     const LEFT_INSET: f64 = 16.0;
     const TOPBAR_CENTER: f64 = 22.0;
 
-    let (Ok(pointer), Some(main_thread)) = (window.ns_window(), MainThreadMarker::new()) else {
-        return;
-    };
-    let application = NSApplication::sharedApplication(main_thread);
-    let Some(native) = application.windows().iter().find(|candidate| {
-        Retained::as_ptr(candidate).cast::<std::ffi::c_void>() == pointer.cast_const()
-    }) else {
+    let Some(native) =
+        MainThreadMarker::new().and_then(|main_thread| native_window(window, main_thread))
+    else {
         return;
     };
     if native.styleMask().contains(NSWindowStyleMask::FullScreen) || native.isMiniaturized() {

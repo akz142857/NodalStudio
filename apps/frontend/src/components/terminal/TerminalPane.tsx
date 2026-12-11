@@ -82,6 +82,8 @@ export interface TerminalPaneProps {
   onUpdatePane: (paneId: string, patch: Partial<TerminalPaneModel>) => void;
   onPaneAttention: (paneId: string) => void;
   onNotify?: (message: string) => void;
+  onUploadFiles?: () => void;
+  remoteTransferInProgress?: boolean;
   onPaneExit: (paneId: string, exitCode: number | null, signal: string | undefined, livedMs: number) => void;
   onClosePane: (paneId: string) => void;
   onRestartPane: (paneId: string) => void;
@@ -109,6 +111,8 @@ export function TerminalPane({
   onUpdatePane,
   onPaneAttention,
   onNotify,
+  onUploadFiles,
+  remoteTransferInProgress,
   onPaneExit,
   onClosePane,
   onRestartPane,
@@ -141,6 +145,7 @@ export function TerminalPane({
   const activeRef = useRef(visible && isActive);
   const focusVersion = useRef(0);
   const allowedProgramClipboardRef = useRef<string | undefined>(undefined);
+  const programCopyRef = useRef<{ sessionId: string; text: string; expiresAt: number }>(undefined);
   const [allowProgramClipboard, setAllowProgramClipboard] = useState(false);
   const notifyClipboard = useCallback((ok: boolean, program = false) => {
     if (!ok) onNotify?.(eventT("terminal.copyMode.failed"));
@@ -149,6 +154,18 @@ export function TerminalPane({
   const copyText = useCallback((text: string | undefined) => {
     if (text) void writeTerminalClipboard(text, api).then((ok) => notifyClipboard(ok));
   }, [api, notifyClipboard]);
+  const currentProgramCopy = useCallback(() => {
+    const pending = programCopyRef.current;
+    if (!pending || !activeRef.current || pending.sessionId !== sessionIdRef.current || Date.now() >= pending.expiresAt) return;
+    return pending;
+  }, []);
+  const offerProgramCopy = useCallback((text: string) => {
+    const sessionId = sessionIdRef.current;
+    if (!sessionId || !activeRef.current) return;
+    const previous = currentProgramCopy();
+    programCopyRef.current = { sessionId, text, expiresAt: Date.now() + 30_000 };
+    if (!previous) onNotify?.(eventT("terminal.clipboard.programCopyReady"));
+  }, [currentProgramCopy, eventT, onNotify]);
 
   function localLinkContext(hit: TerminalLinkHit) {
     if (hit.reference.kind !== "path") return;
@@ -239,6 +256,7 @@ export function TerminalPane({
     const active = visible && isActive;
     if (activeRef.current === active) return;
     activeRef.current = active;
+    if (!active) programCopyRef.current = undefined;
     focusVersion.current++;
     if (!active && resolvePasteReview.current) finishPasteReview();
   }, [visible, isActive, finishPasteReview]);
@@ -381,6 +399,7 @@ export function TerminalPane({
   const [paneMenu, setPaneMenu] = useState<{
     x: number; y: number; selection: string; path?: TerminalPath; canResolveCodeFile: boolean; codeFile?: CodeFileOpenRequest;
     lineText?: string;
+    programCopy?: NonNullable<typeof programCopyRef.current>;
     canStartCopyMode: boolean;
     commandActions?: {
       previous: boolean;
@@ -413,12 +432,14 @@ export function TerminalPane({
     if (returnToTerminal) terminalRef.current?.focus();
   }, []);
   const clearTerminal = useCallback(() => {
+    programCopyRef.current = undefined;
     stopCopyMode(false);
     commandHistoryRef.current?.clear();
     terminalRef.current?.clear();
     onUpdatePaneRef.current(paneIdRef.current, { lastCommandExitCode: undefined });
   }, [stopCopyMode]);
   const resetTerminal = useCallback(() => {
+    programCopyRef.current = undefined;
     stopCopyMode(false);
     commandHistoryRef.current?.clear();
     terminalRef.current?.reset();
@@ -443,6 +464,7 @@ export function TerminalPane({
     setImageNotice(undefined);
     setDeferredImages(undefined);
     allowedProgramClipboardRef.current = undefined;
+    programCopyRef.current = undefined;
     setAllowProgramClipboard(false);
     pasteQueue.current = { tail: Promise.resolve(), pending: 0 };
     lastImageVersion.current = -1;
@@ -500,6 +522,7 @@ export function TerminalPane({
       if (copyModeRef.current && !copyModeRef.current.isValid()) stopCopyMode(true);
     }
     disposables.push(term.buffer.onBufferChange(() => {
+      programCopyRef.current = undefined;
       markEdit();
       history.changeBuffer();
       stopCopyMode(true);
@@ -623,6 +646,7 @@ export function TerminalPane({
     disposables.push(registerTerminalProgramClipboard(term, api,
       () => Boolean(activeRef.current && sessionIdRef.current && sessionIdRef.current === allowedProgramClipboardRef.current),
       (ok) => notifyClipboard(ok, true),
+      offerProgramCopy,
     ));
 
     // OSC 777: rxvt / Ghostty / Claude Code notifications
@@ -806,6 +830,10 @@ export function TerminalPane({
           if (key === "c") {
             event.preventDefault();
             if (term.hasSelection()) copyText(term.getSelection());
+            else if (currentProgramCopy()) onNotify?.(eventT("terminal.clipboard.programCopyReady"));
+            else if (term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== "none") {
+              onNotify?.(eventT("terminal.paneMenu.copySelectionHint", { key: "⌥ Option" }));
+            }
             return false;
           }
           if (key === "v") {
@@ -835,11 +863,21 @@ export function TerminalPane({
         if (event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
         if (event.key === "_" || event.key === "-" || event.code === "Minus") { event.preventDefault(); adjustFontSize(-1); return false; }
         if (event.code === "Digit0") { event.preventDefault(); adjustFontSize("reset"); return false; }
-        if (key === "c" && term.hasSelection()) {
-          const selection = term.getSelection();
-          if (selection) {
+        if (key === "c") {
+          if (term.hasSelection()) {
+            const selection = term.getSelection();
+            if (selection) {
+              event.preventDefault();
+              copyText(selection);
+              return false;
+            }
+          } else if (currentProgramCopy()) {
             event.preventDefault();
-            copyText(selection);
+            onNotify?.(eventT("terminal.clipboard.programCopyReady"));
+            return false;
+          } else if (term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== "none") {
+            event.preventDefault();
+            onNotify?.(eventT("terminal.paneMenu.copySelectionHint", { key: "Shift" }));
             return false;
           }
         }
@@ -985,6 +1023,7 @@ export function TerminalPane({
         sessionIdRef.current = undefined;
         screenshotUploadRef.current = false;
         allowedProgramClipboardRef.current = undefined;
+        programCopyRef.current = undefined;
         setAllowProgramClipboard(false);
         setImageNotice(undefined);
         setDeferredImages(undefined);
@@ -1086,6 +1125,7 @@ export function TerminalPane({
       registerController(pane.paneId, null);
       const sid = sessionIdRef.current;
       sessionIdRef.current = undefined;
+      programCopyRef.current = undefined;
       sessionKindRef.current = undefined;
       screenshotUploadRef.current = false;
       lastSentSizeRef.current = null;
@@ -1110,7 +1150,8 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, clearTerminal, copyText, finishPasteReview, notifyClipboard, pane.paneId, pane.restartNonce,
+  }, [api, clearTerminal, copyText, currentProgramCopy, eventT, finishPasteReview, notifyClipboard, offerProgramCopy,
+    onNotify, pane.paneId, pane.restartNonce,
     pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer,
     markEdit, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
 
@@ -1391,6 +1432,7 @@ export function TerminalPane({
       x: event.clientX,
       y: event.clientY,
       selection,
+      programCopy: selection ? undefined : currentProgramCopy(),
       lineText: !selection && terminal && cell ? terminalTextAtRow(terminal, cell.row) : undefined,
       path,
       canResolveCodeFile,
@@ -1514,6 +1556,7 @@ export function TerminalPane({
   const menuPath = paneMenu?.path;
   const menuCodeFile = paneMenu?.codeFile;
   const commandActions = paneMenu?.commandActions;
+  const programCopy = paneMenu?.programCopy;
   const copyModeApple = usesAppleKeyboard();
   const menuShortcut = (macBinding: string, otherBinding: string) => (
     <kbd className="schema-menu-shortcut" aria-hidden="true">
@@ -1522,16 +1565,26 @@ export function TerminalPane({
   );
   const paneMenuActions: SchemaObjectMenuAction[] = [
     {
-      label: t("terminal.paneMenu.copy"),
-      leading: <ActionIcon name="copy" />,
-      trailing: menuShortcut("Mod+C", "Ctrl+Shift+C"),
-      disabled: !paneMenu?.selection,
-      description: paneMenu?.selection ? undefined : t("terminal.paneMenu.copySelectionHint", { key: copyModeApple ? "⌥ Option" : "Shift" }),
-      run: () => copyText(paneMenu?.selection),
+      label: t(programCopy ? "terminal.clipboard.copyProgramSelection" : "terminal.paneMenu.copy"),
+      leading: <ActionIcon name={programCopy ? "textSelection" : "copy"} />,
+      trailing: programCopy ? undefined : menuShortcut("Mod+C", "Ctrl+Shift+C"),
+      disabled: !paneMenu?.selection && !programCopy,
+      description: paneMenu?.selection || programCopy ? undefined : t("terminal.paneMenu.copySelectionHint", { key: copyModeApple ? "⌥ Option" : "Shift" }),
+      run: () => {
+        if (!programCopy) return copyText(paneMenu?.selection);
+        if (currentProgramCopy() !== programCopy) {
+          onNotify?.(t("terminal.clipboard.programCopyExpired"));
+          return;
+        }
+        void writeTerminalClipboard(programCopy.text, api).then((ok) => {
+          if (ok && programCopyRef.current === programCopy) programCopyRef.current = undefined;
+          notifyClipboard(ok);
+        });
+      },
     },
     ...(paneMenu?.lineText ? [{
       label: t("terminal.paneMenu.copyLine"),
-      leading: <ActionIcon name="copy" />,
+      leading: <ActionIcon name="textLine" />,
       run: () => copyText(paneMenu.lineText),
     }] : []),
     ...(canSendAgent && paneMenu?.selection?.trim() ? [{
@@ -1558,14 +1611,18 @@ export function TerminalPane({
       run: () => { if (menuCodeFile) codeNavigation?.open(menuCodeFile); },
     }] : []),
     {
-      label: remote && pane.status === "running" && pane.sshChannelAvailable && typeof api.uploadScreenshot === "function"
-        ? t("terminal.screenshot.pasteTo", { value0: target })
-        : t("terminal.paneMenu.paste"),
+      label: t("terminal.paneMenu.paste"),
       leading: <ActionIcon name="paste" />,
       trailing: menuShortcut("Mod+V", "Ctrl+Shift+V"),
       disabled: inputPaused,
       run: () => { void pasteFromClipboard(); },
     },
+    ...(onUploadFiles ? [{
+      label: t("terminal.transfer.chooseFiles"),
+      leading: <ActionIcon name="export" />,
+      disabled: remoteTransferInProgress,
+      run: onUploadFiles,
+    }] : []),
     ...(pane.status === "running" ? [{
       label: t("terminal.clipboard.allowProgram"),
       description: t("terminal.clipboard.allowProgramHint"),
@@ -1577,6 +1634,7 @@ export function TerminalPane({
         if (!sessionId) return;
         const allowed = allowedProgramClipboardRef.current !== sessionId;
         allowedProgramClipboardRef.current = allowed ? sessionId : undefined;
+        programCopyRef.current = undefined;
         setAllowProgramClipboard(allowed);
       },
     }] : []),
@@ -1922,6 +1980,7 @@ export function TerminalPane({
         onFocus={() => { if (visible) onFocusPane(pane.paneId); }}
         onMouseDownCapture={(event) => {
           const tracking = terminalRef.current?.modes?.mouseTrackingMode;
+          if (event.button === 0 && !event.ctrlKey) programCopyRef.current = undefined;
           if (event.button === 0 && (event.altKey || (tracking && tracking !== "none"))) markEdit();
         }}
         onInputCapture={markEdit}

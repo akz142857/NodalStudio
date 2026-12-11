@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
 import type {
@@ -11,6 +11,7 @@ import type {
   SshHostProfile,
 } from "../../../platform/ops";
 import { OpsSidebarRegion } from "./OpsSidebarRegion";
+import type { SshHostSession } from "../terminal-types";
 
 const DEFAULT_TAGS: OpsTag[] = [
   { id: "tag-prod", name: "Prod", icon: "shield", color: "red" },
@@ -83,6 +84,7 @@ function createMockOpsApi(snapshot?: Partial<OpsCatalogSnapshot>) {
     hosts: snapshot?.hosts ?? INITIAL_HOSTS,
     runtimes: snapshot?.runtimes ?? [],
   };
+  const activeRules = new Map(catalog.runtimes.map((runtime) => [runtime.hostId, runtime.activeRuleIds]));
 
   const getCatalog = vi.fn<OpsPlatform["getCatalog"]>(() => Promise.resolve(catalog));
   const saveHost = vi.fn<OpsPlatform["saveHost"]>((input) => Promise.resolve(input.profile));
@@ -121,18 +123,22 @@ function createMockOpsApi(snapshot?: Partial<OpsCatalogSnapshot>) {
   const pickPrivateKey = vi.fn<OpsPlatform["pickPrivateKey"]>(() =>
     Promise.resolve("/Users/tester/.ssh/id_ed25519"),
   );
-  const connectTunnel = vi.fn<OpsPlatform["connectTunnel"]>((hostId) => {
+  const connectTunnel = vi.fn<OpsPlatform["connectTunnel"]>((hostId, ruleIds) => {
+    const enabled = catalog.hosts.find((host) => host.id === hostId)?.tunnels.filter((rule) => rule.enabled) ?? [];
+    const next = Array.from(new Set([...(activeRules.get(hostId) ?? []), ...(ruleIds ?? enabled.map((rule) => rule.id))]));
+    activeRules.set(hostId, next);
     const rt: HostTunnelRuntime = {
       hostId,
       state: "connected",
-      activeRuleIds: ["rule-1", "rule-2"],
+      activeRuleIds: next,
       connectedAt: Date.now(),
       lastError: null,
-      recentLogs: ["Connected with 2 forwards"],
+      recentLogs: [],
     };
     return Promise.resolve(rt);
   });
   const disconnectTunnel = vi.fn<OpsPlatform["disconnectTunnel"]>((hostId) => {
+    activeRules.delete(hostId);
     statusHandler?.({
       hostId,
       state: "disconnected",
@@ -184,7 +190,7 @@ function createMockOpsApi(snapshot?: Partial<OpsCatalogSnapshot>) {
   return {
     api,
     emitRuntime: (rt: HostTunnelRuntime) => statusHandler?.(rt),
-    mocks: { saveHost, connectTunnel, disconnectTunnel, scanSshConfig, buildSshCommand, testHost },
+    mocks: { saveHost, saveTag, connectTunnel, disconnectTunnel, scanSshConfig, buildSshCommand, testHost },
   };
 }
 
@@ -214,7 +220,7 @@ function Harness({
 }: {
   api: OpsPlatform;
   sandboxed?: boolean;
-  sshHostSessions?: Record<string, { running: number; spawning: number }>;
+  sshHostSessions?: Record<string, SshHostSession[]>;
   onOpenSshTerminal?: OpenSshHandler;
   onNotify?: (message: string) => void;
 }) {
@@ -231,6 +237,9 @@ function Harness({
           setSidebarOpen={setSidebarOpen}
           sshHostSessions={sshHostSessions}
           onOpenSshTerminal={onOpenSshTerminal}
+          onSelectSshSession={vi.fn()}
+          onCloseSshSession={vi.fn()}
+          onRetrySshSession={vi.fn()}
           onNotify={onNotify}
         />
       </div>
@@ -271,7 +280,7 @@ describe("OpsSidebarRegion", () => {
     expect(screen.queryByText("Dragonfly Prod")).toBeNull();
   });
 
-  it("launches SSH terminal inheriting environment tag color and toggles multi-tunnel forwarding", async () => {
+  it("launches SSH from the host row and starts only the selected tunnels", async () => {
     const { api, mocks } = createMockOpsApi();
     const onOpenSshTerminal = vi.fn<OpenSshHandler>();
     const onNotify = vi.fn<(message: string) => void>();
@@ -280,7 +289,11 @@ describe("OpsSidebarRegion", () => {
     expect(await screen.findByText("Dragonfly Prod")).toBeTruthy();
 
     // One-click SSH launch button inherits Prod red color
-    fireEvent.click(screen.getByRole("button", { name: /Open SSH terminal for Dragonfly Prod/i }));
+    const newSession = screen.getByRole("button", { name: /New SSH session for Dragonfly Prod/i });
+    expect(newSession.closest(".ops-host-row")).toContainElement(screen.getByText("Dragonfly Prod"));
+    expect(newSession).toHaveAttribute("title", "New Session");
+    expect(screen.queryByText("Sessions")).toBeNull();
+    fireEvent.click(newSession);
     expect(onOpenSshTerminal).toHaveBeenCalledWith({
       hostId: "host-prod",
       hostName: "Dragonfly Prod",
@@ -288,20 +301,70 @@ describe("OpsSidebarRegion", () => {
       inSplit: false,
     });
 
-    // Toggle tunnels on -> calls connectTunnel and updates active rail badge to 2
+    expect(screen.queryByRole("button", { name: /Start tunnels for Dragonfly Prod/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "2 tunnels" }));
+    const admin = screen.getByRole("checkbox", { name: "Select tunnel Admin Web" });
+    const adminRoute = "127.0.0.1:6002 → 127.0.0.1:6001";
+    const route = screen.getByText(adminRoute);
+    expect(admin).not.toBeChecked();
+    fireEvent.click(screen.getByText("Admin Web"));
+    expect(admin).toBeChecked();
+    expect(screen.queryByRole("button", { name: "Start tunnel SOCKS5" })).toBeNull();
+    fireEvent.click(route, { ctrlKey: true });
+    const rightClick = new MouseEvent("auxclick", { button: 2, bubbles: true, cancelable: true });
+    expect(fireEvent(route, rightClick)).toBe(false);
+    expect(admin).toBeChecked();
+    fireEvent.click(route);
+    expect(admin).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: /Start tunnels for Dragonfly Prod/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start tunnel SOCKS5" })).toBeInTheDocument();
+    fireEvent.click(route);
+    expect(admin).toBeChecked();
+    expect(mocks.connectTunnel).not.toHaveBeenCalled();
+    expect(onNotify).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select tunnel SOCKS5" }));
     fireEvent.click(screen.getByRole("button", { name: /Start tunnels for Dragonfly Prod/i }));
-    await waitFor(() => expect(mocks.connectTunnel).toHaveBeenCalledWith("host-prod"));
+    await waitFor(() => expect(mocks.connectTunnel).toHaveBeenCalledWith("host-prod", ["rule-1", "rule-2"]));
     expect(await screen.findByRole("button", { name: /Active Tunnels \(2\)/i })).toBeTruthy();
+    expect(mocks.saveHost).not.toHaveBeenCalled();
 
-    // Expand tunnel chips and click local endpoint to copy
-    fireEvent.click(screen.getByRole("button", { name: /2\/2 active/i }));
-    const localEndpointBtn = screen.getByRole("button", { name: /127\.0\.0\.1:6002/i });
-    fireEvent.click(localEndpointBtn);
+    const runningTunnel = screen.getByRole("listitem", { name: "Admin Web" });
+    fireEvent.click(screen.getByText(adminRoute));
+    expect(screen.getByRole("checkbox", { name: "Select tunnel Admin Web" })).toBeDisabled();
+    expect(onNotify).not.toHaveBeenCalled();
+    fireEvent.contextMenu(screen.getByText(adminRoute), { clientX: 12, clientY: 24 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy Local Address" }));
     expect(onNotify).toHaveBeenCalledWith(expect.stringContaining("127.0.0.1:6002"));
+    expect(runningTunnel).toHaveFocus();
+    fireEvent.keyDown(runningTunnel, { key: "F10", shiftKey: true });
+    const copyAddress = screen.getByRole("menuitem", { name: "Copy Local Address" });
+    expect(copyAddress).toHaveFocus();
+    fireEvent.keyDown(copyAddress, { key: "Escape" });
+    expect(runningTunnel).toHaveFocus();
 
     // Disconnect tunnel
     fireEvent.click(screen.getByRole("button", { name: /Stop tunnels for Dragonfly Prod/i }));
     await waitFor(() => expect(mocks.disconnectTunnel).toHaveBeenCalledWith("host-prod"));
+  });
+
+  it("starts a single tunnel from its row and keeps other forwards running", async () => {
+    const { api, mocks } = createMockOpsApi();
+    render(<Harness api={api} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "2 tunnels" }));
+    const quickStart = screen.getByRole("button", { name: "Start tunnel Admin Web" });
+    expect(quickStart).toHaveClass("ops-tunnel-quick-start");
+    fireEvent.click(quickStart);
+
+    expect(await screen.findByRole("button", { name: "1/2 active" })).toBeTruthy();
+    expect(mocks.connectTunnel).toHaveBeenNthCalledWith(1, "host-prod", ["rule-1"]);
+    expect(screen.queryByRole("button", { name: "Start tunnel Admin Web" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Start tunnel SOCKS5" }));
+
+    expect(await screen.findByRole("button", { name: "2/2 active" })).toBeTruthy();
+    expect(mocks.connectTunnel).toHaveBeenNthCalledWith(2, "host-prod", ["rule-2"]);
+    expect(mocks.disconnectTunnel).not.toHaveBeenCalled();
+    expect(mocks.saveHost).not.toHaveBeenCalled();
   });
 
   it("creates a new SSH host with port forwarding rules via the editor modal", async () => {
@@ -356,7 +419,7 @@ describe("OpsSidebarRegion", () => {
       <Harness
         api={api}
         sshHostSessions={{
-          "host-test": { running: 1, spawning: 0 },
+          "host-test": [{ tabId: "tab-qa", paneId: "pane-qa", title: "QA shell", status: "running", active: true, inSplit: false }],
         }}
       />,
     );
@@ -459,7 +522,7 @@ describe("OpsSidebarRegion", () => {
       <Harness
         api={api}
         sshHostSessions={{
-          "host-prod": { running: 1, spawning: 0 },
+          "host-prod": [{ tabId: "tab-prod", paneId: "pane-prod", title: "Prod shell", status: "running", active: true, inSplit: false }],
         }}
       />,
     );
@@ -525,5 +588,28 @@ describe("OpsSidebarRegion", () => {
     fireEvent.click(screen.getByRole("button", { name: /SSH Hosts/i }));
     expect(screen.getByText("Standalone Box")).toBeTruthy();
     expect(document.querySelector(".ops-saved-hosts-dock")).toBeNull();
+  });
+
+  it("offers Home, Work, Office, Laptop, and Compute tag icons in the tag editor modal", async () => {
+    const { api, mocks } = createMockOpsApi();
+    render(<Harness api={api} />);
+
+    expect(await screen.findByText("Dragonfly Prod")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Ops sidebar actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "New Environment Tag" }));
+
+    const iconGroup = screen.getByRole("radiogroup", { name: "Icon" });
+    expect(within(iconGroup).getAllByRole("radio")).toHaveLength(15);
+    for (const label of ["Home", "Work", "Office", "Laptop", "Compute"]) {
+      expect(within(iconGroup).getByRole("radio", { name: label })).toBeVisible();
+    }
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Tag Name" }), { target: { value: "Home Lab" } });
+    fireEvent.click(within(iconGroup).getByRole("radio", { name: "Home" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(mocks.saveTag).toHaveBeenCalledWith(expect.objectContaining({ name: "Home Lab", icon: "home" })),
+    );
   });
 });

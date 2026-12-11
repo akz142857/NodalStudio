@@ -23,12 +23,7 @@ import {
   useOpsStore,
   type OpsFilter,
 } from "./ops-store";
-import type { TerminalTabColor } from "../terminal-types";
-
-export interface SshHostSessionCount {
-  running: number;
-  spawning: number;
-}
+import type { SshHostSession, TerminalTabColor } from "../terminal-types";
 
 export interface OpsSidebarRegionProps {
   api: OpsPlatform;
@@ -36,13 +31,16 @@ export interface OpsSidebarRegionProps {
   sidebarId: string;
   sidebarOpen: boolean;
   setSidebarOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
-  sshHostSessions?: Record<string, SshHostSessionCount>;
+  sshHostSessions?: Record<string, SshHostSession[]>;
   onOpenSshTerminal: (target: {
     hostId: string;
     hostName: string;
     color: TerminalTabColor;
     inSplit?: boolean;
   }) => void;
+  onSelectSshSession: (tabId: string, paneId: string) => void;
+  onCloseSshSession: (tabId: string, paneId: string) => void;
+  onRetrySshSession: (tabId: string, paneId: string) => void;
   onNotify: (message: string) => void;
 }
 
@@ -61,6 +59,9 @@ export function OpsSidebarRegion({
   setSidebarOpen,
   sshHostSessions,
   onOpenSshTerminal,
+  onSelectSshSession,
+  onCloseSshSession,
+  onRetrySshSession,
   onNotify,
 }: OpsSidebarRegionProps) {
   const { t } = useI18n();
@@ -203,41 +204,31 @@ export function OpsSidebarRegion({
     [api, onNotify, store],
   );
 
-  const handleToggleRuleEnabled = useCallback(
-    async (host: SshHostProfile, ruleId: string) => {
-      const nextTunnels = host.tunnels.map((rule) =>
-        rule.id === ruleId ? { ...rule, enabled: !rule.enabled } : rule,
-      );
+  const handleStartTunnels = useCallback(
+    async (hostId: string, ruleIds?: string[]) => {
+      const before = store.getState().runtimes[hostId];
       try {
-        const saved = await api.saveHost({ profile: { ...host, tunnels: nextTunnels } });
-        store.getState().upsertHost(saved);
+        const runtime = await api.connectTunnel(hostId, ruleIds);
+        // A live event may already have delivered the result of the connection attempt.
+        if (store.getState().runtimes[hostId] === before) store.getState().setRuntime(runtime);
+        return true;
       } catch (err) {
         onNotify(err instanceof Error ? err.message : String(err));
+        return false;
       }
     },
     [api, onNotify, store],
   );
 
-  const handleToggleTunnel = useCallback(
-    async (host: SshHostProfile) => {
-      const current = store.getState().runtimes[host.id];
-      if (isTunnelActive(current)) {
-        try {
-          await api.disconnectTunnel(host.id);
-        } catch (err) {
-          onNotify(err instanceof Error ? err.message : String(err));
-        }
-        return;
-      }
+  const handleStopTunnels = useCallback(
+    async (hostId: string) => {
       try {
-        const runtime = await api.connectTunnel(host.id);
-        store.getState().setRuntime(runtime);
+        await api.disconnectTunnel(hostId);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        onNotify(message);
+        onNotify(err instanceof Error ? err.message : String(err));
       }
     },
-    [api, onNotify, store],
+    [api, onNotify],
   );
 
   const handleCopyText = useCallback(
@@ -340,6 +331,9 @@ export function OpsSidebarRegion({
         expandedHostIds={expandedHostIds}
         onSearchChange={(value) => store.getState().setSearch(value)}
         onToggleExpandHost={(hostId) => store.getState().toggleHostExpanded(hostId)}
+        onSelectSshSession={onSelectSshSession}
+        onCloseSshSession={onCloseSshSession}
+        onRetrySshSession={onRetrySshSession}
         onOpenSsh={(host, inSplit) =>
           onOpenSshTerminal({
             hostId: host.id,
@@ -348,8 +342,8 @@ export function OpsSidebarRegion({
             inSplit,
           })
         }
-        onToggleTunnel={(host) => void handleToggleTunnel(host)}
-        onToggleRuleEnabled={(host, ruleId) => void handleToggleRuleEnabled(host, ruleId)}
+        onStartTunnels={handleStartTunnels}
+        onStopTunnels={(hostId) => void handleStopTunnels(hostId)}
         onCopyText={handleCopyText}
         onCopySshCommand={(host, includeTunnels) =>
           void handleCopySshCommand(host, includeTunnels)
@@ -387,7 +381,10 @@ export function OpsSidebarRegion({
           onPickPrivateKey={() => api.pickPrivateKey()}
           onSave={handleSaveHost}
           onTestHost={(input) => api.testHost(input)}
-          onToggleTunnel={(host) => void handleToggleTunnel(host)}
+          onToggleTunnel={(host) => {
+            if (isTunnelActive(store.getState().runtimes[host.id])) void handleStopTunnels(host.id);
+            else void handleStartTunnels(host.id);
+          }}
           onCopySshCommand={(host, includeTunnels) =>
             void handleCopySshCommand(host, includeTunnels)
           }

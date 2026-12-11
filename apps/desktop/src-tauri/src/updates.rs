@@ -1,5 +1,5 @@
 //! Application-owned update state. The `WebView` never supplies install bytes or signing keys.
-use crate::AppState;
+use crate::{AppState, update_backups};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -622,7 +622,9 @@ pub async fn install_update(
     updates.installing.store(true, Ordering::Release);
     let result: Result<PathBuf, String> = async {
         let selected = feed(&app, &state, false).await?;
-        if selected.manual { return Err("This build requires manual installation from GitHub Releases.".into()); }
+        if selected.manual {
+            return Err("This build requires manual installation from GitHub Releases.".into());
+        }
         if exports.has_active_jobs()
             || !state.active_queries.lock().await.is_empty()
             || state.write_gates.lock().await.values().any(|s| s.available_permits() == 0)
@@ -633,34 +635,46 @@ pub async fn install_update(
         }
         let (update, bytes) = {
             let mut s = updates.session.lock().map_err(|_| "Update state unavailable")?;
-            if s.feed.as_ref() != Some(&selected) { return Err("Update settings changed. Check for updates again.".into()); }
+            if s.feed.as_ref() != Some(&selected) {
+                return Err("Update settings changed. Check for updates again.".into());
+            }
             let update = s.update.clone().ok_or("No update is selected")?;
             let bytes = s.bytes.clone().ok_or("Download and verify the update before installing.")?;
-            s.status.phase = "installing"; s.status.error = None; s.status.can_install = false;
+            s.status.phase = "installing";
+            s.status.error = None;
+            s.status.can_install = false;
             (update, bytes)
         };
         let executable = std::env::current_exe().map_err(|_| "Unable to find the application")?;
         let bundle = installed_bundle(&executable)?;
         let data = app.path().app_data_dir().map_err(|_| "Unable to find the data directory")?;
-        let backups = data.join("update-backups").join(format!("{}-{}", app.package_info().version, uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&backups).map_err(|_| "Unable to create the update backup directory")?;
         // Includes room for expanded archive, original app and the local database backup.
-        let database_size = std::fs::metadata(data.join("nodalstudio.sqlite3")).map_or(0, |m| m.len());
+        let database_size = std::fs::metadata(data.join(update_backups::DATABASE)).map_or(0, |m| m.len());
         let required = 1024 * 1024 * 1024 + database_size.saturating_mul(2);
         for location in [&data, bundle.parent().ok_or("Missing application folder")?, &std::env::temp_dir()] {
             if available_space(location)? < required {
                 return Err("Not enough disk space to install safely. Free at least 1 GB plus space for a database backup, then retry.".into());
             }
         }
-        state.store.backup_for_update(&backups.join("nodalstudio.sqlite3")).await.map_err(|_| "Unable to create a verified data backup. The update was not installed.")?;
-        let old_app = backups.join("Nodal Studio.app");
-        let rollback = old_app.clone();
+        let backups = update_backups::UpdateBackups::try_open(&data, true)
+            .map_err(|_| "Unable to open the update backup directory.")?
+            .ok_or("Update backups are currently in use. Wait for maintenance or the other update to finish, then retry.")?;
+        let staged = backups.stage().map_err(|_| "Unable to create the update backup directory.")?;
+        state.store.backup_for_update(&staged.path().join(update_backups::DATABASE))
+            .await
+            .map_err(|_| "Unable to create a verified data backup. The update was not installed.")?;
+        let version = app.package_info().version.clone();
         let destination = bundle.clone();
         tokio::task::spawn_blocking(move || {
-            copy_app(&destination, &old_app)?;
+            copy_app(&destination, &staged.path().join(update_backups::APPLICATION))?;
+            let rollback = backups.publish(staged, &version)
+                .map_err(|_| "Unable to finalize the update backup. The update was not installed.")?
+                .join(update_backups::APPLICATION);
             if let Err(error) = update.install(&bytes) {
                 // A failed replacement must not strand the user without an installed app.
-                if destination.exists() { std::fs::remove_dir_all(&destination).map_err(|_| "Installation failed; the previous application is in update-backups. Restore it manually.")?; }
+                if destination.exists() {
+                    std::fs::remove_dir_all(&destination).map_err(|_| "Installation failed; the previous application is in update-backups. Restore it manually.")?;
+                }
                 copy_app(&rollback, &destination).map_err(|_| "Installation failed; restore the previous application from update-backups.")?;
                 return Err(format!("Installation failed; the previous application was restored. {error}"));
             }

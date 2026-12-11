@@ -289,6 +289,12 @@ export function parseOsc7Path(payload: string, localOnly = false): string | unde
   }
 }
 
+export function formatSshSessionTitle(pane: TerminalPaneModel): string {
+  const name = pane.sshHostName || pane.shellName || "SSH";
+  const number = pane.sshSessionNumber ?? 1;
+  return number > 1 ? `${name} ${number}` : name;
+}
+
 export function formatTabTitle(
   tab: TerminalTabModel,
   panes: Record<string, TerminalPaneModel>,
@@ -298,6 +304,7 @@ export function formatTabTitle(
   if (tab.kind === "markdown") return tab.document.path.split("/").at(-1) ?? tab.document.path;
   const active = panes[tab.activePaneId];
   if (!active) return "~";
+  if (active.sshHostId) return formatSshSessionTitle(active);
   const osc = active.oscTitle?.trim();
   if (osc) return osc;
   const cwdLabel = shortenPathLabel(active.cwd ?? active.requestedCwd);

@@ -84,7 +84,7 @@ import {
   useAgentTurns,
   type LiveTurnStream,
 } from "./state/agent-turns-store";
-import { createAgentMessageQueue, type QueuedMessageDraft, type QueuedTurnResult, type QueuePauseReason } from "./state/agent-message-queue";
+import { createAgentMessageQueue, type QueuedMessage, type QueuedMessageDraft, type QueuedTurnResult, type QueuePauseReason } from "./state/agent-message-queue";
 import { AgentMessageQueue } from "./AgentMessageQueue";
 import { ComposerMentionActions, ComposerMentionText, ComposerSuggestions, type ComposerSuggestionGroup } from "./ComposerSuggestions";
 import {
@@ -686,6 +686,8 @@ export function AgentsWorkspace({
   const messageQueues = useStore(messageQueueStore, (state) => state.queues);
   const queueRunningSignature = useAgentTurns(turnsStore, selectQueueRunningSignature);
   const stopRequested = useRef(new Set<string>());
+  const interruptToSendRequested = useRef(new Set<string>());
+  const [submitMenuAnchor, setSubmitMenuAnchor] = useState<HTMLButtonElement | null>(null);
   const [orchestrationStore] = useState(() => createAgentOrchestrationStore());
   const delegatedRunByRequestIdRef = useRef<Record<string, GitHubLinkedAgentRunRecord>>({});
   const activeLeadRunsRef = useRef<Map<string, ActiveLeadRunMeta>>(new Map());
@@ -1879,6 +1881,7 @@ export function AgentsWorkspace({
 
   async function stopLiveTurn(requestId: string) {
     const turn = turnsStore.getState().byRequestId[requestId];
+    interruptToSendRequested.current.delete(requestId);
     if (turn) stopRequested.current.add(requestId);
     if (turn?.queueKey) messageQueueStore.getState().pause(turn.queueKey, "stopped");
     try {
@@ -1887,6 +1890,26 @@ export function AgentsWorkspace({
         showToast(t("agentsWorkspace.progress.stopNotAccepted"), "error");
       }
     } catch (error) {
+      showToast(parseAgentError(error).message, "error");
+    }
+  }
+
+  async function interruptLiveTurnForSend(requestId: string) {
+    if (interruptToSendRequested.current.has(requestId)) return;
+    const turn = turnsStore.getState().byRequestId[requestId];
+    if (!turn) return;
+    interruptToSendRequested.current.add(requestId);
+    stopRequested.current.add(requestId);
+    try {
+      const accepted = await cancelAgentCliTurn(requestId);
+      if (!accepted && turnsStore.getState().byRequestId[requestId]) {
+        interruptToSendRequested.current.delete(requestId);
+        stopRequested.current.delete(requestId);
+        showToast(t("agentsWorkspace.progress.stopNotAccepted"), "error");
+      }
+    } catch (error) {
+      interruptToSendRequested.current.delete(requestId);
+      stopRequested.current.delete(requestId);
       showToast(parseAgentError(error).message, "error");
     }
   }
@@ -3461,11 +3484,12 @@ Task: `
       const toolActivities = finishToolActivities(result.toolActivities ?? liveSnapshotAtEnd?.activities);
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
       if (result.exitCode !== null && result.exitCode !== 0) {
-        turnResult = stopRequested.current.has(requestId) ? "stopped" : "failed";
+        const interruptedForSend = interruptToSendRequested.current.has(requestId);
+        turnResult = interruptedForSend ? "superseded" : stopRequested.current.has(requestId) ? "stopped" : "failed";
         const message = t("agentsWorkspace.cliExitError", { code: result.exitCode });
         await persistResult({
           ...initialRun,
-          status: "failed",
+          status: turnResult === "stopped" || turnResult === "superseded" ? "cancelled" : "failed",
           responseText: result.content || liveSnapshotAtEnd?.text || null,
           thinkingText: capturedThinking,
           toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
@@ -3478,7 +3502,7 @@ Task: `
           errorMessage: message,
           completedAt: result.completedAt,
         });
-        if (!queued && !params.compareBaseCommit) {
+        if (!queued && !params.compareBaseCommit && !interruptedForSend) {
           restoreReferences();
           setDraftBySession((prev) => ({
             ...prev,
@@ -3498,7 +3522,7 @@ Task: `
             });
           }
         }
-        if (!queued && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(message, "error");
+        if (!queued && !interruptedForSend && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(message, "error");
         return turnResult;
       }
       const treeAfter = turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath).catch(() => null) : null;
@@ -3544,7 +3568,10 @@ Task: `
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
       const deliveryUnknown = (Boolean(queued) && providerCompleted) || (waitingForCliResult && (useIndex || Boolean(queueKey))
         && /stream_failed|timeout|network|connection.*(lost|closed)|channel.*closed/i.test(String(error)));
-      turnResult = preflightFailure ?? (parsed.code === "cancelled" || stopRequested.current.has(requestId)
+      const interruptedForSend = interruptToSendRequested.current.has(requestId);
+      turnResult = interruptedForSend
+        ? "superseded"
+        : preflightFailure ?? (parsed.code === "cancelled" || stopRequested.current.has(requestId)
         ? "stopped" : deliveryUnknown ? "uncertain" : "failed");
       if (deliveryUnknown && conversation && historyReaders.has(conversation.engine)) {
         await queryClient.invalidateQueries({ queryKey: sessionHistoryKey(sessionProjectRoot, conversation) });
@@ -3557,7 +3584,7 @@ Task: `
         : parsed.message;
       await persistResult({
         ...initialRun,
-        status: turnResult === "stopped" ? "cancelled" : "failed",
+        status: turnResult === "stopped" || turnResult === "superseded" ? "cancelled" : "failed",
         responseText: liveSnapshotOnErr?.text || null,
         thinkingText: capturedThinking,
         toolsUsed: capturedTools.length > 0 ? capturedTools : undefined,
@@ -3568,7 +3595,7 @@ Task: `
         completedAt: new Date().toISOString(),
       });
       // Compare prompts are already saved in the board.
-      if (!queued && !params.compareBaseCommit) {
+      if (!queued && !params.compareBaseCommit && !interruptedForSend) {
         restoreReferences();
         if (preflightFailure === "review") {
           if (turnGitHubMeta) {
@@ -3603,16 +3630,17 @@ Task: `
           } : {}),
         }));
       }
-      if (!queued && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(errorMessage, "error");
+      if (!queued && !interruptedForSend && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(errorMessage, "error");
       return turnResult;
     } finally {
       activeLeadRunsRef.current.delete(runId);
+      const interruptedForSend = interruptToSendRequested.current.delete(requestId);
       stopRequested.current.delete(requestId);
       if (newDraftKey) submittingDrafts.current.delete(newDraftKey);
       const effectivePauseQueueKey = newDraftKey && queueKey && !runBindings.current.has(runId)
         ? (messageQueueStore.getState().move(queueKey, submittedDraftKey), submittedDraftKey)
         : queueKey;
-      if (effectivePauseQueueKey && !queued && turnResult !== "completed") {
+      if (effectivePauseQueueKey && !queued && turnResult !== "completed" && turnResult !== "superseded" && !interruptedForSend) {
         messageQueueStore.getState().pause(effectivePauseQueueKey, turnResult);
       }
       turnsStore.getState().finishTurn(requestId);
@@ -4491,10 +4519,10 @@ Task: `
     return undefined;
   }
 
-  function enqueueComposer(draft: QueuedMessageDraft) {
+  function enqueueComposer(draft: QueuedMessageDraft, options?: { front?: boolean; silent?: boolean }): boolean {
     const worktree = displayedWorktreePath;
     const cwd = selectedLocalSession?.cwd ?? activeSessionWorktreePath;
-    if (!worktree || !cwd) { showToast(t("agentsWorkspace.queue.pause.worktree"), "error"); return; }
+    if (!worktree || !cwd) { showToast(t("agentsWorkspace.queue.pause.worktree"), "error"); return false; }
     const key = activeQueueKey;
     const session = activeSession;
     const tool = activeTool;
@@ -4508,10 +4536,10 @@ Task: `
     const originalKeys = selected === EMPTY_DB_CONTEXT_SELECTION ? [] : compiledDbContext.resolvedTableKeys;
     const originalScope = loadedDatabase?.contextScope ?? "currentTable";
     const worktreeLabel = sessionBranch ?? sessionWorktreeName ?? worktree;
-    messageQueueStore.getState().enqueue(key, {
+    const entry = {
       ...draft, id: generateAgentRecordId("queued"), worktreeLabel,
       databaseLabel: databaseSourceId && (attachStructure || lookup) ? logicalDbName ?? databaseSourceId : undefined,
-      async deliver(message, pauseReason) {
+      async deliver(message: QueuedMessage, pauseReason: () => QueuePauseReason | undefined) {
         function canStart(): QueuePauseReason | undefined {
           const current = queueEnvironment.current;
           if (!agentsMountedRef.current) return "unavailable";
@@ -4582,7 +4610,9 @@ Task: `
             canStart, providerSessionId: () => queueEnvironment.current.providerSessionIdBySession[legacyProviderKey] ?? null, browserMode },
         }) ?? "failed";
       },
-    });
+    };
+    if (options?.front) messageQueueStore.getState().enqueueFront(key, entry);
+    else messageQueueStore.getState().enqueue(key, entry);
     setDraftBySession((previous) => ({ ...previous, [activeSessionKey]: "" }));
     updateComposerMentions("", EMPTY_MENTIONS);
     setAttachmentsBySession((previous) => ({ ...previous, [activeSessionKey]: [] }));
@@ -4592,26 +4622,62 @@ Task: `
       return next;
     });
     setQuotePreviewSessionKey((previous) => previous === activeSessionKey ? null : previous);
-    showToast(t("agentsWorkspace.queue.enqueued"));
+    if (!options?.silent) showToast(t("agentsWorkspace.queue.enqueued"));
+    return true;
   }
 
   const appleComposer = usesAppleKeyboard();
   const activeMessageQueue = messageQueues[activeQueueKey];
   const composerQueues = Boolean(activeSessionLiveTurn || activeMessageQueue?.messages.length);
   const creatingConversation = Boolean(activeSessionLiveTurn?.composerDraftKey && !runBindings.current.has(activeSessionLiveTurn.runId));
-  const canSubmitComposer = !remoteAiBlocked && !mountedActiveTerminal && !creatingConversation
-    && Boolean(activeDraft.trim() || activeReferences.length || forwardedQuoteBySession[activeSessionKey] || attachmentsBySession[activeSessionKey]?.length);
-  function submitComposer() {
+  const hasComposerDraft = Boolean(
+    activeDraft.trim() || activeReferences.length || forwardedQuoteBySession[activeSessionKey] || attachmentsBySession[activeSessionKey]?.length,
+  );
+  const canSubmitComposer = !remoteAiBlocked && !mountedActiveTerminal && !creatingConversation && hasComposerDraft;
+  const prefersInterruptOnEnter = activeTool !== "antigravity";
+  const showSplitSubmit = composerQueues && hasComposerDraft;
+  const showPrimarySubmit = !activeSessionLiveTurn || hasComposerDraft;
+  const primarySubmitMode: "send" | "interrupt" | "queue" = !composerQueues
+    ? "send"
+    : prefersInterruptOnEnter
+      ? "interrupt"
+      : "queue";
+  const primaryInterruptLabel = t(activeSessionLiveTurn ? "agentsWorkspace.queue.interruptAndSend" : "agentsWorkspace.queue.sendNow");
+  const primaryInterruptShortcutKey = activeSessionLiveTurn ? "agentsWorkspace.queue.interruptAndSendShortcut" : "agentsWorkspace.queue.sendNowShortcut";
+  const enterShortcut = formatCommandShortcut("Enter", appleComposer);
+  const altEnterShortcut = formatCommandShortcut("Alt+Enter", appleComposer);
+
+  function submitComposer(mode?: "interrupt" | "queue") {
     if (!canSubmitComposer || suggestionsOpen || composerComposing) return;
+    setSubmitMenuAnchor(null);
     const draft = { text: activeDraft, quote: forwardedQuoteBySession[activeSessionKey],
       attachments: attachmentsBySession[activeSessionKey] ?? [], references: activeReferences, mentions: activeMentions };
     setDismissedToken(suggestionKey);
     composerRef.current?.focus();
-    if (composerQueues) enqueueComposer(draft);
-    else void executeStreamingTurn({
-      session: activeSession, consumeComposerDraft: true, composerDraft: draft,
-      userMessage: composerMessage(draft, t),
-    });
+    if (!composerQueues) {
+      void executeStreamingTurn({
+        session: activeSession, consumeComposerDraft: true, composerDraft: draft,
+        userMessage: composerMessage(draft, t),
+      });
+      return;
+    }
+    const resolvedMode = mode ?? (prefersInterruptOnEnter ? "interrupt" : "queue");
+    if (resolvedMode === "queue") {
+      enqueueComposer(draft);
+      return;
+    }
+    if (!enqueueComposer(draft, { front: true, silent: true })) return;
+    if (activeSessionLiveTurn) {
+      void interruptLiveTurnForSend(activeSessionLiveTurn.requestId);
+    }
+  }
+
+  function handleSendQueuedNow(messageId: string) {
+    if (remoteAiBlocked || mountedActiveTerminal) return;
+    if (!messageQueueStore.getState().prioritize(activeQueueKey, messageId)) return;
+    if (activeSessionLiveTurn) {
+      void interruptLiveTurnForSend(activeSessionLiveTurn.requestId);
+    }
   }
   const sourceChoice = databaseChoices?.find((choice) => choice.value === snapshotSourceId);
   const databaseLabel = logicalDbName ?? sourceChoice?.label;
@@ -5357,6 +5423,8 @@ Task: `
                       hidden={viewMode !== "chat" || Boolean(readonlyConversation && !activeMessageQueue)}>
                       <AgentMessageQueue key={activeQueueKey} queueKey={activeQueueKey} queue={activeMessageQueue}
                         store={messageQueueStore} canResume={!remoteAiBlocked && !mountedActiveTerminal}
+                        liveRunning={Boolean(activeSessionLiveTurn)}
+                        onSendNow={handleSendQueuedNow}
                         onFocusComposer={() => composerRef.current?.focus()} />
                       {!readonlyConversation && <>
                       <div className="agents-composer-context-bar" role="group" aria-label={t("agentsWorkspace.contextComposerSummary")}>
@@ -5600,7 +5668,13 @@ Task: `
                         aria-activedescendant={suggestionsOpen && activeSuggestion ? composerOptionId(suggestionListId, activeSuggestion.id) : undefined}
                         placeholder={mountedActiveTerminal
                           ? t("agentsWorkspace.progress.terminalDraftHint")
-                          : t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
+                          : activeSessionLiveTurn
+                            ? t(prefersInterruptOnEnter ? "agentsWorkspace.queue.runningInterruptPlaceholder" : "agentsWorkspace.queue.runningQueuePlaceholder", {
+                                tool: NATIVE_TOOL_LABELS[activeTool],
+                                primary: enterShortcut,
+                                secondary: altEnterShortcut,
+                              })
+                            : t("agentsWorkspace.chatPlaceholder", { tool: NATIVE_TOOL_LABELS[activeTool] })}
                         title={mountedActiveTerminal ? t("agentsWorkspace.progress.terminalDraftHint") : undefined}
                         onChange={(event) => {
                           const input = event.currentTarget;
@@ -5658,9 +5732,14 @@ Task: `
                               return;
                             }
                           }
-                          if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
-                            event.preventDefault();
-                            if (!event.repeat) submitComposer();
+                          if (event.key === "Enter" && !event.shiftKey) {
+                            if (event.altKey && !event.metaKey && !event.ctrlKey && composerQueues) {
+                              event.preventDefault();
+                              if (!event.repeat) submitComposer(prefersInterruptOnEnter ? "queue" : "interrupt");
+                            } else if (!event.altKey) {
+                              event.preventDefault();
+                              if (!event.repeat) submitComposer();
+                            }
                           }
                         }}
                       />
@@ -5744,26 +5823,65 @@ Task: `
                               type="button"
                               variant="secondary"
                               size="small"
+                              className={hasComposerDraft ? "agents-composer-stop-compact" : undefined}
                               title={t("agentsWorkspace.stopRun")}
+                              aria-label={t("agentsWorkspace.stopRun")}
                               onClick={() => void stopLiveTurn(activeSessionLiveTurn.requestId)}
                             >
                               <ActionIcon name="stop" />
-                              {t("agentsWorkspace.stopRun")}
+                              {!hasComposerDraft && t("agentsWorkspace.stopRun")}
                             </Button>
                           )}
-                          <Button
-                            type="button"
-                            variant="primary"
-                            size="small"
-                            disabled={!canSubmitComposer || suggestionsOpen || composerComposing}
-                            title={t(composerQueues ? "agentsWorkspace.queue.enqueueShortcut" : "agentsWorkspace.contextSendShortcut", {
-                              shortcut: formatCommandShortcut("Enter", appleComposer),
-                            })}
-                            aria-keyshortcuts="Enter"
-                            onClick={submitComposer}
-                          >
-                            {t(composerQueues ? "agentsWorkspace.queue.enqueue" : "agentsWorkspace.sendMessage")}
-                          </Button>
+                          {showPrimarySubmit && (
+                            showSplitSubmit ? (
+                              <div className="agents-composer-submit-split">
+                                <Button
+                                  type="button"
+                                  variant="primary"
+                                  size="small"
+                                  className="agents-composer-submit-main"
+                                  disabled={!canSubmitComposer || suggestionsOpen || composerComposing}
+                                  title={t(primarySubmitMode === "interrupt" ? primaryInterruptShortcutKey : "agentsWorkspace.queue.enqueueShortcut", {
+                                    shortcut: enterShortcut,
+                                  })}
+                                  aria-keyshortcuts="Enter"
+                                  onClick={() => submitComposer(primarySubmitMode === "interrupt" ? "interrupt" : "queue")}
+                                >
+                                  {primarySubmitMode === "interrupt" ? primaryInterruptLabel : t("agentsWorkspace.queue.enqueue")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="primary"
+                                  size="small"
+                                  className="agents-composer-submit-caret"
+                                  disabled={!canSubmitComposer || suggestionsOpen || composerComposing}
+                                  aria-label={t("agentsWorkspace.queue.moreSendOptions")}
+                                  aria-haspopup="menu"
+                                  aria-expanded={Boolean(submitMenuAnchor)}
+                                  onClick={(event) => {
+                                    const target = event.currentTarget;
+                                    setSubmitMenuAnchor((current) => current ? null : target);
+                                  }}
+                                >
+                                  <ActionIcon name="chevronDown" />
+                                </Button>
+                              </div>
+                            ) : (
+                              <Button
+                                type="button"
+                                variant="primary"
+                                size="small"
+                                disabled={!canSubmitComposer || suggestionsOpen || composerComposing}
+                                title={t("agentsWorkspace.contextSendShortcut", {
+                                  shortcut: enterShortcut,
+                                })}
+                                aria-keyshortcuts="Enter"
+                                onClick={() => submitComposer()}
+                              >
+                                {t("agentsWorkspace.sendMessage")}
+                              </Button>
+                            )
+                          )}
                         </div>
                       </div>
                     </div>
@@ -5971,6 +6089,45 @@ Task: `
           showName={false}
           actions={buildForwardMenuActions(forwardMenu.replyText)}
           onClose={() => setForwardMenu(null)}
+        />
+      )}
+      {submitMenuAnchor && showSplitSubmit && (
+        <SchemaObjectMenu
+          anchor={submitMenuAnchor}
+          align="end"
+          name={t("agentsWorkspace.queue.moreSendOptions")}
+          showName={false}
+          actions={prefersInterruptOnEnter ? [
+            {
+              label: primaryInterruptLabel,
+              leading: <ActionIcon name={activeSessionLiveTurn ? "bolt" : "play"} />,
+              trailing: <kbd className="schema-menu-shortcut" aria-hidden="true">{enterShortcut}</kbd>,
+              run: () => submitComposer("interrupt"),
+            },
+            {
+              label: t("agentsWorkspace.queue.enqueue"),
+              leading: <ActionIcon name="list" />,
+              trailing: <kbd className="schema-menu-shortcut" aria-hidden="true">{altEnterShortcut}</kbd>,
+              run: () => submitComposer("queue"),
+            },
+          ] : [
+            {
+              label: t("agentsWorkspace.queue.enqueue"),
+              leading: <ActionIcon name="list" />,
+              trailing: <kbd className="schema-menu-shortcut" aria-hidden="true">{enterShortcut}</kbd>,
+              run: () => submitComposer("queue"),
+            },
+            {
+              label: primaryInterruptLabel,
+              leading: <ActionIcon name={activeSessionLiveTurn ? "bolt" : "play"} />,
+              trailing: <kbd className="schema-menu-shortcut" aria-hidden="true">{altEnterShortcut}</kbd>,
+              run: () => submitComposer("interrupt"),
+            },
+          ]}
+          onClose={(restoreFocus) => {
+            if (restoreFocus) submitMenuAnchor.focus({ preventScroll: true });
+            setSubmitMenuAnchor(null);
+          }}
         />
       )}
       <WorkspaceNotification message={toast} onDismiss={() => setToast(null)} />

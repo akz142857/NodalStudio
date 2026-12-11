@@ -113,13 +113,15 @@ export function OpsTagEditorModal({
                 <div className="ops-icon-grid" role="radiogroup" aria-label={t("ops.tagEditor.icon")}>
                   {OPS_TAG_ICONS.map((candidate) => {
                     const selected = icon === candidate;
+                    const label = t(`ops.tagEditor.icons.${candidate}`);
                     return (
                       <button
                         key={candidate}
                         type="button"
                         role="radio"
                         aria-checked={selected}
-                        aria-label={candidate}
+                        aria-label={label}
+                        title={label}
                         className="ops-icon-choice"
                         data-selected={selected || undefined}
                         data-color={color !== "none" ? color : undefined}

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
 import { useIsFetching, useQueryClient, type QueryFilters } from "@tanstack/react-query";
 import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
@@ -29,6 +29,7 @@ interface Props {
   sessionId: string;
   terminalDirectory?: string;
   focusPathOnOpen: boolean;
+  uploadFilesOnOpen?: boolean;
   readPath: NonNullable<TerminalPlatform["readRemotePath"]>;
   onCopy: (text: string, success?: string) => void;
   visible?: boolean;
@@ -169,7 +170,7 @@ function RemotePathLoading({ floating }: { floating: boolean }) {
   </div>;
 }
 
-export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPathOnOpen, readPath, onCopy,
+export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPathOnOpen, uploadFilesOnOpen, readPath, onCopy,
   visible = true, transferPlatform, transferStore = noTransfers }: Props) {
   const { t } = useI18n();
   const client = useQueryClient();
@@ -181,6 +182,7 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
   const [treeHeight, setTreeHeight] = useState(() => readPanelWidth(STACKED_TREE.key, STACKED_TREE.initial, STACKED_TREE.min, STACKED_TREE.max));
   const [stacked, setStacked] = useState(false);
   const [request, setRequest] = useState<PathRequest>(() => ({ path: terminalDirectory ?? null, expectedKind: "directory" }));
+  const uploadRequest = useRef(uploadFilesOnOpen ? request : undefined);
   const [draft, setDraft] = useState(request.path ?? "");
   const [result, setResult] = useState<PathResult>();
   const [root, setRoot] = useState<string>();
@@ -208,6 +210,12 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
       await client.invalidateQueries(filters);
     });
   }, [client, sessionId, transferPlatform, transferStore]);
+
+  const settleUploadRequest = useEffectEvent((loadedRequest: PathRequest, directory?: string) => {
+    if (uploadRequest.current !== loadedRequest) return;
+    uploadRequest.current = undefined;
+    if (visible && loadedRequest === request && directory) startTransfer({ kind: "uploadFiles", directory });
+  });
 
   const dropFiles = useCallback((directory: string, token: string | null) => {
     if (token) startTransfer({ kind: "uploadDrop", directory, token });
@@ -274,6 +282,7 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
     }).then((node) => {
       if (!active) return;
       if (request.expectedKind && node.kind !== request.expectedKind) {
+        settleUploadRequest(request);
         setResult({ request, failure: "unavailable" });
         return;
       }
@@ -283,13 +292,17 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
         setPreview(undefined);
         setDirectoryRefreshError(undefined);
         setDraft((value) => value === (request.path ?? "") ? node.path : value);
+        settleUploadRequest(request, node.path);
       } else {
         // Wrapping a single generated line can make the reader measure it repeatedly.
         setPreview({ ...node, path: request.path ?? "", wrap: !/^[^\r\n]{4096}/m.test(node.text) });
       }
       setResult({ request });
     }, (failure: unknown) => {
-      if (active) setResult({ request, failure });
+      if (active) {
+        settleUploadRequest(request);
+        setResult({ request, failure });
+      }
     });
     return () => { active = false; };
   }, [client, readPath, request, sessionId]);

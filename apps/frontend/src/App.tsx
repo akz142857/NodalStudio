@@ -227,13 +227,16 @@ export function App() {
   useSystemAccent();
   const appleKeyboard = usesAppleKeyboard();
   const macosTitlebarOverlay = appleKeyboard && platform.onWindowFullscreenChange !== undefined;
-  const [macosWindowFullscreen, setMacosWindowFullscreen] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!macosTitlebarOverlay || !platform.onWindowFullscreenChange) return;
+    const root = document.documentElement;
+    root.dataset.macosTitlebar = "overlay";
     let active = true;
     let unlisten: (() => void) | undefined;
     void platform.onWindowFullscreenChange((fullscreen) => {
-      if (active) setMacosWindowFullscreen(fullscreen);
+      if (!active) return;
+      if (fullscreen) root.dataset.macosFullscreen = "true";
+      else delete root.dataset.macosFullscreen;
     }).then((stop) => {
       if (active) unlisten = stop;
       else stop();
@@ -241,19 +244,10 @@ export function App() {
     return () => {
       active = false;
       unlisten?.();
-    };
-  }, [macosTitlebarOverlay]);
-  useEffect(() => {
-    const root = document.documentElement;
-    if (macosTitlebarOverlay) root.dataset.macosTitlebar = "overlay";
-    else delete root.dataset.macosTitlebar;
-    if (macosTitlebarOverlay && macosWindowFullscreen) root.dataset.macosFullscreen = "true";
-    else delete root.dataset.macosFullscreen;
-    return () => {
       delete root.dataset.macosTitlebar;
       delete root.dataset.macosFullscreen;
     };
-  }, [macosTitlebarOverlay, macosWindowFullscreen]);
+  }, [macosTitlebarOverlay]);
   const queryClient = useQueryClient();
   const [snapshot, setSnapshot] = useState<DatabaseSnapshot>();
   const [historyPreview, setHistoryPreview] = useState(false);

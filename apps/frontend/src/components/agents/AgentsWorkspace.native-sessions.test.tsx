@@ -22,7 +22,9 @@ import type { NativePreviewTurn } from "./native-session-reader";
 
 vi.mock("../../platform/desktop-invoke", () => ({ invoke: vi.fn() }));
 vi.mock("../../platform/agent-cli-driver", async (original) => ({
-  ...await original<typeof import("../../platform/agent-cli-driver")>(), runAgentCliTurn: vi.fn(),
+  ...await original<typeof import("../../platform/agent-cli-driver")>(),
+  runAgentCliTurn: vi.fn(),
+  cancelAgentCliTurn: vi.fn().mockResolvedValue(true),
   computeWorkspaceDiffFingerprint: vi.fn().mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }),
   listenAgentOrchestratorEvents: vi.fn(),
   listenCodexAppServerTurnEvents: vi.fn(),
@@ -994,7 +996,8 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(finish).toHaveLength(1));
     for (const value of ["Edit this", "Remove this", "Run after edited"]) {
       fireEvent.change(input, { target: { value } });
-      fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+      fireEvent.click(screen.getByRole("button", { name: "More send options" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add to Queue" }));
     }
     expect(input).toHaveValue("");
     const queue = screen.getByRole("region", { name: "Queued messages" });
@@ -1045,8 +1048,8 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(resumeSave).toBeDefined());
 
     fireEvent.change(input, { target: { value: "A follow-up during setup" } });
-    const addToQueue = screen.getByRole("button", { name: "Add to Queue" });
-    expect(addToQueue).toBeDisabled();
+    const interruptAndSend = screen.getByRole("button", { name: "Interrupt & Send" });
+    expect(interruptAndSend).toBeDisabled();
     fireEvent.keyDown(input, { key: "Enter" });
     expect(input).toHaveValue("A follow-up during setup");
     expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument();
@@ -1055,7 +1058,7 @@ describe("project-native Codex conversations", () => {
     await act(() => { resumeSave?.(); return Promise.resolve(); });
     await waitFor(() => expect(finishFirst).toBeDefined());
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("A follow-up during setup");
-    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter", altKey: true });
     const queue = screen.getByRole("region", { name: "Queued messages" });
     expect(within(queue).getByText("A follow-up during setup")).toBeVisible();
     await act(() => { finishFirst?.(); return Promise.resolve(); });
@@ -1083,7 +1086,7 @@ describe("project-native Codex conversations", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(complete).toHaveLength(1));
     fireEvent.change(input, { target: { value: "Follow-up to retain" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
     const queue = screen.getByRole("region", { name: "Queued messages" });
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     await act(() => { stop[0](); return Promise.resolve(); });
@@ -1130,7 +1133,7 @@ describe("project-native Codex conversations", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(finishFirst).toBeDefined());
     fireEvent.change(input, { target: { value: "Follow-up with a database reference" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
     allowed = false;
     await act(() => { finishFirst?.(); return Promise.resolve(); });
     expect(await screen.findByText(/The database scope or access changed/)).toBeVisible();
@@ -1175,7 +1178,7 @@ describe("project-native Codex conversations", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(finishFirst).toBeDefined());
     fireEvent.change(input, { target: { value: "Review the same commit" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
     headCommit = "b-different";
     await act(() => { finishFirst?.(); return Promise.resolve(); });
     const queue = screen.getByRole("region", { name: "Queued messages" });
@@ -1384,7 +1387,7 @@ describe("project-native Codex conversations", () => {
     }
     await choose("＠Review", /Review Agent/);
     expect(editor).toHaveValue("@Review Agent ");
-    expect(screen.getByRole("button", { name: "Add to Queue" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Interrupt & Send" })).toBeEnabled();
     editor.setSelectionRange("@Review Agent".length, "@Review Agent".length);
     fireEvent.select(editor);
     fireEvent.keyDown(editor, { key: "Backspace" });
@@ -1405,7 +1408,7 @@ describe("project-native Codex conversations", () => {
     await choose(`${editor.value}@obsolete`, /obsolete\.ts/);
     expect(editor).toHaveValue("@Review Agent Inspect @main.orders @main.open_orders @orders.ts @obsolete.ts ");
     expect(screen.queryByRole("group", { name: "Message references" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    fireEvent.keyDown(editor, { key: "Enter", altKey: true });
     expect(screen.queryByRole("group", { name: "Message references" })).not.toBeInTheDocument();
     expect(screen.getByText(/References \(5\)/)).toBeVisible();
 
@@ -1600,6 +1603,102 @@ describe("project-native Codex conversations", () => {
       view.unmount();
       expect(kill).toHaveBeenCalledWith("bound");
     } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("hides disabled submit while running, lets Enter interrupt-and-send on Codex, and lets queued rows interrupt immediately", async () => {
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead" }];
+    vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] });
+    const cancels: (() => void)[] = [];
+    const completes: (() => void)[] = [];
+    vi.mocked(runAgentCliTurn).mockImplementation(input => new Promise<AgentCliTurnResult>((resolve, reject) => {
+      cancels.push(() => reject(new Error("cancelled::Request cancelled by user.")));
+      completes.push(() => resolve({ requestId: input.requestId, providerSessionId: "native-A", content: "Done", exitCode: 0, completedAt: new Date().toISOString() }));
+    }));
+    render(workspace(project(tree), client()));
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "Initial long turn" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(cancels).toHaveLength(1));
+
+    // Empty composer while running shows Stop only, with no disabled Send / Add to Queue button.
+    expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add to Queue" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Interrupt & Send" })).not.toBeInTheDocument();
+
+    // Typing reveals compact Stop + Interrupt & Send (default Enter) + dropdown Add to Queue.
+    fireEvent.change(input, { target: { value: "Steer direction now" } });
+    expect(screen.getByRole("button", { name: "Stop" })).toHaveClass("agents-composer-stop-compact");
+    expect(screen.getByRole("button", { name: "Interrupt & Send" })).toBeEnabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveValue("");
+
+    await act(() => { cancels[0](); return Promise.resolve(); });
+    await waitFor(() => expect(cancels).toHaveLength(2));
+    expect(input).toHaveValue("");
+    expect(vi.mocked(runAgentCliTurn).mock.calls[1][0].prompt).toContain("Steer direction now");
+
+    // Queue a later message with Alt+Enter, then click its inline Interrupt & Send button.
+    fireEvent.change(input, { target: { value: "Queued then promoted" } });
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    expect(cancels).toHaveLength(2);
+    fireEvent.click(within(queue).getByRole("button", { name: /Interrupt and send Queued then promoted/ }));
+
+    await act(() => { cancels[1](); return Promise.resolve(); });
+    await waitFor(() => expect(cancels).toHaveLength(3));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[2][0].prompt).toContain("Queued then promoted");
+    await act(() => { completes[2](); return Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
+  });
+
+  it("defaults Enter to Add to Queue on Antigravity while still allowing Alt+Enter interrupt-and-send", async () => {
+    discoverable = [];
+    const installed = await detectNativeAgentTools();
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([
+      ...installed,
+      { ...installed[0], id: "antigravity", displayName: "Google Antigravity", binaryName: "agy" },
+    ]);
+    await saveAgentRole({ ...createLeadAgent("repo", "Project lead", "Check the project", "antigravity"),
+      runtime: { cliSandbox: "workspace_write" } });
+    rows = [{ ...summary, engine: "antigravity", source: "nodal", roleId: "lead" }];
+    vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] });
+    const cancels: (() => void)[] = [];
+    const completes: (() => void)[] = [];
+    vi.mocked(runAgentCliTurn).mockImplementation(input => new Promise<AgentCliTurnResult>((resolve, reject) => {
+      cancels.push(() => reject(new Error("cancelled::Request cancelled by user.")));
+      completes.push(() => resolve({ requestId: input.requestId, providerSessionId: "native-A", content: "Done", exitCode: 0, completedAt: new Date().toISOString() }));
+    }));
+    render(workspace(project(tree), client()));
+    fireEvent.click(await screen.findByRole("button", { name: /Project lead.*AGY/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "First Antigravity turn" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(cancels).toHaveLength(1));
+
+    // Antigravity primary action on Enter is Add to Queue.
+    fireEvent.change(input, { target: { value: "Wait for Antigravity" } });
+    expect(screen.getByRole("button", { name: "Add to Queue" })).toBeEnabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    expect(within(queue).getByText("Wait for Antigravity")).toBeVisible();
+    expect(cancels).toHaveLength(1);
+
+    // Alt+Enter on Antigravity still interrupts and prioritizes ahead of the queued message.
+    fireEvent.change(input, { target: { value: "Urgent redirect" } });
+    fireEvent.keyDown(input, { key: "Enter", altKey: true });
+    await act(() => { cancels[0](); return Promise.resolve(); });
+    await waitFor(() => expect(cancels).toHaveLength(2));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[1][0].prompt).toContain("Urgent redirect");
+    await act(() => { completes[1](); return Promise.resolve(); });
+    await waitFor(() => expect(cancels).toHaveLength(3));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[2][0].prompt).toContain("Wait for Antigravity");
+    await act(() => { completes[2](); return Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
   });
 
   // Explicit benchmark. Measures React mount to DOM content on a warm QueryClient in jsdom,

@@ -43,6 +43,7 @@ export interface TerminalPaneModel {
   requestedShell?: string;
   sshHostId?: string;
   sshHostName?: string;
+  sshSessionNumber?: number;
   cwd?: string;
   lastCommandExitCode?: number;
   oscTitle?: string;
@@ -61,6 +62,15 @@ export interface TerminalPaneModel {
   errorCode?: TerminalErrorCode;
   errorMessage?: string;
   restartNonce: number;
+}
+
+export interface SshHostSession {
+  tabId: string;
+  paneId: string;
+  title: string;
+  status: TerminalPaneModel["status"];
+  active: boolean;
+  inSplit: boolean;
 }
 
 export type SplitNode =

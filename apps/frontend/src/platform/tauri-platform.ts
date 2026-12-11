@@ -125,22 +125,14 @@ export class TauriPlatform implements NodalStudioPlatform {
   async onWindowFullscreenChange(callback: (fullscreen: boolean) => void): Promise<() => void> {
     const appWindow = getCurrentWindow();
     let disposed = false;
-    let lastFullscreen: boolean | undefined;
-    const syncFullscreen = async () => {
-      try {
-        const fullscreen = await appWindow.isFullscreen();
-        if (!disposed && fullscreen !== lastFullscreen) {
-          lastFullscreen = fullscreen;
-          callback(fullscreen);
-        }
-      } catch {
-        // Ignore transient window state query errors during teardown.
-      }
-    };
-    void syncFullscreen();
-    const unlisten = await appWindow.onResized(() => {
-      void syncFullscreen();
+    let receivedTransition = false;
+    const unlisten = await appWindow.listen<boolean>("nodalstudio-window-fullscreen", ({ payload }) => {
+      receivedTransition = true;
+      if (!disposed) callback(payload);
     });
+    void appWindow.isFullscreen().then((fullscreen) => {
+      if (!disposed && !receivedTransition) callback(fullscreen);
+    }).catch(() => {});
     return () => {
       disposed = true;
       unlisten();
@@ -313,7 +305,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     deleteTag: (tagId) => invoke("ops_delete_tag", { tagId }),
     scanSshConfig: () => invoke("ops_scan_ssh_config"),
     pickPrivateKey: () => invoke("ops_pick_private_key"),
-    connectTunnel: (hostId) => invoke("ops_connect_tunnel", { hostId }),
+    connectTunnel: (hostId, ruleIds) => invoke("ops_connect_tunnel", { hostId, ruleIds }),
     disconnectTunnel: (hostId) => invoke("ops_disconnect_tunnel", { hostId }),
     disconnectAllTunnels: () => invoke("ops_disconnect_all_tunnels"),
     getTunnelStatuses: () => invoke("ops_get_tunnel_statuses"),

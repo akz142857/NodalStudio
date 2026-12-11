@@ -3,7 +3,7 @@ import type { AgentDraftAttachment } from "../agent-draft-attachments";
 import type { ComposerMention, ComposerReference } from "../composer-references";
 
 export type QueuePauseReason = "stopped" | "failed" | "uncertain" | "worktree" | "review" | "database" | "reference" | "unavailable" | "authorization";
-export type QueuedTurnResult = "completed" | QueuePauseReason;
+export type QueuedTurnResult = "completed" | "superseded" | QueuePauseReason;
 
 export interface QueuedMessageDraft {
   text: string;
@@ -30,6 +30,8 @@ export interface MessageQueue {
 interface AgentMessageQueueState {
   queues: Record<string, MessageQueue>;
   enqueue: (key: string, message: QueuedMessage) => void;
+  enqueueFront: (key: string, message: QueuedMessage) => void;
+  prioritize: (key: string, id: string) => boolean;
   edit: (key: string, id: string) => void;
   updateEdit: (key: string, draft: QueuedMessageDraft) => void;
   finishEdit: (key: string, save: boolean) => void;
@@ -60,6 +62,29 @@ export function createAgentMessageQueue() {
     return {
       queues: {},
       enqueue: (key, message) => update(key, (queue) => ({ ...queue, messages: [...queue.messages, message] })),
+      enqueueFront: (key, message) => update(key, (queue) => {
+        const sendingIndex = queue.sending ? queue.messages.findIndex((entry) => entry.id === queue.sending) : -1;
+        const insertAt = sendingIndex >= 0 ? sendingIndex + 1 : 0;
+        const messages = [...queue.messages];
+        messages.splice(insertAt, 0, message);
+        return { ...queue, messages, pause: undefined };
+      }),
+      prioritize: (key, id) => {
+        let moved = false;
+        update(key, (queue) => {
+          if (queue.sending === id || queue.editing?.id === id) return queue;
+          const index = queue.messages.findIndex((entry) => entry.id === id);
+          if (index < 0) return queue;
+          moved = true;
+          const target = queue.messages[index];
+          const remaining = queue.messages.filter((entry) => entry.id !== id);
+          const sendingIndex = queue.sending ? remaining.findIndex((entry) => entry.id === queue.sending) : -1;
+          const insertAt = sendingIndex >= 0 ? sendingIndex + 1 : 0;
+          remaining.splice(insertAt, 0, target);
+          return { ...queue, messages: remaining, pause: undefined };
+        });
+        return moved;
+      },
       edit: (key, id) => update(key, (queue) => {
         const message = queue.messages.find((entry) => entry.id === id);
         if (!message || queue.editing || queue.sending === id) return queue;
@@ -102,7 +127,7 @@ export function createAgentMessageQueue() {
       },
       finish: (key, id, result) => update(key, (queue) => {
         if (queue.sending !== id) return queue;
-        return result === "completed"
+        return result === "completed" || result === "superseded"
           ? { ...queue, sending: undefined, messages: queue.messages.filter((message) => message.id !== id) }
           : { ...queue, sending: undefined, pause: queue.pause ?? result };
       }),

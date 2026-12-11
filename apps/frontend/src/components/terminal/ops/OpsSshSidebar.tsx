@@ -3,6 +3,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
@@ -18,6 +19,7 @@ import type {
 import { ActionIcon } from "../../ActionIcon";
 import { IconButton } from "../../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../../SchemaObjectMenu";
+import type { SshHostSession } from "../terminal-types";
 import {
   filterOpsHosts,
   isTunnelActive,
@@ -32,15 +34,18 @@ export interface OpsSshSidebarProps {
   tags: OpsTag[];
   hosts: SshHostProfile[];
   runtimes: Record<string, HostTunnelRuntime>;
-  sshHostSessions?: Record<string, { running: number; spawning: number }>;
+  sshHostSessions?: Record<string, SshHostSession[]>;
   filter: OpsFilter;
   search: string;
   expandedHostIds: Record<string, boolean>;
   onSearchChange: (search: string) => void;
   onToggleExpandHost: (hostId: string) => void;
   onOpenSsh: (host: SshHostProfile, inSplit?: boolean) => void;
-  onToggleTunnel: (host: SshHostProfile) => void;
-  onToggleRuleEnabled: (host: SshHostProfile, ruleId: string) => void;
+  onSelectSshSession: (tabId: string, paneId: string) => void;
+  onCloseSshSession: (tabId: string, paneId: string) => void;
+  onRetrySshSession: (tabId: string, paneId: string) => void;
+  onStartTunnels: (hostId: string, ruleIds: string[]) => Promise<boolean>;
+  onStopTunnels: (hostId: string) => void;
   onCopyText: (text: string, label: string) => void;
   onCopySshCommand: (host: SshHostProfile, includeTunnels: boolean) => void;
   onCreateHost: () => void;
@@ -59,22 +64,53 @@ function translateOptional(t: Translate, key: string, fallback: string): string 
   return translated === key ? fallback : translated;
 }
 
-function formatRuleShort(rule: PortForwardRule): { kindBadge: string; localEndpoint: string; remoteEndpoint?: string } {
+const tunnelKindLabels = {
+  local: "ops.editor.localForwarding",
+  remote: "ops.editor.remoteForwarding",
+  dynamic: "ops.editor.dynamicForwarding",
+} as const;
+
+function formatRuleShort(rule: PortForwardRule): { kindLetter: string; localEndpoint: string; remoteEndpoint?: string; compactRoute: string } {
+  const bindPort = `:${rule.bindPort}`;
+  const bindEndpoint = `${rule.bindHost}${bindPort}`;
   if (rule.kind === "dynamic") {
-    return { kindBadge: "D", localEndpoint: `${rule.bindHost}:${rule.bindPort}` };
+    return { kindLetter: "D", localEndpoint: bindEndpoint, compactRoute: bindPort };
   }
-  const target = `${rule.targetHost ?? "127.0.0.1"}:${rule.targetPort ?? ""}`;
+  const targetPort = `:${rule.targetPort ?? ""}`;
+  const target = `${rule.targetHost ?? "127.0.0.1"}${targetPort}`;
   if (rule.kind === "remote") {
     return {
-      kindBadge: "R",
+      kindLetter: "R",
       localEndpoint: target,
-      remoteEndpoint: `${rule.bindHost}:${rule.bindPort}`,
+      remoteEndpoint: bindEndpoint,
+      compactRoute: `${targetPort} → ${bindPort}`,
     };
   }
   return {
-    kindBadge: "L",
-    localEndpoint: `${rule.bindHost}:${rule.bindPort}`,
+    kindLetter: "L",
+    localEndpoint: bindEndpoint,
     remoteEndpoint: target,
+    compactRoute: `${bindPort} → ${targetPort}`,
+  };
+}
+
+function moveSessionFocus(event: KeyboardEvent<HTMLUListElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const offset = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+  if (offset === 0) return;
+  const targets = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".ops-host-session-target"));
+  const focused = targets.findIndex((target) => target === event.target);
+  if (focused < 0) return;
+  event.preventDefault();
+  targets[focused + offset]?.focus();
+}
+
+function subscribeToWindowFocus(onChange: () => void) {
+  window.addEventListener("focus", onChange);
+  window.addEventListener("blur", onChange);
+  return () => {
+    window.removeEventListener("focus", onChange);
+    window.removeEventListener("blur", onChange);
   };
 }
 
@@ -92,8 +128,11 @@ export function OpsSshSidebar({
   onSearchChange,
   onToggleExpandHost,
   onOpenSsh,
-  onToggleTunnel,
-  onToggleRuleEnabled,
+  onSelectSshSession,
+  onCloseSshSession,
+  onRetrySshSession,
+  onStartTunnels,
+  onStopTunnels,
   onCopyText,
   onCopySshCommand,
   onCreateHost,
@@ -107,8 +146,12 @@ export function OpsSshSidebar({
   onDisconnectAll,
 }: OpsSshSidebarProps) {
   const { t } = useI18n();
+  const windowFocused = useSyncExternalStore(subscribeToWindowFocus, () => document.hasFocus(), () => false);
   const savedHostsListId = useId();
   const [savedHostsCollapsed, setSavedHostsCollapsed] = useState(false);
+  const [expandedSessionHosts, setExpandedSessionHosts] = useState<Record<string, boolean>>({});
+  const [tunnelSelection, setTunnelSelection] = useState<Record<string, string[]>>({});
+  const [startingTunnelHosts, setStartingTunnelHosts] = useState<Record<string, number>>({});
   const sidebarRef = useRef<HTMLElement | null>(null);
   const savedHostsSectionRef = useRef<HTMLElement | null>(null);
   const savedHostsListRef = useRef<HTMLUListElement | null>(null);
@@ -124,6 +167,7 @@ export function OpsSshSidebar({
     y?: number;
     anchor?: HTMLElement;
     origin?: HTMLElement;
+    hostId?: string;
     title: string;
     actions: SchemaObjectMenuAction[];
   } | null>(null);
@@ -133,8 +177,7 @@ export function OpsSshSidebar({
 
   function isHostRunning(host: SshHostProfile): boolean {
     if (isTunnelActive(runtimes[host.id])) return true;
-    const sshSession = sshHostSessions?.[host.id];
-    return Boolean(sshSession && (sshSession.running > 0 || sshSession.spawning > 0));
+    return sshHostSessions?.[host.id]?.some(({ status }) => status === "running" || status === "starting") ?? false;
   }
 
   const showConnectedSection = filter.kind !== "active";
@@ -267,30 +310,49 @@ export function OpsSshSidebar({
       : []),
   ];
 
+  function openHostSession(host: SshHostProfile, inSplit = false) {
+    setExpandedSessionHosts((current) => current[host.id] === true ? current : { ...current, [host.id]: true });
+    onOpenSsh(host, inSplit);
+  }
+
+  function toggleTunnelSelection(hostId: string, ruleId: string) {
+    setTunnelSelection((current) => {
+      const selected = current[hostId] ?? [];
+      return {
+        ...current,
+        [hostId]: selected.includes(ruleId) ? selected.filter((id) => id !== ruleId) : [...selected, ruleId],
+      };
+    });
+  }
+
+  async function startTunnels(hostId: string, ruleIds: string[]) {
+    setStartingTunnelHosts((current) => ({ ...current, [hostId]: (current[hostId] ?? 0) + 1 }));
+    try {
+      if (await onStartTunnels(hostId, ruleIds)) {
+        setTunnelSelection((current) => ({
+          ...current,
+          [hostId]: (current[hostId] ?? []).filter((id) => !ruleIds.includes(id)),
+        }));
+      }
+    } finally {
+      setStartingTunnelHosts((current) => {
+        const nextCount = (current[hostId] ?? 1) - 1;
+        if (nextCount > 0) return { ...current, [hostId]: nextCount };
+        const rest = { ...current };
+        delete rest[hostId];
+        return rest;
+      });
+    }
+  }
+
   function buildHostMenuActions(host: SshHostProfile): SchemaObjectMenuAction[] {
-    const runtime = runtimes[host.id];
-    const running = isTunnelActive(runtime);
     const hasEnabledTunnels = host.tunnels.some((rule) => rule.enabled);
     return [
-      { label: t("ops.menu.openSsh"), run: () => onOpenSsh(host, false) },
-      { label: t("ops.menu.openSshSplit"), run: () => onOpenSsh(host, true) },
-      ...(host.tunnels.length > 0
-        ? [
-            {
-              label: t(running ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels"),
-              separatorBefore: true,
-              disabled: !running && !hasEnabledTunnels,
-              run: () => onToggleTunnel(host),
-            },
-            {
-              label: t("ops.menu.detailsAndLogs"),
-              run: () => onEditHost(host, "details"),
-            },
-          ]
-        : []),
+      { label: t("ops.menu.openSsh"), run: () => openHostSession(host) },
+      { label: t("ops.menu.openSshSplit"), run: () => openHostSession(host, true) },
       {
         label: t("ops.menu.editHost"),
-        separatorBefore: host.tunnels.length === 0,
+        separatorBefore: true,
         run: () => onEditHost(host, "config"),
       },
       { label: t("ops.menu.duplicateHost"), run: () => onDuplicateHost(host) },
@@ -311,17 +373,24 @@ export function OpsSshSidebar({
             },
           ]
         : []),
+      ...(host.tunnels.length > 0
+        ? [{ label: t("ops.menu.detailsAndLogs"), run: () => onEditHost(host, "details") }]
+        : []),
       {
         label: t("ops.menu.deleteHost"),
         separatorBefore: true,
+        danger: true,
         run: () => onDeleteHost(host),
       },
     ];
   }
 
-  function showHostContextMenu(
+  function showContextMenu(
     event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>,
-    host: SshHostProfile,
+    trigger: HTMLElement,
+    title: string,
+    actions: SchemaObjectMenuAction[],
+    hostId?: string,
   ) {
     event.preventDefault();
     event.stopPropagation();
@@ -329,29 +398,88 @@ export function OpsSshSidebar({
       event.type === "contextmenu" &&
       "clientX" in event &&
       (event.clientX !== 0 || event.clientY !== 0);
-    if (isMouse) {
-      setMenu({
-        x: event.clientX,
-        y: event.clientY,
-        origin: event.currentTarget,
-        title: host.name,
-        actions: buildHostMenuActions(host),
-      });
-    } else {
-      setMenu({
-        anchor: event.currentTarget,
-        title: host.name,
-        actions: buildHostMenuActions(host),
-      });
-    }
+    const position = isMouse
+      ? { x: event.clientX, y: event.clientY, origin: trigger }
+      : { anchor: trigger };
+    setMenu({ ...position, hostId, title, actions });
+  }
+
+  function showHostContextMenu(
+    event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>,
+    host: SshHostProfile,
+  ) {
+    const trigger = event.currentTarget.querySelector<HTMLElement>("[data-ops-host-menu]") ?? event.currentTarget;
+    showContextMenu(event, trigger, host.name, buildHostMenuActions(host), host.id);
+  }
+
+  function showTunnelContextMenu(
+    event: MouseEvent<HTMLLIElement> | KeyboardEvent<HTMLLIElement>,
+    ruleName: string,
+    localEndpoint: string,
+  ) {
+    const row = event.currentTarget;
+    const trigger = event.type === "keydown" && event.target instanceof HTMLElement
+      ? event.target
+      : row.querySelector<HTMLInputElement>("input:enabled") ?? row;
+    showContextMenu(event, trigger, ruleName, [{
+      label: t("ops.menu.copyTunnelEndpoint"),
+      run: () => onCopyText(localEndpoint, t("ops.copiedEndpoint", { value0: localEndpoint })),
+    }]);
+  }
+
+  function renderHostSessions(host: SshHostProfile, sessions: SshHostSession[]) {
+    if (sessions.length === 0) return null;
+    const listId = `${id}-sessions-${host.id}`;
+    const expanded = expandedSessionHosts[host.id] ?? true;
+    return (
+      <div className="ops-host-group ops-host-session-group">
+        <div className="ops-host-group-head">
+          <button
+            type="button"
+            className="ops-host-group-summary"
+            aria-controls={listId}
+            aria-expanded={expanded}
+            onClick={() => setExpandedSessionHosts((current) => ({ ...current, [host.id]: !(current[host.id] ?? true) }))}
+          >
+            <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />
+            <span>{t(sessions.length === 1 ? "ops.sessions.single" : "ops.sessions.count", { value0: sessions.length })}</span>
+          </button>
+        </div>
+        <ul id={listId} className="ops-host-session-list" aria-label={t("ops.sessions.forHost", { value0: host.name })}
+          hidden={!expanded} onKeyDown={moveSessionFocus}>
+          {sessions.map(({ tabId, paneId, title, status, active, inSplit }) => (
+            <li key={paneId} className="ops-host-session" data-current={active || undefined}>
+              <button type="button" className="ops-host-session-target" title={title} aria-label={title}
+                aria-describedby={`${listId}-${paneId}-status`} aria-current={active || undefined}
+                onClick={() => onSelectSshSession(tabId, paneId)}>
+                <span className="ops-host-status-dot" data-state={status === "running" ? "connected" : status === "starting" ? "connecting" : status} aria-hidden="true" />
+                <span className="ops-host-session-text">
+                  <span className="ops-host-session-title">{title}</span>
+                  <span id={`${listId}-${paneId}-status`} className="ops-host-session-meta">
+                    {inSplit && <span>{t("ops.sessions.inSplit")}{" "}</span>}
+                    <span className={status === "running" ? "visually-hidden" : undefined}>{t(`ops.sessions.status.${status}`)}</span>
+                  </span>
+                </span>
+              </button>
+              {(status === "error" || status === "exited") && (
+                <IconButton className="ops-host-action-btn" icon="refresh" label={t("ops.sessions.retryFor", { value0: title })}
+                  onClick={() => onRetrySshSession(tabId, paneId)} />
+              )}
+              <IconButton className="ops-host-action-btn ops-host-session-close" icon="close" label={t("ops.sessions.closeFor", { value0: title })}
+                onClick={() => onCloseSshSession(tabId, paneId)} />
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
   }
 
   function renderHostCard(host: SshHostProfile) {
     const runtime = runtimes[host.id];
     const tunnelState = runtime?.state ?? "disconnected";
-    const sshSession = sshHostSessions?.[host.id];
-    const hasRunningSsh = Boolean(sshSession && sshSession.running > 0);
-    const hasSpawningSsh = Boolean(sshSession && sshSession.spawning > 0);
+    const sessions = sshHostSessions?.[host.id] ?? [];
+    const hasRunningSsh = sessions.some(({ status }) => status === "running");
+    const hasSpawningSsh = sessions.some(({ status }) => status === "starting");
     const state =
       tunnelState === "error"
         ? "error"
@@ -361,7 +489,15 @@ export function OpsSshSidebar({
             ? "connecting"
             : "disconnected";
     const running = isTunnelActive(runtime);
-    const enabledTunnels = host.tunnels.filter((rule) => rule.enabled);
+    const activeRuleIds = running ? runtime?.activeRuleIds ?? [] : [];
+    const connectedRuleIds = running ? runtime?.connectedRuleIds ?? (tunnelState === "connected" ? activeRuleIds : []) : [];
+    const selectedRuleIds = host.tunnels
+      .filter(({ id }) => tunnelSelection[host.id]?.includes(id) && !activeRuleIds.includes(id))
+      .map(({ id }) => id);
+    const hasSelection = selectedRuleIds.length > 0;
+    const canStopTunnels = running && !hasSelection;
+    const showTunnelAction = hasSelection || canStopTunnels;
+    const startingTunnels = (startingTunnelHosts[host.id] ?? 0) > 0;
     const expanded = Boolean(expandedHostIds[host.id]);
     const envColor = resolveHostColor(host, tags);
     const endpoint = `${host.username}@${host.host}${host.port !== 22 ? `:${host.port}` : ""}`;
@@ -375,7 +511,6 @@ export function OpsSshSidebar({
     const primaryTag = displayTags[0];
     const extraTagCount = Math.max(0, displayTags.length - 1);
     const allTagNamesTitle = hostTags.map((tag) => tag.name).join(", ");
-    const activeSshCount = sshSession?.running ?? 0;
 
     return (
       <li
@@ -383,39 +518,19 @@ export function OpsSshSidebar({
         className="ops-host-card"
         data-state={state}
         data-color={envColor !== "none" ? envColor : undefined}
+        onContextMenu={(event) => showHostContextMenu(event, host)}
       >
-        <div
-          className="ops-host-row"
-          role="button"
-          tabIndex={0}
-          aria-label={`${host.name} (${endpoint})`}
-          title={runtime?.lastError ? `${stateLabel}: ${runtime.lastError}` : `${endpoint} · ${stateLabel}`}
-          onDoubleClick={() => onOpenSsh(host, false)}
-          onContextMenu={(event) => showHostContextMenu(event, host)}
-          onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return;
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              onOpenSsh(host, false);
-            } else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-              showHostContextMenu(event, host);
-            }
-          }}
-        >
+        <div className="ops-host-row">
           <span
             className="ops-host-status-dot"
             data-state={state}
             aria-label={stateLabel}
           />
 
-          <div className="ops-host-meta">
+          <div className="ops-host-meta" onDoubleClick={() => openHostSession(host)}
+            title={runtime?.lastError ? `${stateLabel}: ${runtime.lastError}` : `${endpoint} · ${stateLabel}`}>
             <div className="ops-host-title-line">
               <strong className="ops-host-name">{host.name}</strong>
-              {activeSshCount > 1 && (
-                <span className="ops-host-session-count" title={t("ops.status.connected")}>
-                  ×{activeSshCount}
-                </span>
-              )}
               {host.credentialNeedsRebind && (
                 <span
                   className="ops-tab-count-pill"
@@ -449,44 +564,28 @@ export function OpsSshSidebar({
             </div>
           </div>
 
-          <div className="ops-host-actions" onClick={(event) => event.stopPropagation()}>
-            <button
-              type="button"
-              className="ops-host-action-btn"
-              title={t("ops.menu.openSsh")}
-              aria-label={t("ops.openSshFor", { value0: host.name })}
-              onClick={() => onOpenSsh(host, false)}
-            >
-              <ActionIcon name="terminal" />
-            </button>
-
-            {host.tunnels.length > 0 && (
-              <button
-                type="button"
-                className="ops-host-action-btn ops-tunnel-toggle-btn"
-                data-active={running || undefined}
-                disabled={!running && enabledTunnels.length === 0}
-                title={t(running ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels")}
-                aria-label={t(
-                  running ? "ops.disconnectTunnelsFor" : "ops.connectTunnelsFor",
-                  { value0: host.name },
-                )}
-                aria-pressed={running}
-                onClick={() => onToggleTunnel(host)}
-              >
-                <ActionIcon name="bolt" />
-              </button>
-            )}
-
+          <div className="ops-host-row-actions">
+            <Button size="small" variant="ghost" className="ops-host-new-session"
+              aria-label={t("ops.openSshFor", { value0: host.name })} title={t("ops.menu.openSsh")}
+              onClick={() => openHostSession(host)}>
+              <ActionIcon name="terminalAdd" />
+              <span className="ops-host-new-session-label">{t("ops.menu.openSsh")}</span>
+            </Button>
             <button
               type="button"
               className="ops-host-action-btn"
               title={t("ops.hostActions")}
               aria-label={t("ops.hostActionsFor", { value0: host.name })}
               aria-haspopup="menu"
+              aria-expanded={menu?.hostId === host.id}
+              data-ops-host-menu
+              onKeyDown={(event) => {
+                if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) showHostContextMenu(event, host);
+              }}
               onClick={(event) =>
                 setMenu({
                   anchor: event.currentTarget,
+                  hostId: host.id,
                   title: host.name,
                   actions: buildHostMenuActions(host),
                 })
@@ -497,7 +596,7 @@ export function OpsSshSidebar({
           </div>
         </div>
 
-        {state === "error" && runtime?.lastError && (
+        {runtime?.lastError && tunnelState !== "reconnecting" && (
           <button
             type="button"
             className="ops-host-error-line"
@@ -508,7 +607,7 @@ export function OpsSshSidebar({
           </button>
         )}
 
-        {host.credentialNeedsRebind && !(state === "error" && runtime?.lastError) && (
+        {host.credentialNeedsRebind && !runtime?.lastError && (
           <button
             type="button"
             className="ops-host-error-line"
@@ -526,71 +625,107 @@ export function OpsSshSidebar({
           </button>
         )}
 
+        {renderHostSessions(host, sessions)}
+
         {host.tunnels.length > 0 && (
-          <div className="ops-host-tunnels-wrap">
-            <button
-              type="button"
-              className="ops-host-tunnels-summary"
-              aria-expanded={expanded}
-              onClick={() => onToggleExpandHost(host.id)}
-            >
-              <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />
-              <span>
-                {running
-                  ? t("ops.tunnelsSummaryActive", {
-                      value0: runtime?.activeRuleIds.length ?? enabledTunnels.length,
-                      value1: host.tunnels.length,
-                    })
-                  : t("ops.tunnelsSummaryCount", { value0: host.tunnels.length })}
-              </span>
-            </button>
+          <div className="ops-host-group">
+            <div className="ops-host-group-head ops-tunnel-group-head">
+              <button type="button" className="ops-host-group-summary" aria-expanded={expanded} onClick={() => onToggleExpandHost(host.id)}>
+                <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />
+                <span>
+                  {connectedRuleIds.length > 0
+                    ? t("ops.tunnelsSummaryActive", {
+                        value0: connectedRuleIds.length,
+                        value1: host.tunnels.length,
+                      })
+                    : t("ops.tunnelsSummaryCount", { value0: host.tunnels.length })}
+                </span>
+              </button>
+              <Button
+                size="small"
+                variant="ghost"
+                className={`ops-host-group-action${canStopTunnels ? " ops-tunnel-stop-btn" : ""}`}
+                disabled={!showTunnelAction || (hasSelection && startingTunnels)}
+                aria-hidden={!showTunnelAction || undefined}
+                aria-label={t(canStopTunnels ? "ops.disconnectTunnelsFor" : "ops.connectTunnelsFor", { value0: host.name })}
+                onClick={() => {
+                  if (canStopTunnels) onStopTunnels(host.id);
+                  else void startTunnels(host.id, selectedRuleIds);
+                }}
+              >
+                <ActionIcon name="bolt" />{t(canStopTunnels ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels")}
+              </Button>
+            </div>
 
             {expanded && (
-              <ul className="ops-tunnel-chip-list">
+              <ul className="ops-tunnel-list" role="list">
                 {host.tunnels.map((rule) => {
                   const formatted = formatRuleShort(rule);
-                  const ruleActive = Boolean(
-                    running && runtime?.activeRuleIds.includes(rule.id),
-                  );
+                  const ruleActive = activeRuleIds.includes(rule.id);
+                  const ruleConnected = connectedRuleIds.includes(rule.id);
+                  const ruleName = rule.name || formatted.localEndpoint;
+                  const kindLabel = t(tunnelKindLabels[rule.kind]);
+                  const selected = selectedRuleIds.includes(rule.id);
+                  const selectionDisabled = ruleActive || startingTunnels;
+                  const route = formatted.remoteEndpoint
+                    ? `${formatted.localEndpoint} → ${formatted.remoteEndpoint}`
+                    : formatted.localEndpoint;
                   return (
                     <li
                       key={rule.id}
-                      className="ops-tunnel-chip"
-                      data-active={ruleActive || undefined}
-                      data-disabled={!rule.enabled || undefined}
-                    >
-                      <input
-                        type="checkbox"
-                        className="ops-tunnel-chip-check"
-                        checked={rule.enabled}
-                        aria-label={t("ops.toggleTunnelRule", {
-                          value0: rule.name || formatted.localEndpoint,
-                        })}
-                        onChange={() => onToggleRuleEnabled(host, rule.id)}
-                      />
-                      <span className="ops-tunnel-kind-badge" data-kind={rule.kind}>
-                        {formatted.kindBadge}
-                      </span>
-                      <button
-                        type="button"
-                        className="ops-tunnel-endpoint-btn"
-                        title={t("ops.clickToCopyLocal", { value0: formatted.localEndpoint })}
-                        onClick={() =>
-                          onCopyText(
-                            formatted.localEndpoint,
-                            t("ops.copiedEndpoint", { value0: formatted.localEndpoint }),
-                          )
+                      className="ops-tunnel-list-row"
+                      data-selected={selected || undefined}
+                      tabIndex={selectionDisabled ? 0 : undefined}
+                      aria-label={selectionDisabled ? ruleName : undefined}
+                      onContextMenu={(event) => showTunnelContextMenu(event, ruleName, formatted.localEndpoint)}
+                      onKeyDown={(event) => {
+                        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                          showTunnelContextMenu(event, ruleName, formatted.localEndpoint);
                         }
+                      }}
+                    >
+                      <label
+                        className="ops-tunnel-selection"
+                        onClick={(event) => {
+                          if (event.button !== 0 || event.ctrlKey) event.preventDefault();
+                        }}
+                        onAuxClick={(event) => {
+                          // WebKit also activates the checkbox from auxiliary clicks on its label.
+                          event.preventDefault();
+                        }}
                       >
-                        {rule.name ? (
-                          <span className="ops-tunnel-rule-name">{rule.name}</span>
-                        ) : null}
-                        <span className="ops-tunnel-rule-map">
-                          {formatted.remoteEndpoint
-                            ? `${formatted.localEndpoint} → ${formatted.remoteEndpoint}`
-                            : formatted.localEndpoint}
+                        <span className="ops-tunnel-checkbox">
+                          <input
+                            type="checkbox"
+                            className="ops-tunnel-chip-check"
+                            checked={selected}
+                            disabled={selectionDisabled}
+                            aria-label={t("ops.selectTunnelRule", { value0: ruleName })}
+                            aria-description={`${kindLabel} · ${route}`}
+                            onChange={() => toggleTunnelSelection(host.id, rule.id)}
+                          />
                         </span>
-                      </button>
+                        <span className="ops-tunnel-kind-marker" title={kindLabel} aria-hidden="true">
+                          {formatted.kindLetter}
+                        </span>
+                        <span className="ops-tunnel-info" title={route}>
+                          {rule.name && <span className="ops-tunnel-rule-name">{rule.name}</span>}
+                          <span className="ops-tunnel-rule-map" aria-hidden="true">
+                            <span className="ops-tunnel-route-full">{route}</span>
+                            <span className="ops-tunnel-route-compact">{formatted.compactRoute}</span>
+                          </span>
+                        </span>
+                      </label>
+                      <span className="ops-tunnel-row-action">
+                        {ruleActive ? (
+                          <span className="ops-host-status-dot" data-state={ruleConnected ? "connected" : "connecting"}
+                            role="img" aria-label={t(ruleConnected ? "ops.status.connected" : "ops.status.connecting")} />
+                        ) : !hasSelection && (
+                          <IconButton icon="bolt" className="ops-host-action-btn ops-tunnel-quick-start" disabled={startingTunnels}
+                            label={t("ops.connectTunnelRule", { value0: ruleName })}
+                            onClick={() => void startTunnels(host.id, [rule.id])} />
+                        )}
+                      </span>
                     </li>
                   );
                 })}
@@ -607,6 +742,7 @@ export function OpsSshSidebar({
       ref={sidebarRef}
       id={id}
       className="ops-ssh-sidebar"
+      data-window-focused={windowFocused || undefined}
       style={{ width: `${width}px` }}
       aria-label={t("ops.sidebarLabel")}
     >

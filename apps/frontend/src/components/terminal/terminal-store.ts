@@ -76,6 +76,15 @@ function sortPinnedFirst(tabs: TerminalTabModel[]): TerminalTabModel[] {
   return [...pinned, ...unpinned];
 }
 
+function nextSshSessionNumber(panes: Record<string, TerminalPaneModel>, hostId?: string) {
+  if (!hostId) return undefined;
+  let last = 0;
+  for (const pane of Object.values(panes)) {
+    if (pane.sshHostId === hostId) last = Math.max(last, pane.sshSessionNumber ?? 1);
+  }
+  return last + 1;
+}
+
 export function createTerminalStore() {
   return createStore<TerminalWorkspaceState>((set, get) => ({
     tabs: [],
@@ -94,6 +103,7 @@ export function createTerminalStore() {
         requestedShell: options?.shell,
         sshHostId: options?.sshHostId,
         sshHostName: options?.sshHostName,
+        sshSessionNumber: nextSshSessionNumber(get().panes, options?.sshHostId),
         shellName: options?.sshHostName ?? options?.shell ?? "shell",
         status: "starting",
         restartNonce: 0,
@@ -189,6 +199,7 @@ export function createTerminalStore() {
         requestedShell: inheritedSshHostId ? undefined : inheritedShell,
         sshHostId: inheritedSshHostId,
         sshHostName: inheritedSshHostName,
+        sshSessionNumber: nextSshSessionNumber(state.panes, inheritedSshHostId),
         shellName: inheritedSshHostName ?? inheritedShell ?? sourcePane?.shellName ?? "shell",
         status: "starting",
         restartNonce: 0,

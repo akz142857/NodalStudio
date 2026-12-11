@@ -108,11 +108,13 @@ mod schema_report;
 #[cfg(not(mobile))]
 mod startup_window;
 mod storage_errors;
+mod storage_maintenance;
 #[cfg(target_os = "macos")]
 mod system_appearance;
 mod table_ddl;
 mod table_row_counts;
 mod table_understanding;
+mod update_backups;
 mod updates;
 mod upgrade_celebration;
 
@@ -2597,6 +2599,7 @@ pub fn run() {
             });
             #[cfg(not(mobile))]
             startup_window::show_main_window(app)?;
+            storage_maintenance::start(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2604,6 +2607,10 @@ pub fn run() {
             terminal::remote_transfer::on_window_event(window, event);
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 startup_window::sync_window_background_for_theme(window, *theme);
+            }
+            #[cfg(target_os = "macos")]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                startup_window::remove_fullscreen_observer();
             }
             #[cfg(target_os = "macos")]
             if matches!(

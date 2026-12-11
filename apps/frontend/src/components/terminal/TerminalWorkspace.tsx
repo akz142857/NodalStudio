@@ -34,10 +34,11 @@ import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
 import { hasActiveTerminalComposition } from "./terminal-input";
 import { terminalPresetTheme } from "./terminal-theme";
-import { collectPaneIds } from "./terminal-tree";
+import { collectPaneIds, containsPane, formatSshSessionTitle, formatTabTitle } from "./terminal-tree";
 import type {
   FocusDirection,
   SplitSide,
+  SshHostSession,
   TerminalOpenRequest,
   TerminalPaneController,
   TerminalPaneModel,
@@ -135,7 +136,9 @@ export function TerminalWorkspace({
   const remotePane = Boolean(activePane?.sshHostId || activePane?.sessionKind === "ssh");
   const remoteFilesId = useId();
   const remoteFilesButton = useRef<HTMLButtonElement>(null);
-  const [remoteFiles, setRemoteFiles] = useState<{ paneId: string; sessionId: string; focusPathOnOpen: boolean }>();
+  const [remoteFiles, setRemoteFiles] = useState<{
+    paneId: string; sessionId: string; focusPathOnOpen: boolean; uploadRequestId?: string;
+  }>();
   const remoteFilesPane = remoteFiles ? panes[remoteFiles.paneId] : undefined;
   const filesSession = remoteFiles && remoteFileSession(remoteFilesPane) === remoteFiles.sessionId ? remoteFiles : undefined;
   const activeRemoteSession = remoteFileSession(activePane);
@@ -507,7 +510,6 @@ export function TerminalWorkspace({
       state.createTab({
         sshHostId: hostId,
         sshHostName: hostName,
-        customTitle: hostName,
         color,
       });
     },
@@ -706,6 +708,31 @@ export function TerminalWorkspace({
     [api, store],
   );
 
+  const handleSelectSshSession = useCallback((tabId: string, paneId: string) => {
+    const state = store.getState();
+    const tab = state.tabs.find((item) => item.id === tabId);
+    if (tab?.kind !== "terminal" || !containsPane(tab.root, paneId)) return;
+    if (tab.zoomedPaneId && tab.zoomedPaneId !== paneId) {
+      state.toggleZoomPane(tabId, tab.zoomedPaneId);
+    }
+    state.setActivePane(tabId, paneId);
+    state.selectTab(tabId);
+    window.requestAnimationFrame(() => {
+      const current = store.getState();
+      const selected = current.tabs.find((item) => item.id === current.activeTabId);
+      if (selected?.kind === "terminal" && selected.activePaneId === paneId) {
+        controllersRef.current.get(paneId)?.focus();
+      }
+    });
+  }, [store]);
+
+  const handleRetrySshSession = useCallback((tabId: string, paneId: string) => {
+    const pane = store.getState().panes[paneId];
+    if (pane?.status !== "error" && pane?.status !== "exited") return;
+    handleSelectSshSession(tabId, paneId);
+    handleRestartPane(paneId);
+  }, [handleRestartPane, handleSelectSshSession, store]);
+
   const selectTabByIndex = useCallback(
     (index: number, selectLastIfFewer = false) => {
       const state = store.getState();
@@ -837,16 +864,26 @@ export function TerminalWorkspace({
   };
 
   const sshHostSessions = useMemo(() => {
-    const counts: Record<string, { running: number; spawning: number }> = {};
-    for (const pane of Object.values(panes)) {
-      if (!pane.sshHostId) continue;
-      const entry = counts[pane.sshHostId] ?? { running: 0, spawning: 0 };
-      if (pane.status === "running") entry.running += 1;
-      else if (pane.status === "starting") entry.spawning += 1;
-      counts[pane.sshHostId] = entry;
+    const sessions: Record<string, SshHostSession[]> = {};
+    for (const tab of tabs) {
+      if (tab.kind !== "terminal") continue;
+      const paneIds = collectPaneIds(tab.root);
+      const inSplit = paneIds.length > 1;
+      for (const paneId of paneIds) {
+        const pane = panes[paneId];
+        if (!pane?.sshHostId) continue;
+        (sessions[pane.sshHostId] ??= []).push({
+          tabId: tab.id,
+          paneId,
+          title: inSplit ? formatSshSessionTitle(pane) : formatTabTitle(tab, panes),
+          status: pane.status,
+          active: tab.id === activeTabId && tab.activePaneId === paneId,
+          inSplit,
+        });
+      }
     }
-    return counts;
-  }, [panes]);
+    return sessions;
+  }, [activeTabId, panes, tabs]);
 
   return (
     <section
@@ -864,6 +901,9 @@ export function TerminalWorkspace({
           setSidebarOpen={resolvedSetSidebarOpen}
           sshHostSessions={sshHostSessions}
           onOpenSshTerminal={handleOpenSshTerminal}
+          onSelectSshSession={handleSelectSshSession}
+          onCloseSshSession={handleClosePane}
+          onRetrySshSession={handleRetrySshSession}
           onNotify={showToast}
         />
       )}
@@ -975,6 +1015,7 @@ export function TerminalWorkspace({
                   renderPane={(paneId) => {
                     const pane = panes[paneId];
                     if (!pane) return null;
+                    const uploadSession = api.remoteTransfers && api.readRemotePath ? remoteFileSession(pane) : undefined;
                     return (
                       <TerminalPane
                         key={pane.paneId}
@@ -998,6 +1039,10 @@ export function TerminalWorkspace({
                         onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
                         onPaneAttention={() => handlePaneAttention(tab.id)}
                         onNotify={showToast}
+                        onUploadFiles={uploadSession ? () => setRemoteFiles({
+                          paneId, sessionId: uploadSession, focusPathOnOpen: false, uploadRequestId: crypto.randomUUID(),
+                        }) : undefined}
+                        remoteTransferInProgress={uploadSession === activeRemoteSession && transferring}
                         onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tab.id, id, exitCode, signal, livedMs)}
                         onClosePane={(id) => handleClosePane(tab.id, id)}
                         onRestartPane={handleRestartPane}
@@ -1013,9 +1058,10 @@ export function TerminalWorkspace({
           })
         )}
 
-        {filesSession && api.readRemotePath && <TerminalRemoteFilesPanel key={filesSession.sessionId}
+        {filesSession && api.readRemotePath && <TerminalRemoteFilesPanel key={filesSession.uploadRequestId ?? filesSession.sessionId}
           id={remoteFilesId} sessionId={filesSession.sessionId} visible={visible && remoteFilesOpen}
           host={remoteFilesPane?.sshHostName || remoteFilesPane?.shellName || "SSH"} terminalDirectory={remoteFilesPane?.cwd}
+          uploadFilesOnOpen={Boolean(filesSession.uploadRequestId)}
           focusPathOnOpen={filesSession.focusPathOnOpen} readPath={api.readRemotePath} onCopy={copyWorkspaceText} onClose={closeRemoteFiles}
           transferPlatform={api.remoteTransfers} transferStore={remoteTransferStore} />}
 

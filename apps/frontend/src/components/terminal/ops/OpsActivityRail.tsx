@@ -30,7 +30,7 @@ export function OpsActivityRail({
   const activeTunnelHosts = hosts.filter((host) => isTunnelActive(runtimes[host.id])).length;
   const activeTunnelRules = hosts.reduce((total, host) => {
     const rt = runtimes[host.id];
-    return rt?.state === "connected" ? total + rt.activeRuleIds.length : total;
+    return total + (rt?.connectedRuleIds?.length ?? (rt?.state === "connected" ? rt.activeRuleIds.length : 0));
   }, 0);
 
   const isAllSelected = sidebarOpen && filter.kind === "all";

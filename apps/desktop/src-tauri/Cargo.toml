@@ -80,6 +80,7 @@ russh-sftp = "4.0.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 macos-fs = { path = "../../../crates/macos-fs" }
+macos-window = { path = "../../../crates/macos-window" }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAppearance", "NSApplication", "NSButton", "NSColor", "NSColorSpace", "NSPasteboard", "NSPasteboardItem", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSFileManager", "NSString", "NSURL"] }

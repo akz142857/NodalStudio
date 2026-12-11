@@ -39,6 +39,11 @@ pub(crate) enum OpsTagIcon {
     Flame,
     Globe,
     Terminal,
+    Home,
+    Work,
+    Office,
+    Laptop,
+    Cpu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

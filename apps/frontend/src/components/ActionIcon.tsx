@@ -26,6 +26,8 @@ const paths = {
   export: <><path d="M12 15V3m-4 4 4-4 4 4M5 11v9h14v-9" /></>,
   chart: <><path d="M4 20V10m8 10V4m8 16v-7" /></>,
   copy: <><rect x="8" y="8" width="12" height="13" rx="2" /><path d="M16 8V3H3v13h5" /></>,
+  textSelection: <path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M8 10h8m-8 4h5" />,
+  textLine: <><rect x="3.5" y="9" width="17" height="6" rx="1.5" /><path d="M6 5h12m-12 7h9m-9 7h12" /></>,
   paste: <><rect x="8" y="2.5" width="8" height="3.5" rx="1" /><path d="M8 4H6a2 2 0 0 0-2 2v13.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" /></>,
   clipboardWrite: <><rect x="8" y="2.5" width="8" height="3.5" rx="1" /><path d="M8 4H6a2 2 0 0 0-2 2v13.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2M12 9v8m-3-3 3 3 3-3" /></>,
   selectAll: <><rect x="3.5" y="3.5" width="17" height="17" rx="2" strokeDasharray="3.5 2.5" /><path d="M8 9h8M8 12h8M8 15h5" /></>,
@@ -92,6 +94,7 @@ const paths = {
   grid: <><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></>,
   sliders: <><path d="M4 6h5m6 0h5M4 12h10m6 0h0M4 18h2m6 0h8" /><circle cx="12" cy="6" r="3" /><circle cx="17" cy="12" r="3" /><circle cx="9" cy="18" r="3" /></>,
   terminal: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4" /></>,
+  terminalAdd: <path d="M12 19.5H5.5A2.5 2.5 0 0 1 3 17V7a2.5 2.5 0 0 1 2.5-2.5h13A2.5 2.5 0 0 1 21 7v4M7 9.5l3 2.5-3 2.5M18 13.5v8m-4-4h8" />,
   pin: <path d="M15 4.5 19.5 9l-2 2-1.5-.5-3.5 3.5.5 3.5-1.5 1.5-3.25-3.25L4 20l4.25-4.25L5 12.5 6.5 11l3.5.5 3.5-3.5-.5-1.5Z" />,
   splitRight: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" /></>,
   splitDown: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 12h18" /></>,
@@ -102,6 +105,11 @@ const paths = {
   rocket: <><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09Z" /><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2Z" /><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5" /></>,
   flame: <path d="M12 3c.5 3-1.5 4.8-1.5 7 0 1.2.8 2 1.8 2 1.3 0 2.2-1.1 2.2-2.6 0-.7-.1-1.4-.4-2.1C16.8 9 18.5 11.4 18.5 14a6.5 6.5 0 1 1-13 0c0-3.2 2-5.6 4-7.5 1.1-1 2.1-2 2.5-3.5Z" />,
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3.5 9h17M3.5 15h17M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18" /></>,
+  home: <><path d="M3.5 10.5 12 3.5l8.5 7" /><path d="M5.5 9v10a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5V9" /><path d="M9.5 20.5v-6a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v6" /></>,
+  work: <><rect x="3.5" y="7.5" width="17" height="12.5" rx="2.25" /><path d="M8.5 7.5V5.75A1.75 1.75 0 0 1 10.25 4h3.5a1.75 1.75 0 0 1 1.75 1.75V7.5M3.5 12.25h17M10.5 12.25v1.5h3v-1.5" /></>,
+  office: <><path d="M4.5 20.5V5.5A1.5 1.5 0 0 1 6 4h7a1.5 1.5 0 0 1 1.5 1.5v15M14.5 10H18a1.5 1.5 0 0 1 1.5 1.5v9M3 20.5h18" /><path d="M7.5 8h1M10.5 8h1M7.5 11.5h1M10.5 11.5h1M8.25 20.5V16h2.5v4.5M16.75 13.5h.5M16.75 16.5h.5" /></>,
+  laptop: <><rect x="4.5" y="5" width="15" height="11" rx="1.75" /><path d="M2.5 19h19" /></>,
+  cpu: <><rect x="6.5" y="6.5" width="11" height="11" rx="2" /><rect x="9.75" y="9.75" width="4.5" height="4.5" rx="0.75" /><path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3" /></>,
   code: <path d="m8 8-4 4 4 4m8-8 4 4-4 4m-5.5 2 3-12" />,
   bolt: <path d="M13 2.5 5 13.5h6l-1 8 9-11h-6l1-8Z" />,
   comment: <><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.4 0-2.7-.3-3.9-.9L3.5 20.5l1.4-4.7A8.4 8.4 0 0 1 4 11.5a8.5 8.5 0 1 1 17 0Z" /><path d="M8.5 10.5h7M8.5 14h4.5" /></>,
@@ -257,6 +265,42 @@ const solidPaths: Partial<Record<ActionIconName, ReactNode>> = {
     <>
       <rect x="2.75" y="3.75" width="18.5" height="16.5" rx="2.75" fill="currentColor" stroke="none" />
       <path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="2" />
+    </>
+  ),
+  home: (
+    <>
+      <path d="M11.35 3.1a1 1 0 0 1 1.3 0l8.35 6.9a.75.75 0 0 1-.48 1.33H19v7.42A2 2 0 0 1 17 20.75H7a2 2 0 0 1-2-2v-7.42H3.48A.75.75 0 0 1 3 10l8.35-6.9Z" fill="currentColor" stroke="none" />
+      <path d="M9.75 20.75v-6.25a1 1 0 0 1 1-1h2.5a1 1 0 0 1 1 1v6.25Z" fill="var(--ds-icon-cutout, var(--ds-window))" stroke="none" />
+    </>
+  ),
+  work: (
+    <>
+      <path d="M8.5 7.5V5.75A1.75 1.75 0 0 1 10.25 4h3.5a1.75 1.75 0 0 1 1.75 1.75V7.5" strokeWidth="1.9" />
+      <rect x="3" y="7.25" width="18" height="13.25" rx="2.5" fill="currentColor" stroke="none" />
+      <path d="M3 12.25h18" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="1.6" />
+      <rect x="10.25" y="11" width="3.5" height="2.5" rx="0.75" fill="var(--ds-icon-cutout, var(--ds-window))" stroke="none" />
+    </>
+  ),
+  office: (
+    <>
+      <path d="M14.5 9.75H18A1.75 1.75 0 0 1 19.75 11.5V20.5H14.5V9.75Z" fill="currentColor" stroke="none" opacity="0.78" />
+      <path d="M4.25 5.5A1.75 1.75 0 0 1 6 3.75h7A1.75 1.75 0 0 1 14.75 5.5v15H4.25v-15Z" fill="currentColor" stroke="none" />
+      <path d="M3 20.5h18" strokeWidth="1.75" />
+      <path d="M7.5 8h1.2M10.3 8h1.2M7.5 11.5h1.2M10.3 11.5h1.2M16.5 13.5h1M16.5 16.5h1" stroke="var(--ds-icon-cutout, var(--ds-window))" strokeWidth="1.75" />
+      <rect x="8.25" y="15.75" width="2.5" height="4.75" rx="0.5" fill="var(--ds-icon-cutout, var(--ds-window))" stroke="none" />
+    </>
+  ),
+  laptop: (
+    <>
+      <rect x="4" y="4.75" width="16" height="11.5" rx="2" fill="currentColor" stroke="none" />
+      <path d="M2.5 19h19" strokeWidth="2.3" />
+    </>
+  ),
+  cpu: (
+    <>
+      <path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3" strokeWidth="2" />
+      <rect x="6" y="6" width="12" height="12" rx="2.25" fill="currentColor" stroke="none" />
+      <rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="var(--ds-icon-cutout, var(--ds-window))" stroke="none" />
     </>
   ),
 };

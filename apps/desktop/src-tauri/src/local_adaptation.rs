@@ -34,6 +34,18 @@ const TABLES: [&str; 4] = [
     "adapt_alias_disambig",
 ];
 
+async fn expire_signals(tx: &mut Transaction<'_, Sqlite>, now: i64) -> Result<(), sqlx::Error> {
+    for table in TABLES {
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE last_used_ms < ?"
+        )))
+        .bind(now - MAX_AGE)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 fn pack_state(enabled: bool, generation: u64) -> u64 {
     (generation << 1) | u64::from(enabled)
 }
@@ -372,6 +384,20 @@ impl LocalAdaptation {
         Ok(deleted)
     }
 
+    pub(crate) async fn prune_expired(&self) -> Result<(), sqlx::Error> {
+        let _guard = self.lock().await;
+        if !local_sqlite_cache::is_regular_cache_file(&self.path).await? {
+            return Ok(());
+        }
+        let Some(pool) = self.try_open_existing().await? else {
+            return Ok(());
+        };
+        let mut tx = pool.begin().await?;
+        expire_signals(&mut tx, chrono::Utc::now().timestamp_millis()).await?;
+        tx.commit().await?;
+        local_sqlite_cache::reclaim_free_pages(&pool).await
+    }
+
     // The caller holds the mutation lock until the source has also been removed from the main store.
     pub(crate) async fn clear_source_scopes(
         &self,
@@ -467,14 +493,7 @@ impl LocalAdaptation {
             };
             touched.insert((scope, kind, group));
         }
-        for table in TABLES {
-            sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE last_used_ms < ?"
-            )))
-            .bind(now - MAX_AGE)
-            .execute(&mut *tx)
-            .await?;
-        }
+        expire_signals(&mut tx, now).await?;
         for (scope, kind, group) in touched {
             kind.table().trim(&mut tx, &scope, &group, now).await?;
         }
@@ -730,6 +749,34 @@ mod tests {
         ConnectionSecurity, ConnectionSyncIdentity, SqliteFile, SshAuthentication, SshConfig,
         SslMode,
     };
+
+    #[tokio::test]
+    async fn adaptation_retention_expires_idle_cache_entries_without_new_observations() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = LocalAdaptation::new(directory.path(), true);
+        cache.prune_expired().await.unwrap();
+        assert!(!cache.path.exists());
+
+        let pool = cache.pool().await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO adapt_frecency (scope_key, entity_kind, entity_key, score, last_used_ms)
+             VALUES ('commands', 'command', 'expired', 1, ?),
+                    ('commands', 'command', 'recent', 1, ?)",
+        )
+        .bind(now - MAX_AGE - DAY_MS)
+        .bind(now - DAY_MS)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        cache.prune_expired().await.unwrap();
+        let keys: Vec<String> = sqlx::query_scalar("SELECT entity_key FROM adapt_frecency")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(keys, ["recent"]);
+    }
 
     fn profile(name: &str) -> DataSourceProfile {
         let now = chrono::Utc::now();

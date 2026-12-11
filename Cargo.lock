@@ -3027,6 +3027,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "macos-window"
+version = "1.8.7"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "macro_rules_attribute"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3311,6 +3321,7 @@ dependencies = [
  "ignore",
  "keyring",
  "macos-fs",
+ "macos-window",
  "mysql-adapter",
  "notify",
  "objc2",

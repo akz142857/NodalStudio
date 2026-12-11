@@ -5085,6 +5085,36 @@ a.agents-user-brief-ref:hover {
   gap: 8px;
 }
 
+.ds-surface .agents-composer-stop-compact {
+  width: var(--ds-control-height-small);
+  min-width: var(--ds-control-height-small);
+  padding: 0;
+}
+
+.agents-composer-submit-split {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.ds-surface .agents-composer-submit-main {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+  padding-inline-end: 8px;
+}
+
+.ds-surface .agents-composer-submit-caret {
+  min-width: 24px;
+  padding-inline: 5px;
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  border-inline-start: 1px solid color-mix(in srgb, var(--ds-on-accent) 26%, transparent);
+}
+
+.agents-composer-submit-caret > svg {
+  width: 12px;
+  height: 12px;
+}
+
 .agents-composer-direct-status {
   color: var(--ds-secondary);
   font-size: var(--ds-text-caption);
@@ -6700,9 +6730,25 @@ a.agents-user-brief-ref:hover {
   font-size: var(--ds-text-caption);
 }
 
+.agents-message-queue-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.ds-surface .agents-message-queue-send-now,
 .ds-surface .agents-message-queue-more {
   flex: none;
   padding-inline: 5px;
+}
+
+.ds-surface .agents-message-queue-send-now {
+  color: var(--ds-secondary);
+}
+
+.ds-surface .agents-message-queue-send-now:hover:not(:disabled) {
+  color: var(--ds-accent);
 }
 
 .agents-message-queue-editor {

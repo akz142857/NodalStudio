@@ -305,7 +305,7 @@ describe("startup workspace restoration", () => {
     }
   });
 
-  it("enables compact macOS overlay titlebar inset and clears it in fullscreen", async () => {
+  it("reserves the macOS titlebar inset as soon as fullscreen starts exiting", async () => {
     const { mount } = setup();
     const platform = getPlatform();
     const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(window.navigator, "platform");
@@ -334,10 +334,7 @@ describe("startup workspace restoration", () => {
       });
       expect(document.documentElement.dataset.macosFullscreen).toBe("true");
 
-      await act(async () => {
-        emitFullscreen?.(false);
-        await Promise.resolve();
-      });
+      emitFullscreen?.(false);
       expect(document.documentElement.dataset.macosFullscreen).toBeUndefined();
 
       view.unmount();

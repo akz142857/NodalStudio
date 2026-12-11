@@ -110,15 +110,27 @@ confirmation asks the user to finish all other edits first.
 Installation from /Volumes or an unwritable application parent is rejected. Free
 space is checked for the application, temporary directory and data directory.
 SQLite VACUUM INTO creates a consistent backup that includes committed WAL data;
-PRAGMA quick_check validates it before application replacement. The previous app
-is copied with ditto. Backups are retained in the app data directory under
-update-backups/<old-version>-<unique-id>/ and are not automatically deleted in phase 1.
+PRAGMA quick_check validates it before application replacement. The updater copies
+the previous app with ditto, then publishes the app and database together under
+update-backups/<old-version>-<unique-id>/ before replacing the installed app.
 A replacement error attempts to restore the previous app and displays a retry or
 manual recovery message. This does not implement automatic rollback after a new
 version launches or after a database schema migration. Do not point an older app at
 a database with a newer schema. The tested first-phase versions share schema v5.
 On macOS, a helper waits for the old process to exit and opens the installed bundle
 through LaunchServices, so the new application gets a normal visible window.
+
+Local storage maintenance
+Maintenance runs in the background after launch and every 24 hours while the app is
+open. It keeps the newest complete backup for each of the three most recently backed-up
+versions. Abandoned staging and incomplete backup directories age out after seven days.
+The installer and backup cleanup share a lock to protect the active rollback copy.
+Application diagnostic logs expire after 30 days. Cleanup also removes the oldest logs
+toward a 50 MiB budget, protecting files written in the last 24 hours. The GitHub HTTP
+response cache keeps up to 30 days of responses and 64 MiB of response bodies. Local
+usage signals expire after 180 days. Maintenance reclaims unused pages in these caches
+when at least 16 MiB can be recovered and preserves the live database, GitHub accounts,
+repository bindings, managed worktrees, and backups saved outside the updater's directory.
 
 Local acceptance build (no real user data)
 Run Scripts/build_update_smoke.sh with Rust 1.95+, Node 24 and pnpm on the PATH.

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -25,6 +25,8 @@ use super::{
 const TOKEN_TTL_GH_CLI: Duration = Duration::from_mins(5);
 const TOKEN_TTL_KEYCHAIN: Duration = Duration::from_mins(10);
 const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_mins(5);
+const HTTP_CACHE_MAX_AGE: TimeDelta = TimeDelta::days(30);
+const HTTP_CACHE_TARGET_BYTES: i64 = 64 * 1024 * 1024;
 
 pub const GITHUB_CACHE_FILENAME: &str = "github-cache.sqlite3";
 
@@ -300,6 +302,10 @@ impl GitHubState {
     }
 
     async fn try_open_existing(&self) -> Result<Option<SqlitePool>, String> {
+        self.open_existing(true).await
+    }
+
+    async fn open_existing(&self, recover_corruption: bool) -> Result<Option<SqlitePool>, String> {
         let mut guard = self.pool.lock().await;
         if let Some(pool) = guard.as_ref() {
             return Ok(Some(pool.clone()));
@@ -310,10 +316,11 @@ impl GitHubState {
             {
                 Ok(pool) => pool,
                 Err(sqlx::Error::Database(ref error))
-                    if error
-                        .code()
-                        .and_then(|code| code.parse::<u32>().ok())
-                        .is_some_and(|code| matches!(code & 0xff, 11 | 26)) =>
+                    if recover_corruption
+                        && error
+                            .code()
+                            .and_then(|code| code.parse::<u32>().ok())
+                            .is_some_and(|code| matches!(code & 0xff, 11 | 26)) =>
                 {
                     let _ = local_sqlite_cache::remove_files(&self.cache_path).await;
                     return Ok(None);
@@ -748,6 +755,25 @@ impl GitHubState {
         Ok(affected)
     }
 
+    pub(crate) async fn prune_http_cache(&self) -> Result<(), String> {
+        if !local_sqlite_cache::is_regular_cache_file(&self.cache_path)
+            .await
+            .map_err(|_| "Unable to inspect the GitHub cache file.")?
+        {
+            return Ok(());
+        }
+        let Some(pool) = self.open_existing(false).await? else {
+            return Ok(());
+        };
+        let cutoff = (Utc::now() - HTTP_CACHE_MAX_AGE).to_rfc3339();
+        prune_http_payloads(&pool, &cutoff, HTTP_CACHE_TARGET_BYTES)
+            .await
+            .map_err(|_| "Unable to prune the GitHub HTTP cache.")?;
+        local_sqlite_cache::reclaim_free_pages(&pool)
+            .await
+            .map_err(|_| "Unable to reclaim unused GitHub cache space.".to_owned())
+    }
+
     /// Lists managed worktree records for a given `repo_key`.
     ///
     /// # Errors
@@ -916,6 +942,29 @@ impl GitHubState {
     }
 }
 
+async fn prune_http_payloads(
+    pool: &SqlitePool,
+    cutoff: &str,
+    target_bytes: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH recent AS (
+             SELECT cache_key, SUM(length(CAST(body_json AS BLOB))) OVER (
+                 ORDER BY julianday(fetched_at) DESC, cache_key ROWS UNBOUNDED PRECEDING
+             ) AS running_bytes
+             FROM github_http_cache
+             WHERE julianday(fetched_at) >= julianday(?1)
+         )
+         DELETE FROM github_http_cache
+         WHERE cache_key NOT IN (SELECT cache_key FROM recent WHERE running_bytes <= ?2)",
+    )
+    .bind(cutoff)
+    .bind(target_bytes)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Clears regenerable GitHub HTTP cache rows directly at `cache_dir` without requiring managed state.
 ///
 /// # Errors
@@ -1058,6 +1107,48 @@ fn row_to_managed_worktree(row: &sqlx::sqlite::SqliteRow) -> Option<GitHubManage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn http_cache_retention_applies_age_and_byte_limits_to_responses_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = GitHubState::new(dir.path());
+        let acct = GitHubAccountSummary {
+            id: "pat:github.com:alice".into(),
+            host: "github.com".into(),
+            login: "alice".into(),
+            source: GitHubAccountSource::Pat,
+            scopes: vec![],
+            avatar_url: None,
+            updated_at: "2026-12-06T00:00:00Z".into(),
+        };
+        state.upsert_account(&acct).await.unwrap();
+        let now = Utc::now();
+        for (key, days_ago) in [("expired", 31), ("older", 2), ("newer", 1)] {
+            state
+                .put_http_cache(
+                    key,
+                    &acct.id,
+                    None,
+                    "\"猫\"",
+                    &(now - TimeDelta::days(days_ago)).to_rfc3339(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        state.prune_http_cache().await.unwrap();
+        assert!(state.get_http_cache("expired").await.unwrap().is_none());
+        assert!(state.get_http_cache("older").await.unwrap().is_some());
+
+        let pool = state.pool().await.unwrap();
+        prune_http_payloads(&pool, &(now - HTTP_CACHE_MAX_AGE).to_rfc3339(), 6)
+            .await
+            .unwrap();
+        assert!(state.get_http_cache("older").await.unwrap().is_none());
+        assert!(state.get_http_cache("newer").await.unwrap().is_some());
+        assert_eq!(state.list_accounts().await.unwrap().as_slice(), &[acct]);
+    }
 
     #[tokio::test]
     async fn accounts_bindings_http_cache_and_worktrees_round_trip() {
