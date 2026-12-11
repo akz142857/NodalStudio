@@ -4,10 +4,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import { invoke } from "../../platform/desktop-invoke";
 import {
-  computeWorkspaceDiffFingerprint, listenAgentOrchestratorEvents, listenCodexAppServerTurnEvents,
+  computeWorkspaceDiffFingerprint, listenAgentCliTurnEvents, listenAgentOrchestratorEvents, listenCodexAppServerTurnEvents,
   respondAgentOrchestratorDecision, respondCodexNativeApproval, runAgentCliTurn,
-  type AgentCliTurnResult, type AgentOrchestratorEvent, type CodexAppServerTurnEvent, type OrchestratorPlan,
+  type AgentCliTurnEvent, type AgentCliTurnResult, type AgentOrchestratorEvent, type CodexAppServerTurnEvent, type OrchestratorPlan,
 } from "../../platform/agent-cli-driver";
+import type { ProjectPipeline } from "../../platform/agent-pipeline";
 import type { CodeReviewChange, CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform } from "../../platform/terminal";
 import type { LocalAgentSession, LocalAgentSessionInput, LocalSessionState } from "../../platform/local-agent-sessions";
@@ -26,6 +27,7 @@ vi.mock("../../platform/agent-cli-driver", async (original) => ({
   runAgentCliTurn: vi.fn(),
   cancelAgentCliTurn: vi.fn().mockResolvedValue(true),
   computeWorkspaceDiffFingerprint: vi.fn().mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }),
+  listenAgentCliTurnEvents: vi.fn(),
   listenAgentOrchestratorEvents: vi.fn(),
   listenCodexAppServerTurnEvents: vi.fn(),
   respondAgentOrchestratorDecision: vi.fn(),
@@ -107,13 +109,14 @@ let bookmarks: Map<string, string>;
 let createdSessions: number;
 let sessionStates: Map<string, LocalSessionState>;
 let beforeSessionSave: (() => Promise<void>) | undefined;
+let pipelineFixture: ProjectPipeline | null;
 
 function transport() {
   vi.mocked(invoke).mockImplementation(async (command, rawArgs) => {
     await Promise.resolve(); // The transport always replies on a later microtask.
     const args = rawArgs as Record<string, unknown> | undefined;
     switch (command) {
-      case "get_agent_pipeline": return {
+      case "get_agent_pipeline": return pipelineFixture ?? {
         plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
       };
       case "get_agent_pipeline_handoff": return null;
@@ -210,16 +213,23 @@ function changeScope() {
 }
 
 describe("project-native Codex conversations", () => {
+  let emitCli: ((event: AgentCliTurnEvent) => void) | undefined;
   let emitOrchestrator: ((event: AgentOrchestratorEvent) => void) | undefined;
   let emitCodex: ((event: CodexAppServerTurnEvent) => void) | undefined;
 
   beforeEach(() => {
     resetInMemoryAgentStoreForTests();
     localStorage.clear();
+    pipelineFixture = null;
     vi.clearAllMocks();
     vi.mocked(computeWorkspaceDiffFingerprint).mockReset();
     vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] });
     emitOrchestrator = undefined;
+    emitCli = undefined;
+    vi.mocked(listenAgentCliTurnEvents).mockImplementation(listener => {
+      emitCli = listener;
+      return Promise.resolve(() => { if (emitCli === listener) emitCli = undefined; });
+    });
     vi.mocked(listenAgentOrchestratorEvents).mockImplementation((listener) => {
       emitOrchestrator = listener;
       return Promise.resolve(() => { if (emitOrchestrator === listener) emitOrchestrator = undefined; });
@@ -275,8 +285,9 @@ describe("project-native Codex conversations", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
     expect(canvas()).toBeVisible();
-    expect(screen.queryByRole("heading", { name: "Task pipeline" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Back to task pipeline" }));
+    expect(screen.getByRole("region", { name: "Temporary conversation" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("button", { name: "Close conversation" }), { key: "Escape" });
     expect(canvas()).not.toBeVisible();
 
     fireEvent.click(role);
@@ -304,6 +315,12 @@ describe("project-native Codex conversations", () => {
     query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
     const view = render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
     fireEvent.click(await screen.findByRole("button", { name: /Export selected rows.*Ready to plan/ }));
+    const taskPage = view.container.querySelector(".agents-pipeline-page");
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
+    expect(taskPage).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Close conversation" }));
+    expect(screen.getByRole("heading", { name: task.title })).toBeVisible();
+    expect(view.container.querySelector(".agents-pipeline-page")).toBe(taskPage);
     fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
     expect(invoke).toHaveBeenCalledWith("code_review_create_managed_worktree", expect.objectContaining({
@@ -317,6 +334,14 @@ describe("project-native Codex conversations", () => {
     ]));
     expect(view.container.querySelector(".agents-workspace-session-canvas")).not.toBeVisible();
     expect(screen.getByRole("heading", { name: "Lead is preparing the plan" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
+    const liveDrawer = screen.getByRole("region", { name: "Task conversation" });
+    expect(within(liveDrawer).getByRole("heading", { name: task.title })).toBeVisible();
+    expect(taskPage).toBeVisible();
+    const planningRequest = vi.mocked(runAgentCliTurn).mock.calls[0][0].requestId;
+    act(() => emitCli?.({ requestId: planningRequest, kind: "delta", text: "Planning the export checks." }));
+    expect(await within(liveDrawer).findByText("Planning the export checks.")).toBeVisible();
+    fireEvent.click(within(liveDrawer).getByRole("button", { name: "Close conversation" }));
     const event = { contextId: "pipeline-context", repoKey: config.repoKey, leadSessionId: config.leadSessionId, leadRunId: config.leadRunId };
     const plan: OrchestratorPlan = {
       id: "pipeline-plan", repoKey: config.repoKey, taskId: task.id, leadRunId: config.leadRunId, version: 1,
@@ -338,6 +363,53 @@ describe("project-native Codex conversations", () => {
     expect(respondAgentOrchestratorDecision).toHaveBeenCalledWith({ decisionId: "pipeline-approval", approved: true, answer: null });
     expect(view.container.querySelector(".agents-workspace-session-canvas")).not.toBeVisible();
     await act(() => { finish?.(); return Promise.resolve(); });
+  });
+
+  it("opens an active worker run across worktrees and shows only its own streaming output", async () => {
+    const builder = createSpecialistAgent({ id: "live-builder", repoKey: "repo", label: "Live builder", nativeTool: "codex" });
+    await saveAgentRole(builder);
+    const task = {
+      id: "active-build", repoKey: "repo", title: "Fix totals", goal: "Sum cart prices",
+      acceptanceCriteria: "Return zero for an empty cart.", stage: "develop" as const, revision: 1,
+      deviceWorktreePath: tree, baseCommit: null, targetCommit: null, isWorktreeSnapshot: false, diffFingerprint: null,
+      contextPaths: [], createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z",
+    };
+    await saveAgentTask(task);
+    const plan: OrchestratorPlan = {
+      id: "active-plan", repoKey: "repo", taskId: task.id, version: 1, title: task.title, userRequest: task.goal,
+      acceptanceCriteria: [task.acceptanceCriteria], constraints: [], autonomyLevel: "L2", approved: true, status: "in_progress",
+      steps: [{
+        id: "implementation", title: "Implement the sum", goal: "Edit cart.py", assigneeRoleId: builder.id,
+        assigneeLabel: builder.label, assigneeTool: "codex", dependsOn: [], mode: "write", state: "running",
+        attempt: 1, stale: false, contractViolation: false, crossEngine: false,
+      }],
+      createdAt: task.createdAt, updatedAt: task.updatedAt,
+    };
+    pipelineFixture = {
+      plans: [{ planId: plan.id, planVersion: 1, repoKey: "repo", taskId: task.id, worktreePath: tree, paused: false }],
+      runs: [{ id: "worker-run", planId: plan.id, planVersion: 1, stepId: "implementation", engine: "codex", writes: true,
+        attempt: 1, state: "running", decisionId: null, cancelRequested: false, startedAtMs: 12, updatedAtMs: 13,
+        recoveredAtMs: null, resultJson: null }],
+      limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 }, events: [],
+    };
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
+    await screen.findByRole("heading", { name: "Task pipeline" });
+    act(() => emitOrchestrator?.({ kind: "plan_updated", repoKey: "repo", contextId: "queue", leadSessionId: "lead", plan }));
+    await screen.findByText("Implementing · Fix totals");
+    fireEvent.click(await screen.findByRole("button", { name: "Chat with Live builder" }));
+    const drawer = screen.getByRole("region", { name: "Task conversation" });
+    expect(within(drawer).getByText("Implement the sum")).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Worktree scope" })).toHaveValue("current");
+    act(() => {
+      emitCli?.({ requestId: "another-run", kind: "delta", text: "Unrelated stream." });
+      emitCli?.({ requestId: "worker-run", kind: "delta", text: "Updated cart.py." });
+    });
+    expect(await within(drawer).findByText("Updated cart.py.")).toBeVisible();
+    expect(within(drawer).queryByText("Unrelated stream.")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 
   it("keeps a Codex native approval, progress and replay linked through a workspace switch", async () => {

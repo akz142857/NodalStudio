@@ -657,6 +657,43 @@ async fn drive_claim<T>(
     }
 }
 
+async fn load_queued_plan(
+    state: &McpInner,
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+) -> Result<OrchestratorPlan, String> {
+    const PLAN_CHANGED: &str = "plan_changed::The approved plan version no longer exists.";
+    // The scheduler can claim a revision approved by another desktop process.
+    // Resolve the queue entry against the persisted approval before using its plan.
+    let row = store
+        .get_orchestrator_plan(&submission.plan_id)
+        .await
+        .map_err(safe_store_error)?
+        .ok_or(PLAN_CHANGED)?;
+    let persisted: OrchestratorPlan =
+        serde_json::from_str(&row.payload_json).map_err(|_| PLAN_CHANGED)?;
+    if !persisted.background
+        || !persisted.approved
+        || persisted.approved_version != Some(persisted.version)
+        || i64::try_from(persisted.version).ok() != Some(submission.plan_version)
+        || persisted.repo_key != submission.repo_key
+        || persisted.task_id.as_deref() != Some(submission.task_id.as_str())
+    {
+        return Err(PLAN_CHANGED.into());
+    }
+    let mut plans = state.plans.write().await;
+    if let Some(current) = plans.get(&submission.plan_id) {
+        if current.version > persisted.version {
+            return Err(PLAN_CHANGED.into());
+        }
+        if current.version == persisted.version && current.updated_at >= persisted.updated_at {
+            return Ok(current.clone());
+        }
+    }
+    plans.insert(submission.plan_id.clone(), persisted.clone());
+    Ok(persisted)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_step(
     app: &AppHandle,
@@ -670,12 +707,7 @@ async fn run_step(
     let config: ExecutionConfig = serde_json::from_str(&submission.execution_json)
         .map_err(|_| "The saved execution configuration is invalid.")?;
     wait_for_planning_turn(state, &config.planning_context_id, &cancel).await?;
-    let plan = ensure_plan_loaded_from_store(state, &run.plan_id)
-        .await
-        .filter(|plan| {
-            plan.background && i64::try_from(plan.version).ok() == Some(run.plan_version)
-        })
-        .ok_or("plan_changed::The approved plan version no longer exists.")?;
+    let plan = load_queued_plan(state, store, submission).await?;
     let step = plan
         .steps
         .iter()
@@ -1193,6 +1225,61 @@ async fn recover_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_queued_revision_refreshes_a_worker_with_an_older_cached_plan() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let state = McpInner::default();
+        let mut plan: OrchestratorPlan = serde_json::from_value(json!({
+            "id": "plan",
+            "repoKey": "repo",
+            "taskId": "task",
+            "worktreePath": "/fixture/checkout",
+            "background": true,
+            "version": 1,
+            "approvedVersion": 1,
+            "title": "Plan",
+            "userRequest": "Fix the checkout",
+            "acceptanceCriteria": [],
+            "autonomyLevel": "L2",
+            "approved": true,
+            "status": "in_progress",
+            "steps": [],
+            "createdAt": "2026-12-11T00:00:00Z",
+            "updatedAt": "2026-12-11T00:00:00Z"
+        })).unwrap();
+        state.plans.write().await.insert(plan.id.clone(), plan.clone());
+        plan.version = 2;
+        plan.approved_version = Some(2);
+        plan.updated_at = "2026-12-11T00:01:00Z".into();
+        store
+            .upsert_orchestrator_plan(
+                &plan.id,
+                &plan.repo_key,
+                &plan.worktree_path,
+                &plan.status,
+                &serde_json::to_string(&plan).unwrap(),
+                &plan.created_at,
+                &plan.updated_at,
+            )
+            .await
+            .unwrap();
+        let mut submission = PipelinePlan {
+            plan_id: plan.id.clone(),
+            plan_version: 2,
+            repo_key: plan.repo_key,
+            task_id: "task".into(),
+            worktree_path: plan.worktree_path,
+            worktree_identity: "fixture".into(),
+            execution_json: String::new(),
+            paused: false,
+        };
+        let loaded = load_queued_plan(&state, &store, &submission).await.unwrap();
+        assert_eq!(loaded.version, 2);
+        assert_eq!(state.plans.read().await[&submission.plan_id].version, 2);
+        submission.plan_version = 1;
+        assert!(load_queued_plan(&state, &store, &submission).await.is_err());
+    }
 
     #[tokio::test]
     async fn waiting_for_lease_renewal_does_not_stall_a_step_holding_the_connection() {

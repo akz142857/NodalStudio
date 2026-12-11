@@ -102,6 +102,51 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     expect(screen.getByRole("button", { name: "Active agents squad" })).toHaveAttribute("data-urgency", "review");
   });
 
+  it("shows project decisions once per task alongside the actual running count", () => {
+    const store = createAgentPresenceStore();
+    const openPipeline = vi.fn();
+    store.getState().setActions({ openPipeline });
+    store.getState().setSnapshot({
+      members: [],
+      activeRoleId: null,
+      runningCount: 4,
+      pendingDecisions: [],
+      pendingDecisionCount: 0,
+      unreadCount: 0,
+      errorCount: 0,
+      reviewItems: [{ runId: "write", roleId: "builder", roleLabel: "Builder", worktreePath: "/tmp/task", changedCount: 1, summary: "Unviewed diff" }],
+      pipeline: {
+        repoKey: "repo", runningCount: 2, decisionIds: [],
+        attention: [{
+          taskId: "cart", title: "Fix cart",
+          reasons: [{ kind: "planApproval", detail: "Approve scope" }, { kind: "question", detail: "Which behavior?" }],
+        }],
+        worktrees: new Map([["/tmp/task", { taskId: "cart", title: "Fix cart", expectedChanges: true }]]),
+      },
+    });
+    renderHub({
+      store, projectRepoKey: "repo", inAgentsMode: false, onOpenAgentsWorkspace: vi.fn(),
+      managedWorktrees: [{
+        reference: null, agents: [],
+        entry: {
+          name: "task", path: "/private/tmp/task", branch: null, exists: true, needsAttention: true,
+          dirtyFiles: 1, untrackedFiles: 0, unpushedCommits: 0, safeToClean: false,
+          activeCliSessions: 0, activeTerminalSessions: 0, blockReasons: ["dirty_files"],
+        },
+      }],
+    });
+    const trigger = screen.getByRole("button", { name: "Active agents squad" });
+    expect(trigger).toHaveAccessibleDescription(/Needs your input 1.*2 running/);
+    fireEvent.click(trigger);
+    const taskActions = screen.getByRole("region", { name: "Needs your input 1" });
+    expect(within(taskActions).getByText("Approve scope")).toBeVisible();
+    expect(within(taskActions).getByText("Which behavior?")).toBeVisible();
+    expect(screen.queryByText("Unviewed diff")).toBeNull();
+    expect(screen.queryByText(/managed worktree/)).toBeNull();
+    fireEvent.click(within(taskActions).getByRole("button", { name: "Resolve · Fix cart" }));
+    expect(openPipeline).toHaveBeenCalledWith("cart");
+  });
+
   it("renders approval status, resolves pending decisions in place, and dispatches background prompts without jumping", () => {
     const store = createAgentPresenceStore();
     const resolveDecision = vi.fn();

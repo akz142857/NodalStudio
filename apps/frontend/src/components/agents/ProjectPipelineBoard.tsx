@@ -8,7 +8,8 @@ import { generateAgentRecordId, saveAgentTask } from "../code-view/agents/agent-
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import type { PendingHumanDecision } from "./agent-orchestration";
 import { PipelineActivity } from "./PipelineActivity";
-import { currentPipelineRuns, pipelineProgress, pipelineStages } from "./pipeline-progress";
+import { currentPipelineTasks } from "./pipeline-presence";
+import { pipelineProgress, pipelineStages } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
 
 function readTaskField(form: FormData, name: string) {
@@ -59,22 +60,12 @@ export function ProjectPipelineBoard({
     networkMode: "always",
   });
 
-  const submissions = new Map<string, NonNullable<typeof pipeline.data>["plans"][number]>();
+  const submissions = currentPipelineTasks(pipeline.data);
   const plans = pipeline.data?.plans ?? [];
-  const projectRuns = pipeline.data?.runs ?? [];
-  for (const plan of plans) {
-    if (!submissions.has(plan.taskId)) submissions.set(plan.taskId, plan);
-  }
-  const byVersion = new Map<string, NonNullable<typeof pipeline.data>["runs"]>();
-  for (const run of currentPipelineRuns(projectRuns)) {
-    const key = `${run.planId}:${run.planVersion}`;
-    const existing = byVersion.get(key);
-    if (existing) existing.push(run);
-    else byVersion.set(key, [run]);
-  }
   const cards = tasks.filter(task => task.repoKey === repoKey && !task.isWorktreeSnapshot).map(task => {
-    const submission = submissions.get(task.id);
-    const runs = submission ? byVersion.get(`${submission.planId}:${submission.planVersion}`) ?? [] : [];
+    const execution = submissions.get(task.id);
+    const submission = execution?.submission;
+    const runs = execution?.runs ?? [];
     const decisions = decisionsByTask?.get(task.id);
     const planning = planningTasks?.includes(`${repoKey}:${task.id}`);
     const latestPlan = plansByTask?.get(task.id);
@@ -159,7 +150,7 @@ export function ProjectPipelineBoard({
             <dd>{formatNumber(count)}</dd>
           </div>)}
         </dl>
-        <PipelineActivity events={pipeline.data.events} runs={projectRuns} live openTask={onOpenTask}
+        <PipelineActivity events={pipeline.data.events} runs={pipeline.data.runs} live openTask={onOpenTask}
           taskByEvent={event => tasksByPlan.get(`${event.planId}:${event.planVersion}`)} />
         {cards.length > 4 && <input type="search" className="agents-pipeline-search" value={search}
           aria-label={t("agentPipeline.board.search")} placeholder={t("agentPipeline.board.search")}

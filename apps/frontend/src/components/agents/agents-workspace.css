@@ -1627,6 +1627,153 @@
   background: var(--ds-field);
 }
 
+.agents-legacy-conversation,
+.agents-conversation-drawer {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+
+.agents-conversation-drawer {
+  position: absolute;
+  inset-block: var(--ds-workspace-toolbar-height) 0;
+  inset-inline-start: 0;
+  z-index: 12;
+  inline-size: min(520px, 68%);
+  border-inline-end: 1px solid var(--ds-separator);
+  background: var(--ds-surface);
+  box-shadow: 15px 0 36px color-mix(in srgb, var(--ds-text) 12%, transparent);
+  animation: agents-conversation-enter var(--ds-motion-fast) ease-out;
+}
+
+.agents-conversation-drawer[hidden] {
+  display: none;
+}
+
+.agents-canvas-overlay:has(> *) {
+  z-index: 15;
+}
+
+@keyframes agents-conversation-enter {
+  from { opacity: 0; transform: translateX(-10px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agents-conversation-drawer { animation: none; }
+}
+
+:root[data-reduce-motion="true"] .agents-conversation-drawer {
+  animation: none;
+}
+
+.agents-task-conversation-toolbar {
+  justify-content: space-between;
+}
+
+.agents-task-conversation-toolbar .agents-workspace-toolbar-source > svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--ds-secondary);
+}
+
+.agents-conversation-dismiss > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.agents-task-conversation {
+  position: relative;
+  display: grid;
+  flex: 1 1 0;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-block-size: 0;
+}
+
+.agents-task-conversation-context {
+  display: grid;
+  gap: 8px;
+  max-block-size: 48vh;
+  overflow: auto;
+  padding: 16px 18px 12px;
+  border-block-end: 1px solid var(--ds-separator);
+  background: var(--ds-sidebar);
+}
+
+.agents-task-conversation-heading,
+.agents-task-conversation-links {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agents-task-conversation-heading h3 {
+  margin: 0 0 2px;
+  font-size: var(--ds-text-body);
+  overflow-wrap: anywhere;
+}
+
+.agents-task-conversation-heading small,
+.agents-task-conversation-checkout,
+.agents-task-conversation-goal {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}
+
+.agents-task-conversation-heading .agents-pipeline-state {
+  flex-shrink: 0;
+}
+
+.agents-task-conversation-step,
+.agents-task-conversation-goal {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agents-task-conversation-step {
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.agents-task-conversation-details {
+  flex: 1;
+  min-inline-size: 0;
+  padding-block: 5px;
+  font-size: var(--ds-text-caption);
+  overflow-wrap: anywhere;
+}
+
+.agents-task-conversation-details > summary {
+  color: var(--ds-secondary);
+  cursor: pointer;
+}
+
+.agents-task-conversation-output {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-block-size: 0;
+  overflow: auto;
+  padding: 16px 18px 44px;
+  background: var(--ds-field);
+}
+
+.agents-task-conversation-error {
+  color: var(--ds-danger);
+}
+
+.ds-surface .agents-task-conversation-latest {
+  position: absolute;
+  inset-inline-end: 14px;
+  inset-block-end: 12px;
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow);
+}
+
 .agents-workspace-empty-stage {
   margin: auto;
   max-width: 440px;
@@ -2767,7 +2914,53 @@ a.agents-user-brief-ref:hover {
   display: inline-flex;
   flex: none;
   border-radius: 26%;
-  transition: transform var(--ds-motion-fast);
+  transition: transform var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
+}
+
+.agents-workspace-roster-row[data-pipeline-active="true"] .agents-workspace-roster-avatar-hit {
+  box-shadow: 0 0 0 2px var(--ds-positive);
+}
+
+.agents-workspace-roster-row[data-pipeline-active="true"] .agents-role-pipeline-status {
+  color: var(--ds-positive);
+}
+
+.agents-workspace-roster-row:is([data-pipeline-phase="approval"], [data-pipeline-phase="blocked"]) .agents-role-pipeline-status {
+  color: var(--ds-warning);
+}
+
+.agents-role-pipeline-status {
+  padding-inline-end: 20px;
+}
+
+.ds-surface .agents-roster-pipeline-task {
+  position: absolute;
+  inset-inline-end: 9px;
+  inset-block-end: 5px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+}
+
+.ds-surface .agents-roster-pipeline-task:is(:hover, :focus-visible) {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.agents-roster-pipeline-task > svg {
+  width: 12px;
+  height: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agents-workspace-roster-avatar-hit { transition: none; }
 }
 
 .agents-workspace-roster-row[data-selected="true"] .agents-workspace-roster-avatar-hit:hover {
@@ -6091,6 +6284,13 @@ a.agents-user-brief-ref:hover {
   overflow-wrap: anywhere;
 }
 
+.agents-pipeline-slot:not([hidden]) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .agents-pipeline-page {
   container: agent-pipeline / inline-size;
   flex: 1;
@@ -6838,11 +7038,11 @@ a.agents-user-brief-ref:hover {
 }
 
 /* Conversation scope inspector and composer */
-.agents-workspace[data-compact-inspector="true"] {
+.agents-workspace:is([data-compact-inspector="true"], [data-pipeline-shell="true"]) {
   grid-template-columns: auto minmax(0, 1fr);
 }
 
-.agents-workspace[data-compact-inspector="true"] .agents-workspace-right {
+.agents-workspace:is([data-compact-inspector="true"], [data-pipeline-shell="true"]) .agents-workspace-right {
   position: absolute;
   inset-block: 0 var(--agents-composer-dock-height, 0px);
   inset-inline-end: 0;

@@ -166,6 +166,9 @@ import {
   type AgentPresenceStore,
 } from "./agent-presence-store";
 import { AgentMissionReader } from "./AgentMissionReader";
+import { currentPipelineTasks, pipelineRoleActivity, projectPipelinePresence, type PipelineRoleActivity } from "./pipeline-presence";
+import { PipelineTaskConversation } from "./PipelineTaskConversation";
+import { useProjectPipeline } from "./use-project-pipeline";
 import type { BrowserBridgeMcpMode } from "../../platform/browser-bridge";
 import {
   BrowserPreviewPopoverButton,
@@ -709,14 +712,15 @@ export function AgentsWorkspace({
     setLeadPrefs(prefs => prefs.autonomy === nextLevel ? prefs : { ...prefs, autonomy: nextLevel });
   }, []);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("mission");
-  const [agentCanvas, setAgentCanvas] = useState<{
-    repoKey: string;
-    kind: "conversation";
-  } | {
-    repoKey: string;
-    kind: "task";
-    taskId: string;
-  } | null>(null);
+  const [conversationCanvasRepoKey, setConversationCanvasRepoKey] = useState<string | null>(null);
+  const [taskConversation, setTaskConversation] = useState<{ repoKey: string; roleId: string; activity: PipelineRoleActivity } | null>(null);
+  const showConversationCanvas = useCallback((key: string | null) => {
+    setTaskConversation(null);
+    setConversationCanvasRepoKey(key);
+  }, []);
+  const drawerTrigger = useRef<HTMLElement | null>(null);
+  const drawerClose = useRef<HTMLButtonElement | null>(null);
+  const [pipelineLocation, setPipelineLocation] = useState<{ repoKey: string; taskId: string } | null>(null);
   const conversationCanvasId = useId();
   const [locatedConversation, setLocatedConversation] = useState<{ repoKey: string; session: LocalAgentSession } | null>(null);
   const [planningTasks, setPlanningTasks] = useState<readonly string[]>([]);
@@ -914,17 +918,24 @@ export function AgentsWorkspace({
   const pipelineRuntime = useQuery({
     queryKey: ["agent-pipeline-runtime"],
     queryFn: () => getPlatform().getRuntimeInfo?.() ?? null,
-    enabled: nativeSessionsEnabled && visible,
+    enabled: nativeSessionsEnabled && (visible || Boolean(presenceStore)),
     networkMode: "always", staleTime: Infinity, retry: false,
   });
   const pipelineSupported = nativeSessionsEnabled && pipelineRuntime.data?.distribution === "community";
   const pipelineAvailable = pipelineSupported && useSessionList && Boolean(activeProject && activeProject.git !== "folder");
-  if (agentCanvas && (!visible || agentCanvas.repoKey !== repoKey)) setAgentCanvas(null);
+  const projectPipeline = useProjectPipeline(sessionProjectRoot, repoKey, pipelineAvailable);
+  if ((conversationCanvasRepoKey && (!visible || conversationCanvasRepoKey !== repoKey))
+    || (taskConversation && (!visible || taskConversation.repoKey !== repoKey))) showConversationCanvas(null);
+  if (pipelineLocation && pipelineLocation.repoKey !== repoKey) setPipelineLocation(null);
   if (locatedConversation && (!visible || locatedConversation.repoKey !== repoKey)) setLocatedConversation(null);
-  const pipelineOpen = (pipelineSupported || (nativeSessionsEnabled && pipelineRuntime.isLoading))
-    && !(agentCanvas?.kind === "conversation" && agentCanvas.repoKey === repoKey);
-  const pipelineTask = pipelineAvailable && pipelineOpen && agentCanvas?.kind === "task"
-    ? activeRepoTasks.find(task => task.repoKey === repoKey && task.id === agentCanvas.taskId) : undefined;
+  const showPipeline = pipelineSupported || (nativeSessionsEnabled && pipelineRuntime.isLoading);
+  const pipelineOpen = showPipeline && conversationCanvasRepoKey !== repoKey;
+  const drawerOpen = showPipeline && (!pipelineOpen || taskConversation !== null);
+  useLayoutEffect(() => {
+    if (drawerOpen && !document.activeElement?.closest(".agents-conversation-drawer")) drawerClose.current?.focus();
+  }, [drawerOpen]);
+  const pipelineTask = pipelineAvailable && pipelineLocation?.repoKey === repoKey
+    ? activeRepoTasks.find(task => task.repoKey === repoKey && task.id === pipelineLocation.taskId) : undefined;
   const legacyEngines = useQuery({ queryKey: ["legacy-agent-engines"], queryFn: getLegacySessionEngines,
     enabled: nativeSessionsEnabled, staleTime: Infinity, retry: false });
   const historyReaders = new Set<LocalSessionEngine>(!offlineMode && remoteAiAllowed && legacyEngines.isSuccess
@@ -1376,7 +1387,7 @@ export function AgentsWorkspace({
         const reqId = ev.requestId;
         const roleId = ev.targetRoleId;
         const tool = ev.targetTool;
-        const runId = generateAgentRecordId("run");
+        const runId = ev.background ? reqId : generateAgentRecordId("run");
         const translate = tRef.current;
         const modeTag = ev.mode === "write"
           ? translate("agentsWorkspace.orchestrator.modeWrite")
@@ -1440,6 +1451,8 @@ export function AgentsWorkspace({
           repoKey: ev.repoKey,
           workspaceScopeKey: eventScopeKey,
           sessionId: roleId,
+          roleId,
+          pipelineTaskId: ev.background ? initialRun.taskId ?? undefined : undefined,
           sessionToolKey,
           tool,
           prompt: delegatedPrompt,
@@ -1797,10 +1810,12 @@ export function AgentsWorkspace({
     [repoKey, runningBySessionKey, turnsStore],
   );
 
-  const liveRoles = useMemo(() => {
+  const projectLiveTurns = useMemo(() => {
     void runningBySessionKey;
-    return new Set(Object.values(turnsStore.getState().byRequestId).filter(turn => turn.repoKey === repoKey).map(turn => turn.roleId ?? turn.sessionId));
+    return Object.values(turnsStore.getState().byRequestId).filter(turn => turn.repoKey === repoKey);
   }, [repoKey, runningBySessionKey, turnsStore]);
+  const liveConversationRoles = useMemo(() => new Set(projectLiveTurns
+    .filter(turn => !turn.pipelinePlanningTaskId && !turn.pipelineTaskId).map(turn => turn.roleId ?? turn.sessionId)), [projectLiveTurns]);
   const runningConversationIds = useMemo(() => {
     void runningBySessionKey;
     return new Set(Object.values(turnsStore.getState().byRequestId).filter(turn => turn.repoKey === repoKey).map(turn => turn.sessionId));
@@ -2028,22 +2043,65 @@ export function AgentsWorkspace({
     }
     return plans;
   }, [projectPlansById]);
-  const pipelineDecisions = new Map<string, PendingHumanDecision[]>();
-  for (const decision of projectDecisions) {
-    if (decision.resolved) continue;
-    const plan = decision.planId ? projectPlansById[decision.planId] : null;
-    const leadRun = decision.leadRunId ? runs.find(run => run.id === decision.leadRunId) : undefined;
-    const taskId = plan?.taskId ?? (leadRun?.repoKey === repoKey ? leadRun.taskId : undefined);
-    if (!taskId) continue;
-    if (decision.kind === "plan_approval") {
-      if (!plan || pipelinePlansByTask.get(taskId) !== plan || !approvalMatchesPlan(decision, plan)) continue;
-    } else if (decision.planVersion !== undefined && plan && decision.planVersion !== plan.version) {
-      continue;
+  const pipelineDecisions = useMemo(() => {
+    const byTask = new Map<string, PendingHumanDecision[]>();
+    for (const decision of projectDecisions) {
+      if (decision.resolved) continue;
+      const plan = decision.planId ? projectPlansById[decision.planId] : null;
+      const leadRun = decision.leadRunId ? runs.find(run => run.id === decision.leadRunId) : undefined;
+      const taskId = plan?.taskId ?? (leadRun?.repoKey === repoKey ? leadRun.taskId : undefined);
+      if (!taskId) continue;
+      if (decision.kind === "plan_approval") {
+        if (!plan || pipelinePlansByTask.get(taskId) !== plan || !approvalMatchesPlan(decision, plan)) continue;
+      } else if (decision.planVersion !== undefined && plan && decision.planVersion !== plan.version) {
+        continue;
+      }
+      const decisions = byTask.get(taskId) ?? [];
+      decisions.push(decision);
+      byTask.set(taskId, decisions);
     }
-    const decisions = pipelineDecisions.get(taskId) ?? [];
-    decisions.push(decision);
-    pipelineDecisions.set(taskId, decisions);
-  }
+    return byTask;
+  }, [pipelinePlansByTask, projectDecisions, projectPlansById, repoKey, runs]);
+  const pipelineTasksById = useMemo(() => new Map(activeRepoTasks.filter(task =>
+    task.repoKey === repoKey && task.stage !== "done" && !task.isWorktreeSnapshot).map(task => [task.id, task])),
+  [activeRepoTasks, repoKey]);
+  const pipelineSubmissions = useMemo(() => currentPipelineTasks(projectPipeline.data), [projectPipeline.data]);
+  const activityByRole = useMemo(() => pipelineAvailable ? pipelineRoleActivity(
+    pipelineTasksById, pipelineSubmissions, projectPlansById,
+    projectLiveTurns.flatMap(turn => turn.pipelinePlanningTaskId ? [{
+      taskId: turn.pipelinePlanningTaskId, roleId: turn.roleId ?? turn.sessionId, runId: turn.runId,
+      waiting: pipelineDecisions.has(turn.pipelinePlanningTaskId),
+    }] : []),
+  ) : new Map<string, never>(), [pipelineAvailable, pipelineDecisions, pipelineSubmissions, pipelineTasksById, projectLiveTurns, projectPlansById]);
+  useEffect(() => {
+    if (!pipelineAvailable || !projectPipeline.data) return;
+    const liveRuns = new Map(projectPipeline.data.runs.filter(run => run.state === "running").map(run => [run.id, run]));
+    const stream = turnsStore.getState();
+    // A workspace mounted during execution can subscribe to the remaining native output.
+    for (const [roleId, activities] of activityByRole) {
+      for (const { step, running, task, runId, worktreePath } of activities) {
+        if (!running || !step || !worktreePath || stream.byRequestId[runId] || stream.recentTaskTurns[runId]) continue;
+        const run = liveRuns.get(runId);
+        if (!run) continue;
+        stream.startTurn({
+          requestId: runId, runId, repoKey, roleId, sessionId: runId, workspaceScopeKey: `${repoKey}:${worktreePath}`,
+          pipelineTaskId: task.id, pipelineSnapshotSeed: true, sessionToolKey: `${repoKey}:${worktreePath}:${roleId}:${step.engine}`,
+          tool: step.engine, prompt: step.goal, text: "", thinkingText: "", toolsUsed: [],
+          startedAtMs: run.startedAtMs ?? run.updatedAtMs,
+        });
+      }
+    }
+    for (const turn of Object.values(stream.byRequestId)) {
+      if (turn.pipelineSnapshotSeed && turn.repoKey === repoKey && !liveRuns.has(turn.runId)) stream.finishTurn(turn.requestId);
+    }
+  }, [activityByRole, pipelineAvailable, projectPipeline.data, repoKey, turnsStore]);
+  const pipelinePresence = useMemo(() => pipelineAvailable ? projectPipelinePresence({
+    repoKey, tasks: pipelineTasksById, submissions: pipelineSubmissions, activityByRole,
+    decisions: pipelineDecisions, plans: pipelinePlansByTask, startErrors: pipelineStartErrors, planningTasks,
+  }) : null, [
+    activityByRole, pipelineAvailable, pipelineDecisions, pipelinePlansByTask,
+    pipelineStartErrors, pipelineSubmissions, pipelineTasksById, planningTasks, repoKey,
+  ]);
   const missionTaskId = selectedLocalSession?.taskId;
   const activePlan = missionTaskId
     ? Object.values(repoOrchestration.plansById).filter((plan) => plan.taskId === missionTaskId)
@@ -2332,11 +2390,11 @@ export function AgentsWorkspace({
     setEditingRole(null);
     setCapabilityPickerOpen(false);
     setActiveCompareRunId(null);
-    setAgentCanvas({ repoKey, kind: "conversation" });
+    showConversationCanvas(repoKey);
     setLocatedConversation(null);
     setViewMode("chat");
     if (!session.worktreePath || !activeWorktreePath || worktreePathKey(session.worktreePath) !== worktreePathKey(activeWorktreePath)) setAllWorktrees(true);
-  }, [activeWorktreePath, sessionProjectRoot, repoKey, setActiveCompareRunId, setActiveTaskId]);
+  }, [activeWorktreePath, sessionProjectRoot, repoKey, setActiveCompareRunId, setActiveTaskId, showConversationCanvas]);
 
   useLayoutEffect(() => {
     if (!sidebarOpen || !sidebarTarget) return;
@@ -2529,7 +2587,7 @@ export function AgentsWorkspace({
       }
 
       if (!background) {
-        setAgentCanvas({ repoKey: targetRepoKey, kind: "conversation" });
+        showConversationCanvas(targetRepoKey);
         switchViewMode("chat");
       }
       if (!remoteAiBlocked && databaseRemoteAiAllowed && mountTableIds && mountTableIds.length > 0 && targetSourceId) {
@@ -2630,6 +2688,7 @@ export function AgentsWorkspace({
     remoteAiBlocked,
     repoKey,
     sessionWorktreePathByKey,
+    showConversationCanvas,
     showToast,
     workspaceSnapshot?.sourceId,
     switchViewMode,
@@ -2843,10 +2902,32 @@ export function AgentsWorkspace({
   }
 
   function openRoleConversation(roleId: string) {
+    const choices = workingActivities(roleId);
+    const selected = choices.find(choice => choice.task.id === pipelineTask?.id) ?? choices[0];
+    if (selected) {
+      setConversationCanvasRepoKey(null);
+      setEditingRole(null);
+      setTaskConversation({ repoKey, roleId, activity: selected });
+      return;
+    }
     handleSelectSession(roleId);
-    setAgentCanvas({ repoKey, kind: "conversation" });
+    showConversationCanvas(repoKey);
     setLocatedConversation(null);
     setViewMode("chat");
+  }
+
+  function workingActivities(roleId: string) {
+    return (activityByRole.get(roleId) ?? []).filter(activity => activity.running || (!activity.step && activity.phase === "approval"));
+  }
+
+  function closeConversationDrawer() {
+    setEditingRole(null);
+    showConversationCanvas(null);
+    requestAnimationFrame(() => {
+      const trigger = drawerTrigger.current;
+      if (trigger?.isConnected && workspaceRef.current?.contains(trigger)) trigger.focus();
+      else workspaceRef.current?.querySelector<HTMLElement>(".agents-workspace-toolbar")?.focus();
+    });
   }
 
   async function continueConversation() {
@@ -3020,7 +3101,18 @@ export function AgentsWorkspace({
 
   function openPipelineTask(task: AgentTaskRecord) {
     selectTask(task);
-    setAgentCanvas({ repoKey, kind: "task", taskId: task.id });
+    setPipelineLocation({ repoKey, taskId: task.id });
+  }
+
+  function openPipelineBoard() {
+    setPipelineLocation(null);
+  }
+
+  function openPipelineFromHub(taskId?: string) {
+    const task = taskId ? pipelineTasksById.get(taskId) : undefined;
+    if (task) openPipelineTask(task);
+    else openPipelineBoard();
+    onSwitchToAgentsMode?.();
   }
 
   function locatePipelineConversation(session: LocalAgentSession) {
@@ -3056,6 +3148,16 @@ export function AgentsWorkspace({
   const pipelineStartBlockedReason = remoteAiBlocked ? remoteAiBlockMessage
     : !pipelineLeadAvailable ? t("agentPipeline.startUnavailable") : undefined;
 
+  function renderPipelineDecisions(taskId: string) {
+    const decisions = pipelineDecisions.get(taskId);
+    return decisions && <OrchestratorTurnDecisions
+      decisions={decisions} plansById={projectPlansById} toolLabels={NATIVE_TOOL_LABELS}
+      onApprovePlan={id => void handleOrchestratorDecision(id, true, undefined, repoKey)}
+      onRejectPlan={(id, feedback) => void handleOrchestratorDecision(id, false, feedback, repoKey)}
+      onRespondQuestion={(id, answer) => void handleOrchestratorDecision(id, true, answer, repoKey)}
+      onOpenFullPlan={planId => setMissionReader({ kind: "plan", planId })} />;
+  }
+
   function renderTaskMission(task: AgentTaskRecord, fullPage = false) {
     const inProject = task.repoKey === repoKey;
     const decisions = pipelineDecisions.get(task.id);
@@ -3074,12 +3176,7 @@ export function AgentsWorkspace({
         planningError: pipelineStartErrors[`${repoKey}:${task.id}`],
         planApprovalPending,
         humanQuestion,
-        decisionPanel: decisions && <OrchestratorTurnDecisions
-          decisions={decisions} plansById={projectPlansById} toolLabels={NATIVE_TOOL_LABELS}
-          onApprovePlan={id => void handleOrchestratorDecision(id, true, undefined, repoKey)}
-          onRejectPlan={(id, feedback) => void handleOrchestratorDecision(id, false, feedback, repoKey)}
-          onRespondQuestion={(id, answer) => void handleOrchestratorDecision(id, true, answer, repoKey)}
-          onOpenFullPlan={planId => setMissionReader({ kind: "plan", planId })} />,
+        decisionPanel: renderPipelineDecisions(task.id),
         startBlockedReason: pipelineStartBlockedReason,
         onOpenConversation: locatePipelineConversation,
         onOpenDraftPr: task.externalRef?.kind === "issue" && !task.externalRef.linkedPrNumber && !offlineMode
@@ -3490,6 +3587,7 @@ Task: `
       repoKey,
       workspaceScopeKey: effectiveScopeKey,
       sessionId: liveId, roleId: activeRole.id,
+      pipelinePlanningTaskId: params.backgroundProjectPath ? turnTaskId ?? undefined : undefined,
       queueKey, composerDraftKey: newDraftKey ?? undefined,
       sessionToolKey,
       tool: effectiveTurnTool,
@@ -4332,6 +4430,7 @@ Task: `
     availableTeam,
     onSwitchToAgentsMode,
     onOpenWorktreeChanges,
+    openPipeline: openPipelineFromHub,
   });
   useEffect(() => {
     presenceActionsRef.current = {
@@ -4343,6 +4442,7 @@ Task: `
       availableTeam,
       onSwitchToAgentsMode,
       onOpenWorktreeChanges,
+      openPipeline: openPipelineFromHub,
     };
   });
 
@@ -4380,22 +4480,21 @@ Task: `
         markRunReviewed(item.runId);
         presenceActionsRef.current.onOpenWorktreeChanges?.(item.worktreePath, "local");
       },
+      openPipeline: taskId => presenceActionsRef.current.openPipeline(taskId),
     });
   }, [markRunReviewed, presenceStore]);
 
   const canOpenWorktreeChanges = Boolean(onOpenWorktreeChanges);
   useEffect(() => {
     if (!presenceStore) return;
-    const unresolvedDecisions = repoOrchestration.decisions.filter((d) => !d.resolved);
-    const interruptedPlanCount = Object.values(repoOrchestration.plansById).filter(
-      (p) => p.status === "interrupted",
+    const pipelineDecisionIds = new Set(pipelinePresence?.decisionIds);
+    const unresolvedDecisions = (pipelinePresence ? projectDecisions : repoOrchestration.decisions).filter(
+      d => !d.resolved && !pipelineDecisionIds.has(d.decisionId),
+    );
+    const interruptedPlanCount = Object.values(pipelinePresence ? projectPlansById : repoOrchestration.plansById).filter(
+      p => p.status === "interrupted" && !(pipelinePresence && p.taskId && pipelineTasksById.has(p.taskId)),
     ).length;
-    const activeTurnMap = new Map<string, LiveTurnStream>();
-    for (const turn of Object.values(turnsStore.getState().byRequestId)) {
-      if (turn.repoKey === repoKey) {
-        activeTurnMap.set(turn.roleId ?? turn.sessionId, turn);
-      }
-    }
+    const activeTurnMap = new Map(projectLiveTurns.map(turn => [turn.roleId ?? turn.sessionId, turn]));
 
     const pendingDecisions: AgentPresencePendingDecision[] = unresolvedDecisions.map((d) => {
       const lead = allSessions.find(s => s.isLead);
@@ -4417,6 +4516,7 @@ Task: `
       const avatar = resolveAgentIdentity(session);
       const resolved = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
       const live = activeTurnMap.get(session.id);
+      const pipelineActivity = activityByRole.get(session.id)?.find(item => item.running);
       const latestRun = latestRunBySessionId.get(session.id);
       const isLeadRole = Boolean(session.isLead || session.id === LEAD_AGENT_ID);
       const isUnread = Boolean(unreadSessionIds[session.id]);
@@ -4424,12 +4524,13 @@ Task: `
 
       let status: AgentPresenceMember["status"] = "idle";
       if (isLeadRole && hasPendingLeadDecision) status = "needs_attention";
-      else if (live) status = "running";
+      else if (pipelineActivity || (live && !live.pipelinePlanningTaskId && !live.pipelineTaskId)) status = "running";
       else if (isFailed) status = "error";
       else if (isUnread) status = "unread";
 
-      const statusSnippet = live
-        ? extractRosterSnippet(live.prompt, 44)
+      const statusSnippet = pipelineActivity
+        ? t("agentPipeline.roster.taskPhase", { phase: t(`agentPipeline.roster.${pipelineActivity.phase}`), task: pipelineActivity.task.title })
+        : live ? extractRosterSnippet(live.prompt, 44)
         : isFailed
           ? (latestRun?.errorMessage ? extractRosterSnippet(latestRun.errorMessage, 44) : null)
           : latestRun?.responseText
@@ -4500,9 +4601,11 @@ Task: `
       unreadCount: sortedMembers.filter((m) => m.status === "unread").length,
       errorCount: sortedMembers.filter((m) => m.status === "error").length,
       interruptedPlanCount,
+      pipeline: pipelinePresence,
     });
   }, [
     activeSession.id,
+    activityByRole,
     canOpenWorktreeChanges,
     defaultNativeTool,
     allSessions,
@@ -4510,14 +4613,17 @@ Task: `
     effectiveSessions,
     modelCatalogs,
     presenceStore,
+    pipelinePresence,
+    pipelineTasksById,
+    projectDecisions,
+    projectLiveTurns,
+    projectPlansById,
     repoKey,
     repoOrchestration.decisions,
     repoOrchestration.plansById,
     reviewedRunIds,
-    runningBySessionKey,
     latestRunBySessionId,
     t,
-    turnsStore,
     unreadSessionIds,
     workspaceDefaults,
     workspaceScopeKey,
@@ -4607,12 +4713,27 @@ Task: `
   }
 
   function renderRoleCard(session: AgentRoleRecord, disclosure?: { expanded: boolean; controls: string; toggle: () => void }, onClick?: () => void) {
-    const isSelected = !pipelineOpen && session.id === activeSession.id && !activeCompareRunId;
-    const openConversation = onClick ?? (() => openRoleConversation(session.id));
+    const isSelected = taskConversation?.roleId === session.id
+      || (!pipelineOpen && session.id === activeSession.id && !activeCompareRunId);
+    const openConversation = (event: React.MouseEvent<HTMLButtonElement>) => {
+      drawerTrigger.current = event.currentTarget;
+      if (onClick) onClick();
+      else openRoleConversation(session.id);
+    };
     const runtime = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
     const tool = runtime.tool;
     const model = formatModelDisplayName(modelCatalogs, tool, runtime.model) ?? t("agentsWorkspace.modelPicker.engineDefaultModel");
-    const liveRunning = liveRoles.has(session.id);
+    const activities = activityByRole.get(session.id) ?? [];
+    const running = activities.filter(activity => activity.running);
+    const activity = running[0] ?? activities.find(item => item.phase !== "queued") ?? activities[0];
+    const liveRunning = running.length > 0 || liveConversationRoles.has(session.id);
+    const activeTasks = [...new Map(running.map(item => [item.task.id, item.task])).values()];
+    const activityText = activeTasks.length > 1
+      ? t("agentPipeline.roster.multiple", { count: activeTasks.length })
+      : activity && t("agentPipeline.roster.taskPhase", { phase: t(`agentPipeline.roster.${activity.phase}`), task: activity.task.title });
+    const activityTitle = activeTasks.length > 1
+      ? activeTasks.map(task => task.title).join(" · ")
+      : [activityText, activity?.worktreePath].filter(Boolean).join("\n");
     const isUnread = Boolean(unreadSessionIds[session.id]) && !isSelected;
     const latestRun = latestRunBySessionId.get(session.id);
     const avatar = resolveAgentIdentity(session);
@@ -4629,6 +4750,8 @@ Task: `
     return (
       <div
         className="agents-workspace-roster-row"
+        data-pipeline-phase={activity?.phase}
+        data-pipeline-active={running.length > 0 || undefined}
         data-selected={isSelected && !(disclosure && selectedLocalSession) ? "true" : "false"}
         data-unread={isUnread ? "true" : "false"}
         data-menu-open={isMenuOpen ? "true" : "false"}
@@ -4649,6 +4772,8 @@ Task: `
           aria-selected={disclosure ? undefined : isSelected}
           title={disclosure ? session.mandate : undefined}
           className={disclosure ? "agents-workspace-roster-btn agents-workspace-roster-branch-btn" : "agents-workspace-roster-btn"}
+          aria-controls={pipelineSupported ? conversationCanvasId : undefined}
+          aria-expanded={pipelineSupported ? isSelected : undefined}
           onClick={openConversation}
           onDoubleClick={() => openAgentPass(session)}
         >
@@ -4680,7 +4805,8 @@ Task: `
               )}
               <span className="agents-workspace-roster-tool">{NATIVE_TOOL_SHORT_LABELS[tool]}</span>
             </span>
-            {disclosure ? (
+            {activityText ? <small className="agents-role-model agents-role-pipeline-status" title={activityTitle}>{activityText}</small>
+            : disclosure ? (
               <small className="agents-role-model" title={model}>{[session.isLead && t("agentsWorkspace.leadAgent"), model,
                 !installedTools.includes(tool) && t("agentsWorkspace.sessions.engineMissing")].filter(Boolean).join(" · ")}</small>
             ) : (
@@ -4693,6 +4819,14 @@ Task: `
             )}
           </span>
         </button>
+        {activity && (
+          <button type="button" className="agents-roster-pipeline-task"
+            aria-label={activeTasks.length > 1 ? t("agentPipeline.board.title")
+              : t("agentPipeline.roster.openTask", { task: activity.task.title })}
+            onClick={() => activeTasks.length > 1 ? openPipelineBoard() : openPipelineTask(activity.task)}>
+            <ActionIcon name="chevronRight" />
+          </button>
+        )}
         <button
           type="button"
           className="agents-workspace-roster-chat-btn"
@@ -5035,6 +5169,8 @@ Task: `
     void executeStreamingTurn({ session: reviewer, conversation, boundTask: target.task, worktreePathOverride: target.path,
       userMessage: prompt, forceReadOnlySandbox: true, orchestratorModeOverride: "direct", reviewHandoff: true });
   }
+  const drawerChoices = taskConversation ? workingActivities(taskConversation.roleId) : [];
+  const drawerActivity = drawerChoices.find(choice => choice.runId === taskConversation?.activity.runId) ?? taskConversation?.activity;
   return (
     <section
       ref={workspaceRef}
@@ -5043,6 +5179,7 @@ Task: `
       hidden={!visible}
       data-sidebar-open={sidebarOpen ? "true" : "false"}
       data-dock-open={contextDockOpen ? "true" : "false"}
+      data-pipeline-shell={showPipeline || undefined}
       data-pipeline-open={pipelineOpen || undefined}
       aria-label={t("agentsWorkspace.title")}
     >
@@ -5164,7 +5301,7 @@ Task: `
                     }))}
                     onSelect={session => selectConversation(session)}
                     canManage={canManageConversation} onChangeState={changeConversationState}
-                    onCompare={id => { setAgentCanvas({ repoKey, kind: "conversation" }); setActiveCompareRunId(id); setViewMode("chat"); }}
+                    onCompare={id => { showConversationCanvas(repoKey); setActiveCompareRunId(id); setViewMode("chat"); }}
                     more={conversations.local.hasNextPage || conversations.discovery.hasNextPage ? () => {
                       if (conversations.local.hasNextPage) void conversations.local.fetchNextPage();
                       if (conversations.discovery.hasNextPage) void conversations.discovery.fetchNextPage();
@@ -5206,11 +5343,116 @@ Task: `
 
       {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
       <div className="agents-workspace-main">
+        {showPipeline && <header className="agents-workspace-toolbar" tabIndex={-1}>
+          <div className="agents-workspace-toolbar-source"><strong>{projectName}</strong></div>
+        </header>}
+        {/* Session Canvas */}
+        {showPipeline && <div className="agents-pipeline-slot">
+          {pipelineTask ? <div className="agents-pipeline-page">
+          <div className="agents-pipeline-content agents-pipeline-detail">
+            <nav aria-label={t("agentPipeline.board.title")}>
+              <Button size="small" variant="ghost" onClick={openPipelineBoard}>
+                <ActionIcon name="chevronLeft" /> {t("agentPipeline.board.title")}
+              </Button>
+            </nav>
+            <h2>{pipelineTask.title}</h2>
+            {renderTaskMission(pipelineTask, true)}
+          </div>
+        </div> : pipelineAvailable ? <ProjectPipelineBoard key={repoKey} projectPath={sessionProjectRoot}
+          repoKey={repoKey} tasks={activeRepoTasks} decisionsByTask={pipelineDecisions}
+          planningTasks={planningTasks} planningErrors={pipelineStartErrors} plansByTask={pipelinePlansByTask}
+          onOpenTask={openPipelineTask}
+          onStartTask={!pipelineStartBlockedReason ? task => { void startPipelineTask(task); } : undefined}>
+          <ProjectPipelineOverview projectPath={sessionProjectRoot} repoKey={repoKey} tasks={activeRepoTasks}
+            onOpenTask={openPipelineTask} onOpenConversation={locatePipelineConversation} onOpenChanges={onOpenWorktreeChanges} />
+        </ProjectPipelineBoard> : <section className="agents-pipeline-page">
+          <div className="agents-pipeline-content">
+            <header className="agents-pipeline-heading">
+              <div>
+                <h2>{t("agentPipeline.board.title")}</h2>
+                <p>{t(pipelineRuntime.isLoading || waitingForWorktree || currentProjectQuery.isLoading
+                  ? "agentPipeline.progress.loading" : "agentPipeline.board.openGitProject")}</p>
+              </div>
+              {codeReview && !pipelineRuntime.isLoading && !waitingForWorktree && !currentProjectQuery.isLoading &&
+                <Button variant="primary" onClick={() => void handleOpenProjectFolder()}>{t("agentsWorkspace.openProject")}</Button>}
+            </header>
+          </div>
+        </section>}
+        </div>}
+        <div className="agents-canvas-overlay">
+          {editingRole && allSessions.some((session) => session.id === editingRole.id) && (
+            <AgentProfileSheet
+              key={editingRole.id}
+              role={editingRole}
+              boundTool={resolveEffectiveAgentRuntime(editingRole, workspaceDefaults, defaultNativeTool).tool}
+              toolLabels={NATIVE_TOOL_LABELS}
+              onDismiss={() => setEditingRole(null)}
+              onSave={handleProfileSheetSave}
+              onDelete={async (roleId) => {
+                await handleCloseSession(roleId);
+                setEditingRole(null);
+              }}
+            />
+          )}
+          {missionReader && (
+            <AgentMissionReader
+              target={missionReader}
+              onChangeTarget={setMissionReader}
+              onDismiss={() => setMissionReader(null)}
+              plan={readerPlan}
+              delegations={readerDelegations}
+              sessions={effectiveSessions}
+              toolLabels={NATIVE_TOOL_LABELS}
+              verdict={readerPlan ? readerOrchestration.verdictsByPlanId[readerPlan.id] ?? null : null}
+              onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
+              onOpenFilePath={codeNavigation && readerWorktreePath ? (target) => handleOpenFilePath(target, readerWorktreePath) : undefined}
+              knownTables={knownTables}
+              onLocateTable={onLocateTable}
+              onOpenSqlInQuery={onOpenSqlInQuery}
+              onRunInTerminal={onRunInTerminal && readerWorktreePath ? (command) => handleRunCommandInTerminal(command, readerWorktreePath) : undefined}
+              worktreePath={readerWorktreePath}
+            />
+          )}
+        </div>
+        <section id={conversationCanvasId}
+          className={showPipeline ? "agents-conversation-drawer" : "agents-legacy-conversation"}
+          aria-label={t(taskConversation ? "agentPipeline.drawer.taskTitle" : "agentPipeline.drawer.chatTitle")}
+          hidden={showPipeline && !drawerOpen}
+          onKeyDown={event => {
+            if (!showPipeline || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
+              || editingRole || capabilityPickerOpen || compareModalOpen || submitMenuAnchor || suggestionsOpen) return;
+            event.stopPropagation();
+            closeConversationDrawer();
+          }}>
+          {taskConversation && drawerActivity ? <>
+            <header className="agents-workspace-toolbar agents-task-conversation-toolbar">
+              <div className="agents-workspace-toolbar-source">
+                <ActionIcon name="comment" />
+                <strong>{t("agentPipeline.drawer.taskTitle")}</strong>
+              </div>
+              <Button ref={drawerClose} size="small" variant="ghost" className="agents-conversation-dismiss"
+                aria-label={t("agentPipeline.drawer.close")} title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
+                <ActionIcon name="close" />
+              </Button>
+            </header>
+            <PipelineTaskConversation key={drawerActivity.runId} repoKey={repoKey}
+              activity={drawerActivity} roleLabel={availableTeam.find(role => role.id === taskConversation.roleId)?.label ?? taskConversation.roleId}
+              active={drawerChoices.some(choice => choice.runId === drawerActivity.runId)}
+              choices={drawerChoices.some(choice => choice.runId === drawerActivity.runId) ? drawerChoices : [drawerActivity, ...drawerChoices]}
+              pipelineRun={projectPipeline.data?.runs.find(run => run.id === drawerActivity.runId)}
+              savedRun={runs.find(run => run.id === drawerActivity.runId)}
+              decisions={!drawerActivity.step ? renderPipelineDecisions(drawerActivity.task.id) : undefined}
+              turnsStore={turnsStore} onSelect={activity => setTaskConversation({ ...taskConversation, activity })}
+              onOpenTask={() => openPipelineTask(drawerActivity.task)}
+              onCopy={text => handleCopy(text, t("codeReview.copied"))}
+              onOpenFilePath={codeNavigation && drawerActivity.worktreePath
+                ? target => void handleOpenFilePath(target, drawerActivity.worktreePath ?? undefined) : undefined}
+            />
+          </> : <>
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
-            {pipelineOpen && <strong>{projectName}</strong>}
-            {!pipelineOpen && selectedLocalSession && <strong>{selectedConversationTitle}</strong>}
-            {!pipelineOpen && hasActiveAgent && !selectedLocalSession && <button
+            {selectedLocalSession && <strong>{selectedConversationTitle}</strong>}
+            {hasActiveAgent && !selectedLocalSession && <button
               type="button"
               className="agents-workspace-identity-trigger"
               aria-label={`${t("agentsWorkspace.rosterEditAgent")}: ${activeSession.label}`}
@@ -5231,21 +5473,14 @@ Task: `
               <strong>{activeSession.label}</strong>
               <ActionIcon name="chevronDown" />
             </button>}
-            {!pipelineOpen && <span className="agents-workspace-toolbar-context">
+            <span className="agents-workspace-toolbar-context">
               {sessionWorktreeName ? t("agentsWorkspace.worktreeToolbarContext", { name: sessionWorktreeName }) : projectName}
               {sessionWorktreeHead ? ` · ${sessionWorktreeHead.slice(0, 8)}` : ""}
               {logicalDbName ? ` · ${logicalDbName}` : ""}
-            </span>}
+            </span>
           </div>
 
           <div className="agents-workspace-toolbar-actions">
-            {pipelineSupported && !pipelineOpen && <Button size="small" onClick={() => {
-              setEditingRole(null);
-              setAgentCanvas(null);
-            }}>
-              <ActionIcon name="relationships" /> {t("agentPipeline.board.backToPipeline")}
-            </Button>}
-            {!pipelineOpen && <>
             {hasActiveAgent && (!activeWorktreePath || (viewMode === "terminal" && !mountedActiveTerminal && !isLiveActiveSession)) && (
               <AgentCapabilityPicker
                 open={(!activeWorktreePath || viewMode === "terminal") && capabilityPickerOpen}
@@ -5293,77 +5528,15 @@ Task: `
                 {t("agentsWorkspace.viewModeTerminal")}
               </button>
             </div>}
-            </>}
+            {showPipeline && <Button ref={drawerClose} size="small" variant="ghost"
+              className="agents-conversation-dismiss" aria-label={t("agentPipeline.drawer.close")}
+              title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
+              <ActionIcon name="close" />
+            </Button>}
           </div>
         </header>
 
-        {/* Session Canvas */}
-        {pipelineOpen && (pipelineTask ? <div className="agents-pipeline-page">
-          <div className="agents-pipeline-content agents-pipeline-detail">
-            <nav aria-label={t("agentPipeline.board.title")}>
-              <Button size="small" variant="ghost" onClick={() => setAgentCanvas(null)}>
-                <ActionIcon name="chevronLeft" /> {t("agentPipeline.board.title")}
-              </Button>
-            </nav>
-            <h2>{pipelineTask.title}</h2>
-            {renderTaskMission(pipelineTask, true)}
-          </div>
-        </div> : pipelineAvailable ? <ProjectPipelineBoard key={repoKey} projectPath={sessionProjectRoot}
-          repoKey={repoKey} tasks={activeRepoTasks} decisionsByTask={pipelineDecisions}
-          planningTasks={planningTasks} planningErrors={pipelineStartErrors} plansByTask={pipelinePlansByTask}
-          onOpenTask={openPipelineTask}
-          onStartTask={!pipelineStartBlockedReason ? task => { void startPipelineTask(task); } : undefined}>
-          <ProjectPipelineOverview projectPath={sessionProjectRoot} repoKey={repoKey} tasks={activeRepoTasks}
-            onOpenTask={openPipelineTask} onOpenConversation={locatePipelineConversation} onOpenChanges={onOpenWorktreeChanges} />
-        </ProjectPipelineBoard> : <section className="agents-pipeline-page">
-          <div className="agents-pipeline-content">
-            <header className="agents-pipeline-heading">
-              <div>
-                <h2>{t("agentPipeline.board.title")}</h2>
-                <p>{t(pipelineRuntime.isLoading || waitingForWorktree || currentProjectQuery.isLoading
-                  ? "agentPipeline.progress.loading" : "agentPipeline.board.openGitProject")}</p>
-              </div>
-              {codeReview && !pipelineRuntime.isLoading && !waitingForWorktree && !currentProjectQuery.isLoading &&
-                <Button variant="primary" onClick={() => void handleOpenProjectFolder()}>{t("agentsWorkspace.openProject")}</Button>}
-            </header>
-          </div>
-        </section>)}
-        <div className="agents-canvas-overlay">
-          {editingRole && allSessions.some((session) => session.id === editingRole.id) && (
-            <AgentProfileSheet
-              key={editingRole.id}
-              role={editingRole}
-              boundTool={resolveEffectiveAgentRuntime(editingRole, workspaceDefaults, defaultNativeTool).tool}
-              toolLabels={NATIVE_TOOL_LABELS}
-              onDismiss={() => setEditingRole(null)}
-              onSave={handleProfileSheetSave}
-              onDelete={async (roleId) => {
-                await handleCloseSession(roleId);
-                setEditingRole(null);
-              }}
-            />
-          )}
-          {missionReader && (
-            <AgentMissionReader
-              target={missionReader}
-              onChangeTarget={setMissionReader}
-              onDismiss={() => setMissionReader(null)}
-              plan={readerPlan}
-              delegations={readerDelegations}
-              sessions={effectiveSessions}
-              toolLabels={NATIVE_TOOL_LABELS}
-              verdict={readerPlan ? readerOrchestration.verdictsByPlanId[readerPlan.id] ?? null : null}
-              onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
-              onOpenFilePath={codeNavigation && readerWorktreePath ? (target) => handleOpenFilePath(target, readerWorktreePath) : undefined}
-              knownTables={knownTables}
-              onLocateTable={onLocateTable}
-              onOpenSqlInQuery={onOpenSqlInQuery}
-              onRunInTerminal={onRunInTerminal && readerWorktreePath ? (command) => handleRunCommandInTerminal(command, readerWorktreePath) : undefined}
-              worktreePath={readerWorktreePath}
-            />
-          )}
-        </div>
-        <div id={conversationCanvasId} className="agents-workspace-session-canvas" hidden={pipelineOpen}>
+        <div className="agents-workspace-session-canvas">
           {compareModalOpen && (
             <AgentCompareModal
               initialPrompt={composerMentionText(activeDraft, activeMentions)}
@@ -6235,6 +6408,8 @@ Task: `
             </>
           )}
         </div>
+          </>}
+        </section>
       </div>
 
       {/* Right Column: Collapsible Shared Context Dock (Database + Code, resizable) */}
@@ -6257,7 +6432,7 @@ Task: `
             id={contextDockId ?? "agents-context-dock"}
             conversationInspector={useSessionList}
             projectPipeline={pipelineAvailable && !pipelineOpen ? <Button size="small" variant="ghost"
-              onClick={() => setAgentCanvas(selectedTask?.repoKey === repoKey ? { repoKey, kind: "task", taskId: selectedTask.id } : null)}>
+              onClick={() => showConversationCanvas(null)}>
               <ActionIcon name="relationships" /> {t("agentPipeline.board.title")}
             </Button> : undefined}
             taskDetails={selectedTask
@@ -6333,7 +6508,7 @@ Task: `
             }
             activeCompareRunCount={compareRuns.length}
             onOpenCompareBoard={compareRuns.length > 0 ? () => {
-              setAgentCanvas({ repoKey, kind: "conversation" });
+              showConversationCanvas(repoKey);
               setViewMode("chat");
               setActiveCompareRunId(compareRuns[0].id);
             } : undefined}

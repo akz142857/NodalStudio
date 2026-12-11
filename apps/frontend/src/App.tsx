@@ -1969,6 +1969,8 @@ export function App() {
   });
   const managedRepoKey = resolveCodeProjectRepoKey(activeCodeProject.data ?? null);
   const managedProjectId = activeCodeProject.data?.id;
+  if (!agentsMounted && managedRepoKey && activeCodeProject.data?.git !== "folder"
+    && runtime.data?.kind === "desktop" && runtime.data.distribution === "community") setAgentsMounted(true);
   const showManagedWorktrees = Boolean(managedRepoKey && managedProjectId && activeCodeProject.data?.git !== "folder"
     && runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore");
   const managedProjectChanges = useQuery({
@@ -2855,6 +2857,7 @@ export function App() {
               key={agentResetVersion}
               store={agentPresenceStore}
               inAgentsMode={mode === "agents"}
+              projectRepoKey={managedRepoKey}
               compact={mode !== "code" && mode !== "terminal" && mode !== "agents"}
               contextChips={((): TopbarAgentContextChip[] => {
                 const chips: TopbarAgentContextChip[] = [];

@@ -4279,6 +4279,7 @@ async fn execute_prepared_step(
     start_ev.target_role_id = Some(member.id.clone());
     start_ev.target_role_label = Some(member.label.clone());
     start_ev.target_tool = Some(target_tool);
+    start_ev.background = from_pipeline.then_some(true);
     start_ev.mode = Some(mode);
     start_ev.title = Some(title.clone());
     start_ev.goal = Some(goal.clone());
