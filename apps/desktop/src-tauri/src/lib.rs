@@ -165,6 +165,7 @@ const RETIRED_MODEL_KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.model";
 pub(crate) enum ActiveQueryKind {
     Read,
     Write,
+    FinalizingWrite,
 }
 
 type ActiveQueryEntry = (Uuid, CancellationToken, ActiveQueryKind);
@@ -2566,6 +2567,8 @@ pub fn run() {
             let _ = offline_watch_sender().send(initial_offline);
             let sessions = ConnectionSessions::default();
             sessions.start_reaper();
+            let global_read_only = write_guard::GlobalReadOnlyState::new(true);
+            global_read_only.forward_audit_failures(app.handle().clone());
             app.manage(AppState {
                 sessions,
                 store,
@@ -2574,7 +2577,7 @@ pub fn run() {
                 cloud_operations: Arc::new(Mutex::new(HashMap::new())),
                 active_queries: Arc::new(Mutex::new(HashMap::new())),
                 write_gates: Arc::new(Mutex::new(HashMap::new())),
-                global_read_only: write_guard::GlobalReadOnlyState::new(true),
+                global_read_only,
             });
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());

@@ -1149,6 +1149,7 @@ export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecut
 export interface NodalStudioPlatform {
   onNativeCloseShortcut?(callback: (closeWindow: () => void) => void): Promise<() => void>;
   quitFromKeyboard?(): Promise<void>;
+  onWriteAuditFailure?(callback: (id: string) => void): Promise<() => void>;
   onNativeNewTabShortcut?(callback: () => void): Promise<() => void>;
   onNativeToggleInspector?(callback: () => void): Promise<() => void>;
   setWindowThemeBackground?(theme: import("./settings-types").Theme): Promise<void>;

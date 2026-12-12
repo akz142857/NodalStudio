@@ -1,3 +1,4 @@
+import { canvasDuration, canvasFitPadding } from "./canvas-fit";
 import { isKeyboardComposing } from "./keyboard-composition";
 import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n, useEventTranslator } from "../i18n";
@@ -70,6 +71,7 @@ import {
 } from "../graph/elk-layout";
 import {
   buildSchemaGraph,
+  tableNodeId,
   orientFieldEdges,
   type FieldEdge,
   type TableNode as TableNodeType,
@@ -128,6 +130,7 @@ export interface SchemaCanvasProps {
   snapshot: DatabaseSnapshot;
   query: string;
   changeSet?: SchemaChangeSet;
+  ambiguousChanges?: number;
   modelTableChanges?: ReadonlyMap<string, ModelTableChange>;
   beforeSnapshot?: DatabaseSnapshot;
   onSelectTable: (table: TableDefinition | undefined, columnName?: string) => void;
@@ -191,6 +194,7 @@ function SchemaCanvasInner({
   query,
   changeSet,
   modelTableChanges,
+  ambiguousChanges = 0,
   beforeSnapshot,
   onSelectTable,
   selectedTable,
@@ -305,7 +309,7 @@ function SchemaCanvasInner({
         focusNodeId,
         changeSet,
         beforeSnapshot,
-        rootNodeIds: savedView?.rootTableKeys.map((key) => `${key.schema}.${key.name}`),
+        rootNodeIds: savedView?.rootTableKeys.map((key) => tableNodeId(key.schema, key.name)),
         relationshipDepth: savedView?.relationshipDepth,
         annotations: semantics?.annotations,
         domainGroups: semantics?.domainGroups,
@@ -363,7 +367,7 @@ function SchemaCanvasInner({
       handledLocate.current = key;
       setSelectedEdgeId(undefined);
       setNodes((current) => current.map((node) => ({ ...node, selected: node.id === target.id })));
-      void fitView({ nodes: [target], duration: 300, padding: 0.25, minZoom: 0.1, maxZoom: 1 });
+      void fitView({ nodes: [target], duration: canvasDuration(300), padding: 0.25, minZoom: 0.1, maxZoom: 1 });
       onLocateComplete?.(locateRequest);
     });
     return () => window.cancelAnimationFrame(frame);
@@ -439,7 +443,7 @@ function SchemaCanvasInner({
     // Only the complete current graph is allowed to replace the source's full layout.
     const ids = new Set(next.map((node) => node.id));
     if (next.length !== graph.nodes.length || !graph.nodes.every((node) => ids.has(node.id))) return;
-    const positions = serializeCanvasLayout(next);
+    const positions = serializeCanvasLayout(next, fullLayouts.current.get(layoutCacheKey) ?? storedLayout?.positions);
     fullLayouts.current.set(layoutCacheKey, positions);
     if (viewport) viewports.current.set(layoutCacheKey, viewport);
     const savedViewport = viewport ?? viewports.current.get(layoutCacheKey) ?? storedLayout?.viewport;
@@ -462,7 +466,7 @@ function SchemaCanvasInner({
         setLayoutFeedback({ scope: layoutScope, state: { phase: "error", summary: eventBt("business.layoutSaveFailedCurrentPositionsRemainVisible"), details: reason instanceof Error ? reason.message : String(reason) }, retry: "save" });
       }
     });
-  }, [graph.nodes, layoutCacheKey, layoutFingerprint, persistentViewId, storedLayout?.viewport, layoutLoaded, layoutScope, saveCurrentLayout, temporaryMode, eventBt]);
+  }, [graph.nodes, layoutCacheKey, layoutFingerprint, persistentViewId, storedLayout?.positions, storedLayout?.viewport, layoutLoaded, layoutScope, saveCurrentLayout, temporaryMode, eventBt]);
 
   const recordLayout = useCallback((before: LayoutFrame, next: TableNodeType[], label: string) => {
     layoutHistory.current.record(before, captureLayoutFrame(next), label);
@@ -507,7 +511,7 @@ function SchemaCanvasInner({
   }, [restoreLayoutEdit, interactionPaused]);
 
   const selectedTableNodeId = selectedTable
-    ? `${selectedTable.key.schema}.${selectedTable.key.name}`
+    ? tableNodeId(selectedTable.key.schema, selectedTable.key.name)
     : undefined;
   const selectedEdge = edges.find((edge) => edge.id === selectedEdgeId);
   const anchorFrame = useRef<number | undefined>(undefined);
@@ -620,7 +624,7 @@ function SchemaCanvasInner({
   const presentNodes = useMemo(() => {
     // Hoisted out of the map: this lookup does not vary per node.
     const sourceNode = activeRelationshipSource
-      ? graph.nodes.find((candidate) => candidate.id === `${activeRelationshipSource.schema}.${activeRelationshipSource.table}`)
+      ? graph.nodes.find((candidate) => candidate.id === tableNodeId(activeRelationshipSource.schema, activeRelationshipSource.table))
       : undefined;
     const sourceColumn = sourceNode?.data.table.columns.find((column) => column.name === activeRelationshipSource?.columns[0]);
     const flags = new Map(graph.nodes.map((node) => {
@@ -783,7 +787,7 @@ function SchemaCanvasInner({
               lastAutoFitFingerprint.current = layoutFingerprint;
               const viewport = !temporaryMode ? viewports.current.get(layoutCacheKey) ?? storedLayout?.viewport : undefined;
               if (viewport) void setViewport(viewport, { duration: 0 });
-              else void fitView({ duration: graph.nodes.length >= 500 ? 0 : 300, padding: 0.12, maxZoom: 1 });
+              else void fitView({ duration: graph.nodes.length >= 500 ? 0 : canvasDuration(300), padding: canvasFitPadding(workspaceRef.current), maxZoom: 1 });
             }
           }
         });
@@ -874,7 +878,7 @@ function SchemaCanvasInner({
       if (temporaryMode) setLayoutFeedback({ scope: layoutScope, state: { phase: "success", summary: eventBt("business.appliedForThisViewOnlyTablesArranged", { value0: translateUiLabel(label, eventBt), value1: selectedOnly ? current.filter((node) => node.selected && !node.data.layoutPinned).length : current.filter((node) => !node.data.layoutPinned).length }) } });
       else saveLayout(next);
       if (!selectedOnly) window.requestAnimationFrame(() => {
-        if (currentLayoutScope.current === layoutScope && revision === layoutRevision.current) void fitView({ duration: graph.nodes.length >= 500 ? 0 : 300, padding: 0.12, maxZoom: 1 });
+        if (currentLayoutScope.current === layoutScope && revision === layoutRevision.current) void fitView({ duration: graph.nodes.length >= 500 ? 0 : canvasDuration(300), padding: canvasFitPadding(workspaceRef.current), maxZoom: 1 });
       });
     }).catch((reason: unknown) => {
       if (currentLayoutScope.current === layoutScope && revision === layoutRevision.current) setLayoutFeedback({ scope: layoutScope, state: { phase: "error", summary: eventBt("business.failedCurrentPositionsRemainVisible", { value0: label }), details: reason instanceof Error ? reason.message : String(reason) }, retry: selectedOnly ? "selected" : "auto" });
@@ -884,11 +888,11 @@ function SchemaCanvasInner({
   useEffect(() => {
     if (interactionPaused) return;
     function fitCanvas() {
-      void fitView({ duration: 250, padding: 0.12 });
+      void fitView({ duration: canvasDuration(250), padding: canvasFitPadding(workspaceRef.current) });
     }
     function relayoutCanvas() { autoLayoutTables(false); }
     function focusSelectedTable() {
-      if (selectedTable) setFocusNodeId(`${selectedTable.key.schema}.${selectedTable.key.name}`);
+      if (selectedTable) setFocusNodeId(tableNodeId(selectedTable.key.schema, selectedTable.key.name));
     }
     function viewAllTables() {
       setSelectedEdgeId(undefined);
@@ -897,7 +901,7 @@ function SchemaCanvasInner({
       if (focusNodeId) {
         setFocusNodeId(undefined);
       } else {
-        void fitView({ duration: graph.nodes.length >= 500 ? 0 : 300, padding: 0.12, maxZoom: 1 });
+        void fitView({ duration: graph.nodes.length >= 500 ? 0 : canvasDuration(300), padding: canvasFitPadding(workspaceRef.current), maxZoom: 1 });
       }
     }
     window.addEventListener("nodalstudio:fit-canvas", fitCanvas);
@@ -1026,8 +1030,11 @@ function SchemaCanvasInner({
     <div className="schema-canvas-workspace" ref={workspaceRef} aria-busy={exportRendering} inert={interactionPaused}>
       {onApplyView && onSaveView && onDeleteView && !readOnlyPreview && !changeSet && runtimeKind === "desktop" ? <SavedViewsToolbar key={`${snapshot.sourceId}:${snapshot.id}:${savedView?.id ?? "full"}`}
         snapshot={snapshot} views={semantics?.savedViews ?? []} activeView={savedView} selectedKeys={selectedTableKeys}
-        positions={serializeCanvasLayout(nodes)} viewport={getViewport()} layouts={semantics?.viewLayouts}
+        positions={serializeCanvasLayout(nodes, storedLayout?.positions)} viewport={getViewport()} layouts={semantics?.viewLayouts}
         disabled={!layoutReady || !layoutLoaded || exportRendering} onApply={(view) => { setFocusNodeId(undefined); onClearSearch?.(); onApplyView(view); }} onSave={onSaveView} onDelete={onDeleteView}>{renderWorkspaceTools}</SavedViewsToolbar> : renderWorkspaceTools()}
+      {(graph.ambiguousChangeCount || ambiguousChanges) > 0 && <div role="status" className="diagram-toolbar">
+        {bt("business.ambiguousChanges", { count: graph.ambiguousChangeCount || ambiguousChanges })}
+      </div>}
       <div className="schema-canvas-surface" data-exporting={exportRendering || undefined}
         onPointerDownCapture={(event) => { guardExportInput(event, exportRendering); }}
         onMouseDownCapture={(event) => { if (!exportRendering) fieldConnection.onMouseDown(event); guardExportInput(event, exportRendering); }}
@@ -1249,7 +1256,7 @@ function SchemaCanvasInner({
             setRelationshipPickExisting(undefined);
           } },
           { label: bt("business.showRelationships"), run: () => {
-            const id = `${columnContextMenu.source.schema}.${columnContextMenu.source.table}`;
+            const id = tableNodeId(columnContextMenu.source.schema, columnContextMenu.source.table);
             const related = edges.find((edge) =>
               (edge.source === id && edge.data?.sourceColumn === columnContextMenu.source.columns[0])
               || (edge.target === id && edge.data?.targetColumn === columnContextMenu.source.columns[0]));
@@ -1329,7 +1336,7 @@ function SchemaCanvasInner({
         ignoredInferences={semantics?.ignoredRelationshipInferences}
         reviewRequest={relationshipReviewRequest}
         visibleTableIds={graph.nodes.map((node) => node.id)}
-        selectedTableId={selectedTable ? `${selectedTable.key.schema}.${selectedTable.key.name}` : undefined}
+        selectedTableId={selectedTable ? tableNodeId(selectedTable.key.schema, selectedTable.key.name) : undefined}
         onIgnore={onIgnoreRelationshipInference}
         onRestore={onRestoreRelationshipInference}
         batchApi={relationshipBatchApi}
@@ -1350,8 +1357,8 @@ function SchemaCanvasInner({
           setShowLogicalRelationships(true);
           if (relationship.status !== "active") setShowInvalidRelationships(true);
           setSelectedEdgeId(`logical.${relationship.id}.0`);
-          const ids = [relationship.source, relationship.target].map((endpoint) => `${endpoint.schema}.${endpoint.table}`);
-          void fitView({ nodes: ids.map((id) => ({ id })), padding: 0.3, duration: 250, maxZoom: 1 });
+          const ids = [relationship.source, relationship.target].map((endpoint) => tableNodeId(endpoint.schema, endpoint.table));
+          void fitView({ nodes: ids.map((id) => ({ id })), padding: 0.3, duration: canvasDuration(250), maxZoom: 1 });
         }}
         onDelete={onDeleteLogicalRelationship ? requestRelationshipDeletion : undefined}
         onToggle={onUpdateLogicalRelationship ? (relationship) => onUpdateLogicalRelationship({

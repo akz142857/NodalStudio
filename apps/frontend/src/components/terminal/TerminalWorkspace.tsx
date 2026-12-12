@@ -1,3 +1,5 @@
+import { restoreMenuFocus } from "../popup-layout";
+import { commandDestination, type PendingCommand } from "./command-delivery";
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
@@ -319,7 +321,7 @@ export function TerminalWorkspace({
 
   // Consume explicit Open-in-Terminal requests from Code mode or Agents mode (optionally pasting a command without executing)
   const consumedRequestIdRef = useRef<number | undefined>(undefined);
-  const [pendingCommand, setPendingCommand] = useState<{ paneId: string; command: string } | null>(null);
+  const [pendingCommand, setPendingCommand] = useState<PendingCommand | null>(null);
 
   useEffect(() => {
     if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
@@ -368,6 +370,7 @@ export function TerminalWorkspace({
       if (createdTab?.kind === "terminal") {
         queueMicrotask(() => {
           setPendingCommand({
+            requestId: openRequest.id, cwd: openRequest.cwd,
             paneId: createdTab.activePaneId,
             command: sanitizedCommand,
           });
@@ -377,61 +380,43 @@ export function TerminalWorkspace({
     onConsumeOpenRequest?.(openRequest.id);
   }, [openRequest, onConsumeOpenRequest, store]);
 
-  const pendingPaneStatus = pendingCommand ? panes[pendingCommand.paneId]?.status : undefined;
+  const deliverCommand = useCallback((request: PendingCommand) => {
+    if (request.requestId !== consumedRequestIdRef.current) return;
+    const state = store.getState();
+    const tab = state.tabs.find((item) => item.id === state.activeTabId);
+    const pane = tab?.kind === "terminal" ? state.panes[tab.activePaneId] : undefined;
+    const controller = controllersRef.current.get(request.paneId);
+    const destination = commandDestination(request, pane, controller);
+    if (!visible || destination === "cancel" || !controller || !pane?.sessionId) {
+      setPendingCommand(null);
+      showToast(t(controller?.isInputPaused?.() ? "terminal.resumeBeforeSending" : "terminal.commandPasteCancelled"));
+      return;
+    }
+    if (destination === "insert" && controller.pasteCommand?.(request.command)) {
+      setPendingCommand(null);
+      controller.focus();
+      return;
+    }
+    if (request.review) {
+      showToast(t("terminal.commandCopyOnly"));
+      return;
+    }
+    setPendingCommand({ ...request, review: {
+      copyOnly: destination === "copy", sessionId: pane.sessionId, revision: controller.inputRevision?.(), cwd: pane.cwd ?? pane.requestedCwd,
+    } });
+  }, [showToast, store, t, visible]);
+
   useEffect(() => {
     if (!pendingCommand) return;
-    if (!visible || activePane?.paneId !== pendingCommand.paneId || !pendingPaneStatus
-      || pendingPaneStatus === "error" || pendingPaneStatus === "exited") {
+    if (!visible || activePane?.paneId !== pendingCommand.paneId || activePane.status === "exited"
+      || activePane.status === "error" || (pendingCommand.review && activePane.sessionId !== pendingCommand.review.sessionId)) {
       queueMicrotask(() => setPendingCommand((current) => current === pendingCommand ? null : current));
       return;
     }
-    if (pendingPaneStatus !== "running") return;
-
-    let attempts = 0;
-    const maxAttempts = 8;
-    let timer: number | undefined;
-
-    const tryDeliver = () => {
-      const controller = controllersRef.current.get(pendingCommand.paneId);
-      const state = store.getState();
-      const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
-      const stillActive = currentTab?.kind === "terminal" && currentTab.activePaneId === pendingCommand.paneId;
-
-      if (!stillActive || controller?.hasPendingInput?.() || controller?.isCommandRunning?.()) {
-        setPendingCommand(null);
-        if (stillActive) showToast(t("terminal.commandPasteCancelled"));
-        return;
-      }
-      if (controller) {
-        if (controller.isInputPaused?.()) {
-          setPendingCommand(null);
-          showToast(t("terminal.resumeBeforeSending"));
-          return;
-        }
-        const delivered = controller.pasteCommand
-          ? controller.pasteCommand(pendingCommand.command)
-          : (!pendingCommand.command.includes("\n") && (controller.pasteText(pendingCommand.command), true));
-        if (delivered) {
-          setPendingCommand(null);
-          controller.focus();
-          return;
-        }
-      }
-
-      attempts += 1;
-      if (attempts < maxAttempts) {
-        timer = window.setTimeout(tryDeliver, 180);
-      } else {
-        setPendingCommand(null);
-        copyWorkspaceText(pendingCommand.command, t("terminal.multilineCommandCopied"));
-      }
-    };
-
-    timer = window.setTimeout(tryDeliver, 250);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [activePane?.paneId, copyWorkspaceText, pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
+    if (activePane.status !== "running" || pendingCommand.review) return;
+    const timer = window.setTimeout(() => deliverCommand(pendingCommand), 250);
+    return () => window.clearTimeout(timer);
+  }, [activePane?.paneId, activePane?.sessionId, activePane?.status, deliverCommand, pendingCommand, visible]);
 
   // Clear attention badge when returning to Terminal mode on the active tab
   useEffect(() => {
@@ -969,7 +954,33 @@ export function TerminalWorkspace({
         }}
       />
 
-      <div className="terminal-stage">
+      <div className="terminal-stage" onInputCapture={(event) => {
+        if (pendingCommand && event.target instanceof HTMLTextAreaElement && event.target.closest(".xterm")) {
+          setPendingCommand(null);
+          showToast(t("terminal.commandPasteCancelled"));
+        }
+      }}>
+        {pendingCommand?.review && activePane?.paneId === pendingCommand.paneId && (
+          <div className="terminal-pane-status-banner terminal-command-review" role="group" aria-label={t("terminal.reviewCommand")}>
+            <div>
+              <strong>{t("terminal.reviewCommand")}</strong>
+              <div>{t("terminal.detailsLocalShell")} · {pendingCommand.review.cwd ?? activePane.shellName} · {pendingCommand.review.sessionId.slice(0, 8)}</div>
+              {pendingCommand.cwd && pendingCommand.cwd !== pendingCommand.review.cwd && <div>{t("terminal.requestedCwd")} · {pendingCommand.cwd}</div>}
+              <pre>{pendingCommand.command}</pre>
+              {pendingCommand.review.copyOnly && <div>{t("terminal.commandCopyOnly")}</div>}
+            </div>
+            <div className="terminal-pane-status-actions">
+              <Button size="small" onClick={() => setPendingCommand(null)}>{t("business.cancel")}</Button>
+              <Button size="small" onClick={() => {
+                void writeTerminalClipboard(pendingCommand.command, api).then((ok) => {
+                  if (ok) setPendingCommand((current) => current === pendingCommand ? null : current);
+                  showToast(t(ok ? "terminal.multilineCommandCopied" : "terminal.copyMode.failed"));
+                });
+              }}>{t("terminal.copyCommand")}</Button>
+              {!pendingCommand.review.copyOnly && <Button size="small" variant="primary" onClick={() => deliverCommand(pendingCommand)}>{t("terminal.insertCommand")}</Button>}
+            </div>
+          </div>
+        )}
         {tabs.length === 0 ? (
           <div className="terminal-empty-wrap">
             <EmptyState
@@ -1264,9 +1275,7 @@ export function TerminalWorkspace({
           onDismiss={(restoreFocus) => {
             const trigger = tabMenu.trigger;
             setTabMenu(null);
-            if (restoreFocus && trigger.isConnected) {
-              trigger.focus({ preventScroll: true });
-            }
+            if (restoreFocus) restoreMenuFocus(trigger);
           }}
         />
       )}

@@ -73,6 +73,7 @@ async fn execute(state: &AppState, input: NetworkDdlInput) -> Result<DdlReceipt,
         .map_err(|_| "Unable to lock the schema workspace.".to_owned())?;
     let target = target_fingerprint(&input);
     let profile = verify_network_write_allowed(state, &target).await?;
+    let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
     connection_credentials::require_binding(&profile)?;
     let settings = state
         .store
@@ -85,6 +86,7 @@ async fn execute(state: &AppState, input: NetworkDdlInput) -> Result<DdlReceipt,
         .map_err(|error| error.public_message())?;
     let capture = match run_ddl_and_inspect(
         state,
+        admission,
         &profile,
         &input.sql,
         &password,
@@ -110,8 +112,10 @@ enum DdlRunOutcome {
     Captured(Result<DatabaseSnapshot, String>),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ddl_and_inspect(
     state: &AppState,
+    admission: crate::write_guard::WriteAdmission,
     profile: &schema_model::DataSourceProfile,
     sql: &str,
     password: &str,
@@ -147,6 +151,10 @@ async fn run_ddl_and_inspect(
             let pool = postgres_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_connection_error)?;
+            if let Err(reason) = admission.recheck(state, profile).await {
+                pool.close().await;
+                return Err(reason);
+            }
             if let Err(error) = execute_postgres_ddl(&pool, sql).await {
                 pool.close().await;
                 record_write_audit(
@@ -175,6 +183,10 @@ async fn run_ddl_and_inspect(
             let pool = mysql_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_mysql_error)?;
+            if let Err(reason) = admission.recheck(state, profile).await {
+                pool.close().await;
+                return Err(reason);
+            }
             if let Err(error) = execute_mysql_ddl(&pool, &profile.database, sql).await {
                 pool.close().await;
                 record_write_audit(

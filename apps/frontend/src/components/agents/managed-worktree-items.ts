@@ -1,3 +1,5 @@
+import { worktreePathKey } from "./worktree-path-key";
+export { worktreePathKey } from "./worktree-path-key";
 import { useQuery } from "@tanstack/react-query";
 import type { useI18n } from "../../i18n";
 import { listManagedWorktreeHygiene, type ManagedWorktreeHygieneEntry } from "../../platform/agent-cli-driver";
@@ -65,13 +67,6 @@ export function useManagedWorktreeLinks(repoKey: string | null, enabled: boolean
 
 function externalKey(ref: GitHubExternalRef) {
   return githubExternalKey(ref.host, ref.owner, ref.repo, ref.kind, ref.number);
-}
-
-export function worktreePathKey(path: string) {
-  return path.replaceAll("\\", "/")
-    .replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\/(?=[A-Za-z]:\/)/, "")
-    .replace(/^[A-Z](?=:\/)/, drive => drive.toLowerCase())
-    .replace(/^\/private\/(var|tmp)\//, "/$1/").replace(/\/+$/, "");
 }
 
 export function buildManagedWorktreeItems(

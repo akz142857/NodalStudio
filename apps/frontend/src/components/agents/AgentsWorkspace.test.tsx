@@ -530,17 +530,21 @@ describe("AgentsWorkspace Agent Roster", () => {
     }
   });
 
+  function reviewProject(): CodeReviewPlatform {
+    return {
+      current: () => Promise.resolve({ id: "review", key: "repo-review", name: "Review", git: "ready", baseline: "base" }),
+      choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false, git: {
+        branch: "main", head: "head", baseline: "base", baselineChanged: false, indexRevision: "review",
+        worktrees: [{ name: "review", path: "/tmp/review", current: true, branch: "main", head: "head", primary: true }],
+      } }),
+      directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
+    };
+  }
+
   it.each([["other", "snap-1"], ["src-1", "old"]])("rejects queued tables from a stale scope %s/%s", async (sourceId, snapshotId) => {
     const consume = vi.fn();
     renderWorkspace({
-      codeReview: {
-        current: () => Promise.resolve({ id: "review", key: "repo-review", name: "Review", git: "ready", baseline: "base" }),
-        choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false, git: {
-          branch: "main", head: "head", baseline: "base", baselineChanged: false, indexRevision: "review",
-          worktrees: [{ name: "review", path: "/tmp/review", current: true, branch: "main", head: "head", primary: true }],
-        } }),
-        directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
-      },
+      codeReview: reviewProject(),
       promptRequest: { id: 8, source: "model", prompt: "stale prompt",
         tableContext: { sourceId, snapshotId, ids: ["public.orders"] } },
       onConsumePromptRequest: consume,
@@ -555,6 +559,7 @@ describe("AgentsWorkspace Agent Roster", () => {
   it("consumes cross-mode promptRequest into the composer, auto-mounts tables, and switches right inspector tabs", async () => {
     const onConsumePromptRequest = vi.fn();
     renderWorkspace({
+      codeReview: reviewProject(),
       promptRequest: {
         id: 7,
         source: "model",
@@ -570,6 +575,15 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
     expect(screen.getByText("Mounted 1 table(s) and sent to Agent.")).toBeTruthy();
     expect(screen.getByLabelText("public.orders")).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const preview = await screen.findByRole("dialog", { name: "Review before sending" });
+    expect(preview).toHaveTextContent("public.orders");
+    fireEvent.click(screen.getByRole("button", { name: "Exclude database context" }));
+    expect(screen.queryByRole("button", { name: "Exclude database context" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Back to draft" }));
+    expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Analyze public.orders schema");
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
 
     // Right inspector switches cleanly back to Mission Control showing Overview standby card and Workspace Changes (without dead empty 0-count sections)
     fireEvent.click(screen.getByRole("tab", { name: "Mission" }));
@@ -1176,6 +1190,14 @@ describe("AgentsWorkspace Agent Roster", () => {
       expect(screen.queryByText("Read-Only Review")).toBeNull();
       expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Keep this unsent draft\n\nUnrelated question");
     });
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const reviewDialog = await screen.findByRole("dialog", { name: "Review before sending" });
+    expect(reviewDialog).toHaveTextContent("Keep this unsent draft");
+    expect(reviewDialog).toHaveTextContent("Unrelated question");
+    expect(reviewDialog).toHaveTextContent("Code review");
+    fireEvent.click(screen.getByRole("button", { name: "Back to draft" }));
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
 
     // Send a new GitHub prompt with externalRef and dispatch the turn.

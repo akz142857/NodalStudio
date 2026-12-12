@@ -338,8 +338,8 @@ async fn run_write_sql(
         }
     };
     crate::write_guard::ensure_database_scoped_profile(&profile)?;
-    let effective =
-        crate::write_guard::ensure_effective_profile_writable(&state.store, &profile).await?;
+    let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
+    let effective = admission.safety;
     let is_production = effective.environment == Some(ConnectionEnvironment::Production);
     let report =
         query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)
@@ -381,9 +381,16 @@ async fn run_write_sql(
     let state_owned = state.clone();
     tokio::spawn(async move {
         let _write_permit = write_permit;
-        let result =
-            execute_write_sql_owned(&state_owned, profile, target, input, report, cancellation)
-                .await;
+        let result = execute_write_sql_owned(
+            &state_owned,
+            profile,
+            target,
+            input,
+            report,
+            cancellation,
+            admission,
+        )
+        .await;
         state_owned.active_queries.lock().await.remove(&query_id);
         result
     })
@@ -435,13 +442,18 @@ struct WriteSqlAuditTemplate {
 }
 
 impl WriteSqlAuditTemplate {
-    fn new(profile: &DataSourceProfile, report: &SqlClassificationReport, sql: &str) -> Self {
+    fn new(
+        profile: &DataSourceProfile,
+        report: &SqlClassificationReport,
+        sql: &str,
+        query_id: Uuid,
+    ) -> Self {
         Self {
             source_id: profile.id,
             executed_at: Utc::now().to_rfc3339(),
             risk_level: map_audit_risk(report.highest_risk),
             summary: format!(
-                "Write SQL on {} ({} statement{})",
+                "Write SQL on {} ({} statement{}) · {query_id}",
                 profile.database,
                 report.statement_count,
                 if report.statement_count == 1 { "" } else { "s" }
@@ -484,16 +496,17 @@ async fn execute_write_sql_owned(
     input: ExecuteWriteSqlInput,
     report: SqlClassificationReport,
     cancellation: CancellationToken,
+    admission: crate::write_guard::WriteAdmission,
 ) -> Result<WriteSqlExecutionResult, String> {
     let started = std::time::Instant::now();
-    let audit = WriteSqlAuditTemplate::new(&profile, &report, &input.sql);
+    let audit = WriteSqlAuditTemplate::new(&profile, &report, &input.sql, input.query_id);
 
     let session = tokio::select! {
         biased;
         () = cancellation.cancelled() => {
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            crate::write_guard::record_write_audit(
-                state,
+            crate::write_guard::record_operation_audit(
+                state, input.query_id,
                 audit.entry(WriteAuditStatus::Cancelled, None, elapsed, Some("Cancelled".to_owned())),
             ).await;
             return Err("Execution was cancelled.".to_owned());
@@ -509,8 +522,8 @@ async fn execute_write_sql_owned(
                     _ => "Connection error",
                 };
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                crate::write_guard::record_write_audit(
-                    state,
+                crate::write_guard::record_operation_audit(
+                    state, input.query_id,
                     audit.entry(WriteAuditStatus::Failed, None, elapsed, Some(audit_msg.to_owned())),
                 ).await;
                 return Err(message);
@@ -518,6 +531,21 @@ async fn execute_write_sql_owned(
         },
     };
 
+    if let Err(message) = admission.recheck(state, &profile).await {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        crate::write_guard::record_operation_audit(
+            state,
+            input.query_id,
+            audit.entry(
+                WriteAuditStatus::Failed,
+                None,
+                elapsed,
+                Some("Dispatch authorization failed".into()),
+            ),
+        )
+        .await;
+        return Err(message);
+    }
     let outcome = execute_write_sql_batch(
         &session.pool,
         &profile.database,
@@ -527,6 +555,7 @@ async fn execute_write_sql_owned(
     )
     .await;
 
+    mark_write_finalizing(state, input.query_id).await;
     match outcome {
         Ok(batch) => {
             let audit_status = if batch.rolled_back {
@@ -534,8 +563,9 @@ async fn execute_write_sql_owned(
             } else {
                 WriteAuditStatus::Succeeded
             };
-            crate::write_guard::record_write_audit(
+            crate::write_guard::record_operation_audit(
                 state,
+                input.query_id,
                 audit.entry(
                     audit_status,
                     Some(batch.total_rows_affected),
@@ -544,7 +574,6 @@ async fn execute_write_sql_owned(
                 ),
             )
             .await;
-            state.active_queries.lock().await.remove(&input.query_id);
             let (ddl_refreshed, refreshed_capture, refresh_error) =
                 if report.contains_ddl && !batch.rolled_back {
                     match refresh_snapshot_after_write_ddl(state, &profile, &target, &session.pool)
@@ -581,8 +610,9 @@ async fn execute_write_sql_owned(
             let audit_msg = error.audit_message().to_owned();
             let message = error.to_string();
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            crate::write_guard::record_write_audit(
+            crate::write_guard::record_operation_audit(
                 state,
+                input.query_id,
                 audit.entry(status, None, elapsed, Some(audit_msg)),
             )
             .await;
@@ -796,9 +826,19 @@ pub(crate) async fn cancel_query(
     cancel_query_for_state(&state, input.query_id).await
 }
 
+// Keep the ID reserved through audit and schema refresh. Only the owning
+// task removes it, so its cleanup cannot deregister a later query.
+async fn mark_write_finalizing(state: &AppState, query_id: Uuid) {
+    if let Some((_, _, kind)) = state.active_queries.lock().await.get_mut(&query_id) {
+        *kind = ActiveQueryKind::FinalizingWrite;
+    }
+}
+
 async fn cancel_query_for_state(state: &AppState, query_id: Uuid) -> Result<bool, String> {
     let active = state.active_queries.lock().await;
-    let Some((_, cancellation, _)) = active.get(&query_id) else {
+    let Some((_, cancellation, ActiveQueryKind::Read | ActiveQueryKind::Write)) =
+        active.get(&query_id)
+    else {
         return Ok(false);
     };
     cancellation.cancel();
@@ -974,6 +1014,14 @@ mod tests {
         // Cancelling the write query cancels only the write token.
         assert!(cancel_query_for_state(&state, write_id).await.unwrap());
         assert!(write_token.is_cancelled());
+
+        mark_write_finalizing(&state, write_id).await;
+        assert!(!cancel_query_for_state(&state, write_id).await.unwrap());
+        assert!(
+            register_active_write_query(&state, source_b, write_id, CancellationToken::new())
+                .await
+                .is_err()
+        );
 
         // Removing finished read #1 frees a slot for a new read on source A.
         state.active_queries.lock().await.remove(&tokens[1].0);
@@ -1236,10 +1284,12 @@ mod tests {
             "INSERT INTO users (ssn) VALUES ('999-88-7777')",
         )
         .unwrap();
+        let query_id = Uuid::new_v4();
         let audit = WriteSqlAuditTemplate::new(
             &prod,
             &report,
             "INSERT INTO users (ssn) VALUES ('999-88-7777')",
+            query_id,
         );
         let raw_secret = "SSN_999_88_7777";
         let err = WriteSqlError::Database {
@@ -1259,6 +1309,7 @@ mod tests {
         .await;
         let persisted = state.store.list_write_audit_log(prod.id, 10).await.unwrap();
         assert_eq!(persisted.len(), 1);
+        assert!(persisted[0].summary.contains(&query_id.to_string()));
         assert_eq!(
             persisted[0].error_message.as_deref(),
             Some("Database error")

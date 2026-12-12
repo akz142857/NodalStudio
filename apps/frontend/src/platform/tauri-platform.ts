@@ -101,6 +101,9 @@ import type {
 } from "./settings-types";
 
 export class TauriPlatform implements NodalStudioPlatform {
+  onWriteAuditFailure(callback: (id: string) => void): Promise<() => void> {
+    return listen<string>("nodalstudio-audit-failed", (event) => callback(event.payload));
+  }
   onNativeNewTabShortcut(callback: () => void): Promise<() => void> {
     return listen("nodalstudio-native-new-tab", callback);
   }

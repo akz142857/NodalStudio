@@ -1168,3 +1168,47 @@ html[data-macos-titlebar="overlay"][data-macos-fullscreen="true"] {
 .global-search-alias-action { padding: 4px; min-width: var(--ds-control-height-small); }
 .global-search-alias-confirmation { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 3px 9px 6px; font-size: var(--ds-text-caption); }
 .global-search-empty-action { justify-self: start; margin: 0 6px 6px; }
+
+.workspace-receipts {
+  position: fixed;
+  inset-block-start: 56px;
+  inset-inline-end: var(--ds-space-3);
+  max-width: min(38em, 85vw);
+  z-index: 1200;
+}
+
+.workspace-receipts > div {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-3);
+  overflow-wrap: anywhere;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-menu);
+  box-shadow: var(--ds-shadow-floating);
+  font-size: var(--ds-text-caption);
+  padding: var(--ds-space-3);
+}
+
+.workspace-receipts [role="alert"] {
+  border-color: var(--ds-danger);
+}
+
+.workspace-receipts button {
+  flex: none;
+}
+
+.workspace[data-compact-inspector] {
+  position: relative;
+  grid-template-columns: min(var(--left-sidebar-width), 32%) 1px minmax(0, 1fr) 0 0;
+}
+
+.workspace[data-compact-inspector] > .inspector {
+  position: absolute;
+  z-index: 21;
+  inset-block: 0;
+  inset-inline-end: 0;
+  grid-column: 1 / -1;
+  width: min(var(--right-sidebar-width), 90%);
+  box-shadow: var(--ds-shadow-popover);
+}

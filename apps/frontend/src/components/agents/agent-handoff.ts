@@ -1,0 +1,74 @@
+import type { GitHubExternalRef } from "../code-view/agents/agent-types";
+import { worktreePathKey } from "./worktree-path-key";
+import type { AgentDraftAttachment } from "./agent-draft-attachments";
+
+export interface AgentPromptRequest {
+  originRepoKey?: string;
+  originDatabase?: string;
+  id: number;
+  source: "code-comments" | "query-sql" | "query-error" | "terminal-output" | "model" | "database" | "github-task";
+  prompt: string;
+  notice?: string;
+  tableContext?: { sourceId: string; snapshotId: string; ids: readonly string[] };
+  taskId?: string | null;
+  taskRevision?: number;
+  interactionMode?: "develop" | "review";
+  externalRef?: GitHubExternalRef | null;
+  sessionLabel?: string;
+  worktreePath?: string | null;
+  sourceCwd?: string | null;
+  deliveryMode?: "attach" | "replace_draft" | "auto_start";
+  switchToWorkspace?: boolean;
+  attachments?: readonly AgentDraftAttachment[];
+  autoStart?: boolean;
+}
+
+export type DraftOrigin = Pick<AgentPromptRequest, "id" | "source" | "originDatabase">;
+
+export function matchWorktree(cwd: string | null | undefined, worktrees: readonly { path: string }[]) {
+  if (!cwd) return null;
+  const directory = worktreePathKey(cwd);
+  let longest = 0;
+  let result: string | null = null;
+  for (const { path } of worktrees) {
+    const root = worktreePathKey(path);
+    if (root.length > longest && (directory === root || directory.startsWith(`${root}/`))) {
+      result = path;
+      longest = root.length;
+    }
+  }
+  return result;
+}
+
+export type Receipt = { id: number; state: "queued" | "draft" | "attached" | "started" | "rejected"; detail: string };
+
+// Reserve synchronously, including multiple events before React commits.
+// Only the consumer of the current head can advance the inbox.
+export function createHandoffInbox() {
+  const pending: AgentPromptRequest[] = [];
+  let sequence = 0;
+  return {
+    enqueue(request: Omit<AgentPromptRequest, "id">) {
+      const id = ++sequence;
+      const accepted = pending.length < 16;
+      if (accepted) pending.push({ ...request, id });
+      return { id, accepted, head: pending[0] };
+    },
+    consume(id: number) {
+      if (pending[0]?.id === id) pending.shift();
+      return pending[0];
+    },
+    reset() { pending.length = 0; },
+  };
+}
+
+export function mergeAttachments(existing: readonly AgentDraftAttachment[], incoming: readonly AgentDraftAttachment[]) {
+  const byId = new Map(existing.map((item) => [item.id, item]));
+  for (const item of incoming) byId.set(item.id, item);
+  return byId.size <= 8 ? [...byId.values()] : undefined;
+}
+
+// A failed turn may race new edits. Preserve both sets until explicitly pruned.
+export function recoverAttachments(submitted: readonly AgentDraftAttachment[], current: readonly AgentDraftAttachment[]) {
+  return [...new Map([...submitted, ...current].map(item => [item.id, item])).values()];
+}

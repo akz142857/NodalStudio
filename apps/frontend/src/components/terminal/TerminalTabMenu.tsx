@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { formatCommandShortcut, usesAppleKeyboard } from "../command-shortcuts";
-import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu } from "../popup-layout";
+import { anchorMoved, placeSubmenu, focusMenuItem, placeViewportMenu } from "../popup-layout";
 import {
   TERMINAL_TAB_COLORS,
   type SplitSide,
@@ -65,17 +65,7 @@ export function TerminalTabMenu({
 
   useLayoutEffect(() => {
     if (!splitSubOpen || !subRef.current || !rootRef.current || !splitTriggerRef.current) return;
-    const sub = subRef.current;
-    const parentRect = rootRef.current.getBoundingClientRect();
-    const triggerRect = splitTriggerRef.current.getBoundingClientRect();
-    splitBounds.current = triggerRect;
-    const subRect = sub.getBoundingClientRect();
-    const scale = appUiScale();
-    const spaceRight = window.innerWidth - parentRect.right;
-    const spaceLeft = parentRect.left;
-    const openLeft = spaceRight < subRect.width + 8 * scale && spaceLeft > spaceRight;
-    const x = openLeft ? parentRect.left + scale : parentRect.right - scale;
-    placeViewportMenu(sub, { x, y: triggerRect.top - 4 * scale, alignRight: openLeft, inset: 8 }, scale);
+    splitBounds.current = placeSubmenu(subRef.current, rootRef.current, splitTriggerRef.current, 8);
   }, [splitSubOpen]);
 
   useEffect(() => () => window.clearTimeout(closeSubTimer.current), []);

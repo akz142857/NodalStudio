@@ -5201,3 +5201,12 @@
 .code-comments-item:focus-within .code-comments-item-actions {
   opacity: 1;
 }
+
+.code-comments-origin {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+}

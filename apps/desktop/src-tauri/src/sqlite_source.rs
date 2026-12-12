@@ -126,7 +126,9 @@ async fn execute_ddl(state: &AppState, input: DdlInput) -> Result<DdlReceipt, St
     let started = Instant::now();
     let executed_at = chrono::Utc::now().to_rfc3339();
     let ddl_result = {
+        let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
         let _access = access(file)?;
+        admission.recheck(state, &profile).await?;
         schema_edit::execute(Path::new(&file.path), &input.sql)
             .await
             .map_err(|error| error.to_string())
@@ -294,8 +296,10 @@ async fn save_table(state: &AppState, input: SaveTableInput) -> Result<(), Strin
     if profile.database_type != schema_model::DatabaseType::Sqlite {
         return Err("Select a live local SQLite connection to open table data.".into());
     }
+    let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
     let file = profile
         .sqlite
+        .clone()
         .ok_or_else(|| "Choose a local SQLite database file.".to_owned())?;
     let (mut inserted, mut updated, mut deleted) = (0_usize, 0_usize, 0_usize);
     for change in &input.changes {
@@ -317,7 +321,9 @@ async fn save_table(state: &AppState, input: SaveTableInput) -> Result<(), Strin
     let started = Instant::now();
     let executed_at = chrono::Utc::now().to_rfc3339();
     // The worker owns the file grant through commit/rollback and connection shutdown.
+    let dispatch_state = state.clone();
     let result = tokio::spawn(async move {
+        admission.recheck(&dispatch_state, &profile).await?;
         let _access = access(&file)?;
         table_data::save(
             Path::new(&file.path),

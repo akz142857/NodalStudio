@@ -1,3 +1,6 @@
+export type { AgentPromptRequest } from "./agent-handoff";
+import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRequest, type DraftOrigin, type Receipt } from "./agent-handoff";
+import { HandoffReview } from "./HandoffReview";
 import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -263,25 +266,6 @@ function normalizeNativeTool(tool: string | null | undefined, fallback: AgentNat
   return fallback;
 }
 
-export interface AgentPromptRequest {
-  id: number;
-  source: "code-comments" | "query-sql" | "query-error" | "terminal-output" | "model" | "database" | "github-task";
-  prompt: string;
-  notice?: string;
-  tableContext?: { sourceId: string; snapshotId: string; ids: readonly string[] };
-  taskId?: string | null;
-  taskRevision?: number;
-  interactionMode?: "develop" | "review";
-  externalRef?: GitHubExternalRef | null;
-  sessionLabel?: string;
-  worktreePath?: string | null;
-  sourceCwd?: string | null;
-  deliveryMode?: "attach" | "replace_draft" | "auto_start";
-  switchToWorkspace?: boolean;
-  attachments?: readonly AgentDraftAttachment[];
-  autoStart?: boolean;
-}
-
 interface SessionGitHubTaskMeta {
   repoKey: string;
   taskId: string | null;
@@ -400,6 +384,7 @@ export interface AgentDatabaseContextData {
 }
 
 interface SessionDatabaseContext {
+  handoffSnapshot?: { id: string; fingerprint: string };
   sourceId: string;
   selection: AgentDbContextSelection;
   attachStructure?: boolean;
@@ -409,6 +394,7 @@ interface SessionDatabaseContext {
 }
 
 interface QueuedTurnContext {
+  origins?: DraftOrigin[];
   key: string;
   attachments: readonly AgentDraftAttachment[];
   checkout: WorkspaceFingerprint;
@@ -511,6 +497,7 @@ export function AgentsWorkspace({
   onOpenTableInDatabase: onOpenWorkspaceTable,
   promptRequest,
   onConsumePromptRequest,
+  onPromptReceipt,
   presenceStore,
   onSwitchToAgentsMode,
 }: {
@@ -561,6 +548,7 @@ export function AgentsWorkspace({
   onOpenTableInDatabase?: (table: AgentTableRef, snapshot?: DatabaseSnapshot) => void;
   promptRequest?: AgentPromptRequest;
   onConsumePromptRequest?: (id: number) => void;
+  onPromptReceipt?: (receipt: Receipt) => void;
   presenceStore?: AgentPresenceStore;
   onSwitchToAgentsMode?: () => void;
 }) {
@@ -675,6 +663,8 @@ export function AgentsWorkspace({
   const worktreeActionRef = useRef<string | null>(null);
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
+  const [handoffBySession, setHandoffBySession] = useState<Record<string, DraftOrigin[]>>({});
+  const [sendReview, setSendReview] = useState<{ key: string; mode: "queue" | "interrupt" | "send" }>();
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
   const [mentionsBySession, setMentionsBySession] = useState<Record<string, { text: string; mentions: readonly ComposerMention[] }>>({});
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>(
@@ -2294,15 +2284,22 @@ export function AgentsWorkspace({
       return;
     }
     consumedPromptIdRef.current = promptRequest.id;
+    const reject = (detail: string) => {
+      showToast(detail, "error");
+      onPromptReceipt?.({ id: promptRequest.id, state: "rejected", detail });
+      onConsumePromptRequest?.(promptRequest.id);
+    };
+    if (promptRequest.originRepoKey && promptRequest.originRepoKey !== repoKey) {
+      reject(t("handoff.projectChanged"));
+      return;
+    }
     const context = promptRequest.tableContext;
     if (context && (context.sourceId !== workspaceSnapshot?.sourceId || context.snapshotId !== workspaceSnapshot?.id)) {
-      showToast(t("agentsWorkspace.tableContextChanged"), "error");
-      onConsumePromptRequest?.(promptRequest.id);
+      reject(t("agentsWorkspace.tableContextChanged"));
       return;
     }
     if (installedTools.length === 0) {
-      showToast(t("agentsWorkspace.noInstalledCli"), "error");
-      onConsumePromptRequest?.(promptRequest.id);
+      reject(t("agentsWorkspace.noInstalledCli"));
       return;
     }
     const {
@@ -2324,24 +2321,7 @@ export function AgentsWorkspace({
     const targetRepoKey = repoKey;
     const targetSourceId = context?.sourceId;
     const mountTableIds = context?.ids;
-    const matchedCwdWorktree = (() => {
-      if (worktreePath) return worktreePath;
-      if (!sourceCwd) return null;
-      const normCwd = worktreePathKey(sourceCwd);
-      const candidates = (changesQuery.data?.git?.worktrees ?? []).map((wt) => wt.path);
-      let best: string | null = null;
-      let bestLen = -1;
-      for (const wt of candidates) {
-        const normWt = worktreePathKey(wt);
-        if (normWt && (normCwd === normWt || normCwd.startsWith(`${normWt}/`))) {
-          if (normWt.length > bestLen) {
-            best = wt;
-            bestLen = normWt.length;
-          }
-        }
-      }
-      return best;
-    })();
+    const matchedCwdWorktree = worktreePath || matchWorktree(sourceCwd, changesQuery.data?.git?.worktrees ?? []);
     const effectiveTargetWorktree = matchedCwdWorktree ?? activeWorktreePath ?? null;
     const resolvedExternalRef = externalRef
       ?? (taskId
@@ -2352,17 +2332,18 @@ export function AgentsWorkspace({
 
     void (async () => {
       let targetSession: AgentRoleRecord = activeSession;
-      if (!resolvedExternalRef && matchedCwdWorktree) {
+      const directDraft = source !== "github-task" && selectedLocalSession && !readonlyConversation
+        && (!matchedCwdWorktree || worktreePathKey(selectedLocalSession.worktreePath ?? selectedLocalSession.cwd ?? "")
+          === worktreePathKey(matchedCwdWorktree));
+      if (!directDraft && !resolvedExternalRef && matchedCwdWorktree) {
         const normTarget = worktreePathKey(matchedCwdWorktree);
-        const boundSession = effectiveSessions.find((session) => {
-          const boundPath = sessionWorktreePathByKey[`${targetRepoKey}:${session.id}`];
-          return boundPath && worktreePathKey(boundPath) === normTarget;
-        });
-        if (boundSession) {
-          targetSession = boundSession;
-          setSelectedSessionId(boundSession.id);
-          setSelection(null);
+        const matches = (session: AgentRoleRecord) => worktreePathKey(resolveSessionWorktreePath(session) ?? "") === normTarget;
+        const boundSession = matches(activeSession) ? activeSession : effectiveSessions.find(matches);
+        if (!boundSession && deliveryMode === "attach") {
+          reject(t("handoff.worktreeChanged"));
+          return;
         }
+        if (boundSession) targetSession = boundSession;
       }
       if (source === "github-task" && resolvedExternalRef) {
         const dedicatedId = githubTaskSessionId(resolvedExternalRef);
@@ -2416,18 +2397,28 @@ export function AgentsWorkspace({
           existingTaskConversation = await findTaskLocalSession(sessionProjectRoot, taskId, targetSession.id, effectiveTargetWorktree);
           if (existingTaskConversation) selectConversation(existingTaskConversation, true);
         } catch (error) {
-          showToast(parseAgentError(error).message, "error");
-          onConsumePromptRequest?.(id);
+          reject(parseAgentError(error).message);
           return;
         }
       }
-      const databaseDraft = context || source === "query-sql" || source === "query-error";
-      const targetSessionKey = databaseDraft && selectedLocalSession && !readonlyConversation ? activeSessionKey
-        : existingTaskConversation ? `${targetRepoKey}:session:${existingTaskConversation.localSessionId}` : deliveryMode === "attach"
-        ? `${targetRepoKey}:${sessionWorktreePathByKey[`${targetRepoKey}:${targetSession.id}`] ?? activeWorktreePath ?? ""}:${targetSession.id}`
-        : `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
+      // Composer state is keyed by the open project and role, or native conversation.
+      // The execution directory of a linked worktree is tracked separately.
       const currentScopeSessionKey = `${targetRepoKey}:${activeWorktreePath ?? ""}:${targetSession.id}`;
+      const targetSessionKey = directDraft ? activeSessionKey
+        : existingTaskConversation ? `${targetRepoKey}:session:${existingTaskConversation.localSessionId}`
+        : source === "github-task" ? `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`
+        : currentScopeSessionKey;
 
+      const attaching = deliveryMode === "attach" && incomingAttachments?.length;
+      const merged = attaching ? mergeAttachments(attachmentsBySession[targetSessionKey] ?? [], incomingAttachments) : undefined;
+      if (attaching && !merged) {
+        reject(t("handoff.attachmentsFull"));
+        return;
+      }
+      if (source !== "github-task" && !directDraft) {
+        setSelectedSessionId(targetSession.id);
+        setSelection(null);
+      }
       if (source === "github-task") {
         const nextMeta: SessionGitHubTaskMeta = {
           repoKey: targetRepoKey,
@@ -2449,8 +2440,10 @@ export function AgentsWorkspace({
         setInspectorTab("context");
         setDatabaseBySession((old) => {
           const binding = old[targetSessionKey];
-          const current = binding?.sourceId === targetSourceId ? binding : { sourceId: targetSourceId, selection: EMPTY_DB_CONTEXT_SELECTION };
-          return { ...old, [targetSessionKey]: { ...current, selection: {
+          const current = binding?.sourceId === targetSourceId && binding.included !== false && binding.attachStructure !== false ? binding : { sourceId: targetSourceId, selection: EMPTY_DB_CONTEXT_SELECTION };
+          return { ...old, [targetSessionKey]: { ...current, included: true, attachStructure: true,
+            handoffSnapshot: workspaceSnapshot && { id: workspaceSnapshot.id, fingerprint: workspaceSnapshot.fingerprint },
+            selection: {
             ...current.selection,
             selectedTableIds: [...new Set([...current.selection.selectedTableIds, ...mountTableIds])],
             includeVirtualRelationships: true,
@@ -2471,6 +2464,7 @@ export function AgentsWorkspace({
         if (notice) {
           showToast(notice, "ok");
         }
+        onPromptReceipt?.({ id, state: "started", detail: targetSession.label });
         onConsumePromptRequest?.(id);
         void executeStreamingTurnRef.current?.({
           session: targetSession,
@@ -2483,22 +2477,8 @@ export function AgentsWorkspace({
         return;
       }
 
-      if (deliveryMode === "attach" && incomingAttachments && incomingAttachments.length > 0) {
-        setAttachmentsBySession((prev) => {
-          const mergeList = (existing: AgentDraftAttachment[] | undefined) => {
-            const list = existing ? [...existing] : [];
-            for (const item of incomingAttachments) {
-              const idx = list.findIndex((entry) => entry.id === item.id);
-              if (idx >= 0) list[idx] = item;
-              else list.push(item);
-            }
-            return list.slice(-8);
-          };
-          return {
-            ...prev,
-            [targetSessionKey]: mergeList(prev[targetSessionKey]),
-          };
-        });
+      if (merged) {
+        setAttachmentsBySession((prev) => ({ ...prev, [targetSessionKey]: merged }));
       } else {
         setDraftBySession((prev) => {
           const draft = prev[targetSessionKey];
@@ -2513,6 +2493,13 @@ export function AgentsWorkspace({
           };
         });
       }
+      setHandoffBySession((previous) => ({ ...previous, [targetSessionKey]: source === "github-task" ? [] : [
+        ...(deliveryMode === "replace_draft" ? [] : previous[targetSessionKey] ?? []),
+        { id, source, originDatabase: promptRequest.originDatabase },
+      ] }));
+      const mounted = context && !remoteAiBlocked && databaseRemoteAiAllowed;
+      onPromptReceipt?.({ id, state: merged || mounted ? "attached" : "draft",
+        detail: context && !mounted ? t("agentsWorkspace.tableContextBlocked") : targetSession.label });
       setComposerFocusTick((n) => n + 1);
       if (context && (remoteAiBlocked || !databaseRemoteAiAllowed)) {
         showToast(t("agentsWorkspace.tableContextBlocked"), "error");
@@ -2522,7 +2509,7 @@ export function AgentsWorkspace({
       onConsumePromptRequest?.(id);
     })();
   }, [
-    selectConversation, sessionProjectRoot, useSessionList,
+    selectConversation, sessionProjectRoot, useSessionList, resolveSessionWorktreePath,
     activeAvatar,
     activeGitHubTask,
     activeRepoTasks,
@@ -2538,6 +2525,9 @@ export function AgentsWorkspace({
     installedTools.length,
     messageQueueStore,
     onConsumePromptRequest,
+    onPromptReceipt,
+    attachmentsBySession,
+    workspaceSnapshot,
     promptRequest,
     remoteAiBlocked,
     repoKey,
@@ -3118,6 +3108,7 @@ Task: `
     const effectiveScopeKey = `${repoKey}:${effectiveWorktreePath}`;
     const scopedSessionKey = conversation ? `${repoKey}:session:${conversation.localSessionId}` : `${effectiveScopeKey}:${params.session.id}`;
     const submittedDraftKey = params.consumeComposerDraft ? activeScopedKey : scopedSessionKey;
+    const submittedOrigins = queued?.origins ?? (params.consumeComposerDraft ? handoffBySession[submittedDraftKey] : undefined);
     const queueKey = queued?.key ?? (!params.compareBaseCommit && (conversation || params.consumeComposerDraft || !useIndex)
       ? useIndex ? `${repoKey}:session:${liveId}` : activeScopedKey
       : undefined);
@@ -3128,13 +3119,7 @@ Task: `
     const turnDbFullScope = queued ? queued.database?.fullSchema === true : allowFullSchemaDbMcp;
     const turnIncludesChanged = queued?.includeChanged ?? includeChangedSummary;
     const submittedAttachments = queued?.attachments ?? (params.consumeComposerDraft && !params.compareBaseCommit
-      ? (
-        (attachmentsBySession[submittedDraftKey]?.length ?? 0) > 0
-          ? attachmentsBySession[submittedDraftKey]
-          : (attachmentsBySession[scopedSessionKey]?.length ?? 0) > 0
-            ? attachmentsBySession[scopedSessionKey]
-            : []
-      )
+      ? params.composerDraft?.attachments ?? attachmentsBySession[submittedDraftKey] ?? []
       : []);
     const attachmentsSuffix = formatAttachmentsForPrompt(submittedAttachments);
     const rawTurnGitHubMeta = queued ? params.taskMeta : params.taskMeta ?? githubTaskMetaBySession[scopedSessionKey]
@@ -3229,6 +3214,7 @@ Task: `
     if (!queued) {
       updateSessionGitHubTaskMeta(scopedSessionKey, null);
       if (activeScopedKey !== scopedSessionKey) updateSessionGitHubTaskMeta(activeScopedKey, null);
+      setHandoffBySession((prev) => ({ ...prev, [submittedDraftKey]: [] }));
       setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
       if (submittedReferences.length) {
         setMentionsBySession(previous => {
@@ -3279,6 +3265,15 @@ Task: `
     let turnResult: QueuedTurnResult = "failed";
     let preflightFailure: QueuePauseReason | undefined;
     let providerCompleted = false;
+    function restoreHandoff() {
+      const key = newDraftKey && runBindings.current.has(runId) ? `${repoKey}:session:${liveId}` : submittedDraftKey;
+      if (submittedOrigins?.length) setHandoffBySession(prev => ({
+        ...prev, [key]: [...submittedOrigins, ...(prev[key] ?? [])],
+      }));
+      if (submittedAttachments.length) setAttachmentsBySession(prev => ({
+        ...prev, [key]: recoverAttachments(submittedAttachments, prev[key] ?? []),
+      }));
+    }
     function restoreReferences() {
       const draft = params.composerDraft;
       if (queued || !draft?.mentions?.length) return;
@@ -3406,6 +3401,14 @@ Task: `
       if (useIndex && historyReaders.has(effectiveTurnTool)) {
         initialRun.nativePromptDigest = await fingerprintSubmittedPrompt(fullPrompt);
       }
+      if (turnDbSourceId && snapshot && turnDbContext && (turnDbContext.markdown.trim() || turnDbLookup)) {
+        const tables = [...turnDbContext.resolvedTableKeys].sort();
+        initialRun.databaseContextReceipt = {
+          fingerprint: snapshot.fingerprint, tableCount: tables.length,
+          tableDigest: await fingerprintSubmittedPrompt(JSON.stringify(tables)),
+          lookup: turnDbLookup ? turnDbFullScope ? "full" : "scoped" : "off",
+        };
+      }
       await saveAgentRun(initialRun);
       const orchestrationConfig = isLeadOrchestrated
         ? buildOrchestratorTurnConfig({
@@ -3449,6 +3452,7 @@ Task: `
       preflightFailure = stopRequested.current.has(requestId) ? "stopped" : queued?.canStart();
       if (preflightFailure) throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
       waitingForCliResult = true;
+      for (const origin of submittedOrigins ?? []) onPromptReceipt?.({ id: origin.id, state: "started", detail: params.session.label });
       const result = await runAgentCliTurn({
         localSessionId: useIndex ? liveId : undefined,
         codexAppServerRunId: codexPilot ? runId : undefined,
@@ -3528,18 +3532,7 @@ Task: `
             [scopedSessionKey]: prev[scopedSessionKey] || retryText,
             ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
           }));
-          if (submittedAttachments.length > 0) {
-            setAttachmentsBySession((prev) => {
-              const mergeBack = (existing: AgentDraftAttachment[] | undefined) => {
-                const seen = new Set(submittedAttachments.map((item) => item.id));
-                return [...submittedAttachments, ...(existing ?? []).filter((entry) => !seen.has(entry.id))].slice(0, 8);
-              };
-              return {
-                ...prev,
-                [submittedDraftKey]: mergeBack(prev[submittedDraftKey]),
-              };
-            });
-          }
+          restoreHandoff();
         }
         if (!queued && !interruptedForSend && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(message, "error");
         return turnResult;
@@ -3629,18 +3622,7 @@ Task: `
             setForwardedQuoteBySession(previous => previous[submittedDraftKey] ? previous : { ...previous, [submittedDraftKey]: quote });
           }
         }
-        if (submittedAttachments.length > 0) {
-          setAttachmentsBySession((prev) => {
-            const mergeBack = (existing: AgentDraftAttachment[] | undefined) => {
-              const seen = new Set(submittedAttachments.map((item) => item.id));
-              return [...submittedAttachments, ...(existing ?? []).filter((entry) => !seen.has(entry.id))].slice(0, 8);
-            };
-            return {
-              ...prev,
-              [submittedDraftKey]: mergeBack(prev[submittedDraftKey]),
-            };
-          });
-        }
+        restoreHandoff();
         setDraftBySession((prev) => ({
           ...prev,
           [scopedSessionKey]: prev[scopedSessionKey] || (preflightFailure === "review" && draftBySession[scopedSessionKey]) || retryText,
@@ -4585,6 +4567,7 @@ Task: `
           if (!loadDatabaseContext) return "database";
           const latest = await loadDatabaseContext(databaseSourceId).catch(() => undefined);
           if (!latest || latest.snapshot.sourceId !== databaseSourceId || (attachStructure && !latest.staticAllowed)
+            || latest.snapshot.id !== snapshot?.id || latest.snapshot.fingerprint !== snapshot.fingerprint
             || (lookup && !latest.dynamicAllowed)
             || (lookup && !allowFullSchemaDbMcp && (latest.contextScope ?? "currentTable") !== originalScope)) return "database";
           const currentTables = new Set(listSnapshotTables(latest.snapshot).map((table) => formatTableId(table.key.schema, table.key.name)));
@@ -4594,7 +4577,7 @@ Task: `
           const resolved = compileAgentDatabaseContext({
             ...latest, selection: selected, localContext: selected.includeLocalContext ? localContext : undefined,
           });
-          if ((attachStructure && !resolved.markdown.trim()) || (lookup && !allowFullSchemaDbMcp && !resolved.resolvedTableKeys.length)
+          if ((attachStructure && (!resolved.markdown.trim() || resolved.markdown !== compiledDbContext.markdown)) || (lookup && !allowFullSchemaDbMcp && !resolved.resolvedTableKeys.length)
             || resolved.resolvedTableKeys.length !== originalKeys.length
             || resolved.resolvedTableKeys.some((id) => !originalKeys.includes(id) || !currentTables.has(id))) return "database";
           const compiled = attachStructure ? resolved : { ...resolved, markdown: "", summary: [] };
@@ -4625,13 +4608,15 @@ Task: `
           session, conversation, taskMeta, boundTask: selectedTask ?? undefined, worktreePathOverride: cwd,
           orchestratorModeOverride: orchestratorMode,
           userMessage: composerMessage(message, t),
-          queued: { key, attachments: message.attachments, references: message.references, checkout, fixedCommit, includeChanged: includeChangedSummary, database,
+          queued: { key, origins: handoffBySession[activeSessionKey], attachments: message.attachments, references: message.references, checkout, fixedCommit, includeChanged: includeChangedSummary, database,
             canStart, providerSessionId: () => queueEnvironment.current.providerSessionIdBySession[legacyProviderKey] ?? null, browserMode },
         }) ?? "failed";
       },
     };
     if (options?.front) messageQueueStore.getState().enqueueFront(key, entry);
     else messageQueueStore.getState().enqueue(key, entry);
+    for (const origin of handoffBySession[activeSessionKey] ?? []) onPromptReceipt?.({ id: origin.id, state: "queued", detail: activeSession.label });
+    setHandoffBySession((prev) => ({ ...prev, [activeSessionKey]: [] }));
     setDraftBySession((previous) => ({ ...previous, [activeSessionKey]: "" }));
     updateComposerMentions("", EMPTY_MENTIONS);
     setAttachmentsBySession((previous) => ({ ...previous, [activeSessionKey]: [] }));
@@ -4666,9 +4651,19 @@ Task: `
   const enterShortcut = formatCommandShortcut("Enter", appleComposer);
   const altEnterShortcut = formatCommandShortcut("Alt+Enter", appleComposer);
 
-  function submitComposer(mode?: "interrupt" | "queue") {
+  const origins = handoffBySession[activeSessionKey] ?? [];
+  const pinned = databaseBinding?.handoffSnapshot;
+  const staleSnapshot = Boolean(pinned && (pinned.id !== snapshot?.id || pinned.fingerprint !== snapshot?.fingerprint));
+  function submitComposer(mode?: "interrupt" | "queue", reviewed = false) {
     if (!canSubmitComposer || suggestionsOpen || composerComposing) return;
     setSubmitMenuAnchor(null);
+    if (!reviewed && (origins.length || attachmentsBySession[activeSessionKey]?.length || (includeDatabaseContext && pinned))) {
+      setSendReview({ key: activeSessionKey, mode: composerQueues ? mode ?? (prefersInterruptOnEnter ? "interrupt" : "queue") : "send" });
+      return;
+    }
+    if (reviewed && (attachmentsBySession[activeSessionKey]?.length ?? 0) > 8) return;
+    if (reviewed && includeDatabaseContext && pinned && staleSnapshot) return;
+    setSendReview(undefined);
     const draft = { text: activeDraft, quote: forwardedQuoteBySession[activeSessionKey],
       attachments: attachmentsBySession[activeSessionKey] ?? [], references: activeReferences, mentions: activeMentions };
     setDismissedToken(suggestionKey);
@@ -5499,6 +5494,35 @@ Task: `
                         )}
                       </div>
 
+                      {sendReview?.key === activeSessionKey && visible && <HandoffReview
+                        origins={origins}
+                        target={[`#${activeConversationId}`, selectedLocalSession?.title ?? activeSession.label,
+                          NATIVE_TOOL_LABELS[activeTool], activeSessionWorktreePath].filter(Boolean).join(" · ")}
+                        action={sendReview.mode}
+                        message={composerMessage({ text: activeDraft, quote: forwardedQuoteBySession[activeSessionKey],
+                          attachments: attachmentsBySession[activeSessionKey] ?? [], references: activeReferences, mentions: activeMentions }, t)
+                          + formatComposerReferences(activeReferences)}
+                        attachments={attachmentsBySession[activeSessionKey] ?? []}
+                        onRemove={(id) => setAttachmentsBySession((prev) => ({ ...prev,
+                          [activeSessionKey]: (prev[activeSessionKey] ?? []).filter((item) => item.id !== id) }))}
+                        context={compiledContextPayload}
+                        changes={includeChangedSummary && changedContextPaths.length > 0}
+                        onExcludeChanges={() => setIncludeChangedSummary(false)}
+                        database={includeDatabaseContext && (canIncludeDatabaseContext || pinned) ? {
+                          name: [databaseLabel, databaseUsageLabel].filter(Boolean).join(" · "),
+                          fingerprint: snapshot?.fingerprint, tables: dbSelection.selectedTableIds, resolved: compiledDbContext.resolvedTableKeys,
+                          stale: staleSnapshot, loading: !snapshot || databaseContextQuery.isFetching,
+                        } : undefined}
+                        onRemoveTable={toggleTableId}
+                        onExcludeDatabase={() => setDatabaseBySession((old) => ({ ...old,
+                          [activeSessionKey]: { ...old[activeSessionKey], sourceId: snapshotSourceId ?? "",
+                            selection: dbSelection, included: false } }))}
+                        onRefresh={() => snapshot && updateAgentDatabase((current) => ({ ...current,
+                          handoffSnapshot: { id: snapshot.id, fingerprint: snapshot.fingerprint } }))}
+                        disabled={!canSubmitComposer || composerQueues !== (sendReview.mode !== "send")}
+                        onDismiss={() => setSendReview(undefined)}
+                        onConfirm={() => submitComposer(sendReview.mode === "send" ? undefined : sendReview.mode, true)}
+                      />}
                       <div className="agents-chat-composer-card">
                       {suggestionsOpen && (
                         <ComposerSuggestions listId={suggestionListId} label={t(suggestionKind === "command"
@@ -5811,10 +5835,12 @@ Task: `
                                   capturedAt: new Date().toISOString(),
                                 },
                               };
-                              setAttachmentsBySession((prev) => ({
-                                ...prev,
-                                [activeSessionKey]: [...(prev[activeSessionKey] ?? []).filter((e) => e.id !== converted.id).slice(-7), converted],
-                              }));
+                              const merged = mergeAttachments(attachmentsBySession[activeSessionKey] ?? [], [converted]);
+                              if (!merged) {
+                                showToast(t("handoff.attachmentsFull"), "error");
+                                return;
+                              }
+                              setAttachmentsBySession((prev) => ({ ...prev, [activeSessionKey]: merged }));
                               showToast(t("agentsWorkspace.browserBridge.evidenceAttached"), "ok");
                             }}
                           />

@@ -3646,3 +3646,25 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   font-size: var(--ds-text-caption);
   color: var(--ds-secondary);
 }
+
+.terminal-command-review {
+  flex-wrap: wrap;
+  max-height: 70%;
+  overflow: auto;
+}
+
+.terminal-command-review > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.terminal-command-review pre {
+  max-height: 9em;
+  overflow: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.terminal-command-review .terminal-pane-status-actions {
+  flex-wrap: wrap;
+}

@@ -13,17 +13,21 @@ export interface ModelTableChange {
   operations: SchemaOperation[];
 }
 
+export interface AttributionDiagnostics {
+  ambiguous: number;
+}
+
 /** Index the latest operations once, while leaving the live graph's tables intact. */
-export function collectModelTableChanges(snapshot: DatabaseSnapshot, changeSet: SchemaChangeSet) {
+export function collectModelTableChanges(snapshot: DatabaseSnapshot, changeSet: SchemaChangeSet, diagnostics?: AttributionDiagnostics) {
   if (changeSet.afterSnapshotId !== snapshot.id) return new Map<string, ModelTableChange>();
   const tables = new Map<string, TableDefinition>();
   for (const schema of snapshot.schemas) {
     for (const table of schema.tables) tables.set(modelTableKey(table.key), table);
   }
-  return indexTableChanges(tables, changeSet.operations);
+  return indexTableChanges(tables, changeSet.operations, diagnostics);
 }
 
-export function indexTableChanges(tables: ReadonlyMap<string, TableDefinition>, operations: readonly SchemaOperation[]) {
+export function indexTableChanges(tables: ReadonlyMap<string, TableDefinition>, operations: readonly SchemaOperation[], diagnostics?: AttributionDiagnostics) {
   const result = new Map<string, ModelTableChange>();
   const qualifiedTables = new Map<string, string | null>();
   for (const [id, { key }] of tables) {
@@ -36,6 +40,7 @@ export function indexTableChanges(tables: ReadonlyMap<string, TableDefinition>, 
     const object = operation.object;
     const id = object.kind === "table" ? modelTableKey(object)
       : TABLE_CHILDREN.has(object.kind) ? qualifiedTables.get(object.schema) : undefined;
+    if (id === null && diagnostics) diagnostics.ambiguous++;
     if (!id) continue;
     const table = tables.get(id);
     if (!table) continue;

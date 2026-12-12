@@ -1,3 +1,6 @@
+import { useCompactInspector } from "./components/use-compact-inspector";
+import { createHandoffInbox, type Receipt } from "./components/agents/agent-handoff";
+import { tableNodeId } from "./graph/table-identity";
 import { useOntologyDefinitions } from "./components/ontology/use-ontology-definitions";
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
 import { createCodeReviewStore } from "./components/code-view/code-review-store";
@@ -384,11 +387,17 @@ export function App() {
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
-  const [agentPromptQueue, setAgentPromptQueue] = useState<AgentPromptRequest[]>([]);
-  const agentPromptRequest = agentPromptQueue[0];
+  const [agentInbox] = useState(createHandoffInbox);
+  const [agentPromptRequest, setAgentPromptRequest] = useState<AgentPromptRequest>();
+  const [receipt, setReceipt] = useState<Receipt>();
+  const [auditFailure, setAuditFailure] = useState<string>();
+  useEffect(() => {
+    if (!receipt || receipt.state === "rejected") return;
+    const timer = window.setTimeout(() => setReceipt(undefined), 4500);
+    return () => window.clearTimeout(timer);
+  }, [receipt]);
   const [codeFileOpenRequest, setCodeFileOpenRequest] = useState<CodeFileOpenRequest>();
   const terminalRequestSeq = useRef(0);
-  const agentPromptSeq = useRef(0);
   const leftSidebarToggle = useRef<HTMLButtonElement>(null);
   const rightSidebarToggle = useRef<HTMLButtonElement>(null);
   const [rightPanel, restoreRightPanel] = useState(RIGHT_PANEL_DEFAULT);
@@ -560,8 +569,12 @@ export function App() {
     retry: false,
   });
   const modelChangeSet = modelMode === "explore" && !historyPreview ? capturedModelChanges ?? storedModelChanges.data : undefined;
-  const modelTableChanges = useMemo(() => snapshot && modelChangeSet
-    ? collectModelTableChanges(snapshot, modelChangeSet) : undefined, [modelChangeSet, snapshot]);
+  const { modelTableChanges, ambiguousChanges } = useMemo(() => {
+    const diagnostics = { ambiguous: 0 };
+    const modelTableChanges = snapshot && modelChangeSet
+      ? collectModelTableChanges(snapshot, modelChangeSet, diagnostics) : undefined;
+    return { modelTableChanges, ambiguousChanges: diagnostics.ambiguous };
+  }, [modelChangeSet, snapshot]);
   const openChangeReview = useCallback((view: "impact" | "structure" = "impact") => {
     setOntologyReviewSelection(undefined);
     setReviewView("review");
@@ -749,7 +762,13 @@ export function App() {
   const ontologyRequiresNewerMySql = ontologySnapshot && requiresNewerMySqlForOntology(ontologySnapshot.database);
   const showingModelOntology = modelMode === "explore" && modelSubView === "ontology" && Boolean(ontologySnapshot);
   const modelInspectorVisible = modelVisible && !showingModelOntology;
-  const inspectorExpanded = mode === "database"
+  const { compact, expanded: compactOpen, toggle: toggleCompact, reveal: revealCompact } =
+    useCompactInspector(settings.app.general.uiScalePercent, mode);
+  const revealInspector = useCallback(() => {
+    if (compact) revealCompact();
+    else setRightPanel((panel) => ({ ...panel, expanded: true }));
+  }, [compact, revealCompact, setRightPanel]);
+  const inspectorExpanded = compact ? (mode === "database" || modelInspectorVisible) && compactOpen : mode === "database"
     ? databaseIdentifiersPanel.expanded
     : modelInspectorVisible && (preflightOpen ? preflightDetailsExpanded : rightPanel.expanded);
   const inspectorWidth = mode === "database" ? databaseIdentifiersPanel.width : rightPanel.width;
@@ -892,7 +911,7 @@ export function App() {
     setSelectedTable(table);
     setColumnFocus(undefined);
     setLocateRequest({ sourceId: target.sourceId, snapshotId: target.id,
-      nodeId: `${table.key.schema}.${table.key.name}`, revision: ++locateRevision.current });
+      nodeId: tableNodeId(table.key.schema, table.key.name), revision: ++locateRevision.current });
   }, [snapshot, clearRelationshipSearch, setPreflightOpen, setModelQuery, closeSchemaSearch, learnTableAccess]);
   const locateColumn = useCallback((table: TableDefinition, columnName: string) => {
     if (!snapshot) return;
@@ -906,27 +925,27 @@ export function App() {
     setSavedView(undefined);
     setSelectedTable(table);
     setColumnFocus({ snapshot, table, name: columnName });
-    setRightPanel((panel) => ({ ...panel, expanded: true }));
+    revealInspector();
     setLocateRequest({ sourceId: snapshot.sourceId, snapshotId: snapshot.id,
-      nodeId: `${table.key.schema}.${table.key.name}`, revision: ++locateRevision.current });
-  }, [snapshot, clearRelationshipSearch, setPreflightOpen, setModelQuery, closeSchemaSearch, setRightPanel]);
+      nodeId: tableNodeId(table.key.schema, table.key.name), revision: ++locateRevision.current });
+  }, [snapshot, clearRelationshipSearch, setPreflightOpen, setModelQuery, closeSchemaSearch, revealInspector]);
   const openRelationshipCreate = useCallback((source: TableDefinition) => {
     if (!snapshot) return;
     locateTable(source);
-    setRightPanel((panel) => ({ ...panel, expanded: true }));
-  }, [snapshot, locateTable, setRightPanel]);
+    revealInspector();
+  }, [snapshot, locateTable, revealInspector]);
   const locateSearchResult = useCallback((result: SchemaSearchResult) => locateTable(result.table), [locateTable]);
   const revealModelTableChanges = useCallback(() => {
-    setRightPanel((panel) => ({ ...panel, expanded: true }));
+    revealInspector();
     setModelChangeRequest((request) => request + 1);
-  }, [setRightPanel]);
+  }, [revealInspector]);
   const inspectTable = useCallback((table: TableDefinition | undefined, columnName?: string) => {
     setSelectedTable(table);
     setLocateRequest(undefined);
     setColumnFocus(table && columnName ? { snapshot, table, name: columnName } : undefined);
     if (table && modelTableChanges?.has(modelTableKey(table.key))) revealModelTableChanges();
-    else if (columnName) setRightPanel((panel) => ({ ...panel, expanded: true }));
-  }, [modelTableChanges, revealModelTableChanges, setRightPanel, snapshot]);
+    else if (columnName) revealInspector();
+  }, [modelTableChanges, revealModelTableChanges, revealInspector, snapshot]);
 
   const publishNotice = useCallback((notice: AppNotice) => {
     if (isQuietHours(settings.app.notifications)) return;
@@ -1953,11 +1972,13 @@ export function App() {
       setTerminalDetailsExpanded((expanded) => !expanded);
     } else if (mode === "agents") {
       updateAgentsInspectorOpen((expanded) => !expanded);
+    } else if (compact) {
+      toggleCompact();
     } else if (mode === "database") {
       setDatabaseIdentifiersPanel((panel) => ({ ...panel, expanded: !panel.expanded }));
     } else if (preflightOpen) setPreflightDetailsExpanded(value => !value);
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
-  }, [agentsContextDockId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, setRightPanel, updateAgentsInspectorOpen]);
+  }, [agentsContextDockId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, compact, toggleCompact, setRightPanel, updateAgentsInspectorOpen]);
   const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
   const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
@@ -2040,8 +2061,8 @@ export function App() {
         : mode === "database"
           ? {
             id: databaseIdentifiersId,
-            expanded: databaseIdentifiersPanel.expanded,
-            label: t(databaseIdentifiersPanel.expanded ? "databaseWorkbench.identifiers.hide" : "databaseWorkbench.identifiers.show"),
+            expanded: inspectorExpanded,
+            label: t(inspectorExpanded ? "databaseWorkbench.identifiers.hide" : "databaseWorkbench.identifiers.show"),
           }
           : undefined;
   const rightSidebarAvailable = modelInspectorVisible || Boolean(workspaceInspector);
@@ -2120,9 +2141,17 @@ export function App() {
     switchWorkspace("database");
   }
   function sendPromptToAgent(request: Omit<AgentPromptRequest, "id">) {
-    agentPromptSeq.current += 1;
-    const item: AgentPromptRequest = { id: agentPromptSeq.current, ...request };
-    setAgentPromptQueue((prev) => [...prev.slice(-15), item]);
+    const { id, accepted, head } = agentInbox.enqueue({
+      ...request, originRepoKey: managedRepoKey ?? undefined,
+      originDatabase: snapshot && (request.tableContext || request.source === "query-sql" || request.source === "query-error")
+        ? [snapshot.database.name, snapshot.sourceId, snapshot.fingerprint].join(" · ") : undefined,
+    });
+    if (!accepted) {
+      setReceipt({ id, state: "rejected", detail: t("handoff.full") });
+      return;
+    }
+    setReceipt({ id, state: "queued", detail: "" });
+    setAgentPromptRequest(head);
     setToolsOpen(false);
     setAgentsMounted(true);
     if (request.switchToWorkspace !== false) {
@@ -2441,15 +2470,21 @@ export function App() {
   });
   useEffect(() => observeKeyboardComposition(document), []);
   useEffect(() => {
+    const unlistenAudit = platform.onWriteAuditFailure?.((id) => {
+      setAuditFailure(id);
+      const message = translate("connectionSafety.auditFailed");
+      setNotices((previous) => [{ id: `audit-${id}`, title: message, message: id, createdAt: new Date().toISOString() }, ...previous].slice(0, 50));
+    });
     const unlisten = platform.onNativeCloseShortcut?.((closeWindow) => nativeCloseShortcut(closeWindow));
     const unlistenNewTab = platform.onNativeNewTabShortcut?.(() => nativeNewTab());
     const unlistenToggleInspector = platform.onNativeToggleInspector?.(() => nativeToggleInspector());
     return () => {
       void unlisten?.then((dispose) => dispose(), () => {});
+      void unlistenAudit?.then((dispose) => dispose(), () => {});
       void unlistenNewTab?.then((dispose) => dispose(), () => {});
       void unlistenToggleInspector?.then((dispose) => dispose(), () => {});
     };
-  }, []);
+  }, [translate]);
   useEffect(() => { codeChord.current = 0; }, [mode]);
 
   const [workspaceShortcutBadgesVisible, setWorkspaceShortcutBadgesVisible] = useState(false);
@@ -2710,6 +2745,13 @@ export function App() {
     />
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined}
       className="app-shell" onContextMenu={globalNote.contextMenu}>
+      {auditFailure || receipt ? <aside className="workspace-receipts">
+        {auditFailure && <div role="alert"><span>{t("connectionSafety.auditFailed")} · {auditFailure.slice(0, 8)}</span>
+          <button type="button" onClick={() => setAuditFailure(undefined)}>{t("business.dismiss")}</button></div>}
+        {receipt && <div role={receipt.state === "rejected" ? "alert" : "status"}>
+          <span>#{receipt.id} · {t(`handoff.${receipt.state}`)} {receipt.detail}</span>
+          <button type="button" onClick={() => setReceipt(undefined)}>{t("business.dismiss")}</button></div>}
+      </aside> : null}
       <header
         className="topbar"
         data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined}
@@ -2915,7 +2957,7 @@ export function App() {
         {rightSidebarAvailable && <HeaderSidebarToggle
           side="right"
           buttonRef={rightSidebarToggle}
-          expanded={workspaceInspector?.expanded ?? (preflightOpen ? preflightDetailsExpanded : rightPanel.expanded)}
+          expanded={workspaceInspector?.expanded ?? inspectorExpanded}
           controls={workspaceInspector?.expanded ? workspaceInspector.id : undefined}
           label={workspaceInspector?.label}
           onToggle={toggleRightInspector}
@@ -2930,6 +2972,7 @@ export function App() {
 
       <section
         className="workspace"
+        data-compact-inspector={compact && inspectorExpanded || undefined}
         data-code-workspace={mode === "code" || mode === "terminal" || mode === "agents" || undefined}
         aria-label={t("navigation.nodalStudioWorkspace")}
         style={
@@ -3415,9 +3458,8 @@ export function App() {
                 onLocateTable={locateTableFromAgents}
                 onOpenTableInDatabase={runtime.data?.kind === "desktop" ? openTableInDatabaseFromAgents : undefined}
                 promptRequest={agentPromptRequest}
-                onConsumePromptRequest={(id) =>
-                  setAgentPromptQueue((current) => current.filter((entry) => entry.id !== id))
-                }
+                onPromptReceipt={(next) => setReceipt((old) => old?.state === "rejected" && next.state !== "rejected" ? old : next)}
+                onConsumePromptRequest={(id) => setAgentPromptRequest(agentInbox.consume(id))}
                 presenceStore={agentPresenceStore}
                 onSwitchToAgentsMode={() => switchWorkspace("agents")}
               />
@@ -3439,6 +3481,7 @@ export function App() {
             countProfile={countProfile}
             connectionEnvironment={activeEnvironment}
             connectionReadOnlyLock={activeConnectionReadOnlyLock}
+            inheritedLock={activeProfile?.serverSourceId && !activeParentServer ? "missing" : activeParentServer?.readOnlyLock ? "parent" : undefined}
             globalReadOnlyStatus={globalReadOnlyEnabled ? globalReadOnlyStatus : undefined}
             settings={settings}
             semantics={semantics}
@@ -3565,7 +3608,7 @@ export function App() {
                 </div>
               ) : null}
               {preflightMounted && snapshot ? <SchemaPreflightPanel key={JSON.stringify([snapshot.sourceId, snapshot.id, snapshot.fingerprint])} snapshot={snapshot} active={preflightOpen} detailHost={preflightDetailHost}
-                onShowDetail={() => setPreflightDetailsExpanded(true)}
+                onShowDetail={() => compact ? revealCompact() : setPreflightDetailsExpanded(true)}
                 onClose={() => setPreflightOpen(false)} onLocate={(key) => {
                   const table = snapshot.schemas.flatMap((schema) => schema.tables).find((item) => item.key.schema === key.schema && item.key.name === key.name);
                   if (table) locateSearchResult({ schema: key.schema, table, matchingColumns: [] });
@@ -3626,7 +3669,7 @@ export function App() {
                 <ChangesEmptyState snapshot={snapshot} desktop={runtime.data?.kind === "desktop"}
                   hasPreviousSnapshot={Boolean(recentSnapshots.data?.[1])} loading={recentSnapshots.isPending} error={recentSnapshots.isError}
                   refreshing={refreshState === "refreshing"}
-                  onHistory={() => { setRightPanel((panel) => ({ ...panel, expanded: true })); window.dispatchEvent(new Event("nodalstudio:inspect-history")); }}
+                  onHistory={() => { revealInspector(); window.dispatchEvent(new Event("nodalstudio:inspect-history")); }}
                   onRefresh={snapshot && !historyPreview ? () => { void refreshActive(); } : undefined}
                   onRetry={() => { void recentSnapshots.refetch(); }} />
               ) : modelMode === "changes" && changeSet && snapshot && changesView === "list" ? (
@@ -3643,7 +3686,7 @@ export function App() {
                 <DeferredSearchQuery store={modelSearchStore}>{(query) => (
                   <WorkspaceCanvas
                     onOpenHistory={modelMode === "explore" ? () => {
-                      setRightPanel((panel) => ({ ...panel, expanded: true }));
+                      revealInspector();
                       window.dispatchEvent(new Event("nodalstudio:inspect-history"));
                     } : undefined}
                     latestSnapshotId={recentSnapshots.data?.[0]}
@@ -3655,6 +3698,7 @@ export function App() {
                     query={query}
                     changeSet={modelMode === "changes" ? changeSet : undefined}
                     modelTableChanges={modelTableChanges}
+                    ambiguousChanges={ambiguousChanges}
                     onSelectTable={inspectTable}
                     selectedTable={selectedTable}
                     locateRequest={modelMode === "explore" ? locateRequest : undefined}
@@ -3731,7 +3775,7 @@ export function App() {
                     closeSchemaSearch();
                   }}
                   onLocate={(table) => { clearRelationshipSearch(workspace); locateTable(table); }}
-                  onExplain={(table) => { clearRelationshipSearch(workspace); locateTable(table); setRightPanel((panel) => ({ ...panel, expanded: true })); setExplainRequest((value) => value + 1); }}
+                  onExplain={(table) => { clearRelationshipSearch(workspace); locateTable(table); revealInspector(); setExplainRequest((value) => value + 1); }}
                   onOpenSettings={() => openSettings("ai")}
                 />
               </div>
@@ -3740,7 +3784,7 @@ export function App() {
           }) : null}
         </section>
 
-        {(modelInspectorVisible || mode === "database") && <SidebarRail
+        {!compact && (modelInspectorVisible || mode === "database") && <SidebarRail
           side="right"
           expanded={inspectorExpanded}
           width={inspectorWidth}
@@ -3754,8 +3798,8 @@ export function App() {
         />}
 
         <aside className="inspector" id={databaseIdentifiersId} aria-label={t("databaseWorkbench.identifiers.title")}
-          hidden={!databaseVisible || !databaseIdentifiersPanel.expanded}>
-          {databaseIdentifiersPanel.expanded && <DatabaseIdentifiers
+          hidden={!databaseVisible || !inspectorExpanded}>
+          {inspectorExpanded && <DatabaseIdentifiers
             key={snapshot?.sourceId}
             snapshot={snapshot}
             canDrag={activeDatabaseTab?.kind === "sql" && querySupported && !historyPreview}
@@ -3882,7 +3926,9 @@ export function App() {
             } catch {
               // Ignore storage unavailable errors.
             }
-            setAgentPromptQueue([]);
+            agentInbox.reset();
+            setAgentPromptRequest(undefined);
+            setReceipt(undefined);
             setAgentsMounted(false);
             setAgentPresenceStore(createAgentPresenceStore());
             setAgentResetVersion((version) => version + 1);

@@ -203,10 +203,12 @@ describe("QueryPage write review", () => {
     await waitFor(() => expect(classifySqlStatement).toHaveBeenCalledWith(pgSnapshot.sourceId, sql));
     const dialog = await screen.findByRole("dialog", { name: "Confirm Write SQL Execution" });
     expect(within(dialog).getByText("Primary PG")).toBeVisible();
+    const operation = within(dialog).getByTitle(/^[a-f0-9-]{36}$/i).title;
     expect(executeWriteSql).not.toHaveBeenCalled();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm & Execute" }));
     await waitFor(() => expect(executeWriteSql).toHaveBeenCalledWith(expect.objectContaining({
+      queryId: operation,
       sourceId: pgSnapshot.sourceId,
       databaseType: "postgreSql",
       database: "orders_db",

@@ -68,6 +68,7 @@ export interface NetworkTableEditTarget {
   connectionName: string;
   environment?: ConnectionEnvironment;
   readOnlyLock?: boolean;
+  lockSource?: "global" | "parent" | "missing";
 }
 
 type GridRowItem =
@@ -1059,19 +1060,16 @@ export function TableDataPreview({
             <span className="table-data-mode" data-mode={drawerOpen || pendingCount > 0 ? "write" : "editable"}>
               {t(drawerOpen || pendingCount > 0 ? "networkTableEdit.badge.editing" : "networkTableEdit.badge.editable")}
             </span>
-          ) : (
-            <span className="table-data-mode" data-mode={editTarget?.readOnlyLock ? "locked" : "read"}>
-              {t(editTarget?.readOnlyLock ? "connectionSafety.readOnlyLocked" : "networkTableEdit.badge.readOnly")}
-            </span>
+          ) : editTarget?.readOnlyLock ? null : (
+            <span className="table-data-mode" data-mode="read">{t("networkTableEdit.badge.readOnly")}</span>
           )}
-          {editTarget?.environment || editTarget?.readOnlyLock ? (
+          {editTarget?.environment ? (
             <ConnectionEnvironmentBadge
               environment={editTarget?.environment}
-              readOnlyLock={editTarget?.readOnlyLock}
               compact
             />
           ) : null}
-          {!canEdit && showExplicitReadOnlyReason && !editability.editable ? (
+          {!canEdit && !editTarget?.readOnlyLock && showExplicitReadOnlyReason && !editability.editable ? (
             <span
               className="table-data-readonly-reason"
               data-readonly-reason={editability.reason}
@@ -1172,7 +1170,9 @@ export function TableDataPreview({
 
       {editTarget?.readOnlyLock ? (
         <p role="status" className="table-data-readonly-lock-note">
-          {t("connectionSafety.readOnlyLockTableHint")}
+          {t(editTarget.lockSource === "global" ? "connectionSafety.globalTableLock"
+            : editTarget.lockSource === "missing" ? "connectionSafety.missingParentLock"
+            : editTarget.lockSource === "parent" ? "connectionSafety.parentTableLock" : "connectionSafety.readOnlyLockTableHint")}
         </p>
       ) : null}
 

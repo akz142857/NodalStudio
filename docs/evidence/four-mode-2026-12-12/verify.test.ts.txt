@@ -1,0 +1,57 @@
+import {it} from 'vitest';
+import {deepStrictEqual,strictEqual} from 'node:assert';
+import {performance} from 'node:perf_hooks';
+import {disambiguateTabLabels as oldLabels} from '../components/code-view/code-review-tabs';
+import {disambiguateTabLabels as newLabels} from '../../revised/components/code-view/code-review-tabs';
+import {comparisonTables as oldCompare} from '../graph/schema-comparison';
+import {comparisonTables as newCompare} from '../../revised/graph/schema-comparison';
+import {buildSchemaGraph as oldGraph} from '../graph/schema-graph';
+import {buildSchemaGraph as newGraph} from '../../revised/graph/schema-graph';
+import {diagramAfter,diagramChangeSet,diagramColumn,diagramTable,diagramForeignKey} from '../test/diagram-comparison-fixture';
+function measure(name,oldFn,newFn,count,batch=1){
+ const a=oldFn(), b=newFn();
+ if(a.nodes){
+   strictEqual(b.ambiguousChangeCount,0);
+   delete b.ambiguousChangeCount;
+   for(const n of b.nodes){strictEqual(n.data.legacyLayoutId,undefined);delete n.data.legacyLayoutId}
+ }
+ deepStrictEqual(a,b);
+ function time(fn){
+   let sum=0;
+   const start=performance.now();
+   for(let i=0;i<batch;i++){
+     const obj=fn(); sum+=obj.size??obj.length??obj.nodes.length;
+   }
+   const elapsed=performance.now()-start;
+   strictEqual(sum,count*batch);
+   return elapsed/batch;
+ }
+ const rows=[];
+ for(let i=-2;i<10;i++){
+   const reverse=i%2!==0;
+   const samples=reverse?[time(newFn),time(oldFn)].reverse():[time(oldFn),time(newFn)];
+   if(i>=0)rows.push(samples);
+ }
+ const median=(xs)=>{xs.sort((a,b)=>a-b);return (xs[4]+xs[5])/2};
+ const old=median(rows.map(x=>x[0])),cur=median(rows.map(x=>x[1]));
+ process.stdout.write(JSON.stringify({name,old,cur,speedup:old/cur,batch,rows})+'\n')
+}
+it('compares hotpaths',()=>{
+ for(const [n,mod] of [[1500,1],[30,10],[1500,1500]]){
+   const entries=Array.from({length:n},(_,i)=>({key:String(i),displayPath:'packages/p'+i+'/src/'+(mod===1?'index':'file'+(i%mod))+'.ts'}));
+   measure('tabs '+n+' distinct '+mod,()=>oldLabels(entries),()=>newLabels(entries),n,n===30?100:1);
+ }
+ for(const [n,d,links,baseline] of [[5000,25000,false,false],[100,500,false,false],[5000,0,false,false],[5000,50,false,true],[500,10,true,true]]){
+   const tables=Array.from({length:n},(_,i)=>diagramTable('t'+i,Array.from({length:5},(_,j)=>diagramColumn(j?'c'+j:'id',j+1))));
+   if(links)for(let i=1;i<n;i++)tables[i].foreignKeys=[diagramForeignKey('fk'+i,'c1','t'+(i-1))];
+   const after={...diagramAfter,schemas:[{...diagramAfter.schemas[0],tables}]};
+   const operations=tables.flatMap(({key,columns})=>columns.map(({name})=>({...diagramChangeSet.operations[4],object:{kind:'column',schema:'public.'+key.name,name}}))).slice(0,d);
+   const changes=d?{...diagramChangeSet,operations}:undefined;
+   const before=baseline?{...structuredClone(after),id:diagramChangeSet.beforeSnapshotId}:undefined;
+   if(before)for(let i=0;i<d;i++)before.schemas[0].tables[Math.floor(i/5)].columns[i%5].nullable=true;
+   const options={changeSet:changes,beforeSnapshot:before};
+   const label=n+' tables '+d+' changes before='+baseline+' links='+links;
+   if(!links && d)measure('compare '+label,()=>oldCompare(after,before,changes),()=>newCompare(after,before,changes),n,n===100?10:1);
+   measure('graph '+label,()=>oldGraph(after,options),()=>newGraph(after,options),n,n===100?10:1);
+ }
+},180000);

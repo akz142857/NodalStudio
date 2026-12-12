@@ -849,6 +849,9 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data).includes("echo alt-screen"))).toBe(false);
   rerender(renderProps({ id: 5, cwd: "/project", command: "echo safe" }));
   await waitFor(() => expect(spawn).toHaveBeenCalledTimes(5));
+  const confirm = await ui.findByRole("button", { name: "Insert command" });
+  expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data) === "echo safe")).toBe(false);
+  fireEvent.click(confirm);
   await waitFor(() => expect(writeToPty.mock.calls.some(([sid, data]) =>
     sid === "prompt-guard-5" && decodeWrite(data) === "echo safe")).toBe(true));
 });

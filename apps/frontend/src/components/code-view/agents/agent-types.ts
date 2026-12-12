@@ -273,6 +273,8 @@ export interface AgentRunRecord {
   prompt: string;
   /** Matches the submitted input without storing a second copy of attached context. */
   nativePromptDigest?: string;
+  /** Reproducible scope without copying schema names or SQL into run metadata. */
+  databaseContextReceipt?: { fingerprint: string; tableCount: number; tableDigest?: string; lookup: "full" | "scoped" | "off" };
   codexAppServer?: boolean;
   nativeTurnId?: string;
   nativeMessages?: CodexNativeMessage[];

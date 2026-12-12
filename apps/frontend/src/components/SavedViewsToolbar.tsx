@@ -1,3 +1,4 @@
+import { tableNodeId } from "../graph/table-identity";
 import { useI18n } from "../i18n";
 import { useRef, useState, type ReactNode } from "react";
 import { ActionIcon } from "./ActionIcon";
@@ -62,7 +63,7 @@ export function SavedViewsToolbar({ snapshot, views, activeView, selectedKeys, p
     try {
       let initialPositions = draft.positions;
       if (draft.action === "create" && initialPositions) {
-        const memberIds = new Set(draft.keys.map((key) => `${key.schema}.${key.name}`));
+        const memberIds = new Set(draft.keys.map((key) => tableNodeId(key.schema, key.name)));
         initialPositions = Object.fromEntries(Object.entries(initialPositions).filter(([id]) => memberIds.has(id)));
       }
       const result = await onSave({ id: draft.id, sourceId: snapshot.sourceId, snapshotId: snapshot.id, name: draft.name.trim(), rootTableKeys: draft.keys, relationshipDepth: draft.depth, positions: initialPositions, viewport: draft.viewport });
