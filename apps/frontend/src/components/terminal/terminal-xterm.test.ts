@@ -850,8 +850,9 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   // Let the new session finish starting before advancing its review timer.
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
-    await act(async () => {
+    await act(() => {
       rerender(renderProps({ id: 5, cwd: "/project", command: "echo safe" }));
+      return Promise.resolve();
     });
     expect(spawn).toHaveBeenCalledTimes(5);
     await act(async () => {
