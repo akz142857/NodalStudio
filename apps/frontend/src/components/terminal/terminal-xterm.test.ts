@@ -847,13 +847,25 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   await writeTo("prompt-guard-4", 3, "\x1b[?2004h");
   expect(await ui.findByText(/Paste cancelled because/)).toBeVisible();
   expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data).includes("echo alt-screen"))).toBe(false);
-  rerender(renderProps({ id: 5, cwd: "/project", command: "echo safe" }));
-  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(5));
-  const confirm = await ui.findByRole("button", { name: "Insert command" });
-  expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data) === "echo safe")).toBe(false);
-  fireEvent.click(confirm);
-  await waitFor(() => expect(writeToPty.mock.calls.some(([sid, data]) =>
-    sid === "prompt-guard-5" && decodeWrite(data) === "echo safe")).toBe(true));
+  // Let the new session finish starting before advancing its review timer.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await act(async () => {
+      rerender(renderProps({ id: 5, cwd: "/project", command: "echo safe" }));
+    });
+    expect(spawn).toHaveBeenCalledTimes(5);
+    await act(async () => {
+      await vi.runOnlyPendingTimersAsync();
+    });
+
+    const confirm = ui.getByRole("button", { name: "Insert command" });
+    expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data) === "echo safe")).toBe(false);
+    fireEvent.click(confirm);
+    expect(writeToPty.mock.calls.some(([sid, data]) =>
+      sid === "prompt-guard-5" && decodeWrite(data) === "echo safe")).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("copies long, wrapped and unterminated output without including commands or the following prompt", async () => {
