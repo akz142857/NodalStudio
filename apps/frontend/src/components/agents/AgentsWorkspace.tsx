@@ -194,6 +194,7 @@ import { findSessionTask } from "./task-session";
 import { taskGoalPrompt } from "./task-evidence";
 import { AgentDatabaseContext, type AgentDatabaseContextProps } from "./AgentDatabaseContext";
 import { AgentRightInspector, type InspectorTab } from "./AgentRightInspector";
+import { AgentConversationTabs, type AgentConversationTab } from "./AgentConversationTabs";
 import {
   AgentProfileSheet,
   type AgentProfileUpdate,
@@ -501,7 +502,6 @@ export function AgentsWorkspace({
   onConsumeCreatedDatabase,
   openConversationRequest,
   onConsumeOpenConversation,
-  onRestoreInspectorFocus,
   isLatestSnapshot = true,
   historyPreview = false,
   semantics: workspaceSemantics,
@@ -509,10 +509,8 @@ export function AgentsWorkspace({
   sidebarId,
   sidebarOpen = true,
   setSidebarOpen,
-  contextDockId,
-  contextDockOpen = true,
-  setContextDockOpen,
-  onContextDockCompactChange,
+  workflowDrawerId,
+  workflowDrawerOpen = false,
   managedWorktrees,
   worktreeInspectRequest,
   onConsumeWorktreeInspect,
@@ -551,7 +549,6 @@ export function AgentsWorkspace({
   onConsumeCreatedDatabase?: (nonce: number) => void;
   openConversationRequest?: { session: LocalAgentSession; nonce: number } | null;
   onConsumeOpenConversation?: (nonce: number) => void;
-  onRestoreInspectorFocus?: () => void;
   isLatestSnapshot?: boolean;
   historyPreview?: boolean;
   semantics?: SemanticBundle;
@@ -559,10 +556,8 @@ export function AgentsWorkspace({
   sidebarId?: string;
   sidebarOpen?: boolean;
   setSidebarOpen?: (open: boolean) => void;
-  contextDockId?: string;
-  contextDockOpen?: boolean;
-  setContextDockOpen?: (open: boolean) => void;
-  onContextDockCompactChange?: (compact: boolean) => void;
+  workflowDrawerId?: string;
+  workflowDrawerOpen?: boolean;
   managedWorktrees?: readonly ManagedWorktreeItem[];
   worktreeInspectRequest?: WorktreeInspectRequest | null;
   onConsumeWorktreeInspect?: (nonce: number) => void;
@@ -589,74 +584,27 @@ export function AgentsWorkspace({
   const sidebarRef = useRef<HTMLElement>(null);
   const sidebarFocusFrameRef = useRef(0);
   const [leftWidth, setLeftWidth] = useState(() => readPanelWidth("nodalstudio:agents:sidebar-width", WORKSPACE_LEFT_WIDTH, 240, 460));
-  const [dockWidth, setDockWidth] = useState(() => readPanelWidth("nodalstudio:agents:dock-width", 280, 220, 480));
   const workspaceRef = useRef<HTMLElement>(null);
-  const inspectorTrigger = useRef<HTMLElement | null>(null);
   const returningFromConnection = useRef<"composer" | "inspector" | null>(null);
   const databaseTrigger = useRef<HTMLButtonElement>(null);
   const databasePopover = useRef<HTMLDivElement>(null);
   const databasePopoverId = useId();
   const [databasePickerSession, setDatabasePickerSession] = useState<string>();
-  const [workspaceWidth, setWorkspaceWidth] = useState(0);
+  const [detailsTab, setDetailsTab] = useState<InspectorTab | null>(null);
   const [contextFocus, setContextFocus] = useState<{ section: "database" | "code" }>();
-  const dockSpace = workspaceWidth - (sidebarOpen ? leftWidth + 1 : 0) - 421;
-  const compactInspector = workspaceWidth > 0 && dockSpace < 220;
-  const displayedDockWidth = compactInspector ? Math.min(dockWidth, 360)
-    : workspaceWidth ? Math.min(dockWidth, dockSpace) : dockWidth;
-  const [composerDock, setComposerDock] = useState<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
-    const workspace = workspaceRef.current;
-    if (!workspace || !composerDock) return;
-    const update = () => workspace.style.setProperty("--agents-composer-dock-height", `${composerDock.offsetHeight}px`);
-    update();
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(update);
-    observer?.observe(composerDock);
-    return () => {
-      observer?.disconnect();
-      workspace.style.removeProperty("--agents-composer-dock-height");
-    };
-  }, [composerDock, visible]);
-
-  useLayoutEffect(() => {
-    const element = workspaceRef.current;
-    if (!visible || !element) return;
-    const measure = () => setWorkspaceWidth(element.clientWidth);
-    measure();
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
-    observer?.observe(element);
-    return () => observer?.disconnect();
-  }, [visible]);
-  useLayoutEffect(() => {
-    if (visible) onContextDockCompactChange?.(compactInspector);
-  }, [compactInspector, onContextDockCompactChange, visible]);
-
-  useLayoutEffect(() => {
-    if (!contextDockOpen || !contextFocus || !visible) return;
+    if (detailsTab !== "context" || !contextFocus || !visible) return;
     const section = workspaceRef.current?.querySelector(`[data-context-section="${contextFocus.section}"]`);
     const first = section?.querySelector<HTMLElement>('[data-context-primary] input:not(:disabled), [data-context-primary] button:not(:disabled)')
       ?? section?.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled):not([data-hidden="true"]), summary');
     (first ?? section?.querySelector<HTMLElement>("h3"))?.focus();
     setContextFocus(undefined);
-  }, [contextDockOpen, contextFocus, visible]);
+  }, [detailsTab, contextFocus, visible]);
 
-  function openInspectorSection(section: "database" | "code", trigger: HTMLElement) {
-    inspectorTrigger.current = trigger;
-    setInspectorTab("context");
-    setContextDockOpen?.(true);
+  function openInspectorSection(section: "database" | "code") {
+    setDetailsTab("context");
     setContextFocus({ section });
   }
-  function restoreInspectorFocus() {
-    if (inspectorTrigger.current?.isConnected) inspectorTrigger.current.focus();
-    else onRestoreInspectorFocus?.();
-    inspectorTrigger.current = null;
-  }
-  const focusWasInInspector = useRef(false);
-  useLayoutEffect(() => {
-    if (!contextDockOpen && focusWasInInspector.current) {
-      focusWasInInspector.current = false;
-      restoreInspectorFocus();
-    }
-  });
   const [projectFilter, setProjectFilter] = useState("");
   const projectScrollTopRef = useRef(0);
   const [toast, setToast] = useState<WorkspaceNotificationMessage | null>(null);
@@ -715,10 +663,10 @@ export function AgentsWorkspace({
   const handleChangeAutonomyLevel = useCallback((nextLevel: AutonomyLevel) => {
     setLeadPrefs(prefs => prefs.autonomy === nextLevel ? prefs : { ...prefs, autonomy: nextLevel });
   }, []);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("mission");
   const [conversationCanvasRepoKey, setConversationCanvasRepoKey] = useState<string | null>(null);
   const [taskConversation, setTaskConversation] = useState<{ repoKey: string; roleId: string; activity: PipelineRoleActivity } | null>(null);
   const showConversationCanvas = useCallback((key: string | null) => {
+    setDetailsTab(null);
     setTaskConversation(null);
     setConversationCanvasRepoKey(key);
   }, []);
@@ -1020,10 +968,12 @@ export function AgentsWorkspace({
   }, [worktreeItems]);
   const inspectNonce = pendingWorktreeInspect?.nonce;
   const [lastWorktreeInspectNonce, setLastWorktreeInspectNonce] = useState<number>();
-  if (inspectNonce !== undefined && inspectNonce !== lastWorktreeInspectNonce) {
+  useLayoutEffect(() => {
+    if (!visible || inspectNonce === undefined || inspectNonce === lastWorktreeInspectNonce) return;
     setLastWorktreeInspectNonce(inspectNonce);
-    setInspectorTab("context");
-  }
+    showConversationCanvas(repoKey);
+    setDetailsTab("context");
+  }, [inspectNonce, lastWorktreeInspectNonce, repoKey, showConversationCanvas, visible]);
   const activeCompareRunId = activeCompareRunEntry?.repoKey === repoKey ? activeCompareRunEntry.id : null;
   const setActiveCompareRunId = useCallback(
     (id: string | null) => {
@@ -1703,10 +1653,14 @@ export function AgentsWorkspace({
   const includeDatabaseContext = databaseBinding?.included !== false;
   useLayoutEffect(() => {
     if (!visible || !returningFromConnection.current) return;
+    showConversationCanvas(repoKey);
     if (returningFromConnection.current === "composer") setDatabasePickerSession(activeSessionKey);
-    else setContextFocus({ section: "database" });
+    else {
+      setDetailsTab("context");
+      setContextFocus({ section: "database" });
+    }
     returningFromConnection.current = null;
-  }, [activeSessionKey, visible]);
+  }, [activeSessionKey, repoKey, showConversationCanvas, visible]);
   useEffect(() => {
     if (!visible || !createdDatabaseRequest) return;
     onConsumeCreatedDatabase?.(createdDatabaseRequest.nonce);
@@ -1806,6 +1760,7 @@ export function AgentsWorkspace({
     composerRef.current?.setSelectionRange(caret.offset, caret.offset);
   }, [activeDraft, activeSessionKey]);
   const switchViewMode = useCallback((nextMode: "chat" | "terminal") => {
+    setDetailsTab(null);
     setCapabilityPickerOpen(false);
     setViewMode(nextMode);
   }, []);
@@ -2010,7 +1965,7 @@ export function AgentsWorkspace({
 
   // Snap chat canvas to the latest bottom message when entering/returning to Chat, switching sessions, or loading runs.
   useLayoutEffect(() => {
-    if (!visible || !showTranscript) return;
+    if (!visible || detailsTab || !showTranscript) return;
     const snapToBottom = () => {
       const container = chatStreamRef.current;
       if (!container) return;
@@ -2020,7 +1975,7 @@ export function AgentsWorkspace({
     snapToBottom();
     const raf = window.requestAnimationFrame(snapToBottom);
     return () => window.cancelAnimationFrame(raf);
-  }, [activeSessionKey, latestRunId, latestNativeTurnId, showTranscript, viewMode, visible]);
+  }, [activeSessionKey, detailsTab, latestRunId, latestNativeTurnId, showTranscript, viewMode, visible]);
 
   const logicalDbName = useMemo(
     () => (snapshot ? sanitizeLogicalDatabaseName(snapshot.database.name, snapshot.database.databaseType) : null),
@@ -2611,7 +2566,6 @@ export function AgentsWorkspace({
         switchViewMode("chat");
       }
       if (!remoteAiBlocked && databaseRemoteAiAllowed && mountTableIds && mountTableIds.length > 0 && targetSourceId) {
-        setInspectorTab("context");
         setDatabaseBySession((old) => {
           const binding = old[targetSessionKey];
           const current = binding?.sourceId === targetSourceId ? binding : { sourceId: targetSourceId, selection: EMPTY_DB_CONTEXT_SELECTION };
@@ -2925,6 +2879,7 @@ export function AgentsWorkspace({
     const choices = workingActivities(roleId);
     const selected = choices.find(choice => choice.task.id === pipelineTask?.id) ?? choices[0];
     if (selected) {
+      setDetailsTab(null);
       setConversationCanvasRepoKey(null);
       setEditingRole(null);
       setTaskConversation({ repoKey, roleId, activity: selected });
@@ -5196,6 +5151,17 @@ Task: `
   }
   const drawerChoices = taskConversation ? workingActivities(taskConversation.roleId) : [];
   const drawerActivity = drawerChoices.find(choice => choice.runId === taskConversation?.activity.runId) ?? taskConversation?.activity;
+  const drawerWorktree = drawerActivity?.worktreePath;
+  const conversationTab = detailsTab ?? (drawerActivity ? "chat" : viewMode);
+  function selectConversationTab(tab: AgentConversationTab) {
+    if (tab === "mission" || tab === "context") {
+      setCapabilityPickerOpen(false);
+      setDatabasePickerSession(undefined);
+      setDetailsTab(tab);
+    } else {
+      switchViewMode(tab);
+    }
+  }
   const handoffEngines = HANDOFF_ENGINES.filter(engine => installedTools.includes(engine) && !legacyEngines.data?.includes(engine));
   const freshHandoffEngines = handoffEngines.filter(engine => engine !== selectedLocalSession?.engine);
   const canStartHandoff = Boolean(selectedTask && selectedLocalSession?.worktreeId && !historicalOnly
@@ -5264,13 +5230,10 @@ Task: `
   return (
     <section
       ref={workspaceRef}
-      data-compact-inspector={compactInspector || undefined}
       className="agents-workspace ds-surface"
       hidden={!visible}
       data-sidebar-open={sidebarOpen ? "true" : "false"}
-      data-dock-open={contextDockOpen ? "true" : "false"}
-      data-pipeline-shell={showPipeline || undefined}
-      data-pipeline-open={pipelineOpen || undefined}
+      data-workflow-open={workflowDrawerOpen || undefined}
       aria-label={t("agentsWorkspace.title")}
     >
       {/* Left Column: Unified Agents Sidebar with drill-down Projects library */}
@@ -5520,24 +5483,56 @@ Task: `
                 <ActionIcon name="comment" />
                 <strong>{t("agentPipeline.drawer.taskTitle")}</strong>
               </div>
-              <Button ref={drawerClose} size="small" variant="ghost" className="agents-conversation-dismiss"
-                aria-label={t("agentPipeline.drawer.close")} title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
-                <ActionIcon name="close" />
-              </Button>
+              <div className="agents-workspace-toolbar-actions">
+                <AgentConversationTabs id={conversationCanvasId} activeTab={conversationTab}
+                  sessionPanelId={`${conversationCanvasId}-session`} onSelect={selectConversationTab} />
+                <Button ref={drawerClose} size="small" variant="ghost" className="agents-conversation-dismiss"
+                  aria-label={t("agentPipeline.drawer.close")} title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
+                  <ActionIcon name="close" />
+                </Button>
+              </div>
             </header>
-            <PipelineTaskConversation key={drawerActivity.runId} repoKey={repoKey}
-              activity={drawerActivity} roleLabel={availableTeam.find(role => role.id === taskConversation.roleId)?.label ?? taskConversation.roleId}
-              active={drawerChoices.some(choice => choice.runId === drawerActivity.runId)}
-              choices={drawerChoices.some(choice => choice.runId === drawerActivity.runId) ? drawerChoices : [drawerActivity, ...drawerChoices]}
-              pipelineRun={projectPipeline.data?.runs.find(run => run.id === drawerActivity.runId)}
-              savedRun={runs.find(run => run.id === drawerActivity.runId)}
-              decisions={!drawerActivity.step ? renderPipelineDecisions(drawerActivity.task.id) : undefined}
-              turnsStore={turnsStore} onSelect={activity => setTaskConversation({ ...taskConversation, activity })}
-              onOpenTask={() => openPipelineTask(drawerActivity.task)}
-              onCopy={text => handleCopy(text, t("codeReview.copied"))}
-              onOpenFilePath={codeNavigation && drawerActivity.worktreePath
-                ? target => void handleOpenFilePath(target, drawerActivity.worktreePath ?? undefined) : undefined}
-            />
+            <div className="agents-workspace-session-canvas" hidden={detailsTab !== null} role="tabpanel"
+              id={`${conversationCanvasId}-session`} aria-labelledby={`${conversationCanvasId}-tab-chat`}>
+              <PipelineTaskConversation key={drawerActivity.runId} repoKey={repoKey}
+                activity={drawerActivity} roleLabel={availableTeam.find(role => role.id === taskConversation.roleId)?.label ?? taskConversation.roleId}
+                active={drawerChoices.some(choice => choice.runId === drawerActivity.runId)}
+                visible={visible && !detailsTab}
+                choices={drawerChoices.some(choice => choice.runId === drawerActivity.runId) ? drawerChoices : [drawerActivity, ...drawerChoices]}
+                pipelineRun={projectPipeline.data?.runs.find(run => run.id === drawerActivity.runId)}
+                savedRun={runs.find(run => run.id === drawerActivity.runId)}
+                decisions={!drawerActivity.step ? renderPipelineDecisions(drawerActivity.task.id) : undefined}
+                turnsStore={turnsStore} onSelect={activity => setTaskConversation({ ...taskConversation, activity })}
+                onOpenTask={() => openPipelineTask(drawerActivity.task)}
+                onCopy={text => handleCopy(text, t("codeReview.copied"))}
+                onOpenFilePath={codeNavigation && drawerActivity.worktreePath
+                  ? target => void handleOpenFilePath(target, drawerActivity.worktreePath ?? undefined) : undefined}
+              />
+            </div>
+            {detailsTab && <section className="agents-conversation-detail-panel agents-inspector-scroll" role="tabpanel" tabIndex={0}
+              id={`${conversationCanvasId}-details`} aria-labelledby={`${conversationCanvasId}-tab-${detailsTab}`}>
+              {detailsTab === "mission" ? renderTaskMission(drawerActivity.task) : <>
+                <section className="agents-context-section agents-workspace-dock-group">
+                  <div className="agents-workspace-dock-header"><h3>{t("agentsWorkspace.codeContextTitle")}</h3></div>
+                  <div className="agents-context-state">
+                    <p className="agents-context-note">{projectName}</p>
+                    {drawerWorktree
+                      ? <code className="agents-task-conversation-goal">{drawerWorktree}</code>
+                      : <p className="agents-context-note">{t("taskEvidence.missingTree")}</p>}
+                    {drawerWorktree && onOpenWorktreeChanges && (
+                      <Button size="small" onClick={() => onOpenWorktreeChanges(drawerWorktree, "local")}>
+                        {t("agentsWorkspace.inspectorReviewInCode")}
+                      </Button>
+                    )}
+                  </div>
+                </section>
+                <section className="agents-context-section agents-workspace-dock-group">
+                  <div className="agents-workspace-dock-header"><h3>{t("agentPipeline.drawer.taskContext")}</h3></div>
+                  <p className="agents-task-conversation-goal">{drawerActivity.task.goal}</p>
+                  <p className="agents-task-conversation-goal"><strong>{t("taskEvidence.criteria")}</strong> {drawerActivity.task.acceptanceCriteria}</p>
+                </section>
+              </>}
+            </section>}
           </> : <>
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
@@ -5571,7 +5566,7 @@ Task: `
           </div>
 
           <div className="agents-workspace-toolbar-actions">
-            {hasActiveAgent && (!activeWorktreePath || (viewMode === "terminal" && !mountedActiveTerminal && !isLiveActiveSession)) && (
+            {!detailsTab && hasActiveAgent && (!activeWorktreePath || (viewMode === "terminal" && !mountedActiveTerminal && !isLiveActiveSession)) && (
               <AgentCapabilityPicker
                 open={(!activeWorktreePath || viewMode === "terminal") && capabilityPickerOpen}
                 onOpenChange={(nextOpen) => {
@@ -5591,33 +5586,21 @@ Task: `
                 placement="down"
               />
             )}
-            {mountedActiveTerminal && viewMode === "chat" && (
-              <span id={`${contextDockId ?? "agents"}-terminal-status`} role="status"
+            {!detailsTab && mountedActiveTerminal && viewMode === "chat" && (
+              <span id={`${conversationCanvasId}-terminal-status`} role="status"
                 className="agents-terminal-open-status" title={t("agentsWorkspace.progress.terminalDraftHint")}>
                 <ActionIcon name="terminal" />
                 {t("agentsWorkspace.progress.terminalOpenStatus")}
               </span>
             )}
             <div className="agents-terminal-toolbar" ref={setTerminalToolbar} />
-            {hasActiveAgent && <div className="agents-workspace-segmented" role="tablist" aria-label={t("agentsWorkspace.title")}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "chat"}
-                onClick={() => switchViewMode("chat")}
-              >
-                {t("agentsWorkspace.viewModeChat")}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "terminal"}
-                aria-describedby={mountedActiveTerminal && viewMode === "chat" ? `${contextDockId ?? "agents"}-terminal-status` : undefined}
-                onClick={() => switchViewMode("terminal")}
-              >
-                {t("agentsWorkspace.viewModeTerminal")}
-              </button>
-            </div>}
+            <AgentConversationTabs id={conversationCanvasId} activeTab={conversationTab}
+              sessionPanelId={`${conversationCanvasId}-session`}
+              onSelect={selectConversationTab} terminal={hasActiveAgent}
+              terminalStatusId={!detailsTab && mountedActiveTerminal && viewMode === "chat"
+                ? `${conversationCanvasId}-terminal-status` : undefined}
+              taskAttention={useSessionList ? 0 : pendingDecisionCount + missionDelegations.filter(item => item.status === "running").length}
+            />
             {showPipeline && <Button ref={drawerClose} size="small" variant="ghost"
               className="agents-conversation-dismiss" aria-label={t("agentPipeline.drawer.close")}
               title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
@@ -5626,7 +5609,8 @@ Task: `
           </div>
         </header>
 
-        <div className="agents-workspace-session-canvas">
+        <div className="agents-workspace-session-canvas" hidden={detailsTab !== null} role="tabpanel"
+          id={`${conversationCanvasId}-session`} aria-labelledby={`${conversationCanvasId}-tab-${viewMode}`}>
           {compareModalOpen && (
             <AgentCompareModal
               initialPrompt={composerMentionText(activeDraft, activeMentions)}
@@ -5975,7 +5959,7 @@ Task: `
                     </div>
 
                     {/* Docked Apple Composer (shares scroll container width for exact edge alignment) */}
-                    <div ref={setComposerDock} className="agents-chat-composer-wrap" data-database-picker-open={databasePickerOpen || undefined}
+                    <div className="agents-chat-composer-wrap" data-database-picker-open={databasePickerOpen || undefined}
                       data-suggestions-open={suggestionsOpen || undefined}
                       hidden={viewMode !== "chat" || Boolean(readonlyConversation && !activeMessageQueue)}>
                       {handoffNeedsReview && !activeSessionLiveTurn && <div className="agents-composer-context-bar">
@@ -5991,7 +5975,7 @@ Task: `
                       <div className="agents-composer-context-bar" role="group" aria-label={t("agentsWorkspace.contextComposerSummary")}>
                         {displayedWorktreePath && (
                           <Button variant="ghost" size="small" className="agents-context-summary-button" title={displayedWorktreePath}
-                            onClick={(event) => openInspectorSection("code", event.currentTarget)}>
+                            onClick={() => openInspectorSection("code")}>
                             <ActionIcon name="git" /><span>{summaryProject}</span>
                           </Button>
                         )}
@@ -6000,9 +5984,9 @@ Task: `
                           aria-haspopup={composerDatabaseControls ? "dialog" : undefined}
                           aria-expanded={composerDatabaseControls ? databasePickerOpen : undefined}
                           aria-controls={databasePickerOpen ? databasePopoverId : undefined}
-                          onClick={(event) => {
+                          onClick={() => {
                             if (composerDatabaseControls) setDatabasePickerSession(databasePickerOpen ? undefined : activeSessionKey);
-                            else openInspectorSection("database", event.currentTarget);
+                            else openInspectorSection("database");
                           }}>
                           <ActionIcon name="database" /><span>{summaryDatabase}</span>
                           {composerDatabaseControls && <ActionIcon name={databasePickerOpen ? "chevronUp" : "chevronDown"} />}
@@ -6454,7 +6438,7 @@ Task: `
 
               {/* Embedded Live Terminal Mode (lazy-mounted & kept alive across Chat <-> Terminal and agent switches) */}
               {keptTerminals.map((entry) => {
-                const isActiveTerminal = visible && viewMode === "terminal" && !terminalPreview && mountedActiveTerminal?.key === entry.key;
+                const isActiveTerminal = visible && !detailsTab && viewMode === "terminal" && !terminalPreview && mountedActiveTerminal?.key === entry.key;
                 return (
                   <AgentSessionTerminal
                     key={entry.key}
@@ -6487,6 +6471,7 @@ Task: `
                       setKeptTerminals((prev) => prev.filter((current) => current.key !== entry.key));
                       if (
                         visibleRef.current
+                        && !detailsTab
                         && viewModeRef.current === "terminal"
                         && repoKeyRef.current === entry.repoKey
                         && selectedSessionIdRef.current === entry.sessionId
@@ -6502,126 +6487,108 @@ Task: `
             </>
           )}
         </div>
+        {detailsTab && <section className="agents-conversation-detail-panel" role="tabpanel" tabIndex={0}
+          id={`${conversationCanvasId}-details`} aria-labelledby={`${conversationCanvasId}-tab-${detailsTab}`}>
+            <AgentRightInspector
+              conversationInspector={useSessionList}
+              taskDetails={selectedTask
+                ? <>
+                    {renderTaskMission(selectedTask)}
+                    {selectedLocalSession && canStartHandoff && <Button size="small" onClick={() => setHandoffDialog({ sessionId: selectedLocalSession.localSessionId })}>{t("taskEvidence.handoffTitle")}</Button>}
+                    {selectedLocalSession && savedHandoff.data && <Button size="small" variant="ghost" onClick={openSavedHandoff}>{t("taskEvidence.handoffSaved")}</Button>}
+                    {selectedLocalSession && <Button size="small" variant="ghost" onClick={() => setMemorySessionId(selectedLocalSession.localSessionId)}>{t("taskEvidence.memoryTitle")}
+                      {` · ${(projectMemory.data ?? []).filter(entry => memoryApplies(entry, selectedTask.contextPaths)).length}`}</Button>}
+                  </>
+                : selectedLocalSession?.taskId && !recoveredTask.isPending
+                  ? <p role="status" className="agents-task-meta">{t("taskEvidence.missingTask")}</p>
+                  : useSessionList ? <p className="agents-task-meta">{t("agentsWorkspace.noConversationTask")}</p> : undefined}
+              activeTab={detailsTab}
+              databaseContext={<AgentDatabaseContext {...databaseContextProps} readOnly={composerDatabaseControls} />}
+              sessions={effectiveSessions}
+              toolLabels={NATIVE_TOOL_LABELS}
+              activePlan={activePlan}
+              delegations={missionDelegations}
+              activeVerdict={activeVerdict}
+              onOpenMissionReader={setMissionReader}
+              onJumpToSession={(roleId) => handleSelectSession(roleId)}
+              projectName={projectName}
+              worktreePath={selectedLocalSession?.worktreePath ?? activeSessionWorktreePath}
+              branchName={sessionBranch}
+              currentHead={sessionWorktreeHead}
+              targetCommit={selectedTask?.interactionMode === "review" ? selectedTask.targetCommit : null}
+              contextWorktreePath={displayedWorktreePath}
+              contextChangesAvailable={sessionChangesAvailable}
+              contextChangesLoading={sessionChangesLoading}
+              contextChangeCount={sessionChangePaths.length}
+              contextChangePaths={changedContextPaths.slice(0, MAX_CHANGED_CONTEXT_PATHS)}
+              contextChangesTruncated={changedContextPaths.length > MAX_CHANGED_CONTEXT_PATHS}
+              changedFiles={inspectingActiveWorktree ? changesQuery.data?.files ?? [] : []}
+              changesScopeAvailable={inspectingActiveWorktree && changesQuery.isSuccess}
+              changesLoading={inspectingActiveWorktree && changesQuery.isLoading}
+              onOpenSessionChanges={sessionChangesPath && onOpenWorktreeChanges
+                ? () => onOpenWorktreeChanges(sessionChangesPath, "local")
+                : undefined}
+              includeChangedSummary={includeChangedSummary}
+              onIncludeChangedSummaryChange={viewMode === "terminal" ? setIncludeChangedSummary : undefined}
+              artifacts={sessionArtifacts}
+              viewMode={viewMode}
+              hasMountedContext={Boolean(compiledContextPayload)}
+              onInjectIntoTerminal={mountedActiveTerminal && !isLiveActiveSession ? () => {
+                switchViewMode("terminal");
+                handleInjectIntoTerminal();
+              } : undefined}
+              onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
+              onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
+              onLocateTable={onLocateTable}
+              onOpenTableInDatabase={onOpenTableInDatabase}
+              onOpenSqlInQuery={onOpenSqlInQuery}
+              onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
+              onOpenCodeMode={onOpenCodeMode}
+              onRefreshChanges={activeProject && inspectingActiveWorktree ? () => { void changesQuery.refetch(); } : undefined}
+              managedWorktrees={worktreeItems}
+              worktreeInspectRequest={pendingWorktreeInspect}
+              onConsumeWorktreeInspect={onConsumeWorktreeInspect}
+              worktreeActionPath={worktreeActionPath}
+              onOpenWorktreeChanges={onOpenWorktreeChanges}
+              onPreserveWorktreeHead={handlePreserveManagedWorktree}
+              linkedAgentIds={effectiveSessions.map((session) => session.id)}
+              onOpenLinkedWorktreeAgent={(id) => {
+                if (!effectiveSessions.some((session) => session.id === id)) return;
+                setSidebarOpen?.(true);
+                setSidebarView("sessions");
+                switchViewMode("chat");
+                handleSelectSession(id);
+              }}
+              worktreeBootstrapConfig={worktreeBootstrapQuery.data ?? null}
+              behindCount={changesQuery.data?.git?.behind ?? 0}
+              behindRef={changesQuery.data?.git?.upstream ?? changesQuery.data?.git?.mainRef ?? null}
+              pullingBranch={pullingBranch}
+              onPullLatestBranch={
+                !offlineMode && activeProject && codeReview?.gitPull && changesQuery.data?.git?.canSyncRemote
+                  ? () => { void handlePullLatestBranch(); }
+                  : undefined
+              }
+              activeCompareRunCount={compareRuns.length}
+              onOpenCompareBoard={compareRuns.length > 0 ? () => {
+                showConversationCanvas(repoKey);
+                setViewMode("chat");
+                setActiveCompareRunId(compareRuns[0].id);
+              } : undefined}
+              onRefreshWorktreeHygiene={() => {
+                void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+                void queryClient.invalidateQueries({ queryKey: managedWorktreeLinksKey });
+                void worktreeBootstrapQuery.refetch();
+              }}
+              onCleanupManagedWorktree={(wtPath, force) => void handleCleanupManagedWorktree(wtPath, force)}
+              onReviewChangesWithAgent={openWorktreeReview}
+            />
+        </section>}
           </>}
         </section>
       </div>
 
-      {/* Right Column: Collapsible Shared Context Dock (Database + Code, resizable) */}
-      {contextDockOpen && (
-        <div className="agents-workspace-right"
-          onFocusCapture={() => { focusWasInInspector.current = true; }}
-          onBlurCapture={(event) => {
-            if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) focusWasInInspector.current = false;
-          }}>
-          {!compactInspector && <SidebarRail
-            side="right"
-            expanded
-            width={displayedDockWidth}
-            minWidth={220}
-            maxWidth={workspaceWidth ? Math.max(220, Math.min(480, dockSpace)) : 480}
-            onResize={(width) => { writePanelWidth("nodalstudio:agents:dock-width", width); setDockWidth(width); }}
-            onToggle={() => setContextDockOpen?.(false)}
-          />}
-          <AgentRightInspector
-            id={contextDockId ?? "agents-context-dock"}
-            conversationInspector={useSessionList}
-            projectPipeline={pipelineAvailable && !pipelineOpen ? <Button size="small" variant="ghost"
-              onClick={() => showConversationCanvas(null)}>
-              <ActionIcon name="relationships" /> {t("agentPipeline.board.title")}
-            </Button> : undefined}
-            taskDetails={selectedTask
-              ? !pipelineOpen && <>
-                  {renderTaskMission(selectedTask)}
-                  {selectedLocalSession && canStartHandoff && <Button size="small" onClick={() => setHandoffDialog({ sessionId: selectedLocalSession.localSessionId })}>{t("taskEvidence.handoffTitle")}</Button>}
-                  {selectedLocalSession && savedHandoff.data && <Button size="small" variant="ghost" onClick={openSavedHandoff}>{t("taskEvidence.handoffSaved")}</Button>}
-                  {selectedLocalSession && <Button size="small" variant="ghost" onClick={() => setMemorySessionId(selectedLocalSession.localSessionId)}>{t("taskEvidence.memoryTitle")}
-                    {` · ${(projectMemory.data ?? []).filter(entry => memoryApplies(entry, selectedTask.contextPaths)).length}`}</Button>}
-                </>
-              : selectedLocalSession?.taskId && !recoveredTask.isPending
-                ? <p role="status" className="agents-task-meta">{t("taskEvidence.missingTask")}</p>
-                : undefined}
-            width={displayedDockWidth}
-            activeTab={inspectorTab}
-            onActiveTabChange={setInspectorTab}
-            databaseContext={<AgentDatabaseContext {...databaseContextProps} readOnly={composerDatabaseControls} />}
-            sessions={effectiveSessions}
-            toolLabels={NATIVE_TOOL_LABELS}
-            activePlan={activePlan}
-            delegations={missionDelegations}
-            pendingDecisionCount={pendingDecisionCount}
-            activeVerdict={activeVerdict}
-            onOpenMissionReader={setMissionReader}
-            onJumpToSession={(roleId) => handleSelectSession(roleId)}
-            projectName={projectName}
-            worktreePath={selectedLocalSession?.worktreePath ?? activeSessionWorktreePath}
-            branchName={sessionBranch}
-            currentHead={sessionWorktreeHead}
-            targetCommit={selectedTask?.interactionMode === "review" ? selectedTask.targetCommit : null}
-            contextWorktreePath={displayedWorktreePath}
-            contextChangesAvailable={sessionChangesAvailable}
-            contextChangesLoading={sessionChangesLoading}
-            contextChangeCount={sessionChangePaths.length}
-            contextChangePaths={changedContextPaths.slice(0, MAX_CHANGED_CONTEXT_PATHS)}
-            contextChangesTruncated={changedContextPaths.length > MAX_CHANGED_CONTEXT_PATHS}
-            changedFiles={inspectingActiveWorktree ? changesQuery.data?.files ?? [] : []}
-            changesScopeAvailable={inspectingActiveWorktree && changesQuery.isSuccess}
-            changesLoading={inspectingActiveWorktree && changesQuery.isLoading}
-            onOpenSessionChanges={sessionChangesPath && onOpenWorktreeChanges
-              ? () => onOpenWorktreeChanges(sessionChangesPath, "local")
-              : undefined}
-            includeChangedSummary={includeChangedSummary}
-            onIncludeChangedSummaryChange={viewMode === "terminal" ? setIncludeChangedSummary : undefined}
-            artifacts={sessionArtifacts}
-            viewMode={viewMode}
-            hasMountedContext={Boolean(compiledContextPayload)}
-            onInjectIntoTerminal={mountedActiveTerminal && !isLiveActiveSession ? handleInjectIntoTerminal : undefined}
-            onCopy={(text) => handleCopy(text, t("codeReview.copied"))}
-            onOpenFilePath={codeNavigation ? handleOpenFilePath : undefined}
-            onLocateTable={onLocateTable}
-            onOpenTableInDatabase={onOpenTableInDatabase}
-            onOpenSqlInQuery={onOpenSqlInQuery}
-            onRunInTerminal={onRunInTerminal ? handleRunCommandInTerminal : undefined}
-            onOpenCodeMode={onOpenCodeMode}
-            onRefreshChanges={activeProject && inspectingActiveWorktree ? () => { void changesQuery.refetch(); } : undefined}
-            managedWorktrees={worktreeItems}
-            worktreeInspectRequest={pendingWorktreeInspect}
-            onConsumeWorktreeInspect={onConsumeWorktreeInspect}
-            worktreeActionPath={worktreeActionPath}
-            onOpenWorktreeChanges={onOpenWorktreeChanges}
-            onPreserveWorktreeHead={handlePreserveManagedWorktree}
-            linkedAgentIds={effectiveSessions.map((session) => session.id)}
-            onOpenLinkedWorktreeAgent={(id) => {
-              if (!effectiveSessions.some((session) => session.id === id)) return;
-              setSidebarOpen?.(true);
-              setSidebarView("sessions");
-              switchViewMode("chat");
-              handleSelectSession(id);
-            }}
-            worktreeBootstrapConfig={worktreeBootstrapQuery.data ?? null}
-            behindCount={changesQuery.data?.git?.behind ?? 0}
-            behindRef={changesQuery.data?.git?.upstream ?? changesQuery.data?.git?.mainRef ?? null}
-            pullingBranch={pullingBranch}
-            onPullLatestBranch={
-              !offlineMode && activeProject && codeReview?.gitPull && changesQuery.data?.git?.canSyncRemote
-                ? () => { void handlePullLatestBranch(); }
-                : undefined
-            }
-            activeCompareRunCount={compareRuns.length}
-            onOpenCompareBoard={compareRuns.length > 0 ? () => {
-              showConversationCanvas(repoKey);
-              setViewMode("chat");
-              setActiveCompareRunId(compareRuns[0].id);
-            } : undefined}
-            onRefreshWorktreeHygiene={() => {
-              void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
-              void queryClient.invalidateQueries({ queryKey: managedWorktreeLinksKey });
-              void worktreeBootstrapQuery.refetch();
-            }}
-            onCleanupManagedWorktree={(wtPath, force) => void handleCleanupManagedWorktree(wtPath, force)}
-            onReviewChangesWithAgent={openWorktreeReview}
-          />
-        </div>
-      )}
+      <aside id={workflowDrawerId} className="agents-workflow-drawer" aria-label={t("agentsWorkspace.workflowDrawer")}
+        hidden={!workflowDrawerOpen} />
 
       {visible && review?.repoKey === repoKey && (
         <TaskReviewHandoff path={review.path} worktreeName={review.worktreeName} task={review.task}

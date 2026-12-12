@@ -325,10 +325,9 @@ describe("project-native Codex conversations", () => {
     expect(view.container.querySelector(".agents-pipeline-page")).toBe(taskPage);
     fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
-    expect(runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({
-      projectMemoryRepoKey: "repo",
-      nativeSession: expect.objectContaining({ localSessionId: expect.any(String) }),
-    }));
+    const planningCall = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(planningCall.projectMemoryRepoKey).toBe("repo");
+    expect(planningCall.nativeSession?.localSessionId).toMatch(/.+/);
     expect(invoke).toHaveBeenCalledWith("code_review_create_managed_worktree", expect.objectContaining({
       projectId: "code", authorizeCreatedCheckout: true,
     }));
@@ -414,6 +413,16 @@ describe("project-native Codex conversations", () => {
     });
     expect(await within(drawer).findByText("Updated cart.py.")).toBeVisible();
     expect(within(drawer).queryByText("Unrelated stream.")).toBeNull();
+    const drawerQueries = within(drawer);
+    fireEvent.click(drawerQueries.getByRole("tab", { name: "Context" }));
+    const context = within(drawerQueries.getByRole("tabpanel", { name: "Context" }));
+    expect(context.getByText(tree)).toBeVisible();
+    expect(context.getByText(task.goal)).toBeVisible();
+    expect(context.getByText(task.acceptanceCriteria, { exact: false })).toBeVisible();
+    fireEvent.click(drawerQueries.getByRole("tab", { name: "Task" }));
+    expect(drawerQueries.getByRole("tabpanel", { name: "Task" })).toBeVisible();
+    fireEvent.click(drawerQueries.getByRole("tab", { name: "Chat" }));
+    expect(drawerQueries.getByText("Updated cart.py.")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
@@ -640,8 +649,8 @@ describe("project-native Codex conversations", () => {
     fireEvent.change(await screen.findByPlaceholderText(/Message Codex/), { target: { value: "Unsent follow-up" } });
     expect(screen.queryByRole("button", { name: "Convert to task" })).not.toBeInTheDocument();
 
-    const review = await screen.findByRole("button", { name: "AI Review" });
-    fireEvent.click(review);
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
+    fireEvent.click(await screen.findByRole("button", { name: "AI Review" }));
     let dialog = screen.getByRole("dialog", { name: "Start read-only review" });
     expect(within(dialog).getByText("Worktree · B")).toBeVisible();
     expect(within(dialog).getByLabelText("Reviewer")).toHaveValue("codex");
@@ -651,9 +660,11 @@ describe("project-native Codex conversations", () => {
     expect(within(dialog).getByRole("button", { name: submitName })).toBeDisabled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Unsent follow-up");
 
-    fireEvent.click(review);
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
+    fireEvent.click(screen.getByRole("button", { name: "AI Review" }));
     dialog = screen.getByRole("dialog", { name: "Start read-only review" });
     fireEvent.change(within(dialog).getByLabelText(criteriaName), { target: { value: "Check the schema diff" } });
     const submit = within(dialog).getByRole("button", { name: submitName });
@@ -729,6 +740,7 @@ describe("project-native Codex conversations", () => {
 
   it("shows a clean worktree without diff actions", async () => {
     render(workspace(project(tree), client(), vi.fn()));
+    fireEvent.click(await screen.findByRole("tab", { name: "Task" }));
     expect(await screen.findByText("No uncommitted changes in the active worktree.")).toBeVisible();
     expect(screen.queryByRole("button", { name: /Code View|View changes in Code|Review in Code|AI Review/ })).not.toBeInTheDocument();
   });
@@ -774,10 +786,12 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(codeNavigation.open).toHaveBeenCalledWith(file));
     expect(screen.queryByPlaceholderText(/Message Codex/)).not.toBeInTheDocument();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
     expect(screen.queryByText("No uncommitted changes in the active worktree.")).not.toBeInTheDocument();
     expect(screen.getByText("Changes are unavailable for this worktree.")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Open Code View" }));
     expect(open).toHaveBeenCalledWith(tree, "local");
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.click(screen.getByRole("button", { name: "Continue this conversation" }));
     const editor = await screen.findByPlaceholderText(/Message Codex/);
     await waitFor(() => expect(editor).toBeVisible());
@@ -1049,7 +1063,7 @@ describe("project-native Codex conversations", () => {
       expect(attached).toHaveAttribute("data-included", "true");
       expect(attached).toHaveFocus();
       fireEvent.click(screen.getByRole("tab", { name: "Context" }));
-      const dock = within(screen.getByRole("complementary", { name: "Shared Context Dock" }));
+      const dock = within(screen.getByRole("tabpanel", { name: "Context" }));
       const codeContext = within(dock.getByRole("region", { name: "Code Context" }));
       fireEvent.click(codeContext.getByRole("button", { name: "Preview Context" }));
       expect(codeContext.getByText("migrations/002.sql")).toBeVisible();
@@ -1412,7 +1426,8 @@ describe("project-native Codex conversations", () => {
       </QueryClientProvider>);
       fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
       fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
-      await screen.findByText("Validate the migration");
+      fireEvent.click(screen.getByRole("tab", { name: "Task" }));
+      expect(await screen.findByText("Validate the migration")).toBeVisible();
       fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
       const launch = screen.getByRole("button", { name: "Open interactive terminal" });
       fireEvent.click(launch);

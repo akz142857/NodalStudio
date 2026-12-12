@@ -130,8 +130,7 @@ const mockSemantics: SemanticBundle = {
 
 function renderWorkspace(props?: {
   sidebarOpen?: boolean;
-  contextDockOpen?: boolean;
-  onContextDockCompactChange?: (compact: boolean) => void;
+  workflowDrawerOpen?: boolean;
   managedWorktrees?: readonly ManagedWorktreeItem[];
   worktreeInspectRequest?: WorktreeInspectRequest;
   onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
@@ -162,8 +161,7 @@ function renderWorkspace(props?: {
           semantics={mockSemantics}
           ontologyDefinitions={[]}
           sidebarOpen={props?.sidebarOpen ?? true}
-          contextDockOpen={props?.contextDockOpen ?? true}
-          onContextDockCompactChange={props?.onContextDockCompactChange}
+          workflowDrawerOpen={props?.workflowDrawerOpen}
           managedWorktrees={props?.managedWorktrees}
           worktreeInspectRequest={props?.worktreeInspectRequest}
           onOpenWorktreeChanges={props?.onOpenWorktreeChanges}
@@ -272,9 +270,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.getByLabelText("Name")).not.toHaveFocus();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-    // Right Inspector opens on Mission Control by default and switches cleanly to Context to mount DB tables
-    expect(screen.getByLabelText("Shared Context Dock")).toBeTruthy();
-    expect(screen.getByRole("tab", { name: "Mission" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
     expect(screen.getByText("opsique_harness")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("public.orders"));
@@ -496,41 +492,52 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
   });
 
-  it("hides left sidebar and right context dock when controlled off by global header toggles", () => {
-    renderWorkspace({ sidebarOpen: false, contextDockOpen: false });
-    expect(screen.queryByRole("complementary")).toBeNull();
-    expect(screen.queryByLabelText("Shared Context Dock")).toBeNull();
-  });
-
-  it("switches to a narrow-window inspector and reserves the composer height below it", async () => {
-    const project = { id: "compact", key: "compact", name: "Compact", baseline: null, git: "folder", savedProjectId: "saved" } as const;
+  it("keeps the empty workflow drawer separate from conversation tabs and preserves the chat draft", async () => {
+    const query = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const project = { id: "draft-project", key: "draft-project", name: "Draft project", savedProjectId: "draft-project", baseline: null, git: "folder" } as const;
     const codeReview: CodeReviewPlatform = {
-      current: () => Promise.resolve(project), choose: () => Promise.resolve(null),
+      current: () => Promise.resolve(project), choose: vi.fn(),
       changes: () => Promise.resolve({ files: [], limited: false }),
-      directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
+      directory: vi.fn(), file: vi.fn(),
       projects: {
-        list: () => Promise.resolve({ projects: [{ id: "saved", name: "Compact", path: "/tmp/compact", pinned: false, missing: false }], groups: [] }),
+        list: () => Promise.resolve({ projects: [{ id: project.id, name: project.name, path: "/tmp/draft-project", pinned: false, missing: false }], groups: [] }),
         open: vi.fn(), relocate: vi.fn(), remove: vi.fn(), pin: vi.fn(), editGroups: vi.fn(),
       },
     };
-    const measureWidth = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
-    const measureHeight = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(132);
-    const onContextDockCompactChange = vi.fn();
-    try {
-      const view = renderWorkspace({ codeReview, onContextDockCompactChange });
-      await screen.findByRole("textbox", { name: "Message" });
-      const workspace = view.container.querySelector<HTMLElement>(".agents-workspace");
-      expect(workspace).toHaveAttribute("data-compact-inspector", "true");
-      expect(workspace?.style.getPropertyValue("--agents-composer-dock-height")).toBe("132px");
-      expect(onContextDockCompactChange).toHaveBeenLastCalledWith(true);
-      expect(screen.queryByRole("separator", { name: /right inspector/i })).toBeNull();
-    } finally {
-      measureWidth.mockRestore();
-      measureHeight.mockRestore();
-    }
+    const workspace = (workflowDrawerOpen: boolean) => (
+      <QueryClientProvider client={query}>
+        <AgentsWorkspace codeReview={codeReview} sidebarOpen={false} workflowDrawerOpen={workflowDrawerOpen} workflowDrawerId="workflow"
+          onOpenModelSettings={vi.fn()} />
+      </QueryClientProvider>
+    );
+    const view = render(workspace(false));
+    expect(screen.queryByRole("complementary")).toBeNull();
+    const composer = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(composer, { target: { value: "Check the checkout" } });
+    const tabs = within(screen.getByRole("tablist", { name: "Conversation views" }));
+    const chat = tabs.getByRole("tab", { name: "Chat" });
+    const context = tabs.getByRole("tab", { name: "Context" });
+    fireEvent.keyDown(chat, { key: "End" });
+    expect(context).toHaveFocus();
+    const contextPanel = screen.getByRole("tabpanel", { name: "Context" });
+    expect(contextPanel.id).toBe(context.getAttribute("aria-controls"));
+    expect(composer).not.toBeVisible();
+
+    view.rerender(workspace(true));
+    expect(screen.getByRole("complementary", { name: "Workflow Drawer" })).toBeEmptyDOMElement();
+    expect(contextPanel).toBeVisible();
+    view.rerender(workspace(false));
+    expect(screen.queryByRole("complementary")).toBeNull();
+
+    fireEvent.keyDown(context, { key: "ArrowLeft" });
+    expect(tabs.getByRole("tab", { name: "Task" })).toHaveFocus();
+    expect(screen.getByRole("tabpanel", { name: "Task" })).toBeVisible();
+    fireEvent.click(chat);
+    expect(composer).toBeVisible();
+    expect(composer).toHaveValue("Check the checkout");
   });
 
-  it("consumes cross-mode promptRequest into the composer, auto-mounts tables, and switches right inspector tabs", async () => {
+  it("consumes cross-mode promptRequest into the composer, auto-mounts tables, and keeps Chat selected", async () => {
     const onConsumePromptRequest = vi.fn();
     renderWorkspace({
       promptRequest: {
@@ -547,10 +554,11 @@ describe("AgentsWorkspace Agent Roster", () => {
       expect(onConsumePromptRequest).toHaveBeenCalledWith(7);
     });
     expect(screen.getByText("Mounted 1 table(s) and sent to Agent.")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
     expect(screen.getByLabelText("public.orders")).toBeChecked();
 
-    // Right inspector switches cleanly back to Mission Control showing Overview standby card and Workspace Changes (without dead empty 0-count sections)
-    fireEvent.click(screen.getByRole("tab", { name: "Mission" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
     expect(screen.getByText("Overview")).toBeTruthy();
     expect(screen.getByText("No Active Mission")).toBeTruthy();
     expect(screen.getByText("Workspace Changes")).toBeTruthy();
@@ -599,9 +607,10 @@ describe("AgentsWorkspace Agent Roster", () => {
     };
     renderWorkspace({ codeReview: mockCodeReview });
 
-    const inspector = within(screen.getByRole("complementary", { name: "Shared Context Dock" }));
-    expect(inspector.getByRole("tab", { name: "Mission" })).toBeVisible();
-    expect(inspector.queryByRole("button", { name: /Collaboration Mode|Task delegation/ })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
+    const task = within(screen.getByRole("tabpanel", { name: "Task" }));
+    expect(task.queryByRole("button", { name: /Collaboration Mode|Task delegation/ })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     const autonomyTrigger = await screen.findByRole("button", { name: "Plan · Delegate" });
     expect(autonomyTrigger.parentElement?.parentElement).toContainElement(screen.getByRole("button", { name: "Send" }));
     expect(screen.queryByText("Codex · Delegate as needed")).toBeNull();
@@ -736,6 +745,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
     expect(screen.getByRole("switch", { name: "Attach structure to message" })).toBeDisabled();
     expect(screen.queryByLabelText("public.orders")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.change(dbBlockedInput, { target: { value: "Explain build script" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => {
@@ -751,6 +761,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     const input = await screen.findByPlaceholderText(/Message Codex/);
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));
     fireEvent.click(screen.getByLabelText("public.orders"));
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.change(input, { target: { value: "Inspect orders schema" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => {
@@ -801,7 +812,8 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(switchWorktree).not.toHaveBeenCalled();
     fireEvent.click(await within(row).findByRole("button", { name: "Open linked agent PR reviewer" }));
     expect(screen.getByRole("tab", { name: /PR reviewer/ })).toHaveAttribute("aria-selected", "true");
-    fireEvent.click(within(row).getByRole("button", { name: "View changes" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+    fireEvent.click(within(screen.getByRole("article", { name: "pr-293-review" })).getByRole("button", { name: "View changes" }));
     expect(onOpenWorktreeChanges).toHaveBeenCalledWith(warningPath, "branch");
   });
 
@@ -868,6 +880,13 @@ describe("AgentsWorkspace Agent Roster", () => {
       await waitFor(() => expect(screen.getByRole("button", { name: "Close interactive terminal" })).toBeEnabled());
       const toolbar = screen.getByRole("tab", { name: "Terminal" }).closest("header")!;
       expect(within(toolbar).getByRole("button", { name: "Close interactive terminal" })).toBeVisible();
+      fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+      expect(screen.getByRole("tabpanel", { name: "Context" })).toBeVisible();
+      expect(within(toolbar).queryByRole("button", { name: "Close interactive terminal" })).toBeNull();
+      expect(kill).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+      expect(within(toolbar).getByRole("button", { name: "Close interactive terminal" })).toBeVisible();
+      expect(spawn).toHaveBeenCalledTimes(1);
 
       fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
       expect(within(toolbar).getByRole("status")).toHaveTextContent("Interactive terminal open");
@@ -1107,7 +1126,6 @@ describe("AgentsWorkspace Agent Roster", () => {
             semantics={mockSemantics}
             ontologyDefinitions={[]}
             sidebarOpen={true}
-            contextDockOpen={true}
             promptRequest={promptRequest}
             onOpenModelSettings={vi.fn()}
           />
@@ -1244,7 +1262,6 @@ describe("AgentsWorkspace Agent Roster", () => {
             semantics={mockSemantics}
             ontologyDefinitions={[]}
             sidebarOpen={true}
-            contextDockOpen={true}
             promptRequest={promptRequest}
             onConsumePromptRequest={onConsumePromptRequest}
             onOpenModelSettings={vi.fn()}

@@ -361,22 +361,8 @@ export function App() {
   const terminalDetailsId = useId();
   const [agentsSidebarExpanded, setAgentsSidebarExpanded] = useState(true);
   const agentsSidebarId = useId();
-  const [agentsContextDockExpanded, setAgentsContextDockExpanded] = useState(() => {
-    try { return localStorage.getItem("nodalstudio:agents:inspector-visible") !== "false"; } catch { return true; }
-  });
-  useEffect(() => {
-    try { localStorage.setItem("nodalstudio:agents:inspector-visible", String(agentsContextDockExpanded)); }
-    catch { /* Keep the current layout when storage is unavailable. */ }
-  }, [agentsContextDockExpanded]);
-  const [agentsContextCompact, setAgentsContextCompact] = useState(false);
-  const [agentsContextOverlayOpen, setAgentsContextOverlayOpen] = useState(false);
-  const agentsInspectorOpen = agentsContextCompact ? agentsContextOverlayOpen : agentsContextDockExpanded;
-  const updateAgentsInspectorOpen = agentsContextCompact ? setAgentsContextOverlayOpen : setAgentsContextDockExpanded;
-  const updateAgentsInspectorLayout = useCallback((compact: boolean) => {
-    setAgentsContextCompact(compact);
-    if (!compact) setAgentsContextOverlayOpen(false);
-  }, []);
-  const agentsContextDockId = useId();
+  const [agentsWorkflowDrawerOpen, setAgentsWorkflowDrawerOpen] = useState(false);
+  const agentsWorkflowDrawerId = useId();
   const [databaseIdentifiersPanel, setDatabaseIdentifiersPanel] = useState<PanelPreference>({ expanded: false, width: 320 });
   const databaseIdentifiersId = useId();
   const [codeMounted, setCodeMounted] = useState(false);
@@ -1945,20 +1931,20 @@ export function App() {
       : mode === "terminal"
         ? terminalDetailsId
         : mode === "agents"
-          ? agentsContextDockId
+          ? agentsWorkflowDrawerId
           : mode === "database" ? databaseIdentifiersId : undefined;
-    if (mode !== "agents" && panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
+    if (panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
     if (mode === "code") {
       setCodeOutlineExpanded((expanded) => !expanded);
     } else if (mode === "terminal") {
       setTerminalDetailsExpanded((expanded) => !expanded);
     } else if (mode === "agents") {
-      updateAgentsInspectorOpen((expanded) => !expanded);
+      setAgentsWorkflowDrawerOpen((expanded) => !expanded);
     } else if (mode === "database") {
       setDatabaseIdentifiersPanel((panel) => ({ ...panel, expanded: !panel.expanded }));
     } else if (preflightOpen) setPreflightDetailsExpanded(value => !value);
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
-  }, [agentsContextDockId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, setRightPanel, updateAgentsInspectorOpen]);
+  }, [agentsWorkflowDrawerId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, setRightPanel]);
   const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
   const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
@@ -2040,7 +2026,7 @@ export function App() {
     : terminalVisible
       ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
       : mode === "agents"
-        ? { id: agentsContextDockId, expanded: agentsInspectorOpen, label: t("agentsWorkspace.toggleContextDock") }
+        ? { id: agentsWorkflowDrawerId, expanded: agentsWorkflowDrawerOpen, label: t("agentsWorkspace.workflowDrawer") }
         : mode === "database"
           ? {
             id: databaseIdentifiersId,
@@ -2082,7 +2068,6 @@ export function App() {
     if (!managedRepoKey) return;
     worktreeInspectNonce.current += 1;
     setWorktreeInspectRequest({ repoKey: managedRepoKey, path, nonce: worktreeInspectNonce.current });
-    updateAgentsInspectorOpen(true);
     switchWorkspace("agents");
   }
   function openManagedWorktreeChanges(path: string, view: "local" | "branch") {
@@ -3401,7 +3386,6 @@ export function App() {
                 onConsumeCreatedDatabase={(nonce) => setCreatedAgentDatabase((current) => current?.nonce === nonce ? null : current)}
                 openConversationRequest={openAgentConversation}
                 onConsumeOpenConversation={(nonce) => setOpenAgentConversation((current) => current?.nonce === nonce ? null : current)}
-                onRestoreInspectorFocus={() => rightSidebarToggle.current?.focus()}
                 snapshot={snapshot}
                 isLatestSnapshot={Boolean(snapshot && recentSnapshots.data?.[0] === snapshot.id)}
                 historyPreview={historyPreview}
@@ -3410,15 +3394,13 @@ export function App() {
                 sidebarId={agentsSidebarId}
                 sidebarOpen={agentsSidebarExpanded}
                 setSidebarOpen={setAgentsSidebarExpanded}
-                contextDockId={agentsContextDockId}
-                contextDockOpen={agentsInspectorOpen}
+                workflowDrawerId={agentsWorkflowDrawerId}
+                workflowDrawerOpen={agentsWorkflowDrawerOpen}
                 managedWorktrees={projectManagedWorktrees}
                 worktreeInspectRequest={worktreeInspectRequest}
                 onConsumeWorktreeInspect={(nonce) => setWorktreeInspectRequest((request) => request?.nonce === nonce ? null : request)}
                 onOpenWorktreeChanges={platform.codeReview?.switchWorktree ? openManagedWorktreeChanges : undefined}
                 onOpenModelComparison={runtime.data?.kind === "desktop" ? handleComparison : undefined}
-                setContextDockOpen={updateAgentsInspectorOpen}
-                onContextDockCompactChange={updateAgentsInspectorLayout}
                 onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                 onOpenSqlInQuery={runtime.data?.kind === "desktop" ? openAgentSqlInQuery : undefined}

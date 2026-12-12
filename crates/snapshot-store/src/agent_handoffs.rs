@@ -142,7 +142,7 @@ impl LocalSnapshotStore {
         repository_id: &str,
         session_id: &str,
     ) -> Result<Option<LocalAgentHandoff>, SnapshotStoreError> {
-        Ok(sqlx::query_as("SELECT * FROM local_agent_handoffs WHERE repository_id=? AND (source_session_id=? OR target_session_id=?) ORDER BY (target_session_id=?) DESC, created_at DESC, id DESC LIMIT 1")
+        Ok(sqlx::query_as("SELECT * FROM local_agent_handoffs WHERE repository_id=? AND (source_session_id=? OR target_session_id=?) ORDER BY (target_session_id IS ?) DESC, created_at DESC, id DESC LIMIT 1")
             .bind(repository_id).bind(session_id).bind(session_id).bind(session_id).fetch_optional(&self.pool).await?)
     }
 
@@ -410,6 +410,27 @@ mod tests {
                 .unwrap()
                 .state,
             "acknowledged"
+        );
+        let mut new_draft = pack("new-draft", "[]");
+        new_draft.created_at = reopened.created_at + 1;
+        store.insert_agent_handoff(&new_draft).await.unwrap();
+        assert_eq!(
+            store
+                .session_agent_handoff("repo", "source")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            new_draft.id
+        );
+        assert_eq!(
+            store
+                .session_agent_handoff("repo", "target")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            reopened.id
         );
         store.pool.close().await;
         std::fs::remove_dir_all(directory).unwrap();

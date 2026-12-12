@@ -71,16 +71,66 @@ it("creates a task from the board and starts planning only when requested", asyn
     <ProjectPipelineBoard projectPath="/workspace" repoKey="task-form-example" tasks={[]} onOpenTask={open} onStartTask={start} />
   </QueryClientProvider>);
   fireEvent.click(screen.getByRole("button", { name: "New Task" }));
-  fireEvent.change(screen.getByLabelText("Task name"), { target: { value: "CSV export" } });
+  const sheet = screen.getByRole("dialog", { name: "New Task" });
+  expect(within(sheet).getByLabelText("Task name")).toHaveFocus();
+  fireEvent.change(screen.getByLabelText("Task name"), { target: { value: " CSV export " } });
   fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Export the selected rows" } });
   fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Include the column headers" } });
-  fireEvent.click(screen.getByRole("button", { name: "Create and start" }));
+  fireEvent.click(within(sheet).getByRole("button", { name: "Create and Plan" }));
   await waitFor(() => expect(open).toHaveBeenCalledWith(expect.objectContaining({
     title: "CSV export", goal: "Export the selected rows", acceptanceCriteria: "Include the column headers",
     stage: "plan", deviceWorktreePath: null,
   })));
   expect(await listAgentTasks("task-form-example")).toHaveLength(1);
   expect(start).toHaveBeenCalledWith(expect.objectContaining({ title: "CSV export" }));
+  expect(screen.queryByRole("dialog", { name: "New Task" })).not.toBeInTheDocument();
+});
+
+it("keeps the task sheet open for invalid fields and saves a draft without starting planning", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
+  const open = vi.fn();
+  const start = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-sheet-draft" tasks={[]} onOpenTask={open} onStartTask={start} />
+  </QueryClientProvider>);
+  const trigger = screen.getByRole("button", { name: "New Task" });
+  trigger.focus();
+  fireEvent.click(trigger);
+  const sheet = screen.getByRole("dialog", { name: "New Task" });
+  const title = within(sheet).getByLabelText("Task name");
+  fireEvent.change(title, { target: { value: " " } });
+  fireEvent.click(within(sheet).getByRole("button", { name: "Save as draft" }));
+  expect(title).toHaveFocus();
+  expect(title).toHaveAttribute("aria-invalid", "true");
+  expect(title).toHaveAccessibleDescription("Enter a task name.");
+  expect(open).not.toHaveBeenCalled();
+  expect(await listAgentTasks("task-sheet-draft")).toHaveLength(0);
+
+  fireEvent.input(title, { target: { value: "CSV export" } });
+  expect(title).not.toHaveAttribute("aria-invalid");
+  fireEvent.input(within(sheet).getByLabelText("Goal"), { target: { value: "Export filtered rows" } });
+  fireEvent.input(within(sheet).getByLabelText("Acceptance criteria"), { target: { value: "Includes headers" } });
+  fireEvent.click(within(sheet).getByRole("button", { name: "Save as draft" }));
+  await waitFor(() => expect(open).toHaveBeenCalledOnce());
+  expect(start).not.toHaveBeenCalled();
+  expect(trigger).toHaveFocus();
+  expect(await listAgentTasks("task-sheet-draft")).toHaveLength(1);
+});
+
+it("leaves Escape to an active IME and returns focus on dismissal", () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-sheet-ime" tasks={[]} onOpenTask={vi.fn()} />
+  </QueryClientProvider>);
+  const trigger = screen.getByRole("button", { name: "New Task" });
+  trigger.focus();
+  fireEvent.click(trigger);
+  const title = screen.getByLabelText("Task name");
+  fireEvent.keyDown(title, { key: "Escape", isComposing: true });
+  expect(screen.getByRole("dialog", { name: "New Task" })).toBeVisible();
+  fireEvent.keyDown(title, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: "New Task" })).not.toBeInTheDocument();
+  expect(trigger).toHaveFocus();
 });
 
 it("moves a task through implementation, local tests and delivery based on actual step states", async () => {
@@ -94,32 +144,65 @@ it("moves a task through implementation, local tests and delivery based on actua
   // Local tests take a write lock for build output, but belong to the checks lane.
   const test: PipelineRun = { ...run, id: "test", stepId: "test", engine: "local_test", writes: true, state: "queued" };
   const working = { ...submission(run), runs: [prior, implementation, test] };
-  vi.mocked(getAgentPipeline).mockResolvedValue(working);
+  vi.mocked(getAgentPipeline).mockResolvedValue({ ...working, plans: [], runs: [] });
   const open = vi.fn();
   const client = new QueryClient();
   render(<QueryClientProvider client={client}>
-    <ProjectPipelineBoard projectPath="/workspace" repoKey="repo" tasks={[task]} onOpenTask={open} planningTasks={["repo:task"]} />
+    <ProjectPipelineBoard projectPath="/workspace" repoKey="repo" tasks={[task]} onOpenTask={open} />
   </QueryClientProvider>);
-  expect((await screen.findByRole("button", { name: /CSV export.*Implementing/ }))
-    .closest("[data-stage]")).toHaveAttribute("data-stage", "build");
-  const checkStarted: ProjectPipeline = {
-    ...working,
-    runs: [prior, { ...implementation, state: "completed" }, { ...test, state: "running" }],
-    events: [...working.events, { sequence: 43, atMs: 2000, planId: "plan", planVersion: 1, runId: "test", kind: "started" }],
-  };
-  act(() => { client.setQueryData(["agent-pipeline", "/workspace", "repo"], checkStarted); });
-  expect((await screen.findByRole("button", { name: /CSV export.*Checking/ }))
-    .closest("[data-stage]")).toHaveAttribute("data-stage", "check");
-  expect(within(screen.getByRole("log")).getByText("Checking · Local tests")).toBeVisible();
-  act(() => {
-    client.setQueryData(["agent-pipeline", "/workspace", "repo"], {
-      ...checkStarted, runs: [prior, { ...implementation, state: "completed" }, { ...test, state: "completed" }],
-    });
+  const initial = await screen.findByRole("button", { name: /CSV export.*Ready to plan/ });
+  expect(initial.closest("[data-stage]")).toHaveAttribute("data-stage", "plan");
+  initial.focus();
+
+  const laneBounds = vi.spyOn(HTMLOListElement.prototype, "getClientRects")
+    .mockReturnValue([new DOMRect(0, 0, 840, 200)] as unknown as DOMRectList);
+  const cardBounds = vi.spyOn(HTMLButtonElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLButtonElement) {
+    const stage = this.closest("[data-stage]")?.getAttribute("data-stage");
+    return new DOMRect(Math.max(0, ["plan", "build", "check", "deliver"].indexOf(stage ?? "")) * 210, 60, 200, 80);
   });
-  const card = await screen.findByRole("button", { name: /CSV export.*Steps finished.*2 \/ 2 steps complete/ });
-  expect(card.closest("[data-stage]")).toHaveAttribute("data-stage", "deliver");
-  fireEvent.click(card);
-  expect(open).toHaveBeenCalledWith(task);
+  const animate = vi.fn<(frames: Keyframe[], options: KeyframeAnimationOptions) => Animation>()
+    .mockImplementation(() => new EventTarget() as Animation);
+  const originalAnimate = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "animate");
+  Object.defineProperty(HTMLButtonElement.prototype, "animate", { configurable: true, value: animate });
+  const root = document.documentElement;
+  try {
+    act(() => { client.setQueryData(["agent-pipeline", "/workspace", "repo"], working); });
+    expect(await screen.findByRole("button", { name: /CSV export.*Implementing/ })).toHaveFocus();
+    const checkStarted: ProjectPipeline = {
+      ...working,
+      runs: [prior, { ...implementation, state: "completed" }, { ...test, state: "running" }],
+      events: [...working.events, { sequence: 43, atMs: 2000, planId: "plan", planVersion: 1, runId: "test", kind: "started" }],
+    };
+    act(() => { client.setQueryData(["agent-pipeline", "/workspace", "repo"], checkStarted); });
+    expect((await screen.findByRole("button", { name: /CSV export.*Checking/ })).closest("[data-stage]"))
+      .toHaveAttribute("data-stage", "check");
+    expect(within(screen.getByRole("log")).getByText("Checking · Local tests")).toBeVisible();
+    act(() => {
+      client.setQueryData(["agent-pipeline", "/workspace", "repo"], {
+        ...checkStarted, runs: [prior, { ...implementation, state: "completed" }, { ...test, state: "completed" }],
+      });
+    });
+    const delivered = await screen.findByRole("button", { name: /CSV export.*Steps finished.*2 \/ 2 steps complete/ });
+    expect(delivered.closest("[data-stage]")).toHaveAttribute("data-stage", "deliver");
+    expect(animate.mock.calls.map(([frames]) => frames[0]?.transform)).toEqual(Array(3).fill("translate3d(-210px, 0px, 0)"));
+    fireEvent.click(delivered);
+    expect(open).toHaveBeenCalledWith(task);
+
+    act(() => { client.setQueryData(["agent-pipeline", "/workspace", "repo"], working); });
+    expect(await screen.findByRole("button", { name: /CSV export.*Implementing/ })).toHaveFocus();
+    expect(animate.mock.lastCall?.[0][0]?.transform).toBe("translate3d(420px, 0px, 0)");
+
+    root.dataset.reduceMotion = "true";
+    act(() => { client.setQueryData(["agent-pipeline", "/workspace", "repo"], checkStarted); });
+    expect(await screen.findByRole("button", { name: /CSV export.*Checking/ })).toHaveFocus();
+    expect(animate).toHaveBeenCalledTimes(4);
+  } finally {
+    delete root.dataset.reduceMotion;
+    if (originalAnimate) Object.defineProperty(HTMLButtonElement.prototype, "animate", originalAnimate);
+    else Reflect.deleteProperty(HTMLButtonElement.prototype, "animate");
+    laneBounds.mockRestore();
+    cardBounds.mockRestore();
+  }
 });
 
 it("keeps step approval bound to its decision and refreshes with the event cursor", async () => {

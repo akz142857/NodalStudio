@@ -1,21 +1,16 @@
 import { useId, useState, type ReactNode } from "react";
-import { useMutation } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
 import { ActionIcon } from "../ActionIcon";
-import { generateAgentRecordId, saveAgentTask } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import type { PendingHumanDecision } from "./agent-orchestration";
+import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { PipelineActivity } from "./PipelineActivity";
+import { PipelineLanes } from "./PipelineLanes";
 import { currentPipelineTasks } from "./pipeline-presence";
 import { pipelineProgress, pipelineStages } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
-
-function readTaskField(form: FormData, name: string) {
-  const value = form.get(name);
-  return typeof value === "string" ? value.trim() : "";
-}
 
 export function ProjectPipelineBoard({
   projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, children,
@@ -37,28 +32,6 @@ export function ProjectPipelineBoard({
   const [creating, setCreating] = useState(false);
   const [expandedStages, setExpandedStages] = useState<readonly string[]>([]);
   const [search, setSearch] = useState("");
-  const create = useMutation({
-    mutationFn: async (form: FormData) => {
-      const title = readTaskField(form, "title");
-      const goal = readTaskField(form, "goal");
-      const acceptanceCriteria = readTaskField(form, "criteria");
-      if (!title || !goal || !acceptanceCriteria) throw new Error(t("agentPipeline.board.formRequired"));
-      const timestamp = new Date().toISOString();
-      const task: AgentTaskRecord = {
-        id: generateAgentRecordId("task"), repoKey, title, goal, acceptanceCriteria,
-        stage: "plan", revision: 1, deviceWorktreePath: null, baseCommit: null, targetCommit: null,
-        isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [],
-        createdAt: timestamp, updatedAt: timestamp,
-      };
-      await saveAgentTask(task);
-      return { task, start: form.get("action") === "start" };
-    },
-    onSuccess: ({ task, start }) => {
-      onOpenTask(task);
-      if (start) onStartTask?.(task);
-    },
-    networkMode: "always",
-  });
 
   const submissions = currentPipelineTasks(pipeline.data);
   const plans = pipeline.data?.plans ?? [];
@@ -91,6 +64,12 @@ export function ProjectPipelineBoard({
   const tasksByPlan = new Map(plans.map(plan => [`${plan.planId}:${plan.planVersion}`, tasksById.get(plan.taskId)]));
   const searchTerm = search.trim().toLocaleLowerCase();
   const visibleCards = cards.filter(({ task }) => task.title.toLocaleLowerCase().includes(searchTerm));
+  const lanes = pipelineStages.map(stage => {
+    const inStage = visibleCards.filter(card => card.progress.stage === stage);
+    const expanded = expandedStages.includes(stage);
+    return { stage, count: inStage.length, expanded, shown: expanded ? inStage : inStage.slice(0, 4) };
+  });
+  const visibleStages = new Map(lanes.flatMap(lane => lane.shown.map(({ task }) => [task.id, lane.stage] as const)));
 
   return <section className="agents-pipeline-page" aria-labelledby={heading}>
     <div className="agents-pipeline-content">
@@ -99,40 +78,17 @@ export function ProjectPipelineBoard({
           <h2 id={heading}>{t("agentPipeline.board.title")}</h2>
           <p>{t("agentPipeline.board.intro")}</p>
         </div>
-        {!creating && <Button variant="primary" onClick={() => setCreating(true)}>
+        <Button variant="primary" onClick={() => setCreating(true)}>
           <ActionIcon name="add" /> {t("agentsWorkspace.newTask")}
-        </Button>}
+        </Button>
       </header>
-      {creating && <form className="agents-pipeline-form agents-task-form" onSubmit={event => {
-        event.preventDefault();
-        const submitter = event.nativeEvent instanceof SubmitEvent ? event.nativeEvent.submitter : null;
-        create.mutate(new FormData(event.currentTarget, submitter));
-      }}>
-        <label className="agents-task-field">
-          {t("agentPipeline.board.taskTitle")}
-          <input name="title" required autoFocus placeholder={t("agentPipeline.board.exampleTitle")} />
-        </label>
-        <label className="agents-task-field">
-          {t("taskEvidence.goal")}
-          <textarea name="goal" required rows={2} placeholder={t("agentPipeline.board.exampleGoal")} />
-        </label>
-        <label className="agents-task-field">
-          {t("taskEvidence.criteria")}
-          <textarea name="criteria" required rows={2} placeholder={t("agentPipeline.board.exampleCriteria")} />
-        </label>
-        {create.isError && <p className="agents-task-error" role="alert">{String(create.error)}</p>}
-        <div className="agents-task-actions">
-          {onStartTask && <Button type="submit" name="action" value="start" variant="primary" busy={create.isPending}>
-            {t("agentPipeline.board.createAndStart")}
-          </Button>}
-          <Button type="submit" variant={onStartTask ? "secondary" : "primary"} busy={create.isPending}>
-            {t(onStartTask ? "agentPipeline.board.saveDraft" : "agentPipeline.board.createTask")}
-          </Button>
-          <Button variant="ghost" disabled={create.isPending} onClick={() => { create.reset(); setCreating(false); }}>
-            {t("codeReview.cancel")}
-          </Button>
-        </div>
-      </form>}
+      {creating && <NewPipelineTaskSheet repoKey={repoKey} canPlan={Boolean(onStartTask)}
+        onDismiss={() => setCreating(false)}
+        onCreate={(task, start) => {
+          setCreating(false);
+          onOpenTask(task);
+          if (start) onStartTask?.(task);
+        }} />}
       {pipeline.isError && <p role="alert" className="agents-task-error">
         {t("agentPipeline.loadFailed")} <Button size="small" onClick={() => void pipeline.refetch()}>
           {t("agentPipeline.board.tryAgain")}
@@ -158,16 +114,15 @@ export function ProjectPipelineBoard({
         {searchTerm && visibleCards.length === 0 && <p className="agents-task-meta" role="status">
           {t("agentPipeline.board.noMatches")}
         </p>}
-        <ol className="agents-pipeline-lanes">
-          {pipelineStages.map(stage => {
-            const inStage = visibleCards.filter(card => card.progress.stage === stage);
-            const expanded = expandedStages.includes(stage);
-            return <li key={stage} data-stage={stage}>
-              <h3>{t(`agentPipeline.progress.stage.${stage}`)} <span>{formatNumber(inStage.length)}</span></h3>
-              {inStage.length === 0 && <p className="agents-task-meta">{t("agentPipeline.board.emptyStage")}</p>}
+        <PipelineLanes repoKey={repoKey} stages={visibleStages}>
+          {lanes.map(({ stage, count, expanded, shown }) => (
+            <li key={stage} data-stage={stage}>
+              <h3>{t(`agentPipeline.progress.stage.${stage}`)} <span>{formatNumber(count)}</span></h3>
+              {count === 0 && <p className="agents-task-meta">{t("agentPipeline.board.emptyStage")}</p>}
               <ul className="agents-pipeline-cards">
-                {(expanded ? inStage : inStage.slice(0, 4)).map(({ task, progress, engines, stepsDone, stepCount, active }) => <li key={task.id}>
-                  <button type="button" className="agents-pipeline-card" data-running={active || undefined} onClick={() => onOpenTask(task)}>
+                {shown.map(({ task, progress, engines, stepsDone, stepCount, active }) => <li key={task.id}>
+                  <button type="button" className="agents-pipeline-card" data-pipeline-task={task.id}
+                    data-running={active || undefined} onClick={() => onOpenTask(task)}>
                     <strong>{task.title}</strong>
                     <span className="agents-pipeline-state" data-tone={progress.tone}>
                       {t(`agentPipeline.progress.${progress.status}`)}
@@ -177,13 +132,13 @@ export function ProjectPipelineBoard({
                   </button>
                 </li>)}
               </ul>
-              {inStage.length > 4 && <Button size="small" variant="ghost" aria-expanded={expanded}
+              {count > 4 && <Button size="small" variant="ghost" aria-expanded={expanded}
                 onClick={() => setExpandedStages(current => expanded ? current.filter(item => item !== stage) : [...current, stage])}>
-                {expanded ? t("agentPipeline.board.showLess") : t("agentPipeline.board.showMore", { count: inStage.length - 4 })}
+                {expanded ? t("agentPipeline.board.showLess") : t("agentPipeline.board.showMore", { count: count - 4 })}
               </Button>}
-            </li>;
-          })}
-        </ol>
+            </li>
+          ))}
+        </PipelineLanes>
       </>}
       {children}
     </div>

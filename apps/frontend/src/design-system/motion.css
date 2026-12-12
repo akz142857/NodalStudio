@@ -143,7 +143,7 @@
 /* ── 2. Right Inspectors, Outlines & Details Drawers ────────────────────── */
 .workspace > .inspector:not([hidden]),
 .code-outline,
-.agents-workspace-right,
+.agents-workflow-drawer,
 .terminal-session-details {
   animation: ds-panel-slide-left var(--ds-motion-ui) var(--ds-ease-apple);
 }
@@ -262,7 +262,7 @@
   .code-review-dock,
   .code-task-detail,
   .agents-workspace-sidebar,
-  .agents-workspace-right,
+  .agents-workflow-drawer,
   .ops-ssh-sidebar,
   .terminal-session-details,
   .active-task-bar,

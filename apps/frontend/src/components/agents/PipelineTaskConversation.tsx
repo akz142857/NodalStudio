@@ -14,7 +14,7 @@ import { AgentTurnRenderer, type AgentMessageBlock } from "./renderer";
 import { useAgentTurns, type AgentTurnsStore } from "./state/agent-turns-store";
 
 export function PipelineTaskConversation({
-  repoKey, activity, roleLabel, savedRun, pipelineRun, active, choices, decisions,
+  repoKey, activity, roleLabel, savedRun, pipelineRun, active, visible, choices, decisions,
   turnsStore, onSelect, onOpenTask, onCopy, onOpenFilePath,
 }: {
   repoKey: string;
@@ -23,6 +23,7 @@ export function PipelineTaskConversation({
   savedRun?: AgentRunRecord;
   pipelineRun?: PipelineRun;
   active: boolean;
+  visible: boolean;
   choices: readonly PipelineRoleActivity[];
   decisions?: ReactNode;
   turnsStore: AgentTurnsStore;
@@ -69,8 +70,8 @@ export function PipelineTaskConversation({
   const following = useRef(true);
   const [showLatest, setShowLatest] = useState(false);
   useLayoutEffect(() => {
-    if (following.current && stream.current) stream.current.scrollTop = stream.current.scrollHeight;
-  }, [reply, tools.length, toolActivities, progress.length, status]);
+    if (visible && following.current && stream.current) stream.current.scrollTop = stream.current.scrollHeight;
+  }, [reply, tools.length, toolActivities, progress.length, status, visible]);
 
   const task = activity.task;
   const checkoutName = activity.worktreePath?.split(/[/\\]/).filter(Boolean).at(-1);
@@ -100,12 +101,6 @@ export function PipelineTaskConversation({
         {t("agentsWorkspace.worktreeToolbarContext", { name: checkoutName })}
       </small>}
       <div className="agents-task-conversation-links">
-        <details className="agents-task-conversation-details">
-          <summary>{t("agentPipeline.drawer.taskContext")}</summary>
-          {activity.step?.goal && activity.step.goal !== task.goal && <p>{task.goal}</p>}
-          <p><strong>{t("taskEvidence.criteria")}</strong> {task.acceptanceCriteria}</p>
-          {activity.worktreePath && <code>{activity.worktreePath}</code>}
-        </details>
         <Button size="small" variant="ghost" onClick={onOpenTask}>
           {t("agentPipeline.openTask")} <ActionIcon name="chevronRight" />
         </Button>
