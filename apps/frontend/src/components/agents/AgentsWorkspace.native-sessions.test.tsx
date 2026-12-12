@@ -300,6 +300,21 @@ describe("project-native Codex conversations", () => {
     expect(canvas()).not.toBeVisible();
   });
 
+  it("keeps read-only PR tasks out of writable project planning", async () => {
+    await saveAgentTask({
+      id: "review-only", repoKey: "repo", title: "Audit PR", goal: "Review changes",
+      acceptanceCriteria: "", stage: "review", interactionMode: "review", revision: 1,
+      deviceWorktreePath: tree, baseCommit: null, targetCommit: "b-base", isWorktreeSnapshot: false,
+      diffFingerprint: null, contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
+    });
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Audit PR/ }));
+    expect(await screen.findByRole("heading", { name: "Audit PR" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Ask Lead to plan" })).not.toBeInTheDocument();
+  });
+
   it("plans a task and accepts approval on the pipeline while keeping chat closed", async () => {
     discoverable = [];
     const task = {

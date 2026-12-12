@@ -19,6 +19,7 @@ import {
   createLeadAgent,
   createSpecialistAgent,
   listAgentRoles,
+  listAgentRuns,
   resetInMemoryAgentStoreForTests,
   saveAgentRole,
 } from "../code-view/agents/agent-storage";
@@ -902,6 +903,25 @@ describe("AgentsWorkspace Agent Roster", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it.each(["cancelled", "blocked"] as const)("persists a %s pipeline review without reporting success", async status => {
+    renderWorkspace();
+    await waitFor(() => expect(driverMocks.orchestratorListeners.length).toBeGreaterThan(0));
+    const event = {
+      contextId: "ctx", repoKey: "repo", worktreePath: "/tmp/task", leadSessionId: "lead",
+      background: true, requestId: "run", delegationId: "delegation", targetRoleId: "role",
+      targetTool: "codex", mode: "read_only", title: "Review",
+    } as const;
+    act(() => {
+      for (const listener of driverMocks.orchestratorListeners) {
+        listener({ ...event, kind: "delegation_started" });
+        listener({ ...event, kind: "delegation_completed", status });
+      }
+    });
+    await waitFor(async () => expect(await listAgentRuns("repo")).toContainEqual(expect.objectContaining({
+      id: "run", cliSandbox: "plan_readonly", status: status === "blocked" ? "failed" : "cancelled",
+    })));
   });
 
   it("binds delegation providerSessionId to the event worktreePath even after switching active worktrees, and marks expired decisions interrupted", async () => {

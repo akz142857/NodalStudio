@@ -21,6 +21,7 @@ export interface LocalAgentSession {
   roleId: string | null;
   taskId: string | null;
   compareRunId: string | null;
+  pipelineReadOnly?: boolean;
   updatedAt: number;
 }
 

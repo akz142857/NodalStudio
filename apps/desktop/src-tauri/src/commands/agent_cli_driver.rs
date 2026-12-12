@@ -2640,6 +2640,13 @@ pub(crate) async fn run_agent_cli_turn(
             } else {
                 None
             };
+            if verified_session
+                .as_ref()
+                .is_some_and(|session| session.pipeline_read_only)
+                && input.cli_sandbox.as_deref() != Some("plan_readonly")
+            {
+                return Err("The pipeline review conversation is read-only.".into());
+            }
             let mut effective_prompt = input.prompt;
             let mut includes_task_memory = false;
             let mut effective_sandbox = input.sandbox_mode;
@@ -3971,7 +3978,12 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--dangerously-skip-permissions")
         );
-        let settings = std::fs::read_to_string(launch._temp_files[0].path()).unwrap();
+        let settings_arg = launch
+            .args
+            .windows(2)
+            .find(|args| args[0] == "--settings")
+            .expect("handoff settings");
+        let settings = std::fs::read_to_string(&settings_arg[1]).unwrap();
         for prohibited in ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)"] {
             assert!(settings.contains(prohibited));
         }

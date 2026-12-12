@@ -296,17 +296,12 @@ mod tests {
             task_id: Some("task".into()),
             compare_run_id: None,
             updated_at: 2,
+            pipeline_read_only: false,
             state: LocalAgentSessionState::Active,
         }
     }
 
-    #[tokio::test]
-    async fn handoff_persists_once_and_preserves_uncertain_delivery_on_reopen() {
-        let directory =
-            std::env::temp_dir().join(format!("nodal-handoff-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&directory).unwrap();
-        let path = format!("sqlite://{}?mode=rwc", directory.join("test.db").display());
-        let store = LocalSnapshotStore::open(&path).await.unwrap();
+    async fn claim_after_unlaunched_attempt(store: &LocalSnapshotStore) {
         let record = pack("handoff", "[]");
         store.insert_agent_handoff(&record).await.unwrap();
         assert!(
@@ -357,6 +352,16 @@ mod tests {
             "draft"
         );
         assert!(store.claim_agent_handoff(&record, "target").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn handoff_persists_once_and_preserves_uncertain_delivery_on_reopen() {
+        let directory =
+            std::env::temp_dir().join(format!("nodal-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = format!("sqlite://{}?mode=rwc", directory.join("test.db").display());
+        let store = LocalSnapshotStore::open(&path).await.unwrap();
+        claim_after_unlaunched_attempt(&store).await;
         drop(store);
 
         let store = LocalSnapshotStore::open(&path).await.unwrap();

@@ -125,7 +125,7 @@ export interface ActiveDelegationEntry {
   mode: StepExecutionMode;
   title: string;
   goal: string;
-  status: "running" | "completed" | "failed" | "contract_violation";
+  status: "running" | "completed" | "failed" | "blocked" | "cancelled" | "contract_violation";
   crossEngine: boolean;
   contractViolation: boolean;
   violationReason: string | null;
@@ -417,9 +417,9 @@ export function reduceOrchestratorEvent(
         const idx = next.delegations.findIndex((d) => d.delegationId === event.delegationId);
         const resolvedStatus: ActiveDelegationEntry["status"] = event.contractViolation
           ? "contract_violation"
-          : event.status === "failed"
-            ? "failed"
-            : "completed";
+          : event.status === "blocked" || event.status === "cancelled" || event.status === "completed"
+            ? event.status
+            : "failed";
         if (idx >= 0) {
           const existing = next.delegations[idx];
           next.delegations[idx] = {
@@ -571,6 +571,8 @@ export function stepStateLabel(state: string, stale: boolean, t: Translate): str
       return t("agentsWorkspace.orchestrator.stateCompleted");
     case "failed":
       return t("agentsWorkspace.orchestrator.stateFailed");
+    case "cancelled":
+      return t("agentPipeline.state.cancelled");
     case "contract_violation":
       return t("agentsWorkspace.orchestrator.stateViolation");
     case "blocked":

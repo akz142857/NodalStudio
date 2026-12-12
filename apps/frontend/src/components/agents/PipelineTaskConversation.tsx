@@ -60,11 +60,11 @@ export function PipelineTaskConversation({
   const tools = localSnapshot?.toolsUsed ?? savedRun?.toolsUsed ?? [];
   const toolActivities = localSnapshot?.activities ?? savedRun?.toolActivities;
   const error = typeof result?.error === "string" ? result.error.replace(/^[a-z_]+::/, "") : savedRun?.errorMessage;
-  const finished = pipelineRun?.state === "completed" || savedRun?.status === "completed";
-  const failed = pipelineRun && ["failed", "blocked", "interrupted", "cancelled"].includes(pipelineRun.state)
-    || savedRun && ["failed", "cancelled"].includes(savedRun.status);
-  const status = finished ? t("agentPipeline.state.completed")
-    : failed ? t(pipelineRun ? `agentPipeline.state.${pipelineRun.state}` : "agentPipeline.state.failed")
+  const currentState = pipelineRun?.state ?? savedRun?.status;
+  const finished = currentState === "completed";
+  const failed = currentState === "failed" || currentState === "blocked"
+    || currentState === "interrupted" || currentState === "cancelled";
+  const status = finished || failed ? t(`agentPipeline.state.${currentState}`)
     : t(`agentPipeline.roster.${activity.phase}`);
   const stream = useRef<HTMLDivElement>(null);
   const following = useRef(true);

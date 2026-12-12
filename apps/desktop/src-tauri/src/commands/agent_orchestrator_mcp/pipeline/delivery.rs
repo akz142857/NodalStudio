@@ -62,6 +62,8 @@ struct HandoffStep {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PipelineHandoff {
+    #[serde(skip)]
+    task_revision: u64,
     plan_id: String,
     plan_version: i64,
     phase: Phase,
@@ -71,6 +73,19 @@ pub(crate) struct PipelineHandoff {
     criteria: Vec<String>,
     steps: Vec<HandoffStep>,
     local_test_required: bool,
+}
+
+impl PipelineHandoff {
+    pub(super) fn verifies_merge(
+        &self,
+        proof: &snapshot_store::pipeline_store::PipelineMerge,
+    ) -> bool {
+        i64::try_from(self.task_revision).ok() == Some(proof.task_revision)
+            && self.phase == Phase::ReadyForPr
+            && self.plan_id == proof.plan_id
+            && self.plan_version == proof.plan_version
+            && self.head_sha.as_ref() == Some(&proof.head_sha)
+    }
 }
 
 fn latest_runs<'a>(
@@ -156,7 +171,10 @@ fn assess_delivery(
     {
         return Phase::Waiting;
     }
-    if plan_workspace_changed(plan, checkout) || checkout.head_commit.is_none() {
+    if checkout.fingerprint == "unavailable"
+        || plan_workspace_changed(plan, checkout)
+        || checkout.head_commit.is_none()
+    {
         return Phase::Stale;
     }
     let mut review_current = false;
@@ -280,6 +298,7 @@ pub(crate) async fn get_agent_pipeline_handoff(
     let (branch, head_sha) =
         branch_head.map_or((None, None), |(branch, sha)| (Some(branch), Some(sha)));
     Ok(Some(PipelineHandoff {
+        task_revision: config.task_revision,
         plan_id: submission.plan_id,
         plan_version: submission.plan_version,
         phase,

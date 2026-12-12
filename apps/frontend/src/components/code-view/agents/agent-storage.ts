@@ -115,7 +115,7 @@ export async function saveAgentWorkspaceDefaults(
   notifyAgentRecordsChanged();
 }
 
-function notifyAgentRecordsChanged(): void {
+export function notifyAgentRecordsChanged(): void {
   try {
     window.dispatchEvent(new Event(AGENT_RECORDS_CHANGED_EVENT));
   } catch {

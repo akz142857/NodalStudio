@@ -462,6 +462,7 @@ impl LocalAgentSessionInput {
             task_id: self.task_id,
             compare_run_id: self.compare_run_id,
             updated_at: self.updated_at,
+            pipeline_read_only: false,
             state: LocalAgentSessionState::Active,
         };
         Ok(SessionUpdate {
@@ -936,6 +937,7 @@ pub(crate) async fn claim_legacy_agent_sessions(
                     task_id: None,
                     compare_run_id: None,
                     updated_at: 0,
+                    pipeline_read_only: false,
                     state: LocalAgentSessionState::Active,
                 };
                 candidates.push((key, row));
@@ -1022,6 +1024,7 @@ pub(crate) async fn migrate_local_agent_runs(
                 task_id: run.task_id,
                 compare_run_id: None,
                 updated_at: run.updated_at,
+                pipeline_read_only: false,
                 state: LocalAgentSessionState::Active,
             },
             run_id: Some(run.id),

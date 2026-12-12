@@ -141,6 +141,10 @@ export interface PipelineProjectLimits {
 }
 
 export type PipelineAction =
+  | { kind: "confirm_merge"; proof: {
+      taskId: string; taskRevision: number; planId: string; planVersion: number;
+      host: string; owner: string; repo: string; number: number; headSha: string;
+    } }
   | { kind: "pause"; planId: string; planVersion: number; paused: boolean }
   | { kind: "cancel"; runId: string }
   | { kind: "decide"; decisionId: string; approved: boolean }

@@ -1388,6 +1388,7 @@ export function AgentsWorkspace({
           roleLabel: ev.targetRoleLabel ?? roleId,
           mode: "native_agent",
           nativeTool: tool,
+          cliSandbox: ev.mode === "read_only" || ev.mode === "verify" ? "plan_readonly" : undefined,
           isOverride: false,
           connectionId: null,
           connectionName: NATIVE_TOOL_LABELS[tool],
@@ -1470,12 +1471,14 @@ export function AgentsWorkspace({
               .finally(() => runBindings.current.delete(existingRun.id));
           }
           const finalText = ev.artifact?.content || streamedText || null;
-          const isFailed = ev.status === "failed" || Boolean(ev.contractViolation);
+          const status = ev.status === "cancelled" ? "cancelled"
+            : ev.status === "completed" && !ev.contractViolation ? "completed" : "failed";
+          const isFailed = status === "failed";
           const completedAt = new Date().toISOString();
           const durationMs = Math.max(0, Date.parse(completedAt) - Date.parse(existingRun.startedAt));
           void saveAgentRun({
             ...existingRun,
-            status: isFailed ? "failed" : "completed",
+            status,
             responseText: finalText,
             thinkingText: streamedThinking,
             toolsUsed: streamedTools.length > 0 ? streamedTools : undefined,
@@ -1485,12 +1488,12 @@ export function AgentsWorkspace({
             changedFilesSummary: ev.dirtyFilesDelta ?? undefined,
             testEvidence: ev.artifact?.mode === "verify" && (!ev.background || ev.testExitCode !== undefined) ? {
               command: ev.artifact.title,
-              passed: !isFailed && (ev.background ? ev.testExitCode === 0 : ev.artifact.specialistVerdict === "PASS"),
+              passed: status === "completed" && (ev.background ? ev.testExitCode === 0 : ev.artifact.specialistVerdict === "PASS"),
               summary: ev.artifact.content,
             } : null,
             diffFingerprint: ev.afterFingerprint ?? existingRun.diffFingerprint ?? null,
-            errorCode: ev.contractViolation ? "provider_error" : isFailed ? "provider_error" : null,
-            errorMessage: ev.violationReason ?? null,
+            errorCode: isFailed ? "provider_error" : null,
+            errorMessage: ev.violationReason ?? (isFailed ? finalText : null),
             completedAt,
           });
         }
@@ -1847,10 +1850,12 @@ export function AgentsWorkspace({
   const terminalPreview = viewMode === "terminal" && (!mountedActiveTerminal || isLiveActiveSession);
   const showTranscript = viewMode === "chat" || terminalPreview;
 
+  const restrictedTerminal = historicalOnly || selectedLocalSession?.pipelineReadOnly || receivingHandoff?.readOnly
+    || Boolean(receivingHandoff && (receivingHandoff.state !== "acknowledged" || handoffNeedsReview));
   async function openInteractiveTerminal() {
     if (!terminal || !activeSessionWorktreePath || remoteAiBlocked || mountedActiveTerminal
       || findLiveTurnInMap(turnsStore.getState().byRequestId, repoKey, activeConversationId)
-      || historicalOnly || receivingHandoff?.readOnly || (receivingHandoff && (receivingHandoff.state !== "acknowledged" || handoffNeedsReview))) return;
+      || restrictedTerminal) return;
     if (selectedLocalSession?.taskId && (!selectedTask?.deviceWorktreePath ||
       worktreePathKey(selectedTask.deviceWorktreePath) !== worktreePathKey(selectedLocalSession.worktreePath ?? ""))) {
       showToast(t(selectedTask ? "taskEvidence.missingTree" : "taskEvidence.missingTask"), "error");
@@ -2173,7 +2178,7 @@ export function AgentsWorkspace({
       ? t("agentsWorkspace.progress.terminalDecision")
       : t("agentsWorkspace.progress.terminalObserving", { tool: NATIVE_TOOL_LABELS[activeTool] })
     : remoteAiBlocked ? (offlineMode ? t("settings.modelConnections.offlineWarning") : t("agentsWorkspace.remoteAiBlockedPolicy"))
-    : !terminal ? t("agentsWorkspace.terminalUnavailableHint")
+    : !terminal || restrictedTerminal ? t("agentsWorkspace.terminalUnavailableHint")
     : keptTerminals.length >= MAX_KEPT_TERMINALS ? t("agentsWorkspace.progress.terminalLimit")
     : t("agentsWorkspace.progress.terminalReady", { tool: NATIVE_TOOL_LABELS[activeTool] });
   const sourceStaticAllowed = loadDatabaseContext ? loadedDatabase?.staticAllowed === true : databaseRemoteAiAllowed;
@@ -3021,7 +3026,7 @@ export function AgentsWorkspace({
   }
 
   async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure) {
-    if (!leadSession || !activeProject || task.repoKey !== repoKey) {
+    if (task.interactionMode === "review" || !leadSession || !activeProject || task.repoKey !== repoKey) {
       throw new Error(t("agentsWorkspace.sessions.leadUnavailable"));
     }
     const leadTool = resolveEffectiveAgentRuntime(leadSession, workspaceDefaults, defaultNativeTool).tool;
@@ -3156,7 +3161,7 @@ export function AgentsWorkspace({
         onOpenConversation: locatePipelineConversation,
         onOpenDraftPr: task.externalRef?.kind === "issue" && !task.externalRef.linkedPrNumber && !offlineMode
           ? proof => openDraftPr(task, proof) : undefined,
-        onStart: task.stage !== "done" && !task.isWorktreeSnapshot && !pipelineStartBlockedReason
+        onStart: task.interactionMode !== "review" && task.stage !== "done" && !task.isWorktreeSnapshot && !pipelineStartBlockedReason
           ? (previousPlan, handoff, ci) => startPipelineTask(task, previousPlan, handoff, ci) : undefined,
       } : undefined} />;
   }
@@ -3461,7 +3466,7 @@ Task: `
       ?? (continuingReadOnlyReview && !turnTaskId
         ? pullRequestHead(previousRun?.externalRef) ?? pullRequestHead(activeRole.externalRef)
         : null);
-    let effectiveCliSandbox = params.forceReadOnlySandbox || continuedHandoff?.readOnly || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
+    let effectiveCliSandbox = params.forceReadOnlySandbox || conversation?.pipelineReadOnly || continuedHandoff?.readOnly || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
     const codexPilot = import.meta.env.DEV && useIndex && effectiveTurnTool === "codex"
@@ -5169,7 +5174,7 @@ Task: `
     && !selectedLocalSession.compareRunId && !handoffNeedsReview && !remoteAiBlocked && freshHandoffEngines.length
     && canManageConversation(selectedLocalSession.localSessionId));
   const handoffReadOnly = selectedTask?.interactionMode === "review" || selectedLocalSession?.source !== "nodal"
-    || receivingHandoff?.readOnly || sessionRuns.at(-1)?.cliSandbox === "plan_readonly";
+    || selectedLocalSession?.pipelineReadOnly || receivingHandoff?.readOnly || sessionRuns.at(-1)?.cliSandbox === "plan_readonly";
 
   function openSavedHandoff() {
     if (selectedLocalSession && savedHandoff.data) {
@@ -5699,7 +5704,7 @@ Task: `
                         </Button>
                       </div>
                     ) : (
-                      <Button size="small" disabled={!terminal || !activeSessionWorktreePath || remoteAiBlocked
+                      <Button size="small" disabled={!terminal || restrictedTerminal || !activeSessionWorktreePath || remoteAiBlocked
                         || keptTerminals.length >= MAX_KEPT_TERMINALS} onClick={() => void openInteractiveTerminal()}>
                         {t("agentsWorkspace.progress.openInteractive")}
                       </Button>

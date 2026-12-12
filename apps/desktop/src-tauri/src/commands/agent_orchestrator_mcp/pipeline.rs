@@ -59,11 +59,21 @@ struct TaskBinding {
     revision: u64,
     #[serde(default)]
     is_worktree_snapshot: bool,
+    interaction_mode: Option<String>,
     external_ref: Option<Value>,
     stage: Option<String>,
 }
 
 impl TaskBinding {
+    fn ensure_executable(&self) -> Result<(), String> {
+        if self.interaction_mode.as_deref() == Some("review") {
+            return Err(
+                "read_only_task::A read-only review task cannot run a project pipeline.".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn github_issue(&self) -> bool {
         self.stage.as_deref() != Some("done")
             && self.external_ref.as_ref().is_some_and(|reference| {
@@ -107,11 +117,12 @@ pub(crate) struct ProcessLaunch<'a> {
 }
 
 impl Execution {
-    pub(super) async fn owns_result(&self) -> bool {
+    pub(super) async fn begin_result(&self) -> Option<bool> {
         self.store
-            .renew_pipeline_run(&self.run_id, &self.lease, LEASE_MS)
+            .begin_pipeline_result(&self.run_id, &self.lease, LEASE_MS)
             .await
-            .is_ok_and(|state| state.is_some())
+            .ok()
+            .flatten()
     }
 }
 
@@ -239,7 +250,10 @@ impl ProcessLaunch<'_> {
             return Err("worktree_busy::A terminal session is using this worktree.".into());
         }
         let current = compute_workspace_fingerprint(&execution.submission.worktree_path).await;
-        if current.head_commit.is_none() || current.fingerprint != self.before.fingerprint {
+        if current.head_commit.is_none()
+            || current.fingerprint == "unavailable"
+            || current.fingerprint != self.before.fingerprint
+        {
             return Err("worktree_changed::The worktree changed during launch preparation.".into());
         }
         if execution.cancel.is_cancelled() {
@@ -325,6 +339,9 @@ async fn task_binding(
         || normalize_path(&task.device_worktree_path) != Path::new(&submission.worktree_path)
     {
         return Err("worktree_changed::The task is bound to a different checkout.".into());
+    }
+    if !include_resolved {
+        task.ensure_executable()?;
     }
     Ok(task)
 }
@@ -939,6 +956,9 @@ pub(crate) async fn get_agent_pipeline(
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum PipelineAction {
+    ConfirmMerge {
+        proof: snapshot_store::pipeline_store::PipelineMerge,
+    },
     Pause {
         plan_id: String,
         plan_version: i64,
@@ -978,6 +998,20 @@ pub(crate) async fn update_agent_pipeline(
     verify_project(&app, &project_path, &repo_key)?;
     let store = &app_state.store;
     let changed = match action {
+        PipelineAction::ConfirmMerge { proof } => {
+            let current = delivery::get_agent_pipeline_handoff(
+                app.clone(),
+                app_state.clone(),
+                project_path,
+                repo_key.clone(),
+                proof.task_id.clone(),
+            )
+            .await?;
+            if !current.is_some_and(|handoff| handoff.verifies_merge(&proof)) {
+                return Ok(false);
+            }
+            store.complete_pipeline_merge(&repo_key, &proof).await
+        }
         PipelineAction::Pause {
             plan_id,
             plan_version,
@@ -1119,9 +1153,9 @@ async fn verify_interrupted_run(
     }
     let config: ExecutionConfig = serde_json::from_str(&submission.execution_json)
         .map_err(|_| "The saved execution configuration is invalid.")?;
-    let task = task_binding(store, &submission, false).await?;
+    let task = task_binding(store, &submission, true).await?;
     let current = compute_workspace_fingerprint(&submission.worktree_path).await;
-    if current.head_commit.is_none() {
+    if current.head_commit.is_none() || current.fingerprint == "unavailable" {
         return Err("The worktree baseline is unavailable.".into());
     }
     let row = store
@@ -1135,7 +1169,9 @@ async fn verify_interrupted_run(
     let interrupted_write_changed = run.writes
         && run.started_at_ms.is_some()
         && checkout_changed_since_launch(run.start_json.as_deref(), &current);
-    let requires_reapproval = task.revision != config.task_revision
+    let requires_reapproval = task.ensure_executable().is_err()
+        || task.stage.as_deref() == Some("done")
+        || task.revision != config.task_revision
         || interrupted_write_changed
         || plan.as_ref().is_none_or(|plan| {
             i64::try_from(plan.version).ok() != Some(run.plan_version)
@@ -1226,6 +1262,17 @@ async fn recover_run(
 mod tests {
     use super::*;
 
+    #[test]
+    fn read_only_task_cannot_be_queued_or_launched() {
+        let mut task: TaskBinding = serde_json::from_value(json!({
+            "deviceWorktreePath": "/review", "revision": 1, "interactionMode": "review"
+        }))
+        .unwrap();
+        assert!(task.ensure_executable().is_err());
+        task.interaction_mode = Some("develop".into());
+        assert!(task.ensure_executable().is_ok());
+    }
+
     #[tokio::test]
     async fn a_queued_revision_refreshes_a_worker_with_an_older_cached_plan() {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
@@ -1247,8 +1294,13 @@ mod tests {
             "steps": [],
             "createdAt": "2026-12-11T00:00:00Z",
             "updatedAt": "2026-12-11T00:00:00Z"
-        })).unwrap();
-        state.plans.write().await.insert(plan.id.clone(), plan.clone());
+        }))
+        .unwrap();
+        state
+            .plans
+            .write()
+            .await
+            .insert(plan.id.clone(), plan.clone());
         plan.version = 2;
         plan.approved_version = Some(2);
         plan.updated_at = "2026-12-11T00:01:00Z".into();

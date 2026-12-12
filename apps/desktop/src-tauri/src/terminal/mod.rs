@@ -343,6 +343,12 @@ pub(crate) async fn terminal_spawn(
         } else {
             None
         };
+        if verified_session
+            .as_ref()
+            .is_some_and(|session| session.pipeline_read_only)
+        {
+            return Err("Use Chat for a read-only pipeline review.".into());
+        }
         if let Some(session) = &verified_session
             && app
                 .state::<crate::AppState>()

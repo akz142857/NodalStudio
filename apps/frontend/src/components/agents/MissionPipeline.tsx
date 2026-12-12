@@ -291,7 +291,8 @@ export function MissionPipeline({
         </Button>}
       {task?.externalRef?.linkedPrNumber &&
         <PipelinePullRequest task={task} offline={offline} packaging={packaging}
-          verifiedHead={evidence?.phase === "ready_for_pr" ? evidence.headSha : null}
+          verification={evidence?.phase === "ready_for_pr" && !handoff.isError && !planning && !start.isPending && !planApprovalPending
+            ? { projectPath, planId: evidence.planId, planVersion: evidence.planVersion, headSha: evidence.headSha } : null}
           onRework={submission && onStart && !start.isPending ? ci => start.mutate({ previousPlan: submission.planId, ci }) : undefined} />}
       <PipelineActivity events={history} runs={projectRuns} />
       {limits && <details className="agents-task-disclosure">

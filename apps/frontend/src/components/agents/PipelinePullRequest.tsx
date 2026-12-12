@@ -2,17 +2,17 @@ import { useEffect, useRef } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { normalizeGitHubCheckTone, useGitHubTaskStatusSync } from "../../lib/github-sync";
-import type { PipelineCiFailure, PipelinePackagingConfig } from "../../platform/agent-pipeline";
+import { updateAgentPipeline, type PipelineCiFailure, type PipelinePackagingConfig, type PipelineHandoff } from "../../platform/agent-pipeline";
 import { openPlatformExternalUrl } from "../../platform/open-external-url";
-import { listAgentTasks, saveAgentTask } from "../code-view/agents/agent-storage";
+import { notifyAgentRecordsChanged } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { PipelinePackaging } from "./PipelinePackaging";
 
 export function PipelinePullRequest({
-  task, verifiedHead, offline, onRework, packaging,
+  task, verification, offline, onRework, packaging,
 }: {
   task: AgentTaskRecord;
-  verifiedHead: string | null;
+  verification: (Pick<PipelineHandoff, "planId" | "planVersion" | "headSha"> & { projectPath: string }) | null;
   offline?: boolean;
   onRework?: (failure: PipelineCiFailure) => void;
   packaging?: PipelinePackagingConfig | null;
@@ -25,28 +25,26 @@ export function PipelinePullRequest({
     kind: "pr", number, enabled: Boolean(number), cacheOnly: offline, visible: true, pollChecks: true,
   });
   const remote = status.data;
-  const headMatches = Boolean(remote?.headSha && remote.headSha === verifiedHead);
+  const headMatches = Boolean(remote?.headSha && remote.headSha === verification?.headSha);
   const historical = !headMatches && Boolean(remote?.headSha && remote.headSha === reference?.pipelineVerifiedHeadSha);
-  const mergeMatches = headMatches || (!verifiedHead && historical);
   const finalizing = useRef<string | null>(null);
   useEffect(() => {
-    if (!reference || !number || !remote || offline || status.error || !mergeMatches
+    if (!reference || !number || !remote?.headSha || offline || status.error || !headMatches || !verification
       || !remote.mergeConfirmed || remote.state !== "merged"
       || remote.kind !== "pr" || remote.number !== number || task.stage === "done") return;
-    const key = `${reference.host}/${reference.owner}/${reference.repo}/${number}/${remote.headSha}`;
+    const { projectPath, planId, planVersion } = verification;
+    const proof = {
+      host: reference.host, owner: reference.owner, repo: reference.repo, number, headSha: remote.headSha,
+      taskId: task.id, taskRevision: task.revision, planId, planVersion,
+    };
+    const key = JSON.stringify(proof);
     if (finalizing.current === key) return;
     finalizing.current = key;
-    void listAgentTasks(task.repoKey).then(async tasks => {
-      const latest = tasks.find(item => item.id === task.id);
-      const linked = latest?.externalRef;
-      if (latest && latest.stage !== "done" && linked?.linkedPrNumber === number
-        && linked.host === reference.host && linked.owner === reference.owner && linked.repo === reference.repo) {
-        await saveAgentTask({ ...latest, stage: "done" });
-      }
-    }).catch(() => {
-      finalizing.current = null;
-    });
-  }, [reference, number, remote, offline, status.error, mergeMatches, task.id, task.repoKey, task.stage]);
+    void updateAgentPipeline(projectPath, task.repoKey, { kind: "confirm_merge", proof })
+      .then(changed => { if (changed) notifyAgentRecordsChanged(); })
+      .catch(() => { /* Retry on the next refresh. */ })
+      .finally(() => { if (finalizing.current === key) finalizing.current = null; });
+  }, [reference, number, remote, offline, status.error, headMatches, verification, task.id, task.revision, task.repoKey, task.stage]);
 
   if (!reference || !number) return null;
   const checksPending = Boolean(status.error || status.isRateLimitPaused || offline || remote?.checksError

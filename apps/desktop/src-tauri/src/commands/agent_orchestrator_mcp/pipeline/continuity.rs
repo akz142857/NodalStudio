@@ -90,14 +90,15 @@ pub(crate) async fn open_agent_pipeline_conversation(
         role_id: Some(role.to_owned()),
         task_id: Some(plan.task_id),
         compare_run_id: None,
+        pipeline_read_only: !run.writes,
         updated_at: run.updated_at_ms,
         state: LocalAgentSessionState::Active,
     };
     let mut sessions = store
         .save_local_agent_sessions(vec![SessionUpdate {
             session,
-            run_id: None,
-            run_scope_key: None,
+            run_id: Some(run.id),
+            run_scope_key: Some(repo_key),
             verified_native_age: false,
         }])
         .await

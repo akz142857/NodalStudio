@@ -4404,6 +4404,20 @@ async fn execute_prepared_step(
         compute_dirty_files_delta(&before_fp.dirty_files, &after_fp.dirty_files);
     let mutated_workspace = before_fp.fingerprint != after_fp.fingerprint;
 
+    // Decide cancellation once, before writing either the plan or the evidence.
+    #[cfg(not(feature = "mac-app-store"))]
+    let cancellation = match pipeline {
+        Some(execution) => execution.begin_result().await,
+        None => Some(false),
+    };
+    #[cfg(feature = "mac-app-store")]
+    let cancellation = Some(false);
+    let owns_result = cancellation.is_some();
+    let turn_result = match cancellation {
+        Some(false) => turn_result,
+        Some(true) => Err("cancelled::The pipeline step was cancelled.".to_owned()),
+        None => Err("claim_changed::The run claim is no longer active.".to_owned()),
+    };
     let (status_str, raw_content, provider_session_id, exit_code, err_msg) = match turn_result {
         Ok(res) => (
             "completed",
@@ -4496,14 +4510,6 @@ async fn execute_prepared_step(
         .insert(artifact_id.clone(), artifact.clone());
     persist_artifact(state, &ctx.config.repo_key, &artifact).await;
 
-    #[cfg(not(feature = "mac-app-store"))]
-    let owns_result = match pipeline {
-        Some(execution) => execution.owns_result().await,
-        None => true,
-    };
-    #[cfg(feature = "mac-app-store")]
-    let owns_result = true;
-
     // Evidence collected before a write does not verify what that write did, even if it left the same fingerprint.
     let updated_plan = if owns_result && let Some(ref pid) = plan_id {
         let mut plans = state.plans.write().await;
@@ -4562,7 +4568,7 @@ async fn execute_prepared_step(
     done_ev.goal = Some(goal);
     done_ev.status = Some(final_status.clone());
     done_ev.background = from_pipeline.then_some(true);
-    done_ev.test_exit_code = if local_test && owns_result {
+    done_ev.test_exit_code = if local_test && cancellation == Some(false) {
         exit_code
     } else {
         None
@@ -4618,7 +4624,7 @@ async fn execute_prepared_step(
         "providerFailure": native_evidence.provider_failure,
         "usage": native_evidence.usage,
         "toolOutcomes": native_evidence.tool_outcomes,
-        "localTest": (local_test && status_str == "completed").then(|| json!({
+        "localTest": (local_test && cancellation == Some(false) && status_str == "completed").then(|| json!({
             "exitCode": exit_code,
             "passed": exit_code == Some(0) && !contract_violation
         })),

@@ -92,7 +92,8 @@ async fn source_requires_read_only(
     {
         return Err("The source handoff has no confirmed conversation to continue.".into());
     }
-    Ok(incoming.is_some_and(|pack| pack.read_only)
+    Ok(source.pipeline_read_only
+        || incoming.is_some_and(|pack| pack.read_only)
         || source.source != "nodal"
         || runs
             .first()
@@ -138,6 +139,13 @@ async fn load_task(
         .map_err(|_| "The handoff task could not be read.".into())
 }
 
+#[cfg_attr(
+    feature = "mac-app-store",
+    expect(
+        clippy::unused_async,
+        reason = "The App Store build rejects native handoffs immediately"
+    )
+)]
 async fn fingerprint(path: &str) -> Result<Checkout, String> {
     #[cfg(not(feature = "mac-app-store"))]
     {
