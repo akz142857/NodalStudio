@@ -4360,7 +4360,7 @@ async fn execute_prepared_step(
             before_fingerprint: before_fp.fingerprint.clone(),
             armed: true,
         };
-        let res = execute_cli_turn_internal(
+        let res = Box::pin(execute_cli_turn_internal(
             app,
             request_id.clone(),
             target_tool,
@@ -4388,7 +4388,8 @@ async fn execute_prepared_step(
                 model: member.model.as_deref(),
                 evidence: Some(&mut native_evidence),
             }),
-        )
+            super::agent_cli_driver::AgentHandoffLaunch::default(),
+        ))
         .await;
         specialist_drop_guard.disarm();
         res

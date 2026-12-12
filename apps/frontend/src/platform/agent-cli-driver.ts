@@ -204,6 +204,8 @@ export interface AgentCliTurnEvent {
 }
 
 export interface RunAgentCliTurnInput {
+  handoffId?: string;
+  projectMemoryRepoKey?: string;
   localSessionId?: string;
   codexAppServerRunId?: string;
   nativeSession?: NativeSessionExecution;
@@ -237,6 +239,7 @@ export interface NativeSessionExecution {
 }
 
 export interface AgentCliTurnResult {
+  nativePromptDigest?: string;
   requestId: string;
   providerSessionId: string | null;
   content: string;

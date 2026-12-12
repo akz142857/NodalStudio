@@ -120,6 +120,8 @@ function transport() {
         plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
       };
       case "get_agent_pipeline_handoff": return null;
+      case "read_agent_handoff": return null;
+      case "list_agent_project_memory": return [];
       case "code_review_create_managed_worktree":
         return { path: tree, name: "task-fixture", branch: "nodal/task-fixture", head: "b-base", reused: false };
       case "discover_codex_sessions": {
@@ -323,6 +325,10 @@ describe("project-native Codex conversations", () => {
     expect(view.container.querySelector(".agents-pipeline-page")).toBe(taskPage);
     fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    expect(runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({
+      projectMemoryRepoKey: "repo",
+      nativeSession: expect.objectContaining({ localSessionId: expect.any(String) }),
+    }));
     expect(invoke).toHaveBeenCalledWith("code_review_create_managed_worktree", expect.objectContaining({
       projectId: "code", authorizeCreatedCheckout: true,
     }));

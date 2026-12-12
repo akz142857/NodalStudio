@@ -104,6 +104,7 @@ pub(crate) async fn run_configured_test(
         .lock()
         .await;
     state.check_worktree_launch(&checkout, true, false)?;
+    let _worktree_writer = super::WorktreeWriter::acquire(&checkout, false)?;
     launch.start(app, &checkout, None).await?;
     let mut child = Box::pin(launch.spawn(app, &checkout, &mut command, "project tests")).await?;
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -154,6 +155,7 @@ pub(crate) async fn run_configured_test(
         tool_activities: vec![],
         exit_code: status.code(),
         completed_at: Utc::now().to_rfc3339(),
+        native_prompt_digest: None,
         native_turn_id: None,
         native_messages: vec![],
         native_approvals: vec![],
