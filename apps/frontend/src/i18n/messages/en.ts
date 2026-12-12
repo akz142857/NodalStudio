@@ -1,9 +1,14 @@
 import { NATIVE_TOOL_LABELS } from "../../platform/agent-engine-registry";
 export const en = {
+  "docs.references": "Sources",
+  "docs.incomplete": "The response was empty or incomplete. Reduce the selection and try again.",
+  "docs.finalText": "Final text with citations",
+  "docs.displaced": "The file changed during save. The displaced version was kept beside it in a hidden .nodal-doc- file.",
   "docs.title": "Docs",
   "docs.open": "Open folder…",
   "docs.new": "New document",
   "docs.folder": "New folder",
+  "docs.replyFolder": "Open a folder to save this reply as a document.",
   "docs.intro": "Open a folder to read and write Markdown alongside PDFs and images.",
   "docs.quick": "Quick open",
   "docs.search": "Search documents",
@@ -28,6 +33,7 @@ export const en = {
   "docs.actions": "Document actions",
   "docs.name": "Path relative to this folder",
   "docs.move": "Rename or move…",
+  "docs.relatedLinks": "Possible links in other documents",
   "docs.linksWarning": "Links to this item may break. Other documents will stay unchanged.",
   "docs.trash": "Move to Trash",
   "docs.trashWarning": "Move this item and its contents to the system Trash?",

@@ -2110,7 +2110,9 @@ pub(crate) async fn choose_code_review_project(
     else {
         return Ok(None);
     };
-    register_chosen_project(app, root, relocate_id).await.map(Some)
+    register_chosen_project(app, root, relocate_id)
+        .await
+        .map(Some)
 }
 
 pub(crate) async fn register_chosen_project(

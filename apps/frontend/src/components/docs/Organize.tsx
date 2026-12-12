@@ -19,7 +19,7 @@ interface Props {
   initial: Source[];
   target?: Source;
   close: () => void;
-  saveAs: (text: string) => void;
+  saveAs: (text: string, sources: Source[]) => void;
 }
 export function Organize({ session, root, intent, initial, target, close, saveAs }: Props) {
   const { t } = useI18n();
@@ -85,7 +85,10 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
         messages,
       });
       if (!guard.current.active || guard.current.id !== requestId) return;
-      if (!reply.content.trim()) throw new Error("failed");
+      if (!reply.content.trim() || ["length", "max_tokens"].includes(reply.finishReason ?? "")) {
+        fail(t("docs.incomplete"));
+        return;
+      }
       edit(
         target
           ? citations(
@@ -115,7 +118,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
       await check();
       if (!guard.current.active) return;
       if (!target) {
-        saveAs(draft);
+        saveAs(draft, sources);
         return;
       }
       const tab = session.tabs.find((tab) => tab.path === target.path);
@@ -133,6 +136,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
   }
   const title = t(intent === "ask" ? "docs.ask" : intent === "compose" ? "docs.compose" : "docs.update");
   const cancel = () => {
+    if (running && !request) return;
     if (request) {
       guard.current.id = "";
       void cancelAgentChatRequest(request).catch(() => false);
@@ -193,6 +197,14 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   {target.path} · {t("docs.diff")}
                 </p>
               )}
+              <details>
+                <summary>{t("docs.references")}</summary>
+                {sources.map((file, index) => (
+                  <p key={file.path}>
+                    S{index + 1} · {file.path}
+                  </p>
+                ))}
+              </details>
               <Editor label={title} value={draft} onChange={edit} original={target?.text} disabled={running} />
               {/\[S(\d+)\](?!\()/g.test(
                 citations(
@@ -223,7 +235,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
             ) : (
               <>
                 {target && (
-                  <Button disabled={running} onClick={() => saveAs(draft)}>
+                  <Button disabled={running} onClick={() => saveAs(draft, sources)}>
                     {t("docs.saveAs")}
                   </Button>
                 )}

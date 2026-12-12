@@ -2,10 +2,15 @@ import { NATIVE_TOOL_LABELS } from "../../platform/agent-engine-registry";
 import type { en } from "./en";
 
 export const zhCN = {
+  "docs.references": "来源",
+  "docs.incomplete": "响应为空或未完成，请缩小范围后重试。",
+  "docs.finalText": "包含引用的最终正文",
+  "docs.displaced": "保存时文件再次变化，已将被替换的版本保留在同目录下以 .nodal-doc- 开头的隐藏文件中。",
   "docs.title": "文档",
   "docs.open": "打开文件夹…",
   "docs.new": "新建文档",
   "docs.folder": "新建文件夹",
+  "docs.replyFolder": "打开文件夹，将这条回复保存为文档。",
   "docs.intro": "打开一个文件夹，写 Markdown、读 PDF 和查看图片。",
   "docs.quick": "快速打开",
   "docs.search": "搜索文档",
@@ -30,6 +35,7 @@ export const zhCN = {
   "docs.actions": "文档操作",
   "docs.name": "相对于当前文件夹的路径",
   "docs.move": "重命名或移动…",
+  "docs.relatedLinks": "可能受影响的文档",
   "docs.linksWarning": "指向此项的链接可能失效。其他文档不会自动改写。",
   "docs.trash": "移到废纸篓",
   "docs.trashWarning": "将此项及其中的内容移到系统废纸篓？",

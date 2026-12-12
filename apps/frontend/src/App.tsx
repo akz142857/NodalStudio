@@ -376,7 +376,7 @@ export function App() {
   const [docsSidebar, setDocsSidebar] = useState(true);
   const docsSidebarId = useId();
   const docsQuit = useRef<() => Promise<boolean>>(() => Promise.resolve(true));
-  const [docsReview, setDocsReview] = useState<string>();
+  const [docsReview, setDocsReview] = useState<{ projectId: string }>();
   const [docsReply, setDocsReply] = useState<{ text: string }>();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
@@ -3375,11 +3375,12 @@ export function App() {
             <div className="workspace-mode-content" hidden={!docsVisible}>
               <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
                 <DocsWorkspace sidebarId={docsSidebarId} sidebar={docsSidebar} setSidebar={setDocsSidebar}
-                  quitRef={docsQuit} reply={docsReply} consumeReply={() => setDocsReply(undefined)}
-                  openExternal={openExternalUrl} onReview={(project) => {
+                  showDocs={() => switchWorkspace("docs")} quitRef={docsQuit} reply={docsReply} consumeReply={() => setDocsReply(undefined)}
+                  openExternal={openExternalUrl} onReview={(project, path) => {
                     queryClient.setQueryData(codeReviewKeys.current, project);
                     void queryClient.invalidateQueries({ queryKey: codeReviewKeys.projects });
-                    setDocsReview(project.id);
+                    setDocsReview({ projectId: project.id });
+                    setCodeFileOpenRequest(path ? { projectId: project.id, path } : undefined);
                     openCodeReview();
                   }} />
               </Suspense>

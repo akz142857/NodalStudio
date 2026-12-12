@@ -11,8 +11,8 @@ use std::io::{Read, Write};
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
 pub(super) fn is_text(path: &str) -> bool {
     matches!(
-        path.rsplit('.')
-            .next()
+        path.rsplit_once('.')
+            .map(|(_, ext)| ext)
             .unwrap_or_default()
             .to_ascii_lowercase()
             .as_str(),
@@ -112,6 +112,39 @@ fn publish_new(from: &Dir, name: &str, to: &Dir, target: &str) -> Result<(), Str
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn replace_existing(
+    dir: &Dir,
+    tmp: &str,
+    name: &str,
+    expected: &str,
+    written: &str,
+) -> Result<(), String> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    let exchange = || renameat_with(dir, tmp, dir, name, RenameFlags::EXCHANGE);
+    exchange().map_err(|_| "write")?;
+    if load(dir, tmp).is_ok_and(|old| old.version == expected) {
+        let _ = dir.remove_file(tmp);
+        return Ok(());
+    }
+    if load(dir, name).is_ok_and(|current| current.version == written) && exchange().is_ok() {
+        return Err("conflict".into());
+    }
+    // A second writer also changed the new path. Keep the displaced bytes for recovery.
+    Err("displaced".into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn replace_existing(
+    dir: &Dir,
+    tmp: &str,
+    name: &str,
+    _expected: &str,
+    _written: &str,
+) -> Result<(), String> {
+    dir.rename(tmp, dir, name).map_err(|_| "write".into())
+}
+
 pub(super) fn save(
     dir: &Dir,
     path: &str,
@@ -173,13 +206,13 @@ pub(super) fn save(
             if load(&folder, &name).map_err(|_| "conflict")?.version != version {
                 return Err("conflict".into());
             }
-            folder.rename(&tmp, &folder, &name).map_err(|_| "write")?;
+            replace_existing(&folder, &tmp, &name, version, &written.version)?;
         } else {
             publish_new(&folder, &tmp, &folder, &name)?;
         }
         Ok(written)
     })();
-    if result.is_err() {
+    if result.as_ref().is_err_and(|e| e != "displaced") {
         let _ = folder.remove_file(&tmp);
     }
     result
@@ -206,6 +239,13 @@ pub(super) fn change(
     if !(meta.is_file() || meta.is_dir()) {
         return Err("invalid".into());
     }
+    if meta.is_dir() {
+        let selected = open_nested_directory(dir, &valid(path)?).map_err(|_| "invalid")?;
+        // A folder with its own repository carries history and possibly worktrees.
+        if selected.symlink_metadata(".git").is_ok() {
+            return Err("invalid".into());
+        }
+    }
     if let Some(next) = target {
         if next.starts_with(&format!("{path}/")) {
             return Err("invalid".into());
@@ -218,9 +258,13 @@ pub(super) fn change(
         if full.canonicalize().map_err(|_| "missing")? != full {
             return Err("invalid".into());
         }
-        let now =
-            cap_std::fs::Metadata::from_file(&std::fs::File::open(&full).map_err(|_| "trash")?)
-                .map_err(|_| "trash")?;
+        let now = if meta.is_dir() {
+            open_nested_directory(dir, &valid(path)?).and_then(|d| d.dir_metadata())
+        } else {
+            open_regular_file_nofollow(&source, Path::new(&name), u64::MAX)
+                .and_then(|(f, _)| f.metadata())
+        }
+        .map_err(|_| "trash")?;
         if (meta.dev(), meta.ino()) != (now.dev(), now.ino()) {
             return Err("conflict".into());
         }
@@ -274,6 +318,30 @@ mod tests {
     fn open(root: &Path) -> Dir {
         Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap()
     }
+    #[test]
+    fn preserves_prior_version_when_a_writer_changes_the_file_during_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        let initial = save(&dir, "entry.md", "before", None).unwrap();
+        dir.write("entry.md", "external").unwrap();
+        let candidate = save(&dir, "candidate.md", "mine", None).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(
+                replace_existing(
+                    &dir,
+                    "candidate.md",
+                    "entry.md",
+                    &initial.version,
+                    &candidate.version
+                ),
+                Err("conflict".into())
+            );
+            assert_eq!(read(&dir, "entry.md").unwrap().text, "external");
+        }
+        assert_ne!(initial.version, candidate.version);
+    }
+
     #[test]
     fn roundtrip_and_conflict() {
         let temp = tempfile::tempdir().unwrap();

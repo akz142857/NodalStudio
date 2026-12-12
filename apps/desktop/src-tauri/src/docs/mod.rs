@@ -169,12 +169,14 @@ pub(crate) async fn docs_open(
             });
         all.retain(|g| g.path != path);
         all.insert(0, grant.clone());
-        all.truncate(18);
+
         private_write(&storage(&app)?.join("folders.json"), &all)?;
         let revision = Arc::new(AtomicU64::new(0));
         let event = revision.clone();
-        let watcher = notify::recommended_watcher(move |_result: notify::Result<notify::Event>| {
-            event.fetch_add(1, Ordering::Relaxed);
+        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            if !matches!(result, Ok(e) if e.kind.is_access()) {
+                event.fetch_add(1, Ordering::Relaxed);
+            }
         })
         .and_then(|mut w| {
             w.watch(&path, notify::RecursiveMode::Recursive)?;
@@ -307,7 +309,10 @@ pub(crate) async fn docs_action(
                     .map_err(|_| "access")?;
                 let parent =
                     crate::code_view::files::relative_path(&path, false).map_err(|_| "invalid")?;
-                let location = target.path.join(parent.parent().ok_or("invalid")?);
+                let parent = parent.parent().ok_or("invalid")?;
+                crate::code_view::files::open_nested_directory(&dest.dir, parent)
+                    .map_err(|_| "invalid")?;
+                let location = target.path.join(parent);
                 if git_info(&location).and_then(|v| v["root"].as_str().map(str::to_owned))
                     != repository
                 {
@@ -348,4 +353,91 @@ pub(crate) async fn docs_review(
         return Err("invalid".into());
     }
     crate::code_view::review::register_chosen_project(app, picked, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repository_subfolder_save_leaves_index_and_originals_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repository = git2::Repository::init(root.join("work")).unwrap();
+        let bare = git2::Repository::init_bare(root.join("remote.git")).unwrap();
+        let mut remote = repository
+            .remote("origin", bare.path().to_str().unwrap())
+            .unwrap();
+        std::fs::write(root.join("work/unrelated.txt"), "already staged").unwrap();
+        let mut index = repository.index().unwrap();
+        index.add_path(Path::new("unrelated.txt")).unwrap();
+        index.write().unwrap();
+        let folder = root.join("work/docs");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(root.join("personal.md"), "source").unwrap();
+        let info = git_info(&folder).unwrap();
+        assert_eq!(info["relative"], "docs");
+        assert_eq!(info["root"], json!(root.join("work")));
+        assert!(git_info(&root).is_none());
+        let (granted, identity) = Repository::open_directory(&folder, None).unwrap();
+        files::save(&granted.dir, "summary.md", "reviewed", None).unwrap();
+        assert!(files::save(&granted.dir, "../out.md", "no", None).is_err());
+        assert_eq!(
+            repository
+                .status_file(Path::new("docs/summary.md"))
+                .unwrap(),
+            git2::Status::WT_NEW
+        );
+        let staged = repository.index().unwrap();
+        assert_eq!(staged.len(), 1);
+        assert!(staged.get_path(Path::new("unrelated.txt"), 0).is_some());
+        assert!(repository.head().is_err());
+        assert!(bare.is_empty().unwrap());
+
+        // Exercise a separate, explicit Git client. Docs never runs these commands.
+        let mut selected = repository.index().unwrap();
+        selected.clear().unwrap();
+        selected.add_path(Path::new("docs/summary.md")).unwrap();
+        let blob = repository.blob(b"reviewed").unwrap();
+        let tree = repository
+            .find_tree(selected.write_tree_to(&repository).unwrap())
+            .unwrap();
+        let author = git2::Signature::now("Docs fixture", "docs@example.invalid").unwrap();
+        let commit = repository
+            .commit(
+                Some("refs/heads/docs"),
+                &author,
+                &author,
+                "selected document",
+                &tree,
+                &[],
+            )
+            .unwrap();
+        assert!(bare.is_empty().unwrap());
+        remote
+            .push(&["refs/heads/docs:refs/heads/docs"], None)
+            .unwrap();
+        let published = bare
+            .find_reference("refs/heads/docs")
+            .unwrap()
+            .peel_to_commit()
+            .unwrap();
+        assert_eq!(published.id(), commit);
+        let published_tree = published.tree().unwrap();
+        assert_eq!(published_tree.len(), 1);
+        assert_eq!(
+            published_tree
+                .get_path(Path::new("docs/summary.md"))
+                .unwrap()
+                .id(),
+            blob
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("personal.md")).unwrap(),
+            "source"
+        );
+        drop(granted);
+        std::fs::rename(&folder, root.join("old")).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert!(Repository::open_directory(&folder, Some(&identity)).is_err());
+    }
 }

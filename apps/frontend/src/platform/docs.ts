@@ -1,3 +1,5 @@
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "./desktop-invoke";
 import type { CodeReviewMedia, CodeReviewProject } from "./code-review";
 
@@ -58,3 +60,17 @@ export const docs = {
     invoke<Results | null>("docs_search", { id: root.id, request, term, byName }),
   review: (root: Root) => invoke<CodeReviewProject>("docs_review", { id: root.id }),
 };
+
+// While a draft is pending, a native titlebar close must not bypass the editor.
+export function protectClose(block: () => void) {
+  if (!isTauri()) return;
+  let disposed = false;
+  const listener = getCurrentWindow().onCloseRequested((event) => {
+    event.preventDefault();
+    if (!disposed) block();
+  });
+  return () => {
+    disposed = true;
+    void listener.then((unlisten) => unlisten()).catch(() => {});
+  };
+}

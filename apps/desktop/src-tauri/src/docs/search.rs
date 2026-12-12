@@ -88,6 +88,26 @@ pub(crate) async fn docs_search(
 mod tests {
     use super::*;
     #[test]
+    fn search_thousand_markdown_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        for index in 0..1000 {
+            dir.write(
+                format!("note-{index}.md"),
+                format!("# 产品笔记 {index}\nOverview\n退款规则 {index}"),
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let result = scan(&dir, "退款规则 998", false, || false);
+        eprintln!("Docs scan 1000 files {:?}", start.elapsed());
+        assert_eq!(result["hits"][0]["path"], "note-998.md");
+        assert_eq!(result["hits"][0]["line"], 3);
+        assert_eq!(result["partial"], false);
+        assert_eq!(scan(&dir, "overview", false, || false)["partial"], true);
+    }
+
+    #[test]
     fn search_chinese_and_cancel() {
         let root = tempfile::tempdir().unwrap();
         let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();

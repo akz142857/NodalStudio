@@ -39,19 +39,17 @@ async function setup() {
       updatedAt: "",
     },
   ]);
-  const send = vi
-    .spyOn(models, "sendAgentChatCompletion")
-    .mockResolvedValue({
-      requestId: "1",
-      provider: "openai",
-      model: "model",
-      content: "New suggestion [S1]",
-      inputTokens: null,
-      outputTokens: null,
-      latencyMs: 1,
-      finishReason: null,
-      completedAt: "",
-    });
+  const send = vi.spyOn(models, "sendAgentChatCompletion").mockResolvedValue({
+    requestId: "1",
+    provider: "openai",
+    model: "model",
+    content: "New suggestion [S1]",
+    inputTokens: null,
+    outputTokens: null,
+    latencyMs: 1,
+    finishReason: null,
+    completedAt: "",
+  });
   await s.open("target.md");
   const [target] = await capture(s, ["target.md"]);
   const sources = await capture(s, ["source.md", "secret.md"]);
@@ -89,6 +87,24 @@ describe("Docs review", () => {
     fireEvent.click(screen.getByText("Send"));
     await screen.findByRole("alert");
     expect(send).not.toHaveBeenCalled();
+    expect(docs.save).not.toHaveBeenCalled();
+  });
+  it("shows possible incoming links before moving a document without rewriting anything", async () => {
+    const session = base();
+    vi.spyOn(docs, "search").mockResolvedValue({
+      partial: false,
+      hits: [
+        { path: "overview.md", snippet: "[[渠道说明]]" },
+        { path: "notes.md", snippet: "普通文本提到渠道说明" },
+      ],
+    });
+    const move = vi.spyOn(docs, "move");
+    render(
+      <FileDialog task={{ kind: "move", path: "渠道说明.md" }} session={session} close={vi.fn()} review={vi.fn()} />,
+    );
+    expect(await screen.findByText("overview.md")).toBeInTheDocument();
+    expect(screen.queryByText("notes.md")).not.toBeInTheDocument();
+    expect(move).not.toHaveBeenCalled();
     expect(docs.save).not.toHaveBeenCalled();
   });
   it("does not automatically copy source attachments to a repository", async () => {

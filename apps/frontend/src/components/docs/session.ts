@@ -19,6 +19,21 @@ export interface Tab extends Draft {
 }
 type Listener = () => void;
 export class Session {
+  async closeRoot() {
+    if (!this.root || !(await this.flush()) || this.pending) throw new Error("pending");
+    this.busy = true;
+    this.emit();
+    try {
+      await docs.close(this.root);
+      this.tabs = [];
+      this.active = undefined;
+      this.root = undefined;
+      localStorage.removeItem("nodalstudio:docs-last");
+    } finally {
+      this.busy = false;
+      this.emit();
+    }
+  }
   clearError() {
     this.error = "";
     this.emit();
@@ -61,7 +76,7 @@ export class Session {
   };
   fail = (err: unknown) => {
     if (String(err) !== "cancel") {
-      this.error = String(err);
+      this.error = err instanceof Error ? err.message : String(err);
       this.emit();
     }
   };
@@ -90,7 +105,8 @@ export class Session {
     this.initialized = true;
     this.folders = await docs.folders();
     this.emit();
-    if (this.folders[0]) await this.switchRoot(this.folders[0].key);
+    const last = localStorage.getItem("nodalstudio:docs-last");
+    if (this.folders.some((f) => f.key === last) && last) await this.switchRoot(last);
   }
   async switchRoot(key?: string, create = false) {
     if (this.busy || !(await this.flush())) throw new Error("pending");
@@ -102,12 +118,17 @@ export class Session {
       if (!next) return;
       this.persist();
       this.root = next;
+      try {
+        localStorage.setItem("nodalstudio:docs-last", next.key);
+      } catch {
+        /* optional */
+      }
       this.tabs = [];
       this.active = undefined;
       this.watchRevision = -1;
       this.error = "";
       this.refresh++;
-      this.folders = [next, ...this.folders.filter((f) => f.key !== next.key)];
+      this.folders = [next, ...this.folders.filter((f) => f.key !== next.key && f.path !== next.path)];
       let layout: { tabs: Pick<Tab, "path" | "scroll" | "cursor" | "preview">[]; active?: string } = { tabs: [] };
       try {
         const value = JSON.parse(localStorage.getItem(this.key) ?? "null") as typeof layout | null;
@@ -171,8 +192,8 @@ export class Session {
     }
     if (tab && this.root === root) {
       this.active = tab;
+      tab.line = line;
       if (line) {
-        tab.line = line;
         tab.preview = false;
       }
       this.emit();
@@ -223,7 +244,7 @@ export class Session {
       await previous;
       return;
     }
-    if (!tab.dirty || tab.conflict || !tab.version || !this.root) return;
+    if (!tab.dirty || tab.conflict || !tab.version || !this.root || tab.error === "displaced") return;
     const revision = tab.revision,
       text = tab.text,
       root = this.root;
@@ -241,7 +262,7 @@ export class Session {
           await this.backup(tab, null);
         }
       } catch (error) {
-        tab.error = String(error);
+        tab.error = error instanceof Error ? error.message : String(error);
         if (tab.error === "conflict") tab.conflict = await docs.read(root, tab.path).catch(() => undefined);
       } finally {
         tab.saving = false;
@@ -321,6 +342,7 @@ export class Session {
           continue;
         }
         if (tab.dirty) {
+          if (tab.conflict?.version === disk.version) continue;
           tab.conflict = disk;
           tab.error = "conflict";
           window.clearTimeout(this.timers.get(tab));

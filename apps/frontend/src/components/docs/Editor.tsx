@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useEffectEvent, useRef, useState } from "react";
-import { EditorState, Compartment } from "@codemirror/state";
+import { EditorState, Compartment, Annotation, Transaction } from "@codemirror/state";
 import { EditorView, keymap, drawSelection } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
@@ -16,6 +16,7 @@ import { localPath, wikiLinks } from "./links";
 import { leaf } from "./session";
 import "../code-view/markdown-content.css";
 
+const externalChange = Annotation.define<boolean>();
 const documentStyle = HighlightStyle.define([
   { tag: tags.heading1, class: "tok-heading1" },
   { tag: tags.heading2, class: "tok-heading2" },
@@ -66,7 +67,7 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
           syntaxHighlighting(documentStyle),
           EditorView.contentAttributes.of({ "aria-label": label, role: "textbox", "aria-multiline": "true" }),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged && update.state.doc.toString() !== initial().value)
+            if (update.docChanged && !update.transactions.some((tr) => tr.annotation(externalChange)))
               change(update.state.doc.toString());
           }),
           ...(original === undefined
@@ -78,7 +79,7 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
     editor.current = view;
     ready(view);
     view.scrollDOM.scrollTop = start.position?.scroll ?? 0;
-    view.focus();
+    if (!host.current?.closest("[hidden]")) view.focus();
     return () => {
       if (start.position) {
         start.position.scroll = view.scrollDOM.scrollTop;
@@ -100,7 +101,11 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
     const view = editor.current;
     if (!view || view.state.doc.toString() === value) return;
     const anchor = Math.min(view.state.selection.main.head, value.length);
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value }, selection: { anchor } });
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: value },
+      selection: { anchor },
+      annotations: [externalChange.of(true), Transaction.addToHistory.of(false)],
+    });
   }, [value]);
   useLayoutEffect(() => {
     const view = editor.current;

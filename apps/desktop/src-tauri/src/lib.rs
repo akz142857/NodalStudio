@@ -84,12 +84,12 @@ mod file_access;
 pub use connection_security::run_askpass_helper;
 mod change_review;
 mod code_view;
-mod docs;
 mod database_export;
 #[cfg(target_os = "macos")]
 mod desktop_menu;
 mod diagram_export;
 mod discovery;
+mod docs;
 mod export_file;
 mod git_readiness;
 mod github;

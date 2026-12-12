@@ -76,6 +76,18 @@ relationships using the [Git workspace format](docs/GIT_WORKSPACE.md). The
 [capability matrix](docs/CAPABILITIES.md) lists PostgreSQL and MySQL feature
 support in the desktop app and Web Viewer.
 
+### Docs
+
+Open a local folder with **Docs** (⌘6 on macOS or Ctrl+6 on Windows). Write a
+PRD in Markdown, search notes, follow relative and wiki links, or preview PDFs
+and images. Files stay in the folder you chose. Keep private material outside
+Git worktrees. To share a document, save a reviewed copy in a repository and
+open **Code** to inspect changes before staging.
+
+Optionally select text or files and review the exact request before sending
+it to a configured model API. Review the proposed draft or diff before saving.
+You can also save one Agent reply directly without making a model request.
+
 ## Working across workspaces
 
 Send Code review comments or selected Terminal output to Agents as a draft

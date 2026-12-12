@@ -15,7 +15,7 @@ import { WorkspaceVisibleContext } from "../../design-system/workspace-visibilit
 import { readPanelWidth, writePanelWidth, WORKSPACE_LEFT_WIDTH } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
 import type { CodeReviewProject } from "../../platform/code-review";
-import { docs, type Entry } from "../../platform/docs";
+import { protectClose, docs, type Entry } from "../../platform/docs";
 import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
@@ -49,7 +49,8 @@ interface Props {
   reply?: { text: string };
   consumeReply: () => void;
   openExternal: (url: string) => void;
-  onReview: (project: CodeReviewProject) => void;
+  showDocs: () => void;
+  onReview: (project: CodeReviewProject, path?: string) => void;
 }
 interface Menu {
   origin: HTMLElement;
@@ -68,6 +69,7 @@ export default function DocsWorkspace({
   consumeReply,
   openExternal,
   onReview,
+  showDocs,
 }: Props) {
   const { t } = useI18n();
   const visible = useContext(WorkspaceVisibleContext);
@@ -86,7 +88,16 @@ export default function DocsWorkspace({
   const [editorHost] = useState(() => new EditorHost());
   const root = s.root,
     tab = s.active;
-  useUpdateBlocker(t("docs.pending"), s.pending || !!task || !!agent);
+  const blocked = s.pending || !!task || !!agent;
+  useUpdateBlocker(t("docs.pending"), blocked);
+  const closing = useEffectEvent(() => {
+    showDocs();
+    s.fail("pending");
+    void s.flush();
+  });
+  useEffect(() => {
+    if (blocked) return protectClose(() => closing());
+  }, [blocked]);
   useEffect(() => {
     void s.init().catch(s.fail);
   }, [s]);
@@ -311,14 +322,27 @@ export default function DocsWorkspace({
     <section className="docs-empty">
       <ActionIcon name="documents" />
       <h2>{t("docs.title")}</h2>
-      <p>{root ? root.path : t("docs.intro")}</p>
+      <p>{root ? root.path : t(reply ? "docs.replyFolder" : "docs.intro")}</p>
       <div>
         <Button variant="primary" onClick={() => (root ? create() : run(toggleFolder()))}>
           {t(root ? "docs.new" : "docs.open")}
         </Button>
-        <Button onClick={() => (root ? run(toggleFolder()) : create())}>{t(root ? "docs.open" : "docs.new")}</Button>
+        {reply && !root ? (
+          <Button onClick={consumeReply}>{t("docs.cancel")}</Button>
+        ) : (
+          <Button onClick={() => (root ? run(toggleFolder()) : create())}>{t(root ? "docs.open" : "docs.new")}</Button>
+        )}
       </div>
-      {!root && <small>{t("docs.chooseParent")}</small>}
+      {!root && s.folders.length > 0 && (
+        <div className="docs-recent">
+          {s.folders.slice(0, 5).map((f) => (
+            <button type="button" className="docs-hit" key={f.key} onClick={() => run(toggleFolder(f.key))}>
+              {f.path}
+            </button>
+          ))}
+        </div>
+      )}
+      {!root && !reply && <small>{t("docs.chooseParent")}</small>}
     </section>
   );
   return (
@@ -331,7 +355,9 @@ export default function DocsWorkspace({
                 aria-label={t("docs.open")}
                 value={root.key}
                 title={root.path}
-                onChange={(e) => run(toggleFolder(e.target.value || undefined))}
+                onChange={(e) =>
+                  run(e.target.value === "close" ? s.closeRoot() : toggleFolder(e.target.value || undefined))
+                }
               >
                 {s.folders.map((f) => (
                   <option key={f.key} value={f.key}>
@@ -339,6 +365,7 @@ export default function DocsWorkspace({
                   </option>
                 ))}
                 <option value="">{t("docs.open")}</option>
+                <option value="close">{t("docs.closeFolder")}</option>
               </select>
               <IconButton label={t("docs.new")} icon="documentAdd" onClick={() => create()} />
               <IconButton label={t("docs.folder")} icon="folderAdd" onClick={() => create("", true)} />
@@ -397,6 +424,11 @@ export default function DocsWorkspace({
                 />
               )}
             </div>
+            {selected.length > 1 && (
+              <Button onClick={() => run(prepare("compose", selected))}>
+                {t("docs.compose")} · {selected.length}
+              </Button>
+            )}
             {root.git && (
               <button
                 className="docs-git docs-row"
@@ -421,6 +453,9 @@ export default function DocsWorkspace({
             onToggle={() => setSidebar(false)}
           />
         </>
+      )}
+      {root && sidebar && (
+        <button className="docs-scrim" aria-label={t("docs.close")} onClick={() => setSidebar(false)} />
       )}
       <main className="docs-main">
         {s.error && (
@@ -503,10 +538,10 @@ export default function DocsWorkspace({
               </div>
             )}
             {!isText(tab.path) ? (
-              <Media key={tab.path} root={root} path={tab.path} />
+              <Media key={root.id + tab.path} root={root} path={tab.path} />
             ) : tab.preview ? (
               <Preview
-                key={tab.path}
+                key={root.id + tab.path}
                 root={root}
                 text={tab.text}
                 path={tab.path}
@@ -558,8 +593,14 @@ export default function DocsWorkspace({
           close={() => {
             show(undefined);
             select([]);
+            if (window.matchMedia?.("(max-width: 760px)").matches && s.active) setSidebar(false);
           }}
-          review={async () => onReview(await docs.review(root))}
+          review={async () => {
+            if (!(await s.flush())) throw new Error("pending");
+            const prefix = root.git?.relative.replaceAll("\\", "/");
+            const path = tab && [prefix, tab.path].filter(Boolean).join("/");
+            onReview(await docs.review(root), path);
+          }}
         />
       )}
       {root && agent && (
@@ -570,9 +611,9 @@ export default function DocsWorkspace({
           target={agent.target}
           session={s}
           close={() => organize(undefined)}
-          saveAs={(text) => {
+          saveAs={(text, sources) => {
             organize(undefined);
-            show({ kind: "saveAs", path: "", text, sources: agent.sources.map((x) => x.path) });
+            show({ kind: "saveAs", path: "", text, sources });
           }}
         />
       )}

@@ -16,6 +16,7 @@ let disk: DocumentText;
 let session: Session;
 beforeEach(async () => {
   localStorage.clear();
+  localStorage.setItem("nodalstudio:docs-last", root.key);
   disk = { text: "初稿", version: "1" };
   vi.spyOn(docs, "folders").mockResolvedValue([root]);
   vi.spyOn(docs, "open").mockResolvedValue(root);
@@ -24,7 +25,7 @@ beforeEach(async () => {
   vi.spyOn(docs, "backup").mockResolvedValue();
   vi.spyOn(docs, "read").mockImplementation(() => Promise.resolve({ ...disk }));
   vi.spyOn(docs, "save").mockImplementation((_root, _path, text, version) => {
-    if (disk.version !== version) return Promise.reject("conflict");
+    if (disk.version !== version) return Promise.reject(new Error("conflict"));
     disk = { text, version: String(Number(version) + 1) };
     return Promise.resolve(disk);
   });

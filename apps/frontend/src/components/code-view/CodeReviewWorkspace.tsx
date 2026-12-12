@@ -308,7 +308,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
   eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
-  docsReview?: string;
+  docsReview?: { projectId: string };
   api: CodeReviewPlatform;
   layoutStore?: CodeReviewStore;
   allowDefinitions?: boolean;
@@ -384,12 +384,12 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
     if (externalModalRequest) setShowProjects(false);
   }
   const [worktreeFocus, setWorktreeFocus] = useState<string>();
-  const [priorDocsReview, setPriorDocsReview] = useState<string>();
+  const [priorDocsReview, setPriorDocsReview] = useState<typeof docsReview>();
   if (priorDocsReview !== docsReview) {
     setPriorDocsReview(docsReview);
     if (docsReview) {
       setShowProjects(false);
-      setWorktreeFocus(docsReview);
+      setWorktreeFocus(docsReview.projectId);
       setChangesView("local");
     }
   }
