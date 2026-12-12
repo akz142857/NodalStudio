@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useState, type Ref } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
@@ -16,12 +16,15 @@ import "./pipeline-monitor.css";
 
 export interface PipelineView {
   workers: boolean;
+  detail?: import("./PipelineDetail").DetailView;
+  search?: string;
+  expandedStages?: readonly string[];
   engine: string;
   status: string;
 }
 
 export function ProjectPipelineBoard({
-  projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange,
+  projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange, pageRef,
 }: Pick<PipelineMonitorProps, "onOpenConversation" | "onOpenChanges"> & {
   projectPath: string;
   repoKey: string;
@@ -32,6 +35,7 @@ export function ProjectPipelineBoard({
   plansByTask?: ReadonlyMap<string, OrchestratorPlan>;
   onOpenTask: (task: AgentTaskRecord) => void;
   onStartTask?: (task: AgentTaskRecord) => void;
+  pageRef?: Ref<HTMLElement>;
   view: PipelineView;
   onViewChange: (view: PipelineView) => void;
 }) {
@@ -40,8 +44,7 @@ export function ProjectPipelineBoard({
   const group = useId();
   const pipeline = useProjectPipeline(projectPath, repoKey);
   const [creating, setCreating] = useState(false);
-  const [expandedStages, setExpandedStages] = useState<readonly string[]>([]);
-  const [search, setSearch] = useState("");
+  const { search = "", expandedStages = [] } = view;
 
   const submissions = currentPipelineTasks(pipeline.data);
   const plans = pipeline.data?.plans ?? [];
@@ -84,7 +87,7 @@ export function ProjectPipelineBoard({
   const activity = pipeline.data && <PipelineActivity events={pipeline.data.events} runs={pipeline.data.runs}
     live openTask={onOpenTask} taskByEvent={event => tasksByPlan.get(`${event.planId}:${event.planVersion}`)} />;
 
-  return <section className="agents-pipeline-page" aria-labelledby={heading}>
+  return <section ref={pageRef} className="agents-pipeline-page" aria-labelledby={heading}>
     <div className="agents-pipeline-content">
       <header className="agents-pipeline-heading">
         <div>
@@ -136,7 +139,7 @@ export function ProjectPipelineBoard({
         </dl>
         {cards.length > 4 && <input type="search" className="agents-pipeline-search" value={search}
           aria-label={t("agentPipeline.board.search")} placeholder={t("agentPipeline.board.search")}
-          onChange={event => setSearch(event.currentTarget.value)} />}
+          onChange={event => onViewChange({ ...view, search: event.currentTarget.value })} />}
         {searchTerm && visibleCards.length === 0 && <p className="agents-task-meta" role="status">
           {t("agentPipeline.board.noMatches")}
         </p>}
@@ -159,7 +162,7 @@ export function ProjectPipelineBoard({
                 </li>)}
               </ul>
               {count > 4 && <Button size="small" variant="ghost" aria-expanded={expanded}
-                onClick={() => setExpandedStages(current => expanded ? current.filter(item => item !== stage) : [...current, stage])}>
+                onClick={() => onViewChange({ ...view, expandedStages: expanded ? expandedStages.filter(item => item !== stage) : [...expandedStages, stage] })}>
                 {expanded ? t("agentPipeline.board.showLess") : t("agentPipeline.board.showMore", { count: count - 4 })}
               </Button>}
             </li>

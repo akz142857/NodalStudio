@@ -6305,8 +6305,7 @@ a.agents-user-brief-ref:hover {
   gap: 14px;
 }
 
-.agents-pipeline-heading h2,
-.agents-pipeline-detail > h2 {
+.agents-pipeline-heading h2 {
   margin: 2px 0 6px;
   color: var(--ds-text);
   font-size: var(--ds-text-display);
@@ -6407,8 +6406,7 @@ a.agents-user-brief-ref:hover {
 }
 
 .agents-pipeline-lanes,
-.agents-pipeline-cards,
-.agents-pipeline-track {
+.agents-pipeline-cards {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -6507,11 +6505,6 @@ a.agents-user-brief-ref:hover {
   font-size: var(--ds-text-caption);
 }
 
-.agents-pipeline-task {
-  gap: 12px;
-}
-
-.agents-pipeline-task-status,
 .agents-pipeline-state {
   --pipeline-color: var(--ds-secondary);
   --pipeline-fill: var(--ds-subtle);
@@ -6520,22 +6513,22 @@ a.agents-user-brief-ref:hover {
   background: var(--pipeline-fill);
 }
 
-:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="warning"] {
+.agents-pipeline-state[data-tone="warning"] {
   --pipeline-color: var(--ds-warning);
   --pipeline-fill: var(--ds-warning-soft);
 }
 
-:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="danger"] {
+.agents-pipeline-state[data-tone="danger"] {
   --pipeline-color: var(--ds-danger);
   --pipeline-fill: var(--ds-danger-soft);
 }
 
-:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="active"] {
+.agents-pipeline-state[data-tone="active"] {
   --pipeline-color: var(--ds-accent);
   --pipeline-fill: var(--ds-accent-soft);
 }
 
-:is(.agents-pipeline-task-status, .agents-pipeline-state)[data-tone="success"] {
+.agents-pipeline-state[data-tone="success"] {
   --pipeline-color: var(--ds-positive);
   --pipeline-fill: var(--ds-positive-soft);
 }
@@ -6546,114 +6539,6 @@ a.agents-user-brief-ref:hover {
   border-radius: var(--ds-radius-control);
   font-size: var(--ds-text-caption);
   font-weight: var(--ds-weight-emphasis);
-}
-
-.agents-pipeline-task-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px;
-  border: 1px solid var(--ds-border);
-  border-inline-start: 3px solid var(--pipeline-color);
-  border-radius: var(--ds-radius-group);
-}
-
-.agents-pipeline-task-status h3 {
-  margin: 0;
-  font-size: var(--ds-text-lead);
-}
-
-.agents-pipeline-task-status p {
-  margin: 5px 0 0;
-  color: var(--ds-text);
-  line-height: 1.45;
-}
-
-.agents-pipeline-track {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  padding: 12px 5px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-group);
-  background: var(--ds-field);
-}
-
-.agents-pipeline-track li {
-  position: relative;
-  display: grid;
-  justify-items: center;
-  gap: 7px;
-  padding-inline: 3px;
-  color: var(--ds-secondary);
-  font-size: var(--ds-text-caption);
-  text-align: center;
-}
-
-.agents-pipeline-track li + li::before {
-  position: absolute;
-  inset: 12px calc(50% + 15px) auto calc(-50% + 15px);
-  height: 2px;
-  background: var(--ds-border);
-  content: "";
-}
-
-.agents-pipeline-track li > span {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  background: var(--ds-subtle);
-  font-variant-numeric: tabular-nums;
-  font-weight: var(--ds-weight-emphasis);
-}
-
-.agents-pipeline-track li[data-state="current"] {
-  color: var(--ds-text);
-  font-weight: var(--ds-weight-emphasis);
-}
-
-.agents-pipeline-track li[data-state="current"] > span {
-  background: var(--ds-accent-fill);
-  color: var(--ds-on-accent);
-}
-
-.agents-pipeline-track li[data-state="complete"] > span,
-.agents-pipeline-proofs > div {
-  background: var(--ds-positive-soft);
-  color: var(--ds-positive);
-}
-
-.agents-pipeline-track svg,
-.agents-pipeline-proofs svg {
-  width: 15px;
-  height: 15px;
-}
-
-.agents-pipeline-proofs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.agents-pipeline-proofs > div {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 10px;
-  border-radius: var(--ds-radius-control);
-}
-
-.agents-pipeline-run {
-  justify-items: start;
-  padding: 8px;
-  border-radius: var(--ds-radius-control);
-}
-
-.agents-pipeline-run[data-attention="true"] {
-  background: var(--ds-warning-soft);
 }
 
 @container agent-pipeline (width < 760px) {

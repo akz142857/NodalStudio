@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -6,19 +6,19 @@ import { computeWorkspaceDiffFingerprint, getAgentOrchestratorArtifact, type Orc
 import {
   getAgentPipelineHandoff, inspectAgentPipelineRecovery, pipelineRunDisplayState, readPipelineResult, updateAgentPipeline,
   type PipelineAction, type PipelineCiFailure, type PipelineDraftPrProof, type PipelineHandoff,
-  type PipelineProjectLimits, type PipelineRun,
+  type PipelineRun,
 } from "../../platform/agent-pipeline";
 import type { LocalAgentSession } from "../../platform/local-agent-sessions";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
-import { PipelineActivity } from "./PipelineActivity";
+import { PipelineDetail, PipelineRequirements, type DetailView } from "./PipelineDetail";
+import { PipelineSettings } from "./PipelineSettings";
 import { PipelineConversationButton } from "./PipelineConversationButton";
 import { PipelinePullRequest } from "./PipelinePullRequest";
-import { currentPipelineRuns, pipelineProgress, pipelineStages } from "./pipeline-progress";
+import { currentPipelineRuns, orderedPipelineRuns, pipelineProgress } from "./pipeline-progress";
 import { TurnToolActivityBar } from "./TurnToolActivityBar";
 import { useProjectPipeline } from "./use-project-pipeline";
-
-const capacityFields = ["project", "codex", "claude_code", "antigravity"] as const;
+import "./pipeline-detail.css";
 
 export interface MissionPipelineProps {
   projectPath: string;
@@ -35,7 +35,14 @@ export interface MissionPipelineProps {
   planningError?: string;
   startBlockedReason?: string;
   task?: AgentTaskRecord;
-  taskBrief?: ReactNode;
+  verification?: ReactNode;
+  onBack?: () => void;
+  onOpenPlan?: () => void;
+  outputFor?: (runId?: string) => (() => void) | undefined;
+  onOpenChanges?: (path: string) => void;
+  onOpenCodeDiff?: (path: string, view: "local" | "branch") => void;
+  savedView?: DetailView;
+  onViewChange?: (view: DetailView) => void;
   offline?: boolean;
 }
 
@@ -77,10 +84,13 @@ function StepReport({ run, artifactId, worktreePath }: { run: PipelineRun; artif
 
 export function MissionPipeline({
   projectPath, repoKey, taskId, activePlan, onStart, onOpenDraftPr, onOpenConversation, task, offline = false,
-  planApprovalPending, humanQuestion, decisionPanel, planning, planningError, startBlockedReason, taskBrief,
+  planApprovalPending, humanQuestion, decisionPanel, planning, planningError, startBlockedReason, verification,
+  onBack, onOpenChanges, outputFor, onOpenPlan, onOpenCodeDiff, savedView, onViewChange,
 }: MissionPipelineProps) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const [settings, setSettings] = useState(false);
   const key = ["agent-pipeline", projectPath, repoKey] as const;
   const handoffKey = ["agent-pipeline-handoff", projectPath, repoKey, taskId] as const;
   const pipeline = useProjectPipeline(projectPath, repoKey);
@@ -115,7 +125,9 @@ export function MissionPipeline({
   const openDraft = useMutation({
     mutationFn: async () => {
       const current = await getAgentPipelineHandoff(projectPath, repoKey, taskId);
-      if (current?.phase !== "ready_for_pr" || !current.branch || !current.headSha) {
+      if (current?.phase !== "ready_for_pr" || !current.branch || !current.headSha
+        || current.planId !== submission?.planId || current.planVersion !== submission.planVersion
+        || current.headSha !== handoff.data?.headSha || current.checkout.fingerprint !== handoff.data.checkout.fingerprint) {
         throw new Error(t("agentPipeline.publishStale"));
       }
       onOpenDraftPr?.({
@@ -126,16 +138,16 @@ export function MissionPipeline({
     },
     networkMode: "always",
   });
-  const limits = pipeline.data?.limits;
-  const testCommand = pipeline.data?.testCommand;
   const packaging = pipeline.data?.packaging;
   const projectRuns = pipeline.data?.runs ?? [];
   const runs = projectRuns.filter(run => run.planId === submission?.planId
     && run.planVersion === submission.planVersion);
-  const latestRuns = currentPipelineRuns(runs);
-  const evidence = handoff.data?.planId === submission?.planId && handoff.data?.planVersion === submission?.planVersion
-    ? handoff.data : null;
-  const history = pipeline.data?.events.filter(event => event.planId === submission?.planId) ?? [];
+  const evidence = !handoff.isError && !pipeline.isError && submission && handoff.data?.planId === submission.planId
+    && handoff.data.planVersion === submission.planVersion ? handoff.data : null;
+  const plan = activePlan && activePlan.id === submission?.planId && activePlan.version === submission.planVersion ? activePlan : null;
+  const latestRuns = orderedPipelineRuns(currentPipelineRuns(runs), plan?.steps ?? [], evidence?.steps);
+  const taskPlans = new Set(pipeline.data?.plans.filter(item => item.taskId === taskId).map(item => item.planId));
+  const history = pipeline.data?.events.filter(event => taskPlans.has(event.planId)) ?? [];
   const blockedPlan = activePlan?.status === "blocked" && (activePlan.id !== submission?.planId
     || activePlan.version !== submission?.planVersion) ? activePlan : null;
   const canPause = latestRuns.some(run => run.state === "awaiting_approval" || run.state === "queued");
@@ -148,23 +160,38 @@ export function MissionPipeline({
     planningBlocked: Boolean(blockedPlan || (!submission && planningError)),
     done: task?.stage === "done", loading: pipeline.isPending, unavailable: pipeline.isError && !pipeline.data,
   });
-  const review = evidence?.steps.find(step => step.verdict === "APPROVE");
-  const localTest = evidence?.localTestRequired && evidence.steps.find(step => step.exitCode === 0);
   const verified = progress.status === "verified" || progress.status === "draft";
-  const currentStage = pipelineStages.indexOf(progress.stage);
-  const pendingStep = latestRuns.find(run => run.state === "awaiting_approval" && run.decisionId);
-  const interruptedStep = latestRuns.find(run => run.state === "interrupted" && !run.recoveredAtMs);
-  const nextStep = pendingStep ?? interruptedStep;
-  const startAvailable = !planApprovalPending && !humanQuestion && !planning && (!submission || canRevise)
+  const dirty = evidence?.checkout.dirtyFiles.length ?? 0;
+  const path = submission?.worktreePath ?? task?.deviceWorktreePath;
+  const showDraft = progress.status === "draft" && onOpenDraftPr && !offline && !planning && !start.isPending;
+  const active = latestRuns.find(run => run.state === "running" || run.state === "claimed");
+  const openOutput = planning ? outputFor?.() : active && outputFor?.(active.id);
+  const failedTest = progress.status === "rework" && latestRuns.some(run => run.engine === "local_test" && run.state === "failed");
+  const status = failedTest ? t("agentPipeline.detail.testFailed")
+    : progress.status === "checking" && active?.engine === "local_test" ? t("agentPipeline.detail.testing")
+    : verified && !showDraft ? t("agentPipeline.progress.verified") : t(`agentPipeline.progress.${progress.status}`);
+  const subtitle = verified ? (dirty ? t("agentPipeline.detail.dirty", { count: dirty }) : t("agentPipeline.detail.clean"))
+    : progress.status === "results" ? t("agentPipeline.detail.pending")
+    : progress.status === "checking" && active?.engine === "local_test" ? null
+    : progress.status === "building" || progress.status === "checking" ? (active ? titleOf(active) : null)
+    : t(`agentPipeline.next.${progress.status}`);
+  const startAvailable = !planApprovalPending && !humanQuestion && !planning && (!submission || canRevise) && !(submission?.paused && canPause)
     && !pipeline.isPending && !pipeline.isError && task?.stage !== "done";
 
   const currentRunIds = new Set(latestRuns.map(run => run.id));
-  const olderAttempts = runs.filter(run => !currentRunIds.has(run.id));
+
+  function titleOf(run: PipelineRun) {
+    if (run.engine === "local_test") return t("agentPipeline.detail.test");
+    const proof = evidence?.steps.find(step => step.stepId === run.stepId);
+    if (!run.writes && proof?.verdict === "APPROVE" && currentRunIds.has(run.id)) return t("agentPipeline.detail.review");
+    const title = plan?.steps.find(step => step.id === run.stepId)?.title ?? proof?.title;
+    return title || t(run.writes ? "agentPipeline.detail.implement" : "agentPipeline.detail.review");
+  }
 
   function renderRun(run: PipelineRun) {
-    const title = activePlan?.id === run.planId && activePlan.version === run.planVersion
-      ? activePlan.steps.find(step => step.id === run.stepId)?.title
-      : evidence?.steps.find(step => step.stepId === run.stepId)?.title;
+    const step = plan?.steps.find(item => item.id === run.stepId);
+    const proof = currentRunIds.has(run.id) ? evidence?.steps.find(item => item.stepId === run.stepId) : undefined;
+    const output = outputFor?.(run.id);
     const result = readPipelineResult(run);
     const error = typeof result?.error === "string" ? result.error.replace(/^[a-z_]+::/, "") : undefined;
     const providerFailure = result?.providerFailure;
@@ -172,15 +199,22 @@ export function MissionPipeline({
     const decision = current && run.state === "awaiting_approval" ? run.decisionId : null;
     const interrupted = current && run.state === "interrupted" && !run.recoveredAtMs;
     const preview = recovery.data?.runId === run.id ? recovery.data : null;
-    return <div className="agents-task-field agents-pipeline-run" key={run.id} data-attention={decision || interrupted ? true : undefined}>
-      <strong>{title ?? run.stepId}</strong>
-      <p>{t(`agentPipeline.engine.${run.engine}`)} · {t(`agentPipeline.state.${pipelineRunDisplayState(run)}`)}</p>
+    return <div className="pipeline-step-content">
+      {run.engine !== "local_test" && proof && proof.title !== titleOf(run) && <strong>{proof.title}</strong>}
+      {step && run.engine !== "local_test" && step.goal !== step.title && <p>{step.goal}</p>}
+      {proof?.exitCode != null && <small>{t("agentPipeline.testExitCode", { code: proof.exitCode })}</small>}
+      {proof?.verdict && <small>{proof.verdict}</small>}
+      {proof?.detail && proof.detail !== error && <pre>{proof.detail}</pre>}
+      {!step && !proof && <p>{t(`agentPipeline.engine.${run.engine}`)} · {t(`agentPipeline.state.${pipelineRunDisplayState(run)}`)}</p>}
       {(providerFailure === "rate_limit" || providerFailure === "connection") &&
         <p>{t(`agentPipeline.providerFailure.${providerFailure}`)}</p>}
       {error && <p>{error}</p>}
       {typeof result?.recoveryReason === "string" && <p>{result.recoveryReason}</p>}
       {submission && typeof result?.artifactId === "string" &&
         <StepReport run={run} artifactId={result.artifactId} worktreePath={submission.worktreePath} />}
+      {output && <Button size="small" variant="ghost" onClick={output}>
+        <ActionIcon name="terminal" />{t("agentPipeline.detail.output")}
+      </Button>}
       {onOpenConversation && <PipelineConversationButton projectPath={projectPath}
         repoKey={repoKey} run={run} onOpen={onOpenConversation} />}
       {decision && <>
@@ -215,153 +249,78 @@ export function MissionPipeline({
     </div>;
   }
 
-  return <section className="agents-mission-group agents-pipeline-task">
-    <div className="agents-pipeline-task-status" data-tone={progress.tone}>
+  const canOpenChanges = path && onOpenChanges && (verified || progress.status === "finished" || progress.status === "stale");
+  const pause = submission && canPause && !submission.paused && (
+    <Button size="small" variant="ghost" disabled={actions.isPending} onClick={() => actions.mutate({
+      kind: "pause", planId: submission.planId, planVersion: submission.planVersion, paused: true,
+    })}>
+      {t("agentPipeline.pause")}
+    </Button>
+  );
+  return <section className="pipeline-task-detail">
+    <nav aria-label={t("agentPipeline.board.title")}>
+      {onBack && <Button size="small" variant="ghost" onClick={onBack}>
+        <ActionIcon name="chevronLeft" />{t("agentPipeline.board.title")}
+      </Button>}
+      {pipeline.data && <Button ref={settingsButton} size="small" variant="ghost" disabled={actions.isPending} onClick={() => { actions.reset(); setSettings(true); }}>
+        <ActionIcon name="settings" />{t("agentPipeline.detail.settings")}
+      </Button>}
+    </nav>
+    <header className="pipeline-summary">
       <div>
-        <h3>{t(`agentPipeline.progress.${progress.status}`)}</h3>
-        <p>{t(`agentPipeline.next.${progress.status}`)}</p>
-        {planningError && <p role="alert">{planningError}</p>}
-        {blockedPlan?.preflightIssues?.length ? <ul>
-          {blockedPlan.preflightIssues.map((issue, index) =>
-            <li key={`${issue.stepId ?? ""}:${issue.reason}:${index}`}>{t(`agentsWorkspace.evidence.preflight.${issue.reason}`)}</li>)}
-        </ul> : null}
+        {onBack && task && <h2>{task.title}</h2>}
+        <div role="status" className="pipeline-status">
+          <h3 data-tone={progress.tone}>
+            <ActionIcon name={progress.tone === "success" ? "check" : progress.tone === "danger" ? "error" : progress.tone === "active" ? "play" : "history"} />
+            {status}
+          </h3>
+          {subtitle && <span>{subtitle}</span>}
+        </div>
       </div>
       <div className="agents-task-actions">
+        {planApprovalPending && onOpenPlan ? <Button variant="primary" onClick={onOpenPlan}>
+          <ActionIcon name="report" />{t("agentPipeline.detail.plan")}
+        </Button> : showDraft ? <Button variant="primary" busy={openDraft.isPending} onClick={() => openDraft.mutate()}>
+          {t("activeTask.publishPr")}
+        </Button> : submission?.paused && canPause ? <Button variant="primary" busy={actions.isPending} onClick={() => actions.mutate({
+          kind: "pause", planId: submission.planId, planVersion: submission.planVersion, paused: false,
+        })}>{t("agentPipeline.unpause")}</Button> : openOutput && !humanQuestion && !planApprovalPending ?
+          <Button variant="primary" onClick={openOutput}><ActionIcon name="terminal" />{t("agentPipeline.detail.output")}</Button>
+          : canOpenChanges && <Button variant={startAvailable && onStart ? "secondary" : "primary"} onClick={() => onOpenChanges(path)}>
+            <ActionIcon name="diff" />{t(dirty ? "agentPipeline.detail.local" : "activeTask.openChanges")}
+          </Button>}
         {startAvailable && onStart && <Button variant="primary" busy={start.isPending}
           onClick={() => start.mutate({ previousPlan: blockedPlan?.id ?? submission?.planId })}>
           {t(start.isPending ? "agentPipeline.preparing" : blockedPlan || submission ? "agentPipeline.revise" : "agentPipeline.start")}
         </Button>}
         {startAvailable && !onStart && startBlockedReason && <p>{startBlockedReason}</p>}
-        {submission?.paused && canPause && <Button variant="primary" busy={actions.isPending} onClick={() => actions.mutate({
-          kind: "pause", planId: submission.planId, planVersion: submission.planVersion, paused: false,
-        })}>{t("agentPipeline.unpause")}</Button>}
-        {progress.status === "draft" && onOpenDraftPr &&
-          <Button variant="primary" busy={openDraft.isPending} onClick={() => openDraft.mutate()}>
-            {t("activeTask.publishPr")}
-          </Button>}
       </div>
-    </div>
+    </header>
+    {planningError && <p role="alert">{planningError}</p>}
+    {blockedPlan?.preflightIssues?.length ? <ul>
+      {blockedPlan.preflightIssues.map((issue, index) =>
+        <li key={`${issue.stepId ?? ""}:${issue.reason}:${index}`}>{t(`agentsWorkspace.evidence.preflight.${issue.reason}`)}</li>)}
+    </ul> : null}
+    {pipeline.isError && <p role="alert">{t("agentPipeline.loadFailed")}</p>}
+    {handoff.isError && <p role="alert">{t("agentPipeline.board.evidenceUnavailable")}</p>}
+    {start.isError && <p role="alert">{String(start.error)}</p>}
+    {actions.isError && !settings && <p role="alert">{String(actions.error)}</p>}
+    {recovery.isError && <p role="alert">{String(recovery.error)}</p>}
+    {openDraft.isError && <p role="alert">{String(openDraft.error)}</p>}
     {decisionPanel}
-    <ol className="agents-pipeline-track" aria-label={t("agentPipeline.title")}>
-      {pipelineStages.map((stage, index) => {
-        const complete = index < currentStage || (index === currentStage && (verified || progress.status === "finished"));
-        return <li key={stage} data-state={complete ? "complete" : index === currentStage ? "current" : "pending"}
-          aria-current={index === currentStage ? "step" : undefined}>
-          <span aria-hidden="true">{complete ? <ActionIcon name="check" /> : index + 1}</span>
-          {t(`agentPipeline.progress.stage.${stage}`)}
-        </li>;
-      })}
-    </ol>
-    {verified && (localTest || review) && <div className="agents-pipeline-proofs">
-      {localTest && <div><ActionIcon name="check" /><strong>{t("agentPipeline.board.testsPassed")}</strong>
-        <span>{t("agentPipeline.testExitCode", { code: 0 })}</span></div>}
-      {review && <div><ActionIcon name="check" /><strong>{t("agentPipeline.board.reviewPassed")}</strong><span>{review.verdict}</span></div>}
-    </div>}
-    {taskBrief}
-    <div className="agents-mission-group-card task-mission-evidence">
-      {pipeline.isError && <p role="alert">{t("agentPipeline.loadFailed")}</p>}
-      {handoff.isError && <p role="alert">{t("agentPipeline.board.evidenceUnavailable")}</p>}
-      {start.isError && <p role="alert">{String(start.error)}</p>}
-      {actions.isError && <p role="alert">{String(actions.error)}</p>}
-      {recovery.isError && <p role="alert">{String(recovery.error)}</p>}
-      {openDraft.isError && <p role="alert">{String(openDraft.error)}</p>}
-      {[...(nextStep ? [nextStep] : []), ...latestRuns.filter(run => run !== nextStep)].map(renderRun)}
-      {olderAttempts.length > 0 && <details className="agents-task-disclosure">
-        <summary>{t("agentPipeline.board.previousAttempts", { count: olderAttempts.length })}</summary>
-        {olderAttempts.map(renderRun)}
-      </details>}
-      {evidence && <details className="agents-task-disclosure">
-        <summary>{t("agentPipeline.board.verificationEvidence")}</summary>
-        {evidence.checkout.headCommit && <p><code>{evidence.checkout.headCommit.slice(0, 12)} · {evidence.checkout.fingerprint}</code></p>}
-        {evidence.criteria.length > 0 && <ul>{evidence.criteria.map(criterion => <li key={criterion}>{criterion}</li>)}</ul>}
-        {evidence.steps.map(step => <div key={step.stepId} className="agents-task-field">
-          <strong>{step.title}</strong>
-          <p>{t(`agentPipeline.state.${step.state}`)}
-            {step.exitCode !== null && ` · ${t("agentPipeline.testExitCode", { code: step.exitCode })}`}
-            {step.verdict && ` · ${step.verdict}`}
-          </p>
-          {step.detail && <pre>{step.detail}</pre>}
-        </div>)}
-      </details>}
-      {submission && canPause && !submission.paused &&
-        <Button size="small" variant="ghost" disabled={actions.isPending} onClick={() => actions.mutate({
-          kind: "pause", planId: submission.planId, planVersion: submission.planVersion, paused: !submission.paused,
-        })}>
-          {t("agentPipeline.pause")}
-        </Button>}
-      {task?.externalRef?.linkedPrNumber &&
-        <PipelinePullRequest task={task} offline={offline} packaging={packaging}
-          verification={evidence?.phase === "ready_for_pr" && !handoff.isError && !planning && !start.isPending && !planApprovalPending
-            ? { projectPath, planId: evidence.planId, planVersion: evidence.planVersion, headSha: evidence.headSha } : null}
-          onRework={submission && onStart && !start.isPending ? ci => start.mutate({ previousPlan: submission.planId, ci }) : undefined} />}
-      <PipelineActivity events={history} runs={projectRuns} />
-      {limits && <details className="agents-task-disclosure">
-        <summary>{t("agentPipeline.capacity")}</summary>
-        <form key={JSON.stringify(limits)} onSubmit={event => {
-          event.preventDefault();
-          const form = new FormData(event.currentTarget);
-          const nextLimits: PipelineProjectLimits = {
-            project: Number(form.get("project")),
-            codex: Number(form.get("codex")),
-            claude_code: Number(form.get("claude_code")),
-            antigravity: Number(form.get("antigravity")),
-          };
-          actions.mutate({ kind: "configure", limits: nextLimits });
-        }}>
-          {capacityFields.map(field => <label key={field} className="agents-task-field">
-            {t(field === "project" ? "agentPipeline.capacityTotal" : `agentPipeline.engine.${field}`)}
-            <input type="number" name={field} min={1} max={4_294_967_295} required defaultValue={limits[field]} />
-          </label>)}
-          <Button type="submit" size="small" variant="ghost" disabled={actions.isPending}>{t("agentPipeline.saveCapacity")}</Button>
-        </form>
-      </details>}
-      {pipeline.data && <details className="agents-task-disclosure">
-        <summary>{t("agentPipeline.testConfiguration")}</summary>
-        <form key={JSON.stringify(testCommand ?? null)} onSubmit={event => {
-          event.preventDefault();
-          const data = new FormData(event.currentTarget);
-          const executable = data.get("program");
-          const argumentsText = data.get("args");
-          const program = typeof executable === "string" ? executable.trim() : "";
-          const args = typeof argumentsText === "string" ? argumentsText.split(/\r?\n/).filter(argument => argument.length > 0) : [];
-          actions.mutate({ kind: "set_test_command", command: program ? { program, args } : null });
-        }}>
-          <label className="agents-task-field">
-            {t("agentPipeline.testProgram")}
-            <input name="program" defaultValue={testCommand?.program} placeholder="pnpm" />
-          </label>
-          <label className="agents-task-field">
-            {t("agentPipeline.testArguments")}
-            <textarea name="args" defaultValue={testCommand?.args.join("\n")} placeholder="test" />
-          </label>
-          <Button type="submit" size="small" variant="ghost" disabled={actions.isPending}>{t("agentPipeline.saveTestCommand")}</Button>
-        </form>
-      </details>}
-      {task?.externalRef && <details className="agents-task-disclosure">
-        <summary>{t("agentPipeline.packaging.configuration")}</summary>
-        <form key={JSON.stringify(packaging ?? null)} onSubmit={event => {
-          event.preventDefault();
-          const data = new FormData(event.currentTarget);
-          const workflowField = data.get("workflow");
-          const artifactField = data.get("artifacts");
-          const workflow = typeof workflowField === "string" ? workflowField.trim() : "";
-          const artifacts = typeof artifactField === "string" ? artifactField.split(/\r?\n/).map(name => name.trim()).filter(Boolean) : [];
-          actions.mutate({ kind: "set_packaging", config: workflow || artifacts.length ? { workflow, artifacts } : null });
-        }}>
-          <label className="agents-task-field">
-            {t("agentPipeline.packaging.workflow")}
-            <input name="workflow" defaultValue={packaging?.workflow} placeholder="package.yml" />
-          </label>
-          <label className="agents-task-field">
-            {t("agentPipeline.packaging.artifacts")}
-            <textarea name="artifacts" defaultValue={packaging?.artifacts.join("\n")} />
-            <small>{t("agentPipeline.packaging.artifactSha", { expression: "${{ github.sha }}" })}</small>
-          </label>
-          <Button type="submit" size="small" variant="ghost" disabled={actions.isPending}>
-            {t("agentPipeline.packaging.save")}
-          </Button>
-        </form>
-      </details>}
+    <div className="pipeline-detail-layout">
+      <PipelineDetail scope={JSON.stringify([repoKey, taskId, submission?.planId, submission?.planVersion])}
+        runs={latestRuns} allRuns={runs} evidence={evidence} history={history} verification={verification}
+        savedView={savedView} onViewChange={onViewChange} renderRun={renderRun} titleOf={titleOf} trailing={pause} />
+      {onBack && task && <PipelineRequirements task={task} path={path} evidence={evidence} onOpenCodeDiff={onOpenCodeDiff} />}
     </div>
+    {task?.externalRef?.linkedPrNumber &&
+      <PipelinePullRequest task={task} offline={offline} packaging={packaging}
+        verification={evidence?.phase === "ready_for_pr" && !handoff.isError && !planning && !start.isPending && !planApprovalPending
+          ? { projectPath, planId: evidence.planId, planVersion: evidence.planVersion, headSha: evidence.headSha } : null}
+        onRework={submission && onStart && !start.isPending ? ci => start.mutate({ previousPlan: submission.planId, ci }) : undefined} />}
+    {settings && pipeline.data && <PipelineSettings data={pipeline.data} packagingEnabled={Boolean(task?.externalRef)}
+      busy={actions.isPending} saved={actions.isSuccess} error={actions.error}
+      onSave={action => actions.mutate(action)} onDismiss={() => { setSettings(false); requestAnimationFrame(() => settingsButton.current?.focus()); }} />}
   </section>;
 }

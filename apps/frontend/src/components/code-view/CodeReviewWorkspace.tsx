@@ -223,11 +223,13 @@ type ScratchContext = {
   draftCount: number;
 };
 
+type RequestedChangesView = CodeChangesView | { autoPath: string };
+
 type WorkspaceViewMemory = {
   showProjects: boolean;
   projectFilter: string;
   projectScrollTop: number;
-  changesView: CodeChangesView;
+  changesView: RequestedChangesView;
   autoRestoreDone: boolean;
 };
 
@@ -301,7 +303,7 @@ interface CodeGitHubTasksProps {
   }) => void;
   externalModalRequest?: {
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
-    worktree?: { repoKey: string; path: string; view: "local" | "branch" };
+    worktree?: { repoKey: string; path: string; view: "local" | "branch" | "auto" };
     task?: AgentTaskRecord;
     pipelineProof?: PipelineDraftPrProof;
     nonce: number;
@@ -397,7 +399,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     setExplorerTransition(undefined);
     setShowProjects(next);
   }, []);
-  const [changesView, setChangesView] = useState<CodeChangesView>(rememberedWorkspace?.changesView ?? "local");
+  const [changesView, setChangesView] = useState<RequestedChangesView>(rememberedWorkspace?.changesView ?? "local");
   const [autoRestoreDone, setAutoRestoreDone] = useState(rememberedWorkspace?.autoRestoreDone ?? false);
   const autoRestoreInFlightRef = useRef(false);
   const projectOpenRevisionRef = useRef(0);
@@ -1298,7 +1300,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
+  changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
@@ -1308,8 +1310,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   renderOutline: (outline?: React.ReactNode) => React.ReactNode;
   quickOpenInitially: boolean;
   filesInitially: boolean;
-  changesView: CodeChangesView;
-  onChangesView: (view: CodeChangesView) => void;
+  changesView: RequestedChangesView;
+  onChangesView: (view: RequestedChangesView) => void;
   worktreeBusy: boolean;
   focusWorktree: boolean;
   onSwitchWorktree?: (path: string) => void;
@@ -1576,6 +1578,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const worktrees = git?.worktrees;
   const modernChanges = Boolean(worktrees);
   const branch = api.branchFile ? changes.data?.branchChanges : undefined;
+  // Resolve once, against the destination checkout. Manual tab choices must survive later Git refreshes.
+  const autoPath = typeof requestedView === "string" ? null : requestedView.autoPath;
+  const autoReady = autoPath && worktrees?.some(item => item.current && item.path === autoPath);
+  const changesView = typeof requestedView === "string" ? requestedView
+    : autoReady && !changesInScope(changes.data, "all").length && branch?.files.length ? "branch" : "local";
+  useEffect(() => {
+    if (autoReady && !changes.isFetching) onChangesView(changesView);
+  }, [autoReady, changes.isFetching, changesView, onChangesView]);
   const branchView = view === "changes" && changesView === "branch" ? branch : undefined;
   const previousAvailable = Boolean(changes.data?.previousFiles && changes.data.previousStaged);
   const historical = view === "changes" && previousReview && previousAvailable && !branchView;
@@ -4446,7 +4456,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         setSelectedGitHubTask(null);
         onSetActivePrDiff(null);
         setView("changes");
-        onChangesView(worktree.view);
+        setGitScope("all");
+        setFilter("");
+        setReviewFilter("all");
+        setPreviousReview(false);
+        onChangesView(worktree.view === "auto" ? { autoPath: worktree.path } : worktree.view);
         if (worktree.path !== currentWorktreePath) {
           void onSwitchWorktreeAsync?.(worktree.path).catch(() => {
             onGlobalNotice({ text: t("agentsWorkspace.worktreeOpenFailed"), tone: "error" });

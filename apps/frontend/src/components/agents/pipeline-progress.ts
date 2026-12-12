@@ -68,3 +68,26 @@ export function pipelineProgress({
   }
   return { stage: "plan", status: "queued", tone: "neutral" } as const;
 }
+
+// The scheduler may append a prerequisite (such as project-tests) after its reviewer.
+// Keep independent steps in plan order, and tolerate incomplete plans from older clients.
+export function orderedPipelineRuns(
+  runs: readonly PipelineRun[],
+  plan: readonly { id: string; dependsOn: readonly string[] }[],
+  evidence: readonly { stepId: string }[] = [],
+) {
+  const pending = new Map(runs.map(run => [run.stepId, run]));
+  const dependencies = new Map(plan.map(step => [step.id, step.dependsOn]));
+  const started = runs.filter(run => run.startedAtMs != null)
+    .sort((a, b) => a.startedAtMs! - b.startedAtMs!);
+  const order = new Set([...plan.map(step => step.id), ...started.map(run => run.stepId),
+    ...evidence.map(step => step.stepId), ...pending.keys()]);
+  const ordered: PipelineRun[] = [];
+  while (pending.size) {
+    const id = [...order].find(id => pending.has(id) && !dependencies.get(id)?.some(dep => pending.has(dep)));
+    if (!id) break;
+    ordered.push(pending.get(id)!);
+    pending.delete(id);
+  }
+  return [...ordered, ...pending.values()];
+}

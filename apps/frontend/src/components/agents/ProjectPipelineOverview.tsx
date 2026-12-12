@@ -26,7 +26,7 @@ export interface PipelineMonitorProps {
   status: string;
   onFilter: (engine: string, status: string) => void;
   onOpenTask: (task: AgentTaskRecord) => void;
-  onOpenChanges?: (path: string, view: "local" | "branch") => void;
+  onOpenChanges?: (path: string, view: "local" | "branch" | "auto") => void;
   onOpenConversation?: (session: LocalAgentSession) => void;
   children: ReactNode;
 }
@@ -110,7 +110,7 @@ export function ProjectPipelineOverview({
               {onOpenConversation && <PipelineConversationButton projectPath={projectPath} compact
                 repoKey={repoKey} run={run} onOpen={onOpenConversation} />}
               {onOpenChanges && <Button size="small" variant="ghost" title={t("activeTask.openChanges")}
-                aria-label={t("activeTask.openChanges")} onClick={() => onOpenChanges(path, run.state === "completed" ? "branch" : "local")}>
+                aria-label={t("activeTask.openChanges")} onClick={() => onOpenChanges(path, "auto")}>
                 <ActionIcon name="diff" />
               </Button>}
             </div>

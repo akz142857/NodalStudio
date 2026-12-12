@@ -134,7 +134,7 @@ function renderWorkspace(props?: {
   workflowDrawerOpen?: boolean;
   managedWorktrees?: readonly ManagedWorktreeItem[];
   worktreeInspectRequest?: WorktreeInspectRequest;
-  onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
+  onOpenWorktreeChanges?: (path: string, view: "local" | "branch" | "auto") => void;
   codeReview?: CodeReviewPlatform;
   terminal?: TerminalPlatform;
   promptRequest?: AgentPromptRequest;

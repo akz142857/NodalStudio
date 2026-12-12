@@ -22,10 +22,11 @@ const activityLabels = {
   superseded: "agentPipeline.event.superseded",
 } as const;
 
-export function PipelineActivity({ events, runs, live, taskByEvent, openTask }: {
+export function PipelineActivity({ events, runs, live, taskByEvent, openTask, onLocate }: {
   events: readonly PipelineEvent[];
   runs: readonly PipelineRun[];
   live?: boolean;
+  onLocate?: (run: PipelineRun) => void;
   taskByEvent?: (event: PipelineEvent) => AgentTaskRecord | undefined;
   openTask?: (task: AgentTaskRecord) => void;
 }) {
@@ -33,8 +34,8 @@ export function PipelineActivity({ events, runs, live, taskByEvent, openTask }: 
   const listId = useId();
   const [expanded, setExpanded] = useState(false);
   const available = events.filter(event => Object.hasOwn(activityLabels, event.kind));
-  if (!available.length) return null;
-  const history = available.slice(live ? (expanded ? 0 : -4) : -12).reverse();
+  if (!available.length) return onLocate ? <p>{t("agentPipeline.detail.noActivity")}</p> : null;
+  const history = available.slice(live && !expanded ? -4 : 0).reverse();
   const today = new Date().toDateString();
   const byId = new Map(runs.map(run => [run.id, run]));
   const rows = <ol id={listId} className={live ? "agents-pipeline-activity-list" : undefined}
@@ -47,13 +48,14 @@ export function PipelineActivity({ events, runs, live, taskByEvent, openTask }: 
           ? "agentPipeline.state.checking" : activityLabels[event.kind as keyof typeof activityLabels];
         return <li key={event.sequence}>
           <time dateTime={when.toISOString()} title={formatDate(when, "local")}>
-            {live && when.toDateString() !== today && <span>{formatDate(when, "local", { month: "short", day: "numeric" })}</span>}
+            {when.toDateString() !== today && <span>{formatDate(when, "local", { month: "short", day: "numeric" })}</span>}
             {formatDate(when, "local", { timeStyle: "medium" })}
           </time>
           {task && (openTask ? <Button size="small" variant="ghost" onClick={() => openTask(task)}>{task.title}</Button>
             : ` · ${task.title}`)}
-          {!live && " · "}
           <span>{t(label)}{run && ` · ${t(`agentPipeline.engine.${run.engine}`)}`}</span>
+          {onLocate && <small>v{event.planVersion}</small>}
+          {run && onLocate && <Button variant="ghost" size="small" onClick={() => onLocate(run)}>{t("agentPipeline.detail.openStep")}</Button>}
         </li>;
       })}
     </ol>;
@@ -67,8 +69,5 @@ export function PipelineActivity({ events, runs, live, taskByEvent, openTask }: 
     </div>
     {rows}
   </section>;
-  return <details className="agents-task-disclosure">
-    <summary>{t("agentPipeline.activity")}</summary>
-    {rows}
-  </details>;
+  return rows;
 }

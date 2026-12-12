@@ -2012,7 +2012,7 @@ export function App() {
   const [pendingGitHubTaskUrl, setPendingGitHubTaskUrl] = useState<ParsedGitHubUrl | null>(null);
   const [externalTaskModalRequest, setExternalTaskModalRequest] = useState<{
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
-    worktree?: { repoKey: string; path: string; view: "local" | "branch" };
+    worktree?: { repoKey: string; path: string; view: "local" | "branch" | "auto" };
     task?: AgentTaskRecord;
     pipelineProof?: PipelineDraftPrProof;
     nonce: number;
@@ -2070,7 +2070,7 @@ export function App() {
     setWorktreeInspectRequest({ repoKey: managedRepoKey, path, nonce: worktreeInspectNonce.current });
     switchWorkspace("agents");
   }
-  function openManagedWorktreeChanges(path: string, view: "local" | "branch") {
+  function openManagedWorktreeChanges(path: string, view: "local" | "branch" | "auto") {
     if (!managedRepoKey || !hasCodeWorkspace) return;
     externalTaskModalNonceRef.current += 1;
     setExternalTaskModalRequest({

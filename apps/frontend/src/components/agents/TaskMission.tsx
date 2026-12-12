@@ -75,25 +75,7 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
     ? `${t(test.passed ? "taskEvidence.pass" : "taskEvidence.fail")}${testStale ? ` · ${t("taskEvidence.stale")}` : ""}`
     : comparison && !verifying ? t(`taskEvidence.${status}`) : undefined;
 
-  const brief = <section className="agents-mission-group">
-    <h3 className="agents-mission-group-title">{t("taskEvidence.title")}</h3>
-    <div className="agents-mission-group-card task-mission-evidence">
-      {!fullPage && <strong>{task.title}</strong>}
-      <small className="agents-task-worktree" title={path ?? undefined}>
-        {t("taskEvidence.worktree")} · {path ? worktreeName || worktreePathKey(path).split("/").at(-1)
-          : t(fullPage && task.stage === "plan" ? "agentPipeline.board.worktreePending" : "taskEvidence.missingTree")}
-      </small>
-      {task.goal.trim() !== task.title.trim() && <div className="agents-task-field">
-        <strong>{t("taskEvidence.goal")}</strong><p>{task.goal}</p>
-      </div>}
-      {task.acceptanceCriteria && <div className="agents-task-field">
-        <strong>{t("taskEvidence.criteria")}</strong><p>{task.acceptanceCriteria}</p>
-      </div>}
-      {path && onOpenCodeDiff && <div className="agents-task-actions">
-        <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
-        <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
-      </div>}
-      {(comparison || migration || test) && <details className="agents-task-disclosure"
+  const verification = (comparison || migration || test) && <details className="agents-task-disclosure"
         onToggle={event => setVerificationOpen(event.currentTarget.open)}>
         <summary>{summaryTag ? `${t("taskEvidence.verification")} · ${summaryTag}` : t("taskEvidence.verification")}</summary>
         {verifying && <p className="agents-task-meta" role="status">{t("agentsWorkspace.contextReadingChanges")}</p>}
@@ -110,12 +92,32 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
           void checkout.refetch();
           if (comparison) void snapshots.refetch();
         }}>{t("taskEvidence.refreshEvidence")}</Button>}
-      </details>}
+      </details>;
+
+  const brief = <section className="agents-mission-group">
+    <h3 className="agents-mission-group-title">{t("taskEvidence.title")}</h3>
+    <div className="agents-mission-group-card task-mission-evidence">
+      <strong>{task.title}</strong>
+      <small className="agents-task-worktree" title={path ?? undefined}>
+        {t("taskEvidence.worktree")} · {path ? worktreeName || worktreePathKey(path).split("/").at(-1)
+          : t(fullPage && task.stage === "plan" ? "agentPipeline.board.worktreePending" : "taskEvidence.missingTree")}
+      </small>
+      {task.goal.trim() !== task.title.trim() && <div className="agents-task-field">
+        <strong>{t("taskEvidence.goal")}</strong><p>{task.goal}</p>
+      </div>}
+      {task.acceptanceCriteria && <div className="agents-task-field">
+        <strong>{t("taskEvidence.criteria")}</strong><p>{task.acceptanceCriteria}</p>
+      </div>}
+      {path && onOpenCodeDiff && <div className="agents-task-actions">
+        <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
+        <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
+      </div>}
+      {verification}
     </div>
   </section>;
   const pipelineEnabled = pipeline && runtime.data?.distribution === "community";
   if (fullPage && pipelineEnabled) {
-    return <MissionPipeline {...pipeline} repoKey={task.repoKey} taskId={task.id} taskBrief={brief} />;
+    return <MissionPipeline {...pipeline} repoKey={task.repoKey} taskId={task.id} verification={verification} onOpenCodeDiff={onOpenCodeDiff} />;
   }
   return <div className="agents-mission-stack">
     {brief}

@@ -560,7 +560,7 @@ export function AgentsWorkspace({
   managedWorktrees?: readonly ManagedWorktreeItem[];
   worktreeInspectRequest?: WorktreeInspectRequest | null;
   onConsumeWorktreeInspect?: (nonce: number) => void;
-  onOpenWorktreeChanges?: (path: string, view: "local" | "branch") => void;
+  onOpenWorktreeChanges?: (path: string, view: "local" | "branch" | "auto") => void;
   onOpenModelComparison?: (after: DatabaseSnapshot, changes: SchemaChangeSet) => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
@@ -891,6 +891,14 @@ export function AgentsWorkspace({
   }, [drawerOpen]);
   const pipelineTask = pipelineAvailable && pipelineLocation?.repoKey === repoKey
     ? activeRepoTasks.find(task => task.repoKey === repoKey && task.id === pipelineLocation.taskId) : undefined;
+  const pageOffsets = useRef(new Map<string, number>());
+  const pageKey = JSON.stringify([repoKey, pipelineTask?.id, pipelineView.workers]);
+  const pipelinePageRef = useCallback((page: HTMLElement | null) => {
+    if (!page) return;
+    const offsets = pageOffsets.current;
+    page.scrollTop = offsets.get(pageKey) ?? 0;
+    return () => { offsets.set(pageKey, page.scrollTop); };
+  }, [pageKey]);
   const legacyEngines = useQuery({ queryKey: ["legacy-agent-engines"], queryFn: getLegacySessionEngines,
     enabled: nativeSessionsEnabled, staleTime: Infinity, retry: false });
   const historyReaders = new Set<LocalSessionEngine>(!offlineMode && remoteAiAllowed && legacyEngines.isSuccess
@@ -3141,8 +3149,16 @@ export function AgentsWorkspace({
 
   function renderTaskMission(task: AgentTaskRecord, fullPage = false) {
     const inProject = task.repoKey === repoKey;
+    const live = new Map<string, { roleId: string; activity: PipelineRoleActivity }>();
+    if (fullPage) {
+      for (const [roleId, activities] of activityByRole) {
+        for (const activity of activities) {
+          if (activity.running && activity.task.id === task.id) live.set(activity.runId, { roleId, activity });
+        }
+      }
+    }
     const decisions = pipelineDecisions.get(task.id);
-    const planApprovalPending = decisions?.some(decision => decision.kind === "plan_approval");
+    const approvalId = decisions?.find(decision => decision.kind === "plan_approval")?.planId;
     const humanQuestion = decisions?.some(decision => decision.kind === "human_question");
     return <TaskMission key={task.id} task={task} repoKey={repoKey} runs={runs} fullPage={fullPage}
       worktreeName={selectedLocalSession?.taskId === task.id ? sessionGitWorktree?.branch ?? selectedLocalSession.branch : undefined}
@@ -3155,11 +3171,26 @@ export function AgentsWorkspace({
         offline: offlineMode,
         planning: planningTasks.includes(`${repoKey}:${task.id}`),
         planningError: pipelineStartErrors[`${repoKey}:${task.id}`],
-        planApprovalPending,
+        planApprovalPending: Boolean(approvalId),
+        onOpenPlan: approvalId ? () => setMissionReader({ kind: "plan", planId: approvalId }) : undefined,
         humanQuestion,
         decisionPanel: renderPipelineDecisions(task.id),
         startBlockedReason: pipelineStartBlockedReason,
         onOpenConversation: locatePipelineConversation,
+        savedView: fullPage ? pipelineView.detail : undefined,
+        onViewChange: fullPage ? detail => setPipelineView(previous => ({ ...previous, detail })) : undefined,
+        onBack: fullPage ? openPipelineBoard : undefined,
+        outputFor: runId => {
+          const target = runId ? live.get(runId) : [...live.values()].find(item => !item.activity.step);
+          if (!target) return;
+          return () => {
+            setDetailsTab(null);
+            setConversationCanvasRepoKey(null);
+            setEditingRole(null);
+            setTaskConversation({ repoKey, ...target });
+          };
+        },
+        onOpenChanges: onOpenWorktreeChanges ? path => onOpenWorktreeChanges(path, "auto") : undefined,
         onOpenDraftPr: task.externalRef?.kind === "issue" && !task.externalRef.linkedPrNumber && !offlineMode
           ? proof => openDraftPr(task, proof) : undefined,
         onStart: task.interactionMode !== "review" && task.stage !== "done" && !task.isWorktreeSnapshot && !pipelineStartBlockedReason
@@ -5407,17 +5438,11 @@ Task: `
         </header>}
         {/* Session Canvas */}
         {showPipeline && <div className="agents-pipeline-slot">
-          {pipelineTask ? <div className="agents-pipeline-page">
+          {pipelineTask ? <div ref={pipelinePageRef} className="agents-pipeline-page">
           <div className="agents-pipeline-content agents-pipeline-detail">
-            <nav aria-label={t("agentPipeline.board.title")}>
-              <Button size="small" variant="ghost" onClick={openPipelineBoard}>
-                <ActionIcon name="chevronLeft" /> {t("agentPipeline.board.title")}
-              </Button>
-            </nav>
-            <h2>{pipelineTask.title}</h2>
             {renderTaskMission(pipelineTask, true)}
           </div>
-        </div> : pipelineAvailable ? <ProjectPipelineBoard key={repoKey} projectPath={sessionProjectRoot}
+        </div> : pipelineAvailable ? <ProjectPipelineBoard pageRef={pipelinePageRef} key={repoKey} projectPath={sessionProjectRoot}
           repoKey={repoKey} tasks={activeRepoTasks} decisionsByTask={pipelineDecisions}
           planningTasks={planningTasks} planningErrors={pipelineStartErrors} plansByTask={pipelinePlansByTask}
           view={pipelineView} onViewChange={view => setPipelineView({ ...view, repoKey })}
