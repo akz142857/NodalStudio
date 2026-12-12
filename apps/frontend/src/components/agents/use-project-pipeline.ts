@@ -1,6 +1,12 @@
 import { useEffect } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { getAgentPipeline, onAgentPipelineChange, type ProjectPipeline } from "../../platform/agent-pipeline";
+
+// Without cached data a retry temporarily changes error to pending. Keep the
+// failure visible until a successful response, including a valid null handoff.
+export function pipelineLoadFailed(query: Pick<UseQueryResult, "isError" | "isPending" | "isFetched">) {
+  return query.isError || (query.isPending && query.isFetched);
+}
 
 export function useProjectPipeline(projectPath: string, repoKey: string, enabled = true) {
   const queryClient = useQueryClient();

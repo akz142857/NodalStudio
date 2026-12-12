@@ -78,6 +78,41 @@ describe("agent-orchestration", () => {
     });
   });
 
+  it("resolves unconfigured automatic queue workers from the current same-engine Lead on each revision", () => {
+    const worker: AgentRoleRecord = {
+      ...devRole, id: "nodal-pipeline-developer-codex", nativeTool: "codex", createdBy: "system",
+      runtime: { useWorkspaceDefault: false, cliSandbox: "workspace_write" },
+    };
+    function roster(model: string, backgroundProjectPath?: string) {
+      const lead = { ...leadRole, runtime: { model } };
+      return buildOrchestratorTurnConfig({
+        repoKey: "repo-1", leadSession: lead, backgroundProjectPath,
+        sessions: [
+          lead, worker,
+          { ...worker, id: "nodal-pipeline-reviewer-codex", presetKey: "reviewer", runtime: { cliSandbox: "plan_readonly" } },
+          { ...worker, id: "nodal-pipeline-custom", runtime: { model: "custom" } },
+          { ...worker, id: "nodal-pipeline-default", runtime: { model: null } },
+          { ...worker, id: "nodal-pipeline-claude", nativeTool: "claude_code" },
+          { ...worker, id: "nodal-pipeline-workspace", runtime: { useWorkspaceDefault: true } },
+          { ...worker, id: "manual", createdBy: "user" },
+        ],
+        workspaceDefaults: { nativeTool: "codex", model: "workspace", cliSandbox: "workspace_write", reasoningEffort: "default", fastMode: false },
+        nativeTools: [], defaultNativeTool: "codex", providerSessionIdBySession: {}, sessionScopeKey: id => id,
+        orchestratorMode: "orchestrate", autonomyLevel: "L2", preferCrossEngineReview: true, contextFiles: [],
+      }).roster;
+    }
+    const first = roster("gpt-6.3-astra", "/project");
+    const revised = roster("gpt-6.2-sol", "/project");
+    expect(revised.map(role => role.model)).toEqual([
+      "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol", "custom", null, null, "workspace", null,
+    ]);
+    expect(revised[1]).toMatchObject({ cliSandbox: "workspace_write", canEditWorkspace: true });
+    expect(revised[2]).toMatchObject({ cliSandbox: "plan_readonly", canEditWorkspace: false });
+    expect(first[1].model).toBe("gpt-6.3-astra");
+    expect(roster("gpt-6.2-sol")[1].model).toBeNull();
+    expect(worker.runtime?.model).toBeUndefined();
+  });
+
   it("builds orchestrator turn config with live roster availability and session ids", () => {
     const cfg = buildOrchestratorTurnConfig({
       repoKey: "repo-1",

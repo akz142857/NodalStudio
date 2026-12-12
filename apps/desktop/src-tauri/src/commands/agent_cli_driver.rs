@@ -1125,6 +1125,15 @@ fn prepare_bound_cli_launch(
                     mcp.server_name
                 ));
                 codex_overrides.push(format!("mcp_servers.{}.enabled=true", mcp.server_name));
+                // A read-only Lead cannot answer Codex MCP prompts. Only the scoped
+                // planning endpoint can submit proposals to Nodal's own approval flow.
+                if extras.read_only && mcp.queue_planning && mcp.server_name == "nodal_orchestrator"
+                {
+                    codex_overrides.push(
+                        r#"mcp_servers.nodal_orchestrator.tools.nodal_plan_upsert.approval_mode="approve""#
+                            .into(),
+                    );
+                }
                 extra_env.push((env_key, mcp.bearer_token.clone()));
             }
             if extras.codex_app_server {
@@ -4058,6 +4067,7 @@ mod tests {
         ));
 
         let endpoint = ScopedMcpEndpoint {
+            queue_planning: false,
             server_name: "nodal_orchestrator".into(),
             url: "http://127.0.0.1:4242/mcp/ctx_1".into(),
             bearer_token: "tok_secret_123".into(),
@@ -4603,8 +4613,57 @@ mod tests {
     }
 
     #[test]
+    fn only_queue_leads_can_submit_plans_to_nodal_without_a_codex_prompt() {
+        for (server, queue_planning, read_only, expected) in [
+            ("nodal_orchestrator", true, true, true),
+            ("nodal_orchestrator", false, true, false),
+            ("nodal_orchestrator", true, false, false),
+            ("nodal_db", true, true, false),
+        ] {
+            for codex_app_server in [false, true] {
+                let extras = CliLaunchExtras {
+                    codex_app_server,
+                    read_only,
+                    mcp_endpoints: vec![ScopedMcpEndpoint {
+                        server_name: server.into(),
+                        queue_planning,
+                        url: "http://127.0.0.1:4242/mcp/ctx_1".into(),
+                        bearer_token: "test".into(),
+                    }],
+                    ..CliLaunchExtras::default()
+                };
+                let launch =
+                    prepare_cli_launch(AgentNativeToolKind::Codex, "plan", None, &extras).unwrap();
+                let approvals: Vec<_> = launch
+                    .args
+                    .iter()
+                    .filter(|arg| arg.contains("approval"))
+                    .map(String::as_str)
+                    .collect();
+                if expected {
+                    assert_eq!(
+                        approvals,
+                        [
+                            r#"mcp_servers.nodal_orchestrator.tools.nodal_plan_upsert.approval_mode="approve""#
+                        ]
+                    );
+                    assert!(
+                        launch
+                            .args
+                            .iter()
+                            .any(|a| a == r#"sandbox_mode="read-only""#)
+                    );
+                } else {
+                    assert!(approvals.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn prepare_cli_launch_sets_mcp_tool_timeout_across_engines() {
         let endpoint = ScopedMcpEndpoint {
+            queue_planning: false,
             server_name: "nodal_orchestrator".into(),
             url: "http://127.0.0.1:43210/mcp/ctx_1".into(),
             bearer_token: "tok_abc".into(),
@@ -4637,11 +4696,13 @@ mod tests {
     #[test]
     fn prepare_cli_launch_supports_dual_mcp_endpoints_and_direct_nodal_db() {
         let orch_ep = ScopedMcpEndpoint {
+            queue_planning: false,
             server_name: "nodal_orchestrator".into(),
             url: "http://127.0.0.1:43210/mcp/ctx_1".into(),
             bearer_token: "tok_lead".into(),
         };
         let db_ep = ScopedMcpEndpoint {
+            queue_planning: false,
             server_name: "nodal_db".into(),
             url: "http://127.0.0.1:43210/mcp-db/dbctx_1".into(),
             bearer_token: "tok_db_only".into(),
@@ -4739,6 +4800,7 @@ mod tests {
     #[test]
     fn prepare_cli_launch_injects_nodal_browser_for_all_engines() {
         let browser_ep = ScopedMcpEndpoint {
+            queue_planning: false,
             server_name: "nodal_browser".into(),
             url: "http://127.0.0.1:43210/mcp-browser/brctx_1".into(),
             bearer_token: "tok_browser_1".into(),

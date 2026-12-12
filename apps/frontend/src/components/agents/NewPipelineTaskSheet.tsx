@@ -3,6 +3,8 @@ import { useMutation } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
+import type { AutonomyLevel } from "../../platform/agent-cli-driver";
+import { AUTONOMY_LEVELS, DEFAULT_AUTONOMY, limitAutonomy } from "./task-autonomy";
 import { parseAgentError } from "../../platform/agent-models";
 import { generateAgentRecordId, saveAgentTask } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
@@ -15,14 +17,16 @@ const fields = [
 ] as const;
 type TaskField = typeof fields[number]["name"];
 
-function readTaskField(form: FormData, name: TaskField | "verification") {
+function readTaskField(form: FormData, name: TaskField) {
   const value = form.get(name);
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function NewPipelineTaskSheet({ repoKey, canPlan, related, onDismiss, onCreate }: {
+export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, related, onDismiss, onCreate }: {
   repoKey: string;
   canPlan: boolean;
+  ceiling?: AutonomyLevel | null;
+  autoRework?: boolean;
   related?: { taskId: string; runId: string; title: string };
   onDismiss: () => void;
   onCreate: (task: AgentTaskRecord, start: boolean) => void;
@@ -31,6 +35,8 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, related, onDismiss, onC
   const id = useId();
   const formRef = useRef<HTMLFormElement>(null);
   const submitting = useRef(false);
+  const [selectedLevel, setSelectedLevel] = useState<AutonomyLevel>(() => limitAutonomy(DEFAULT_AUTONOMY, ceiling));
+  const level = limitAutonomy(selectedLevel, ceiling);
   const [missing, setMissing] = useState<readonly TaskField[]>([]);
   const create = useMutation({
     mutationFn: async ({ task }: { task: AgentTaskRecord; start: boolean }) => {
@@ -60,8 +66,8 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, related, onDismiss, onC
       title: readTaskField(data, "title"), goal: readTaskField(data, "goal"), acceptanceCriteria: readTaskField(data, "criteria"),
       ...(related ? { relatedFailure: { taskId: related.taskId, runId: related.runId } } : {}),
       options: {
-        verification: readTaskField(data, "verification"), priority: Number(data.get("priority")),
-        budget: Number(data.get("budget")), confirmEach: data.has("confirmEach"),
+        priority: Number(data.get("priority")),
+        autonomy: level, confirmEach: level === "L1",
       },
       stage: "plan", revision: 1, deviceWorktreePath: null, baseCommit: null, targetCommit: null,
       isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [],
@@ -71,12 +77,11 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, related, onDismiss, onC
     create.mutate({ task, start }, { onSuccess: (_, saved) => onCreate(saved.task, saved.start) });
   }
 
-  return <ModalSurface labelledBy={`${id}-heading`} describedBy={canPlan ? `${id}-hint` : undefined} onDismiss={dismiss}>
+  return <ModalSurface labelledBy={`${id}-heading`} onDismiss={dismiss}>
     <form ref={formRef} className="ds-surface agents-task-dialog agents-task-form agents-pipeline-task-sheet" noValidate
       onSubmit={event => { event.preventDefault(); submit(event.currentTarget, canPlan); }}>
       <header>
         <h2 id={`${id}-heading`}>{t("agentsWorkspace.newTask")}</h2>
-        {canPlan && <p id={`${id}-hint`} className="agents-task-meta">{t("agentPipeline.board.planningHint")}</p>}
       </header>
       <fieldset className="agents-pipeline-task-fields" disabled={create.isPending}
         onInput={event => {
@@ -97,32 +102,50 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, related, onDismiss, onC
           return <div key={field.name} className="agents-task-field">
             <label htmlFor={fieldId}>{t(field.label)}</label>
             {field.name === "title" ? <input {...props} data-modal-focus autoComplete="off" />
-              : <textarea {...props} rows={3} wrap="soft" />}
+              : <textarea {...props} rows={field.name === "goal" ? 6 : 2} wrap="soft" />}
             {invalid && <p id={`${fieldId}-error`} className="agents-task-error" role="alert">{t(field.required)}</p>}
           </div>;
         })}
-        <details className="pipeline-advanced">
-          <summary>{t("agentPipeline.l4.advanced")}</summary>
-          <p className="agents-task-meta">{t("agentPipeline.l4.inherit")}</p>
-          <label>{t("agentPipeline.l4.custom")}<textarea rows={2} name="verification" maxLength={2000} placeholder={t("agentPipeline.l4.autoCheck")} /></label>
-          <label>{t("agentPipeline.l4.priority")}<select name="priority" defaultValue="0">
-            <option value="1">{t("agentPipeline.l4.high")}</option>
-            <option value="0">{t("agentPipeline.l4.normal")}</option>
-            <option value="-1">{t("agentPipeline.l4.low")}</option>
-          </select></label>
-          <label>{t("agentPipeline.l4.budget")}<select name="budget" defaultValue="2">
-            {[0, 1, 2, 3, 4].map(n => <option value={n} key={n}>{n}</option>)}
-          </select></label>
-          <label><input type="checkbox" name="confirmEach" />{t("agentPipeline.l4.confirmEach")}</label>
-        </details>
+        <div className="pipeline-task-plan">
+          <div className="pipeline-task-plan-heading">
+            <strong id={`${id}-level`}>{t("agentPipeline.board.planLevel")}</strong>
+            {ceiling && ceiling !== "L4" && <span className="agents-task-meta">{t("agentPipeline.board.limit", { level: ceiling })}</span>}
+          </div>
+          <div className="pipeline-task-segments pipeline-task-levels" role="radiogroup" aria-labelledby={`${id}-level`} aria-describedby={`${id}-hint`}>
+            {AUTONOMY_LEVELS.map(value => <label key={value}>
+              <input type="radio" name="autonomy" value={value} checked={level === value}
+                disabled={limitAutonomy(value, ceiling) !== value} onChange={() => setSelectedLevel(value)} />
+              <span><b>{value}</b> {t(`agentPipeline.board.level${value}`)}</span>
+            </label>)}
+          </div>
+          <p id={`${id}-hint`} className="agents-task-meta" aria-live="polite">
+            {level === "L4" && autoRework === false
+              ? t("agentPipeline.board.reworkOff")
+              : t(`agentsWorkspace.orchestrator.autonomy${level}Desc`)}
+            {autoRework && (level === "L2" || level === "L3") && <> · {t("agentPipeline.board.reworkOn")}</>}
+          </p>
+        </div>
+        <div className="pipeline-task-options">
+          <div className="pipeline-task-setting">
+            <span id={`${id}-priority`}>{t("agentPipeline.l4.priority")}</span>
+            <div className="pipeline-task-segments pipeline-task-priority" role="radiogroup"
+              aria-labelledby={`${id}-priority`} aria-describedby={`${id}-priority-hint`}>
+              {(["low", "normal", "high"] as const).map((name, index) => <label key={name}>
+                <input type="radio" name="priority" value={index - 1} defaultChecked={name === "normal"} />
+                <span>{t(`agentPipeline.l4.${name}`)}</span>
+              </label>)}
+            </div>
+          </div>
+          <p className="agents-task-meta" id={`${id}-priority-hint`}>{t("agentPipeline.board.priorityHint")}</p>
+        </div>
       </fieldset>
-      {create.isError && <p className="agents-task-error" role="alert">{parseAgentError(create.error).message}</p>}
       <footer className="agents-task-actions">
-        <Button variant="secondary" disabled={create.isPending} onClick={dismiss}>{t("codeReview.cancel")}</Button>
-        {canPlan && <Button variant="secondary" disabled={create.isPending} busy={create.isPending && !create.variables?.start}
+        {create.isError && <p className="agents-task-error" role="alert">{parseAgentError(create.error).message}</p>}
+        {canPlan && <Button variant="ghost" className="pipeline-save-draft" disabled={create.isPending} busy={create.isPending && !create.variables?.start}
           onClick={() => { if (formRef.current) submit(formRef.current, false); }}>
           {t("agentPipeline.board.saveDraft")}
         </Button>}
+        <Button variant="secondary" disabled={create.isPending} onClick={dismiss}>{t("codeReview.cancel")}</Button>
         <Button type="submit" variant="primary" disabled={create.isPending} busy={create.isPending && (!canPlan || create.variables?.start)}>
           {t(canPlan ? "agentPipeline.board.createAndPlan" : "agentPipeline.board.createTask")}
         </Button>

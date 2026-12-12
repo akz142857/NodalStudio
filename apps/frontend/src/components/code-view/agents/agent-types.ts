@@ -1,4 +1,5 @@
 import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
+import type { AutonomyLevel } from "../../../platform/agent-cli-driver";
 import type { AgentErrorCode, AgentProviderKind } from "../../../platform/agent-models";
 
 export interface AgentConnectionRecord {
@@ -183,7 +184,7 @@ export interface AgentTaskEvidenceBundle {
 
 export interface AgentTaskRecord {
   relatedFailure?: { taskId: string; runId: string };
-  options?: { priority: number; budget: number; verification: string; confirmEach: boolean };
+  options?: { priority: number; budget?: number; verification?: string; confirmEach: boolean; autonomy?: AutonomyLevel };
   id: string;
   repoKey: string;
   title: string;
@@ -298,6 +299,13 @@ export interface AgentRunRecord {
   startedAt: string;
   completedAt: string | null;
 }
+
+export const NATIVE_TOOL_LABELS: Record<AgentNativeTool, string> = {
+  codex: "Codex",
+  claude_code: "Claude Code",
+  antigravity: "Google Antigravity",
+  opencode: "OpenCode",
+};
 
 export const AGENT_NATIVE_TOOLS: readonly AgentNativeTool[] = [
   "codex",

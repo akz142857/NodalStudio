@@ -170,7 +170,7 @@ pub enum PipelineOutcome {
     Interrupted,
 }
 
-/// A scoped L4 correction. The queue commits this plan snapshot and all new
+/// A scoped correction within the approved plan. The queue commits this plan snapshot and all new
 /// attempts with the failed check, or keeps just the original failure.
 pub struct PipelineRework {
     pub expected_plan: String,
@@ -347,10 +347,13 @@ async fn next_attempt(
     Ok(next)
 }
 
-async fn rework_limit(
+// An older task may have explicitly disabled or restricted automatic fixes.
+// For new tasks, do not repeat an already failed check on the same checkout.
+async fn allow_rework(
     tx: &mut Transaction<'_, Sqlite>,
     failed: &PipelineRun,
-) -> Result<i64, SnapshotStoreError> {
+    now: i64,
+) -> Result<bool, SnapshotStoreError> {
     let raw: String = sqlx::query_scalar(
         "SELECT execution_json FROM local_pipeline_plans WHERE plan_id=? AND plan_version=?",
     )
@@ -364,15 +367,45 @@ async fn rework_limit(
         .as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         .unwrap_or_default();
-    let max = if evidence["verification"]["progress"] == true {
-        4
-    } else {
-        2
-    };
-    Ok(config["options"]["budget"]
-        .as_i64()
-        .unwrap_or(2)
-        .clamp(0, max))
+    let options = &config["options"];
+    if !options.is_object() || options.get("budget").is_some() {
+        let max = if evidence["verification"]["progress"] == true {
+            4
+        } else {
+            2
+        };
+        let limit = options["budget"].as_i64().unwrap_or(2).clamp(0, max);
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM local_pipeline_events e
+             JOIN local_pipeline_plans p USING(plan_id,plan_version)
+             JOIN local_pipeline_plans q ON q.plan_id=? AND q.plan_version=?
+             WHERE p.task_id=q.task_id AND p.repo_key=q.repo_key AND e.kind='rework'",
+        )
+        .bind(&failed.plan_id)
+        .bind(failed.plan_version)
+        .fetch_one(&mut **tx)
+        .await?;
+        return Ok(used < limit);
+    }
+    let fingerprint = evidence["afterFingerprint"].as_str().unwrap_or_default();
+    let stalled = matches!(fingerprint, "" | "unavailable")
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM local_pipeline_runs
+             WHERE plan_id=? AND plan_version=? AND step_id=? AND attempt<?
+             AND state='failed' AND json_valid(result_json)
+             AND json_extract(result_json,'$.afterFingerprint')=?)",
+        )
+        .bind(&failed.plan_id)
+        .bind(failed.plan_version)
+        .bind(&failed.step_id)
+        .bind(failed.attempt)
+        .bind(fingerprint)
+        .fetch_one(&mut **tx)
+        .await?;
+    if stalled {
+        record_run_event(tx, failed, "rework_stalled", None, now).await?;
+    }
+    Ok(!stalled)
 }
 
 // Re-read the rollout switch under the same write lock as the follow-up.
@@ -381,13 +414,27 @@ async fn can_automate(
     tx: &mut Transaction<'_, Sqlite>,
     run: &PipelineRun,
 ) -> Result<bool, SnapshotStoreError> {
-    Ok(sqlx::query_scalar("SELECT CASE WHEN NOT json_valid(q.execution_json) THEN 1
-            WHEN json_type(q.execution_json, '$.policy') IS NULL THEN 1
-            ELSE COALESCE(json_extract(q.execution_json,'$.policy.rollout')='auto' AND p.rollout='auto'
-              AND (p.autonomy IS NULL OR p.autonomy='L4'),0) END
-        FROM local_pipeline_plans q LEFT JOIN local_pipeline_policy p USING(repo_key)
-        WHERE q.plan_id=? AND q.plan_version=?")
-        .bind(&run.plan_id).bind(run.plan_version).fetch_one(&mut **tx).await?)
+    Ok(sqlx::query_scalar(
+        "SELECT CASE WHEN NOT json_valid(q.execution_json) THEN 0
+            WHEN json_type(q.execution_json, '$.policy') IS NULL
+              THEN json_extract(a.payload_json,'$.autonomyLevel')='L4'
+            ELSE COALESCE(json_extract(q.execution_json,'$.policy.rollout')='auto'
+              AND p.rollout='auto'
+              AND (p.autonomy IS NULL OR p.autonomy >= json_extract(a.payload_json,'$.autonomyLevel'))
+              AND (json_extract(a.payload_json,'$.autonomyLevel')='L4'
+                OR (json_extract(q.execution_json,'$.approvedPlanRework')=1
+                  AND (json_extract(a.payload_json,'$.autonomyLevel')='L3'
+                    OR (json_extract(a.payload_json,'$.autonomyLevel')='L2'
+                      AND json_extract(a.payload_json,'$.approvedByHuman')=1)))),0) END
+         FROM local_pipeline_plans q JOIN local_orchestrator_plans a ON a.id=q.plan_id
+         LEFT JOIN local_pipeline_policy p ON p.repo_key=q.repo_key
+         WHERE q.plan_id=? AND q.plan_version=?",
+    )
+    .bind(&run.plan_id)
+    .bind(run.plan_version)
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(false))
 }
 
 async fn retry_environment(
@@ -477,24 +524,21 @@ async fn queue_rework(
     {
         return Ok(());
     }
+    if !allow_rework(tx, failed, now).await? {
+        return Ok(());
+    }
     let changed = sqlx::query(
         "UPDATE local_orchestrator_plans
          SET payload_json = ?1, updated_at = json_extract(?1, '$.updatedAt')
          WHERE id = ?2 AND payload_json = ?3
-           AND json_extract(payload_json, '$.autonomyLevel') = 'L4'
            AND json_extract(payload_json, '$.version') = ?4
            AND json_extract(payload_json, '$.approvedVersion') = ?4
-           AND json_extract(payload_json, '$.approved') = 1
-           AND (SELECT COUNT(*) FROM local_pipeline_events e
-               JOIN local_pipeline_plans p USING(plan_id,plan_version)
-               JOIN local_pipeline_plans q ON q.plan_id=?2 AND q.plan_version=?4
-               WHERE p.task_id=q.task_id AND p.repo_key=q.repo_key AND e.kind='rework') < ?5",
+           AND json_extract(payload_json, '$.approved') = 1",
     )
     .bind(&fix.updated_plan)
     .bind(&failed.plan_id)
     .bind(&fix.expected_plan)
     .bind(failed.plan_version)
-    .bind(rework_limit(tx, failed).await?)
     .execute(&mut **tx)
     .await?;
     if changed.rows_affected() == 0 {
@@ -2546,9 +2590,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn l4_rework_is_bounded_and_rechecks_dependencies_after_every_fix() {
+    async fn rework_respects_plan_approval_and_current_policy() {
         let store = l4_store_with_test_and_review().await;
-        for attempt in 1..=3 {
+        let run = store.list_pipeline_runs("repo").await.unwrap().remove(0);
+        for (level, human, scoped, rollout, ceiling, allowed) in [
+            ("L1", true, true, "auto", "L4", false),
+            ("L2", false, true, "auto", "L4", false),
+            ("L2", true, true, "auto", "L2", true),
+            ("L2", true, false, "auto", "L4", false),
+            ("L3", false, true, "auto", "L3", true),
+            ("L3", false, true, "auto", "L2", false),
+            ("L3", false, true, "observe", "L4", false),
+            ("L4", false, false, "auto", "L4", true),
+            ("L4", false, true, "verify", "L4", false),
+        ] {
+            let mut policy = store.pipeline_policy("repo").await.unwrap();
+            policy.autonomy = Some(ceiling.into());
+            policy.rollout = rollout.into();
+            store.set_pipeline_policy("repo", &policy).await.unwrap();
+            sqlx::query("UPDATE local_orchestrator_plans SET payload_json=json_set(payload_json,'$.autonomyLevel',?,'$.approvedByHuman',?)")
+                .bind(level).bind(human).execute(&store.pool).await.unwrap();
+            let config =
+                serde_json::json!({"policy":{"rollout":"auto"},"approvedPlanRework":scoped});
+            sqlx::query("UPDATE local_pipeline_plans SET execution_json=?")
+                .bind(config.to_string())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            let mut tx = store.pool.begin().await.unwrap();
+            assert_eq!(
+                can_automate(&mut tx, &run).await.unwrap(),
+                allowed,
+                "{level} {rollout} {ceiling}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_l4_rework_preserves_the_user_limit() {
+        check_rework_sequence(r#"{"options":{"budget":1}}"#, &["a", "b"], false).await;
+    }
+
+    #[tokio::test]
+    async fn l4_rechecks_each_fix_until_a_failed_checkout_recurs() {
+        check_rework_sequence(
+            r#"{"options":{"priority":0}}"#,
+            &["a", "b", "c", "d", "b"],
+            true,
+        )
+        .await;
+    }
+
+    async fn check_rework_sequence(config: &str, fingerprints: &[&str], stalled: bool) {
+        let store = l4_store_with_test_and_review().await;
+        sqlx::query("UPDATE local_pipeline_plans SET execution_json=?")
+            .bind(config)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        for (index, fp) in fingerprints.iter().enumerate() {
+            let attempt = index as i64 + 1;
             for engine in ["claude_code", "local_test", "codex"] {
                 if engine != "codex" {
                     assert!(claim(&store, "codex").await.is_none());
@@ -2596,7 +2697,7 @@ mod tests {
                             &run.id,
                             lease,
                             PipelineOutcome::Failed,
-                            "{}",
+                            &serde_json::json!({"afterFingerprint": fp}).to_string(),
                             Some(&fix)
                         )
                         .await
@@ -2608,7 +2709,7 @@ mod tests {
                             &run.id,
                             lease,
                             PipelineOutcome::Failed,
-                            "{}",
+                            &serde_json::json!({"afterFingerprint": fp}).to_string(),
                             Some(&fix)
                         )
                         .await
@@ -2624,7 +2725,10 @@ mod tests {
             }
         }
         assert!(claim(&store, "claude_code").await.is_none());
-        assert_eq!(store.list_pipeline_runs("repo").await.unwrap().len(), 9);
+        assert_eq!(
+            store.list_pipeline_runs("repo").await.unwrap().len(),
+            fingerprints.len() * 3
+        );
         assert_eq!(
             store
                 .list_pipeline_events("repo", 0)
@@ -2633,7 +2737,16 @@ mod tests {
                 .iter()
                 .filter(|e| e.kind == "rework")
                 .count(),
-            2
+            fingerprints.len() - 1
+        );
+        assert_eq!(
+            store
+                .list_pipeline_events("repo", 0)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "rework_stalled"),
+            stalled
         );
     }
 

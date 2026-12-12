@@ -679,21 +679,37 @@ impl Project {
         Self::from_directory(root, &directory, folder)
     }
 
-    fn from_directory(
-        root: PathBuf,
-        directory: &Repository,
-        folder: ProjectFolderIdentity,
-    ) -> Result<Self, String> {
-        let (git, baseline) = match directory.dir.symlink_metadata(".git") {
+    fn detect_git(directory: &Repository, root: &Path) -> (GitState, GitHead) {
+        match directory.dir.symlink_metadata(".git") {
             Err(err) if err.kind() == ErrorKind::NotFound => (GitState::Folder, GitHead::default()),
-            _ => match open_git(directory, &root)
+            _ => match open_git(directory, root)
                 .and_then(|repo| GitHead::load(&repo).map_err(|_| UNAVAILABLE.into()))
             {
                 Ok(head) if head.commit.is_some() => (GitState::Ready, head),
                 Ok(head) => (GitState::NoBaseline, head),
                 Err(_) => (GitState::Unavailable, GitHead::default()),
             },
-        };
+        }
+    }
+
+    // A local agent can initialize the folder without switching projects.
+    // Keep the open project's identity and pinned review baseline intact.
+    fn current_info(&self) -> ProjectInfo {
+        let mut info = self.info.clone();
+        if matches!(info.git, GitState::Folder | GitState::NoBaseline)
+            && let Ok(directory) = self.directory()
+        {
+            info.git = Self::detect_git(&directory, &self.root).0;
+        }
+        info
+    }
+
+    fn from_directory(
+        root: PathBuf,
+        directory: &Repository,
+        folder: ProjectFolderIdentity,
+    ) -> Result<Self, String> {
+        let (git, baseline) = Self::detect_git(directory, &root);
         let language_root = if cfg!(feature = "mac-app-store") {
             None
         } else {
@@ -958,7 +974,10 @@ impl Project {
 
     fn refresh_changes(&self, use_current_head: bool) -> Result<Changes, String> {
         let directory = self.directory()?;
-        if matches!(self.info.git, GitState::Folder | GitState::Unavailable) {
+        if matches!(self.info.git, GitState::Unavailable)
+            || (matches!(self.info.git, GitState::Folder)
+                && matches!(directory.dir.symlink_metadata(".git"), Err(err) if err.kind() == ErrorKind::NotFound))
+        {
             return Ok(Changes {
                 files: Vec::new(),
                 limited: false,
@@ -2354,7 +2373,9 @@ pub(crate) async fn get_code_review_project(
     if let Some(project) = &current {
         project.start_watcher(&app);
     }
-    Ok(current.map(|project| project.info.clone()))
+    tokio::task::spawn_blocking(move || current.map(|project| project.current_info()))
+        .await
+        .map_err(|_| UNAVAILABLE.into())
 }
 
 #[tauri::command]
@@ -4311,6 +4332,27 @@ mod tests {
         assert_eq!(snapshot.git.unwrap().index_revision, committed);
         assert!(snapshot.staged.is_empty());
         assert_eq!(primary_project.git_revision().unwrap(), primary_revision);
+    }
+
+    #[test]
+    fn detects_git_initialized_in_an_open_folder_without_switching_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = Project::open(root.to_owned()).unwrap();
+        assert!(matches!(project.current_info().git, GitState::Folder));
+        assert!(project.refresh().unwrap().git.is_none());
+
+        let repo = git2::Repository::init(root).unwrap();
+        assert!(matches!(project.current_info().git, GitState::NoBaseline));
+        let first = commit(&repo, &[]);
+        let info = project.current_info();
+        assert!(matches!(info.git, GitState::Ready));
+        assert_eq!(info.id, project.info.id);
+        assert_eq!(info.repo_key, project.info.repo_key);
+        assert_eq!(
+            project.refresh().unwrap().git.unwrap().head,
+            Some(first.to_string())
+        );
     }
 
     #[test]

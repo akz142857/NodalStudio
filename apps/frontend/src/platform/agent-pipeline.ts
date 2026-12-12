@@ -29,6 +29,7 @@ export interface PipelineRun {
   state: PipelineRunState;
   decisionId: string | null;
   cancelRequested: boolean;
+  model?: string | null;
   startedAtMs?: number | null;
   updatedAtMs: number;
   recoveredAtMs: number | null;
@@ -62,6 +63,7 @@ export interface PipelinePolicy {
 }
 
 interface PipelineRunResult {
+  specialistVerdict?: "REQUEST_CHANGES" | "APPROVE" | "FAIL" | "PASS";
   verification?: { classification: VerificationStatus; count?: number; failed?: number; baselineFailed?: number; covered?: number[] };
   hasConversation?: boolean;
   context?: { resumed: PipelineContextSource | null; sources: PipelineContextSource[] };
@@ -121,7 +123,6 @@ export interface PipelineHandoff {
   policy?: PipelinePolicy | null;
   testCommand?: PipelineTestCommand | null;
   autonomy?: PipelinePolicy["autonomy"];
-  budget?: number;
   taskCancelled?: boolean;
   corrections?: number;
   starts?: number;
