@@ -410,9 +410,14 @@ impl LocalSnapshotStore {
         task: &str,
         role: &str,
         worktree: &str,
+        exclude_handoffs: bool,
     ) -> Result<Vec<LocalAgentSession>, SnapshotStoreError> {
-        Ok(sqlx::query_as("SELECT * FROM local_agent_sessions WHERE repository_id=? AND task_id=? AND role_id=? AND worktree_path=? AND state=0 AND source!='history' ORDER BY updated_at DESC")
-            .bind(repository).bind(task).bind(role).bind(worktree).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT s.* FROM local_agent_sessions s
+            WHERE s.repository_id=? AND s.task_id=? AND s.role_id=? AND s.worktree_path=? AND s.state=0 AND s.source!='history'
+              AND (NOT ? OR NOT EXISTS (SELECT 1 FROM local_agent_handoffs h
+                WHERE h.target_session_id=s.local_session_id AND h.repository_id=s.repository_id))
+            ORDER BY s.updated_at DESC")
+            .bind(repository).bind(task).bind(role).bind(worktree).bind(exclude_handoffs).fetch_all(&self.pool).await?)
     }
 
     /// Applies a page of session observations and run bindings atomically.
@@ -764,6 +769,29 @@ fn merge_session_metadata(
     row
 }
 
+async fn replace_observed_session(
+    tx: &mut Transaction<'_, Sqlite>,
+    discarded: &LocalAgentSession,
+    retained: &LocalAgentSession,
+) -> Result<(), SnapshotStoreError> {
+    let from = &discarded.local_session_id;
+    let to = &retained.local_session_id;
+    sqlx::query("UPDATE local_agent_session_links SET local_session_id=? WHERE local_session_id=?")
+        .bind(to)
+        .bind(from)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE local_agent_handoffs SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
+        .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
+    sqlx::query("UPDATE local_project_memory SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
+        .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM local_agent_sessions WHERE local_session_id=?")
+        .bind(from)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn save_session(
     tx: &mut Transaction<'_, Sqlite>,
     update: SessionUpdate,
@@ -807,31 +835,46 @@ async fn save_session(
         }
     }
     // A native reader may find a new thread while the originating run is still waiting for its ID.
-    if let (Some(native), Some(provisional)) = (&native, &provisional)
-        && native.local_session_id != provisional.local_session_id
+    if let (Some(observed), Some(provisional)) = (&native, &provisional)
+        && observed.local_session_id != provisional.local_session_id
     {
         if provisional.provider_session_id.is_some()
-            || native.worktree_path != provisional.worktree_path
+            || observed.worktree_path != provisional.worktree_path
         {
             return Err(conflict());
         }
-        sqlx::query(
-            "UPDATE local_agent_session_links SET local_session_id=? WHERE local_session_id=?",
+        let handoff_targets: Vec<String> = sqlx::query_scalar(
+            "SELECT target_session_id FROM local_agent_handoffs
+             WHERE repository_id=? AND target_session_id IN (?, ?)",
         )
-        .bind(&native.local_session_id)
+        .bind(&row.repository_id)
+        .bind(&observed.local_session_id)
         .bind(&provisional.local_session_id)
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
-        sqlx::query("DELETE FROM local_agent_sessions WHERE local_session_id=?")
-            .bind(&provisional.local_session_id)
-            .execute(&mut **tx)
-            .await?;
-        row.role_id = row.role_id.or_else(|| provisional.role_id.clone());
-        row.task_id = row.task_id.or_else(|| provisional.task_id.clone());
-        row.state = row.state.max(provisional.state);
-        row.compare_run_id = row
-            .compare_run_id
-            .or_else(|| provisional.compare_run_id.clone());
+        if handoff_targets.contains(&observed.local_session_id) {
+            return Err(conflict());
+        }
+        if handoff_targets.contains(&provisional.local_session_id) {
+            if observed.role_id.is_some()
+                || observed.task_id.is_some()
+                || observed.compare_run_id.is_some()
+                || !matches!(observed.source.as_str(), "codex" | "native")
+            {
+                return Err(conflict());
+            }
+            row.state = row.state.max(observed.state);
+            replace_observed_session(tx, observed, provisional).await?;
+            native = None;
+        } else {
+            replace_observed_session(tx, provisional, observed).await?;
+            row.role_id = row.role_id.or_else(|| provisional.role_id.clone());
+            row.task_id = row.task_id.or_else(|| provisional.task_id.clone());
+            row.state = row.state.max(provisional.state);
+            row.compare_run_id = row
+                .compare_run_id
+                .or_else(|| provisional.compare_run_id.clone());
+        }
     }
     if let Some(prior) = native.or(provisional) {
         row = merge_session_metadata(row, prior);

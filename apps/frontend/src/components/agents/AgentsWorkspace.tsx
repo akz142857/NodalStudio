@@ -176,6 +176,10 @@ import {
   useLocalPreviewPorts,
 } from "../terminal/terminal-preview-ports";
 import { TaskReviewHandoff, type ReviewEngine } from "./TaskReviewHandoff";
+import { TaskHandoffDialog } from "./TaskHandoffDialog";
+import { ProjectMemoryDialog } from "./ProjectMemoryDialog";
+import { bindAgentHandoff, HANDOFF_ENGINES, prepareAgentHandoff, readAgentHandoff, type HandoffEngine, type LocalAgentHandoff } from "../../platform/agent-handoffs";
+import { listProjectMemory, memoryApplies } from "../../platform/project-memory";
 import { TaskMission } from "./TaskMission";
 import { findSessionTask } from "./task-session";
 import { taskGoalPrompt } from "./task-evidence";
@@ -707,6 +711,8 @@ export function AgentsWorkspace({
     engines: ReviewEngine[];
     task?: AgentTaskRecord;
   }>();
+  const [handoffDialog, setHandoffDialog] = useState<{ sessionId: string; saved?: LocalAgentHandoff }>();
+  const [memorySessionId, setMemorySessionId] = useState<string>();
   const [injectBySession, setInjectBySession] = useState<Record<string, PendingTerminalInject>>({});
   const injectSeqRef = useRef(1);
   const chatStreamRef = useRef<HTMLDivElement>(null);
@@ -920,6 +926,20 @@ export function AgentsWorkspace({
     enabled: Boolean(selectedLocalSession?.taskId && !localTask), retry: false, networkMode: "always",
   });
   const selectedTask = localTask ?? recoveredTask.data ?? null;
+  const handoffQueryKey = ["agent-handoff", sessionProjectRoot, selectedLocalSession?.localSessionId];
+  const savedHandoff = useQuery({
+    queryKey: handoffQueryKey,
+    queryFn: () => readAgentHandoff(sessionProjectRoot, selectedLocalSession!.localSessionId),
+    enabled: Boolean(visible && useSessionList && selectedLocalSession?.taskId),
+    networkMode: "always", retry: false,
+  });
+  const receivingHandoff = savedHandoff.data?.targetSessionId === selectedLocalSession?.localSessionId ? savedHandoff.data : null;
+  const handoffNeedsReview = Boolean(receivingHandoff && (receivingHandoff.state === "draft" || !selectedLocalSession?.providerSessionId));
+  const projectMemory = useQuery({
+    queryKey: ["agent-project-memory", sessionProjectRoot],
+    queryFn: () => listProjectMemory(sessionProjectRoot),
+    enabled: Boolean(visible && useSessionList && selectedLocalSession), networkMode: "always", retry: false,
+  });
   const selectedConversationTitle = selectedLocalSession && isUntitledConversation(selectedLocalSession)
     ? selectedTask?.title ?? t("agentsWorkspace.sessions.untitled") : selectedLocalSession?.title;
   const selectedConversationEngineLabel = selectedLocalSession && (selectedLocalSession.engine === "model_api"
@@ -1821,7 +1841,7 @@ export function AgentsWorkspace({
   async function openInteractiveTerminal() {
     if (!terminal || !activeSessionWorktreePath || remoteAiBlocked || mountedActiveTerminal
       || findLiveTurnInMap(turnsStore.getState().byRequestId, repoKey, activeConversationId)
-      || historicalOnly) return;
+      || historicalOnly || receivingHandoff?.readOnly || (receivingHandoff && (receivingHandoff.state !== "acknowledged" || handoffNeedsReview))) return;
     if (selectedLocalSession?.taskId && (!selectedTask?.deviceWorktreePath ||
       worktreePathKey(selectedTask.deviceWorktreePath) !== worktreePathKey(selectedLocalSession.worktreePath ?? ""))) {
       showToast(t(selectedTask ? "taskEvidence.missingTree" : "taskEvidence.missingTask"), "error");
@@ -2831,7 +2851,7 @@ export function AgentsWorkspace({
     const ids: Record<string, string> = {};
     if (!taskId) return ids;
     await Promise.all(availableSpecialists.map(async role => {
-      const worker = await findTaskLocalSession(sessionProjectRoot, taskId, role.id, path);
+      const worker = await findTaskLocalSession(sessionProjectRoot, taskId, role.id, path, true);
       const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
       if (worker?.engine === tool && worker.providerSessionId) {
         ids[`${scope}:${role.id}:${tool}`] = worker.providerSessionId;
@@ -3021,6 +3041,7 @@ export function AgentsWorkspace({
     orchestratorModeOverride?: OrchestratorMode;
     consumeComposerDraft?: boolean;
     reviewHandoff?: boolean;
+    handoffId?: string;
     boundTask?: AgentTaskRecord;
     compareBaseCommit?: string;
     compareRunId?: string;
@@ -3032,7 +3053,9 @@ export function AgentsWorkspace({
     if (!queued && !installedTools.includes(turnRuntime.tool)) return;
     const conversation = params.conversation !== undefined ? params.conversation
       : params.consumeComposerDraft ? selectedLocalSession : null;
-    if (conversation?.source === "history" || (conversation && params.consumeComposerDraft && readonlyConversation)) return;
+    const continuedHandoff = conversation && conversation.localSessionId === receivingHandoff?.targetSessionId ? receivingHandoff : null;
+    const restrictedAgy = turnRuntime.tool === "antigravity" && Boolean(params.handoffId || continuedHandoff);
+    if (conversation?.source === "history" || (conversation && params.consumeComposerDraft && (readonlyConversation || handoffNeedsReview))) return;
     const effectiveWorktreePath = conversation ? conversation.cwd : params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
     if (!effectiveWorktreePath) return "worktree";
     if (!queued && remoteAiBlocked) {
@@ -3102,7 +3125,7 @@ Task: `
     const queueKey = queued?.key ?? (!params.compareBaseCommit && (conversation || params.consumeComposerDraft || !useIndex)
       ? useIndex ? `${repoKey}:session:${liveId}` : activeScopedKey
       : undefined);
-    const usesComposerDatabase = includeDatabaseContext && !params.reviewHandoff && submittedDraftKey === activeSessionKey;
+    const usesComposerDatabase = includeDatabaseContext && !restrictedAgy && !params.handoffId && !params.reviewHandoff && submittedDraftKey === activeSessionKey;
     const turnDbContext = queued ? queued.database?.compiled : usesComposerDatabase ? compiledDbContext : undefined;
     const turnDbSourceId = queued ? queued.database?.sourceId : usesComposerDatabase ? snapshot?.sourceId : undefined;
     const turnDbLookup = queued ? queued.database?.lookup === true : usesComposerDatabase && canReadDatabaseStructure;
@@ -3142,15 +3165,15 @@ Task: `
       ?? (continuingReadOnlyReview && !turnTaskId
         ? pullRequestHead(previousRun?.externalRef) ?? pullRequestHead(activeRole.externalRef)
         : null);
-    let effectiveCliSandbox = params.forceReadOnlySandbox || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
+    let effectiveCliSandbox = params.forceReadOnlySandbox || continuedHandoff?.readOnly || turnTask?.interactionMode === "review" || turnGitHubMeta?.interactionMode === "review" || continuingReadOnlyReview
       ? "plan_readonly"
       : turnRuntime.cliSandbox;
     const codexPilot = import.meta.env.DEV && useIndex && effectiveTurnTool === "codex"
-      && effectiveCliSandbox !== "full_access" && !params.compareBaseCommit && !params.reviewHandoff
+      && effectiveCliSandbox !== "full_access" && !params.compareBaseCommit && !params.reviewHandoff && !params.handoffId
       && (isLeadOrchestrated || effectiveCliSandbox === "workspace_write" || effectiveCliSandbox === "plan_readonly")
       && (!conversation || conversation.source === "nodal")
       && (!conversation?.providerSessionId || sessionRuns.some(run => run.codexAppServer));
-    if (effectiveCliSandbox === "plan_readonly" && !supportsEnforcedReadOnly(effectiveTurnTool)) {
+    if (effectiveCliSandbox === "plan_readonly" && !supportsEnforcedReadOnly(effectiveTurnTool) && !restrictedAgy) {
       showToast(t("agentsWorkspace.progress.readOnlyEngineUnsupported", { engine: NATIVE_TOOL_LABELS[effectiveTurnTool] }), "error");
       return;
     }
@@ -3207,7 +3230,7 @@ Task: `
         externalRef: turnGitHubMeta?.externalRef ?? null,
       });
     }
-    if (!queued) {
+    if (!queued && !params.handoffId) {
       updateSessionGitHubTaskMeta(scopedSessionKey, null);
       if (activeScopedKey !== scopedSessionKey) updateSessionGitHubTaskMeta(activeScopedKey, null);
       setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
@@ -3379,12 +3402,12 @@ Task: `
         && worktreePathKey(conversation?.worktreePath ?? effectiveWorktreePath) === worktreePathKey(displayedWorktreePath ?? "")
         ? sessionChangePaths : treeBefore?.dirtyFiles ?? (sameCheckout ? changedPaths : []));
       const taskContext = turnTask ? taskGoalPrompt(turnTask) : "";
-      const fullPrompt = params.reviewHandoff ? cleanPrompt : (taskContext && taskContext !== cleanPrompt ? taskContext + "\n\n" : "")
+      const fullPrompt = params.reviewHandoff || params.handoffId ? cleanPrompt : (taskContext && taskContext !== cleanPrompt ? taskContext + "\n\n" : "")
         + roleContext + cleanPrompt + mentionHint + attachmentsSuffix + formatComposerReferences(submittedReferences) + buildContextPromptSuffix({
           changedPaths: contextPaths, includeChanged: turnIncludesChanged,
           databaseContextMarkdown: turnDbContext?.markdown ?? "", databaseSourceLabel: turnDbContext?.logicalDatabaseName,
         });
-      if (useIndex && historyReaders.has(effectiveTurnTool)) {
+      if (useIndex && !params.handoffId && historyReaders.has(effectiveTurnTool)) {
         initialRun.nativePromptDigest = await fingerprintSubmittedPrompt(fullPrompt);
       }
       await saveAgentRun(initialRun);
@@ -3431,6 +3454,8 @@ Task: `
       if (preflightFailure) throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
       waitingForCliResult = true;
       const result = await runAgentCliTurn({
+        handoffId: params.handoffId,
+        projectMemoryRepoKey: !params.handoffId && !params.reviewHandoff && !params.compareBaseCommit && !conversation?.providerSessionId ? turnTask?.repoKey : undefined,
         localSessionId: useIndex ? liveId : undefined,
         codexAppServerRunId: codexPilot ? runId : undefined,
         requestId,
@@ -3450,7 +3475,7 @@ Task: `
         allowDynamicDbTools: turnDbLookup,
         allowFullSchemaDbMcp: turnDbLookup && turnDbFullScope,
         selectedDbTableKeys: turnDbLookup && !turnDbFullScope ? turnDbContext?.resolvedTableKeys ?? [] : [],
-        enableBrowserMcp: queued ? Boolean(queued.browserMode) : enableBrowserMcp && !params.compareBaseCommit && !params.reviewHandoff,
+        enableBrowserMcp: !restrictedAgy && (queued ? Boolean(queued.browserMode) : enableBrowserMcp && !params.compareBaseCommit && !params.reviewHandoff && !params.handoffId),
         browserMcpMode: queued?.browserMode ?? browserMcpMode,
         defaultPreviewUrl:
           filterPreviewPortsForWorktree(detectedPreviewPorts, effectiveWorktreePath).find(
@@ -3461,6 +3486,7 @@ Task: `
         browserBinaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
       });
       waitingForCliResult = false;
+      initialRun.nativePromptDigest = result.nativePromptDigest ?? initialRun.nativePromptDigest;
       providerCompleted = result.exitCode === null || result.exitCode === 0;
       if (result.providerSessionId && useIndex) {
         await bindProvider(runId, result.providerSessionId);
@@ -3502,7 +3528,7 @@ Task: `
           errorMessage: message,
           completedAt: result.completedAt,
         });
-        if (!queued && !params.compareBaseCommit && !interruptedForSend) {
+        if (!queued && !params.compareBaseCommit && !params.handoffId && !interruptedForSend) {
           restoreReferences();
           setDraftBySession((prev) => ({
             ...prev,
@@ -3594,8 +3620,7 @@ Task: `
         errorMessage,
         completedAt: new Date().toISOString(),
       });
-      // Compare prompts are already saved in the board.
-      if (!queued && !params.compareBaseCommit && !interruptedForSend) {
+      if (!queued && !params.compareBaseCommit && !params.handoffId && !interruptedForSend) {
         restoreReferences();
         if (preflightFailure === "review") {
           if (turnGitHubMeta) {
@@ -4785,6 +4810,71 @@ Task: `
     void executeStreamingTurn({ session: reviewer, conversation, boundTask: target.task, worktreePathOverride: target.path,
       userMessage: prompt, forceReadOnlySandbox: true, orchestratorModeOverride: "direct", reviewHandoff: true });
   }
+  const handoffEngines = HANDOFF_ENGINES.filter(engine => installedTools.includes(engine) && !legacyEngines.data?.includes(engine));
+  const freshHandoffEngines = handoffEngines.filter(engine => engine !== selectedLocalSession?.engine);
+  const canStartHandoff = Boolean(selectedTask && selectedLocalSession?.worktreeId && !historicalOnly
+    && HANDOFF_ENGINES.some(engine => engine === selectedLocalSession.engine)
+    && !selectedLocalSession.compareRunId && !handoffNeedsReview && !remoteAiBlocked && freshHandoffEngines.length
+    && canManageConversation(selectedLocalSession.localSessionId));
+  const handoffReadOnly = selectedTask?.interactionMode === "review" || selectedLocalSession?.source !== "nodal"
+    || receivingHandoff?.readOnly || sessionRuns.at(-1)?.cliSandbox === "plan_readonly";
+
+  function openSavedHandoff() {
+    if (selectedLocalSession && savedHandoff.data) {
+      setHandoffDialog({ sessionId: selectedLocalSession.localSessionId, saved: savedHandoff.data });
+    }
+  }
+
+  function clearHandoffStatus() {
+    void queryClient.invalidateQueries({ queryKey: ["agent-handoff", sessionProjectRoot] });
+  }
+
+  async function prepareTaskHandoff(targetEngine: HandoffEngine, nextAction: string, includeHistory: boolean, readOnly: boolean) {
+    if (!selectedLocalSession || !selectedTask || !canStartHandoff) throw new Error(t("taskEvidence.missingTask"));
+    let history = "";
+    if (includeHistory) {
+      const nativeMessages = nativeTurns.slice(-6).flatMap(turn => turn.items);
+      const messages = nativeMessages.length ? nativeMessages : sessionRuns.slice(-4)
+        .flatMap(run => run.responseText ? [{ role: "assistant", text: run.responseText }] : []);
+      // Keep messages intact until the desktop has redacted credentials.
+      const historyLimit = 22_000;
+      for (const { role, text } of [...messages].reverse()) {
+        const entry = text.length > historyLimit ? "[Oversized message omitted]" : `${role}: ${text}`;
+        if (history.length + entry.length + 2 > historyLimit) {
+          history = `[Earlier messages omitted]\n\n${history}`;
+          break;
+        }
+        history = `${entry}\n\n${history}`;
+      }
+    }
+    const pack = await prepareAgentHandoff({ projectRoot: sessionProjectRoot, sourceSessionId: selectedLocalSession.localSessionId,
+      targetEngine, taskId: selectedTask.id, repoKey: selectedTask.repoKey, taskRevision: selectedTask.revision,
+      nextAction, recentContext: history, readOnly });
+    clearHandoffStatus();
+    return pack;
+  }
+
+  async function sendTaskHandoff(pack: LocalAgentHandoff) {
+    if (!selectedTask || selectedTask.id !== pack.taskId || selectedTask.revision !== pack.taskRevision
+      || !handoffEngines.includes(pack.targetEngine) || remoteAiBlocked) throw new Error(t("taskEvidence.handoffChanged"));
+    const sandbox = pack.readOnly ? "plan_readonly" : "workspace_write";
+    const role = effectiveSessions.find(candidate => !candidate.isLead && !candidate.externalRef
+      && resolveEffectiveAgentRuntime(candidate, workspaceDefaults, defaultNativeTool).tool === pack.targetEngine
+      && resolveEffectiveAgentRuntime(candidate, workspaceDefaults, defaultNativeTool).cliSandbox === sandbox)
+      ?? createSpecialistAgent({ repoKey, label: NATIVE_TOOL_LABELS[pack.targetEngine], presetKey: pack.readOnly ? "reviewer" : "custom",
+        nativeTool: pack.targetEngine, runtime: { useWorkspaceDefault: false, cliSandbox: sandbox } });
+    if (!effectiveSessions.some(candidate => candidate.id === role.id)) await saveAgentRole(role);
+    const conversation = await bindAgentHandoff(sessionProjectRoot, pack.id, role.id);
+    if (repoKeyRef.current !== repoKey) throw new Error(t("taskEvidence.handoffChanged"));
+    selectConversation(conversation, true);
+    switchViewMode("chat");
+    void conversations.reloadLocal();
+    void executeStreamingTurn({ session: role, conversation, userMessage: t("taskEvidence.handoffTitle"), boundTask: selectedTask,
+      forceReadOnlySandbox: pack.readOnly, orchestratorModeOverride: "direct", handoffId: pack.id })
+      .catch(error => showToast(parseAgentError(error).message, "error"))
+      .finally(clearHandoffStatus);
+  }
+
   return (
     <section
       ref={workspaceRef}
@@ -5421,12 +5511,16 @@ Task: `
                     <div ref={setComposerDock} className="agents-chat-composer-wrap" data-database-picker-open={databasePickerOpen || undefined}
                       data-suggestions-open={suggestionsOpen || undefined}
                       hidden={viewMode !== "chat" || Boolean(readonlyConversation && !activeMessageQueue)}>
-                      <AgentMessageQueue key={activeQueueKey} queueKey={activeQueueKey} queue={activeMessageQueue}
+                      {handoffNeedsReview && !activeSessionLiveTurn && <div className="agents-composer-context-bar">
+                        <p role="status" className="agents-task-meta">{t(receivingHandoff?.state === "draft" ? "taskEvidence.handoffPending" : "taskEvidence.handoffUnbound")}</p>
+                        <Button size="small" variant="ghost" onClick={openSavedHandoff}>{t("taskEvidence.handoffSaved")}</Button>
+                      </div>}
+                      {!handoffNeedsReview && <AgentMessageQueue key={activeQueueKey} queueKey={activeQueueKey} queue={activeMessageQueue}
                         store={messageQueueStore} canResume={!remoteAiBlocked && !mountedActiveTerminal}
                         liveRunning={Boolean(activeSessionLiveTurn)}
                         onSendNow={handleSendQueuedNow}
-                        onFocusComposer={() => composerRef.current?.focus()} />
-                      {!readonlyConversation && <>
+                        onFocusComposer={() => composerRef.current?.focus()} />}
+                      {!readonlyConversation && !handoffNeedsReview && <>
                       <div className="agents-composer-context-bar" role="group" aria-label={t("agentsWorkspace.contextComposerSummary")}>
                         {displayedWorktreePath && (
                           <Button variant="ghost" size="small" className="agents-context-summary-button" title={displayedWorktreePath}
@@ -5963,8 +6057,14 @@ Task: `
             id={contextDockId ?? "agents-context-dock"}
             conversationInspector={useSessionList}
             taskDetails={selectedTask
-              ? <TaskMission key={selectedTask.id} task={selectedTask} repoKey={repoKey} runs={runs}
-                  worktreeName={sessionGitWorktree?.branch ?? selectedLocalSession?.branch} />
+              ? <>
+                  <TaskMission key={selectedTask.id} task={selectedTask} repoKey={repoKey} runs={runs}
+                    worktreeName={sessionGitWorktree?.branch ?? selectedLocalSession?.branch} />
+                  {selectedLocalSession && canStartHandoff && <Button size="small" onClick={() => setHandoffDialog({ sessionId: selectedLocalSession.localSessionId })}>{t("taskEvidence.handoffTitle")}</Button>}
+                  {selectedLocalSession && savedHandoff.data && <Button size="small" variant="ghost" onClick={openSavedHandoff}>{t("taskEvidence.handoffSaved")}</Button>}
+                  {selectedLocalSession && <Button size="small" variant="ghost" onClick={() => setMemorySessionId(selectedLocalSession.localSessionId)}>{t("taskEvidence.memoryTitle")}
+                    {` · ${(projectMemory.data ?? []).filter(entry => memoryApplies(entry, selectedTask.contextPaths)).length}`}</Button>}
+                </>
               : selectedLocalSession?.taskId && !recoveredTask.isPending
                 ? <p role="status" className="agents-task-meta">{t("taskEvidence.missingTask")}</p>
                 : undefined}
@@ -6055,6 +6155,18 @@ Task: `
           engines={review.engines} sourceSummary={review.sourceSummary}
           onReview={(engine, prompt) => runWorktreeReview(review, engine, prompt)}
           onDismiss={() => setReview(undefined)} />
+      )}
+
+      {visible && handoffDialog && selectedLocalSession?.localSessionId === handoffDialog.sessionId && selectedTask && (
+        <TaskHandoffDialog key={handoffDialog.sessionId} engines={handoffDialog.saved ? handoffEngines : freshHandoffEngines} labels={NATIVE_TOOL_LABELS}
+          checkout={selectedLocalSession.worktreePath ?? ""} saved={handoffDialog.saved} latest={savedHandoff.data} requiresReadOnly={handoffReadOnly}
+          onPrepare={prepareTaskHandoff} onSend={sendTaskHandoff} onDismiss={() => setHandoffDialog(undefined)} />
+      )}
+
+      {visible && memorySessionId && selectedLocalSession?.localSessionId === memorySessionId && (
+        <ProjectMemoryDialog projectRoot={sessionProjectRoot} sourceSessionId={memorySessionId}
+          paths={selectedTask?.contextPaths ?? []} entries={projectMemory.data ?? []}
+          onChange={async () => { clearHandoffStatus(); await projectMemory.refetch(); }} onDismiss={() => setMemorySessionId(undefined)} />
       )}
 
       {rosterMenu && (

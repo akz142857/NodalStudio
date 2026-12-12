@@ -133,8 +133,8 @@ export function validateLocalSessionExecution(projectRoot: string, localSessionI
   return invoke("validate_local_session_execution", { projectRoot, localSessionId });
 }
 
-export function findTaskLocalSession(projectRoot: string, taskId: string, roleId: string, worktreePath: string): Promise<LocalAgentSession | null> {
-  return invoke("find_task_local_session", { projectRoot, taskId, roleId, worktreePath });
+export function findTaskLocalSession(projectRoot: string, taskId: string, roleId: string, worktreePath: string, forDelegation?: boolean): Promise<LocalAgentSession | null> {
+  return invoke("find_task_local_session", { projectRoot, taskId, roleId, worktreePath, forDelegation });
 }
 
 export function saveLocalAgentSessions(projectRoot: string, inputs: LocalAgentSessionInput[]): Promise<LocalAgentSession[]> {

@@ -4127,7 +4127,7 @@ async fn handle_tool_step_dispatch(
             before_fingerprint: before_fp.fingerprint.clone(),
             armed: true,
         };
-        let res = execute_cli_turn_internal(
+        let res = Box::pin(execute_cli_turn_internal(
             app,
             request_id.clone(),
             target_tool,
@@ -4149,7 +4149,8 @@ async fn handle_tool_step_dispatch(
             true,
             Some(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
             None,
-        )
+            super::agent_cli_driver::AgentHandoffLaunch::default(),
+        ))
         .await;
         specialist_drop_guard.disarm();
         res

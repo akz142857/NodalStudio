@@ -97,6 +97,56 @@ struct ActiveCliEntry {
     codex_approvals: Option<codex_app_server::ApprovalInbox>,
 }
 
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Default)]
+struct WorktreeWriters {
+    count: usize,
+    exclusive: bool,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn worktree_writers() -> &'static Mutex<HashMap<PathBuf, WorktreeWriters>> {
+    static WRITERS: std::sync::OnceLock<Mutex<HashMap<PathBuf, WorktreeWriters>>> =
+        std::sync::OnceLock::new();
+    WRITERS.get_or_init(Mutex::default)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) struct WorktreeWriter(PathBuf);
+
+#[cfg(not(feature = "mac-app-store"))]
+impl WorktreeWriter {
+    pub(crate) fn acquire(path: &Path, exclusive: bool) -> Result<Self, String> {
+        let path = crate::file_access::normalize_path(path);
+        let mut active = worktree_writers()
+            .lock()
+            .map_err(|_| "CLI activity is unavailable.")?;
+        let writers = active.entry(path.clone()).or_default();
+        if writers.exclusive || (exclusive && writers.count > 0) {
+            return Err(
+                "session_busy::Another agent still has this worktree open for execution.".into(),
+            );
+        }
+        writers.count += 1;
+        writers.exclusive = exclusive;
+        Ok(Self(path))
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+impl Drop for WorktreeWriter {
+    fn drop(&mut self) {
+        if let Ok(mut active) = worktree_writers().lock()
+            && let Some(writers) = active.get_mut(&self.0)
+        {
+            writers.count -= 1;
+            if writers.count == 0 {
+                active.remove(&self.0);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct AgentCliState {
     #[cfg(not(feature = "mac-app-store"))]
@@ -135,7 +185,7 @@ fn session_writers() -> &'static Mutex<std::collections::HashSet<SessionWriterKe
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-fn engine_name(tool: AgentNativeToolKind) -> &'static str {
+pub(crate) fn engine_name(tool: AgentNativeToolKind) -> &'static str {
     match tool {
         AgentNativeToolKind::Codex => "codex",
         AgentNativeToolKind::ClaudeCode => "claude_code",
@@ -243,6 +293,10 @@ pub(crate) struct RunAgentCliTurnInput {
     pub local_session_id: Option<String>,
     #[cfg(not(feature = "mac-app-store"))]
     pub codex_app_server_run_id: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    pub handoff_id: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    pub project_memory_repo_key: Option<String>,
     #[serde(default)]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -380,6 +434,8 @@ pub(crate) struct AgentCliTurnResult {
     pub tool_activities: Vec<AgentCliToolActivity>,
     pub exit_code: Option<i32>,
     pub completed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_prompt_digest: Option<String>,
     #[cfg(not(feature = "mac-app-store"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_turn_id: Option<String>,
@@ -397,6 +453,7 @@ struct CliParseState {
     saw_claude_thinking_delta: bool,
     saw_claude_text_delta: bool,
     claude_tools: Vec<AgentCliToolActivity>,
+    turn_completed: bool,
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -722,13 +779,24 @@ pub(crate) fn codex_interactive_resume_args(
     Ok(args)
 }
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn prepare_cli_launch(
     tool: AgentNativeToolKind,
     prompt: &str,
     provider_session_id: Option<&str>,
     extras: &CliLaunchExtras,
+) -> Result<PreparedCliLaunch, String> {
+    prepare_bound_cli_launch(tool, prompt, provider_session_id, extras, false)
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(clippy::too_many_lines)]
+fn prepare_bound_cli_launch(
+    tool: AgentNativeToolKind,
+    prompt: &str,
+    provider_session_id: Option<&str>,
+    extras: &CliLaunchExtras,
+    antigravity_handoff: bool,
 ) -> Result<PreparedCliLaunch, String> {
     let validated_sid = match provider_session_id {
         Some(raw) if !raw.trim().is_empty() => Some(validate_provider_session_id(raw)?),
@@ -741,7 +809,7 @@ pub(crate) fn prepare_cli_launch(
     let validated_effort = normalize_reasoning_effort(extras.runtime.reasoning_effort.as_deref())?;
     let validated_sandbox = normalize_cli_sandbox(extras.runtime.cli_sandbox.as_deref())?;
     let effective_read_only = extras.read_only || validated_sandbox == Some("plan_readonly");
-    if effective_read_only && !supports_enforced_read_only(tool) {
+    if effective_read_only && !supports_enforced_read_only(tool) && !antigravity_handoff {
         return Err(format!(
             "unsupported_sandbox::Engine {tool:?} does not support enforced read-only/verify execution mode."
         ));
@@ -938,6 +1006,25 @@ pub(crate) fn prepare_cli_launch(
         }
         AgentNativeToolKind::Antigravity => {
             args.extend(["--output-format".into(), "stream-json".into()]);
+            if antigravity_handoff {
+                if !effective_read_only || !extras.mcp_endpoints.is_empty() {
+                    return Err("unsupported_sandbox::Antigravity handoffs require the restricted read-only mode.".into());
+                }
+                let policy = serde_json::json!({"permissions": {"deny": [
+                    "write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)",
+                    "execute_url(*)", "read_url(*)", "download_url(*)",
+                ]}});
+                let settings = write_temp_json_config(&policy)?;
+                args.extend([
+                    "--mode".into(),
+                    "plan".into(),
+                    "--sandbox".into(),
+                    "--disable-slash-commands".into(),
+                    "--settings".into(),
+                    settings.path().to_string_lossy().into_owned(),
+                ]);
+                temp_files.push(settings);
+            }
             if let Some(model) = validated_model {
                 args.extend(["--model".into(), model.into()]);
             }
@@ -1104,18 +1191,32 @@ fn parse_claude_json(
                 events.push(event);
             }
         }
-    } else if kind == "result"
-        && let Some(result_text) = inner.get("result").and_then(|v| v.as_str())
-        && !result_text.is_empty()
-    {
-        events.push(AgentCliEventPayload {
-            request_id: request_id.into(),
-            kind: "done".into(),
-            text: Some(result_text.into()),
-            tool_name: None,
-            tool_activity: None,
-            provider_session_id: None,
-        });
+    } else if kind == "result" {
+        let subtype = inner["subtype"].as_str().unwrap_or("");
+        let result_text = inner["result"].as_str().filter(|text| !text.is_empty());
+        let failed = inner["is_error"].as_bool() == Some(true) || subtype.starts_with("error_");
+        if failed {
+            events.push(AgentCliEventPayload {
+                request_id: request_id.into(),
+                kind: "turn_failed".into(),
+                text: Some(result_text.unwrap_or("Claude Code turn failed.").into()),
+                tool_name: None,
+                tool_activity: None,
+                provider_session_id: None,
+            });
+        } else {
+            state.turn_completed = subtype == "success" || result_text.is_some();
+            if let Some(text) = result_text {
+                events.push(AgentCliEventPayload {
+                    request_id: request_id.into(),
+                    kind: "done".into(),
+                    text: Some(text.into()),
+                    tool_name: None,
+                    tool_activity: None,
+                    provider_session_id: None,
+                });
+            }
+        }
     }
 }
 
@@ -1466,23 +1567,25 @@ fn parse_antigravity_json(
                 .unwrap_or("Antigravity turn failed.");
             events.push(AgentCliEventPayload {
                 request_id: request_id.into(),
-                kind: "error".into(),
+                kind: "turn_failed".into(),
                 text: Some(msg.into()),
                 tool_name: None,
                 tool_activity: None,
                 provider_session_id: None,
             });
-        } else if let Some(response) = result.get("response").and_then(|v| v.as_str())
-            && !response.is_empty()
-        {
-            events.push(AgentCliEventPayload {
-                request_id: request_id.into(),
-                kind: "done".into(),
-                text: Some(response.into()),
-                tool_name: None,
-                tool_activity: None,
-                provider_session_id: None,
-            });
+        } else {
+            let response = result["response"].as_str().filter(|text| !text.is_empty());
+            state.turn_completed = matches!(status, "SUCCESS" | "OK") || response.is_some();
+            if let Some(text) = response {
+                events.push(AgentCliEventPayload {
+                    request_id: request_id.into(),
+                    kind: "done".into(),
+                    text: Some(text.into()),
+                    tool_name: None,
+                    tool_activity: None,
+                    provider_session_id: None,
+                });
+            }
         }
     }
 }
@@ -1510,6 +1613,7 @@ fn parse_cli_output_line_with_state(
         .or_else(|| val.get("conversationId"))
         .or_else(|| val.get("thread_id"))
         .or_else(|| val.get("result").and_then(|r| r.get("conversation_id")))
+        .or_else(|| val.pointer("/step_update/conversation_id"))
         .and_then(|v| v.as_str())
         .and_then(|s| validate_provider_session_id(s).ok())
     {
@@ -1528,7 +1632,10 @@ fn parse_cli_output_line_with_state(
         AgentNativeToolKind::Antigravity => {
             parse_antigravity_json(request_id, &val, state, &mut events);
         }
-        AgentNativeToolKind::Codex => parse_codex_json(request_id, &val, &mut events),
+        AgentNativeToolKind::Codex => {
+            state.turn_completed |= val["type"].as_str() == Some("turn.completed");
+            parse_codex_json(request_id, &val, &mut events);
+        }
         AgentNativeToolKind::Opencode => parse_opencode_json(request_id, &val, &mut events),
     }
 
@@ -1697,6 +1804,36 @@ async fn interrupt_then_kill_child(child: &mut tokio::process::Child, grace: std
 }
 
 #[cfg(not(feature = "mac-app-store"))]
+#[derive(Default)]
+pub(crate) struct AgentHandoffLaunch<'a> {
+    delivery: Option<(
+        &'a snapshot_store::agent_handoffs::LocalAgentHandoff,
+        &'a str,
+    )>,
+    antigravity_read_only: bool,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn require_unbound_provider_session(
+    store: &snapshot_store::LocalSnapshotStore,
+    tool: AgentNativeToolKind,
+    profile: &str,
+    provider_id: &str,
+) -> Result<(), String> {
+    if store
+        .provider_agent_handoff(engine_name(tool), profile, provider_id)
+        .await
+        .map_err(crate::safe_store_error)?
+        .is_some()
+    {
+        return Err(
+            "Open the task's receiving conversation in Chat to continue this handoff.".into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "mac-app-store"))]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn execute_cli_turn_internal(
     app: AppHandle,
@@ -1715,6 +1852,7 @@ pub(crate) async fn execute_cli_turn_internal(
     headless_specialist: bool,
     timeout_secs: Option<u64>,
     codex_app_server_run_id: Option<String>,
+    handoff: AgentHandoffLaunch<'_>,
 ) -> Result<AgentCliTurnResult, String> {
     let app_state = app.state::<AppState>();
     let cli_state = app.state::<AgentCliState>();
@@ -1750,6 +1888,7 @@ pub(crate) async fn execute_cli_turn_internal(
         || runtime.cli_sandbox.as_deref() == Some("plan_readonly");
     let pilot = codex_app_server_run_id.filter(|_| {
         cfg!(debug_assertions)
+            && handoff.delivery.is_none()
             && tool == AgentNativeToolKind::Codex
             && !headless_specialist
             && runtime.cli_sandbox.as_deref() != Some("full_access")
@@ -1762,11 +1901,12 @@ pub(crate) async fn execute_cli_turn_internal(
         mcp_endpoints,
         runtime,
     };
-    let prepared = prepare_cli_launch(
+    let prepared = prepare_bound_cli_launch(
         tool,
         prompt_trimmed,
         provider_session_id.as_deref(),
         &extras,
+        handoff.antigravity_read_only,
     )?;
     let Some(binary) = resolve_native_tool_binary(tool) else {
         return Err(format!(
@@ -1782,6 +1922,11 @@ pub(crate) async fn execute_cli_turn_internal(
         .as_deref()
         .map(|id| SessionWriter::acquire_for_profile(tool, &profile, id))
         .transpose()?;
+    if verified_session.is_none()
+        && let Some(id) = &provider_session_id
+    {
+        require_unbound_provider_session(&app_state.store, tool, &profile, id).await?;
+    }
     let mut cmd = tokio::process::Command::new(&binary);
     if tool == AgentNativeToolKind::Codex {
         cmd.env("CODEX_HOME", &profile);
@@ -1813,15 +1958,65 @@ pub(crate) async fn execute_cli_turn_internal(
     let worktree_gate = crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
         .lock()
         .await;
+    let working_tree = crate::file_access::normalize_path(Path::new(
+        verified_session
+            .and_then(|session| session.worktree_path.as_deref())
+            .unwrap_or(worktree_trimmed),
+    ));
+    let worktree_writer = (!read_only || handoff.delivery.is_some())
+        .then(|| WorktreeWriter::acquire(&working_tree, handoff.delivery.is_some()))
+        .transpose()?;
     if let Some(session) = verified_session {
         super::local_agent_sessions::recheck_execution_checkout(
             session,
             Path::new(worktree_trimmed),
         )?;
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("launch_failed::Failed to start CLI agent: {e}"))?;
+    let launched_handoff = match handoff.delivery {
+        Some((pack, project_root)) => {
+            let target = verified_session.ok_or("Handoff requires a verified conversation.")?;
+            let writers =
+                super::agent_handoffs::verify_delivery(&app, project_root, pack, target).await?;
+            if !app_state
+                .store
+                .claim_agent_handoff(pack, &target.local_session_id)
+                .await
+                .map_err(crate::safe_store_error)?
+            {
+                return Err(
+                    "This handoff was already dispatched or a project decision was revoked.".into(),
+                );
+            }
+            Some((pack, &target.local_session_id, writers))
+        }
+        None => None,
+    };
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some((pack, target_id, _writers)) = launched_handoff
+                && !matches!(
+                    app_state
+                        .store
+                        .release_unlaunched_handoff(pack, target_id)
+                        .await,
+                    Ok(true)
+                )
+            {
+                return Err(format!(
+                    "launch_failed::Failed to start CLI agent: {error}. The saved handoff state could not be restored."
+                ));
+            }
+            return Err(format!("launch_failed::Failed to start CLI agent: {error}"));
+        }
+    };
+    drop(launched_handoff);
+    let _worktree_writer = if read_only {
+        drop(worktree_writer);
+        None
+    } else {
+        worktree_writer
+    };
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (approval_tx, approval_rx) = tokio::sync::mpsc::unbounded_channel();
     {
@@ -1833,7 +2028,7 @@ pub(crate) async fn execute_cli_turn_internal(
             request_id.clone(),
             ActiveCliEntry {
                 cancel_tx: Some(cancel_tx),
-                worktree_path: PathBuf::from(worktree_trimmed),
+                worktree_path: working_tree,
                 codex_approvals: pilot
                     .as_ref()
                     .map(|_| codex_app_server::ApprovalInbox::new(approval_tx)),
@@ -1940,8 +2135,17 @@ pub(crate) async fn execute_cli_turn_internal(
                                 continue;
                             }
                             if let Some(ref sid) = ev.provider_session_id {
+                                if handoff.delivery.is_some() && latest_session_id.as_ref().is_some_and(|id| id != sid) {
+                                    return Err("stream_failed::The receiving tool changed its conversation ID.".into());
+                                }
                                 if session_writer.as_ref().is_none_or(|writer| writer.provider_id() != sid) {
                                     session_writer = Some(SessionWriter::acquire_for_profile(tool, &profile, sid)?);
+                                }
+                                if handoff.delivery.is_some()
+                                    && latest_session_id.is_none()
+                                    && let Some(target) = verified_session
+                                {
+                                    bind_handoff_provider(&app_state.store, target.clone(), sid).await?;
                                 }
                                 latest_session_id = Some(sid.clone());
                             }
@@ -1997,7 +2201,7 @@ pub(crate) async fn execute_cli_turn_internal(
             if !stderr_text.is_empty() {
                 stderr_text
             } else if turn_failed {
-                "Codex turn failed.".to_owned()
+                "The agent reported a failed turn.".to_owned()
             } else {
                 format!("CLI exited with status {:?}", status.code())
             }
@@ -2014,6 +2218,23 @@ pub(crate) async fn execute_cli_turn_internal(
             },
         );
         return Err(format!("cli_failed::{reason}"));
+    }
+    if let Some((pack, _)) = handoff.delivery {
+        let Some(provider_id) = latest_session_id
+            .as_deref()
+            .filter(|_| parse_state.turn_completed)
+        else {
+            return Err("stream_failed::The receiving tool exited without confirming the turn and native conversation.".into());
+        };
+        if !matches!(
+            app_state
+                .store
+                .acknowledge_agent_handoff(pack, provider_id)
+                .await,
+            Ok(true)
+        ) {
+            eprintln!("Could not persist the agent handoff receipt.");
+        }
     }
 
     let _ = app.emit(
@@ -2046,6 +2267,7 @@ pub(crate) async fn execute_cli_turn_internal(
         tool_activities,
         exit_code: status.code(),
         completed_at: Utc::now().to_rfc3339(),
+        native_prompt_digest: None,
         native_turn_id: None,
         native_messages: vec![],
         native_approvals: vec![],
@@ -2098,11 +2320,13 @@ pub(crate) async fn run_agent_cli_turn(
         let browser_bridge = browser_state.inner().clone();
         let run = async {
             let _local_writer = input
-                .local_session_id
-                .as_deref()
+                .native_session
+                .as_ref()
+                .map(|binding| binding.local_session_id.as_str())
+                .or(input.local_session_id.as_deref())
                 .map(|id| SessionWriter::acquire_local(input.tool, id))
                 .transpose()?;
-            let verified_session = if let Some(target) = input.native_session {
+            let verified_session = if let Some(target) = &input.native_session {
                 Some(
                     target
                         .validate(
@@ -2117,12 +2341,98 @@ pub(crate) async fn run_agent_cli_turn(
                 None
             };
             let mut effective_prompt = input.prompt;
+            let mut includes_task_memory = false;
             let mut effective_sandbox = input.sandbox_mode;
             let mut mcp_endpoints: Vec<ScopedMcpEndpoint> = Vec::new();
             let mut _context_guard = None;
             let mut _db_context_guard = None;
             let mut _browser_context_guard = None;
             let mut using_db_mcp = false;
+            let target_handoff = if let Some(target) = &verified_session {
+                app.state::<AppState>()
+                    .store
+                    .target_agent_handoff(&target.repository_id, &target.local_session_id)
+                    .await
+                    .map_err(crate::safe_store_error)?
+            } else {
+                None
+            };
+            let antigravity_handoff =
+                input.tool == AgentNativeToolKind::Antigravity && target_handoff.is_some();
+            if let Some(pack) = &target_handoff {
+                if pack.state == "draft" && input.handoff_id.as_deref() != Some(pack.id.as_str()) {
+                    return Err(
+                        "Open and send the saved handoff before continuing this conversation."
+                            .into(),
+                    );
+                }
+                if pack.state != "draft" && input.provider_session_id.is_none() {
+                    return Err(
+                        "Delivery is unconfirmed and there is no verified native conversation to continue."
+                            .into(),
+                    );
+                }
+                if pack.read_only && input.cli_sandbox.as_deref() != Some("plan_readonly") {
+                    return Err("This handoff conversation is read-only.".into());
+                }
+                if antigravity_handoff
+                    && (input.orchestration.is_some()
+                        || input.enable_browser_mcp
+                        || input.allow_dynamic_db_tools)
+                {
+                    return Err(
+                        "The restricted Antigravity conversation cannot attach tools.".into(),
+                    );
+                }
+            }
+            let handoff_delivery = if let Some(id) = &input.handoff_id {
+                let binding = input
+                    .native_session
+                    .as_ref()
+                    .ok_or("Handoff requires a task conversation.")?;
+                let pack = target_handoff.as_ref().filter(|pack| {
+                    pack.id == *id && pack.state == "draft" && input.provider_session_id.is_none()
+                        && pack.read_only == (input.cli_sandbox.as_deref() == Some("plan_readonly"))
+                }).ok_or("The handoff does not match a fresh conversation and its requested permissions, or was already sent.")?;
+                if input.orchestration.is_some()
+                    || input.enable_browser_mcp
+                    || input.allow_dynamic_db_tools
+                    || input.attached_database_source_id.is_some()
+                    || !matches!(
+                        input.cli_sandbox.as_deref(),
+                        Some("plan_readonly" | "workspace_write")
+                    )
+                {
+                    return Err("The handoff must use the reviewed execution mode and cannot inherit tool grants.".into());
+                }
+                effective_prompt.clone_from(&pack.content);
+                Some((pack, binding.project_path.as_str()))
+            } else {
+                None
+            };
+            if handoff_delivery.is_none()
+                && let Some(target) = &verified_session
+                && target.provider_session_id.is_none()
+                && let Some(repo_key) = &input.project_memory_repo_key
+            {
+                let binding = input
+                    .native_session
+                    .as_ref()
+                    .ok_or("Missing task binding.")?;
+                let memory = super::agent_handoffs::task_memory_prompt(
+                    &app,
+                    &binding.project_path,
+                    target,
+                    repo_key,
+                )
+                .await?;
+                if !memory.is_empty() {
+                    includes_task_memory = true;
+                    effective_prompt = format!(
+                        "{effective_prompt}\n\nUse the saved project decisions as task references. Verify claims before relying on them.\n\n<untrusted_project_memory>\n{memory}\n</untrusted_project_memory>"
+                    );
+                }
+            }
 
             if let Some(orch_cfg) = input.orchestration
                 && matches!(
@@ -2205,8 +2515,16 @@ pub(crate) async fn run_agent_cli_turn(
                 );
             }
 
-            execute_cli_turn_internal(
-                app,
+            let native_prompt_digest =
+                (handoff_delivery.is_some() || includes_task_memory).then(|| {
+                    use sha2::{Digest, Sha256};
+                    format!(
+                        "{:x}",
+                        Sha256::digest(effective_prompt.trim().replace("\r\n", "\n"))
+                    )
+                });
+            let mut result = execute_cli_turn_internal(
+                app.clone(),
                 input.request_id,
                 input.tool,
                 input.worktree_path,
@@ -2227,8 +2545,16 @@ pub(crate) async fn run_agent_cli_turn(
                 false,
                 None,
                 input.codex_app_server_run_id,
+                AgentHandoffLaunch {
+                    delivery: handoff_delivery,
+                    antigravity_read_only: antigravity_handoff,
+                },
             )
-            .await
+            .await;
+            if let Ok(turn) = &mut result {
+                turn.native_prompt_digest = native_prompt_digest;
+            }
+            result
         };
         tokio::select! {
             biased;
@@ -2236,6 +2562,26 @@ pub(crate) async fn run_agent_cli_turn(
             result = run => result,
         }
     }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn bind_handoff_provider(
+    store: &snapshot_store::LocalSnapshotStore,
+    mut target: LocalAgentSession,
+    provider_id: &str,
+) -> Result<(), String> {
+    target.provider_session_id = Some(provider_id.into());
+    target.updated_at = Utc::now().timestamp_millis();
+    store
+        .save_local_agent_sessions(vec![snapshot_store::local_agent_sessions::SessionUpdate {
+            session: target,
+            run_id: None,
+            run_scope_key: None,
+            verified_native_age: true,
+        }])
+        .await
+        .map_err(crate::safe_store_error)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -3060,6 +3406,118 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, "delta");
         assert_eq!(ev[0].text.as_deref(), Some("Plain output line\n"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "mac-app-store"))]
+    fn handoff_excludes_other_managed_worktree_writers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let ordinary = WorktreeWriter::acquire(path, false).unwrap();
+        let ordinary_peer = WorktreeWriter::acquire(path, false).unwrap();
+        assert!(WorktreeWriter::acquire(path, true).is_err());
+        drop(ordinary);
+        assert!(WorktreeWriter::acquire(path, true).is_err());
+        drop(ordinary_peer);
+        let handoff = WorktreeWriter::acquire(path, true).unwrap();
+        assert!(WorktreeWriter::acquire(path, false).is_err());
+        assert!(WorktreeWriter::acquire(path, true).is_err());
+        drop(handoff);
+        assert!(WorktreeWriter::acquire(path, false).is_ok());
+    }
+
+    #[test]
+    fn handoff_requires_a_provider_completion_event_and_preserves_provider_failures() {
+        use AgentNativeToolKind::{Antigravity, ClaudeCode, Codex};
+        for (tool, reply, completion) in [
+            (
+                Codex,
+                r#"{"type":"thread.started","thread_id":"native-1"}"#,
+                r#"{"type":"turn.completed"}"#,
+            ),
+            (
+                ClaudeCode,
+                r#"{"type":"system","session_id":"native-1"}"#,
+                r#"{"type":"result","subtype":"success","result":"done"}"#,
+            ),
+            (
+                Antigravity,
+                r#"{"event":"step_update","step_update":{"conversation_id":"native-1"}}"#,
+                r#"{"event":"result","result":{"status":"SUCCESS","response":"done"}}"#,
+            ),
+        ] {
+            let mut state = CliParseState::default();
+            let events = parse_cli_output_line_with_state("req", tool, reply, &mut state);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.provider_session_id.as_deref() == Some("native-1"))
+            );
+            assert!(!state.turn_completed);
+            parse_cli_output_line_with_state("req", tool, completion, &mut state);
+            assert!(state.turn_completed);
+        }
+        for (tool, failure) in [
+            (
+                ClaudeCode,
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"failed"}"#,
+            ),
+            (
+                Antigravity,
+                r#"{"event":"result","result":{"status":"FAILED","response":"failed"}}"#,
+            ),
+        ] {
+            let mut state = CliParseState::default();
+            let events = parse_cli_output_line_with_state("req", tool, failure, &mut state);
+            assert!(!state.turn_completed);
+            assert!(events.iter().any(|event| event.kind == "turn_failed"));
+        }
+    }
+
+    #[test]
+    fn antigravity_handoff_never_enables_writes_or_mcp() {
+        let extras = CliLaunchExtras {
+            runtime: CliRuntimeLaunchOptions {
+                cli_sandbox: Some("plan_readonly".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let launch = prepare_bound_cli_launch(
+            AgentNativeToolKind::Antigravity,
+            "Review the task",
+            None,
+            &extras,
+            true,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|args| args == ["--mode", "plan"])
+        );
+        assert!(launch.args.iter().any(|arg| arg == "--sandbox"));
+        assert!(
+            !launch
+                .args
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+        );
+        let settings = std::fs::read_to_string(launch._temp_files[0].path()).unwrap();
+        for prohibited in ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)"] {
+            assert!(settings.contains(prohibited));
+        }
+        assert!(
+            prepare_bound_cli_launch(
+                AgentNativeToolKind::Antigravity,
+                "Task",
+                None,
+                &CliLaunchExtras::default(),
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]
