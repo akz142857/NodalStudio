@@ -37,7 +37,7 @@ function items(menu: HTMLElement | null) {
 
 type Props = MenuPosition & {
   name: string; actions: SchemaObjectMenuAction[]; onClose: (restoreFocus: boolean) => void;
-  showName?: boolean; className?: string; align?: "start" | "end";
+  showName?: boolean; focusChecked?: boolean; className?: string; align?: "start" | "end";
   portalHost?: HTMLElement;
   origin?: HTMLElement;
 };
@@ -48,7 +48,7 @@ export function SchemaObjectMenu(props: Props) {
   return visible ? <ObjectMenuSurface {...props} /> : null;
 }
 
-function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClose, showName = true, className, align = "end", portalHost }: Props) {
+function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClose, showName = true, focusChecked = false, className, align = "end", portalHost }: Props) {
   const { t: bt } = useI18n();
   const surface = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -71,8 +71,10 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
       placeViewportMenu(menu, { x: alignRight ? rect.right : rect.left, y: rect.bottom + gap, inset: 6,
         alignRight, above: rect.top - gap }, scale);
     } else placeViewportMenu(menu, { x, y, inset: 6 }, scale);
-    focusMenuItem(menu, items(menu)[0] ?? menu);
-  }, [align, anchor, name, origin, x, y]);
+    const entries = items(menu);
+    const selected = focusChecked ? entries.find(entry => entry.getAttribute("aria-checked") === "true") : undefined;
+    focusMenuItem(menu, selected ?? entries[0] ?? menu);
+  }, [align, anchor, focusChecked, name, origin, x, y]);
   useLayoutEffect(() => {
     const menu = sub.current;
     if (!menu || !submenu || !root.current) return;

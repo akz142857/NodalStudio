@@ -1,16 +1,9 @@
+import { engineDefinition, supportsEnforcedReadOnly } from "../../platform/agent-engine-registry";
 import type {
   AgentCliSandboxMode,
   AgentNativeTool,
   AgentReasoningEffort,
 } from "../code-view/agents/agent-types";
-import { supportsEnforcedReadOnly } from "./model-picker/engine-capabilities";
-
-export const TOOL_CLI_COMMAND: Record<AgentNativeTool, string> = {
-  codex: "codex",
-  claude_code: "claude",
-  antigravity: "agy",
-  opencode: "opencode",
-};
 
 const SAFE_PROVIDER_SESSION_ID_RE = /^[A-Za-z0-9_.:-]+$/;
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9_.:/@-]+$/;
@@ -41,7 +34,7 @@ export function buildInteractiveCliCommand(
   providerSessionId?: string | null,
   runtime?: InteractiveCliRuntimeOptions | null,
 ): string {
-  const base = TOOL_CLI_COMMAND[tool];
+  const base = engineDefinition(tool).binaryName;
   const sid = sanitizeProviderSessionId(providerSessionId);
   const model = sanitizeModelId(runtime?.model);
   const effort = runtime?.reasoningEffort && runtime.reasoningEffort !== "default"

@@ -41,6 +41,11 @@ pub(super) fn for_board(raw: &str) -> Option<String> {
             display[key] = json!(value);
         }
     }
+    if let Some(verdict @ ("APPROVE" | "REQUEST_CHANGES" | "FAIL" | "PASS")) =
+        data["specialistVerdict"].as_str()
+    {
+        display["specialistVerdict"] = json!(verdict);
+    }
     for key in ["error", "recoveryReason"] {
         if let Some(value) = fields.get(key).and_then(Value::as_str) {
             display[key] = json!(tail(value));
@@ -103,7 +108,7 @@ mod tests {
             "runId":"run","private":"hidden"});
         let result = json!({
             "verification":{"classification":"existing","report":{"cases":["hidden"]},"command":"hidden","failed":1},
-            "providerSessionId":"hidden", "error":"API_KEY=hidden",
+            "specialistVerdict":"REQUEST_CHANGES","providerSessionId":"hidden", "error":"API_KEY=hidden",
             "usage":{"totalTokens":u64::MAX,"extra":"hidden"},
             "context":{"resumed":prior,"sources":[prior]}, "private":"hidden",
             "toolOutcomes":[{"category":"read","phase":"done","command":"hidden"}],
@@ -114,6 +119,7 @@ mod tests {
         assert_eq!(display["usage"]["totalTokens"], u64::MAX.to_string());
         assert_eq!(display["context"]["resumed"]["runId"], "run");
         assert_eq!(display["hasConversation"], true);
+        assert_eq!(display["specialistVerdict"], "REQUEST_CHANGES");
         assert_eq!(
             display["verification"],
             json!({"classification":"existing","failed":1})

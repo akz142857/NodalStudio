@@ -82,7 +82,7 @@ function project(activeTree = main, savedRoot = main, files: CodeReviewChange[] 
     choose: () => Promise.resolve(null),
     changes: vi.fn().mockResolvedValue({ files, limited: false, git: {
       head: current.baseline, branch: activeTree === main ? "main" : "B",
-      worktrees: [main, tree].map(path => ({ path, branch: path === main ? "main" : "B", current: path === activeTree, main: path === main })),
+      worktrees: [main, tree].map(path => ({ path, branch: path === main ? "main" : "B", current: path === activeTree, primary: path === main })),
     } }),
     directory: () => Promise.resolve({ entries: [], limited: false }),
     file: () => Promise.resolve({ before: null, after: { state: "missing" }, evidence: null, indexOnly: false }),
@@ -271,6 +271,38 @@ describe("project-native Codex conversations", () => {
     });
   });
 
+  it("asks a write specialist to initialize Git for a plain project and refreshes the queue after setup", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const code = project();
+    const ready = await code.current();
+    if (!ready) throw new Error("Missing fixture");
+    const gitChanges = await code.changes(ready.id);
+    let initialized = false;
+    code.current = () => Promise.resolve(initialized ? ready : { ...ready, git: "folder", baseline: null });
+    code.changes = () => Promise.resolve(initialized ? gitChanges : { files: [], limited: false, git: null });
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(input => {
+      initialized = true;
+      return Promise.resolve({ requestId: input.requestId, providerSessionId: "native-new", content: "Ready", exitCode: 0, completedAt: new Date().toISOString() });
+    });
+    render(workspace(code, query));
+    await screen.findByText(/This folder has no Git repository/);
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "Chat with Taoist Brows" }));
+    fireEvent.change(await screen.findByPlaceholderText(/Message Codex/), { target: { value: "Build an export tool" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const wire = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(wire.worktreePath).toBe(main);
+    expect(wire.prompt).toContain("Build an export tool");
+    expect(wire.prompt).toContain("git init");
+    expect(wire.prompt).toContain("Keep the Lead read-only");
+    expect(wire.prompt).toContain("Never change Git for questions");
+    expect(wire.prompt).toContain("nested");
+    await waitFor(() => expect(query.getQueryData(codeReviewKeys.current)).toMatchObject({ git: "ready" }));
+    expect(await screen.findByRole("button", { name: "New Task" })).toBeVisible();
+  });
+
   it("starts in the pipeline and opens chat only after selecting a sidebar conversation control", async () => {
     const query = client();
     query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
@@ -312,12 +344,33 @@ describe("project-native Codex conversations", () => {
     fireEvent.click(settings);
     const dialog = within(screen.getByRole("dialog", { name: "Project settings" }));
     fireEvent.click(dialog.getByRole("button", { name: "Verification" }));
-    fireEvent.change(dialog.getByRole("combobox"), { target: { value: "auto" } });
+    fireEvent.click(dialog.getByRole("radio", { name: /Enforce checks and allow corrections/ }));
     fireEvent.click(dialog.getByRole("button", { name: "Save verification" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
       repoKey: "repo", projectPath: main, action: { kind: "set_policy", policy: { ...policy, rollout: "auto" } },
     }));
     expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("shows detected engines and preserves undetected queue limits when stepping the project limit", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const limits = { project: 2, codex: 1, claude_code: 3, antigravity: 4 };
+    pipelineFixture = { limits, policy: { revision: 5, autonomy: null, rollout: "observe" }, plans: [], runs: [], events: [] };
+    render(workspace(project(tree), query));
+    const settings = await screen.findByRole("button", { name: "Project settings" });
+    await waitFor(() => expect(settings).toBeEnabled());
+    fireEvent.click(settings);
+    const panel = within(screen.getByRole("dialog", { name: "Project settings" }));
+    expect(await panel.findByText("Installed")).toBeVisible();
+    expect(panel.getAllByText("Not detected")).toHaveLength(2);
+    expect(panel.getByRole("button", { name: "Decrease Codex limit" })).toBeDisabled();
+    fireEvent.click(panel.getByRole("button", { name: "Increase Project total limit" }));
+    expect(panel.getByRole("spinbutton", { name: "Project total" })).toHaveValue(3);
+    fireEvent.click(panel.getByRole("button", { name: "Save limits" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
+      repoKey: "repo", projectPath: main, action: { kind: "configure", revision: 5, limits: { ...limits, project: 3 } },
+    }));
   });
 
   it("edits project settings before the first task and preserves drafts across refreshes", async () => {
@@ -330,6 +383,8 @@ describe("project-native Codex conversations", () => {
     const dialog = screen.getByRole("dialog", { name: "Project settings" });
     const panel = within(dialog);
     expect(panel.getByRole("spinbutton", { name: "Project total" })).toHaveValue(2);
+    expect(panel.getByRole("spinbutton", { name: "Google Antigravity" })).toHaveValue(2);
+    expect(panel.queryByRole("spinbutton", { name: "OpenCode" })).not.toBeInTheDocument();
     fireEvent.click(panel.getByRole("button", { name: "Tests" }));
     fireEvent.click(panel.getByRole("checkbox"));
     const program = panel.getByPlaceholderText("pnpm");
@@ -389,16 +444,24 @@ describe("project-native Codex conversations", () => {
     const key = "nodalstudio.agents.leadPrefs.v1";
     localStorage.setItem(key, JSON.stringify({ autonomy: "L2", pipelineByRepo: { other: "L1" } }));
     const first = render(workspace(project(tree), query));
-    const select = await screen.findByRole("combobox", { name: "Project autonomy" });
-    expect(select).toHaveDisplayValue("Use global · L2");
-    fireEvent.change(select, { target: { value: "L4" } });
+    const select = await screen.findByRole("button", { name: "Project autonomy" });
+    expect(select).toHaveTextContent("Use global · L2");
+    fireEvent.keyDown(select, { key: "ArrowDown" });
+    expect(screen.getByRole("menuitemradio", { name: /Use global · L2/ })).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(select).toHaveFocus();
+    fireEvent.click(select);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /^L4 ·/ }));
     expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ autonomy: "L2", pipelineByRepo: { repo: "L4", other: "L1" } });
     first.unmount();
     render(workspace(project(tree), query));
-    const restored = await screen.findByRole("combobox", { name: "Project autonomy" });
-    expect(restored).toHaveValue("L4");
-    fireEvent.change(restored, { target: { value: "" } });
-    expect(restored).toHaveDisplayValue("Use global · L2");
+    const restored = await screen.findByRole("button", { name: "Project autonomy" });
+    expect(restored).toHaveTextContent("L4");
+    fireEvent.click(restored);
+    expect(screen.getByRole("menuitemradio", { name: /^L4 ·/ })).toHaveFocus();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Use global · L2/ }));
+    expect(restored).toHaveTextContent("Use global · L2");
     expect(JSON.parse(localStorage.getItem(key)!)).toHaveProperty("pipelineByRepo", { other: "L1" });
   });
 
@@ -465,6 +528,63 @@ describe("project-native Codex conversations", () => {
     expect(screen.queryByRole("button", { name: "Ask Lead to plan" })).not.toBeInTheDocument();
   });
 
+  async function planCheckoutTask(path: string) {
+    discoverable = [];
+    await saveAgentTask({
+      options: { autonomy: "L2", confirmEach: false, budget: 2, priority: 0, verification: "Check embedded commas" },
+      id: "checkout-task", repoKey: "repo", title: "Plan checkout", goal: "Export selected rows",
+      acceptanceCriteria: "Include the headers", stage: "plan", revision: 1, deviceWorktreePath: path,
+      baseCommit: "base", targetCommit: "b-base", isWorktreeSnapshot: false, diffFingerprint: null,
+      contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
+    });
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Plan checkout.*Ready to plan/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
+  }
+
+  it("moves a primary checkout task to its own tree and reports a failed plan tool even after exit 0", async () => {
+    vi.mocked(runAgentCliTurn).mockResolvedValueOnce({
+      requestId: "req", providerSessionId: null, exitCode: 0, content: "Unable to submit", completedAt: new Date().toISOString(),
+      toolActivities: [{ id: "item", category: "mcp_tool_call", label: "nodal_orchestrator.nodal_plan_upsert", phase: "failed" }],
+    });
+    await saveAgentRole({ ...createLeadAgent("repo", "Lead", "Plan", "codex"), runtime: { model: "gpt-6.2-sol" } });
+    await planCheckoutTask(main);
+    expect(await screen.findByText(/The Lead could not submit the plan/)).toBeVisible();
+    const create = vi.mocked(invoke).mock.calls.find(([command]) => command === "code_review_create_managed_worktree");
+    expect(create?.[1]).toMatchObject({ input: { baseRef: "b-base" }, authorizeCreatedCheckout: true });
+    const launch = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(launch.worktreePath).toBe(tree);
+    expect(launch.orchestration?.autonomyLevel).toBe("L2");
+    expect(launch.prompt).toContain("Additional task verification required: Check embedded commas");
+    expect(launch.model).toBe("gpt-6.2-sol");
+    expect(launch.orchestration?.roster.filter(member => !member.isLead).map(member => member.model))
+      .toEqual(["gpt-6.2-sol", "gpt-6.2-sol"]);
+    expect((await listAgentTasks("repo"))[0]).toMatchObject({ deviceWorktreePath: tree, revision: 2 });
+  });
+
+  it("keeps uncommitted primary changes out of the queue without rebinding the task", async () => {
+    vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "dirty", dirtyFiles: ["draft.ts"] });
+    await planCheckoutTask(main);
+    expect(await screen.findByText(/The main worktree has uncommitted changes/)).toBeVisible();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
+    expect((await listAgentTasks("repo"))[0]).toMatchObject({ deviceWorktreePath: main, revision: 1 });
+  });
+
+  it.each([
+    ["cli_failed::The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.", /gpt-6.3-astra.*Update Codex CLI.*another available model/],
+    ["worktree_required::The project queue requires a separate task worktree.", /The queue needs a separate worktree/],
+  ] as const)("keeps the actionable planning error on the task for %s", async (error, notice) => {
+    vi.mocked(runAgentCliTurn).mockRejectedValueOnce(error);
+    await planCheckoutTask(tree);
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(notice));
+    expect(screen.queryByText(error)).toBeNull();
+    expect(screen.getAllByText(notice)).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
+  });
+
   it("plans a task and accepts approval on the pipeline while keeping chat closed", async () => {
     discoverable = [];
     const task = {
@@ -482,7 +602,8 @@ describe("project-native Codex conversations", () => {
     query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
     const view = render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
     fireEvent.click(await screen.findByRole("button", { name: /Export selected rows.*Ready to plan/ }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Project autonomy" }), { target: { value: "L2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Project autonomy" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /^L2 ·/ }));
     const taskPage = view.container.querySelector(".agents-pipeline-page");
     fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
     expect(taskPage).toBeVisible();
@@ -493,6 +614,7 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
     const planningCall = vi.mocked(runAgentCliTurn).mock.calls[0][0];
     expect(planningCall.projectMemoryRepoKey).toBe("repo");
+    expect(planningCall.prompt).not.toContain("Local Git setup");
     expect(planningCall.orchestration?.autonomyLevel).toBe("L2");
     expect(planningCall.nativeSession?.localSessionId).toMatch(/.+/);
     expect(invoke).toHaveBeenCalledWith("code_review_create_managed_worktree", expect.objectContaining({
@@ -637,6 +759,7 @@ describe("project-native Codex conversations", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
     const wire = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(wire.prompt).not.toContain("Local Git setup");
     const approval = { id: "approve-fixture", itemId: "command-1", kind: "command" as const,
       cwd: tree, detail: "printf fixture > fixture.txt", status: "pending" as const };
     act(() => {

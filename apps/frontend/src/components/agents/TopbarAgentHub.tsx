@@ -99,7 +99,10 @@ export function TopbarAgentHub({
   const worktreeNoticeId = useId();
   const pipelineSummaryId = useId();
 
-  const [open, setOpen] = useState(false);
+  const [openMode, setOpen] = useState<false | "hover" | "manual">(false);
+  const open = Boolean(openMode);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const mousePress = useRef(false);
   const [fallbackPortraits, setFallbackPortraits] = useState<readonly AgentAvatarPortraitId[]>(
     DEFAULT_FALLBACK_AVATARS,
   );
@@ -135,19 +138,23 @@ export function TopbarAgentHub({
     });
   }
 
-  function toggleHubOpen(nextOpen?: boolean) {
-    setOpen((prev) => {
-      const target = nextOpen ?? !prev;
-      if (target) {
-        setDismissedChipIds({});
-      }
-      return target;
-    });
-  }
-
   const anchorRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const quickInputRef = useRef<HTMLTextAreaElement>(null);
+
+  function showHub(mode: "hover" | "manual") {
+    window.clearTimeout(hoverTimer.current);
+    if (!open) setDismissedChipIds({});
+    setOpen(mode);
+  }
+
+  function toggleHubOpen() {
+    if (open) setOpen(false);
+    else showHub("manual");
+  }
+
+  const toggleFromShortcut = useEffectEvent(toggleHubOpen);
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
 
   // Before AgentsWorkspace mounts, read persisted portraits cheaply so the cluster has real faces.
   useEffect(() => {
@@ -185,7 +192,7 @@ export function TopbarAgentHub({
           return;
         }
         event.preventDefault();
-        toggleHubOpen();
+        toggleFromShortcut();
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
@@ -193,7 +200,7 @@ export function TopbarAgentHub({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!openMode) return;
     refreshWorktrees();
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && !anchorRef.current?.contains(event.target)) {
@@ -206,7 +213,9 @@ export function TopbarAgentHub({
         event.preventDefault();
         event.stopPropagation();
         setOpen(false);
-        triggerRef.current?.focus();
+        if (openMode === "manual" || anchorRef.current?.contains(document.activeElement)) {
+          triggerRef.current?.focus({ preventScroll: true });
+        }
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
@@ -215,7 +224,7 @@ export function TopbarAgentHub({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [openMode]);
 
   const visibleContextChips = useMemo(
     () => contextChips.filter((chip) => !dismissedChipIds[chip.id]),
@@ -348,11 +357,26 @@ export function TopbarAgentHub({
     else onOpenAgentsWorkspace();
   }
 
-  const Squad = pipeline ? "details" : "section";
   const WorktreeAlerts = pipeline ? "details" : "section";
 
   return (
-    <div className="topbar-agent-hub" ref={anchorRef}>
+    <div className="topbar-agent-hub" ref={anchorRef}
+      onPointerEnter={event => {
+        if (event.pointerType !== "mouse") return;
+        window.clearTimeout(hoverTimer.current);
+        if (!open) hoverTimer.current = window.setTimeout(() => showHub("hover"), 120);
+      }}
+      onPointerLeave={event => {
+        if (event.pointerType !== "mouse") return;
+        window.clearTimeout(hoverTimer.current);
+        if (openMode !== "hover") return;
+        hoverTimer.current = window.setTimeout(() => {
+          if (!anchorRef.current?.querySelector('[role="dialog"] :is(textarea:focus, input:focus, :focus-visible)')) {
+            setOpen(false);
+          }
+        }, 200);
+      }}
+    >
       <button
         ref={triggerRef}
         type="button"
@@ -361,12 +385,16 @@ export function TopbarAgentHub({
         aria-expanded={open}
         aria-label={t("agentsWorkspace.topbarHub.ariaLabel")}
         aria-describedby={[pipelineSummary && pipelineSummaryId, worktreeNotice && worktreeNoticeId].filter(Boolean).join(" ") || undefined}
-        title={tooltipSummary}
+        title={open ? undefined : tooltipSummary}
         data-open={open ? "true" : "false"}
         data-urgency={hubUrgency}
         data-compact={compact ? "true" : "false"}
         data-has-status={statusPillText || worktreeNotice ? "true" : "false"}
-        onClick={() => toggleHubOpen()}
+        onPointerDown={event => { mousePress.current = event.pointerType === "mouse"; }}
+        onClick={event => {
+          if (event.detail > 0 && mousePress.current && openMode !== "manual") showHub("hover");
+          else toggleHubOpen();
+        }}
       >
         <span className="topbar-agent-avatar-cluster" aria-hidden="true">
           {clusterMembers.length > 0
@@ -606,11 +634,10 @@ export function TopbarAgentHub({
 
           {/* Block 2: Active Squad Monitor, Stop & Direct Focus — only shown when squad has > 1 agent */}
           {members.length > 1 && (
-            <Squad className="topbar-agent-hub-squad">
-              {pipeline ? <summary>{t("agentsWorkspace.topbarHub.squadTitle")}</summary> : (
-                <header className="topbar-agent-hub-section-header">
+            <section className="topbar-agent-hub-squad">
+              <header className="topbar-agent-hub-section-header">
                 <span>{t("agentsWorkspace.topbarHub.squadTitle")}</span>
-                {actions.createNewAgent && (
+                {!pipeline && actions.createNewAgent && (
                   <button
                     type="button"
                     className="topbar-agent-hub-inline-action"
@@ -623,8 +650,7 @@ export function TopbarAgentHub({
                     <span>{t("agentsWorkspace.topbarHub.newAgent")}</span>
                   </button>
                 )}
-                </header>
-              )}
+              </header>
 
               <ul className="topbar-agent-hub-list">
                 {members.map((member) => {
@@ -730,7 +756,7 @@ export function TopbarAgentHub({
                   );
                 })}
               </ul>
-            </Squad>
+            </section>
           )}
 
           {/* Block 3: Context-Aware Background Quick Dispatch (Apple Unified Composer Card) */}

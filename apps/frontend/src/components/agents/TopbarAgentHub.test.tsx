@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   createAgentPresenceStore,
@@ -13,6 +13,60 @@ function renderHub(props: Parameters<typeof TopbarAgentHub>[0]) {
 }
 
 describe("TopbarAgentHub & agent-presence-store", () => {
+  it("opens on mouse hover, tolerates the gap and closes after leaving the whole hub", () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn();
+      renderHub({ store: createAgentPresenceStore(), inAgentsMode: true, onOpenAgentsWorkspace: vi.fn(), onRefreshWorktrees: refresh });
+      const trigger = screen.getByRole("button", { name: "Active agents squad" });
+      const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+      fireEvent.pointerOver(trigger, { pointerType: "mouse" });
+      fireEvent.pointerOut(trigger, { pointerType: "mouse" });
+      advance(300);
+      expect(refresh).not.toHaveBeenCalled();
+      fireEvent.pointerOver(trigger, { pointerType: "mouse" });
+      advance(150);
+      const panel = screen.getByRole("dialog");
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      fireEvent.pointerDown(trigger, { pointerType: "mouse" });
+      fireEvent.click(trigger, { detail: 1 });
+      fireEvent.pointerOut(trigger, { pointerType: "mouse" });
+      advance(100);
+      fireEvent.pointerOver(panel, { pointerType: "mouse" });
+      advance(300);
+      expect(panel).toBeVisible();
+      expect(refresh).toHaveBeenCalledOnce();
+      fireEvent.pointerOut(panel, { pointerType: "mouse" });
+      advance(300);
+      expect(panel).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a focused prompt open and ignores touch hover", () => {
+    vi.useFakeTimers();
+    try {
+      renderHub({ store: createAgentPresenceStore(), inAgentsMode: false, onOpenAgentsWorkspace: vi.fn() });
+      const trigger = screen.getByRole("button", { name: "Active agents squad" });
+      fireEvent.pointerOver(trigger, { pointerType: "touch" });
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.pointerOver(trigger, { pointerType: "mouse" });
+      act(() => { vi.advanceTimersByTime(300); });
+      const prompt = screen.getByRole("textbox");
+      prompt.focus();
+      fireEvent.pointerOut(prompt, { pointerType: "mouse" });
+      act(() => { vi.advanceTimersByTime(300); });
+      expect(prompt).toHaveFocus();
+      fireEvent.keyDown(prompt, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(trigger).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("prioritizes needs_attention > error > running > unread > idle members", () => {
     const base: Omit<AgentPresenceMember, "id" | "status" | "isLead"> = {
       repoKey: "repo",
@@ -374,5 +428,14 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     });
     view.rerender(<TopbarAgentHub store={store} inAgentsMode={false} compact={false} onOpenAgentsWorkspace={vi.fn()} />);
     expect(screen.getByText("Active Squad")).toBeVisible();
+
+    // Pipeline updates keep the same non-collapsible list and a single creation action.
+    store.setState({ pipeline: {
+      repoKey: "repo_1", runningCount: 0, decisionIds: [], attention: [], worktrees: new Map(),
+    } });
+    view.rerender(<TopbarAgentHub store={store} inAgentsMode onOpenAgentsWorkspace={vi.fn()} />);
+    expect(screen.getByText("Active Squad").closest("details")).toBeNull();
+    expect(screen.getByText("Builder")).toBeVisible();
+    expect(screen.getByRole("button", { name: "New Agent" })).toBeVisible();
   });
 });

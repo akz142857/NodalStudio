@@ -9,6 +9,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::{AppState, code_view::review::ReviewState, safe_store_error};
 
+use super::agent_tools::AgentNativeToolKind;
 use super::local_agent_sessions::{engine_profile, repository_for, validate_execution};
 
 const HANDOFF_SCHEMA_VERSION: i64 = 2;
@@ -448,13 +449,10 @@ pub(crate) async fn prepare_agent_handoff(
     input: PrepareAgentHandoff,
 ) -> Result<LocalAgentHandoff, String> {
     let source = validate_execution(&app, &input.project_root, &input.source_session_id).await?;
-    if !matches!(
-        input.target_engine.as_str(),
-        "codex" | "claude_code" | "antigravity"
-    ) || !matches!(
-        source.engine.as_str(),
-        "codex" | "claude_code" | "antigravity"
-    ) || input.target_engine == "antigravity" && !input.read_only
+    if !AgentNativeToolKind::from_id(&input.target_engine)
+        .is_some_and(|tool| tool.accepts_handoff(input.read_only))
+        || !AgentNativeToolKind::from_id(&source.engine)
+            .is_some_and(AgentNativeToolKind::supports_handoff)
         || source.engine == input.target_engine
         || source.compare_run_id.is_some()
         || source.task_id.as_deref() != Some(input.task_id.as_str())
@@ -659,19 +657,20 @@ pub(super) async fn verify_delivery(
     String,
 > {
     use super::agent_cli_driver::SessionWriter;
-    use super::agent_tools::AgentNativeToolKind;
 
     if handoff.schema_version != HANDOFF_SCHEMA_VERSION {
         return Err("This draft uses an older preview format. Prepare a new handoff.".into());
     }
     let state = app.state::<AppState>();
     let source = validate_execution(app, project_root, &handoff.source_session_id).await?;
-    let tool = match source.engine.as_str() {
-        "codex" => AgentNativeToolKind::Codex,
-        "claude_code" => AgentNativeToolKind::ClaudeCode,
-        "antigravity" => AgentNativeToolKind::Antigravity,
-        _ => return Err("This source engine cannot be handed off.".into()),
-    };
+    let tool = AgentNativeToolKind::from_id(&source.engine)
+        .filter(|tool| tool.supports_handoff())
+        .ok_or("This source engine cannot be handed off.")?;
+    if !AgentNativeToolKind::from_id(&target.engine)
+        .is_some_and(|engine| engine.accepts_handoff(handoff.read_only))
+    {
+        return Err("This target cannot accept the requested handoff.".into());
+    }
     let source_writer = SessionWriter::acquire_local(tool, &source.local_session_id)?;
     let native_writer = source
         .provider_session_id

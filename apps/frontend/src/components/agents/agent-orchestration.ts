@@ -1,3 +1,4 @@
+import { DEFAULT_AUTONOMY } from "./task-autonomy";
 import type { Translate } from "../../i18n";
 import type {
   AgentNativeTool,
@@ -68,9 +69,15 @@ export function buildOrchestratorTurnConfig(params: {
     cliSandbox: "workspace_write",
   };
 
+  const lead = resolveEffectiveAgentRuntime(params.leadSession, effectiveDefaults, params.defaultNativeTool);
   const roster: OrchestratorRosterMember[] = params.sessions.map((session) => {
     const resolved = resolveEffectiveAgentRuntime(session, effectiveDefaults, params.defaultNativeTool);
     const tool = resolved.tool;
+    // Resolve at each planning turn, including revisions of tasks with pre-existing workers.
+    // An explicit null means the user chose the engine default, unlike an unset model.
+    const inheritLeadModel = params.backgroundProjectPath && !session.isLead && session.createdBy === "system"
+      && session.id.startsWith("nodal-pipeline-") && tool === lead.tool && !resolved.isUsingWorkspaceDefault
+      && session.runtime?.model === undefined && !resolved.model;
     const caps = params.backgroundProjectPath && resolved.cliSandbox === "plan_readonly"
       ? { defaultReadOnly: true, canEditWorkspace: false } : deriveRoleCapabilities(session);
     const toolInstalled = params.nativeTools.some((status) => status.id === tool && isInstalledAgentCli(status));
@@ -82,7 +89,7 @@ export function buildOrchestratorTurnConfig(params: {
       mandate: session.mandate ?? null,
       isLead: session.id === LEAD_AGENT_ID || session.isLead === true,
       nativeTool: tool,
-      model: resolved.model,
+      model: inheritLeadModel ? lead.model : resolved.model,
       reasoningEffort: resolved.reasoningEffort !== "default" ? resolved.reasoningEffort : null,
       fastMode: resolved.fastMode,
       cliSandbox: resolved.rawCliSandbox !== "inherit" ? resolved.rawCliSandbox : null,
@@ -228,7 +235,7 @@ function isAutonomyLevel(value: unknown): value is AutonomyLevel {
 }
 
 export function loadLeadOrchestratorPrefs(): LeadOrchestratorPrefs {
-  const defaults: LeadOrchestratorPrefs = { autonomy: "L4", modeBySession: {} };
+  const defaults: LeadOrchestratorPrefs = { autonomy: DEFAULT_AUTONOMY, modeBySession: {} };
   try {
     const raw = window.localStorage.getItem(LEAD_PREFS_STORAGE_KEY);
     if (!raw) return defaults;
@@ -237,7 +244,7 @@ export function loadLeadOrchestratorPrefs(): LeadOrchestratorPrefs {
       return defaults;
     }
     const rec = parsed as Record<string, unknown>;
-    const autonomy = isAutonomyLevel(rec.autonomy) ? rec.autonomy : "L2";
+    const autonomy = isAutonomyLevel(rec.autonomy) ? rec.autonomy : DEFAULT_AUTONOMY;
     const pipelineByRepo: Record<string, AutonomyLevel> = {};
     if (rec.pipelineByRepo && typeof rec.pipelineByRepo === "object" && !Array.isArray(rec.pipelineByRepo)) {
       for (const [key, level] of Object.entries(rec.pipelineByRepo)) {

@@ -1,9 +1,11 @@
 import { useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
+import { unsupportedCodexChatGPTModel } from "../../platform/agent-models";
 import { readPipelineResult, pipelineRunDisplayState, type PipelineEvent, type PipelineHandoff, type PipelineRun } from "../../platform/agent-pipeline";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { reviewChangesRequested, reviewFinding } from "./pipeline-progress";
 import { PipelineActivity } from "./PipelineActivity";
 
 const tabs = ["steps", "verification", "activity"] as const;
@@ -93,17 +95,21 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
     const state = pipelineRunDisplayState(run);
     const step = previous ? undefined : proof.get(run.stepId);
     const passed = verified && step?.state === "completed" && state === "completed" && (run.engine === "local_test" ? step?.exitCode === 0 : step?.verdict === "APPROVE");
+    const rejected = reviewChangesRequested(run, step?.verdict);
     const failed = state === "failed" || state === "blocked";
-    const check = readPipelineResult(run)?.verification?.classification;
+    const result = readPipelineResult(run);
+    const check = result?.verification?.classification;
+    const model = run.model ?? (run.engine === "codex" && typeof result?.error === "string"
+      ? unsupportedCodexChatGPTModel(result.error) : undefined);
     const attention = (check != null && check !== "passed" && check !== "reviewed") || (state === "cancelled" && run.cancelRequested) || state === "awaiting_approval" || (state === "interrupted" && !run.recoveredAtMs);
     const open = expanded[run.id] ?? (!previous && (failed || attention));
-    const tone = previous || (stale && state === "completed") ? "neutral" : failed ? "danger" : attention ? "warning"
+    const tone = previous || (stale && state === "completed") ? "neutral" : rejected ? "warning" : failed ? "danger" : attention ? "warning"
       : state === "completed" ? "success" : state === "checking" || state === "running" ? "active" : "neutral";
     const symbol = run.engine === "local_test" ? "terminal" : run.writes ? "codeDocument" : "preflight";
-    const label = check && attention ? t(`agentPipeline.l4.${check}`) : state === "failed" ? t("agentPipeline.detail.failed")
+    const label = rejected ? t("agentPipeline.progress.rework") : check && attention ? t(`agentPipeline.l4.${check}`) : state === "failed" ? t("agentPipeline.detail.failed")
       : passed ? t("taskEvidence.pass") : t(`agentPipeline.state.${state}`);
     const engine = run.engine === "local_test" ? t("agentPipeline.testConfiguration")
-      : run.engine === "antigravity" ? `Antigravity · ${t("agentPipeline.engine.antigravity")}` : t(`agentPipeline.engine.${run.engine}`);
+      : t(`agentPipeline.engine.${run.engine}`);
     const role = run.engine !== "local_test" && !run.writes ? " · " + t("agentsWorkspace.orchestrator.modeReadOnly") : "";
     const contentId = id + "-content-" + run.id;
     return <div className="pipeline-step" key={run.id}>
@@ -111,10 +117,13 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
         onClick={() => update({ ...view, expanded: { ...expanded, [run.id]: !open } })}>
         <span className="pipeline-step-icon" data-symbol={symbol}><ActionIcon name={symbol} /></span>
         <span className="pipeline-step-label"><strong>{titleOf(run)}</strong>
-          <small>{engine}{role}{previous && " · " + t("agentPipeline.detail.attempt", { count: run.attempt })}</small>
+          <small>{engine}{model && " · " + model}{role}
+            {previous ? " · " + t("agentPipeline.detail.attempt", { count: run.attempt })
+              : run.attempt > 1 && " · " + t("agentPipeline.detail.retries", { count: run.attempt - 1 })}
+          </small>
         </span>
         <span className="pipeline-result" data-tone={tone}>
-          <ActionIcon name={state === "cancelled" || state === "cancelling" ? "stop" : tone === "success" ? "check" : failed ? "error" : tone === "active" ? "play" : "history"} />
+          <ActionIcon name={state === "cancelled" || state === "cancelling" ? "stop" : rejected ? "warning" : tone === "success" ? "check" : failed ? "error" : tone === "active" ? "play" : "history"} />
           {label}
         </span>
         <ActionIcon name={open ? "chevronDown" : "chevronRight"} />
@@ -147,7 +156,8 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
         done: runs.filter(run => run.state === "completed").length, total: runs.length,
       })}</small>}
     </div>
-    <div role="tabpanel" id={id + "-panel"} aria-labelledby={id + tab} ref={panel} tabIndex={0} className="pipeline-detail-box">
+    <div role="tabpanel" id={id + "-panel"} aria-labelledby={id + tab} ref={panel}
+      tabIndex={tab === "steps" && runs.length ? undefined : 0} className="pipeline-detail-box">
       {tab === "steps" && <>
         {runs.length ? runs.map(run => row(run)) : <p>{t("agentPipeline.detail.noSteps")}</p>}
         {attempts.length > 0 && <details open={historyOpen} onToggle={event => setHistoryOpen(event.currentTarget.open)}>
@@ -160,12 +170,14 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
         {!evidence && <p>{t("agentPipeline.detail.noVerification")}</p>}
         {runs.map(run => {
           const step = proof.get(run.stepId);
+          const rejected = reviewChangesRequested(run, step?.verdict);
           return step && <div key={run.id} className="pipeline-proof">
             <strong>{titleOf(run)}</strong>
-            <span>{t(`agentPipeline.state.${step.state}`)}
+            <span>{rejected ? t("agentPipeline.progress.rework") : t(`agentPipeline.state.${step.state}`)}
               {step.exitCode != null && " · " + t("agentPipeline.testExitCode", { code: step.exitCode })}
-              {step.verdict && " · " + step.verdict}</span>
-            {step.detail && <pre>{step.detail}</pre>}
+              {!rejected && step.verdict && " · " + step.verdict}</span>
+            {rejected ? <p className="pipeline-review-finding">{reviewFinding(step.detail) ?? t("agentPipeline.review.fallback")}</p>
+              : step.detail && !step.artifactId && <pre>{step.detail}</pre>}
             {step.artifactId && <Button variant="ghost" size="small" onClick={() => jump(run)}>{t("agentPipeline.detail.openStep")}</Button>}
           </div>;
         })}

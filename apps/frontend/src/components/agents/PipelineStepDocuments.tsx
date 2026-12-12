@@ -1,0 +1,160 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { Button } from "../../design-system/Button";
+import { ModalSurface } from "../../design-system/ModalSurface";
+import { useI18n } from "../../i18n";
+import { computeWorkspaceDiffFingerprint, getAgentOrchestratorArtifact } from "../../platform/agent-cli-driver";
+import { readPipelineResult, type PipelineRun } from "../../platform/agent-pipeline";
+import { ActionIcon } from "../ActionIcon";
+import { IconButton } from "../IconButton";
+import { MarkdownContent, MarkdownImageLoadingProvider } from "../code-view/CodeMarkdownPreview";
+import { finishDrawerClose } from "./drawer-motion";
+import { TurnToolActivityBar } from "./TurnToolActivityBar";
+
+type Page = "report" | "context";
+type Result = NonNullable<ReturnType<typeof readPipelineResult>>;
+
+interface DocumentProps {
+  run: PipelineRun;
+  title: string;
+  context?: Result["context"];
+  report?: { artifactId: string; worktreePath: string };
+}
+
+export function PipelineStepDocuments(props: DocumentProps) {
+  const { t } = useI18n();
+  const [page, setPage] = useState<Page>();
+  if (!props.context && !props.report) return null;
+  return <div className="pipeline-step-documents">
+    {props.report && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={() => setPage("report")}>
+      <ActionIcon name="report" />{t("agentPipeline.report")}
+    </Button>}
+    {props.context && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={() => setPage("context")}>
+      <ActionIcon name="documents" />{t("agentPipeline.contextSources")}
+    </Button>}
+    {page && createPortal(<DocumentDrawer {...props} page={page} select={setPage} dismiss={() => setPage(undefined)} />, document.body)}
+  </div>;
+}
+
+function reportMarkdown(text: string) {
+  // Hide standalone activity markers only. Keep the saved CLI transcript intact.
+  return text.replace(/^[ \t]*::browser-complete\{title="(?:[^"\\\r\n]|\\[^\r\n])*"\}[ \t]*\r?$/gmu, "").trim();
+}
+
+function DocumentDrawer({ run, title, context, report, page, select, dismiss }: DocumentProps & {
+  page: Page; select: (page: Page) => void; dismiss: () => void;
+}) {
+  const { t } = useI18n();
+  const id = useId();
+  const drawer = useRef<HTMLElement>(null);
+  const [closing, setClosing] = useState(false);
+  const close = () => setClosing(true);
+  useLayoutEffect(() => {
+    if (closing) return finishDrawerClose(drawer.current, dismiss);
+  }, [closing, dismiss]);
+  const reader = useRef<HTMLDivElement>(null);
+  const offsets = useRef({ report: 0, context: 0 });
+  useLayoutEffect(() => {
+    if (reader.current) reader.current.scrollTop = offsets.current[page];
+  }, [page]);
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(""), 2400);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(t("codeReview.copied"));
+    } catch {
+      setNotice(t("codeReview.copyFailed"));
+    }
+  }
+
+  const activeReport = page === "report" && !!report;
+  const artifact = useQuery({
+    queryKey: ["agent-pipeline-report", report?.artifactId],
+    queryFn: report ? () => getAgentOrchestratorArtifact(report.artifactId) : skipToken,
+    enabled: activeReport, networkMode: "always", retry: false,
+  });
+  const checkout = useQuery({
+    queryKey: ["agent-pipeline-report-checkout", report?.worktreePath, run.id],
+    queryFn: report ? () => computeWorkspaceDiffFingerprint(report.worktreePath) : skipToken,
+    enabled: activeReport, networkMode: "always", retry: false, refetchInterval: activeReport ? 5_000 : false,
+  });
+  const result = readPipelineResult(run);
+  const stale = checkout.data
+    && (result?.headCommit !== checkout.data.headCommit || result?.afterFingerprint !== checkout.data.fingerprint);
+  const nativeStatus = run.engine !== "local_test" ? result?.executionStatus : undefined;
+  const toolActivities = result?.toolOutcomes?.map((tool, index) => ({
+    ...tool, id: `${run.id}:${index}`, label: tool.category,
+  }));
+  const reportText = artifact.data?.planId === run.planId && artifact.data.stepId === run.stepId
+    ? reportMarkdown(artifact.data.content) : "";
+  const sourceLabel = (source: NonNullable<Result["context"]>["sources"][number]) =>
+    t("agentPipeline.sourceLabel", {
+      step: source.stepId.replace(/[\r\n]+/g, " ").replace(/[\\[\]<>*`]/g, "\\$&"),
+      engine: t(`agentPipeline.engine.${source.engine}`), version: source.planVersion, attempt: source.attempt,
+    });
+  const contextText = context ? [
+    context.resumed ? t("agentPipeline.resumed", { source: sourceLabel(context.resumed) }) : t("agentPipeline.fresh"),
+    ...(context.sources.length ? ["", "### " + t("agentPipeline.summaries"), "",
+      ...context.sources.map(source => "- " + sourceLabel(source))] : []),
+  ].join("\n") : "";
+  const text = activeReport ? reportText : contextText;
+  const labels = { report: t("agentPipeline.document.report"), context: t("agentPipeline.contextSources") };
+  const tabs = report && context;
+  return <ModalSurface label={`${labels[page]} · ${title}`} onDismiss={close}>
+    <div className="pipeline-document-overlay" data-closing={closing || undefined} onMouseDown={event => {
+      if (event.target === event.currentTarget && event.button === 0) close();
+    }}>
+      <section ref={drawer} className="ds-surface pipeline-document-drawer" data-closing={closing || undefined} inert={closing}>
+        <header>
+          <h2 title={title}>{title}</h2>
+          <IconButton icon="close" label={t("business.close")} data-modal-focus onClick={close} />
+        </header>
+        <div className="pipeline-tabbar">
+          {tabs ? <div role="tablist" aria-label={title}>
+            {(["report", "context"] as const).map(item => <button type="button" role="tab" key={item} id={id + item}
+              aria-selected={item === page} tabIndex={item === page ? 0 : -1} aria-controls={id + "-panel"}
+              onClick={() => select(item)} onKeyDown={event => {
+                if (event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
+                const next = event.key === "Home" ? "report" : event.key === "End" ? "context"
+                  : ["ArrowLeft", "ArrowRight"].includes(event.key) ? (item === "report" ? "context" : "report") : null;
+                if (!next) return;
+                event.preventDefault();
+                select(next);
+                document.getElementById(id + next)?.focus();
+              }}>{labels[item]}</button>)}
+          </div> : <strong>{labels[page]}</strong>}
+          <span role="status">{notice}</span>
+          <IconButton icon="copy" label={t("codeReview.copy")} disabled={!text} onClick={() => void copy(text)} />
+        </div>
+        <div ref={reader} key={page} className="pipeline-document-reader" id={id + "-panel"} tabIndex={0}
+          onScroll={event => { offsets.current[page] = event.currentTarget.scrollTop; }}
+          role={tabs ? "tabpanel" : "region"} aria-labelledby={tabs ? id + page : undefined} aria-label={tabs ? undefined : labels[page]}>
+          <div className="pipeline-document-meta">
+            <div>{t("agentPipeline.sourceLabel", {
+              step: run.stepId, engine: t(`agentPipeline.engine.${run.engine}`), version: run.planVersion, attempt: run.attempt,
+            })}</div>
+            {activeReport && <>
+              {stale && <div role="status">{t("agentPipeline.staleReport")}</div>}
+              {nativeStatus && <div>
+                {t(`agentPipeline.nativeTurn.${nativeStatus}`)}
+                {typeof result?.exitCode === "number" && ` · ${t("agentPipeline.testExitCode", { code: result.exitCode })}`}
+              </div>}
+              {toolActivities && <TurnToolActivityBar toolsUsed={[]} running={false} activities={toolActivities} evidence />}
+              {nativeStatus === "completed" && toolActivities?.some(activity => activity.phase === "failed")
+                && <small>{t("agentPipeline.review.tools")}</small>}
+            </>}
+          </div>
+          {text ? <MarkdownImageLoadingProvider allowLinkedImages={false}>
+            <MarkdownContent headingPrefix={id} text={text} onCopy={value => void copy(value)} />
+          </MarkdownImageLoadingProvider> : <p role="status">{t(artifact.isPending ? "business.loading" : "agentPipeline.reportUnavailable")}</p>}
+        </div>
+      </section>
+    </div>
+  </ModalSurface>;
+}

@@ -1,3 +1,4 @@
+import { requiresReadOnlyHandoff } from "../../platform/agent-engine-registry";
 import { useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -27,7 +28,7 @@ export function TaskHandoffDialog({ engines, labels, checkout, requiresReadOnly,
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
-  const readonlyRequired = requiresReadOnly || engine === "antigravity";
+  const readonlyRequired = requiresReadOnly || requiresReadOnlyHandoff(engine);
   const selectedPack = saved ?? preview;
   const pack = latest && latest.id === selectedPack?.id ? latest : selectedPack;
   const canSend = pack?.state === "draft" && !pack.memoryRevoked && engines.includes(pack.targetEngine);
@@ -76,7 +77,7 @@ export function TaskHandoffDialog({ engines, labels, checkout, requiresReadOnly,
         <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includeHistory} onChange={event => setIncludeHistory(event.target.checked)} />{t("taskEvidence.handoffHistory")}</label>
         <label className="agents-task-check"><input type="checkbox" disabled={busy || readonlyRequired} checked={readonlyRequired || readOnly} onChange={event => setReadOnly(event.target.checked)} />{t("taskEvidence.handoffReadOnly")}</label>
         {(readonlyRequired || readOnly) && <p className="agents-task-meta">{t("agentPipeline.readNotice")}</p>}
-        {engine === "antigravity" && <p className="agents-task-meta">{t("taskEvidence.handoffEngineLimit")}</p>}
+        {requiresReadOnlyHandoff(engine) && <p className="agents-task-meta">{t("taskEvidence.handoffEngineLimit")}</p>}
       </>}
       {error && <p role="alert" className="agents-task-error">{error}</p>}
       <div className="agents-task-actions">

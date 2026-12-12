@@ -694,17 +694,17 @@ describe("AgentsWorkspace Agent Roster", () => {
     const task = within(screen.getByRole("tabpanel", { name: "Task" }));
     expect(task.queryByRole("button", { name: /Collaboration Mode|Task delegation/ })).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
-    const autonomyTrigger = await screen.findByRole("button", { name: "L4 · Delegate" });
+    const autonomyTrigger = await screen.findByRole("button", { name: "Auto · Delegate" });
     expect(autonomyTrigger.parentElement?.parentElement).toContainElement(screen.getByRole("button", { name: "Send" }));
     expect(screen.queryByText("Codex · Delegate as needed")).toBeNull();
-    expect(autonomyTrigger).toHaveAttribute("title", "Goal-driven autonomy · Delegate as needed");
+    expect(autonomyTrigger).toHaveAttribute("title", "Automatic execution · Delegate as needed");
 
     fireEvent.click(autonomyTrigger);
     const settings = screen.getByRole("dialog", { name: "Execution settings" });
     const delegation = within(settings).getByText("Task delegation", { selector: "summary" });
     expect(delegation.closest("details")).not.toHaveAttribute("open");
     const slider = screen.getByRole("slider", { name: "Confirmation policy" });
-    expect(slider).toHaveAttribute("aria-valuenow", "4");
+    expect(slider).toHaveAttribute("aria-valuenow", "3");
     expect(slider).toHaveFocus();
     expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
     fireEvent.keyDown(slider, { key: "Home" });
@@ -717,8 +717,9 @@ describe("AgentsWorkspace Agent Roster", () => {
     fireEvent.keyDown(slider, { key: "ArrowLeft" });
     expect(slider).toHaveAttribute("aria-valuetext", "Automatic execution (L3)");
     expect(autonomyTrigger).toHaveAccessibleName("Auto · Delegate");
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
     fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
-    expect(slider).toHaveAttribute("aria-valuenow", "4");
+    expect(slider).toHaveAttribute("aria-valuenow", "3");
     expect(slider).toHaveFocus();
     fireEvent.click(delegation);
     expect(screen.getByRole("radio", { name: "Delegate as needed" })).toBeChecked();
@@ -733,7 +734,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(reopenedDelegation).toHaveFocus();
     fireEvent.click(reopenedDelegation);
     fireEvent.click(screen.getByRole("radio", { name: "Force orchestration" }));
-    expect(autonomyTrigger).toHaveAccessibleName("L4 · Orchestrate");
+    expect(autonomyTrigger).toHaveAccessibleName("Auto · Orchestrate");
     const orchestratedSlider = screen.getByRole("slider", { name: "Confirmation policy" });
     fireEvent.keyDown(orchestratedSlider, { key: "Home" });
     expect(autonomyTrigger).toHaveAccessibleName("Step-by-step · Orchestrate");

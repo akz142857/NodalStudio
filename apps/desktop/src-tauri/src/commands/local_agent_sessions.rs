@@ -656,13 +656,7 @@ pub(crate) async fn set_local_agent_session_state(
                 .await
                 .map_err(safe_store_error);
         };
-        let tool = match row.engine.as_str() {
-            "codex" => Some(super::agent_tools::AgentNativeToolKind::Codex),
-            "claude_code" => Some(super::agent_tools::AgentNativeToolKind::ClaudeCode),
-            "antigravity" => Some(super::agent_tools::AgentNativeToolKind::Antigravity),
-            "opencode" => Some(super::agent_tools::AgentNativeToolKind::Opencode),
-            _ => None,
-        };
+        let tool = super::agent_tools::AgentNativeToolKind::from_id(&row.engine);
         let local_writer = tool
             .map(|kind| {
                 super::agent_cli_driver::SessionWriter::acquire_local(kind, &local_session_id)
@@ -756,7 +750,8 @@ async fn cursor_scope(
             .await
             .map_err(safe_store_error)?
             .filter(|row| {
-                matches!(row.engine.as_str(), "codex" | "claude_code" | "antigravity")
+                super::agent_tools::AgentNativeToolKind::from_id(&row.engine)
+                    .is_some_and(super::agent_tools::AgentNativeToolKind::supports_history)
                     && row.profile == engine_profile(&row.engine)
                     && row.provider_session_id.is_some()
             })

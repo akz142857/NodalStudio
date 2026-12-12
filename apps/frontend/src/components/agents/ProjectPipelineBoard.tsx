@@ -1,7 +1,7 @@
 import { useId, useState, type Ref } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
+import type { AutonomyLevel, OrchestratorPlan } from "../../platform/agent-cli-driver";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import type { PendingHumanDecision } from "./agent-orchestration";
@@ -11,7 +11,7 @@ import { ProjectPipelineOverview, type PipelineMonitorProps } from "./ProjectPip
 import { PipelineLanes } from "./PipelineLanes";
 import { currentPipelineTasks } from "./pipeline-presence";
 import { pipelineProgress, pipelineStages } from "./pipeline-progress";
-import type { useProjectPipeline } from "./use-project-pipeline";
+import { pipelineLoadFailed, type useProjectPipeline } from "./use-project-pipeline";
 import "./pipeline-monitor.css";
 
 export interface PipelineView {
@@ -24,9 +24,10 @@ export interface PipelineView {
 }
 
 export function ProjectPipelineBoard({
-  pipeline, projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange, pageRef,
+  pipeline, projectLevel, projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange, pageRef,
 }: Pick<PipelineMonitorProps, "onOpenConversation" | "onOpenChanges"> & {
   pipeline: ReturnType<typeof useProjectPipeline>;
+  projectLevel?: AutonomyLevel;
   projectPath: string;
   repoKey: string;
   tasks: readonly AgentTaskRecord[];
@@ -46,6 +47,7 @@ export function ProjectPipelineBoard({
   const [creating, setCreating] = useState(false);
   const { search = "", expandedStages = [] } = view;
 
+  const pipelineFailed = pipelineLoadFailed(pipeline);
   const submissions = currentPipelineTasks(pipeline.data);
   const plans = pipeline.data?.plans ?? [];
   const cards = tasks.filter(task => task.repoKey === repoKey && !task.isWorktreeSnapshot).map(task => {
@@ -107,19 +109,20 @@ export function ProjectPipelineBoard({
           </span>
         </label>)}
       </div>
-      {creating && <NewPipelineTaskSheet repoKey={repoKey} canPlan={Boolean(onStartTask)}
+      {creating && <NewPipelineTaskSheet repoKey={repoKey} autoRework={pipeline.data?.policy?.rollout === "auto"}
+          ceiling={pipeline.data?.policy?.autonomy ?? projectLevel} canPlan={Boolean(onStartTask)}
         onDismiss={() => setCreating(false)}
         onCreate={(task, start) => {
           setCreating(false);
           onOpenTask(task);
           if (start) onStartTask?.(task);
         }} />}
-      {pipeline.isError && <p role="alert" className="agents-task-error">
+      {pipelineFailed && <p role="alert" className="agents-task-error">
         {t("agentPipeline.loadFailed")} <Button size="small" onClick={() => void pipeline.refetch()}>
           {t("agentPipeline.board.tryAgain")}
         </Button>
       </p>}
-      {!pipeline.data && pipeline.isPending && <p role="status" className="agents-task-meta">{t("agentPipeline.progress.loading")}</p>}
+      {!pipelineFailed && pipeline.isPending && <p role="status" className="agents-task-meta">{t("agentPipeline.progress.loading")}</p>}
       {pipeline.data && view.workers && <ProjectPipelineOverview projectPath={projectPath} repoKey={repoKey}
         submissions={submissions} plansByTask={plansByTask} allRuns={pipeline.data.runs} tasks={tasks} onOpenTask={onOpenTask}
         onOpenConversation={onOpenConversation} onOpenChanges={onOpenChanges}

@@ -1,3 +1,4 @@
+import { supportsEnforcedReadOnly } from "../../../platform/agent-engine-registry";
 import {
   useEffect,
   useId,
@@ -9,9 +10,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../../../i18n";
-import type {
-  NativeAgentModelCatalog,
-  NativeAgentToolStatus,
+import {
+  isInstalledAgentCli,
+  type NativeAgentModelCatalog,
+  type NativeAgentToolStatus,
 } from "../../../platform/agent-tools";
 import { ActionIcon } from "../../ActionIcon";
 import { isKeyboardComposing } from "../../keyboard-composition";
@@ -104,7 +106,7 @@ export function AgentCapabilityPicker({
     () => nativeTools?.find((item) => item.id === boundTool),
     [boundTool, nativeTools],
   );
-  const toolAvailable = toolStatus ? toolStatus.available : true;
+  const toolAvailable = isInstalledAgentCli(toolStatus);
   const showFilterInput = catalog.models.length > FILTER_THRESHOLD;
 
   const primaryModels = useMemo(
@@ -349,7 +351,7 @@ export function AgentCapabilityPicker({
   }
 
   const sandboxModes =
-    triggerLabel && (boundTool === "antigravity" || boundTool === "opencode") && normalizedSandbox !== "plan_readonly"
+    triggerLabel && !supportsEnforcedReadOnly(boundTool) && normalizedSandbox !== "plan_readonly"
       ? SANDBOX_MODES.filter((mode) => mode !== "plan_readonly")
       : SANDBOX_MODES;
 

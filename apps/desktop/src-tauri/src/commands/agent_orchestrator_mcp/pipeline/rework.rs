@@ -1,4 +1,4 @@
-//! Automatic correction stays inside the approved L4 task and its existing DAG.
+//! Automatic correction stays inside the approved task and its existing DAG.
 use super::{
     AutonomyLevel, ExecutionConfig, LocalSnapshotStore, OrchestratorPlan, PipelinePlan,
     PipelineRun, StepExecutionMode, Value, build_plan_snapshot, task_binding,
@@ -27,7 +27,8 @@ pub(super) async fn prepare(
     }
     let row = store.get_orchestrator_plan(&run.plan_id).await.ok()??;
     let mut plan: OrchestratorPlan = serde_json::from_str(&row.payload_json).ok()?;
-    if plan.autonomy_level != AutonomyLevel::L4
+    if plan.autonomy_level == AutonomyLevel::L1
+        || (plan.autonomy_level == AutonomyLevel::L2 && !plan.approved_by_human)
         || !plan.background
         || !plan.approved
         || plan.approved_version != Some(plan.version)
@@ -47,6 +48,12 @@ pub(super) async fn prepare(
         return None;
     }
     let config: ExecutionConfig = serde_json::from_str(&submission.execution_json).ok()?;
+    if config.turn.autonomy_level != plan.autonomy_level
+        || (plan.autonomy_level != AutonomyLevel::L4
+            && (!config.approved_plan_rework || config.policy.is_none()))
+    {
+        return None;
+    }
     if let Some(policy) = &config.policy
         && (policy.rollout != "auto"
             || store
@@ -80,6 +87,11 @@ pub(super) async fn prepare(
     // Keep dispatch counters, roles, constraints and approval snapshot intact.
     for step in &mut plan.steps {
         if step.id == writer_step || step.mode != StepExecutionMode::Write {
+            // A completed rejection is a verdict about this checkout, not an
+            // engine failure. The store commits this reset only for fresh evidence.
+            if step.id == run.step_id && config.options.budget.is_none() {
+                step.consecutive_failures = 0;
+            }
             step.state = "pending".into();
             step.stale = false;
             step.artifact_id = None;
@@ -172,13 +184,22 @@ mod tests {
     async fn queue_review(
         store: &LocalSnapshotStore,
         worktree_path: &str,
+        level: AutonomyLevel,
     ) -> (OrchestratorPlan, PipelinePlan) {
         let mut plan = fixture_plan();
+        plan.autonomy_level = level;
+        plan.approved_by_human = level == AutonomyLevel::L2;
+        let mut policy = store.pipeline_policy("r").await.unwrap();
+        policy.autonomy = Some(format!("{level:?}"));
+        policy.rollout = "auto".into();
+        store.set_pipeline_policy("r", &policy).await.unwrap();
         plan.background = true;
         plan.worktree_path = worktree_path.into();
         plan.task_id = Some("task".into());
         plan.approved_version = Some(1);
         plan.steps[2].artifact_id = Some("proof".into());
+        plan.steps[2].consecutive_failures = 3;
+        plan.steps[2].attempt = 3;
         plan.steps[2].bound_diff_fingerprint = Some("fp".into());
         plan.approved_snapshot = Some(build_plan_snapshot(
             &plan.repo_key,
@@ -209,7 +230,9 @@ mod tests {
             paused: false,
             execution_json: json!({
                 "projectPath":worktree_path,"taskRevision":1,"planningContextId":"c","leadTool":"codex",
-                "turn":{"repoKey":"r","leadSessionId":"s","leadRoleId":"lead","leadLabel":"Lead","autonomyLevel":"L4"},
+                "options":super::super::Options::default(),
+                "approvedPlanRework":true,"policy":store.pipeline_policy("r").await.unwrap(),
+                "turnV2":{"repoKey":"r","leadSessionId":"s","leadRoleId":"lead","leadLabel":"Lead","autonomyLevel":level},
                 "allowDynamicDbTools":false,"allowFullSchemaDbMcp":false,"selectedDbTableKeys":[]
             }).to_string(),
         };
@@ -234,11 +257,17 @@ mod tests {
 
     #[tokio::test]
     async fn review_rejection_reopens_the_approved_writer_and_all_checks() {
+        for level in [AutonomyLevel::L2, AutonomyLevel::L3, AutonomyLevel::L4] {
+            check_review_rework(level).await;
+        }
+    }
+
+    async fn check_review_rework(level: AutonomyLevel) {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let worktree = tempfile::tempdir().unwrap();
         let worktree_path = crate::file_access::normalize_path(worktree.path());
         let worktree_path = worktree_path.to_str().unwrap();
-        let (plan, submission) = queue_review(&store, worktree_path).await;
+        let (plan, submission) = queue_review(&store, worktree_path, level).await;
         let claim = || {
             store.claim_pipeline_run(
                 "codex",
@@ -301,7 +330,11 @@ mod tests {
             .await
             .insert(plan.id.clone(), plan.clone());
         let loaded = load_queued_plan(&state, &store, &submission).await.unwrap();
+        assert_eq!(loaded.autonomy_level, level);
+        assert_eq!(loaded.approved_by_human, plan.approved_by_human);
         assert_eq!(loaded.approved_snapshot, plan.approved_snapshot);
+        assert_eq!(loaded.steps[2].consecutive_failures, 0);
+        assert_eq!(loaded.steps[2].attempt, 3);
         assert!(
             loaded
                 .steps

@@ -66,6 +66,10 @@ const KNOWN_ERROR_CODES = new Set<string>([
   "provider_error",
 ]);
 
+export function unsupportedCodexChatGPTModel(message: string | undefined): string | undefined {
+  return message?.match(/The ['"]([a-z0-9_.:/@-]{1,128})['"] model is not supported when using Codex with a ChatGPT account/i)?.[1];
+}
+
 export function parseAgentError(error: unknown): ParsedAgentError {
   const raw = error instanceof Error
     ? error.message

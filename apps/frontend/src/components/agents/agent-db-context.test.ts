@@ -314,15 +314,15 @@ describe("agent-db-context", () => {
       repoKey: "repo-1",
       goalText: "Add soft delete to orders without breaking Paid Orders ontology",
       installedTools: [
-        { id: "claude_code", displayName: "Claude Code", available: true },
-        { id: "antigravity", displayName: "Antigravity", available: true },
-        { id: "opencode", displayName: "OpenCode", available: false },
+        { id: "claude_code", displayName: "Claude Code", binaryName: "claude", available: true, launchSupported: true, launchMode: "terminal", resolvedPath: "/bin/claude" },
+        { id: "antigravity", displayName: "Antigravity", binaryName: "agy", available: true, launchSupported: true, launchMode: "terminal", resolvedPath: "/bin/agy" },
+        { id: "opencode", displayName: "OpenCode", binaryName: "opencode", available: false, launchSupported: false, launchMode: "copy_only", resolvedPath: null },
       ],
       changedPaths: ["src/orders.ts"],
       databaseContextMarkdown: compiled.markdown,
     });
     expect(prompt).toContain("Claude Code (`claude_code`)");
-    expect(prompt).toContain("Antigravity (`antigravity`)");
+    expect(prompt).toContain("Google Antigravity (`antigravity`)");
     expect(prompt).not.toContain("OpenCode (`opencode`)");
     expect(prompt).toContain("## Database Context");
     expect(prompt).toContain("Paid Orders");

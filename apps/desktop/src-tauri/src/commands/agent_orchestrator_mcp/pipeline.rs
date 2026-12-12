@@ -29,7 +29,7 @@ use crate::{
     code_view::review::{ReviewState, open_agent_checkout},
     commands::{
         agent_cli_driver::{engine_name, ensure_remote_ai_allowed, supports_enforced_read_only},
-        agent_tools::AgentNativeToolKind,
+        agent_tools::{AgentNativeToolKind, registered_tools},
         local_agent_sessions::{authorized_root, project_scope},
     },
     file_access::normalize_path,
@@ -45,36 +45,22 @@ mod verification;
 use snapshot_store::pipeline_store::PipelinePolicy;
 pub(super) const BASELINE_ID: &str = "project-baseline";
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Options {
     priority: i8,
-    budget: u8,
+    // Only older tasks have an explicit correction limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget: Option<u8>,
     confirm_each: bool,
     verification: String,
 }
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            priority: 0,
-            budget: 2,
-            confirm_each: false,
-            verification: String::new(),
-        }
-    }
-}
-
 const CHANGE_EVENT: &str = "agent-pipeline-changed";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LEASE_MS: i64 = 30_000;
 const PROCESS_EXIT_GRACE: Duration = Duration::from_secs(2);
 pub(super) const TEST_STEP_ID: &str = "project-tests";
 const LOCAL_TEST_ENGINE: &str = "local_test";
-const ENGINES: [AgentNativeToolKind; 3] = [
-    AgentNativeToolKind::Codex,
-    AgentNativeToolKind::ClaudeCode,
-    AgentNativeToolKind::Antigravity,
-];
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,6 +113,9 @@ struct ExecutionConfig {
     turn: OrchestratorTurnConfig,
     #[serde(default)]
     policy: Option<PipelinePolicy>,
+    // Old approvals allowed corrections only at L4. Never expand them on upgrade.
+    #[serde(default)]
+    approved_plan_rework: bool,
     #[serde(default)]
     options: Options,
     #[serde(default)]
@@ -466,7 +455,7 @@ async fn resolve_policy(
         || (!task.options.verification.is_empty()
             && policy.rollout == "off"
             && ctx.background_test_command.is_some())
-        || task.options.budget > 4
+        || task.options.budget.is_some_and(|limit| limit > 4)
         || task.options.verification.len() > 8192
         || (task.options.confirm_each && plan.autonomy_level != AutonomyLevel::L1)
         || policy
@@ -523,10 +512,9 @@ pub(super) async fn queue_approved_plan(
         .ok_or("No project was selected.")?;
     let task_id = plan.task_id.clone().ok_or("A project task is required.")?;
     let plan_version = i64::try_from(plan.version).map_err(|_| "The plan version is invalid.")?;
-    if !matches!(
-        ctx.lead_tool,
-        AgentNativeToolKind::Codex | AgentNativeToolKind::ClaudeCode
-    ) || !plan.approved
+    if !ctx.lead_tool.supports_pipeline()
+        || !supports_enforced_read_only(ctx.lead_tool)
+        || !plan.approved
         || plan.approved_version != Some(plan.version)
         || plan.approved_snapshot.as_ref()
             != Some(&build_plan_snapshot(
@@ -571,6 +559,12 @@ pub(super) async fn queue_approved_plan(
     }
     let (policy, criteria) = resolve_policy(&store, ctx, plan, &task).await?;
     let config = ExecutionConfig {
+        approved_plan_rework: policy.rollout == "auto"
+            && match plan.autonomy_level {
+                AutonomyLevel::L1 => false,
+                AutonomyLevel::L2 => plan.approved_by_human,
+                AutonomyLevel::L3 | AutonomyLevel::L4 => true,
+            },
         policy: Some(policy),
         options: task.options,
         criteria,
@@ -639,9 +633,9 @@ fn pipeline_steps(
         .map(|step| {
             let tool = step
                 .assignee_tool
-                .filter(|tool| ENGINES.contains(tool))
+                .filter(|tool| tool.supports_pipeline())
                 .ok_or(
-                    "engine_unavailable::Choose Codex, Claude Code or Gemini for a queue step.",
+                    "engine_unavailable::Choose an engine with pipeline support for this step.",
                 )?;
             let state = if step.state == "completed" && !step.stale && !step.contract_violation {
                 PipelineRunState::Completed
@@ -691,8 +685,8 @@ pub(crate) fn start_scheduler(app: AppHandle) {
             {
                 emit_change(&app, "");
             }
-            for engine in ENGINES
-                .into_iter()
+            for engine in registered_tools()
+                .filter(|tool| tool.supports_pipeline())
                 .map(engine_name)
                 .chain([LOCAL_TEST_ENGINE])
             {
@@ -946,7 +940,7 @@ fn worker_goal(
         }
     }
     if run.attempt > 1 && step.mode == StepExecutionMode::Write {
-        goal.push_str("\nReproduce the specific failure first. Change strategy if it recurs. Preserve all test assertions, unrelated behavior and the original scope.");
+        goal.push_str("\nReproduce the specific failure first. Inspect prior attempts and explain what failed. Try a different approach and verify it. If blocked, describe the missing information instead of repeating the same change. Preserve all test assertions, unrelated behavior and the original scope.");
     }
     goal
 }
@@ -957,7 +951,8 @@ async fn validate_launch(
     config: &ExecutionConfig,
     run: &PipelineRun,
 ) -> Result<(), String> {
-    let automatic = run.attempt > 1 && config.turn.autonomy_level == AutonomyLevel::L4;
+    let level = config.turn.autonomy_level;
+    let automatic = run.attempt > 1 && (config.approved_plan_rework || level == AutonomyLevel::L4);
     if config.test_command.is_some()
         && store
             .pipeline_test_command(&submission.repo_key)
@@ -972,7 +967,12 @@ async fn validate_launch(
             .pipeline_policy(&submission.repo_key)
             .await
             .map_err(safe_store_error)?;
-        if current.rollout != "auto" || current.autonomy.as_deref().is_some_and(|v| v != "L4") {
+        if current.rollout != "auto"
+            || current
+                .autonomy
+                .as_deref()
+                .is_some_and(|limit| format!("{level:?}").as_str() > limit)
+        {
             return Err("policy_changed::Automatic dispatch has been disabled.".into());
         }
     }
@@ -1101,7 +1101,7 @@ fn checked_worker(
         .ok_or("plan_changed::The step's approved role is missing.")?;
     let target_tool = member
         .native_tool
-        .filter(|tool| (engine_name(*tool) == run.engine || local_test) && ENGINES.contains(tool))
+        .filter(|tool| (engine_name(*tool) == run.engine || local_test) && tool.supports_pipeline())
         .ok_or("plan_changed::The step's approved engine has changed.")?;
     if member.is_lead
         || member.id == ctx.config.lead_role_id
@@ -1193,6 +1193,25 @@ fn summarize_result(result: Result<Value, String>) -> (PipelineOutcome, Value) {
 }
 
 #[derive(Serialize)]
+struct BoardRun {
+    #[serde(flatten)]
+    run: PipelineRun,
+    model: Option<String>,
+}
+
+// Only expose the model sent at launch, never the checkout or profile in start_json.
+fn launch_model(start: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Launch {
+        model: String,
+    }
+    let launch = serde_json::from_str::<Launch>(start).ok()?;
+    crate::commands::agent_cli_driver::validate_cli_model_id(&launch.model)
+        .ok()
+        .map(str::to_owned)
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectPipeline {
     policy: PipelinePolicy,
@@ -1200,7 +1219,7 @@ pub(crate) struct ProjectPipeline {
     test_command: Option<PipelineTestCommand>,
     packaging: Option<PipelinePackagingConfig>,
     plans: Vec<PipelinePlan>,
-    runs: Vec<PipelineRun>,
+    runs: Vec<BoardRun>,
     events: Vec<PipelineEvent>,
 }
 
@@ -1214,13 +1233,18 @@ pub(crate) async fn get_agent_pipeline(
 ) -> Result<ProjectPipeline, String> {
     verify_project(&app, &project_path, &repo_key)?;
     let store = &app_state.store;
-    let (plans, mut runs, events) = store
+    let (plans, runs, events) = store
         .pipeline_snapshot(&repo_key, after)
         .await
         .map_err(safe_store_error)?;
-    for run in &mut runs {
-        run.result_json = run.result_json.as_deref().and_then(projection::for_board);
-    }
+    let runs = runs
+        .into_iter()
+        .map(|mut run| {
+            let model = run.start_json.as_deref().and_then(launch_model);
+            run.result_json = run.result_json.as_deref().and_then(projection::for_board);
+            BoardRun { run, model }
+        })
+        .collect();
     let policy = store
         .pipeline_policy(&repo_key)
         .await
@@ -1605,6 +1629,38 @@ async fn recover_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_matches_cli_adapters_and_persisted_capacity_keys() {
+        let mut limits = serde_json::to_value(PipelineProjectLimits::default()).unwrap();
+        let keys = limits.as_object_mut().unwrap();
+        assert!(keys.remove("project").is_some());
+        for tool in registered_tools() {
+            assert_eq!(serde_json::to_value(tool).unwrap(), engine_name(tool));
+            assert_eq!(tool.supports_read_only(), supports_enforced_read_only(tool));
+            assert_eq!(
+                keys.remove(engine_name(tool)).is_some(),
+                tool.supports_pipeline()
+            );
+        }
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn board_model_only_uses_explicit_valid_launch_ids() {
+        assert_eq!(
+            launch_model(r#"{"model":"gpt-6.2-sol","profile":"private"}"#).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        for value in [
+            r#"{"model":null}"#,
+            "{}",
+            "invalid",
+            r#"{"model":"bad id"}"#,
+        ] {
+            assert_eq!(launch_model(value), None);
+        }
+    }
 
     #[test]
     fn read_only_task_cannot_be_queued_or_launched() {

@@ -99,7 +99,7 @@ export function buildAgentSystemPrompt(role: AgentRoleRecord): string {
       [
         "As the project Lead Agent, if the user's request genuinely benefits from specialized agents (such as a Database/Schema Reviewer, a Claude Code/Codex implementer, or an Antigravity tester), you may append a fenced ```nodal-agents JSON array block proposing them:",
         '```nodal-agents\n[{"label":"Database Reviewer","mandate":"Review schema migrations and virtual FKs","mode":"model_api","reason":"Schema changes affect payments"}]\n```',
-        'Valid modes: "model_api" or "native_agent". Valid nativeTool values: "codex", "claude_code", "antigravity", "opencode". Only propose specialists when truly helpful; the user will review and confirm before any agent is created.',
+        'Valid modes: "model_api" or "native_agent". Valid nativeTool values: ' + AGENT_NATIVE_TOOLS.map(tool => JSON.stringify(tool)).join(", ") + '. Only propose specialists when truly helpful; the user will review and confirm before any agent is created.',
       ].join("\n"),
     );
   }

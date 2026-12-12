@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { useI18n } from "../../i18n";
-import type { NativeAgentToolStatus } from "../../platform/agent-tools";
+import { isInstalledAgentCli, type NativeAgentToolStatus } from "../../platform/agent-tools";
 import { ActionIcon } from "../ActionIcon";
 import {
   AGENT_NATIVE_TOOLS,
@@ -36,7 +36,7 @@ export function AgentEnginePicker({
       {AGENT_NATIVE_TOOLS.map((toolId, index) => {
         const selected = value === toolId;
         const status = nativeTools.find((item) => item.id === toolId);
-        const available = status ? status.available : true;
+        const available = isInstalledAgentCli(status);
         return (
           <button
             key={toolId}

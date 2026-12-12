@@ -1,7 +1,8 @@
+import { HANDOFF_ENGINES } from "./agent-engine-registry";
 import type { LocalAgentSession } from "./local-agent-sessions";
 import { invoke } from "./desktop-invoke";
 
-export const HANDOFF_ENGINES = ["codex", "claude_code", "antigravity"] as const;
+export { HANDOFF_ENGINES };
 export type HandoffEngine = typeof HANDOFF_ENGINES[number];
 
 export interface LocalAgentHandoff {

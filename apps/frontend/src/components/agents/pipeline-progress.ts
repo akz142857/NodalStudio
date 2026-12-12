@@ -1,5 +1,17 @@
 import { readPipelineResult, isPipelineImplementation, type PipelineHandoff, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
 
+export function reviewChangesRequested(run: PipelineRun, verdict?: string | null) {
+  if (run.state !== "failed" || run.writes || run.engine === "local_test") return false;
+  const result = readPipelineResult(run);
+  return result?.executionStatus !== "failed" && (result?.specialistVerdict ?? verdict) === "REQUEST_CHANGES";
+}
+
+// Only forward the explicit, bounded correction summary from the redacted handoff.
+export function reviewFinding(detail?: string | null) {
+  return detail?.split(/\r?\n/).reverse().find(line => line.trimStart().startsWith("REWORK:"))
+    ?.trimStart().slice("REWORK:".length).trim().slice(0, 480) || undefined;
+}
+
 export const pipelineStages = ["plan", "build", "check", "deliver"] as const;
 export type PipelineStage = typeof pipelineStages[number];
 
@@ -67,7 +79,10 @@ export function pipelineProgress({
   if (approval) return { stage: isPipelineImplementation(approval) ? "plan" : stage, status: "approval", tone: "warning" } as const;
   if (interrupted) return { stage, status: "interrupted", tone: "warning" } as const;
   if (problem) {
-    if (problem.state === "failed") return { stage, status: "rework", tone: "danger" } as const;
+    if (problem.state === "failed") {
+      const verdict = handoff?.steps.find(step => step.runId === problem.id)?.verdict;
+      return { stage, status: "rework", tone: reviewChangesRequested(problem, verdict) ? "warning" : "danger" } as const;
+    }
     if (problem.state === "cancelled") return { stage, status: "cancelled", tone: "neutral" } as const;
     if (problem.state === "interrupted") return { stage, status: "recovered", tone: "warning" } as const;
     return { stage, status: "blocked", tone: "danger" } as const;

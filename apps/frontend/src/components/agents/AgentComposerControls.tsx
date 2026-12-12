@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useI18n, type MessageKey } from "../../i18n";
 import type { AutonomyLevel, OrchestratorMode } from "../../platform/agent-cli-driver";
+import { AUTONOMY_LEVELS, DEFAULT_AUTONOMY } from "./task-autonomy";
 import { ActionIcon } from "../ActionIcon";
 
 const MODE_OPTIONS = {
@@ -29,42 +30,12 @@ const MODE_OPTIONS = {
   descKey: MessageKey;
 }>;
 
-const AUTONOMY_STOPS: ReadonlyArray<{
-  level: AutonomyLevel;
-  index: number;
-  summaryKey: `agentsWorkspace.orchestrator.autonomy${AutonomyLevel}Short`;
-  labelKey: `agentsWorkspace.orchestrator.autonomy${AutonomyLevel}Label`;
-  descKey: `agentsWorkspace.orchestrator.autonomy${AutonomyLevel}Desc`;
-}> = [
-  {
-    level: "L1",
-    index: 0,
-    labelKey: "agentsWorkspace.orchestrator.autonomyL1Label",
-    summaryKey: "agentsWorkspace.orchestrator.autonomyL1Short",
-    descKey: "agentsWorkspace.orchestrator.autonomyL1Desc",
-  },
-  {
-    level: "L2",
-    index: 1,
-    labelKey: "agentsWorkspace.orchestrator.autonomyL2Label",
-    summaryKey: "agentsWorkspace.orchestrator.autonomyL2Short",
-    descKey: "agentsWorkspace.orchestrator.autonomyL2Desc",
-  },
-  {
-    level: "L3",
-    index: 2,
-    labelKey: "agentsWorkspace.orchestrator.autonomyL3Label",
-    summaryKey: "agentsWorkspace.orchestrator.autonomyL3Short",
-    descKey: "agentsWorkspace.orchestrator.autonomyL3Desc",
-  },
-  {
-    level: "L4",
-    index: 3,
-    labelKey: "agentsWorkspace.orchestrator.autonomyL4Label",
-    summaryKey: "agentsWorkspace.orchestrator.autonomyL4Short",
-    descKey: "agentsWorkspace.orchestrator.autonomyL4Desc",
-  },
-];
+const AUTONOMY_STOPS = AUTONOMY_LEVELS.map((level, index) => ({
+  level, index,
+  labelKey: `agentsWorkspace.orchestrator.autonomy${level}Label` as const,
+  summaryKey: `agentsWorkspace.orchestrator.autonomy${level}Short` as const,
+  descKey: `agentsWorkspace.orchestrator.autonomy${level}Desc` as const,
+}));
 
 export function SingleAgentExecutionStatus({ engine }: { engine: string }) {
   const { t } = useI18n();
@@ -96,7 +67,7 @@ export function AgentExecutionPopover({
   const draggingPointer = useRef<number | null>(null);
   const popoverId = useId();
 
-  const activeStop = AUTONOMY_STOPS.find((s) => s.level === value) ?? AUTONOMY_STOPS[1];
+  const activeStop = AUTONOMY_STOPS.find((s) => s.level === value) ?? AUTONOMY_STOPS[AUTONOMY_LEVELS.indexOf(DEFAULT_AUTONOMY)];
   const lastStop = AUTONOMY_STOPS.length - 1;
   const direct = mode === "direct";
   const modeOption = MODE_OPTIONS[mode];
@@ -184,9 +155,9 @@ export function AgentExecutionPopover({
           <div className="agents-autonomy-header">
             <div className="agents-autonomy-title-row">
               <strong className="agents-autonomy-title">{title}</strong>
-              {!direct && value !== "L4" && <button type="button" className="agents-autonomy-reset" onClick={() => {
+              {!direct && value !== DEFAULT_AUTONOMY && <button type="button" className="agents-autonomy-reset" onClick={() => {
                 trackRef.current?.focus({ preventScroll: true });
-                onChange("L4");
+                onChange(DEFAULT_AUTONOMY);
               }}>{t("agentsWorkspace.orchestrator.autonomyReset")}</button>}
             </div>
             <span id={`${popoverId}-description`} className="agents-autonomy-subtitle">

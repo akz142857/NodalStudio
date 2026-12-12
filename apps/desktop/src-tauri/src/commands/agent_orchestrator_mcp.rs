@@ -424,6 +424,7 @@ pub(crate) struct OrchestratorContext {
 #[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Debug, Clone)]
 pub(crate) struct ScopedMcpEndpoint {
+    pub queue_planning: bool,
     pub server_name: String,
     pub url: String,
     pub bearer_token: String,
@@ -662,6 +663,7 @@ async fn register_db_context_on_inner(
         .insert(db_context_id.clone(), db_ctx);
 
     let endpoint = ScopedMcpEndpoint {
+        queue_planning: false,
         server_name: DB_MCP_SERVER_NAME.to_string(),
         url: format!("http://127.0.0.1:{port}/mcp-db/{db_context_id}"),
         bearer_token: db_bearer_token,
@@ -1410,6 +1412,7 @@ impl AgentOrchestratorState {
         let (port, token) = self.ensure_started(app).await?;
         let context_id = format!("ctx_{}", Uuid::new_v4().simple());
         let cancel_token = CancellationToken::new();
+        let queue_planning = background_worktree_identity.is_some();
         let ctx = OrchestratorContext {
             context_id: context_id.clone(),
             worktree_path,
@@ -1430,6 +1433,7 @@ impl AgentOrchestratorState {
             .insert(context_id.clone(), ctx);
 
         let endpoint = ScopedMcpEndpoint {
+            queue_planning,
             server_name: "nodal_orchestrator".to_string(),
             url: format!("http://127.0.0.1:{port}/mcp/{context_id}"),
             bearer_token: token,
@@ -1498,6 +1502,7 @@ impl AgentOrchestratorState {
             .insert(browser_context_id.clone(), browser_ctx);
 
         let endpoint = ScopedMcpEndpoint {
+            queue_planning: false,
             server_name: BROWSER_MCP_SERVER_NAME.to_string(),
             url: format!("http://127.0.0.1:{port}/mcp-browser/{browser_context_id}"),
             bearer_token: browser_bearer_token,

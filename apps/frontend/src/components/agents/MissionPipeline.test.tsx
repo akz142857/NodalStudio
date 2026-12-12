@@ -91,6 +91,9 @@ it("creates a task from the board and starts planning only when requested", asyn
   fireEvent.click(screen.getByRole("button", { name: "New Task" }));
   const sheet = screen.getByRole("dialog", { name: "New Task" });
   expect(within(sheet).getByLabelText("Task name")).toHaveFocus();
+  expect(within(within(sheet).getByRole("radiogroup", { name: "Plan execution" })).getAllByRole("radio")).toHaveLength(4);
+  expect(within(sheet).getByRole("radio", { name: /L3 Auto-run/ })).toBeChecked();
+  expect(within(sheet).getByRole("radiogroup", { name: "Plan execution" })).toHaveAccessibleDescription(/Run plans and dispatch automatically/);
   fireEvent.change(screen.getByLabelText("Task name"), { target: { value: " CSV export " } });
   fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Export the selected rows" } });
   fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Include the column headers" } });
@@ -99,7 +102,9 @@ it("creates a task from the board and starts planning only when requested", asyn
     title: "CSV export", goal: "Export the selected rows", acceptanceCriteria: "Include the column headers",
     stage: "plan", deviceWorktreePath: null,
   })));
-  expect(await listAgentTasks("task-form-example")).toHaveLength(1);
+  const tasks = await listAgentTasks("task-form-example");
+  expect(tasks).toHaveLength(1);
+  expect(tasks[0].options).toMatchObject({ autonomy: "L3", confirmEach: false });
   expect(start).toHaveBeenCalledWith(expect.objectContaining({ title: "CSV export" }));
   expect(screen.queryByRole("dialog", { name: "New Task" })).not.toBeInTheDocument();
 });
@@ -124,15 +129,41 @@ it("keeps the task sheet open for invalid fields and saves a draft without start
   expect(open).not.toHaveBeenCalled();
   expect(await listAgentTasks("task-sheet-draft")).toHaveLength(0);
 
+  expect(within(sheet).getAllByRole("textbox")).toHaveLength(3);
+  expect(within(sheet).getByLabelText("Goal")).toHaveAttribute("rows", "6");
+  expect(within(sheet).getByRole("radio", { name: "Normal" })).toBeChecked();
+  fireEvent.click(within(sheet).getByRole("radio", { name: "High" }));
+  fireEvent.click(within(sheet).getByRole("radio", { name: /L4 Goal-driven/ }));
+  expect(within(sheet).queryByLabelText("Maximum corrections")).toBeNull();
+  expect(within(sheet).getByText(/Automatic fixes are off/)).toBeVisible();
+  fireEvent.click(within(sheet).getByRole("radio", { name: /L1 Step-by-step/ }));
+  expect(within(sheet).queryByLabelText("Maximum corrections")).toBeNull();
+  expect(within(sheet).getByRole("radiogroup", { name: "Plan execution" })).toHaveAccessibleDescription(/Confirm the plan and every dispatch/);
   fireEvent.input(title, { target: { value: "CSV export" } });
   expect(title).not.toHaveAttribute("aria-invalid");
-  fireEvent.input(within(sheet).getByLabelText("Goal"), { target: { value: "Export filtered rows" } });
+  const goal = "Export filtered rows\nVerify the CSV with embedded commas.";
+  fireEvent.input(within(sheet).getByLabelText("Goal"), { target: { value: goal } });
   fireEvent.input(within(sheet).getByLabelText("Acceptance criteria"), { target: { value: "Includes headers" } });
   fireEvent.click(within(sheet).getByRole("button", { name: "Save as draft" }));
   await waitFor(() => expect(open).toHaveBeenCalledOnce());
   expect(start).not.toHaveBeenCalled();
   expect(trigger).toHaveFocus();
-  expect(await listAgentTasks("task-sheet-draft")).toHaveLength(1);
+  const [draft] = await listAgentTasks("task-sheet-draft");
+  expect(draft.goal).toBe(goal);
+  expect(draft.options).toEqual({ autonomy: "L1", confirmEach: true, priority: 1 });
+});
+
+it("limits new tasks to the project level", () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TestBoard projectPath="/workspace" repoKey="task-sheet-cap" projectLevel="L2" tasks={[]} onOpenTask={vi.fn()} />
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "New Task" }));
+  const sheet = within(screen.getByRole("dialog", { name: "New Task" }));
+  expect(sheet.getByText("Project limit L2")).toBeVisible();
+  expect(sheet.getByRole("radio", { name: /L2 Confirm plan/ })).toBeChecked();
+  expect(sheet.getByRole("radio", { name: /L3/ })).toBeDisabled();
+  expect(sheet.getByRole("radio", { name: /L4/ })).toBeDisabled();
 });
 
 it("leaves Escape to an active IME and returns focus on dismissal", () => {
@@ -249,6 +280,37 @@ it("refills the latest window when retention removed a cached plan", async () =>
   expect(getAgentPipeline).toHaveBeenCalledWith("/workspace", "repo", 0);
 });
 
+it.each(["handoff", "pipeline"])("keeps the %s warning in place throughout a background retry", async source => {
+  const client = new QueryClient();
+  const data = submission({ ...run, state: "failed" });
+  vi.mocked(getAgentPipeline).mockResolvedValue(data);
+  if (source === "handoff") vi.mocked(getAgentPipelineHandoff).mockRejectedValue(new Error("offline"));
+  else vi.mocked(getAgentPipeline).mockRejectedValue(new Error("offline"));
+
+  const view = () => <QueryClientProvider client={client}>
+    <MissionPipeline projectPath="/workspace" repoKey="repo" taskId="task" />
+  </QueryClientProvider>;
+  const { rerender } = render(view());
+  const warning = await screen.findByRole("alert");
+  const reload = within(warning).getByRole("button", { name: "Reload" });
+  const panel = screen.getByRole("tabpanel");
+  const key = source === "handoff" ? ["agent-pipeline-handoff", "/workspace", "repo", "task"]
+    : ["agent-pipeline", "/workspace", "repo"];
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  if (source === "handoff") vi.mocked(getAgentPipelineHandoff).mockImplementationOnce(async () => { await pending; return null; });
+  else vi.mocked(getAgentPipeline).mockImplementationOnce(async () => { await pending; return data; });
+  const retry = client.refetchQueries({ queryKey: key });
+  expect(client.isFetching({ queryKey: key })).toBe(1);
+  rerender(view());
+  expect(screen.getByRole("alert")).toBe(warning);
+  expect(reload).toBeEnabled();
+  expect(screen.queryByText("Loading pipeline")).toBeNull();
+  expect(screen.getByRole("tabpanel")).toBe(panel);
+  await act(async () => { finish(); await retry; });
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+});
+
 it("offers an immediate reload after checkout verification fails", async () => {
   vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
   vi.mocked(getAgentPipelineHandoff).mockRejectedValue(new Error("unavailable"));
@@ -349,6 +411,7 @@ it("identifies an automatic corrective attempt without hiding history", async ()
   vi.mocked(getAgentPipeline).mockResolvedValue(data);
   renderPipeline();
   expect(await screen.findByText("Automatic rework · round 1")).toBeVisible();
+  expect(screen.getByText(/Retries: 1/)).toBeVisible();
   expect(screen.getByText(/Earlier attempts/)).toBeVisible();
 });
 
@@ -361,12 +424,163 @@ it("requires the reviewed fingerprint before an interrupted step is released", a
   vi.mocked(updateAgentPipeline).mockResolvedValue(true);
   renderPipeline();
   fireEvent.click(await screen.findByRole("button", { name: "Review interrupted run" }));
-  expect(await screen.findByText(/verified-fingerprint/)).toBeVisible();
+  const dialog = within(await screen.findByRole("dialog", { name: "Review interrupted run" }));
+  expect(await dialog.findByText(/verified-fingerprint/)).toBeVisible();
+  expect(dialog.getByText("source.ts")).toBeVisible();
+  expect(dialog.getByText("Plan revision required")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Resume step" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Confirm review" }));
   await waitFor(() => expect(updateAgentPipeline).toHaveBeenCalledWith("/workspace", "repo", {
     kind: "recover", runId: "run", fingerprint: "verified-fingerprint", retry: false,
   }));
+});
+
+it("opens the interrupted task worktree for inspection without confirming recovery", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "interrupted" }));
+  vi.mocked(inspectAgentPipelineRecovery).mockResolvedValueOnce({
+    workspace: { headCommit: "head", fingerprint: "snapshot", dirtyFiles: ["source.ts"] }, requiresReapproval: true,
+  });
+  const viewChanges = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" onOpenCodeDiff={viewChanges} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Review interrupted run" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Review interrupted run" }));
+  fireEvent.click(await dialog.findByRole("button", { name: "View local changes" }));
+  expect(viewChanges).toHaveBeenCalledWith("/workspace/task", "local");
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(updateAgentPipeline).not.toHaveBeenCalled();
+});
+
+it("dismisses without recovery and requires a fresh inspection after a stale confirmation", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "interrupted" }));
+  const inspect = vi.mocked(inspectAgentPipelineRecovery);
+  const workspace = { headCommit: "head", fingerprint: "before", dirtyFiles: [] };
+  inspect.mockResolvedValue({ workspace, requiresReapproval: false });
+  vi.mocked(updateAgentPipeline).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  renderPipeline();
+  const review = await screen.findByRole("button", { name: "Review interrupted run" });
+  fireEvent.click(review);
+  await screen.findByText("Ready to resume");
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  expect(updateAgentPipeline).not.toHaveBeenCalled();
+  fireEvent.click(review);
+  fireEvent.click(await screen.findByRole("button", { name: "Resume step" }));
+  const refresh = await screen.findByRole("button", { name: "Check again" });
+  expect(screen.queryByRole("button", { name: "Resume step" })).not.toBeInTheDocument();
+  inspect.mockResolvedValueOnce({ workspace: { ...workspace, fingerprint: "after" }, requiresReapproval: false });
+  fireEvent.click(refresh);
+  await screen.findByText("after");
+  fireEvent.click(screen.getByRole("button", { name: "Resume step" }));
+  await waitFor(() => expect(updateAgentPipeline).toHaveBeenLastCalledWith("/workspace", "repo", {
+    kind: "recover", runId: "run", fingerprint: "after", retry: true,
+  }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+});
+
+it("shows requested changes once, renders the report and asks before revising an observe-only plan", async () => {
+  const report = [
+    '::browser-complete{title="Checked browser access"}',
+    "### Review findings", "", "**Issue** in the export.", "",
+    "REWORK: Preserve quoted commas.", "VERDICT: REQUEST_CHANGES",
+  ].join("\n");
+  const data = submission({
+    ...run, writes: false, state: "failed", decisionId: null,
+    resultJson: JSON.stringify({
+      context: { resumed: null, sources: [] }, artifactId: "review", executionStatus: "completed", exitCode: 0,
+      specialistVerdict: "REQUEST_CHANGES", headCommit: "head", afterFingerprint: "fp",
+    }),
+  });
+  data.policy = { autonomy: "L2", rollout: "observe", revision: 1 };
+  vi.mocked(getAgentPipeline).mockResolvedValue(data);
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
+    planId: "plan", planVersion: 1, phase: "needs_changes", branch: null, headSha: "head", policy: data.policy,
+    checkout: { headCommit: "head", fingerprint: "fp", dirtyFiles: [] },
+    criteria: [], localTestRequired: false,
+    steps: [{ ...completedStep, title: "Final review", state: "failed", verdict: "REQUEST_CHANGES", detail: report, artifactId: "review" }],
+  });
+  vi.mocked(getAgentOrchestratorArtifact).mockResolvedValue({
+    id: "review", planId: "plan", stepId: run.stepId, delegationId: "delegation",
+    targetRoleId: "reviewer", targetRoleLabel: "Reviewer", targetTool: "claude_code",
+    mode: "read_only", title: "Review", content: report,
+    beforeFingerprint: "fp", afterFingerprint: "fp", contractViolation: false,
+    dirtyFilesDelta: [], crossEngine: false, createdAt: "2026-12-11",
+  });
+  vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({
+    headCommit: "head", fingerprint: "fp", dirtyFiles: [],
+  });
+  const start = vi.fn();
+  renderPipeline(start);
+  expect(await screen.findByText("Preserve quoted commas.")).toBeVisible();
+  expect(screen.getByRole("button", { name: /Final review.*Needs rework/ })).toBeVisible();
+  expect(screen.getByText(/Automatic fixes are off for this plan/)).toBeVisible();
+  expect(screen.queryByText(/Review findings|REQUEST_CHANGES|browser-complete/)).toBeNull();
+  const sourceButton = screen.getByRole("button", { name: "Context sources" });
+  sourceButton.focus();
+  fireEvent.click(sourceButton);
+  const drawer = within(screen.getByRole("dialog", { name: /Context sources.*Final review/ }));
+  expect(drawer.getByRole("tab", { name: "Context sources" })).toHaveAttribute("aria-selected", "true");
+  expect(getAgentOrchestratorArtifact).not.toHaveBeenCalled();
+  expect(computeWorkspaceDiffFingerprint).not.toHaveBeenCalled();
+  fireEvent.keyDown(drawer.getByRole("tab", { name: "Context sources" }), { key: "ArrowLeft" });
+  expect(drawer.getByRole("tab", { name: "Report" })).toHaveFocus();
+  expect(await screen.findByRole("heading", { name: "Review findings" })).toBeVisible();
+  expect(screen.getByText("Issue").tagName).toBe("STRONG");
+  expect(screen.queryByText(/browser-complete/)).toBeNull();
+  expect(screen.getByText("Native CLI turn completed · Exit code 0")).toBeVisible();
+  fireEvent.scroll(drawer.getByRole("tabpanel"), { target: { scrollTop: 360 } });
+  fireEvent.click(drawer.getByRole("tab", { name: "Context sources" }));
+  expect(drawer.queryByText("Review findings")).toBeNull();
+  expect(drawer.getByRole("tabpanel").scrollTop).toBe(0);
+  fireEvent.click(drawer.getByRole("tab", { name: "Report" }));
+  expect(drawer.getByRole("tabpanel").scrollTop).toBe(360);
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(sourceButton).toHaveFocus();
+  fireEvent.click(screen.getByRole("tab", { name: "Verification" }));
+  expect(screen.getByText("Preserve quoted commas.")).toBeVisible();
+  expect(screen.queryByText(/Review findings|REQUEST_CHANGES|browser-complete/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Rework from review" }));
+  const sheet = within(screen.getByRole("dialog"));
+  expect(sheet.getByText("L2 · Confirm plan")).toBeVisible();
+  expect(sheet.getByText("Observe and compare")).toBeVisible();
+  expect(sheet.queryByText(/v—|No comparable evidence/)).toBeNull();
+  expect(sheet.getByRole("textbox")).toHaveFocus();
+  fireEvent.click(sheet.getByRole("button", { name: "Cancel" }));
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("shows the effective level and blocks confirmation if settings change while typing", async () => {
+  const data = submission({ ...run, state: "completed" });
+  data.policy = { autonomy: null, rollout: "auto", revision: 3 };
+  data.testCommand = { program: "pnpm", args: ["test", "two words"] };
+  vi.mocked(getAgentPipeline).mockResolvedValue(data);
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
+    planId: "plan", planVersion: 1, phase: "stale", branch: null, headSha: null, autonomy: "L2",
+    checkout: { headCommit: null, fingerprint: "old", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [completedStep],
+  });
+  const onStart = vi.fn();
+  const client = new QueryClient();
+  const view = (taskLevel: "L3" | "L4") => <QueryClientProvider client={client}>
+    <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" taskLevel={taskLevel} onStart={onStart} />
+  </QueryClientProvider>;
+  const { rerender } = render(view("L3"));
+  fireEvent.click(await screen.findByRole("button", { name: "Replan with current settings" }));
+  const sheet = within(screen.getByRole("dialog"));
+  expect(await sheet.findByText("Previously L2 · Confirm plan")).toBeVisible();
+  expect(sheet.getByText("L3 · Auto-run")).toBeVisible();
+  expect(sheet.getByText('pnpm test "two words"')).toBeVisible();
+  expect(sheet.getByRole("button", { name: "Replan" })).toBeEnabled();
+  fireEvent.change(sheet.getByRole("textbox"), { target: { value: "Retest export" } });
+  rerender(view("L4"));
+  expect(sheet.getByRole("textbox")).toHaveValue("Retest export");
+  expect(sheet.getByRole("alert")).toHaveTextContent("Project settings changed");
+  expect(sheet.getByRole("button", { name: "Replan" })).toBeDisabled();
+  fireEvent.click(sheet.getByRole("button", { name: "Use updated settings" }));
+  expect(sheet.getByRole("button", { name: "Replan" })).toBeEnabled();
+  expect(sheet.getByRole("textbox")).toHaveValue("Retest export");
+  expect(onStart).not.toHaveBeenCalled();
 });
 
 it("shows the persisted report and flags a changed checkout", async () => {
@@ -392,11 +606,34 @@ it("shows the persisted report and flags a changed checkout", async () => {
   renderPipeline();
   fireEvent.click(await screen.findByRole("button", { name: /Implement task/ }));
   fireEvent.click(await screen.findByText("View report"));
-  expect(await screen.findByText("Saved worker report")).toBeVisible();
+  expect(await within(screen.getByRole("dialog")).findByText("Saved worker report")).toBeVisible();
   expect(await screen.findByText("This report describes an earlier version of the worktree.")).toBeVisible();
+  expect(screen.getByText(/failure count refers to individual tool calls/)).toBeVisible();
   expect(screen.getByText("Native CLI turn completed · Exit code 0")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: /View run evidence.*Failed/ }));
   expect(screen.getByText("Exit code 1")).toBeVisible();
+});
+
+it("identifies a legacy worker's rejected CLI default once and explains how to replan", async () => {
+  const error = "cli_failed::The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.";
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({
+    ...run, engine: "codex", model: null, state: "blocked", resultJson: JSON.stringify({ providerFailure: "model_unavailable", error }),
+  }));
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
+    planId: "plan", planVersion: 1, phase: "blocked", branch: null, headSha: null,
+    checkout: { headCommit: null, fingerprint: "diff", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [{ ...completedStep, state: "blocked", detail: error }],
+  });
+  renderPipeline();
+  expect(await screen.findByText(/Update Codex CLI.*replan/)).toBeVisible();
+  expect(screen.getByText("Codex · gpt-6.3-astra")).toBeVisible();
+  expect(screen.queryByText(/cli_failed::|not supported when using Codex/)).toBeNull();
+});
+
+it("shows the model recorded at worker launch", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, model: "gpt-6.2-sol", engine: "codex", state: "running" }));
+  renderPipeline();
+  expect(await screen.findByText("Codex · gpt-6.2-sol")).toBeVisible();
 });
 
 it.each([
@@ -451,6 +688,28 @@ it.each([{ phase: "stale" as const }, { branch: "renamed" }, { steps: [{ ...comp
   expect(openDraft).not.toHaveBeenCalled();
 });
 
+it("shows stalled rework and sends new information with the reviewed plan", async () => {
+  const data = submission({ ...run, state: "failed" });
+  data.events.push({ ...data.events[0], sequence: 43, runId: run.id, kind: "rework_stalled" });
+  vi.mocked(getAgentPipeline).mockResolvedValue(data);
+  const handoff = {
+    planId: "plan", planVersion: 1, phase: "needs_changes" as const, branch: null, headSha: null,
+    checkout: { headCommit: null, fingerprint: "same", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [{ ...completedStep, state: "failed" as const }],
+    corrections: 4, starts: 12, goalVerified: false,
+  };
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue(handoff);
+  const start = vi.fn();
+  renderPipeline(start);
+  expect(await screen.findByText(/No new code changes/)).toBeVisible();
+  expect(await screen.findByText(/12 of 16 starts · 4 corrections/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Revise plan" }));
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.change(dialog.getByLabelText(/Additional requirements/), { target: { value: " Try a different parser " } });
+  fireEvent.click(dialog.getByRole("button", { name: "Replan" }));
+  await waitFor(() => expect(start).toHaveBeenCalledWith("plan", handoff, undefined, "Try a different parser"));
+});
+
 it("never reuses cached handoff evidence when a rework refresh fails", async () => {
   vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
   vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
@@ -463,6 +722,7 @@ it("never reuses cached handoff evidence when a rework refresh fails", async () 
   const button = await screen.findByRole("button", { name: "Revise plan" });
   vi.mocked(getAgentPipelineHandoff).mockRejectedValue(new Error("Checkout lost"));
   fireEvent.click(button);
+  fireEvent.click(screen.getByRole("button", { name: "Replan" }));
   await screen.findByRole("button", { name: "Reload" });
   expect(start).not.toHaveBeenCalled();
 });
@@ -516,7 +776,7 @@ it("counts native usage once per run across attempts and leaves missing reports 
   const usage = within(await screen.findByRole("region", { name: "Reported token usage" }));
   expect(usage.getByText("1 of 3 runs reported")).toBeVisible();
   expect(usage.getByText("Claude Code").closest("li")).toHaveTextContent(/107.*100%.*Unreported runs 1/);
-  expect(usage.getByText("Gemini").closest("li")).toHaveTextContent("Unreported");
+  expect(usage.getByText("Google Antigravity").closest("li")).toHaveTextContent("Unreported");
 });
 
 it("shows small engine shares without rounding the largest engine up to all usage", () => {
@@ -638,6 +898,7 @@ it("keeps verification separate from delivery and links to a dirty task checkout
   expect(screen.queryByText(/APPROVE/)).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "View local changes" }));
   expect(changes).toHaveBeenCalledWith("/workspace/task");
+  expect(screen.getByRole("tabpanel")).not.toHaveAttribute("tabindex");
   const rows = within(screen.getByRole("tabpanel")).getAllByRole("button");
   expect(rows[0]).toHaveTextContent("Sum prices");
   expect(rows[1]).toHaveTextContent("Run local tests");
@@ -707,8 +968,15 @@ it("opens the selected parallel worker's output by run id", async () => {
     <MissionPipeline projectPath="/workspace" repoKey="repo" taskId="task" outputFor={id => () => { open(id); }} />
   </QueryClientProvider>);
   fireEvent.click(await screen.findByRole("button", { name: /Implement task.*Codex/ }));
-  fireEvent.click(within(screen.getByRole("tabpanel")).getByRole("button", { name: "View live output" }));
+  const panel = within(screen.getByRole("tabpanel"));
+  const output = panel.getByRole("button", { name: "View live output" });
+  const cancel = panel.getByRole("button", { name: "Cancel step" });
+  expect(output.parentElement).toHaveClass("pipeline-step-actions");
+  expect(output.parentElement?.lastElementChild).toBe(cancel);
+  expect(cancel).toHaveClass("pipeline-step-cancel");
+  fireEvent.click(output);
   expect(open).toHaveBeenCalledExactlyOnceWith("other");
+  expect(updateAgentPipeline).not.toHaveBeenCalled();
 });
 
 it("sums decimal u64 reports exactly and excludes malformed or overflowing counts", () => {
@@ -746,9 +1014,12 @@ it("distinguishes a requested session from referenced summaries", async () => {
     } }),
   }));
   renderPipeline();
-  fireEvent.click(await screen.findByText("Context sources"));
+  fireEvent.click(await screen.findByRole("button", { name: "Context sources" }));
+  expect(within(screen.getByRole("dialog")).queryByRole("tablist")).toBeNull();
   expect(screen.getByText("Session requested from write · Claude Code · v1 · attempt 2")).toBeVisible();
   expect(screen.getByText("spec · Codex · v1 · attempt 2")).toBeVisible();
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it("rejects unavailable verification even when every attempt matches", () => {
