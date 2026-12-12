@@ -261,10 +261,16 @@ export function TerminalPane({
     if (!active && resolvePasteReview.current) finishPasteReview();
   }, [visible, isActive, finishPasteReview]);
 
-  const markEdit = useCallback(() => { inputVersion.current++; }, []);
+  // OSC 133 A only identifies a prompt. It says nothing about text typed since then.
+  const promptEdited = useRef(false);
+  const markEdit = useCallback(() => {
+    inputVersion.current++;
+    promptEdited.current = true;
+  }, []);
   const insertImagePaths = useCallback((term: Terminal, paths: string[], manual = false) => {
     const separator = lastImageVersion.current === inputVersion.current ? " " : "";
     if (manual) markEdit();
+    promptEdited.current = true;
     term.paste(separator + paths.join(" "));
     lastImageVersion.current = inputVersion.current;
   }, [markEdit]);
@@ -320,6 +326,7 @@ export function TerminalPane({
         // Earlier pastes in this queue are already in gesture order. Only edits
         // outside the queue invalidate the following snapshots.
         lastImageVersion.current = -1;
+        promptEdited.current = true;
         term.paste(text);
         term.focus();
         return;
@@ -460,6 +467,7 @@ export function TerminalPane({
   useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
+    promptEdited.current = false;
     setInputPaused(false);
     setImageNotice(undefined);
     setDeferredImages(undefined);
@@ -536,7 +544,10 @@ export function TerminalPane({
     disposables.push(term.onScroll(validateCopyMode));
     disposables.push(term.onWriteParsed(validateCopyMode));
     disposables.push(term.parser.registerOscHandler(133, (payload) => {
-      if (payload.split(";", 1)[0] === "A") markEdit();
+      if (payload.split(";", 1)[0] === "A") {
+        markEdit();
+        promptEdited.current = false;
+      }
       history.accept(payload);
       return true;
     }));
@@ -920,10 +931,13 @@ export function TerminalPane({
       },
       isInputPaused: () => inputWriter.paused,
       isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
-      isAtShellPrompt: () => Boolean(commandHistoryRef.current?.isAtPrompt() && terminalRef.current?.buffer.active.type === "normal"),
+      isAtShellPrompt: () => term.buffer.active.type === "normal" && !promptEdited.current
+        && history.isAtPrompt() && !pasteQueue.current.pending,
+      hasPendingInput: () => promptEdited.current || pasteQueue.current.pending > 0,
       isCommandRunning: () => Boolean(commandHistoryRef.current?.isCommandRunning()),
       pasteCommand: (command: string) => {
-        if (inputWriter.paused || term.buffer.active.type === "alternate") return false;
+        if (inputWriter.paused || term.buffer.active.type === "alternate" || history.isCommandRunning()
+          || promptEdited.current || pasteQueue.current.pending || !sessionIdRef.current) return false;
         const clean = stripTerminalControlChars(command).replace(/[\r\n]+$/, "").trim();
         if (!clean) return true;
         if (clean.includes("\n") && !term.modes.bracketedPasteMode) {

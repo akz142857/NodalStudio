@@ -37,6 +37,10 @@ it("activates enabled menu actions with Enter and skips disabled commands", () =
     { label: "Unavailable", disabled: true, run: vi.fn() }, { label: "Manage", run },
   ]} onClose={onClose} />);
   expect(screen.getByRole("menuitem", { name: "Manage" })).toHaveFocus();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Enter", isComposing: true });
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Enter", keyCode: 229 });
+  expect(run).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Enter" });
   expect(run).toHaveBeenCalledOnce();
   expect(onClose).toHaveBeenCalledWith(true);

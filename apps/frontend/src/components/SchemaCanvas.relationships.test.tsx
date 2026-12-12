@@ -94,6 +94,9 @@ describe("Model relationship deletion", () => {
     const remove = vi.fn<(id: string) => Promise<void>>().mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; })).mockResolvedValue(undefined);
     render(<CanvasHarness {...relationshipActions} onDeleteLogicalRelationship={remove} />);
     await selectLogicalEdge();
+    expect(fireEvent.keyDown(window, { key: "Backspace", isComposing: true })).toBe(true);
+    expect(fireEvent.keyDown(window, { key: "Delete", keyCode: 229 })).toBe(true);
+    expect(screen.queryByRole("dialog", { name: "Delete model relationship?" })).toBeNull();
     fireEvent.keyDown(window, { key: "Delete" });
     fireEvent.click(screen.getByRole("button", { name: "Delete relationship" }));
     expect(screen.getByRole("button", { name: "Deleting…" })).toBeDisabled();

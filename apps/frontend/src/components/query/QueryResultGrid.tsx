@@ -12,6 +12,7 @@ import { resultCellText, type ColumnProfile } from "./result-profile";
 import { queryRowStatements, type StatementTable } from "./row-statements";
 import "./query-result-tools.css";
 
+import { isKeyboardComposing } from "../keyboard-composition";
 import { ActionIcon } from "../ActionIcon";
 import { DataColumnHeader } from "../DataColumnHeader";
 import { isDataRowMenuShortcut, useDataRowCopy, type DataRowMenuEvent } from "../use-data-row-copy";
@@ -88,13 +89,6 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
   const [column, setColumn] = useState<number>();
   const profileTrigger = useRef<HTMLButtonElement>(null);
   const [exporting, setExporting] = useState(false);
-  const jsonLikeByRow = useMemo(
-    () => result.rows.map((row) => row.map((cell, colIndex) => {
-      const colMeta = result.columns[colIndex];
-      return colMeta ? isJsonLikeCell(cell, colMeta.databaseType) : false;
-    })),
-    [result],
-  );
   const [activeCell, setActiveCell] = useState<{ row: number; column: number }>();
   const [inspectedCell, setInspectedCell] = useState<{ row: number; column: number }>();
   const rowCopy = useDataRowCopy(result.queryId);
@@ -146,9 +140,14 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
   }
   const page = gridState.page;
   const setPage = (update: (value: number) => number) => setGridState((current) => ({ ...current, page: update(current.page), selectedRow: null }));
+  const visibleRows = useMemo(() => result.rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE), [page, result.rows]);
+  const jsonLikeByRow = useMemo(() => visibleRows.map((row) => row.map((cell, index) => {
+    const column = result.columns[index];
+    return column && isJsonLikeCell(cell, column.databaseType);
+  })), [result.columns, visibleRows]);
+  const selectedRows = useMemo(() => new Set(selected), [selected]);
   if (!result.columns.length) return <div className="query-empty-state">{bt("business.queryReturnedNoRows")}</div>;
   const pageCount = Math.max(1, Math.ceil(result.rows.length / PAGE_SIZE));
-  const visibleRows = result.rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
   const widths = result.columns.map((column, index) => columnWidths[index] ?? Math.max(profiling ? 220 : 0, defaultColumnWidth(column.name, column.databaseType)));
   const hasRowStatus = Boolean(rowStatusLabels);
   const rowHeadingWidth = hasRowStatus ? 128 : 88;
@@ -168,7 +167,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
     event.currentTarget.closest("tbody")?.rows[next]?.focus();
   }
   function openCopyMenu(event: DataRowMenuEvent, index: number) {
-    if (!selected.includes(index)) selectRow(index, false, false);
+    if (!selectedRows.has(index)) selectRow(index, false, false);
     const row = result.rows[index];
     rowCopy.open(event, bt("tableData.row", { value0: (tableRowOffset ?? 0) + index + 1 }),
       result.columns.map(({ name }) => name), row.map(resultCellText),
@@ -218,21 +217,24 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
         <tbody>{visibleRows.map((row, rowIndex) => {
           const absoluteRowIndex = page * PAGE_SIZE + rowIndex;
           const rowNumber = (tableRowOffset ?? 0) + absoluteRowIndex + 1;
+          const isSelected = selectedRows.has(absoluteRowIndex);
           const rowState = rowStates?.[absoluteRowIndex];
           const rowStatusLabel = rowStatusLabels?.[absoluteRowIndex];
-          return <tr key={absoluteRowIndex} aria-selected={selected.includes(absoluteRowIndex)} data-selected={selected.includes(absoluteRowIndex) || undefined} data-focused-row={validFocus === absoluteRowIndex || undefined} data-change={rowState}
+          return <tr key={absoluteRowIndex} aria-selected={isSelected} data-selected={isSelected || undefined} data-focused-row={validFocus === absoluteRowIndex || undefined} data-change={rowState}
             aria-description={rowStatusLabel}
             aria-keyshortcuts="Shift+F10" onContextMenu={(event) => openCopyMenu(event, absoluteRowIndex)}
             tabIndex={absoluteRowIndex === (gridState.selectedRow ?? page * PAGE_SIZE) ? 0 : -1}
             onClick={(event) => selectRow(absoluteRowIndex, event.metaKey || event.ctrlKey, event.shiftKey)}
             onDoubleClick={() => onRowDoubleClick?.(absoluteRowIndex)}
             onKeyDown={(event) => {
+              if (event.defaultPrevented || event.target !== event.currentTarget || isKeyboardComposing(event.nativeEvent)) return;
               if (isDataRowMenuShortcut(event)) openCopyMenu(event, absoluteRowIndex);
               else navigateRows(event, rowIndex);
             }}>
-            <th scope="row" className="query-row-heading"><div className="query-row-selector" data-has-status={hasRowStatus ? "true" : undefined}><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={selected.includes(absoluteRowIndex)} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => {
+            <th scope="row" className="query-row-heading"><div className="query-row-selector" data-has-status={hasRowStatus ? "true" : undefined}><input type="checkbox" tabIndex={-1} aria-label={bt("business.selectRow", { value0: rowNumber })} checked={isSelected} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} onChange={() => selectRow(absoluteRowIndex,true,false)} /><span>{rowNumber}</span>{rowStatusLabel ? <span className="query-row-change-badge" data-change={rowState}>{rowStatusLabel}</span> : null}</div></th>{row.map((cell, columnIndex) => {
               const colMeta = result.columns[columnIndex];
-              const jsonLike = jsonLikeByRow[absoluteRowIndex]?.[columnIndex] ?? false;
+              const jsonLike = jsonLikeByRow[rowIndex][columnIndex];
+              const text = resultCellText(cell);
               return <td key={columnIndex} className={cell.kind === "null" ? "query-null" : ""}
               data-column-selected={highlightedColumn !== undefined && colMeta?.name === highlightedColumn || undefined}
               onClick={() => setActiveCell({ row: absoluteRowIndex, column: columnIndex })}
@@ -245,7 +247,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
                 event.stopPropagation();
                 setInspectedCell({ row: absoluteRowIndex, column: columnIndex });
               }}
-              title={resultCellText(cell)}>{jsonLike ? <><button type="button" className="query-cell-json-pill" aria-label={bt("cellInspector.inspectJsonField", { value0: colMeta.name })} onClick={(event) => { event.stopPropagation(); setInspectedCell({ row: absoluteRowIndex, column: columnIndex }); }}>{"{ }"}</button><span>{resultCellText(cell)}</span></> : resultCellText(cell)}</td>;
+              title={text}>{jsonLike ? <><button type="button" className="query-cell-json-pill" aria-label={bt("cellInspector.inspectJsonField", { value0: colMeta.name })} onClick={(event) => { event.stopPropagation(); setInspectedCell({ row: absoluteRowIndex, column: columnIndex }); }}>{"{ }"}</button><span>{text}</span></> : text}</td>;
             })}</tr>;
         })}</tbody>
       </table>

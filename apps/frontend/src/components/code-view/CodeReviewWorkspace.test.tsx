@@ -1673,6 +1673,8 @@ it("opens source from Files and Quick Open while Changes opens a diff", async ()
   fireEvent.keyDown(input, { key: "Enter" });
   expect(await screen.findByRole("textbox", { name: other })).toHaveTextContent("select paid_at");
   expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 1, Col 8");
+  expect(fireEvent.keyDown(window, { key: "Tab", ctrlKey: true, keyCode: 229 })).toBe(true);
+  expect(screen.getByRole("textbox", { name: other })).toBeVisible();
   fireEvent.keyDown(window, { key: "Tab", ctrlKey: true, shiftKey: true });
   expect(await screen.findByRole("textbox", { name: path })).not.toHaveTextContent("ordered_at");
   expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 3, Col 5");

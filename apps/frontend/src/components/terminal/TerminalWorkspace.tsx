@@ -324,6 +324,7 @@ export function TerminalWorkspace({
   useEffect(() => {
     if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
     consumedRequestIdRef.current = openRequest.id;
+    queueMicrotask(() => setPendingCommand(null));
     initializedRef.current = true;
     const sanitizedCommand = openRequest.command
       ? stripTerminalControlChars(openRequest.command).replace(/[\r\n]+$/, "").trim()
@@ -379,8 +380,9 @@ export function TerminalWorkspace({
   const pendingPaneStatus = pendingCommand ? panes[pendingCommand.paneId]?.status : undefined;
   useEffect(() => {
     if (!pendingCommand) return;
-    if (!visible || !pendingPaneStatus || pendingPaneStatus === "error" || pendingPaneStatus === "exited") {
-      queueMicrotask(() => setPendingCommand(null));
+    if (!visible || activePane?.paneId !== pendingCommand.paneId || !pendingPaneStatus
+      || pendingPaneStatus === "error" || pendingPaneStatus === "exited") {
+      queueMicrotask(() => setPendingCommand((current) => current === pendingCommand ? null : current));
       return;
     }
     if (pendingPaneStatus !== "running") return;
@@ -395,7 +397,12 @@ export function TerminalWorkspace({
       const currentTab = state.tabs.find((tab) => tab.id === state.activeTabId);
       const stillActive = currentTab?.kind === "terminal" && currentTab.activePaneId === pendingCommand.paneId;
 
-      if (controller && stillActive) {
+      if (!stillActive || controller?.hasPendingInput?.() || controller?.isCommandRunning?.()) {
+        setPendingCommand(null);
+        if (stillActive) showToast(t("terminal.commandPasteCancelled"));
+        return;
+      }
+      if (controller) {
         if (controller.isInputPaused?.()) {
           setPendingCommand(null);
           showToast(t("terminal.resumeBeforeSending"));
@@ -416,8 +423,7 @@ export function TerminalWorkspace({
         timer = window.setTimeout(tryDeliver, 180);
       } else {
         setPendingCommand(null);
-        void writeTerminalClipboard(pendingCommand.command, api);
-        showToast(t("terminal.multilineCommandCopied"));
+        copyWorkspaceText(pendingCommand.command, t("terminal.multilineCommandCopied"));
       }
     };
 
@@ -425,7 +431,7 @@ export function TerminalWorkspace({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [api, pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
+  }, [activePane?.paneId, copyWorkspaceText, pendingCommand, pendingPaneStatus, showToast, store, t, visible]);
 
   // Clear attention badge when returning to Terminal mode on the active tab
   useEffect(() => {

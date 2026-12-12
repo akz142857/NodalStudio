@@ -1,3 +1,4 @@
+import { modelTableKey } from "./model-table-changes";
 import { seedCanvasGeometry } from "./canvas-geometry";
 import { MarkerType, type Edge, type Node } from "@xyflow/react";
 import {
@@ -36,6 +37,7 @@ export interface TableNodeData extends Record<string, unknown> {
   inferredForeignKeyColumns?: string[];
   logicalForeignKeyColumns?: string[];
   referencedForeignKeyColumns?: string[];
+  onPreviewRows?: (table: TableDefinition) => void;
   onOpenQuery?: (table: TableDefinition) => void;
   relationshipsEditable?: boolean;
   relationshipHighlighted?: boolean;
@@ -248,6 +250,7 @@ export function buildSchemaGraph(
       .filter((column) => (comparing && columnChanges?.[column.name]) || required.has(column.name))
       .map((column) => column.name)] as const;
   }));
+  const tableSemantics = indexTableSemantics(options.annotations, options.domainGroups);
   const nodes: TableNode[] = tables.map(({ schema, table, inspectionTable, changeStatus, columnChanges, columnNotes }, index) => ({
     id: tableNodeId(schema, table.key.name),
     type: "table",
@@ -275,7 +278,7 @@ export function buildSchemaGraph(
       columnChanges,
       columnNotes,
       visibleColumnNames: visibleColumns.get(tableNodeId(schema, table.key.name)),
-      ...tableSemantics(schema, table.key.name, options.annotations, options.domainGroups),
+      ...tableSemantics(table.key),
       inferredForeignKeyColumns: inferredColumns.get(tableNodeId(schema, table.key.name)),
       logicalForeignKeyColumns: logicalColumns.get(tableNodeId(schema, table.key.name)),
       referencedForeignKeyColumns: [
@@ -583,11 +586,15 @@ export function inferRelationships(
   const suffixNames = new Map<string, typeof candidates>();
   for (const candidate of candidates) {
     const name = candidate.table.key.name;
-    exactNames.set(name, [...(exactNames.get(name) ?? []), candidate]);
+    const exact = exactNames.get(name) ?? [];
+    exact.push(candidate);
+    exactNames.set(name, exact);
     const parts = name.split("_");
     for (let start = 0; start < parts.length; start += 1) {
       const suffix = parts.slice(start).join("_");
-      suffixNames.set(suffix, [...(suffixNames.get(suffix) ?? []), candidate]);
+      const matches = suffixNames.get(suffix) ?? [];
+      matches.push(candidate);
+      suffixNames.set(suffix, matches);
     }
   }
   const relationships: InferredRelationship[] = [];
@@ -691,27 +698,26 @@ function relatedTableIds(
   return included;
 }
 
-function tableSemantics(
-  schema: string,
-  table: string,
-  annotations: ObjectAnnotation[] | undefined,
-  groups: DomainGroup[] | undefined,
-): Pick<TableNodeData, "annotation" | "domainColor" | "isCore"> {
-  const annotation = annotations?.find(
-    (item) =>
-      item.objectKey.kind === "table" &&
-      item.objectKey.schema === schema &&
-      item.objectKey.name === table,
-  );
-  const group = groups?.find((item) =>
-    item.tableKeys.some(
-      (key) => key.kind === "table" && key.schema === schema && key.name === table,
-    ),
-  );
-  return {
-    annotation,
-    isCore: annotation?.isCore,
-    domainColor: group?.color,
+function indexTableSemantics(annotations: ObjectAnnotation[] = [], groups: DomainGroup[] = []) {
+  const byTable = new Map<string, ObjectAnnotation>();
+  const colors = new Map<string, string>();
+  // Preserve first-match precedence for overlapping domains and annotations.
+  for (const annotation of annotations) {
+    if (annotation.objectKey.kind !== "table") continue;
+    const key = modelTableKey(annotation.objectKey);
+    if (!byTable.has(key)) byTable.set(key, annotation);
+  }
+  for (const group of groups) {
+    for (const table of group.tableKeys) {
+      if (table.kind !== "table") continue;
+      const key = modelTableKey(table);
+      if (!colors.has(key)) colors.set(key, group.color);
+    }
+  }
+  return (table: TableDefinition["key"]) => {
+    const key = modelTableKey(table);
+    const annotation = byTable.get(key);
+    return { annotation, isCore: annotation?.isCore, domainColor: colors.get(key) };
   };
 }
 

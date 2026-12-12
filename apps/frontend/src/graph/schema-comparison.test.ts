@@ -1,8 +1,39 @@
 import { describe, expect, it } from "vitest";
+import { comparisonTables } from "./schema-comparison";
 import { buildSchemaGraph, orientFieldEdges } from "./schema-graph";
 import { diagramAfter, diagramBefore, diagramChangeSet, diagramColumn, diagramForeignKey, diagramTable } from "../test/diagram-comparison-fixture";
 
 describe("comparison diagram", () => {
+  it("does not attribute ambiguous child operations to either dotted table", () => {
+    const a = diagramTable("a.b");
+    const b = diagramTable("b");
+    b.key.schema = "public.a";
+    const after = { ...diagramAfter, schemas: [
+      { ...diagramAfter.schemas[0], tables: [a] },
+      { ...diagramAfter.schemas[0], name: "public.a", tables: [b] },
+    ] };
+    const changes = { ...diagramChangeSet, operations: [
+      { ...diagramChangeSet.operations[4], object: { kind: "column" as const, schema: "public.a.b", name: "id" } },
+      { ...diagramChangeSet.operations[1], object: b.key },
+    ] };
+    const tables = comparisonTables(after, undefined, changes);
+    expect(tables.map((t) => t.changeStatus)).toEqual([undefined, "added"]);
+    expect(tables.map((t) => t.columnChanges?.id)).toEqual([undefined, "added"]);
+  });
+
+  it("keeps first annotation and domain precedence", () => {
+    const objectKey = diagramAfter.schemas[0].tables[0].key;
+    const base = { sourceId: diagramAfter.sourceId, updatedAt: diagramAfter.capturedAt, description: null };
+    const annotation = { ...base, objectKey, isCore: true, tags: [], owner: null };
+    const domain = { ...base, id: "first", name: "first", color: "blue", tableKeys: [objectKey] };
+    const graph = buildSchemaGraph(diagramAfter, {
+      annotations: [annotation, { ...annotation, isCore: false }],
+      domainGroups: [domain, { ...domain, id: "second", color: "red" }],
+    });
+    expect(graph.nodes[0].data.annotation).toBe(annotation);
+    expect(graph.nodes[0].data.domainColor).toBe("blue");
+  });
+
   it("does not mark SQLite coverage-only changes as structural modifications", () => {
     const table = diagramTable("orders");
     table.sqlite = { definition: "CREATE VIRTUAL TABLE orders USING external(id)", strict: false,

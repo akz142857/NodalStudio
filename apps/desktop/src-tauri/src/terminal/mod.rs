@@ -1279,6 +1279,22 @@ mod tests {
     }
 
     #[test]
+    fn flow_control_close_releases_backpressure_without_an_ack() {
+        let flow = Arc::new(FlowControl::new());
+        flow.record_sent(HIGH_WATERMARK_BYTES);
+        let reader = Arc::clone(&flow);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || tx.send(reader.wait_for_capacity()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        flow.close();
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        waiter.join().unwrap();
+        flow.acknowledge(usize::MAX);
+        assert_eq!(flow.unacked_bytes(), 0);
+        assert!(!flow.wait_for_capacity());
+    }
+
+    #[test]
     fn pty_session_spawns_echoes_resizes_and_exits() {
         let (progress, phases) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {

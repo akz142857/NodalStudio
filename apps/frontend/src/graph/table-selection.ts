@@ -10,6 +10,7 @@ export function retainTableSelection(next: TableNode[], previous: TableNode[]): 
 
 /** Return canonical current keys only: comparison ghosts never become semantic members. */
 export function selectedCurrentTableKeys(nodes: TableNode[], snapshot: DatabaseSnapshot): ObjectKey[] {
+  if (!nodes.some((node) => node.selected && node.data.changeStatus !== "deleted")) return [];
   const current = new Map(snapshot.schemas.flatMap((schema) => schema.tables.map((table) => [tableKeyIdentity(table.key), table.key] as const)));
   const result = new Map<string, ObjectKey>();
   for (const node of nodes) {

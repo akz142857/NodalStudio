@@ -1,3 +1,4 @@
+import { isKeyboardComposing } from "./keyboard-composition";
 import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n, useEventTranslator } from "../i18n";
 import { useResolvedTheme } from "../design-system/theme";
@@ -149,6 +150,7 @@ export interface SchemaCanvasProps {
   highContrastRelations?: boolean;
   colorBlindPalette?: boolean;
   renderDegradeThreshold?: number;
+  onPreviewRows?: (table: TableDefinition) => void;
   onOpenQuery?: (table: TableDefinition) => void;
   onOpenSqlQuery?: (sql: string, title?: string) => void;
   onValidateLogicalRelationship?: (input: {
@@ -210,6 +212,7 @@ function SchemaCanvasInner({
   highContrastRelations = false,
   colorBlindPalette = false,
   renderDegradeThreshold = 500,
+  onPreviewRows,
   onOpenQuery,
   onOpenSqlQuery,
   onValidateLogicalRelationship,
@@ -330,11 +333,13 @@ function SchemaCanvasInner({
       return onOpenQuery && !readOnlyPreview ? {
         ...built,
         nodes: built.nodes.map((node) => ({ ...node, data: { ...node.data,
+          onPreviewRows: onPreviewRows && node.data.changeStatus !== "deleted"
+            ? () => onPreviewRows(node.data.inspectionTable ?? node.data.table) : undefined,
           onOpenQuery: node.data.changeStatus === "deleted" ? undefined : () => onOpenQuery(node.data.inspectionTable ?? node.data.table),
         } })),
       } : built;
     },
-    [beforeSnapshot, canvasSettings.edgeNotation, canvasSettings.edgeStyle, canvasSettings.fieldLevelEdges, canvasSettings.indexes, canvasSettings.maxInitialColumns, canvasSettings.relationshipHighlightDepth, canvasSettings.showCardinality, canvasSettings.showReferentialActions, canvasSettings.showRelationNames, canvasSettings.showTableComments, changeSet, colorBlindPalette, crowsFootIdPrefix, focusNodeId, highContrastRelations, onOpenQuery, query, readOnlyPreview, relationshipsEditable, savedView, semantics?.annotations, semantics?.domainGroups, semantics?.logicalRelationships, semantics?.ignoredRelationshipInferences, showInferredRelationships, showInvalidRelationships, showLogicalRelationships, showPhysicalRelationships, snapshot],
+    [beforeSnapshot, canvasSettings.edgeNotation, canvasSettings.edgeStyle, canvasSettings.fieldLevelEdges, canvasSettings.indexes, canvasSettings.maxInitialColumns, canvasSettings.relationshipHighlightDepth, canvasSettings.showCardinality, canvasSettings.showReferentialActions, canvasSettings.showRelationNames, canvasSettings.showTableComments, changeSet, colorBlindPalette, crowsFootIdPrefix, focusNodeId, highContrastRelations, onPreviewRows, onOpenQuery, query, readOnlyPreview, relationshipsEditable, savedView, semantics?.annotations, semantics?.domainGroups, semantics?.logicalRelationships, semantics?.ignoredRelationshipInferences, showInferredRelationships, showInvalidRelationships, showLogicalRelationships, showPhysicalRelationships, snapshot],
   );
   const [nodes, setNodes] = useNodesState<TableNodeType>(graph.nodes);
   const latestNodes = useRef(nodes);
@@ -488,7 +493,7 @@ function SchemaCanvasInner({
   useEffect(() => {
     if (interactionPaused) return;
     const onLayoutHistoryKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || !(event.metaKey || event.ctrlKey)) return;
+      if (event.defaultPrevented || isKeyboardComposing(event) || event.altKey || !(event.metaKey || event.ctrlKey)) return;
       const target = event.target;
       if (!(target instanceof HTMLElement) || target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="dialog"]')) return;
       // Leave other editors and inspectors' shortcuts alone. Diagram controls and nodes are in this main area.
@@ -724,7 +729,7 @@ function SchemaCanvasInner({
   useEffect(() => {
     if (interactionPaused) return;
     const clearRelationship = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) {
+      if (event.key === "Escape" && !event.defaultPrevented && !isKeyboardComposing(event)) {
         setSelectedEdgeId(undefined);
         setRelationshipDraft(undefined);
         setRelationshipPickSource(undefined);
@@ -744,7 +749,8 @@ function SchemaCanvasInner({
       if (event.defaultPrevented || relationshipToDelete || relationshipDraft || relationshipManagerOpen) return;
       if (event.key !== "Delete" && event.key !== "Backspace") return;
       const target = event.target;
-      if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+      if (isKeyboardComposing(event) || document.querySelector("dialog[open], [aria-modal='true']")) return;
+      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="dialog"]')) return;
       if (!relationshipsEditable || !selectedLogicalRelationship) return;
       event.preventDefault();
       deleteSelectedLogicalRelationship();

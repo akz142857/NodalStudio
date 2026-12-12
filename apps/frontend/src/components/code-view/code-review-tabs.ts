@@ -78,13 +78,18 @@ export function savePreviewModePreference(enabled: boolean): void {
   }
 }
 
+// File names (including "__proto__" and "constructor") are opaque keys.
+function pathGroups(source?: Record<string, string>): Record<string, string> {
+  return Object.assign(Object.create(null) as Record<string, string>, source);
+}
+
 export function createInitialTabState(tabs: string[] = [], previewMode = true): CodeTabState {
   return {
     tabs,
     pinned: [],
     previewTab: undefined,
     groups: [],
-    tabGroupByPath: {},
+    tabGroupByPath: pathGroups(),
     previewMode,
   };
 }
@@ -122,26 +127,32 @@ export function disambiguateTabLabels(
       result.set(group[0].key, { basename: group[0].basename });
       continue;
     }
-    const parents = group.map((item) => item.segments.slice(0, -1));
-    for (let index = 0; index < group.length; index++) {
-      const item = group[index];
-      const ownParents = parents[index];
-      if (!ownParents.length) {
-        result.set(item.key, { basename: item.basename });
-        continue;
-      }
-      // Find the shortest suffix of ownParents that uniquely identifies this path among siblings.
-      let chosen = ownParents.join("/");
-      for (let depth = 1; depth <= ownParents.length; depth++) {
-        const candidate = ownParents.slice(-depth).join("/");
-        const collision = parents.some((other, otherIndex) =>
-          otherIndex !== index && other.slice(-depth).join("/") === candidate);
-        if (!collision) {
-          chosen = candidate;
-          break;
+    // Walk parents from the filename out. Each node counts one suffix,
+    // without materializing every longer prefix of a deep path.
+    type Suffix = { count: number; parents: Map<string, Suffix> };
+    const root: Suffix = { count: 0, parents: new Map() };
+    for (const { segments } of group) {
+      let node = root;
+      for (let start = segments.length - 2; start >= 0; start--) {
+        const part = segments[start];
+        let parent = node.parents.get(part);
+        if (!parent) {
+          parent = { count: 0, parents: new Map() };
+          node.parents.set(part, parent);
         }
+        parent.count++;
+        node = parent;
       }
-      result.set(item.key, { basename: item.basename, disambiguator: chosen });
+    }
+    for (const { key, segments, basename } of group) {
+      let node = root;
+      let start = segments.length - 1;
+      while (start > 0) {
+        node = node.parents.get(segments[--start])!;
+        if (node.count === 1) break;
+      }
+      const suffix = segments.slice(start, -1).join("/");
+      result.set(key, suffix ? { basename, disambiguator: suffix } : { basename });
     }
   }
   return result;
@@ -150,7 +161,7 @@ export function disambiguateTabLabels(
 function pruneGroups(state: CodeTabState): CodeTabState {
   const openSet = new Set(state.tabs);
   const pinnedSet = new Set(state.pinned.filter((p) => openSet.has(p)));
-  const tabGroupByPath: Record<string, string> = {};
+  const tabGroupByPath = pathGroups();
   const usedGroupIds = new Set<string>();
   const validGroupIds = new Set(state.groups.map((g) => g.id));
 
@@ -194,7 +205,7 @@ export function openTabInState(
   if (wantPreview && state.previewTab && state.tabs.includes(state.previewTab) && !state.pinned.includes(state.previewTab)) {
     const replaced = state.previewTab;
     const tabs = state.tabs.map((item) => item === replaced ? path : item);
-    const tabGroupByPath = { ...state.tabGroupByPath };
+    const tabGroupByPath = pathGroups(state.tabGroupByPath);
     delete tabGroupByPath[replaced];
     return pruneGroups({ ...state, tabs, previewTab: path, tabGroupByPath });
   }
@@ -217,7 +228,7 @@ export function togglePinTab(state: CodeTabState, path: string): CodeTabState {
   if (isPinned) {
     return { ...state, pinned: state.pinned.filter((p) => p !== path) };
   }
-  const tabGroupByPath = { ...state.tabGroupByPath };
+  const tabGroupByPath = pathGroups(state.tabGroupByPath);
   delete tabGroupByPath[path];
   return pruneGroups({
     ...state,
@@ -255,7 +266,7 @@ export function createTabGroup(
   if (!trimmed || !validMembers.length) return { nextState: state };
   const id = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const group: CodeTabGroup = { id, name: trimmed, color, collapsed: false };
-  const tabGroupByPath = { ...state.tabGroupByPath };
+  const tabGroupByPath = pathGroups(state.tabGroupByPath);
   for (const path of validMembers) tabGroupByPath[path] = id;
   const previewTab = state.previewTab && validMembers.includes(state.previewTab) ? undefined : state.previewTab;
   return {
@@ -271,7 +282,7 @@ export function createTabGroup(
 
 export function assignTabToGroup(state: CodeTabState, path: string, groupId: string | undefined): CodeTabState {
   if (!state.tabs.includes(path) || state.pinned.includes(path)) return state;
-  const tabGroupByPath = { ...state.tabGroupByPath };
+  const tabGroupByPath = pathGroups(state.tabGroupByPath);
   if (groupId && state.groups.some((g) => g.id === groupId)) {
     tabGroupByPath[path] = groupId;
   } else {
@@ -304,7 +315,7 @@ export function updateTabGroup(
 }
 
 export function ungroupTabGroup(state: CodeTabState, groupId: string): CodeTabState {
-  const tabGroupByPath = { ...state.tabGroupByPath };
+  const tabGroupByPath = pathGroups(state.tabGroupByPath);
   for (const [path, assigned] of Object.entries(tabGroupByPath)) {
     if (assigned === groupId) delete tabGroupByPath[path];
   }
@@ -316,7 +327,7 @@ export function ungroupTabGroup(state: CodeTabState, groupId: string): CodeTabSt
 }
 
 export function ungroupAllTabs(state: CodeTabState): CodeTabState {
-  return { ...state, groups: [], tabGroupByPath: {} };
+  return { ...state, groups: [], tabGroupByPath: pathGroups() };
 }
 
 function moduleFolderLabel(path: string, rootLabel: string): string {
@@ -342,7 +353,7 @@ export function autoGroupTabsByFolder(state: CodeTabState, rootLabel: string): C
     buckets.set(label, list);
   }
   const groups: CodeTabGroup[] = [];
-  const tabGroupByPath: Record<string, string> = {};
+  const tabGroupByPath = pathGroups();
   let colorIndex = 0;
   for (const [label, paths] of buckets) {
     if (paths.length < 2 && buckets.size > 1) continue;
@@ -390,7 +401,7 @@ export function autoGroupTabsByRole(state: CodeTabState, labels: RoleGroupLabels
   }
   const order: (keyof RoleGroupLabels)[] = ["source", "tests", "styles", "docs"];
   const groups: CodeTabGroup[] = [];
-  const tabGroupByPath: Record<string, string> = {};
+  const tabGroupByPath = pathGroups();
   for (const role of order) {
     const paths = buckets.get(role);
     if (!paths?.length) continue;
@@ -411,7 +422,7 @@ export function buildTabBarLayout(state: CodeTabState): TabBarLayout {
   const pinnedPaths = state.pinned.filter((p) => openSet.has(p));
   const pinnedSet = new Set(pinnedPaths);
   const groupById = new Map(state.groups.map((g) => [g.id, g]));
-  const emittedGroups = new Set<string>();
+  const membersByGroup = new Map<string, string[]>();
   const segments: TabBarSegment[] = [];
 
   for (const path of state.tabs) {
@@ -422,12 +433,13 @@ export function buildTabBarLayout(state: CodeTabState): TabBarLayout {
       segments.push({ kind: "tab", path });
       continue;
     }
-    if (emittedGroups.has(group.id)) continue;
-    emittedGroups.add(group.id);
-    const members = state.tabs.filter((candidate) => !pinnedSet.has(candidate) && state.tabGroupByPath[candidate] === group.id);
-    if (members.length) {
+    let members = membersByGroup.get(group.id);
+    if (!members) {
+      members = [];
+      membersByGroup.set(group.id, members);
       segments.push({ kind: "group", group, paths: members });
     }
+    members.push(path);
   }
   return { pinnedPaths, segments };
 }
@@ -550,7 +562,7 @@ export function moveTabInState(
   }
 
   const nextTabs: string[] = [...pinned];
-  const nextTabGroupByPath: Record<string, string> = {};
+  const nextTabGroupByPath = pathGroups();
   const updatedGroupMap = new Map<string, CodeTabGroup>();
 
   for (const segment of segments) {

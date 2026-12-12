@@ -52,6 +52,8 @@ describe("Segmented", () => {
     const history = screen.getByRole("button", { name: "History" });
     expect(database.tabIndex).toBe(0);
     expect(history.tabIndex).toBe(-1);
+    fireEvent.keyDown(database, { key: "ArrowRight", keyCode: 229 });
+    expect(onChange).not.toHaveBeenCalled();
     fireEvent.keyDown(database, { key: "ArrowRight" });
     expect(history).toHaveFocus();
     expect(onChange).toHaveBeenLastCalledWith("history");

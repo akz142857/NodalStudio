@@ -268,7 +268,7 @@ export interface AgentPromptRequest {
   source: "code-comments" | "query-sql" | "query-error" | "terminal-output" | "model" | "database" | "github-task";
   prompt: string;
   notice?: string;
-  mountTableIds?: readonly string[];
+  tableContext?: { sourceId: string; snapshotId: string; ids: readonly string[] };
   taskId?: string | null;
   taskRevision?: number;
   interactionMode?: "develop" | "review";
@@ -2294,7 +2294,14 @@ export function AgentsWorkspace({
       return;
     }
     consumedPromptIdRef.current = promptRequest.id;
+    const context = promptRequest.tableContext;
+    if (context && (context.sourceId !== workspaceSnapshot?.sourceId || context.snapshotId !== workspaceSnapshot?.id)) {
+      showToast(t("agentsWorkspace.tableContextChanged"), "error");
+      onConsumePromptRequest?.(promptRequest.id);
+      return;
+    }
     if (installedTools.length === 0) {
+      showToast(t("agentsWorkspace.noInstalledCli"), "error");
       onConsumePromptRequest?.(promptRequest.id);
       return;
     }
@@ -2302,7 +2309,6 @@ export function AgentsWorkspace({
       id,
       source,
       prompt,
-      mountTableIds,
       notice,
       taskId,
       taskRevision,
@@ -2316,7 +2322,8 @@ export function AgentsWorkspace({
       autoStart,
     } = promptRequest;
     const targetRepoKey = repoKey;
-    const targetSourceId = workspaceSnapshot?.sourceId;
+    const targetSourceId = context?.sourceId;
+    const mountTableIds = context?.ids;
     const matchedCwdWorktree = (() => {
       if (worktreePath) return worktreePath;
       if (!sourceCwd) return null;
@@ -2414,7 +2421,8 @@ export function AgentsWorkspace({
           return;
         }
       }
-      const targetSessionKey = mountTableIds?.length && selectedLocalSession && !readonlyConversation ? activeSessionKey
+      const databaseDraft = context || source === "query-sql" || source === "query-error";
+      const targetSessionKey = databaseDraft && selectedLocalSession && !readonlyConversation ? activeSessionKey
         : existingTaskConversation ? `${targetRepoKey}:session:${existingTaskConversation.localSessionId}` : deliveryMode === "attach"
         ? `${targetRepoKey}:${sessionWorktreePathByKey[`${targetRepoKey}:${targetSession.id}`] ?? activeWorktreePath ?? ""}:${targetSession.id}`
         : `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`;
@@ -2492,14 +2500,23 @@ export function AgentsWorkspace({
           };
         });
       } else {
-        setDraftBySession((prev) => ({
-          ...prev,
-          [targetSessionKey]: prompt,
-          ...(currentScopeSessionKey !== targetSessionKey ? { [currentScopeSessionKey]: prompt } : {}),
-        }));
+        setDraftBySession((prev) => {
+          const draft = prev[targetSessionKey];
+          if (source !== "github-task" && deliveryMode !== "replace_draft") {
+            // Keep unsent work, and never mirror a database prompt into another session.
+            return { ...prev, [targetSessionKey]: draft ? `${draft}\n\n${prompt}` : prompt };
+          }
+          return {
+            ...prev,
+            [targetSessionKey]: prompt,
+            ...(currentScopeSessionKey !== targetSessionKey ? { [currentScopeSessionKey]: prompt } : {}),
+          };
+        });
       }
       setComposerFocusTick((n) => n + 1);
-      if (notice) {
+      if (context && (remoteAiBlocked || !databaseRemoteAiAllowed)) {
+        showToast(t("agentsWorkspace.tableContextBlocked"), "error");
+      } else if (notice) {
         showToast(notice, "ok");
       }
       onConsumePromptRequest?.(id);
@@ -2526,6 +2543,8 @@ export function AgentsWorkspace({
     repoKey,
     sessionWorktreePathByKey,
     showToast,
+    t,
+    workspaceSnapshot?.id,
     workspaceSnapshot?.sourceId,
     switchViewMode,
     updateSessionGitHubTaskMeta,
