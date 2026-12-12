@@ -6383,7 +6383,8 @@ a.agents-user-brief-ref:hover {
   border-color: var(--ds-danger);
 }
 
-.agents-pipeline-task-fields textarea {
+.agents-pipeline-task-fields textarea,
+.pipeline-settings-fields textarea {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow-x: hidden;
