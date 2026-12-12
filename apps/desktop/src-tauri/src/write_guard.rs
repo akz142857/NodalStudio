@@ -336,10 +336,13 @@ pub async fn resolve_effective_safety(
     profile: &DataSourceProfile,
 ) -> Result<EffectiveProfileSafety, String> {
     let parent = if let Some(parent_id) = profile.server_source_id {
-        store
+        // An unresolved parent cannot supply its lock or production policy.
+        let parent = store
             .get_data_source(parent_id)
             .await
             .map_err(safe_store_error)?
+            .ok_or_else(|| "The parent server connection is missing. Reopen the database from its server before writing.".to_owned())?;
+        Some(parent)
     } else {
         None
     };
@@ -762,6 +765,42 @@ mod tests {
                 assert_eq!(err, SERVER_CONNECTION_DATABASE_REQUIRED_MESSAGE);
             }
         }
+    }
+
+    #[test]
+    fn effective_safety_is_the_join_of_all_parent_and_child_policies() {
+        use ConnectionEnvironment::{Development, Production, Staging};
+        let levels = [None, Some(Development), Some(Staging), Some(Production)];
+        for (i, left) in levels.iter().enumerate() {
+            for (j, right) in levels.iter().enumerate() {
+                for locks in 0..4 {
+                    let mut child = sample_profile(locks & 1 != 0);
+                    let mut parent = sample_profile(locks & 2 != 0);
+                    child.environment = *left;
+                    parent.environment = *right;
+                    let policy = merge_profile_safety(&child, Some(&parent));
+                    assert_eq!(policy.read_only_lock, locks != 0);
+                    assert_eq!(policy.environment, levels[i.max(j)]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_parent_cannot_silently_remove_write_protections() {
+        let mut child = sample_profile(false);
+        child.server_source_id = Some(Uuid::new_v4());
+        let state = test_state(Some(&child), false).await;
+        let err = verify_network_write_allowed(&state, &fingerprint_for(&child))
+            .await
+            .unwrap_err();
+        assert!(err.contains("parent server"));
+        assert_eq!(
+            verify_source_write_allowed(&state, child.id)
+                .await
+                .unwrap_err(),
+            err
+        );
     }
 
     #[tokio::test]

@@ -919,8 +919,8 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   useEffect(() => {
     if (!visible) return;
     const cycle = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
-      if (event.target instanceof Element && event.target.closest("dialog[open], [aria-modal=true]")) return;
+      if (event.defaultPrevented || isKeyboardComposing(event) || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
+      if (document.querySelector("dialog[open], [aria-modal=true]")) return;
       event.preventDefault();
       const current = active ? openTabs.indexOf(active) : 0;
       const path = openTabs[(current + (event.shiftKey ? -1 : 1) + openTabs.length) % openTabs.length];
@@ -1666,8 +1666,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       }
     };
     const cycle = (event: globalThis.KeyboardEvent) => {
-      if (quickOpen || event.defaultPrevented || event.isComposing || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
-      if (event.target instanceof Element && event.target.closest("dialog[open], [aria-modal=true]")) return;
+      if (quickOpen || event.defaultPrevented || isKeyboardComposing(event) || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
+      if (document.querySelector("dialog[open], [aria-modal=true]")) return;
       event.preventDefault();
       const current = active ? openTabs.indexOf(active) : 0;
       const path = openTabs[(current + (event.shiftKey ? -1 : 1) + openTabs.length) % openTabs.length];

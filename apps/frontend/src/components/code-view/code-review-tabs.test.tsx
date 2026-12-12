@@ -21,6 +21,56 @@ import {
 } from "./code-review-tabs";
 
 describe("code-review-tabs model", () => {
+  it("treats prototype names as real file names through grouping, pinning and drag", () => {
+    const paths = ["__proto__", "constructor", "toString"];
+    const { nextState, group } = createTabGroup(createInitialTabState(paths), "special", "green", paths);
+    expect(buildTabBarLayout(nextState).segments).toEqual([{ kind: "group", group, paths }]);
+    const moved = moveTabInState(nextState, "__proto__", { kind: "rail-end" });
+    expect(moved.tabGroupByPath["__proto__"]).toBeUndefined();
+    expect(visualTabOrder(togglePinTab(moved, "__proto__"))).toEqual(paths);
+  });
+
+  it("matches the direct suffix definition on every subset of colliding paths", () => {
+    const paths = ["x", "a/x", "b/x", "p/a/x", "q/a/x", "q\\a\\x", "q/a/y"];
+    for (let mask = 1; mask < 1 << paths.length; mask++) {
+      const entries = paths.filter((_, i) => mask & (1 << i)).map((displayPath, i) => ({ displayPath, key: String(i) }));
+      const labels = disambiguateTabLabels(entries);
+      const parts = entries.map(({ displayPath }) => displayPath.split(/[\\/]/));
+      for (const [i, entry] of entries.entries()) {
+        const others = parts.filter((other, j) => i !== j && other.at(-1) === parts[i].at(-1));
+        let expected;
+        for (let depth = 1; others.length && depth < parts[i].length; depth++) {
+          const suffix = parts[i].slice(-depth - 1, -1).join("/");
+          expected = suffix;
+          if (others.every((other) => other.slice(-depth - 1, -1).join("/") !== suffix)) break;
+        }
+        expect(labels.get(entry.key)?.disambiguator).toBe(expected);
+      }
+    }
+  });
+
+  it("partitions every three-tab state, preserving pin, first-group and member order", () => {
+    const tabs = ["a", "b", "c"];
+    for (let mask = 0; mask < 64; mask++) {
+      let state = createInitialTabState(tabs);
+      const kind = (i: number) => (mask >> (2 * i)) & 3;
+      for (const [i, path] of tabs.entries()) if (kind(i) === 1) state = togglePinTab(state, path);
+      for (const group of [2, 3]) {
+        state = createTabGroup(state, String(group), "blue", tabs.filter((_, i) => kind(i) === group)).nextState;
+      }
+      const order = visualTabOrder(state);
+      expect([...order].sort()).toEqual(tabs);
+      expect(order.slice(0, state.pinned.length)).toEqual(state.pinned);
+      for (const group of [2, 3]) {
+        const members = tabs.filter((_, i) => kind(i) === group);
+        if (members.length) {
+          const start = order.indexOf(members[0]);
+          expect(order.slice(start, start + members.length)).toEqual(members);
+        }
+      }
+    }
+  });
+
   it("disambiguates colliding basenames with minimal parent folder suffixes", () => {
     const labels = disambiguateTabLabels([
       { key: "crates/ai-context/src/discovery.rs", displayPath: "crates/ai-context/src/discovery.rs" },

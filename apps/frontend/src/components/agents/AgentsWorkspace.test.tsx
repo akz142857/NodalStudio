@@ -583,6 +583,28 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(composer).toHaveValue("Check the checkout");
   });
 
+  it.each([["other", "snap-1"], ["src-1", "old"]])("rejects queued tables from a stale scope %s/%s", async (sourceId, snapshotId) => {
+    const consume = vi.fn();
+    renderWorkspace({
+      codeReview: {
+        current: () => Promise.resolve({ id: "review", key: "repo-review", name: "Review", git: "ready", baseline: "base" }),
+        choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false, git: {
+          branch: "main", head: "head", baseline: "base", baselineChanged: false, indexRevision: "review",
+          worktrees: [{ name: "review", path: "/tmp/review", current: true, branch: "main", head: "head", primary: true }],
+        } }),
+        directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
+      },
+      promptRequest: { id: 8, source: "model", prompt: "stale prompt",
+        tableContext: { sourceId, snapshotId, ids: ["public.orders"] } },
+      onConsumePromptRequest: consume,
+    });
+    expect(await screen.findByText(/database or snapshot changed/i)).toBeVisible();
+    expect(consume).toHaveBeenCalledExactlyOnceWith(8);
+    expect(await screen.findByPlaceholderText(/Message Codex/)).toHaveValue("");
+    expect(screen.queryByRole("checkbox", { name: "public.orders", checked: true })).toBeNull();
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
   it("consumes cross-mode promptRequest into the composer, auto-mounts tables, and keeps Chat selected", async () => {
     const onConsumePromptRequest = vi.fn();
     renderWorkspace({
@@ -590,7 +612,7 @@ describe("AgentsWorkspace Agent Roster", () => {
         id: 7,
         source: "model",
         prompt: "Analyze public.orders schema",
-        mountTableIds: ["public.orders"],
+        tableContext: { sourceId: mockSnapshot.sourceId, snapshotId: mockSnapshot.id, ids: ["public.orders"] },
         notice: "Mounted 1 table(s) and sent to Agent.",
       },
       onConsumePromptRequest,
@@ -1224,6 +1246,8 @@ describe("AgentsWorkspace Agent Roster", () => {
     // Switch back to dedicated #108 session -> review pill is still intact on #108.
     fireEvent.click(screen.getByRole("tab", { name: /#108/ }));
     expect(await screen.findByText("Read-Only Review")).toBeInTheDocument();
+    const composer = await screen.findByPlaceholderText(/Message Codex/);
+    fireEvent.change(composer, { target: { value: "Keep this unsent draft" } });
 
     // Non-GitHub promptRequest clears GitHub metadata for the active session.
     rendered.rerender(
@@ -1235,7 +1259,9 @@ describe("AgentsWorkspace Agent Roster", () => {
     );
     await waitFor(() => {
       expect(screen.queryByText("Read-Only Review")).toBeNull();
+      expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Keep this unsent draft\n\nUnrelated question");
     });
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
 
     // Send a new GitHub prompt with externalRef and dispatch the turn.
     rendered.rerender(

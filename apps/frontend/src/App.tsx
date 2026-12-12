@@ -73,7 +73,7 @@ import { CODE_SHORTCUTS, codeShortcutEvent, databaseNewSqlShortcut, formatComman
 import type { QueryDraftSeed } from "./components/query/QueryDraftPanel";
 import { tablePreviewSql } from "./components/query/query-format";
 import { clearQuerySessions, clearQuerySessionsForSource, loadQuerySession, queryWorkspaceKey, saveQuerySession } from "./components/query/query-state";
-import { isSavedConnection, isServerConnection, propagateServerSafetyToChildren } from "./platform/database-server";
+import { effectiveConnectionSafety, isSavedConnection, isServerConnection, propagateServerSafetyToChildren } from "./platform/database-server";
 import { clearSavedQueries, deleteNamedQuery, listSavedQueries, saveNamedQuery, useSavedQueries, type SavedQuery } from "./components/query/saved-queries";
 import { extractSavedQueryAssetLinks, mergeAssetLinks } from "./graph/asset-links";
 import type { SchemaSearchResult, SearchContext } from "./graph/schema-search";
@@ -585,8 +585,8 @@ export function App() {
   const activeParentServer = activeProfile?.serverSourceId
     ? dataSources.find((source) => source.id === activeProfile.serverSourceId)
     : undefined;
-  const activeEnvironment = activeProfile?.environment ?? activeParentServer?.environment;
-  const activeConnectionReadOnlyLock = Boolean(activeProfile?.readOnlyLock || activeParentServer?.readOnlyLock);
+  const { environment: activeEnvironment, readOnlyLock: activeConnectionReadOnlyLock } =
+    effectiveConnectionSafety(activeProfile, activeParentServer);
   const [globalUnlockOpen, setGlobalUnlockOpen] = useState(false);
   const [globalReadOnlyBusy, setGlobalReadOnlyBusy] = useState(false);
   const [globalReadOnlyError, setGlobalReadOnlyError] = useState<string>();
@@ -1805,7 +1805,7 @@ export function App() {
     } else publishNotice({ id: "saved-query-delete", title: t("savedQueries.storageError"), message: query.name, createdAt: new Date().toISOString() });
   }
 
-  function openTable(table: TableDefinition, pin = false, target = snapshot) {
+  const openTable = useCallback((table: TableDefinition, pin = false, target = snapshot) => {
     if (!target || (runtime.data?.kind === "desktop" && (
       resolveCapability("read-only-query", runtime.data.kind, target.database.databaseType).status !== "supported"
       || (target === snapshot && historyPreview)
@@ -1813,7 +1813,7 @@ export function App() {
     if (target.sourceId === snapshot?.sourceId) learnTableAccess(table);
     workbenchStore.getState().openTableTab(target.sourceId, table.key.schema, table.key.name, { pin });
     setMode("database");
-  }
+  }, [historyPreview, learnTableAccess, runtime.data?.kind, snapshot, workbenchStore]);
 
   const documentObject = objectDocument && objectDocument.snapshot === snapshot ? findDocumentObject(snapshot, objectDocument.key) : undefined;
   const documentVisible = Boolean(documentObject && modelMode === "explore" && !preflightOpen);
@@ -2142,12 +2142,12 @@ export function App() {
     source: "model" | "database",
   ) {
     const ids = [...new Set(tableKeys.map((key) => formatTableId(key.schema, key.name)))];
-    if (ids.length === 0) return;
+    if (!snapshot || ids.length === 0) return;
     const sep = i18n.locale === "zh-CN" ? "、" : ", ";
     const listText = ids.map((id) => `\`${id}\``).join(sep);
     sendPromptToAgent({
       source,
-      mountTableIds: ids,
+      tableContext: { sourceId: snapshot.sourceId, snapshotId: snapshot.id, ids },
       prompt: t("agentsWorkspace.tableAgentPromptLead", { tables: listText }),
       notice: t("agentsWorkspace.sentTablesToAgent", { count: ids.length }),
     });
@@ -2862,7 +2862,6 @@ export function App() {
               onInspectWorktrees={inspectManagedWorktree}
               onRefreshWorktrees={managedWorktreePath ? () => void managedWorktrees.refetch() : undefined}
               onDispatchFallback={({ prompt, switchToAgents }) => {
-                setAgentsMounted(true);
                 const source = mode === "database"
                   ? "database"
                   : mode === "code"
@@ -2870,11 +2869,7 @@ export function App() {
                     : mode === "terminal"
                       ? "terminal-output"
                       : "model";
-                agentPromptSeq.current += 1;
-                setAgentPromptQueue((prev) => [...prev.slice(-15), { id: agentPromptSeq.current, source, prompt }]);
-                if (switchToAgents) {
-                  switchWorkspace("agents");
-                }
+                sendPromptToAgent({ source, prompt, switchToWorkspace: Boolean(switchToAgents) });
               }}
             />
           ) : null}
@@ -3012,7 +3007,7 @@ export function App() {
                 onExportTable={postgresExport ? (table) => setDatabaseExport({ snapshot, workspace: databaseVisible ? "database" : "explore", target: { kind: "tableData", table } }) : undefined}
                 onDumpSchema={postgresDump ? (schema, dumpMode) => setDatabaseExport({ snapshot, workspace: databaseVisible ? "database" : "explore", target: { kind: "sqlDump", schema, mode: dumpMode } }) : undefined}
                 onOpenQuery={querySupported ? openTableInQuery : undefined}
-                onAskAgent={desktopShortcuts ? (table) => askAgentAboutTables([table.key], mode === "database" ? "database" : "model") : undefined}
+                onAskAgent={desktopShortcuts && !historyPreview ? (table) => askAgentAboutTables([table.key], mode === "database" ? "database" : "model") : undefined}
                 runtimeKind={runtime.data?.kind}
                 readOnlyLock={activeReadOnlyLock}
                 eventSchedulerStatus={mysqlEventSchedulerQuery.data?.status}
@@ -3670,9 +3665,10 @@ export function App() {
                     highContrastRelations={settings.app.appearance.highContrastRelations}
                     colorBlindPalette={settings.app.appearance.colorBlindPalette}
                     renderDegradeThreshold={settings.app.advanced.renderDegradeThreshold}
+                    onPreviewRows={desktopShortcuts && querySupported && !historyPreview ? openTable : undefined}
                     onOpenQuery={querySupported ? openTableInQuery : undefined}
                     onOpenSqlQuery={querySupported ? openSqlInQuery : undefined}
-                    onAskAgent={desktopShortcuts ? (keys) => askAgentAboutTables(keys, "model") : undefined}
+                    onAskAgent={desktopShortcuts && !historyPreview ? (keys) => askAgentAboutTables(keys, "model") : undefined}
                     onValidateLogicalRelationship={runtime.data?.kind === "desktop" ? (input) => platform.validateLogicalRelationship(input) : undefined}
                     onCreateLogicalRelationship={runtime.data?.kind === "desktop" ? createLogicalRelationship : undefined}
                     onUpdateLogicalRelationship={runtime.data?.kind === "desktop" ? updateLogicalRelationship : undefined}

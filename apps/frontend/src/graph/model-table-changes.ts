@@ -15,29 +15,31 @@ export interface ModelTableChange {
 
 /** Index the latest operations once, while leaving the live graph's tables intact. */
 export function collectModelTableChanges(snapshot: DatabaseSnapshot, changeSet: SchemaChangeSet) {
-  const result = new Map<string, ModelTableChange>();
-  if (changeSet.afterSnapshotId !== snapshot.id) return result;
-
+  if (changeSet.afterSnapshotId !== snapshot.id) return new Map<string, ModelTableChange>();
   const tables = new Map<string, TableDefinition>();
-  const qualifiedTables = new Map<string, TableDefinition | null>();
   for (const schema of snapshot.schemas) {
-    for (const table of schema.tables) {
-      tables.set(modelTableKey(table.key), table);
-      const qualified = `${table.key.schema}.${table.key.name}`;
-      // The diff encodes child ownership as a qualified name. Avoid assigning
-      // ambiguous names when either identifier contains a dot.
-      qualifiedTables.set(qualified, qualifiedTables.has(qualified) ? null : table);
-    }
+    for (const table of schema.tables) tables.set(modelTableKey(table.key), table);
+  }
+  return indexTableChanges(tables, changeSet.operations);
+}
+
+export function indexTableChanges(tables: ReadonlyMap<string, TableDefinition>, operations: readonly SchemaOperation[]) {
+  const result = new Map<string, ModelTableChange>();
+  const qualifiedTables = new Map<string, string | null>();
+  for (const [id, { key }] of tables) {
+    const qualified = `${key.schema}.${key.name}`;
+    // Child ownership has no escaping. Never guess between dotted identifiers.
+    qualifiedTables.set(qualified, qualifiedTables.has(qualified) ? null : id);
   }
 
-  for (const operation of changeSet.operations) {
+  for (const operation of operations) {
     const object = operation.object;
-    const table = object.kind === "table" ? tables.get(modelTableKey(object))
+    const id = object.kind === "table" ? modelTableKey(object)
       : TABLE_CHILDREN.has(object.kind) ? qualifiedTables.get(object.schema) : undefined;
+    if (!id) continue;
+    const table = tables.get(id);
     if (!table) continue;
-    const key = table.key;
-    const id = modelTableKey(key);
-    const entry: ModelTableChange = result.get(id) ?? { key, status: "modified", operations: [] };
+    const entry: ModelTableChange = result.get(id) ?? { key: table.key, status: "modified", operations: [] };
     if (operation.operationType === "addTable") entry.status = "added";
     entry.operations.push(operation);
     result.set(id, entry);
