@@ -169,10 +169,13 @@ mod tests {
         })).unwrap()
     }
 
-    async fn queue_review(store: &LocalSnapshotStore) -> (OrchestratorPlan, PipelinePlan) {
+    async fn queue_review(
+        store: &LocalSnapshotStore,
+        worktree_path: &str,
+    ) -> (OrchestratorPlan, PipelinePlan) {
         let mut plan = fixture_plan();
         plan.background = true;
-        plan.worktree_path = "/tree".into();
+        plan.worktree_path = worktree_path.into();
         plan.task_id = Some("task".into());
         plan.approved_version = Some(1);
         plan.steps[2].artifact_id = Some("proof".into());
@@ -188,7 +191,7 @@ mod tests {
             .upsert_orchestrator_plan(
                 "p",
                 "r",
-                "/tree",
+                worktree_path,
                 &plan.status,
                 &serde_json::to_string(&plan).unwrap(),
                 &plan.created_at,
@@ -205,7 +208,7 @@ mod tests {
             worktree_identity: "tree".into(),
             paused: false,
             execution_json: json!({
-                "projectPath":"/tree","taskRevision":1,"planningContextId":"c","leadTool":"codex",
+                "projectPath":worktree_path,"taskRevision":1,"planningContextId":"c","leadTool":"codex",
                 "turn":{"repoKey":"r","leadSessionId":"s","leadRoleId":"lead","leadLabel":"Lead","autonomyLevel":"L4"},
                 "allowDynamicDbTools":false,"allowFullSchemaDbMcp":false,"selectedDbTableKeys":[]
             }).to_string(),
@@ -232,7 +235,10 @@ mod tests {
     #[tokio::test]
     async fn review_rejection_reopens_the_approved_writer_and_all_checks() {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let (plan, submission) = queue_review(&store).await;
+        let worktree = tempfile::tempdir().unwrap();
+        let worktree_path = crate::file_access::normalize_path(worktree.path());
+        let worktree_path = worktree_path.to_str().unwrap();
+        let (plan, submission) = queue_review(&store, worktree_path).await;
         let claim = || {
             store.claim_pipeline_run(
                 "codex",
@@ -258,7 +264,7 @@ mod tests {
         let task = |revision: u64| {
             serde_json::from_value(json!({
                 "entityType":"agent_task","scopeKey":"r","recordKey":"task","status":"open",
-                "payloadJson":json!({"deviceWorktreePath":"/tree","revision":revision}).to_string()
+                "payloadJson":json!({"deviceWorktreePath":worktree_path,"revision":revision}).to_string()
             }))
             .unwrap()
         };

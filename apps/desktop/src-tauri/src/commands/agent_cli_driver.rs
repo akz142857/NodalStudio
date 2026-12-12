@@ -131,6 +131,7 @@ pub(crate) struct NativeToolOutcome {
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 impl NativeTurnEvidence {
+    #[cfg(not(feature = "mac-app-store"))]
     pub(crate) fn observed_check(&self) -> bool {
         self.tool_outcomes.iter().any(|tool| {
             tool.phase == "completed"

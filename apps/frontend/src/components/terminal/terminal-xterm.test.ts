@@ -812,8 +812,14 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
   expect(ui.getAllByRole("tab")).toHaveLength(2);
 
-  // Case 2: Active tab receives OSC 133;A (idle shell prompt) -> reuses tab 2 without spawning a new tab
-  await writeTo("prompt-guard-2", 1, `${osc133("A")}project> `);
+  // Wait for the first request's deferred paste, then simulate a fresh prompt after it runs.
+  await waitFor(() => {
+    expect(writeToPty.mock.calls.some(([sid, data]) =>
+      sid === "prompt-guard-2" && decodeWrite(data) === "echo no-osc133")).toBe(true);
+  });
+
+  // Case 2: A fresh idle prompt lets the workspace reuse tab 2.
+  await writeTo("prompt-guard-2", 1, `${osc133("C")}${osc133("D;0")}${osc133("A")}project> `);
   writeToPty.mockClear();
   rerender(renderProps({ id: 2, cwd: "/project", command: "echo idle-reuse" }));
   await waitFor(() => {

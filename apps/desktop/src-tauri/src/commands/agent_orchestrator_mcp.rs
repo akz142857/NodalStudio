@@ -42,7 +42,7 @@ use fingerprint::{MAX_UNTRACKED_BYTES, compute_workspace_fingerprint_sync};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::convert::Infallible;
-#[cfg(any(test, not(feature = "mac-app-store")))]
+#[cfg(not(feature = "mac-app-store"))]
 use std::path::Path;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::sync::{Arc, Mutex};
