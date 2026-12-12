@@ -36,6 +36,9 @@ pub struct LocalAgentSession {
     pub role_id: Option<String>,
     pub task_id: Option<String>,
     pub compare_run_id: Option<String>,
+    /// An opened pipeline review stays restricted even after its run history is pruned.
+    #[serde(default)]
+    pub pipeline_read_only: bool,
     pub updated_at: i64,
     pub state: LocalAgentSessionState,
 }
@@ -102,6 +105,25 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
         sqlx::query("ALTER TABLE local_agent_sessions ADD COLUMN state INTEGER NOT NULL DEFAULT 0")
             .execute(&mut *tx)
             .await?;
+    }
+    let has_pipeline_mode: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_agent_sessions') WHERE name='pipeline_read_only')",
+    ).fetch_one(&mut *tx).await?;
+    if !has_pipeline_mode {
+        sqlx::query("ALTER TABLE local_agent_sessions ADD COLUMN pipeline_read_only INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *tx).await?;
+        // Older releases opened native conversations without linking the originating run.
+        sqlx::query(
+            "UPDATE local_agent_sessions AS s SET pipeline_read_only=1
+             WHERE s.provider_session_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM local_pipeline_runs r JOIN local_pipeline_plans p USING(plan_id,plan_version)
+                WHERE r.writes=0 AND r.engine=s.engine AND p.task_id=s.task_id
+                  AND p.worktree_identity=s.worktree_id
+                  AND json_valid(r.start_json) AND json_valid(r.result_json)
+                  AND json_extract(r.start_json, '$.profile')=s.profile
+                  AND json_extract(r.result_json, '$.providerSessionId')=s.provider_session_id
+             )"
+        ).execute(&mut *tx).await?;
     }
     let has_native_archive: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_agent_sessions') WHERE name='native_archived')")
         .fetch_one(&mut *tx).await?;
@@ -410,9 +432,14 @@ impl LocalSnapshotStore {
         task: &str,
         role: &str,
         worktree: &str,
+        exclude_handoffs: bool,
     ) -> Result<Vec<LocalAgentSession>, SnapshotStoreError> {
-        Ok(sqlx::query_as("SELECT * FROM local_agent_sessions WHERE repository_id=? AND task_id=? AND role_id=? AND worktree_path=? AND state=0 AND source!='history' ORDER BY updated_at DESC")
-            .bind(repository).bind(task).bind(role).bind(worktree).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT s.* FROM local_agent_sessions s
+            WHERE s.repository_id=? AND s.task_id=? AND s.role_id=? AND s.worktree_path=? AND s.state=0 AND s.source!='history'
+              AND (NOT ? OR (s.pipeline_read_only=0 AND NOT EXISTS (SELECT 1 FROM local_agent_handoffs h
+                WHERE h.target_session_id=s.local_session_id AND h.repository_id=s.repository_id)))
+            ORDER BY s.updated_at DESC")
+            .bind(repository).bind(task).bind(role).bind(worktree).bind(exclude_handoffs).fetch_all(&self.pool).await?)
     }
 
     /// Applies a page of session observations and run bindings atomically.
@@ -742,6 +769,7 @@ fn merge_session_metadata(
     row.role_id = row.role_id.or(prior.role_id);
     row.task_id = row.task_id.or(prior.task_id);
     row.state = row.state.max(prior.state);
+    row.pipeline_read_only |= prior.pipeline_read_only;
     row.compare_run_id = row.compare_run_id.or(prior.compare_run_id);
     if row.source == "legacy"
         || row.updated_at < prior.updated_at
@@ -762,6 +790,29 @@ fn merge_session_metadata(
     }
     row.updated_at = row.updated_at.max(prior.updated_at);
     row
+}
+
+async fn replace_observed_session(
+    tx: &mut Transaction<'_, Sqlite>,
+    discarded: &LocalAgentSession,
+    retained: &LocalAgentSession,
+) -> Result<(), SnapshotStoreError> {
+    let from = &discarded.local_session_id;
+    let to = &retained.local_session_id;
+    sqlx::query("UPDATE local_agent_session_links SET local_session_id=? WHERE local_session_id=?")
+        .bind(to)
+        .bind(from)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE local_agent_handoffs SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
+        .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
+    sqlx::query("UPDATE local_project_memory SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
+        .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM local_agent_sessions WHERE local_session_id=?")
+        .bind(from)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn save_session(
@@ -807,44 +858,60 @@ async fn save_session(
         }
     }
     // A native reader may find a new thread while the originating run is still waiting for its ID.
-    if let (Some(native), Some(provisional)) = (&native, &provisional)
-        && native.local_session_id != provisional.local_session_id
+    if let (Some(observed), Some(provisional)) = (&native, &provisional)
+        && observed.local_session_id != provisional.local_session_id
     {
         if provisional.provider_session_id.is_some()
-            || native.worktree_path != provisional.worktree_path
+            || observed.worktree_path != provisional.worktree_path
         {
             return Err(conflict());
         }
-        sqlx::query(
-            "UPDATE local_agent_session_links SET local_session_id=? WHERE local_session_id=?",
+        let handoff_targets: Vec<String> = sqlx::query_scalar(
+            "SELECT target_session_id FROM local_agent_handoffs
+             WHERE repository_id=? AND target_session_id IN (?, ?)",
         )
-        .bind(&native.local_session_id)
+        .bind(&row.repository_id)
+        .bind(&observed.local_session_id)
         .bind(&provisional.local_session_id)
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
-        sqlx::query("DELETE FROM local_agent_sessions WHERE local_session_id=?")
-            .bind(&provisional.local_session_id)
-            .execute(&mut **tx)
-            .await?;
-        row.role_id = row.role_id.or_else(|| provisional.role_id.clone());
-        row.task_id = row.task_id.or_else(|| provisional.task_id.clone());
-        row.state = row.state.max(provisional.state);
-        row.compare_run_id = row
-            .compare_run_id
-            .or_else(|| provisional.compare_run_id.clone());
+        row.pipeline_read_only |= observed.pipeline_read_only || provisional.pipeline_read_only;
+        if handoff_targets.contains(&observed.local_session_id) {
+            return Err(conflict());
+        }
+        if handoff_targets.contains(&provisional.local_session_id) {
+            if observed.role_id.is_some()
+                || observed.task_id.is_some()
+                || observed.compare_run_id.is_some()
+                || !matches!(observed.source.as_str(), "codex" | "native")
+            {
+                return Err(conflict());
+            }
+            row.state = row.state.max(observed.state);
+            replace_observed_session(tx, observed, provisional).await?;
+            native = None;
+        } else {
+            replace_observed_session(tx, provisional, observed).await?;
+            row.role_id = row.role_id.or_else(|| provisional.role_id.clone());
+            row.task_id = row.task_id.or_else(|| provisional.task_id.clone());
+            row.state = row.state.max(provisional.state);
+            row.compare_run_id = row
+                .compare_run_id
+                .or_else(|| provisional.compare_run_id.clone());
+        }
     }
     if let Some(prior) = native.or(provisional) {
         row = merge_session_metadata(row, prior);
     } else if row.local_session_id.is_empty() {
         row.local_session_id = Uuid::new_v4().to_string();
     }
-    sqlx::query("INSERT INTO local_agent_sessions (local_session_id,repository_id,engine,profile,provider_session_id,source,title,cwd,worktree_path,worktree_id,branch,role_id,task_id,compare_run_id,updated_at,state)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(local_session_id) DO UPDATE SET provider_session_id=excluded.provider_session_id,worktree_id=excluded.worktree_id,
+    sqlx::query("INSERT INTO local_agent_sessions (local_session_id,repository_id,engine,profile,provider_session_id,source,title,cwd,worktree_path,worktree_id,branch,role_id,task_id,compare_run_id,updated_at,state,pipeline_read_only)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(local_session_id) DO UPDATE SET provider_session_id=excluded.provider_session_id,worktree_id=excluded.worktree_id,
         source=excluded.source,title=excluded.title,cwd=excluded.cwd,worktree_path=excluded.worktree_path,branch=excluded.branch,
-        role_id=excluded.role_id,task_id=excluded.task_id,compare_run_id=excluded.compare_run_id,updated_at=excluded.updated_at,state=excluded.state")
+        role_id=excluded.role_id,task_id=excluded.task_id,compare_run_id=excluded.compare_run_id,updated_at=excluded.updated_at,state=excluded.state,pipeline_read_only=excluded.pipeline_read_only")
         .bind(&row.local_session_id).bind(&row.repository_id).bind(&row.engine).bind(&row.profile)
         .bind(&row.provider_session_id).bind(&row.source).bind(&row.title).bind(&row.cwd).bind(&row.worktree_path)
-        .bind(&row.worktree_id).bind(&row.branch).bind(&row.role_id).bind(&row.task_id).bind(&row.compare_run_id).bind(row.updated_at).bind(row.state)
+        .bind(&row.worktree_id).bind(&row.branch).bind(&row.role_id).bind(&row.task_id).bind(&row.compare_run_id).bind(row.updated_at).bind(row.state).bind(row.pipeline_read_only)
         .execute(&mut **tx).await?;
     if let Some(run_id) = update.run_id {
         link_run(tx, &row, &run_id, update.run_scope_key.as_deref()).await?;
@@ -872,6 +939,7 @@ mod tests {
             role_id: None,
             task_id: None,
             compare_run_id: None,
+            pipeline_read_only: false,
             updated_at: 1,
             state: LocalAgentSessionState::Active,
         }
@@ -884,6 +952,67 @@ mod tests {
             run_scope_key: Some("original-code-scope".into()),
             verified_native_age: false,
         }
+    }
+
+    #[tokio::test]
+    async fn upgrade_recovers_read_only_mode_from_the_matching_native_run() {
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let mut session = row(Some("review-thread"), "nodal");
+        session.task_id = Some("task".into());
+        session.role_id = Some("reviewer".into());
+        let saved = db
+            .save_local_agent_sessions(vec![update(session, None)])
+            .await
+            .unwrap()
+            .remove(0);
+        sqlx::raw_sql(r#"
+            ALTER TABLE local_agent_sessions DROP COLUMN pipeline_read_only;
+            INSERT INTO local_pipeline_plans VALUES ('p',1,'repo','task','/repo','tree-id','{}',0,1);
+            INSERT INTO local_pipeline_runs
+              (id,plan_id,plan_version,step_id,attempt,engine,writes,dependencies_json,state,start_json,result_json,updated_at_ms)
+              VALUES ('r','p',1,'review',1,'codex',0,'[]','completed','{"profile":"profile"}','{"providerSessionId":"review-thread"}',1);
+        "#).execute(&db.pool).await.unwrap();
+        ensure_tables(&db.pool).await.unwrap();
+        assert!(
+            db.local_agent_session("repo", &saved.local_session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pipeline_read_only
+        );
+        assert!(
+            db.task_local_agent_sessions("repo", "task", "reviewer", "/repo", true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn pipeline_review_restriction_survives_rediscovery_without_a_frontend_run() {
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let mut review = row(Some("review-thread"), "nodal");
+        review.pipeline_read_only = true;
+        let saved = db
+            .save_local_agent_sessions(vec![update(review, Some("review"))])
+            .await
+            .unwrap()
+            .remove(0);
+        let fresh = row(Some("review-thread"), "codex");
+        let rediscovered = db
+            .save_local_agent_sessions(vec![update(fresh, None)])
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(rediscovered.local_session_id, saved.local_session_id);
+        assert!(rediscovered.pipeline_read_only);
+        assert!(
+            db.local_agent_session("repo", &saved.local_session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pipeline_read_only
+        );
     }
 
     #[tokio::test]

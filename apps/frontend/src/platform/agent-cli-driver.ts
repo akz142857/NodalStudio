@@ -11,7 +11,7 @@ import { invoke } from "./desktop-invoke";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
 
 export type OrchestratorMode = "auto" | "orchestrate" | "direct";
-export type AutonomyLevel = "L1" | "L2" | "L3";
+export type AutonomyLevel = "L1" | "L2" | "L3" | "L4";
 export type StepExecutionMode = "read_only" | "write" | "verify";
 
 export interface OrchestratorRosterMember {
@@ -35,6 +35,9 @@ export interface OrchestratorTurnConfig {
   taskId?: string | null;
   leadRunId?: string;
   repoKey: string;
+  backgroundProjectPath?: string;
+  backgroundTaskRevision?: number;
+  backgroundPolicyRevision?: number;
   leadSessionId: string;
   leadRoleId: string;
   leadLabel: string;
@@ -46,6 +49,7 @@ export interface OrchestratorTurnConfig {
 }
 
 export interface WorkspaceFingerprint {
+  issue?: "file_count" | "byte_limit" | "unreadable" | "git";
   headCommit: string | null;
   fingerprint: string;
   dirtyFiles: string[];
@@ -174,6 +178,8 @@ export interface AgentOrchestratorEvent {
   title?: string | null;
   goal?: string | null;
   status?: string | null;
+  background?: boolean;
+  testExitCode?: number;
   crossEngine?: boolean | null;
   contractViolation?: boolean | null;
   violationReason?: string | null;
@@ -200,6 +206,8 @@ export interface AgentCliTurnEvent {
 }
 
 export interface RunAgentCliTurnInput {
+  handoffId?: string;
+  projectMemoryRepoKey?: string;
   localSessionId?: string;
   codexAppServerRunId?: string;
   nativeSession?: NativeSessionExecution;
@@ -233,6 +241,7 @@ export interface NativeSessionExecution {
 }
 
 export interface AgentCliTurnResult {
+  nativePromptDigest?: string;
   requestId: string;
   providerSessionId: string | null;
   content: string;

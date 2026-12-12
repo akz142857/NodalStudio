@@ -2576,6 +2576,8 @@ pub fn run() {
                 write_gates: Arc::new(Mutex::new(HashMap::new())),
                 global_read_only: write_guard::GlobalReadOnlyState::new(true),
             });
+            #[cfg(not(feature = "mac-app-store"))]
+            commands::agent_orchestrator_mcp::pipeline::start_scheduler(app.handle().clone());
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());
             connection_sync::folder::start(app.handle().clone());
@@ -2722,6 +2724,7 @@ pub fn run() {
                 github::commands::github_list_tasks,
                 github::commands::github_get_task_detail,
                 github::commands::github_get_task_status,
+                github::commands::github_get_packaging_status,
                 github::commands::github_assign_issue,
                 github::commands::github_create_draft_pr,
                 github::commands::github_post_pr_summary_comment,
@@ -2768,6 +2771,12 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::respond_agent_orchestrator_decision,
                 commands::agent_orchestrator_mcp::get_agent_orchestrator_artifact,
                 commands::local_agent_sessions::save_local_agent_sessions,
+                commands::agent_handoffs::prepare_agent_handoff,
+                commands::agent_handoffs::read_agent_handoff,
+                commands::agent_handoffs::bind_agent_handoff,
+                commands::project_memory::list_agent_project_memory,
+                commands::project_memory::save_agent_project_memory,
+                commands::project_memory::revoke_agent_project_memory,
                 commands::local_agent_sessions::set_local_agent_session_state,
                 commands::local_agent_sessions::get_legacy_session_engines,
                 commands::local_agent_sessions::validate_local_session_execution,
@@ -2790,6 +2799,16 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::count_interrupted_agent_plans,
                 commands::agent_orchestrator_mcp::prepare_resume_agent_orchestrator_plan,
                 commands::agent_orchestrator_mcp::compute_workspace_diff_fingerprint,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::get_agent_pipeline,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::delivery::get_agent_pipeline_handoff,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::update_agent_pipeline,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::inspect_agent_pipeline_recovery,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::continuity::open_agent_pipeline_conversation,
                 code_view::managed_worktree::list_managed_worktree_hygiene,
                 code_view::managed_worktree::preserve_managed_worktree_head,
                 code_view::managed_worktree::cleanup_managed_worktree,

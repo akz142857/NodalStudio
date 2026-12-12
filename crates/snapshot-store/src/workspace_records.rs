@@ -123,6 +123,29 @@ fn row_to_record(row: WorkspaceRecordRow) -> WorkspaceRecord {
 }
 
 impl LocalSnapshotStore {
+    /// Loads the personal task used by the local runner and handoff commands.
+    /// Same-key team records must never supply a local execution binding.
+    ///
+    /// # Errors
+    /// Returns a database error if the record cannot be read.
+    pub async fn agent_task_payload(
+        &self,
+        repo_key: &str,
+        task_id: &str,
+        include_resolved: bool,
+    ) -> Result<Option<String>, SnapshotStoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT payload_json FROM workspace_records
+             WHERE entity_type='agent_task' AND scope_key=? AND record_key=?
+               AND workspace_id='personal' AND deleted_at IS NULL AND (? OR status='open')",
+        )
+        .bind(repo_key)
+        .bind(task_id)
+        .bind(include_resolved)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Lists records in `workspace_records`, optionally filtered by `entity_type` and `scope_key`.
     ///
     /// # Errors
@@ -493,6 +516,95 @@ impl LocalSnapshotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_task_binding_is_personal_and_respects_deletion_and_status() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO workspace_records
+            (id,entity_type,scope_key,record_key,workspace_id,payload_json,status,created_at,updated_at,deleted_at) VALUES
+            ('a','agent_task','repo','task','team','team','open','1','1',NULL),
+            ('b','agent_task','repo','task','personal','personal','resolved','2','2',NULL),
+            ('c','agent_task','other','task','personal','other','open','1','1',NULL),
+            ('d','agent_task','repo','deleted','personal','gone','open','1','1','3')")
+            .execute(&store.pool).await.unwrap();
+        assert!(
+            store
+                .agent_task_payload("repo", "task", false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .agent_task_payload("repo", "task", true)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("personal")
+        );
+        assert!(
+            store
+                .agent_task_payload("repo", "deleted", true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .agent_task_payload("other", "task", false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("other")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "local task binding benchmark"]
+    async fn benchmark_agent_task_binding() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        for count in [50, 1000] {
+            sqlx::query("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?)
+                INSERT INTO workspace_records (id,entity_type,scope_key,record_key,payload_json,created_at,updated_at)
+                SELECT x,'agent_task','repo','task'||x,json_object('goal',hex(zeroblob(512)),'id',x),'1','1' FROM n")
+                .bind(count).execute(&store.pool).await.unwrap();
+            let id = format!("task{count}");
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..52 {
+                let mut data = [None, None];
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = std::time::Instant::now();
+                    data[mode] = if mode == 0 {
+                        store
+                            .list_workspace_records(Some("agent_task"), Some("repo"), false)
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .find(|row| row.record_key == id && row.status == "open")
+                            .map(|row| row.payload_json)
+                    } else {
+                        store.agent_task_payload("repo", &id, false).await.unwrap()
+                    };
+                    if round >= 2 {
+                        times[mode].push(start.elapsed().as_micros());
+                    }
+                }
+                assert!(data[0].is_some());
+                assert_eq!(data[0], data[1]);
+            }
+            for samples in &mut times {
+                samples.sort_unstable();
+            }
+            eprintln!(
+                "tasks={count} old p50/p95={} / {} us, new={} / {} us",
+                times[0][24], times[0][47], times[1][24], times[1][47]
+            );
+            sqlx::query("DELETE FROM workspace_records")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn personal_alias_edges_coexist_rebind_and_remain_separate_from_team_records() {

@@ -4,6 +4,26 @@ import type { QueryExecutionResult } from "../../platform";
 import { QueryResultGrid } from "./QueryResultGrid";
 
 describe("QueryResultGrid", () => {
+  it("defers JSON detection until the row is visible and leaves nested button keys alone", () => {
+    const read = vi.fn(() => '{"page":2}');
+    const rows: QueryExecutionResult["rows"] = Array.from({ length: 200 }, () => [{ kind: "null" }]);
+    rows.push([{ kind: "text", get value() { return read(); }, truncated: false }]);
+    render(<QueryResultGrid result={{
+      queryId: "paged", columns: [{ name: "payload", databaseType: "text" }], rows,
+      rowCount: rows.length, durationMs: 1, truncated: false, notices: [],
+    }} />);
+    expect(read).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const row = screen.getByText('{"page":2}').closest("tr")!;
+    const inspect = row.querySelector("button")!;
+    expect(inspect).toBeVisible();
+    expect(fireEvent.keyDown(inspect, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(row, { key: " ", keyCode: 229 })).toBe(true);
+    expect(row).toHaveAttribute("aria-selected", "false");
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(row).toHaveAttribute("aria-selected", "true");
+  });
+
   it("keeps null, JSON, binary, and truncated text semantically distinct", () => {
     const result: QueryExecutionResult = {
       queryId: "query",

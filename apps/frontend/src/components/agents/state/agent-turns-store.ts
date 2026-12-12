@@ -16,6 +16,9 @@ export interface LiveTurnStream {
   queueKey?: string;
   composerDraftKey?: string;
   roleId?: string;
+  pipelineTaskId?: string;
+  pipelinePlanningTaskId?: string;
+  pipelineSnapshotSeed?: boolean;
   sessionToolKey: string;
   tool: AgentNativeTool;
   prompt: string;
@@ -39,6 +42,7 @@ export function finishToolActivities(activities: AgentToolActivity[] | undefined
 
 export interface AgentTurnsState {
   byRequestId: Record<string, LiveTurnStream>;
+  recentTaskTurns: Record<string, LiveTurnStream>;
   startTurn: (initial: LiveTurnStream) => void;
   applyCliEvent: (ev: AgentCliTurnEvent) => boolean;
   applyCodexEvent: (ev: CodexAppServerTurnEvent) => void;
@@ -65,13 +69,16 @@ function appendBoundedThinking(prevText: string, chunk: string): string {
 export function createAgentTurnsStore(): AgentTurnsStore {
   return createStore<AgentTurnsState>()((set, get) => ({
     byRequestId: {},
+    recentTaskTurns: {},
     startTurn: (initial) => {
-      set((state) => ({
-        byRequestId: {
-          ...state.byRequestId,
-          [initial.requestId]: initial,
-        },
-      }));
+      set((state) => {
+        const existing = state.byRequestId[initial.requestId];
+        const turn = existing?.pipelineSnapshotSeed && existing.repoKey === initial.repoKey
+          ? { ...initial, text: existing.text, thinkingText: existing.thinkingText, toolsUsed: existing.toolsUsed,
+            activities: existing.activities, lastEventAtMs: existing.lastEventAtMs, lastSignal: existing.lastSignal }
+          : initial;
+        return { byRequestId: { ...state.byRequestId, [initial.requestId]: turn } };
+      });
     },
     applyCliEvent: (ev) => {
       const current = get().byRequestId[ev.requestId];
@@ -144,12 +151,18 @@ export function createAgentTurnsStore(): AgentTurnsStore {
         if (!(requestId in state.byRequestId)) return state;
         const next = { ...state.byRequestId };
         delete next[requestId];
+        if (current.pipelineTaskId || current.pipelinePlanningTaskId) {
+          const snapshot = { ...current, thinkingText: "", outputImages: undefined, text: current.text.slice(-48_000) };
+          const entries: [string, LiveTurnStream][] = [...Object.entries(state.recentTaskTurns), [current.runId, snapshot]];
+          const recentTaskTurns = Object.fromEntries(entries.slice(-16));
+          return { byRequestId: next, recentTaskTurns };
+        }
         return { byRequestId: next };
       });
       return current;
     },
     clearAll: () => {
-      set({ byRequestId: {} });
+      set({ byRequestId: {}, recentTaskTurns: {} });
     },
   }));
 }

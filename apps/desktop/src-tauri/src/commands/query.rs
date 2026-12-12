@@ -338,7 +338,8 @@ async fn run_write_sql(
         }
     };
     crate::write_guard::ensure_database_scoped_profile(&profile)?;
-    let effective = crate::write_guard::resolve_effective_safety(&state.store, &profile).await?;
+    let effective =
+        crate::write_guard::ensure_effective_profile_writable(&state.store, &profile).await?;
     let is_production = effective.environment == Some(ConnectionEnvironment::Production);
     let report =
         query_engine::sql_risk::classify_sql(dialect, &profile.database, is_production, &input.sql)

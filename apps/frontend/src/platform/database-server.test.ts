@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { propagateServerSafetyToChildren } from "./database-server";
+import { effectiveConnectionSafety, propagateServerSafetyToChildren } from "./database-server";
 import type { DataSourceProfile } from "./types";
 
 const baseServer: DataSourceProfile = {
@@ -35,6 +35,22 @@ const unrelatedProfile: DataSourceProfile = {
   readOnlyLock: false,
   updatedAt: "2026-12-01T02:00:00Z",
 };
+
+it("shows the strictest linked policy for every combination and locks orphan connections", () => {
+  const levels = [undefined, "development", "staging", "production"] as const;
+  levels.forEach((environment, i) => levels.forEach((inherited, j) => {
+    for (let mask = 0; mask < 4; mask++) {
+      const child = { ...childProfile, environment, readOnlyLock: Boolean(mask & 1) };
+      const server = { ...baseServer, environment: inherited, readOnlyLock: Boolean(mask & 2) };
+      expect(effectiveConnectionSafety(child, server)).toEqual({
+        environment: levels[Math.max(i, j)], readOnlyLock: mask !== 0,
+      });
+    }
+  }));
+  expect(effectiveConnectionSafety(childProfile).readOnlyLock).toBe(true);
+  expect(effectiveConnectionSafety(childProfile, unrelatedProfile).readOnlyLock).toBe(true);
+  expect(effectiveConnectionSafety(unrelatedProfile).readOnlyLock).toBe(false);
+});
 
 describe("propagateServerSafetyToChildren", () => {
   it("propagates environment, readOnlyLock, and updatedAt to linked children when safety fields change", () => {

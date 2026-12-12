@@ -403,6 +403,11 @@ export function AgentCapabilityPicker({
         </div>
       )}
 
+      {catalog.source === "local_cache" && <p className="agents-task-meta">
+        {t(resolved.model && !catalog.models.some(model => model.id === resolved.model)
+          ? "agentPipeline.cacheMissing" : "agentPipeline.cacheSource")}
+      </p>}
+
       {/* Conditional Lightweight Filter (only for large dynamic catalogs like OpenCode) */}
       {showFilterInput && (
         <div className="agent-cap-filter-row">

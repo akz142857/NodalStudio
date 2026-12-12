@@ -32,10 +32,18 @@ export function schemaEvidenceStatus(
   if (!comparison) return "pending";
   if (comparison.selectionChanged || !checkout || !comparison.diffFingerprint || checkout.fingerprint === "unavailable"
     || checkout.fingerprint !== comparison.diffFingerprint || checkout.headCommit !== comparison.headCommit
-    || before?.sourceId !== comparison.sourceId || before.id !== comparison.beforeId
-    || before.fingerprint !== comparison.beforeFingerprint || after?.sourceId !== comparison.sourceId
-    || after.id !== comparison.afterId || after.fingerprint !== comparison.afterFingerprint) return "review";
+    || !matchesSchemaEvidence(comparison, before, after)) return "review";
   return "attached";
+}
+
+export function matchesSchemaEvidence(
+  comparison: TaskSchemaComparison,
+  before: SnapshotIdentity | undefined,
+  after: SnapshotIdentity | undefined,
+): boolean {
+  return before?.sourceId === comparison.sourceId && before.id === comparison.beforeId
+    && before.fingerprint === comparison.beforeFingerprint && after?.sourceId === comparison.sourceId
+    && after.id === comparison.afterId && after.fingerprint === comparison.afterFingerprint;
 }
 
 export function taskGoalPrompt(task: Pick<AgentTaskRecord, "title" | "goal" | "acceptanceCriteria">): string {

@@ -4,10 +4,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import { invoke } from "../../platform/desktop-invoke";
 import {
-  computeWorkspaceDiffFingerprint, listenAgentOrchestratorEvents, listenCodexAppServerTurnEvents,
+  computeWorkspaceDiffFingerprint, listenAgentCliTurnEvents, listenAgentOrchestratorEvents, listenCodexAppServerTurnEvents,
   respondAgentOrchestratorDecision, respondCodexNativeApproval, runAgentCliTurn,
-  type AgentCliTurnResult, type AgentOrchestratorEvent, type CodexAppServerTurnEvent, type OrchestratorPlan,
+  type AgentCliTurnEvent, type AgentCliTurnResult, type AgentOrchestratorEvent, type CodexAppServerTurnEvent, type OrchestratorPlan,
 } from "../../platform/agent-cli-driver";
+import type { ProjectPipeline } from "../../platform/agent-pipeline";
 import type { CodeReviewChange, CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform } from "../../platform/terminal";
 import type { LocalAgentSession, LocalAgentSessionInput, LocalSessionState } from "../../platform/local-agent-sessions";
@@ -26,6 +27,7 @@ vi.mock("../../platform/agent-cli-driver", async (original) => ({
   runAgentCliTurn: vi.fn(),
   cancelAgentCliTurn: vi.fn().mockResolvedValue(true),
   computeWorkspaceDiffFingerprint: vi.fn().mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }),
+  listenAgentCliTurnEvents: vi.fn(),
   listenAgentOrchestratorEvents: vi.fn(),
   listenCodexAppServerTurnEvents: vi.fn(),
   respondAgentOrchestratorDecision: vi.fn(),
@@ -107,12 +109,22 @@ let bookmarks: Map<string, string>;
 let createdSessions: number;
 let sessionStates: Map<string, LocalSessionState>;
 let beforeSessionSave: (() => Promise<void>) | undefined;
+let pipelineFixture: ProjectPipeline | null;
 
 function transport() {
   vi.mocked(invoke).mockImplementation(async (command, rawArgs) => {
     await Promise.resolve(); // The transport always replies on a later microtask.
     const args = rawArgs as Record<string, unknown> | undefined;
     switch (command) {
+      case "get_agent_pipeline": return pipelineFixture ?? {
+        plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
+      };
+      case "update_agent_pipeline": return true;
+      case "get_agent_pipeline_handoff": return null;
+      case "read_agent_handoff": return null;
+      case "list_agent_project_memory": return [];
+      case "code_review_create_managed_worktree":
+        return { path: tree, name: "task-fixture", branch: "nodal/task-fixture", head: "b-base", reused: false };
       case "discover_codex_sessions": {
         if (discoveryError) throw new Error(discoveryError);
         const sessions = args?.archived ? nativeArchived : discoverable;
@@ -204,16 +216,23 @@ function changeScope() {
 }
 
 describe("project-native Codex conversations", () => {
+  let emitCli: ((event: AgentCliTurnEvent) => void) | undefined;
   let emitOrchestrator: ((event: AgentOrchestratorEvent) => void) | undefined;
   let emitCodex: ((event: CodexAppServerTurnEvent) => void) | undefined;
 
   beforeEach(() => {
     resetInMemoryAgentStoreForTests();
     localStorage.clear();
+    pipelineFixture = null;
     vi.clearAllMocks();
     vi.mocked(computeWorkspaceDiffFingerprint).mockReset();
     vi.mocked(computeWorkspaceDiffFingerprint).mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] });
     emitOrchestrator = undefined;
+    emitCli = undefined;
+    vi.mocked(listenAgentCliTurnEvents).mockImplementation(listener => {
+      emitCli = listener;
+      return Promise.resolve(() => { if (emitCli === listener) emitCli = undefined; });
+    });
     vi.mocked(listenAgentOrchestratorEvents).mockImplementation((listener) => {
       emitOrchestrator = listener;
       return Promise.resolve(() => { if (emitOrchestrator === listener) emitOrchestrator = undefined; });
@@ -250,6 +269,335 @@ describe("project-native Codex conversations", () => {
       turns.push(turn(2));
       return { requestId: input.requestId, providerSessionId: "native-A", content: "Answer 2", exitCode: 0, completedAt: new Date().toISOString() };
     });
+  });
+
+  it("starts in the pipeline and opens chat only after selecting a sidebar conversation control", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const code = project(tree);
+    const view = render(workspace(code, query));
+    const role = await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ });
+    expect(await screen.findByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    const canvas = () => view.container.querySelector(".agents-workspace-session-canvas");
+    expect(canvas()).not.toBeVisible();
+
+    const expand = screen.getByRole("button", { name: "Expand conversations for Taoist Brows" });
+    fireEvent.click(expand);
+    expect(canvas()).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
+    expect(canvas()).toBeVisible();
+    expect(screen.getByRole("region", { name: "Temporary conversation" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("button", { name: "Close conversation" }), { key: "Escape" });
+    expect(canvas()).not.toBeVisible();
+
+    fireEvent.click(role);
+    expect(canvas()).toBeVisible();
+    view.rerender(workspace(code, query, undefined, false, false));
+    view.rerender(workspace(code, query));
+    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    expect(canvas()).not.toBeVisible();
+  });
+
+  it("saves the verification rollout against the displayed revision without executing commands", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const policy = { revision: 7, autonomy: "L4", rollout: "observe" } as const;
+    pipelineFixture = { policy, plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
+    render(workspace(project(tree), query));
+    const settings = await screen.findByRole("button", { name: "Project settings" });
+    await waitFor(() => expect(settings).toBeEnabled());
+    fireEvent.click(settings);
+    const dialog = within(screen.getByRole("dialog", { name: "Project settings" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Verification" }));
+    fireEvent.change(dialog.getByRole("combobox"), { target: { value: "auto" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Save verification" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
+      repoKey: "repo", projectPath: main, action: { kind: "set_policy", policy: { ...policy, rollout: "auto" } },
+    }));
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("edits project settings before the first task and preserves drafts across refreshes", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(workspace(project(tree), query));
+    const settings = await screen.findByRole("button", { name: "Project settings" });
+    await waitFor(() => expect(settings).toBeEnabled());
+    fireEvent.click(settings);
+    const dialog = screen.getByRole("dialog", { name: "Project settings" });
+    const panel = within(dialog);
+    expect(panel.getByRole("spinbutton", { name: "Project total" })).toHaveValue(2);
+    fireEvent.click(panel.getByRole("button", { name: "Tests" }));
+    fireEvent.click(panel.getByRole("checkbox"));
+    const program = panel.getByPlaceholderText("pnpm");
+    fireEvent.change(program, { target: { value: "python3" } });
+    fireEvent.change(panel.getByPlaceholderText("test"), { target: { value: "-B\n-m\nunittest\n-v" } });
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    expect(program).toHaveValue("python3");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.click(panel.getByRole("button", { name: "Continue editing" }));
+    expect(program).toHaveValue("python3");
+    fireEvent.click(panel.getByRole("button", { name: "Save test command" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
+      repoKey: "repo", projectPath: main, action: { kind: "set_test_command", command: {
+        program: "python3", args: ["-B", "-m", "unittest", "-v"],
+      } },
+    }));
+    await panel.findByText("Settings saved");
+    fireEvent.click(panel.getByRole("button", { name: "Packaging" }));
+    expect(panel.getByRole("checkbox")).not.toBeChecked();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(dialog).not.toBeInTheDocument();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit save to remove a project test and blocks overwriting newer settings", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    pipelineFixture = { limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
+      plans: [], runs: [], events: [], testCommand: { program: "python3", args: ["-B"] } };
+    render(workspace(project(tree), query));
+    const settings = await screen.findByRole("button", { name: "Project settings" });
+    await waitFor(() => expect(settings).toBeEnabled());
+    fireEvent.click(settings);
+    const dialog = within(screen.getByRole("dialog", { name: "Project settings" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Tests" }));
+    fireEvent.change(dialog.getByPlaceholderText("pnpm"), { target: { value: "python" } });
+    pipelineFixture = { ...pipelineFixture, testCommand: { program: "npm", args: ["test"] } };
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    const submit = dialog.getByRole("button", { name: "Save test command" });
+    await waitFor(() => expect(submit).toBeDisabled());
+    expect(dialog.getByPlaceholderText("pnpm")).toHaveValue("python");
+    fireEvent.click(dialog.getByRole("button", { name: "Concurrency" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Discard changes" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Tests" }));
+    expect(dialog.getByPlaceholderText("pnpm")).toHaveValue("npm");
+    fireEvent.click(dialog.getByRole("checkbox"));
+    expect(invoke).not.toHaveBeenCalledWith("update_agent_pipeline", expect.anything());
+    fireEvent.click(dialog.getByRole("button", { name: "Save test command" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
+      repoKey: "repo", projectPath: main, action: { kind: "set_test_command", command: null },
+    }));
+  });
+
+  it("keeps the project policy separate from the global default and other projects", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const key = "nodalstudio.agents.leadPrefs.v1";
+    localStorage.setItem(key, JSON.stringify({ autonomy: "L2", pipelineByRepo: { other: "L1" } }));
+    const first = render(workspace(project(tree), query));
+    const select = await screen.findByRole("combobox", { name: "Project autonomy" });
+    expect(select).toHaveDisplayValue("Use global · L2");
+    fireEvent.change(select, { target: { value: "L4" } });
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ autonomy: "L2", pipelineByRepo: { repo: "L4", other: "L1" } });
+    first.unmount();
+    render(workspace(project(tree), query));
+    const restored = await screen.findByRole("combobox", { name: "Project autonomy" });
+    expect(restored).toHaveValue("L4");
+    fireEvent.change(restored, { target: { value: "" } });
+    expect(restored).toHaveDisplayValue("Use global · L2");
+    expect(JSON.parse(localStorage.getItem(key)!)).toHaveProperty("pipelineByRepo", { other: "L1" });
+  });
+
+  it("dismisses the drawer outside without consuming the workflow click or stealing its focus", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const view = render(workspace(project(tree), query));
+    await screen.findByRole("radio", { name: "Workers and activity" });
+    const chat = await screen.findByRole("button", { name: "Chat with Taoist Brows" });
+    fireEvent.click(chat);
+    const drawer = screen.getByRole("region", { name: "Temporary conversation" });
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Context" }));
+    expect(drawer).toBeVisible();
+    const workers = screen.getByRole("radio", { name: "Workers and activity" });
+    workers.focus();
+    fireEvent.click(workers);
+    expect(workers).toBeChecked();
+    expect(workers).toHaveFocus();
+    expect(drawer).not.toBeVisible();
+
+    fireEvent.click(chat);
+    fireEvent.click(view.container.querySelector(".agents-pipeline-page")!);
+    expect(drawer).not.toBeVisible();
+    fireEvent.click(chat);
+    fireEvent.click(view.container.querySelector(".agents-workspace-main > header")!);
+    expect(drawer).not.toBeVisible();
+  });
+
+  it("keeps exiting content inert and ignores a superseded exit when the agent reopens", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(workspace(project(tree), query));
+    await screen.findByRole("radio", { name: "Workers and activity" });
+    const chat = await screen.findByRole("button", { name: "Chat with Taoist Brows" });
+    fireEvent.click(chat);
+    const drawer = screen.getByRole("region", { name: "Temporary conversation" });
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    Object.defineProperty(drawer, "getAnimations", { value: () => [{ finished }] });
+    fireEvent.click(screen.getByRole("button", { name: "Close conversation" }));
+    expect(drawer).toHaveAttribute("inert");
+    expect(drawer).not.toHaveAttribute("hidden");
+    expect(chat).toHaveFocus();
+    fireEvent.click(chat);
+    await act(async () => { finish(); await finished; });
+    expect(drawer).toBeVisible();
+    expect(drawer).not.toHaveAttribute("inert");
+    fireEvent.keyDown(drawer, { key: "Escape" });
+    await waitFor(() => expect(drawer).not.toBeVisible());
+  });
+
+  it("keeps read-only PR tasks out of writable project planning", async () => {
+    await saveAgentTask({
+      id: "review-only", repoKey: "repo", title: "Audit PR", goal: "Review changes",
+      acceptanceCriteria: "", stage: "review", interactionMode: "review", revision: 1,
+      deviceWorktreePath: tree, baseCommit: null, targetCommit: "b-base", isWorktreeSnapshot: false,
+      diffFingerprint: null, contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
+    });
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Audit PR/ }));
+    expect(await screen.findByRole("heading", { name: "Audit PR" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Ask Lead to plan" })).not.toBeInTheDocument();
+  });
+
+  it("plans a task and accepts approval on the pipeline while keeping chat closed", async () => {
+    discoverable = [];
+    const task = {
+      id: "pipeline-fixture", repoKey: "repo", title: "Export selected rows", goal: "Export selected rows to CSV",
+      acceptanceCriteria: "Include the headers", stage: "plan" as const, revision: 1, deviceWorktreePath: null,
+      baseCommit: "b-base", targetCommit: null, isWorktreeSnapshot: false, diffFingerprint: null,
+      contextPaths: [], createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z",
+    };
+    await saveAgentTask(task);
+    let finish: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId }) => new Promise(resolve => {
+      finish = () => resolve({ requestId, providerSessionId: null, content: "Queued", exitCode: 0, completedAt: new Date().toISOString() });
+    }));
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const view = render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: /Export selected rows.*Ready to plan/ }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Project autonomy" }), { target: { value: "L2" } });
+    const taskPage = view.container.querySelector(".agents-pipeline-page");
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
+    expect(taskPage).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Close conversation" }));
+    expect(screen.getByRole("heading", { name: task.title })).toBeVisible();
+    expect(view.container.querySelector(".agents-pipeline-page")).toBe(taskPage);
+    fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const planningCall = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(planningCall.projectMemoryRepoKey).toBe("repo");
+    expect(planningCall.orchestration?.autonomyLevel).toBe("L2");
+    expect(planningCall.nativeSession?.localSessionId).toMatch(/.+/);
+    expect(invoke).toHaveBeenCalledWith("code_review_create_managed_worktree", expect.objectContaining({
+      projectId: "code", authorizeCreatedCheckout: true,
+    }));
+    const config = vi.mocked(runAgentCliTurn).mock.calls[0][0].orchestration;
+    if (!config?.leadRunId || !emitOrchestrator) throw new Error("Expected an active planning turn");
+    expect(config.roster).toEqual(expect.arrayContaining([
+      expect.objectContaining({ nativeTool: "codex", presetKey: "developer", canEditWorkspace: true }),
+      expect.objectContaining({ nativeTool: "codex", presetKey: "reviewer", defaultReadOnly: true, canEditWorkspace: false }),
+    ]));
+    expect(view.container.querySelector(".agents-workspace-session-canvas")).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: "Lead is preparing the plan" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
+    const liveDrawer = screen.getByRole("region", { name: "Task conversation" });
+    expect(within(liveDrawer).getByRole("heading", { name: task.title })).toBeVisible();
+    expect(taskPage).toBeVisible();
+    const planningRequest = vi.mocked(runAgentCliTurn).mock.calls[0][0].requestId;
+    act(() => emitCli?.({ requestId: planningRequest, kind: "delta", text: "Planning the export checks." }));
+    expect(await within(liveDrawer).findByText("Planning the export checks.")).toBeVisible();
+    fireEvent.click(within(liveDrawer).getByRole("button", { name: "Close conversation" }));
+    const event = { contextId: "pipeline-context", repoKey: config.repoKey, leadSessionId: config.leadSessionId, leadRunId: config.leadRunId };
+    const plan: OrchestratorPlan = {
+      id: "pipeline-plan", repoKey: config.repoKey, taskId: task.id, leadRunId: config.leadRunId, version: 1,
+      title: "Plan CSV export", userRequest: task.goal, acceptanceCriteria: [task.acceptanceCriteria],
+      constraints: [], autonomyLevel: "L2", approved: false, status: "awaiting_approval", steps: [],
+      createdAt: task.createdAt, updatedAt: task.updatedAt,
+    };
+    act(() => {
+      emitOrchestrator?.({ ...event, kind: "human_question", decisionId: "pipeline-question", question: "Which rows should be exported?", options: ["Selected rows"] });
+      emitOrchestrator?.({ ...event, kind: "plan_updated", plan, decisionId: "pipeline-approval" });
+    });
+    const decisions = screen.getByRole("region", { name: "Decision Needed" });
+    fireEvent.click(within(decisions).getByRole("button", { name: "Selected rows" }));
+    fireEvent.click(within(decisions).getByRole("button", { name: "View Full Plan" }));
+    const details = await screen.findByRole("dialog", { name: plan.title });
+    fireEvent.keyDown(details, { key: "Escape" });
+    fireEvent.click(within(decisions).getByRole("button", { name: "Approve & Run" }));
+    expect(respondAgentOrchestratorDecision).toHaveBeenCalledWith({ decisionId: "pipeline-question", approved: true, answer: "Selected rows" });
+    expect(respondAgentOrchestratorDecision).toHaveBeenCalledWith({ decisionId: "pipeline-approval", approved: true, answer: null });
+    expect(view.container.querySelector(".agents-workspace-session-canvas")).not.toBeVisible();
+    await act(() => { finish?.(); return Promise.resolve(); });
+  });
+
+  it("opens an active worker run across worktrees and shows only its own streaming output", async () => {
+    const builder = createSpecialistAgent({ id: "live-builder", repoKey: "repo", label: "Live builder", nativeTool: "codex" });
+    await saveAgentRole(builder);
+    const task = {
+      id: "active-build", repoKey: "repo", title: "Fix totals", goal: "Sum cart prices",
+      acceptanceCriteria: "Return zero for an empty cart.", stage: "develop" as const, revision: 1,
+      deviceWorktreePath: tree, baseCommit: null, targetCommit: null, isWorktreeSnapshot: false, diffFingerprint: null,
+      contextPaths: [], createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z",
+    };
+    await saveAgentTask(task);
+    const plan: OrchestratorPlan = {
+      id: "active-plan", repoKey: "repo", taskId: task.id, version: 1, title: task.title, userRequest: task.goal,
+      acceptanceCriteria: [task.acceptanceCriteria], constraints: [], autonomyLevel: "L2", approved: true, status: "in_progress",
+      steps: [{
+        id: "implementation", title: "Implement the sum", goal: "Edit cart.py", assigneeRoleId: builder.id,
+        assigneeLabel: builder.label, assigneeTool: "codex", dependsOn: [], mode: "write", state: "running",
+        attempt: 1, stale: false, contractViolation: false, crossEngine: false,
+      }],
+      createdAt: task.createdAt, updatedAt: task.updatedAt,
+    };
+    pipelineFixture = {
+      plans: [{ planId: plan.id, planVersion: 1, repoKey: "repo", taskId: task.id, worktreePath: tree, paused: false }],
+      runs: [{ id: "worker-run", planId: plan.id, planVersion: 1, stepId: "implementation", engine: "codex", writes: true,
+        attempt: 1, state: "running", decisionId: null, cancelRequested: false, startedAtMs: 12, updatedAtMs: 13,
+        recoveredAtMs: null, resultJson: null }],
+      limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 }, events: [],
+    };
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
+    await screen.findByRole("heading", { name: "Task pipeline" });
+    act(() => emitOrchestrator?.({ kind: "plan_updated", repoKey: "repo", contextId: "queue", leadSessionId: "lead", plan }));
+    await screen.findByText("Implementing · Fix totals");
+    fireEvent.click(await screen.findByRole("button", { name: "Chat with Live builder" }));
+    const drawer = screen.getByRole("region", { name: "Task conversation" });
+    expect(within(drawer).getByText("Implement the sum")).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Worktree scope" })).toHaveValue("current");
+    act(() => {
+      emitCli?.({ requestId: "another-run", kind: "delta", text: "Unrelated stream." });
+      emitCli?.({ requestId: "worker-run", kind: "delta", text: "Updated cart.py." });
+    });
+    expect(await within(drawer).findByText("Updated cart.py.")).toBeVisible();
+    expect(within(drawer).queryByText("Unrelated stream.")).toBeNull();
+    const drawerQueries = within(drawer);
+    fireEvent.click(drawerQueries.getByRole("tab", { name: "Context" }));
+    const context = within(drawerQueries.getByRole("tabpanel", { name: "Context" }));
+    expect(context.getByText(tree)).toBeVisible();
+    expect(context.getByText(task.goal)).toBeVisible();
+    expect(context.getByText(task.acceptanceCriteria, { exact: false })).toBeVisible();
+    fireEvent.click(drawerQueries.getByRole("tab", { name: "Task" }));
+    expect(drawerQueries.getByRole("tabpanel", { name: "Task" })).toBeVisible();
+    fireEvent.click(drawerQueries.getByRole("tab", { name: "Chat" }));
+    expect(drawerQueries.getByText("Updated cart.py.")).toBeVisible();
+    fireEvent.click(screen.getByRole("heading", { name: "Task pipeline" }));
+    expect(drawer).not.toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Live builder" }));
+    expect(drawerQueries.getByText("Updated cart.py.")).toBeVisible();
+    fireEvent.click(drawerQueries.getByRole("button", { name: "Open task" }));
+    expect(drawer).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: task.title })).toBeVisible();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 
   it("keeps a Codex native approval, progress and replay linked through a workspace switch", async () => {
@@ -474,8 +822,8 @@ describe("project-native Codex conversations", () => {
     fireEvent.change(await screen.findByPlaceholderText(/Message Codex/), { target: { value: "Unsent follow-up" } });
     expect(screen.queryByRole("button", { name: "Convert to task" })).not.toBeInTheDocument();
 
-    const review = await screen.findByRole("button", { name: "AI Review" });
-    fireEvent.click(review);
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
+    fireEvent.click(await screen.findByRole("button", { name: "AI Review" }));
     let dialog = screen.getByRole("dialog", { name: "Start read-only review" });
     expect(within(dialog).getByText("Worktree · B")).toBeVisible();
     expect(within(dialog).getByLabelText("Reviewer")).toHaveValue("codex");
@@ -485,9 +833,11 @@ describe("project-native Codex conversations", () => {
     expect(within(dialog).getByRole("button", { name: submitName })).toBeDisabled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Unsent follow-up");
 
-    fireEvent.click(review);
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
+    fireEvent.click(screen.getByRole("button", { name: "AI Review" }));
     dialog = screen.getByRole("dialog", { name: "Start read-only review" });
     fireEvent.change(within(dialog).getByLabelText(criteriaName), { target: { value: "Check the schema diff" } });
     const submit = within(dialog).getByRole("button", { name: submitName });
@@ -563,6 +913,7 @@ describe("project-native Codex conversations", () => {
 
   it("shows a clean worktree without diff actions", async () => {
     render(workspace(project(tree), client(), vi.fn()));
+    fireEvent.click(await screen.findByRole("tab", { name: "Task" }));
     expect(await screen.findByText("No uncommitted changes in the active worktree.")).toBeVisible();
     expect(screen.queryByRole("button", { name: /Code View|View changes in Code|Review in Code|AI Review/ })).not.toBeInTheDocument();
   });
@@ -608,10 +959,12 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(codeNavigation.open).toHaveBeenCalledWith(file));
     expect(screen.queryByPlaceholderText(/Message Codex/)).not.toBeInTheDocument();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "Task" }));
     expect(screen.queryByText("No uncommitted changes in the active worktree.")).not.toBeInTheDocument();
     expect(screen.getByText("Changes are unavailable for this worktree.")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Open Code View" }));
     expect(open).toHaveBeenCalledWith(tree, "local");
+    fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
     fireEvent.click(screen.getByRole("button", { name: "Continue this conversation" }));
     const editor = await screen.findByPlaceholderText(/Message Codex/);
     await waitFor(() => expect(editor).toBeVisible());
@@ -883,7 +1236,7 @@ describe("project-native Codex conversations", () => {
       expect(attached).toHaveAttribute("data-included", "true");
       expect(attached).toHaveFocus();
       fireEvent.click(screen.getByRole("tab", { name: "Context" }));
-      const dock = within(screen.getByRole("complementary", { name: "Shared Context Dock" }));
+      const dock = within(screen.getByRole("tabpanel", { name: "Context" }));
       const codeContext = within(dock.getByRole("region", { name: "Code Context" }));
       fireEvent.click(codeContext.getByRole("button", { name: "Preview Context" }));
       expect(codeContext.getByText("migrations/002.sql")).toBeVisible();
@@ -1246,7 +1599,8 @@ describe("project-native Codex conversations", () => {
       </QueryClientProvider>);
       fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
       fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
-      await screen.findByText("Validate the migration");
+      fireEvent.click(screen.getByRole("tab", { name: "Task" }));
+      expect(await screen.findByText("Validate the migration")).toBeVisible();
       fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
       const launch = screen.getByRole("button", { name: "Open interactive terminal" });
       fireEvent.click(launch);

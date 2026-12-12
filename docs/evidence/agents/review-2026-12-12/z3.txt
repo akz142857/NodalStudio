@@ -1,0 +1,56 @@
+P1 writer excludes both readers and writers on the same path
+unsat
+P2 serialized acquisition cannot cross capacity
+unsat
+C1 pause after claim is not cancellation
+sat
+((pausedAtClaim false)
+ (pausedAtStart true))
+P3 a completed result requires a running live owner and no cancellation
+unsat
+P4 two serial reservations without release cannot both change the row
+unsat
+P5 induction step for count and UTF-8 payload budget
+unsat
+C2 source deleted between lookup and a replacement
+sat
+((sourceBefore true)
+ (sourceInTx false)
+ (replacing true))
+C3 pre-fix native session crossed an access-mode change
+sat
+((oldWrites true)
+ (newWrites false))
+P6 access-mode partition
+unsat
+C4 equal commit and diff on a renamed branch
+sat
+((boundHead true)
+ (boundDiff true)
+ (branchSame false))
+P7 no preview with stale approval, retry, branch, missing review or failed required test
+unsat
+P8 append-only top-k, membership of an old row
+unsat
+P9 append-only top-k, membership of a new row
+unsat
+C5 pruning can expose a previously uncached event
+sat
+((rank 200)
+ (k 200))
+C6 old truncation marker alone exceeded the budget
+sat
+((budget 1)
+ (marker 15))
+P10 prefix plus marker fits after optional surrogate correction
+unsat
+C7 inconsistent IPC: a success phase by itself does not imply a readable checkout
+sat
+((claimedSuccess true)
+ (unavailable true))
+P11 the verified presentation rejects both kinds of missing fingerprint
+unsat
+P12 adding one eligible u64 preserves the per-run upper bound by induction
+unsat
+P13 local tests and duplicate rows contribute nothing
+unsat

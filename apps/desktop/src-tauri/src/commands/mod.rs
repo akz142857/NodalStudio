@@ -2,6 +2,7 @@
 
 pub(crate) mod agent_browser_mcp;
 pub(crate) mod agent_cli_driver;
+pub(crate) mod agent_handoffs;
 pub(crate) mod agent_models;
 pub(crate) mod agent_orchestrator_db_tools;
 pub(crate) mod agent_orchestrator_mcp;
@@ -16,6 +17,7 @@ pub(crate) mod git_workspace;
 pub(crate) mod local_agent_sessions;
 pub(crate) mod native_codex_reader;
 pub(crate) mod native_session_reader;
+pub(crate) mod project_memory;
 pub(crate) mod query;
 pub(crate) mod relationships;
 pub(crate) mod search_aliases;

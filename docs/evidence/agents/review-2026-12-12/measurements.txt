@@ -1,0 +1,86 @@
+[before]
+empty: warm list P95 27.5 ms, history P95 n/a ms (20 runs)
+1000-summaries: warm list P95 26.4 ms, history P95 20.4 ms (20 runs)
+long-200-turns: warm list P95 40.2 ms, history P95 22.4 ms (20 runs)
+Test Files  1 passed (1)
+Tests  1 passed | 41 skipped (42)
+
+[after]
+empty: warm list P95 32.3 ms, history P95 n/a ms (20 runs)
+1000-summaries: warm list P95 28.9 ms, history P95 21.5 ms (20 runs)
+long-200-turns: warm list P95 26.7 ms, history P95 17.9 ms (20 runs)
+Test Files  1 passed (1)
+Tests  1 passed | 41 skipped (42)
+
+[perf]
+events=1000 old p50/p95=18542 / 18983 us, new=3220 / 3430 us
+events=20000 old p50/p95=381167 / 413086 us, new=3824 / 4078 us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 9.23s
+
+[perf2]
+events=1000 old p50/p95=19816 / 20100 us, new=3416 / 3552 us
+events=20000 old p50/p95=401555 / 440697 us, new=3949 / 4031 us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 96 filtered out; finished in 9.62s
+
+[perf3]
+events=1000 old p50/p95=20470 / 21568 us, new=3477 / 3662 us
+events=20000 old p50/p95=444048 / 511499 us, new=4211 / 5043 us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 96 filtered out; finished in 10.64s
+
+[taskperf]
+tasks=50 old p50/p95=364 / 414 us, new=53 / 61 us
+tasks=1000 old p50/p95=6255 / 7164 us, new=88 / 142 us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 96 filtered out; finished in 0.38s
+
+[taskperf2]
+tasks=50 old p50/p95=392 / 426 us, new=58 / 68 us
+tasks=1000 old p50/p95=7219 / 8023 us, new=90 / 232 us
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 96 filtered out; finished in 0.42s
+
+[rustfinal]
+test result: ok. 574 passed; 0 failed; 19 ignored; 0 measured; 0 filtered out; finished in 26.45s
+test result: ok. 95 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 11.81s
+
+[fullui2]
+Test Files  242 passed (242)
+Tests  2083 passed | 2 skipped (2085)
+
+[workspace fingerprint under concurrent load, debug, 20 timed runs after one warm-up]
+scan count=0 bytes_per_file=8192 p50=96.876625ms p95=162.782458ms
+scan count=1000 bytes_per_file=8192 p50=1.065368208s p95=1.275801791s
+
+[Chromium layout, CSS zoom x1/x2, English and Chinese]
+{"count":84,"issues":[]}
+
+[frontend full suite]
+Test Files  242 passed (242)
+Tests  2089 passed | 2 skipped (2091)
+Duration  277.64s (transform 13.33s, setup 64.71s, import 74.70s, tests 904.97s, environment 254.03s)
+
+[repeat during parallel checks]
+Test Files  3 failed | 239 passed (242)
+Tests  8 failed | 2081 passed | 2 skipped (2091)
+Duration  358.75s (transform 45.05s, setup 63.41s, import 109.62s, tests 1309.67s, environment 229.14s)
+
+[serial rerun of three affected files]
+Test Files  1 failed | 2 passed (3)
+Tests  2 failed | 193 passed (195)
+Duration  148.14s (transform 5.69s, setup 610ms, import 7.26s, tests 136.66s, environment 2.81s)
+
+[isolated CodeReviewWorkspace rerun]
+Test Files  1 passed (1)
+Tests  62 passed (62)
+Duration  45.04s (transform 869ms, setup 86ms, import 1.19s, tests 43.42s, environment 232ms)
+
+[desktop tests before addition of storage-only restart test]
+test result: ok. 579 passed; 0 failed; 20 ignored; 0 measured; 0 filtered out; finished in 30.22s
+
+[storage including disk restart]
+test result: ok. 96 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 29.60s
+
+[recompiled current worktree, profile.test.package.snapshot-store.debug=1]
+test result: ok. 579 passed; 0 failed; 20 ignored; 0 measured; 0 filtered out; finished in 17.99s
+test result: ok. 96 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 11.86s
+scan count=0 bytes_per_file=8192 p50=53.409917ms p95=63.714333ms
+scan count=1000 bytes_per_file=8192 p50=421.24625ms p95=459.313875ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 598 filtered out; finished in 10.28s

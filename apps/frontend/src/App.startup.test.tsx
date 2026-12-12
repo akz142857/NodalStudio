@@ -296,6 +296,14 @@ describe("startup workspace restoration", () => {
     const workspace = await screen.findByRole("region", { name: "Agents" });
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
     expect(navigation.getByRole("button", { name: "Agents" })).toHaveAttribute("aria-pressed", "true");
+    const workflowToggle = screen.getByRole("button", { name: "Workflow Drawer" });
+    expect(workflowToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(workflowToggle);
+    const drawer = within(workspace).getByRole("complementary", { name: "Workflow Drawer" });
+    expect(workflowToggle).toHaveAttribute("aria-controls", drawer.id);
+    expect(drawer).toBeEmptyDOMElement();
+    fireEvent.click(workflowToggle);
+    expect(drawer).not.toBeVisible();
     for (const name of ["Model", "Database"]) {
       fireEvent.click(navigation.getByRole("button", { name }));
       expect(workspace).toBeInTheDocument();

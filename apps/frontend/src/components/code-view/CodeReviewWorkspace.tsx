@@ -12,11 +12,12 @@ import {
   resolveCodeProjectRepoKey,
   type CodeChangeComparison, type CodeDefinitionRequest, type CodeDefinitionTarget, type CodeExtension, type CodeExtensionPlatform, type CodeIndexChange,
   type CodeFileOpenRequest, type CodeFinderAction, type CodeFinderTarget, type CodeLanguageStatus, type CodeNewEntryKind, type CodePasteResult, type CodeReviewChange, type CodeReviewChanges,
-  type CodeRestoreChanges, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSavedProjectGroup, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
+  type CodeRestoreChanges, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
 import { setUpdateBlocker } from "../../platform/update-guard";
-import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
+import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
+import { forgetRemovedProject, projectMutationScope, useStartupProject } from "./use-startup-project";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
@@ -126,6 +127,7 @@ import {
   saveAgentTask,
 } from "./agents/agent-storage";
 import type { AgentTaskRecord, GitHubExternalRef } from "./agents/agent-types";
+import type { PipelineDraftPrProof } from "../../platform/agent-pipeline";
 import { CodeAgentDispatchModal } from "./github/CodeAgentDispatchModal";
 import { CodeDraftPrModal } from "./github/CodeDraftPrModal";
 import { CodeReviewSummaryModal } from "./github/CodeReviewSummaryModal";
@@ -137,55 +139,14 @@ import "./code-review.css";
 
 const compactFoldersKey = "nodalstudio:code-review:compact-folders";
 const confirmFinderPasteKey = "nodalstudio:code-review:confirm-finder-paste";
-const lastProjectIdKey = "nodalstudio:code-review:last-project-id";
 const basename = (path: string) => path.split("/").at(-1) ?? path;
 const folderName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const noChanges: readonly CodeReviewChange[] = [];
-const projectMutationScope = { id: "code-review-active-project" };
 const gitRevisionInterval = 2_000;
 const AUTO_FETCH_COOLDOWN_MS = 5 * 60 * 1000;
 const lastAutoFetchByProject = new Map<string, number>();
 const changeMarks = { added: "A", untracked: "U", modified: "M", deleted: "D", renamed: "R", conflict: "!" } as const;
 const reviewMarks = { reviewed: "check", needsChanges: "error", recheck: "refresh" } as const;
-
-function readLastProjectId(): string | undefined {
-  try {
-    const value = window.localStorage.getItem(lastProjectIdKey)?.trim();
-    return value || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function writeLastProjectId(id: string | undefined) {
-  try {
-    if (id) {
-      window.localStorage.setItem(lastProjectIdKey, id);
-      syncWorkspaceRecordInBackground({
-        entityType: "user_preference",
-        scopeKey: "global",
-        recordKey: lastProjectIdKey,
-        payloadJson: JSON.stringify({ value: id }),
-      });
-    } else {
-      window.localStorage.removeItem(lastProjectIdKey);
-      deleteWorkspaceRecordInBackground("user_preference", "global", lastProjectIdKey);
-    }
-  } catch { /* ignore storage errors */ }
-}
-
-function firstSavedProject(
-  savedProjects: readonly CodeSavedProject[],
-  groups: readonly CodeSavedProjectGroup[],
-): CodeSavedProject | undefined {
-  const pinned = savedProjects.find((entry) => entry.pinned);
-  if (pinned) return pinned;
-  for (const group of groups) {
-    const member = savedProjects.find((entry) => entry.groupId === group.id);
-    if (member) return member;
-  }
-  return savedProjects.find((entry) => !entry.pinned && !entry.groupId) ?? savedProjects[0];
-}
 
 type CodeSidebarProps = { sidebarId: string; sidebarOpen: boolean; setSidebarOpen: (open: boolean) => void };
 type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
@@ -222,12 +183,13 @@ type ScratchContext = {
   draftCount: number;
 };
 
+type RequestedChangesView = CodeChangesView | { autoPath: string };
+
 type WorkspaceViewMemory = {
   showProjects: boolean;
   projectFilter: string;
   projectScrollTop: number;
-  changesView: CodeChangesView;
-  autoRestoreDone: boolean;
+  changesView: RequestedChangesView;
 };
 
 const reviewContexts = new WeakMap<CodeReviewPlatform, Map<string, ReviewContext>>();
@@ -296,11 +258,13 @@ interface CodeGitHubTasksProps {
     sessionLabel?: string;
     worktreePath?: string | null;
     autoStart?: boolean;
+    background?: boolean;
   }) => void;
   externalModalRequest?: {
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
-    worktree?: { repoKey: string; path: string; view: "local" | "branch" };
+    worktree?: { repoKey: string; path: string; view: "local" | "branch" | "auto" };
     task?: AgentTaskRecord;
+    pipelineProof?: PipelineDraftPrProof;
     nonce: number;
   } | null;
   onConsumeExternalModalRequest?: () => void;
@@ -394,19 +358,15 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     setExplorerTransition(undefined);
     setShowProjects(next);
   }, []);
-  const [changesView, setChangesView] = useState<CodeChangesView>(rememberedWorkspace?.changesView ?? "local");
-  const [autoRestoreDone, setAutoRestoreDone] = useState(rememberedWorkspace?.autoRestoreDone ?? false);
-  const autoRestoreInFlightRef = useRef(false);
-  const projectOpenRevisionRef = useRef(0);
+  const [changesView, setChangesView] = useState<RequestedChangesView>(rememberedWorkspace?.changesView ?? "local");
   useLayoutEffect(() => {
     workspaceViewMemories.set(api, {
       showProjects,
       projectFilter,
       projectScrollTop: projectScrollTopRef.current,
       changesView,
-      autoRestoreDone,
     });
-  }, [api, autoRestoreDone, changesView, projectFilter, showProjects]);
+  }, [api, changesView, projectFilter, showProjects]);
   const [prevFileOpenRequest, setPrevFileOpenRequest] = useState(fileOpenRequest);
   if (fileOpenRequest !== prevFileOpenRequest) {
     setPrevFileOpenRequest(fileOpenRequest);
@@ -427,7 +387,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     networkMode: "always",
     scope: projectMutationScope,
     mutationFn: ({ id, path }: { id: string; path: string }) => {
-      projectOpenRevisionRef.current += 1;
       return api.switchWorktree!(id, path);
     },
     onSuccess: (next) => {
@@ -492,9 +451,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     scope: projectMutationScope,
     mutationFn: async (input: ProjectAction) => {
       setNotification(null);
-      if (input.kind === "add" || input.kind === "open" || input.kind === "relocate" || input.kind === "remove") {
-        projectOpenRevisionRef.current += 1;
-      }
       if (input.kind === "add") return api.choose();
       if (input.kind === "open") return library?.open(input.id);
       if (input.kind === "relocate") return library?.relocate(input.id);
@@ -526,9 +482,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       setNotification({ text, tone: "error" });
     },
     onSuccess: async (result, input) => {
-      if (input.kind === "remove" && readLastProjectId() === input.id) {
-        writeLastProjectId(undefined);
-      }
+      if (input.kind === "remove") forgetRemovedProject(input.id);
       if (result || input.kind === "remove") {
         const quick = input.kind === "add" && input.quickOpen;
         const enterFiles = (input.kind === "open" || input.kind === "add") && !quick;
@@ -548,7 +502,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       if (library) await client.invalidateQueries({ queryKey: codeReviewKeys.projects });
     },
   });
-  const projectBusy = managing || worktreeSwitch.isPending;
   const refreshActiveRef = useRef<(() => void) | undefined>(undefined);
   const finderPastePending = useRef(false);
   const runFinder = async (target: CodeFinderTarget, action: CodeFinderAction, intoParent = false) => {
@@ -626,82 +579,14 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       ] : []),
     ];
   };
-  const savedProjects = useMemo(() => {
-    if (!catalogEntries) return undefined;
-    const collator = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
-    return [...catalogEntries].sort((a, b) => collator.compare(a.name, b.name)
-      || collator.compare(a.path, b.path) || a.id.localeCompare(b.id));
-  }, [locale, catalogEntries]);
-  const firstProject = useMemo(
-    () => (savedProjects ? firstSavedProject(savedProjects, projects.data?.groups ?? []) : undefined),
-    [projects.data?.groups, savedProjects],
-  );
-  if (!autoRestoreDone && (!library || project.data || (!project.isPending && !projects.isPending && (projects.isError || !firstProject)))) {
-    setAutoRestoreDone(true);
-  }
-  const awaitingStartupRestore = Boolean(
-    library
-    && !autoRestoreDone
-    && !project.isPending
-    && !project.data
-    && !projects.isError
-    && (projects.isPending || Boolean(firstProject)),
-  );
-  useEffect(() => {
-    if (project.data?.savedProjectId) writeLastProjectId(project.data.savedProjectId);
-  }, [project.data?.savedProjectId]);
-  useEffect(() => {
-    if (!library || autoRestoreDone || autoRestoreInFlightRef.current) return;
-    if (project.isPending || project.data || projects.isPending || projects.isError || !savedProjects || !firstProject) return;
-    autoRestoreInFlightRef.current = true;
-    const rememberedId = readLastProjectId();
-    const rememberedProject = rememberedId
-      ? savedProjects.find((entry) => entry.id === rememberedId)
-      : undefined;
-    const targetId = rememberedProject?.id ?? firstProject.id;
-    const fallbackId = rememberedProject && firstProject.id !== rememberedProject.id ? firstProject.id : undefined;
-    const revision = ++projectOpenRevisionRef.current;
-    let cancelled = false;
-    let settled = false;
-    void (async () => {
-      let opened: CodeReviewProject | null | undefined;
-      try {
-        opened = await library.open(targetId);
-      } catch {
-        if (!cancelled && projectOpenRevisionRef.current === revision && fallbackId) {
-          try {
-            opened = await library.open(fallbackId);
-          } catch {
-            opened = undefined;
-          }
-        }
-      } finally {
-        settled = true;
-        autoRestoreInFlightRef.current = false;
-      }
-      if (cancelled) return;
-      if (projectOpenRevisionRef.current !== revision) {
-        setAutoRestoreDone(true);
-        return;
-      }
-      if (opened && !client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)) {
-        setChangesView("local");
-        setActivePrDiff(null);
-        setUnmatchedTaskUrl(null);
-        setWorktreeFocus(undefined);
-        resetWorktreeSwitch();
-        client.setQueryData(codeReviewKeys.current, opened);
-        setAutoRestoreDone(true);
-        await client.invalidateQueries({ queryKey: codeReviewKeys.projects });
-      } else {
-        setAutoRestoreDone(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (!settled) autoRestoreInFlightRef.current = false;
-    };
-  }, [api, autoRestoreDone, client, firstProject, library, project.data, project.isPending, projects.isError, projects.isPending, resetWorktreeSwitch, savedProjects]);
+  const { savedProjects, awaitingStartupRestore } = useStartupProject(library, project, projects, locale, () => {
+    setChangesView("local");
+    setActivePrDiff(null);
+    setUnmatchedTaskUrl(null);
+    setWorktreeFocus(undefined);
+    resetWorktreeSwitch();
+  });
+  const projectBusy = managing || worktreeSwitch.isPending || awaitingStartupRestore;
   const focusProjectsFrameRef = useRef(0);
   const focusProjectsFilter = useCallback(() => {
     setSidebarOpen(true);
@@ -793,7 +678,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         const matchedSaved = bindings.find((entry): entry is CodeSavedProject => Boolean(entry));
         if (matchedSaved) {
           try {
-            projectOpenRevisionRef.current += 1;
             const opened = await library.open(matchedSaved.id);
             if (!active || seq !== pendingUrlRouteSeqRef.current) return;
             setActivePrDiff(null);
@@ -835,7 +719,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         onClick={library ? openProjectList : () => manage({ kind: "add" })} />
     : <Button variant="primary" busy={projectBusy} onClick={() => manage({ kind: "add" })}><ActionIcon name="folder" />{t("codeReview.openFolder")}</Button>;
   const missingProject = String(actionError) === "codeReviewSavedProjectUnavailable";
-  const panel = library ? <CodeProjectsPanel projects={savedProjects ?? []} groups={projects.data?.groups ?? []} currentId={project.data?.savedProjectId}
+  const panel = library ? <CodeProjectsPanel projects={savedProjects} groups={projects.data?.groups ?? []} currentId={project.data?.savedProjectId}
     filter={projectFilter} onFilterChange={setProjectFilter} scrollTopRef={projectScrollTopRef}
     onBack={project.data ? closeProjectList : undefined} backLabel={t("codeReview.tasks.backToFiles")}
     animateIn={explorerTransition === "to-projects"}
@@ -845,7 +729,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     loading={projects.isPending} loadFailed={projects.isError} onRetry={() => { void projects.refetch(); }}
     onAction={manage} onActionAsync={manageAsync} /> : undefined;
   const switcher = library && project.data ? <CodeProjectSwitcher name={project.data.name} currentId={project.data.savedProjectId}
-    projects={savedProjects ?? []} groups={projects.data?.groups ?? []} busy={projectBusy}
+    projects={savedProjects} groups={projects.data?.groups ?? []} busy={projectBusy}
     showBack onAction={manage} onManage={openProjectList} /> : undefined;
   const renderOutline = useCallback((outline?: React.ReactNode) => (
     <CodeOutlinePane layoutStore={layoutStore} outlineId={outlineId} outlineOpen={outlineOpen}>{outline}</CodeOutlinePane>
@@ -1035,8 +919,8 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   useEffect(() => {
     if (!visible) return;
     const cycle = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
-      if (event.target instanceof Element && event.target.closest("dialog[open], [aria-modal=true]")) return;
+      if (event.defaultPrevented || isKeyboardComposing(event) || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
+      if (document.querySelector("dialog[open], [aria-modal=true]")) return;
       event.preventDefault();
       const current = active ? openTabs.indexOf(active) : 0;
       const path = openTabs[(current + (event.shiftKey ? -1 : 1) + openTabs.length) % openTabs.length];
@@ -1295,7 +1179,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
-  changesView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
+  changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
@@ -1305,8 +1189,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   renderOutline: (outline?: React.ReactNode) => React.ReactNode;
   quickOpenInitially: boolean;
   filesInitially: boolean;
-  changesView: CodeChangesView;
-  onChangesView: (view: CodeChangesView) => void;
+  changesView: RequestedChangesView;
+  onChangesView: (view: RequestedChangesView) => void;
   worktreeBusy: boolean;
   focusWorktree: boolean;
   onSwitchWorktree?: (path: string) => void;
@@ -1573,6 +1457,14 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const worktrees = git?.worktrees;
   const modernChanges = Boolean(worktrees);
   const branch = api.branchFile ? changes.data?.branchChanges : undefined;
+  // Resolve once, against the destination checkout. Manual tab choices must survive later Git refreshes.
+  const autoPath = typeof requestedView === "string" ? null : requestedView.autoPath;
+  const autoReady = autoPath && worktrees?.some(item => item.current && item.path === autoPath);
+  const changesView = typeof requestedView === "string" ? requestedView
+    : autoReady && !changesInScope(changes.data, "all").length && branch?.files.length ? "branch" : "local";
+  useEffect(() => {
+    if (autoReady && !changes.isFetching) onChangesView(changesView);
+  }, [autoReady, changes.isFetching, changesView, onChangesView]);
   const branchView = view === "changes" && changesView === "branch" ? branch : undefined;
   const previousAvailable = Boolean(changes.data?.previousFiles && changes.data.previousStaged);
   const historical = view === "changes" && previousReview && previousAvailable && !branchView;
@@ -1774,8 +1666,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       }
     };
     const cycle = (event: globalThis.KeyboardEvent) => {
-      if (quickOpen || event.defaultPrevented || event.isComposing || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
-      if (event.target instanceof Element && event.target.closest("dialog[open], [aria-modal=true]")) return;
+      if (quickOpen || event.defaultPrevented || isKeyboardComposing(event) || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
+      if (document.querySelector("dialog[open], [aria-modal=true]")) return;
       event.preventDefault();
       const current = active ? openTabs.indexOf(active) : 0;
       const path = openTabs[(current + (event.shiftKey ? -1 : 1) + openTabs.length) % openTabs.length];
@@ -3532,6 +3424,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     defaultHeadBranch?: string;
     task?: AgentTaskRecord | null;
     detail?: GitHubTaskDetail | null;
+    pipelineProof?: PipelineDraftPrProof;
   } | null>(null);
   const [reviewSummaryModalState, setReviewSummaryModalState] = useState<{
     detail: GitHubTaskDetail;
@@ -3920,7 +3813,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     });
   }, [findMatchingTaskForDetail, gitRemotes, primaryBranchName, repoBinding?.accountId, repoBinding?.remoteName, resolveAccountLogin, resolveTaskHeadBranch, selectedGitHubTask?.binding?.accountId, selectedGitHubTask?.binding?.remoteName]);
 
-  const openDraftPrForTask = useCallback((task: AgentTaskRecord) => {
+  const openDraftPrForTask = useCallback((task: AgentTaskRecord, pipelineProof?: PipelineDraftPrProof) => {
     const ext = task.externalRef;
     const fallbackRemote = gitRemotes.find((r) => r.name === "origin") ?? gitRemotes[0];
     const host = ext?.host ?? repoBinding?.host ?? fallbackRemote?.host;
@@ -3937,9 +3830,10 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       accountId,
       accountLogin: resolveAccountLogin(accountId, host),
       defaultBaseBranch: primaryBranchName,
-      defaultHeadBranch: resolveTaskHeadBranch(task, null),
+      defaultHeadBranch: pipelineProof?.branch ?? resolveTaskHeadBranch(task, null),
       task,
       detail: null,
+      pipelineProof,
     });
   }, [gitRemotes, primaryBranchName, repoBinding?.accountId, repoBinding?.host, repoBinding?.owner, repoBinding?.remoteName, repoBinding?.repo, resolveAccountLogin, resolveTaskHeadBranch]);
 
@@ -4307,6 +4201,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     task?: AgentTaskRecord | null;
     worktreePath?: string | null;
     autoStart?: boolean;
+    background?: boolean;
   }) => {
     const { prompt, mode, detail, autoStart = false } = payload;
     const localTask = payload.task ?? findLocalTaskForRef(detail.item);
@@ -4343,6 +4238,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         sessionLabel,
         worktreePath: resolvedWorktreePath,
         autoStart,
+        ...(payload.background ? { background: true } : {}),
       });
     } else {
       onSendToAgent?.(prompt, noticeText);
@@ -4427,7 +4323,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
   const processExternalModalRequest = useEffectEvent((request: NonNullable<CodeGitHubTasksProps["externalModalRequest"]>) => {
     if (lastExternalModalNonceRef.current === request.nonce) return;
     lastExternalModalNonceRef.current = request.nonce;
-    const { kind, task, worktree } = request;
+    const { kind, task, worktree, pipelineProof } = request;
     const ext = task?.externalRef;
     if (kind === "changes") {
       if (canCompare) setView("changes");
@@ -4439,7 +4335,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         setSelectedGitHubTask(null);
         onSetActivePrDiff(null);
         setView("changes");
-        onChangesView(worktree.view);
+        setGitScope("all");
+        setFilter("");
+        setReviewFilter("all");
+        setPreviousReview(false);
+        onChangesView(worktree.view === "auto" ? { autoPath: worktree.path } : worktree.view);
         if (worktree.path !== currentWorktreePath) {
           void onSwitchWorktreeAsync?.(worktree.path).catch(() => {
             onGlobalNotice({ text: t("agentsWorkspace.worktreeOpenFailed"), tone: "error" });
@@ -4475,7 +4375,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       };
       setSelectedGitHubTask({ item: synthesized, binding: repoBinding });
     } else if (kind === "draftPr" && task) {
-      openDraftPrForTask(task);
+      openDraftPrForTask(task, pipelineProof);
     } else if (kind === "reviewSummary" && task) {
       void openReviewSummaryForTask(task);
     } else if (kind === "cleanWorktree" && task) {
@@ -5382,6 +5282,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         defaultBaseBranch={startWorkDetail.item.baseRef ?? primaryBranchName}
         existingLocalTask={findLocalTaskForRef(startWorkDetail.item)}
         canLaunchAgent={Boolean(onSendGitHubTaskToAgent || onSendToAgent)}
+        canQueue={Boolean(onSendGitHubTaskToAgent && gitNetworkCliAvailable && !offlineMode)}
         onStarted={(task, worktreePath, warning, launchAgent) => {
           const startedDetail = startWorkDetail;
           setStartWorkDetail(null);
@@ -5407,6 +5308,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               task,
               worktreePath,
               autoStart: true,
+              background: launchAgent === "queue",
             });
           }
         }}
@@ -5450,6 +5352,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
         defaultHeadBranch={draftPrModalState.defaultHeadBranch}
         task={draftPrModalState.task}
         detail={draftPrModalState.detail}
+        pipelineProof={draftPrModalState.pipelineProof}
         gitNetworkCliAvailable={gitNetworkCliAvailable}
         onOpenExternalUrl={onOpenExternalUrl}
         onPublished={(_result, updatedTask) => {

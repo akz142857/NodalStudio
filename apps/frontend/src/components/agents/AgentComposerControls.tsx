@@ -33,14 +33,8 @@ const AUTONOMY_STOPS: ReadonlyArray<{
   level: AutonomyLevel;
   index: number;
   summaryKey: `agentsWorkspace.orchestrator.autonomy${AutonomyLevel}Short`;
-  labelKey:
-    | "agentsWorkspace.orchestrator.autonomyL1Label"
-    | "agentsWorkspace.orchestrator.autonomyL2Label"
-    | "agentsWorkspace.orchestrator.autonomyL3Label";
-  descKey:
-    | "agentsWorkspace.orchestrator.autonomyL1Desc"
-    | "agentsWorkspace.orchestrator.autonomyL2Desc"
-    | "agentsWorkspace.orchestrator.autonomyL3Desc";
+  labelKey: `agentsWorkspace.orchestrator.autonomy${AutonomyLevel}Label`;
+  descKey: `agentsWorkspace.orchestrator.autonomy${AutonomyLevel}Desc`;
 }> = [
   {
     level: "L1",
@@ -62,6 +56,13 @@ const AUTONOMY_STOPS: ReadonlyArray<{
     labelKey: "agentsWorkspace.orchestrator.autonomyL3Label",
     summaryKey: "agentsWorkspace.orchestrator.autonomyL3Short",
     descKey: "agentsWorkspace.orchestrator.autonomyL3Desc",
+  },
+  {
+    level: "L4",
+    index: 3,
+    labelKey: "agentsWorkspace.orchestrator.autonomyL4Label",
+    summaryKey: "agentsWorkspace.orchestrator.autonomyL4Short",
+    descKey: "agentsWorkspace.orchestrator.autonomyL4Desc",
   },
 ];
 
@@ -169,7 +170,7 @@ export function AgentExecutionPopover({
         data-open={open ? "true" : "false"}
         onClick={() => setOpen((prev) => !prev)}
       >
-        <ActionIcon name={direct ? "comment" : value === "L3" ? "bolt" : "shield"} />
+        <ActionIcon name={direct ? "comment" : value === "L3" || value === "L4" ? "bolt" : "shield"} />
         <span>{summary}</span>
       </button>
 
@@ -183,9 +184,9 @@ export function AgentExecutionPopover({
           <div className="agents-autonomy-header">
             <div className="agents-autonomy-title-row">
               <strong className="agents-autonomy-title">{title}</strong>
-              {!direct && value !== "L2" && <button type="button" className="agents-autonomy-reset" onClick={() => {
+              {!direct && value !== "L4" && <button type="button" className="agents-autonomy-reset" onClick={() => {
                 trackRef.current?.focus({ preventScroll: true });
-                onChange("L2");
+                onChange("L4");
               }}>{t("agentsWorkspace.orchestrator.autonomyReset")}</button>}
             </div>
             <span id={`${popoverId}-description`} className="agents-autonomy-subtitle">
@@ -201,7 +202,7 @@ export function AgentExecutionPopover({
             aria-label={t("agentsWorkspace.orchestrator.autonomyLabel")}
             aria-describedby={`${popoverId}-description`}
             aria-valuemin={1}
-            aria-valuemax={3}
+            aria-valuemax={AUTONOMY_STOPS.length}
             aria-valuenow={activeStop.index + 1}
             aria-valuetext={`${t(activeStop.labelKey)} (${activeStop.level})`}
             style={{ "--agents-autonomy-position": activeStop.index / lastStop } as CSSProperties}
@@ -224,7 +225,7 @@ export function AgentExecutionPopover({
                 onChange("L1");
               } else if (event.key === "End") {
                 event.preventDefault();
-                onChange("L3");
+                onChange(AUTONOMY_STOPS[lastStop].level);
               }
             }}
           >

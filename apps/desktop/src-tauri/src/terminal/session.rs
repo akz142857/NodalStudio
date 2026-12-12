@@ -90,6 +90,12 @@ impl FlowControl {
     }
 
     pub(crate) fn close(&self) {
+        // Serialize with the predicate check and the atomic unlock/wait. Otherwise
+        // close can notify in between and the reader may sleep forever without ACKs.
+        let _guard = self
+            .unacked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Release);
         self.ready.notify_all();
     }

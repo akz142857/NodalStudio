@@ -703,6 +703,18 @@ describe("hooks", () => {
     expect(result.current.list.deltas["github.com/acme/nodal#pr:42"]?.kind).toBe("ci_fail");
   });
 
+  it("seeds a PR merge from local cache without revalidation in cache-only mode", async () => {
+    const cached = makeStatusSnapshot({ state: "merged", fromCache: true, mergeCommitSha: "merged-sha" });
+    mockGithubGetTaskStatus.mockResolvedValue(cached);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useGitHubTaskStatusSync({
+      host: "github.com", owner: "acme", repo: "nodal", kind: "pr", number: 42, cacheOnly: true,
+    }), { wrapper: createWrapper(queryClient) });
+    await waitFor(() => expect(result.current.data?.mergeCommitSha).toBe("merged-sha"));
+    await result.current.refreshNow();
+    expect(mockGithubGetTaskStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cacheOnly: true }));
+  });
+
   it("useGitHubTaskStatusSync sends includeChecks: true while pending, then false once settled", async () => {
     const networkCalls: TaskStatusInput[] = [];
 
@@ -811,6 +823,33 @@ describe("hooks", () => {
     expect(networkCalls[2]?.knownHeadSha).toBe("sha111");
     expect(result.current.data?.checkState).toBe("success");
     expect(result.current.data?.checks).toHaveLength(1);
+  });
+
+  it("polls a settled PR again and preserves the previous check time on a partial response", async () => {
+    const checkedAt = "2026-12-06T12:05:01Z";
+    const successful = makeStatusSnapshot({ checkState: "success", checksSyncedAt: checkedAt });
+    mockGithubGetTaskStatus
+      .mockResolvedValueOnce(successful)
+      .mockResolvedValueOnce(makeStatusSnapshot({ checksError: "network::One check source failed", checks: [] }))
+      .mockResolvedValueOnce(makeStatusSnapshot({ checkState: "pending", checksSyncedAt: "2026-12-06T12:06:00Z" }));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useGitHubTaskStatusSync({
+      host: "github.com", owner: "acme", repo: "nodal", kind: "pr", number: 42, pollChecks: true, seedFromCache: false,
+    }), { wrapper: createWrapper(queryClient) });
+    await waitFor(() => expect(result.current.data?.checkState).toBe("success"));
+
+    const refresh = () => act(async () => {
+      await queryClient.invalidateQueries({ queryKey: githubKeys.repo("github.com", "acme", "nodal") });
+    });
+    await refresh();
+    await waitFor(() => expect(result.current.data?.checksError).toContain("One check source failed"));
+    expect(result.current.data).toMatchObject({ checksSyncedAt: checkedAt, checkState: "success", checks: successful.checks });
+    await refresh();
+    await waitFor(() => expect(result.current.data?.checkState).toBe("pending"));
+    expect(result.current.data?.checksError).toBeUndefined();
+    expect(mockGithubGetTaskStatus).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      knownHeadSha: "sha111", includeChecks: true, forceRefresh: false,
+    }));
   });
 
   it("invalidateGitHubRepoSync marks recent mutation window and triggers immediate refetch", async () => {

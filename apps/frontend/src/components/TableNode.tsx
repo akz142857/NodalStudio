@@ -181,7 +181,7 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
               setActionsAnchor((current) => current ? undefined : anchor);
             }}>•••</button>
           {actionsAnchor && <SchemaObjectMenu anchor={actionsAnchor} name={data.table.key.name} showName={false} actions={[
-            { label: bt("business.previewRows"), run: () => data.onOpenQuery?.(data.table) },
+            ...(data.onPreviewRows ? [{ label: bt("business.previewRows"), run: () => data.onPreviewRows?.(data.table) }] : []),
             { label: bt("business.openInQuery"), run: () => data.onOpenQuery?.(data.table) },
           ]} onClose={(restoreFocus) => {
             setActionsAnchor(undefined);
@@ -189,7 +189,7 @@ function TableNodeComponent({ id, data, selected, width, height, exportIndexesEx
           }} />}
         </div> : null}
       </header>
-      {compact ? <p className="table-overview-summary">{data.table.columns.length} {bt("business.fieldsZoomInForDetails")}{data.columnChanges ? bt("business.changed", { value0: Object.keys(data.columnChanges).length }) : ""}</p> : null}
+      {compact ? <p className="table-overview-summary">{data.table.columns.length} {bt("business.fieldsZoomInForDetails")}{data.columnChanges ? bt("business.changed", { value0: Object.values(data.columnChanges).filter(Boolean).length }) : ""}</p> : null}
       {!compact && settings.showTableComments && data.table.comment ? (
         <p className="table-node-comment">{data.table.comment}</p>
       ) : null}

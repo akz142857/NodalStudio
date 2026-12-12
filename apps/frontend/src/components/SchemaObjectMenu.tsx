@@ -1,3 +1,4 @@
+import { isKeyboardComposing } from "./keyboard-composition";
 import { useI18n } from "../i18n";
 import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -120,6 +121,7 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
     return () => { document.removeEventListener("pointerdown", outside); window.removeEventListener("resize", dismiss); window.removeEventListener("scroll", scroll, true); };
   }, [anchor, onClose, origin, submenu]);
   function navigate(event: KeyboardEvent<HTMLDivElement>, inSubmenu = false) {
+    if (event.defaultPrevented || isKeyboardComposing(event.nativeEvent)) return;
     const enabled = items(event.currentTarget);
     const index = enabled.indexOf(document.activeElement as HTMLButtonElement);
     const active = enabled[index];

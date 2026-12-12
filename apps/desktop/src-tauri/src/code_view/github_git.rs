@@ -2317,7 +2317,26 @@ pub(crate) async fn code_review_git_fetch_ref(
     }
 }
 
-/// Pushes a validated local branch to a configured Git remote.
+#[cfg(not(feature = "mac-app-store"))]
+fn branch_push_refspec(
+    branch: &str,
+    local_head: &str,
+    expected_head: Option<&str>,
+) -> Result<String, String> {
+    let destination = format!("refs/heads/{branch}");
+    let source = match expected_head {
+        Some(expected) if expected == local_head => local_head,
+        Some(_) => {
+            return Err(
+                "git_branch_head_changed::The local branch moved after verification".to_owned(),
+            );
+        }
+        None => &destination,
+    };
+    Ok(format!("{source}:{destination}"))
+}
+
+/// Pushes a validated local branch or its verified commit to a configured Git remote.
 ///
 /// Under `mac-app-store`, returns `sandbox_git_unavailable::...` without spawning external Git binaries.
 ///
@@ -2333,13 +2352,21 @@ pub(crate) async fn code_review_git_push_branch(
     remote: String,
     branch: String,
     set_upstream: bool,
+    expected_head_sha: Option<String>,
     state: State<'_, ReviewState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitPushResult, String> {
     ensure_online(&app_state)?;
     #[cfg(feature = "mac-app-store")]
     {
-        let _ = (project_id, remote, branch, set_upstream, state);
+        let _ = (
+            project_id,
+            remote,
+            branch,
+            set_upstream,
+            expected_head_sha,
+            state,
+        );
         Err(SANDBOX_GIT_UNAVAILABLE.to_owned())
     }
     #[cfg(not(feature = "mac-app-store"))]
@@ -2374,9 +2401,10 @@ pub(crate) async fn code_review_git_push_branch(
         .await
         .map_err(|_| UNAVAILABLE.to_owned())??;
 
-        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        // A verified push must keep its source even if the branch moves while Git starts.
+        let refspec = branch_push_refspec(&branch, &head_sha, expected_head_sha.as_deref())?;
         let mut args = vec!["push"];
-        if set_upstream {
+        if set_upstream && expected_head_sha.is_none() {
             args.push("-u");
         }
         args.push("--");
@@ -3915,6 +3943,35 @@ mod tests {
 
     #[cfg(not(feature = "mac-app-store"))]
     #[tokio::test]
+    async fn verified_branch_push_keeps_the_tested_commit_when_the_branch_moves() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let remote_path = sandbox.path().join("remote.git");
+        let remote_repo = git2::Repository::init_bare(&remote_path).unwrap();
+        let work_path = sandbox.path().join("work");
+        fs::create_dir(&work_path).unwrap();
+        let (repo, verified) =
+            init_repo_with_commit(&work_path, &[("file", "verified\n")], "verified");
+        repo.remote("origin", remote_path.to_str().unwrap())
+            .unwrap();
+        let branch = repo.head().unwrap().shorthand().unwrap().to_owned();
+        let verified_sha = verified.to_string();
+        let refspec = branch_push_refspec(&branch, &verified_sha, Some(&verified_sha)).unwrap();
+        let moved = commit_files(&repo, &work_path, &[("file", "changed\n")], "changed");
+
+        run_git_network_command(
+            &work_path,
+            &["push", "--", "origin", &refspec],
+            "git_push_failed",
+        )
+        .await
+        .unwrap();
+        let remote_head = remote_repo.find_branch(&branch, BranchType::Local).unwrap();
+        assert_eq!(remote_head.get().target(), Some(verified));
+        assert!(branch_push_refspec(&branch, &moved.to_string(), Some(&verified_sha)).is_err());
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[tokio::test]
     async fn git_network_wrapper_fetches_and_pushes_against_local_bare_remote() {
         let sandbox = tempfile::tempdir().unwrap();
         let bare_path = sandbox.path().join("origin.git");
@@ -3928,7 +3985,7 @@ mod tests {
         repo.remote("origin", bare_path.to_str().unwrap()).unwrap();
 
         // Push branch using the exact CLI argument structure used by code_review_git_push_branch
-        let push_refspec = format!("refs/heads/{head_branch}:refs/heads/{head_branch}");
+        let push_refspec = branch_push_refspec(&head_branch, "", None).unwrap();
         let push_out = run_git_network_command(
             &work_path,
             &["push", "-u", "--", "origin", &push_refspec],

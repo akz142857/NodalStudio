@@ -16,8 +16,8 @@ import { defaultAppSettings } from "../platform";
 describe("TableNode", () => {
   it("opens table actions outside the clipped card and dismisses them when the canvas moves", () => {
     const node = buildSchemaGraph(diagramAfter).nodes.find((item) => item.id === "public.orders")!;
-    const onOpenQuery = vi.fn();
-    const props = { ...node, data: { ...node.data, onOpenQuery }, dragging: false, zIndex: 0, isConnectable: false,
+    const onOpenQuery = vi.fn(), onPreviewRows = vi.fn();
+    const props = { ...node, data: { ...node.data, onOpenQuery, onPreviewRows }, dragging: false, zIndex: 0, isConnectable: false,
       positionAbsoluteX: 0, positionAbsoluteY: 0 } as NodeProps<TableNodeType>;
     const view = (zoom: number, viewportRevision = 0) => <ReactFlowProvider>
       <TestZoom key={viewportRevision} zoom={zoom} /><TableNode {...props} />
@@ -35,6 +35,11 @@ describe("TableNode", () => {
     fireEvent.click(trigger);
     fireEvent.click(screen.getByRole("menuitem", { name: "Open in Query" }));
     expect(onOpenQuery).toHaveBeenCalledExactlyOnceWith(node.data.table);
+    expect(onPreviewRows).not.toHaveBeenCalled();
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Preview rows" }));
+    expect(onPreviewRows).toHaveBeenCalledExactlyOnceWith(node.data.table);
+    expect(onOpenQuery).toHaveBeenCalledTimes(1);
   });
 
   it("shows changed and historical fields beyond the ordinary column cap with explicit labels", () => {
@@ -302,7 +307,7 @@ it("collapses unreadable fields in overview, keeps relation anchors and restores
   const { container, rerender } = render(<Diagram />);
   expect(container.querySelector(".table-node")).toHaveAttribute("data-overview", "true");
   expect(container.querySelectorAll(".table-column")).toHaveLength(0);
-  expect(screen.getByText(/Zoom in for details/)).toHaveTextContent(/changed/);
+  expect(screen.getByText(/Zoom in for details/)).toHaveTextContent("5 changed");
   expect(screen.getByRole("article", { name: "public.orders · Modified" })).toHaveAttribute("data-change", "modified");
   expect(container.querySelector(".table-node > header > .comparison-badge")).not.toBeInTheDocument();
   const handle = container.querySelector<HTMLElement>('[data-handleid="source:user_id:right"]');

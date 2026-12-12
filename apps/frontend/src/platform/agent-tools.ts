@@ -31,7 +31,7 @@ export interface NativeAgentModelCatalog {
   tool: AgentNativeTool;
   models: NativeAgentModelDescriptor[];
   supportsRefresh: boolean;
-  source: "curated" | "local_config" | "cli_probe";
+  source: "curated" | "local_cache" | "local_config" | "cli_probe";
   refreshedAt: string;
 }
 
@@ -90,7 +90,7 @@ export function fallbackModelCatalogForTool(tool: AgentNativeTool): NativeAgentM
   return {
     tool,
     models: FALLBACK_MODELS_BY_TOOL[tool],
-    supportsRefresh: tool === "antigravity" || tool === "opencode",
+    supportsRefresh: tool === "codex" || tool === "antigravity" || tool === "opencode",
     source: "curated",
     refreshedAt: "",
   };

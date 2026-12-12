@@ -812,8 +812,14 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
   expect(ui.getAllByRole("tab")).toHaveLength(2);
 
-  // Case 2: Active tab receives OSC 133;A (idle shell prompt) -> reuses tab 2 without spawning a new tab
-  await writeTo("prompt-guard-2", 1, `${osc133("A")}project> `);
+  // Wait for the first request's deferred paste, then simulate a fresh prompt after it runs.
+  await waitFor(() => {
+    expect(writeToPty.mock.calls.some(([sid, data]) =>
+      sid === "prompt-guard-2" && decodeWrite(data) === "echo no-osc133")).toBe(true);
+  });
+
+  // Case 2: A fresh idle prompt lets the workspace reuse tab 2.
+  await writeTo("prompt-guard-2", 1, `${osc133("C")}${osc133("D;0")}${osc133("A")}project> `);
   writeToPty.mockClear();
   rerender(renderProps({ id: 2, cwd: "/project", command: "echo idle-reuse" }));
   await waitFor(() => {
@@ -833,10 +839,24 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   // Case 4: Alternate-screen TUI (\x1b[?1049h) -> opens a new tab even if it previously emitted 133;A
   await writeTo("prompt-guard-3", 2, `${osc133("A")}\x1b[?1049h`);
   writeToPty.mockClear();
-  rerender(renderProps({ id: 4, cwd: "/project", command: "echo alt-screen" }));
+  rerender(renderProps({ id: 4, cwd: "/project", command: "echo alt-screen\necho more" }));
   await waitFor(() => expect(spawn).toHaveBeenCalledTimes(4));
   expect(ui.getAllByRole("tab")).toHaveLength(4);
   expect(writeToPty.mock.calls.some(([sid]) => sid === "prompt-guard-3")).toBe(false);
+
+  // An idle prompt with a partially composed line is not a blank destination.
+  await writeTo("prompt-guard-4", 3, `${osc133("A")}project> `);
+  const input = (terminalOpen.mock.contexts[3] as WorkspaceTerminal).textarea!;
+  act(() => commitText(input, "draft"));
+  // Only enable bracketed paste after the edit, so even a slow initial render
+  // cannot deliver the multi-line snippet before the test has typed.
+  await writeTo("prompt-guard-4", 3, "\x1b[?2004h");
+  expect(await ui.findByText(/Paste cancelled because/)).toBeVisible();
+  expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data).includes("echo alt-screen"))).toBe(false);
+  rerender(renderProps({ id: 5, cwd: "/project", command: "echo safe" }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(5));
+  await waitFor(() => expect(writeToPty.mock.calls.some(([sid, data]) =>
+    sid === "prompt-guard-5" && decodeWrite(data) === "echo safe")).toBe(true));
 });
 
 it("copies long, wrapped and unterminated output without including commands or the following prompt", async () => {

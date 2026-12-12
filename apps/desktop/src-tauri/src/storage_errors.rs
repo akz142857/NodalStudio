@@ -45,6 +45,9 @@ pub(super) fn message(error: &SnapshotStoreError) -> &'static str {
         | SnapshotStoreError::OntologyConflict(_) => {
             "The saved model changed or conflicts with this operation. Reload it and retry. [storage-conflict]"
         }
+        SnapshotStoreError::OrchestratorConflict(_) => {
+            "The approved task plan changed. Reload the task and try again. [pipeline-plan-changed]"
+        }
         SnapshotStoreError::Database(_) => {
             "Local storage could not complete the operation. Retry and include this code if it persists. [storage-operation]"
         }

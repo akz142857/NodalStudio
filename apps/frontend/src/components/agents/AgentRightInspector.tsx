@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type {
@@ -7,7 +7,6 @@ import type {
 } from "../../platform/agent-cli-driver";
 import type { CodeReviewChange } from "../../platform/code-review";
 import { ActionIcon } from "../ActionIcon";
-import { isKeyboardComposing } from "../keyboard-composition";
 import type { AgentNativeTool, AgentRoleRecord } from "../code-view/agents/agent-types";
 import { ManagedWorktreeList } from "./ManagedWorktreeList";
 import type { ManagedWorktreeItem, WorktreeInspectRequest } from "./managed-worktree-items";
@@ -126,12 +125,9 @@ function groupArtifactFiles(
 }
 
 export interface AgentRightInspectorProps {
-  id: string;
-  width: number;
-  activeTab?: InspectorTab;
+  activeTab: InspectorTab;
   conversationInspector?: boolean;
   taskDetails?: ReactNode;
-  onActiveTabChange?: (tab: InspectorTab) => void;
   databaseContext: ReactNode;
   projectName: string;
   worktreePath?: string | null;
@@ -156,7 +152,6 @@ export interface AgentRightInspectorProps {
   toolLabels: Record<AgentNativeTool, string>;
   activePlan: OrchestratorPlan | null;
   delegations: readonly ActiveDelegationEntry[];
-  pendingDecisionCount: number;
   activeVerdict: OrchestratorVerdictEntry | null;
   onOpenMissionReader?: (target: MissionReaderTarget) => void;
   onJumpToSession?: (roleId: string) => void;
@@ -192,12 +187,9 @@ export interface AgentRightInspectorProps {
 }
 
 export function AgentRightInspector({
-  id,
-  width,
-  activeTab: controlledTab,
+  activeTab,
   conversationInspector,
   taskDetails,
-  onActiveTabChange,
   databaseContext,
   projectName,
   worktreePath,
@@ -221,7 +213,6 @@ export function AgentRightInspector({
   toolLabels,
   activePlan,
   delegations,
-  pendingDecisionCount,
   activeVerdict,
   onOpenMissionReader,
   onJumpToSession,
@@ -258,25 +249,17 @@ export function AgentRightInspector({
   const { t } = useI18n();
   const [codePreviewOpen, setCodePreviewOpen] = useState(false);
   const tabBaseId = useId();
-  const [internalTab, setInternalTab] = useState<InspectorTab>("mission");
-  const activeTab = controlledTab ?? internalTab;
   const [previewScope, setPreviewScope] = useState({ tab: activeTab, path: contextWorktreePath });
   if (previewScope.tab !== activeTab || previewScope.path !== contextWorktreePath) {
     setPreviewScope({ tab: activeTab, path: contextWorktreePath });
     setCodePreviewOpen(false);
   }
-  const setActiveTab = (next: InspectorTab) => {
-    setInternalTab(next);
-    setCodePreviewOpen(false);
-    onActiveTabChange?.(next);
-  };
   const [emptyWorktreeVisibleForPath, setEmptyWorktreeVisibleForPath] = useState<string | null>(null);
   const worktreeScopeKey = worktreePath ?? "__none__";
   if (worktreeInspectRequest && emptyWorktreeVisibleForPath !== worktreeScopeKey) {
     setEmptyWorktreeVisibleForPath(worktreeScopeKey);
   }
   const showEmptyWorktreeList = activeTab === "context" && emptyWorktreeVisibleForPath === worktreeScopeKey;
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   // Expandable drill-downs inside Mission Control
   const [changesExpanded, setChangesExpanded] = useState(true);
@@ -304,7 +287,6 @@ export function AgentRightInspector({
     && delegations.length === 0
     && changedFiles.length === 0
     && totalArtifactsCount === 0;
-  const missionAttentionCount = pendingDecisionCount + runningDelegationsCount;
   const openChangesInCode = onOpenSessionChanges ?? onOpenCodeMode;
   const changesCodeLabel = t(onOpenSessionChanges ? "agentsWorkspace.sessions.code" : "agentsWorkspace.inspectorReviewInCode");
   const codeChangesButton = openChangesInCode && (
@@ -431,68 +413,9 @@ export function AgentRightInspector({
     </section>
   );
 
-  const tabs: ReadonlyArray<{ key: InspectorTab; label: string; count: number }> = [
-    { key: "mission", label: t("agentsWorkspace.inspectorTab.mission"), count: conversationInspector ? 0 : missionAttentionCount },
-    { key: "context", label: t("agentsWorkspace.inspectorTab.context"), count: 0 },
-  ];
-
   return (
-    <aside
-      id={id}
-      className="agents-workspace-dock"
-      style={{ width }}
-      aria-label={t("agentsWorkspace.contextDockTitle")}
-    >
-      <div
-        className="agents-inspector-tabs"
-        role="tablist"
-        aria-label={t("agentsWorkspace.inspectorTabsLabel")}
-      >
-        {tabs.map((tab, index) => (
-          <button
-            key={tab.key}
-            ref={(node) => {
-              tabRefs.current[index] = node;
-            }}
-            id={`${tabBaseId}-tab-${tab.key}`}
-            type="button"
-            role="tab"
-            className="agents-inspector-tab"
-            aria-selected={activeTab === tab.key}
-            aria-controls={activeTab === tab.key ? `${tabBaseId}-panel-${tab.key}` : undefined}
-            tabIndex={activeTab === tab.key ? 0 : -1}
-            onClick={() => setActiveTab(tab.key)}
-            onKeyDown={(event) => {
-              if (isKeyboardComposing(event.nativeEvent) || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-              let nextIndex: number;
-              if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
-              else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
-              else if (event.key === "Home") nextIndex = 0;
-              else if (event.key === "End") nextIndex = tabs.length - 1;
-              else return;
-              event.preventDefault();
-              const nextTab = tabs[nextIndex];
-              if (!nextTab) return;
-              setActiveTab(nextTab.key);
-              tabRefs.current[nextIndex]?.focus();
-            }}
-          >
-            <span>{tab.label}</span>
-            {tab.count > 0 && (
-              <span className="agents-inspector-tab-badge">
-                {tab.count > 99 ? "99+" : tab.count}
-              </span>
-            )}
-          </button>
-        ))}
-      </div>
-
-      <div
-        className="agents-inspector-scroll"
-        role="tabpanel"
-        id={`${tabBaseId}-panel-${activeTab}`}
-        aria-labelledby={`${tabBaseId}-tab-${activeTab}`}
-      >
+    <div className="agents-workspace-dock">
+      <div className="agents-inspector-scroll">
         {activeTab === "mission" && (conversationInspector ? (
           <div className="agents-mission-stack">
             {taskDetails}
@@ -500,6 +423,7 @@ export function AgentRightInspector({
           </div>
         ) : (
           <div className="agents-mission-stack">
+            {taskDetails}
             {/* Group 1: Overview (only shown when a Mission Plan exists or the inspector is completely idle) */}
             {(activePlan || isCompletelyIdle) && (
               <section className="agents-mission-group">
@@ -1169,6 +1093,6 @@ export function AgentRightInspector({
           </span>
         </footer>
       )}
-    </aside>
+    </div>
   );
 }

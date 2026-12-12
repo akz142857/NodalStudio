@@ -156,6 +156,7 @@ export interface GitHubExternalRef {
   headSha?: string | null;
   linkedPrNumber?: number | null;
   linkedPrUrl?: string | null;
+  pipelineVerifiedHeadSha?: string | null;
 }
 
 /** Identities of the two captured snapshots and the task checkout at attachment time. */
@@ -181,6 +182,8 @@ export interface AgentTaskEvidenceBundle {
 }
 
 export interface AgentTaskRecord {
+  relatedFailure?: { taskId: string; runId: string };
+  options?: { priority: number; budget: number; verification: string; confirmEach: boolean };
   id: string;
   repoKey: string;
   title: string;

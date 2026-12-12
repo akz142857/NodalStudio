@@ -15,6 +15,16 @@ function environmentRestrictiveness(env?: ConnectionEnvironment): number {
   }
 }
 
+/** Mirror the effective Rust write policy even before server updates propagate. */
+export function effectiveConnectionSafety(profile?: DataSourceProfile, parent?: DataSourceProfile) {
+  const server = profile?.serverSourceId && parent?.id === profile.serverSourceId ? parent : undefined;
+  return {
+    environment: environmentRestrictiveness(server?.environment) > environmentRestrictiveness(profile?.environment)
+      ? server?.environment : profile?.environment,
+    readOnlyLock: Boolean(profile?.readOnlyLock || server?.readOnlyLock || (profile?.serverSourceId && !server)),
+  };
+}
+
 export function isSavedConnection(profile: Pick<DataSourceProfile, "serverSourceId">): boolean {
   return !profile.serverSourceId;
 }

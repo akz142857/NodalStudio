@@ -1,0 +1,114 @@
+import { readPipelineResult, isPipelineImplementation, type PipelineHandoff, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
+
+export const pipelineStages = ["plan", "build", "check", "deliver"] as const;
+export type PipelineStage = typeof pipelineStages[number];
+
+export function currentPipelineRuns(runs: readonly PipelineRun[]) {
+  const attempts = new Map<string, PipelineRun>();
+  for (const run of runs) {
+    const key = `${run.planId}:${run.planVersion}:${run.stepId}`;
+    const previous = attempts.get(key);
+    if (!previous || run.attempt > previous.attempt) attempts.set(key, run);
+  }
+  return [...attempts.values()];
+}
+
+export function checkoutIssue(value: PipelineHandoff) {
+  return value.checkout.issue ?? (value.checkout.fingerprint === "unavailable" ? "unreadable" : null);
+}
+
+export function matchesPipelineSubmission(
+  submission: PipelinePlan | undefined, current: readonly PipelineRun[], value: PipelineHandoff,
+) {
+  if (!submission || value.planId !== submission.planId || value.planVersion !== submission.planVersion) return false;
+  const verified = value.phase === "ready_for_pr" || value.phase === "verified";
+  if (verified && (checkoutIssue(value) || !current.length || value.steps.length !== current.length)) return false;
+  const attempts = new Map(current.map(run => [run.stepId, run]));
+  if (new Set(value.steps.map(step => step.stepId)).size !== value.steps.length) return false;
+  return value.steps.every(step => {
+    const run = attempts.get(step.stepId);
+    return run?.id === step.runId && run.state === step.state && (!verified || run.state === "completed");
+  });
+}
+
+export function pipelineProgress({
+  submission, runs, handoff, planning, planApproval, humanQuestion, planningBlocked, linkedPr, done, loading, unavailable,
+}: {
+  submission?: PipelinePlan;
+  runs: readonly PipelineRun[];
+  handoff?: PipelineHandoff | null;
+  planning?: boolean;
+  planApproval?: boolean;
+  humanQuestion?: boolean;
+  planningBlocked?: boolean;
+  linkedPr?: boolean;
+  done?: boolean;
+  loading?: boolean;
+  unavailable?: boolean;
+}) {
+  const active = runs.filter(run => run.state === "running" || run.state === "claimed");
+  const approval = runs.find(run => run.state === "awaiting_approval");
+  const interrupted = runs.find(run => run.state === "interrupted" && !run.recoveredAtMs);
+  const problem = runs.find(run => run.state === "failed") ?? runs.find(run => run.state === "blocked")
+    ?? runs.find(run => run.state === "cancelled" || run.state === "interrupted");
+  const work = approval ?? interrupted ?? problem ?? active.find(isPipelineImplementation) ?? active[0]
+    ?? runs.find(run => isPipelineImplementation(run) && run.state === "queued") ?? runs.find(run => run.state === "queued");
+  const stage: PipelineStage = work && isPipelineImplementation(work) ? "build" : "check";
+  if (done) return { stage: "deliver", status: "finished", tone: "success" } as const;
+  if (planApproval) return { stage: "plan", status: "planApproval", tone: "warning" } as const;
+  if (humanQuestion) return { stage: "plan", status: "question", tone: "warning" } as const;
+  if (planning && (!submission || (problem && problem.state !== "cancelled"))) return { stage: "plan", status: "planning", tone: "active" } as const;
+  if (planningBlocked) return { stage: "plan", status: "planningBlocked", tone: "danger" } as const;
+  if (unavailable) return { stage: "plan", status: "unavailable", tone: "warning" } as const;
+  if (!submission && linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
+  if (!submission) return loading
+    ? { stage: "plan", status: "loading", tone: "neutral" } as const
+    : { stage: "plan", status: "new", tone: "neutral" } as const;
+  if (approval) return { stage: isPipelineImplementation(approval) ? "plan" : stage, status: "approval", tone: "warning" } as const;
+  if (interrupted) return { stage, status: "interrupted", tone: "warning" } as const;
+  if (problem) {
+    if (problem.state === "failed") return { stage, status: "rework", tone: "danger" } as const;
+    if (problem.state === "cancelled") return { stage, status: "cancelled", tone: "neutral" } as const;
+    if (problem.state === "interrupted") return { stage, status: "recovered", tone: "warning" } as const;
+    return { stage, status: "blocked", tone: "danger" } as const;
+  }
+  if (active.some(run => run.stepId === "project-baseline")) return { stage: "check", status: "baseline", tone: "active" } as const;
+  if (active.length) return { stage, status: stage === "build" ? "building" : "checking", tone: "active" } as const;
+  if (submission.paused && runs.some(run => run.state === "queued")) {
+    return { stage, status: "paused", tone: "warning" } as const;
+  }
+  if (work) return { stage, status: "queued", tone: "neutral" } as const;
+  if (handoff?.phase === "stale") return { stage: "check", status: "stale", tone: "warning" } as const;
+  if (runs.some(run => readPipelineResult(run)?.verification?.classification === "existing")) return { stage: "check", status: "existing", tone: "warning" } as const;
+  if (handoff?.phase === "blocked") return { stage: "check", status: "blocked", tone: "warning" } as const;
+  if (linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
+  if (handoff?.phase === "ready_for_pr") return { stage: "deliver", status: "draft", tone: "success" } as const;
+  if (handoff?.phase === "verified") return { stage: "deliver", status: "verified", tone: "success" } as const;
+  if (runs.length && runs.every(run => run.state === "completed")) {
+    return { stage: "deliver", status: "results", tone: "neutral" } as const;
+  }
+  return { stage: "plan", status: "queued", tone: "neutral" } as const;
+}
+
+// The scheduler may append a prerequisite (such as project-tests) after its reviewer.
+// Keep independent steps in plan order, and tolerate incomplete plans from older clients.
+export function orderedPipelineRuns(
+  runs: readonly PipelineRun[],
+  plan: readonly { id: string; dependsOn: readonly string[] }[],
+  evidence: readonly { stepId: string }[] = [],
+) {
+  const pending = new Map(runs.map(run => [run.stepId, run]));
+  const dependencies = new Map(plan.map(step => [step.id, step.dependsOn]));
+  const started = runs.filter(run => run.startedAtMs != null)
+    .sort((a, b) => a.startedAtMs! - b.startedAtMs!);
+  const order = new Set(["project-baseline", ...plan.map(step => step.id), ...started.map(run => run.stepId),
+    ...evidence.map(step => step.stepId), ...pending.keys()]);
+  const ordered: PipelineRun[] = [];
+  while (pending.size) {
+    const id = [...order].find(id => pending.has(id) && !dependencies.get(id)?.some(dep => pending.has(dep)));
+    if (!id) break;
+    ordered.push(pending.get(id)!);
+    pending.delete(id);
+  }
+  return [...ordered, ...pending.values()];
+}

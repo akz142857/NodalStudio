@@ -1,3 +1,4 @@
+import { isKeyboardComposing } from "../keyboard-composition";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
@@ -117,6 +118,7 @@ export function TerminalTabMenu({
   }
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || isKeyboardComposing(event.nativeEvent)) return;
     if (event.key === "Tab") {
       onDismiss(true);
       event.stopPropagation();

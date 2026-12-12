@@ -1,3 +1,4 @@
+import { isKeyboardComposing } from "./keyboard-composition";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import type { NavigationReorderProps } from "./use-navigation-reorder";
@@ -66,6 +67,7 @@ export function Segmented<T extends string>({
           onClick={() => onChange(option.value)}
           onContextMenu={onOptionContextMenu ? (event) => onOptionContextMenu(option, event) : undefined}
           onKeyDown={(event) => {
+            if (event.defaultPrevented || isKeyboardComposing(event.nativeEvent)) return;
             const { key } = event;
             if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
             const group = event.currentTarget.parentElement;

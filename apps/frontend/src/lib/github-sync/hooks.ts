@@ -592,6 +592,8 @@ export interface UseGitHubTaskStatusSyncOptions {
   enabled?: boolean;
   visible?: boolean;
   seedFromCache?: boolean;
+  cacheOnly?: boolean;
+  pollChecks?: boolean;
 }
 
 export interface UseGitHubTaskStatusSyncResult {
@@ -621,7 +623,10 @@ export function useGitHubTaskStatusSync(
   const hasTarget = Boolean(
     safeHost && safeOwner && safeRepo && options.kind && options.number != null && options.number > 0,
   );
-  const isEnabled = Boolean(ctxClient) && Boolean(options.enabled ?? true) && hasTarget;
+  const canReadCache = Boolean(ctxClient) && Boolean(options.enabled ?? true) && hasTarget;
+  const cacheOnly = options.cacheOnly ?? false;
+  const pollChecks = options.pollChecks ?? false;
+  const isEnabled = canReadCache && !cacheOnly;
 
   const hostKey = safeHost.trim().toLowerCase();
   const repoKey = useMemo(
@@ -633,16 +638,18 @@ export function useGitHubTaskStatusSync(
     [safeHost, safeOwner, safeRepo, safeKind, safeNumber],
   );
   const queryKey = useMemo(
-    () =>
-      githubKeys.taskStatus({
+    () => {
+      const key = githubKeys.taskStatus({
         host: safeHost,
         owner: safeOwner,
         repo: safeRepo,
         accountId,
         kind: safeKind,
         number: safeNumber,
-      }),
-    [safeHost, safeOwner, safeRepo, accountId, safeKind, safeNumber],
+      });
+      return pollChecks ? [...key, "poll-checks"] as const : key;
+    },
+    [safeHost, safeOwner, safeRepo, accountId, safeKind, safeNumber, pollChecks],
   );
 
   const manualRefreshRef = useRef(false);
@@ -654,7 +661,7 @@ export function useGitHubTaskStatusSync(
 
   // Local-First cold seed for lightweight status snapshot.
   useEffect(() => {
-    if (!isEnabled || !seedFromCache) return;
+    if (!canReadCache || !seedFromCache) return;
     if (effectiveClient.getQueryData<GitHubTaskStatusSnapshot>(queryKey) !== undefined) {
       return;
     }
@@ -689,7 +696,7 @@ export function useGitHubTaskStatusSync(
     return () => {
       cancelled = true;
     };
-  }, [isEnabled, seedFromCache, effectiveClient, queryKey, safeHost, safeOwner, safeRepo, safeKind, safeNumber, accountId]);
+  }, [canReadCache, seedFromCache, effectiveClient, queryKey, safeHost, safeOwner, safeRepo, safeKind, safeNumber, accountId]);
 
   const queryResult = useQuery<GitHubTaskStatusSnapshot, Error>(
     {
@@ -710,7 +717,7 @@ export function useGitHubTaskStatusSync(
         const cachedTone = normalizeGitHubCheckTone(cached?.checkState ?? null);
         const includeChecks =
           safeKind === "pr" &&
-          (isManual || !cached || cached.checkState == null || cachedTone === "pending");
+          (pollChecks || isManual || !cached || Boolean(cached.checksError) || cached.checkState == null || cachedTone === "pending");
 
         try {
           const snapshot = await githubGetTaskStatus({
@@ -726,15 +733,15 @@ export function useGitHubTaskStatusSync(
             background: !isManual,
           });
 
-          // If checks were intentionally skipped for a settled headSha and the response omitted them,
-          // retain the known settled check summary so future polls stay cheap and UI doesn't flicker.
+          // Keep the previous CI evidence on the same head when the check fetch fails or is skipped.
           const sameHeadSha =
             cached != null &&
             cached.headSha != null &&
             snapshot.headSha != null &&
             cached.headSha === snapshot.headSha;
-          const effectiveSnapshot: GitHubTaskStatusSnapshot =
-            !includeChecks && snapshot.checkState == null && sameHeadSha && cached.checkState != null
+          const effectiveSnapshot: GitHubTaskStatusSnapshot = snapshot.checksError && sameHeadSha && cached.checksSyncedAt
+            ? { ...snapshot, checks: cached.checks, checkState: cached.checkState, checksSyncedAt: cached.checksSyncedAt }
+            : !includeChecks && snapshot.checkState == null && sameHeadSha && cached.checkState != null
               ? {
                   ...snapshot,
                   checkState: cached.checkState,
@@ -744,11 +751,12 @@ export function useGitHubTaskStatusSync(
 
           signal.throwIfAborted();
           const latestStore = useGitHubSyncStore.getState();
+          const checksRateLimited = parseGitHubError(effectiveSnapshot.checksError).code === "rate_limited";
           latestStore.recordRateLimit(
             safeHost,
-            effectiveSnapshot.rateLimitRemaining,
-            effectiveSnapshot.rateLimitResetAt,
-            false,
+            checksRateLimited ? 0 : effectiveSnapshot.rateLimitRemaining,
+            checksRateLimited ? null : effectiveSnapshot.rateLimitResetAt,
+            checksRateLimited,
           );
           latestStore.backfillTaskStatus(safeHost, safeOwner, safeRepo, effectiveSnapshot);
           return effectiveSnapshot;
@@ -765,7 +773,7 @@ export function useGitHubTaskStatusSync(
         const rateLimit = store.rateLimitByHost[hostKey];
         const lastMutationMs = store.recentMutationByRepo[repoKey];
         const snap = query.state.data ?? store.liveStatusByItem[itemKey];
-        const hasPendingCi = normalizeGitHubCheckTone(snap?.checkState ?? null) === "pending";
+        const hasPendingCi = Boolean(snap?.checksError) || normalizeGitHubCheckTone(snap?.checkState ?? null) === "pending";
 
         return computeAdaptiveIntervalMs({
           enabled: isEnabled,
@@ -794,9 +802,10 @@ export function useGitHubTaskStatusSync(
 
   const { refetch } = queryResult;
   const refreshNow = useCallback(async () => {
+    if (cacheOnly) return;
     manualRefreshRef.current = true;
     await refetch();
-  }, [refetch]);
+  }, [cacheOnly, refetch]);
 
   return {
     data: queryResult.data,

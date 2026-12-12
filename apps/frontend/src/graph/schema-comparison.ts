@@ -1,3 +1,4 @@
+import { indexTableChanges, modelTableKey } from "./model-table-changes";
 import type { DatabaseSnapshot, SchemaChangeSet, TableDefinition } from "../platform";
 import type { ForeignKeyDefinition } from "../platform/types";
 
@@ -20,7 +21,7 @@ export interface ComparisonTable {
   relations: ComparisonRelation[];
 }
 
-const keyOf = (table: TableDefinition) => JSON.stringify([table.key.schema, table.key.name]);
+const keyOf = (table: TableDefinition) => modelTableKey(table.key);
 const sameDefinition = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
 /** Coverage diagnostics do not describe a schema change. Compare only captured properties. */
@@ -42,25 +43,28 @@ export function comparisonTables(
   before: DatabaseSnapshot | undefined,
   changes: SchemaChangeSet | undefined,
 ): ComparisonTable[] {
-  const comparing = Boolean(changes && changes.afterSnapshotId === after.id);
-  const baseline = comparing && before?.id === changes?.beforeSnapshotId ? before : undefined;
   const afterTables = after.schemas.flatMap((schema) => schema.tables);
+  if (!changes || changes.afterSnapshotId !== after.id) {
+    return afterTables.map((table) => ({
+      schema: table.key.schema, table, inspectionTable: table,
+      relations: table.foreignKeys.map((foreignKey) => ({ foreignKey })),
+    }));
+  }
+  const baseline = before?.id === changes.beforeSnapshotId ? before : undefined;
   const beforeTables = baseline?.schemas.flatMap((schema) => schema.tables) ?? [];
   const oldTables = new Map(beforeTables.map((table) => [keyOf(table), table]));
   const newTables = new Map(afterTables.map((table) => [keyOf(table), table]));
-  const allTables = [...afterTables, ...beforeTables.filter((table) => !newTables.has(keyOf(table)))];
+  const allTables = baseline ? new Map([...newTables, ...[...oldTables].filter(([id]) => !newTables.has(id))]) : newTables;
+  const byTable = indexTableChanges(allTables, changes.operations);
 
-  return allTables.map((definition): ComparisonTable => {
-    const current = newTables.get(keyOf(definition));
-    const previous = oldTables.get(keyOf(definition));
-    const tableId = `${definition.key.schema}.${definition.key.name}`;
-    const operations = comparing ? changes?.operations.filter((operation) =>
-      operation.object.kind === "table"
-        ? operation.object.schema === definition.key.schema && operation.object.name === definition.key.name
-        : ["column", "primaryKey", "foreignKey", "index", "constraint"].includes(operation.object.kind) && operation.object.schema === tableId) ?? [] : [];
-    const changeStatus: ChangeStatus | undefined = !comparing ? undefined : baseline && !current ? "deleted"
-      : (baseline && !previous) || operations.some((operation) => operation.operationType === "addTable") ? "added"
-      : operations.length || (previous && current && !sameTableStructure(previous, current)) ? "modified" : undefined;
+  return Array.from(allTables, ([id, definition]): ComparisonTable => {
+    const current = newTables.get(id);
+    const previous = oldTables.get(id);
+    const change = byTable.get(id);
+    const operations = change?.operations ?? [];
+    const changeStatus: ChangeStatus | undefined = baseline && !current ? "deleted"
+      : (baseline && !previous) || change?.status === "added" ? "added"
+      : change || (previous && current && !sameTableStructure(previous, current)) ? "modified" : undefined;
 
     // A missing virtual-table module is a coverage gap, not evidence of removed fields.
     if (current && previous && (current.sqlite?.columnsUnavailable || previous.sqlite?.columnsUnavailable)) {
@@ -76,7 +80,7 @@ export function comparisonTables(
     const relations: ComparisonRelation[] = (current?.foreignKeys ?? []).map((foreignKey) => {
       const old = previous?.foreignKeys.find((candidate) => candidate.name === foreignKey.name);
       const matchingOperations = operations.filter((operation) => operation.object.kind === "foreignKey" && operation.object.name === foreignKey.name);
-      const status = !comparing ? undefined : baseline
+      const status = baseline
         ? !old ? "added" : !sameDefinition(old, foreignKey) ? "modified" : undefined
         : matchingOperations.some((operation) => operation.operationType === "addForeignKey")
           ? matchingOperations.some((operation) => operation.operationType === "dropForeignKey") ? "modified" : "added" : undefined;
@@ -89,10 +93,9 @@ export function comparisonTables(
       }
     }
 
-    if (!comparing) return { schema: definition.key.schema, table: definition, inspectionTable: definition, relations };
-
-    const columns = [...(current?.columns ?? []), ...(previous?.columns.filter((column) =>
-      !current?.columns.some((candidate) => candidate.name === column.name)) ?? [])]
+    const oldColumns = new Map(previous?.columns.map((column) => [column.name, column]));
+    const newColumns = new Map(current?.columns.map((column) => [column.name, column]));
+    const columns = [...newColumns.values(), ...[...oldColumns.values()].filter((column) => !newColumns.has(column.name))]
       .sort((left, right) => left.ordinalPosition - right.ordinalPosition);
     const renames = new Map<string, string>();
     for (const operation of operations.filter((operation) => operation.operationType === "renameColumn")) {
@@ -100,20 +103,21 @@ export function comparisonTables(
         `${column.name}: ${column.formattedType}${column.nullable ? " nullable" : " not null"}`) ?? [];
       if (matches.length === 1) renames.set(operation.object.name, matches[0].name);
     }
+    const renamed = new Set(renames.values());
     const columnChanges = Object.fromEntries(columns.map((column) => {
-      const old = previous?.columns.find((candidate) => candidate.name === column.name);
-      const next = current?.columns.find((candidate) => candidate.name === column.name);
+      const old = oldColumns.get(column.name);
+      const next = newColumns.get(column.name);
       const status: ChangeStatus | undefined = changeStatus === "deleted" ? "deleted" : changeStatus === "added" ? "added"
-        : baseline ? !next ? "deleted" : !old ? [...renames.values()].includes(column.name) ? "modified" : "added"
+        : baseline ? !next ? "deleted" : !old ? renamed.has(column.name) ? "modified" : "added"
           : !sameDefinition(old, next) ? "modified" : undefined
         : operations.some((operation) => operation.object.kind === "column" && operation.object.name === column.name && operation.operationType === "addColumn") ? "added"
-          : operations.some((operation) => operation.object.kind === "column" && operation.object.name === column.name && operation.operationType === "alterColumn") || [...renames.values()].includes(column.name) ? "modified" : undefined;
+          : operations.some((operation) => operation.object.kind === "column" && operation.object.name === column.name && operation.operationType === "alterColumn") || renamed.has(column.name) ? "modified" : undefined;
       return [column.name, status];
     }));
     const columnNotes = Object.fromEntries<string>([
       ...columns.map((column): [string, string] => {
-        const old = previous?.columns.find((candidate) => candidate.name === column.name);
-        const next = current?.columns.find((candidate) => candidate.name === column.name);
+        const old = oldColumns.get(column.name);
+        const next = newColumns.get(column.name);
         const describe = (value: typeof column) => `${value.formattedType}, ${value.nullable ? "nullable" : "not null"}, default: ${value.defaultValue ?? "none"}, comment: ${value.comment ?? "none"}`;
         return [column.name, old && next && columnChanges[column.name] === "modified" ? `Before: ${describe(old)}\nAfter: ${describe(next)}` : columnChanges[column.name] === "deleted" ? "Deleted field · Before snapshot" : ""];
       }),
