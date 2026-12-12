@@ -1,13 +1,15 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { ActionIcon } from "../ActionIcon";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { openAgentPipelineConversation, readPipelineResult, type PipelineRun } from "../../platform/agent-pipeline";
 import type { LocalAgentSession } from "../../platform/local-agent-sessions";
 
-export function PipelineConversationButton({ projectPath, repoKey, run, onOpen }: {
+export function PipelineConversationButton({ projectPath, repoKey, run, onOpen, compact }: {
   projectPath: string;
   repoKey: string;
   run: PipelineRun;
+  compact?: boolean;
   onOpen: (session: LocalAgentSession) => void;
 }) {
   const { t } = useI18n();
@@ -24,8 +26,9 @@ export function PipelineConversationButton({ projectPath, repoKey, run, onOpen }
   if (!result?.providerSessionId || result.contractViolation
     || (run.state !== "completed" && run.state !== "failed")) return null;
   return <>
-    <Button size="small" variant="ghost" disabled={open.isPending} onClick={() => open.mutate()}>
-      {t("agentPipeline.openConversation")}
+    <Button size="small" variant="ghost" disabled={open.isPending} onClick={() => open.mutate()}
+      title={compact ? t("agentPipeline.openConversation") : undefined} aria-label={t("agentPipeline.openConversation")}>
+      {compact ? <ActionIcon name="sidebarLeft" /> : t("agentPipeline.openConversation")}
     </Button>
     {open.isError && <p role="alert">{String(open.error)}</p>}
   </>;

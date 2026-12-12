@@ -1,5 +1,7 @@
+import { useId, useState } from "react";
 import { useI18n } from "../../i18n";
 import { isPipelineImplementation, type PipelineEvent, type PipelineRun } from "../../platform/agent-pipeline";
+import { ActionIcon } from "../ActionIcon";
 import { Button } from "../../design-system/Button";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 
@@ -28,19 +30,26 @@ export function PipelineActivity({ events, runs, live, taskByEvent, openTask }: 
   openTask?: (task: AgentTaskRecord) => void;
 }) {
   const { t, formatDate } = useI18n();
-  const history = events.filter(event => Object.hasOwn(activityLabels, event.kind)).slice(live ? -4 : -12);
-  if (!history.length) return null;
+  const listId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const available = events.filter(event => Object.hasOwn(activityLabels, event.kind));
+  if (!available.length) return null;
+  const history = available.slice(live ? (expanded ? 0 : -4) : -12).reverse();
+  const today = new Date().toDateString();
   const byId = new Map(runs.map(run => [run.id, run]));
-  const rows = <ol className={live ? "agents-pipeline-activity-list" : undefined}
+  const rows = <ol id={listId} className={live ? "agents-pipeline-activity-list" : undefined}
     role={live ? "log" : undefined} aria-label={live ? t("agentPipeline.projectActivity") : undefined}>
-      {(live ? history : [...history].reverse()).map(event => {
+      {history.map(event => {
         const when = new Date(event.atMs);
         const run = event.runId ? byId.get(event.runId) : undefined;
         const task = taskByEvent?.(event);
         const label = event.kind === "started" && run && !isPipelineImplementation(run)
           ? "agentPipeline.state.checking" : activityLabels[event.kind as keyof typeof activityLabels];
         return <li key={event.sequence}>
-          <time dateTime={when.toISOString()}>{formatDate(when, "local", { timeStyle: "medium" })}</time>
+          <time dateTime={when.toISOString()} title={formatDate(when, "local")}>
+            {live && when.toDateString() !== today && <span>{formatDate(when, "local", { month: "short", day: "numeric" })}</span>}
+            {formatDate(when, "local", { timeStyle: "medium" })}
+          </time>
           {task && (openTask ? <Button size="small" variant="ghost" onClick={() => openTask(task)}>{task.title}</Button>
             : ` · ${task.title}`)}
           {!live && " · "}
@@ -49,7 +58,13 @@ export function PipelineActivity({ events, runs, live, taskByEvent, openTask }: 
       })}
     </ol>;
   if (live) return <section className="agents-pipeline-activity">
-    <h3>{t("agentPipeline.projectActivity")}</h3>
+    <div className="pipeline-activity-heading">
+      <h3><ActionIcon name="history" />{t("agentPipeline.projectActivity")}</h3>
+      {available.length > 4 && <Button variant="ghost" size="small" aria-controls={listId} aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>
+        {expanded ? t("agentPipeline.board.showLess") : t("agentPipeline.board.showMore", { count: available.length - 4 })}
+      </Button>}
+    </div>
     {rows}
   </section>;
   return <details className="agents-task-disclosure">

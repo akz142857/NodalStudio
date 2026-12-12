@@ -1,3 +1,4 @@
+import { useState, type ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -8,9 +9,10 @@ import {
 } from "../../platform/agent-pipeline";
 import { listAgentTasks } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { PipelineTokenUsage } from "./PipelineTokenUsage";
 import { MissionPipeline } from "./MissionPipeline";
 import { ProjectPipelineBoard } from "./ProjectPipelineBoard";
-import { ProjectPipelineOverview } from "./ProjectPipelineOverview";
+
 
 vi.mock("../../platform", () => ({
   getPlatform: () => ({ getRuntimeInfo: () => Promise.resolve({ distribution: "community" }) }),
@@ -47,6 +49,11 @@ function submission(step: PipelineRun): ProjectPipeline {
   };
 }
 
+function TestBoard(props: Omit<ComponentProps<typeof ProjectPipelineBoard>, "view" | "onViewChange">) {
+  const [view, setView] = useState({ workers: false, engine: "", status: "" });
+  return <ProjectPipelineBoard {...props} view={view} onViewChange={setView} />;
+}
+
 function renderPipeline(onStart?: () => Promise<void>) {
   render(<QueryClientProvider client={new QueryClient()}>
     <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" onStart={onStart} />
@@ -68,7 +75,7 @@ it("creates a task from the board and starts planning only when requested", asyn
   const open = vi.fn();
   const start = vi.fn();
   render(<QueryClientProvider client={new QueryClient()}>
-    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-form-example" tasks={[]} onOpenTask={open} onStartTask={start} />
+    <TestBoard projectPath="/workspace" repoKey="task-form-example" tasks={[]} onOpenTask={open} onStartTask={start} />
   </QueryClientProvider>);
   fireEvent.click(screen.getByRole("button", { name: "New Task" }));
   const sheet = screen.getByRole("dialog", { name: "New Task" });
@@ -91,7 +98,7 @@ it("keeps the task sheet open for invalid fields and saves a draft without start
   const open = vi.fn();
   const start = vi.fn();
   render(<QueryClientProvider client={new QueryClient()}>
-    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-sheet-draft" tasks={[]} onOpenTask={open} onStartTask={start} />
+    <TestBoard projectPath="/workspace" repoKey="task-sheet-draft" tasks={[]} onOpenTask={open} onStartTask={start} />
   </QueryClientProvider>);
   const trigger = screen.getByRole("button", { name: "New Task" });
   trigger.focus();
@@ -120,7 +127,7 @@ it("keeps the task sheet open for invalid fields and saves a draft without start
 it("leaves Escape to an active IME and returns focus on dismissal", () => {
   vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
   render(<QueryClientProvider client={new QueryClient()}>
-    <ProjectPipelineBoard projectPath="/workspace" repoKey="task-sheet-ime" tasks={[]} onOpenTask={vi.fn()} />
+    <TestBoard projectPath="/workspace" repoKey="task-sheet-ime" tasks={[]} onOpenTask={vi.fn()} />
   </QueryClientProvider>);
   const trigger = screen.getByRole("button", { name: "New Task" });
   trigger.focus();
@@ -148,7 +155,7 @@ it("moves a task through implementation, local tests and delivery based on actua
   const open = vi.fn();
   const client = new QueryClient();
   render(<QueryClientProvider client={client}>
-    <ProjectPipelineBoard projectPath="/workspace" repoKey="repo" tasks={[task]} onOpenTask={open} />
+    <TestBoard projectPath="/workspace" repoKey="repo" tasks={[task]} onOpenTask={open} />
   </QueryClientProvider>);
   const initial = await screen.findByRole("button", { name: /CSV export.*Ready to plan/ });
   expect(initial.closest("[data-stage]")).toHaveAttribute("data-stage", "plan");
@@ -321,18 +328,25 @@ it("filters project workers without changing the live project counts", async () 
     ],
   });
   render(<QueryClientProvider client={new QueryClient()}>
-    <ProjectPipelineOverview projectPath="/workspace" repoKey="repo" tasks={[]} />
+    <TestBoard onOpenTask={vi.fn()} projectPath="/workspace" repoKey="repo" tasks={[]} />
   </QueryClientProvider>);
-  fireEvent.click(await screen.findByText("Workers and activity"));
-  expect(await screen.findByText(/2 running · 1 queued/)).toBeVisible();
-  fireEvent.change(screen.getByLabelText("Run status"), { target: { value: "checking" } });
-  expect(screen.getByText("Local tests · Checking")).toBeVisible();
-  expect(screen.queryByText("Claude Code · Running")).not.toBeInTheDocument();
-  fireEvent.change(screen.getByLabelText("Run status"), { target: { value: "" } });
-  fireEvent.change(screen.getByLabelText("Engine"), { target: { value: "claude_code" } });
-  expect(screen.getByText("Claude Code · Running")).toBeVisible();
-  expect(screen.queryByText("Codex · Queued")).not.toBeInTheDocument();
-  expect(screen.getByText(/2 running · 1 queued/)).toBeVisible();
+  fireEvent.click(await screen.findByRole("radio", { name: "Workers and activity" }));
+  const workers = within(await screen.findByRole("region", { name: "Workers" }));
+  expect(workers.getByText("2")).toBeVisible();
+  expect(workers.getByText("1")).toBeVisible();
+  fireEvent.change(workers.getByLabelText("Run status"), { target: { value: "checking" } });
+  expect(workers.getByText("test")).toBeVisible();
+  expect(workers.queryByText("implementation")).not.toBeInTheDocument();
+  fireEvent.change(workers.getByLabelText("Run status"), { target: { value: "" } });
+  fireEvent.change(workers.getByLabelText("Engine"), { target: { value: "claude_code" } });
+  expect(workers.getByText("implementation")).toBeVisible();
+  expect(workers.queryByText("review")).not.toBeInTheDocument();
+  expect(workers.getByText("2")).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Task board" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Workers and activity" }));
+  expect(screen.getByLabelText("Engine")).toHaveValue("claude_code");
+  fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+  expect(screen.getByText("review")).toBeVisible();
 });
 
 it("counts native usage once per run across attempts and leaves missing reports unknown", async () => {
@@ -347,12 +361,83 @@ it("counts native usage once per run across attempts and leaves missing reports 
     ],
   });
   render(<QueryClientProvider client={new QueryClient()}>
-    <ProjectPipelineOverview projectPath="/workspace" repoKey="repo" tasks={[]} />
+    <TestBoard onOpenTask={vi.fn()} projectPath="/workspace" repoKey="repo" tasks={[]} />
   </QueryClientProvider>);
-  fireEvent.click(await screen.findByText("Workers and activity"));
-  fireEvent.click(await screen.findByText("Reported token usage"));
-  expect(screen.getByText("Claude Code · 107 tokens · Unreported runs 1")).toBeVisible();
-  expect(screen.getByText("Gemini · Tokens unreported")).toBeVisible();
+  fireEvent.click(await screen.findByRole("radio", { name: "Workers and activity" }));
+  const usage = within(await screen.findByRole("region", { name: "Reported token usage" }));
+  expect(usage.getByText("1 of 3 runs reported")).toBeVisible();
+  expect(usage.getByText("Claude Code").closest("li")).toHaveTextContent(/107.*100%.*Unreported runs 1/);
+  expect(usage.getByText("Gemini").closest("li")).toHaveTextContent("Unreported");
+});
+
+it("shows small engine shares without rounding the largest engine up to all usage", () => {
+  const completed: PipelineRun = { ...run, startedAtMs: 100, state: "completed" };
+  render(<PipelineTokenUsage runs={[
+    { ...completed, id: "small", resultJson: JSON.stringify({ usage: { totalTokens: 190 } }) },
+    { ...completed, id: "large", engine: "codex", resultJson: JSON.stringify({ usage: { totalTokens: 654442 } }) },
+    { ...completed, id: "local", engine: "local_test", resultJson: JSON.stringify({ usage: { totalTokens: 100 } }) },
+  ]} />);
+  expect(screen.getByText("654,632")).toBeVisible();
+  expect(screen.getByText("Codex").closest("li")).toHaveTextContent("99.97%");
+  expect(screen.getByText("Claude Code").closest("li")).toHaveTextContent("0.03%");
+  expect(screen.getByText("2 of 2 runs reported")).toBeVisible();
+});
+
+it("distinguishes actual zero from missing, invalid and in-flight token reports", () => {
+  const pending: PipelineRun = { ...run, state: "running", startedAtMs: 100 };
+  const invalid: PipelineRun = { ...pending, id: "invalid", engine: "codex", state: "failed",
+    resultJson: JSON.stringify({ usage: { totalTokens: -2 } }) };
+  const { rerender } = render(<PipelineTokenUsage runs={[pending, invalid]} />);
+  expect(screen.getByText("—")).toBeVisible();
+  expect(screen.getByText("0 of 1 runs reported")).toBeVisible();
+  expect(screen.getByText("Claude Code").closest("li")).toHaveTextContent("No data yet");
+  expect(screen.getByText("Codex").closest("li")).toHaveTextContent("Unreported");
+  rerender(<PipelineTokenUsage runs={[{ ...pending, state: "completed",
+    resultJson: JSON.stringify({ usage: { totalTokens: 0 } }) }, invalid]} />);
+  expect(screen.getByText("1 of 2 runs reported")).toBeVisible();
+  expect(screen.getByText("Claude Code").closest("li")).toHaveTextContent("0");
+  expect(screen.queryByText(/%/)).not.toBeInTheDocument();
+});
+
+it("shows the latest project events first and expands earlier history without changing views", async () => {
+  const snapshot = submission(run);
+  vi.mocked(getAgentPipeline).mockResolvedValue({ ...snapshot, events: Array.from({ length: 6 }, (_, sequence) =>
+    ({ ...snapshot.events[0], sequence, atMs: sequence * 1000 })) });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TestBoard projectPath="/workspace" repoKey="repo" tasks={[]} onOpenTask={vi.fn()} />
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("radio", { name: "Workers and activity" }));
+  const log = await screen.findByRole("log");
+  expect(within(log).getAllByRole("listitem")).toHaveLength(4);
+  expect(log.querySelector("time")).toHaveAttribute("datetime", new Date(5000).toISOString());
+  const toggle = screen.getByRole("button", { name: "Show 2 more" });
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(within(log).getAllByRole("listitem")).toHaveLength(6);
+  fireEvent.click(toggle);
+  expect(within(log).getAllByRole("listitem")).toHaveLength(4);
+});
+
+it("routes worker and activity actions to the selected task and checkout", async () => {
+  const task: AgentTaskRecord = {
+    id: "task", repoKey: "repo", title: "Export", goal: "Export orders", acceptanceCriteria: "Headers",
+    stage: "plan", revision: 1, deviceWorktreePath: "/workspace/task", baseCommit: null, targetCommit: null,
+    isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
+  };
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
+  const open = vi.fn();
+  const changes = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TestBoard projectPath="/workspace" repoKey="repo" tasks={[task]} onOpenTask={open} onOpenChanges={changes} />
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("radio", { name: "Workers and activity" }));
+  const workers = within(await screen.findByRole("region", { name: "Workers" }));
+  fireEvent.click(workers.getByRole("button", { name: /Export/ }));
+  expect(open).toHaveBeenCalledWith(task);
+  fireEvent.click(workers.getByRole("button", { name: "Changes" }));
+  expect(changes).toHaveBeenCalledWith("/workspace/task", "branch");
+  fireEvent.click(within(screen.getByRole("log")).getByRole("button", { name: "Export" }));
+  expect(open).toHaveBeenCalledTimes(2);
 });
 
 it("opens the worker saved under the selected pipeline run", async () => {

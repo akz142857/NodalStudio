@@ -1,133 +1,128 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import { getPlatform } from "../../platform";
-import { pipelineRunDisplayState, readPipelineResult, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
+import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
+import { pipelineRunDisplayState, type PipelineRun } from "../../platform/agent-pipeline";
 import type { LocalAgentSession } from "../../platform/local-agent-sessions";
+import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import { PipelineConversationButton } from "./PipelineConversationButton";
-import { currentPipelineRuns } from "./pipeline-progress";
-import { useProjectPipeline } from "./use-project-pipeline";
+import { PipelineTokenUsage } from "./PipelineTokenUsage";
+import type { currentPipelineTasks } from "./pipeline-presence";
 
 const filters: ReturnType<typeof pipelineRunDisplayState>[] = [
   "running", "checking", "cancelling", "claimed", "queued", "awaiting_approval", "blocked", "failed", "interrupted", "completed", "cancelled",
 ];
 
-function reportedTokens(run: PipelineRun): number | null {
-  const total = readPipelineResult(run)?.usage?.totalTokens;
-  return typeof total === "number" && Number.isSafeInteger(total) && total >= 0 ? total : null;
-}
-
-function summarizeUsage(runs: readonly PipelineRun[]) {
-  const usage = new Map<PipelineRun["engine"], { tokens: number; reported: number; unreported: number }>();
-  const byId = new Map(runs.map(run => [run.id, run]));
-  for (const run of byId.values()) {
-    if (run.engine === "local_test") continue;
-    const engine = usage.get(run.engine) ?? { tokens: 0, reported: 0, unreported: 0 };
-    usage.set(run.engine, engine);
-    const tokens = reportedTokens(run);
-    if (tokens !== null) {
-      engine.tokens += tokens;
-      engine.reported += 1;
-    } else if (run.startedAtMs != null && run.state !== "running") {
-      engine.unreported += 1;
-    }
-  }
-  return [...usage.entries()].sort(([a], [b]) => a.localeCompare(b));
-}
-
-export function ProjectPipelineOverview({
-  projectPath, repoKey, tasks, onOpenTask, onOpenChanges, onOpenConversation,
-}: {
+export interface PipelineMonitorProps {
   projectPath: string;
   repoKey: string;
   tasks: readonly AgentTaskRecord[];
-  onOpenTask?: (task: AgentTaskRecord) => void;
+  submissions: ReturnType<typeof currentPipelineTasks>;
+  plansByTask?: ReadonlyMap<string, OrchestratorPlan>;
+  allRuns: readonly PipelineRun[];
+  engine: string;
+  status: string;
+  onFilter: (engine: string, status: string) => void;
+  onOpenTask: (task: AgentTaskRecord) => void;
   onOpenChanges?: (path: string, view: "local" | "branch") => void;
   onOpenConversation?: (session: LocalAgentSession) => void;
-}) {
+  children: ReactNode;
+}
+
+const order = { running: 0, awaiting_approval: 1, interrupted: 2, blocked: 3, failed: 4, claimed: 5, queued: 6, completed: 7, cancelled: 8 };
+
+export function ProjectPipelineOverview({
+  projectPath, repoKey, tasks, submissions, plansByTask, allRuns, engine, status, onFilter,
+  onOpenTask, onOpenChanges, onOpenConversation, children,
+}: PipelineMonitorProps) {
   const { t, formatNumber } = useI18n();
-  const runtime = useQuery({
-    queryKey: ["agent-pipeline-runtime"],
-    queryFn: () => getPlatform().getRuntimeInfo?.() ?? null,
-    networkMode: "always", staleTime: Infinity, retry: false,
-  });
-  const enabled = runtime.data?.distribution === "community";
-  const pipeline = useProjectPipeline(projectPath, repoKey, enabled);
-  const [engine, setEngine] = useState("");
-  const [status, setStatus] = useState("");
-  if (!enabled) return null;
-
-  const submissions = new Map<string, PipelinePlan>();
-  const plans = pipeline.data?.plans ?? [];
-  const allRuns = pipeline.data?.runs ?? [];
-  for (const plan of plans) {
-    if (!submissions.has(plan.taskId)) submissions.set(plan.taskId, plan);
-  }
-  const byVersion = new Map(
-    [...submissions.values()].map(plan => [`${plan.planId}:${plan.planVersion}`, plan]),
-  );
-  const runs = currentPipelineRuns(allRuns.filter(run => byVersion.has(`${run.planId}:${run.planVersion}`)));
-  const engines = [...new Set(runs.map(run => run.engine))].sort();
-  const visible = runs.filter(run => (!engine || run.engine === engine) && (!status || pipelineRunDisplayState(run) === status));
-  const usage = summarizeUsage(allRuns);
-  const count = t("agentPipeline.projectCounts", {
-    running: runs.filter(run => run.state === "running").length,
-    queued: runs.filter(run => run.state === "queued" || run.state === "claimed").length,
-    approval: runs.filter(run => run.state === "awaiting_approval").length,
-  });
   const byTask = new Map(tasks.map(task => [task.id, task]));
-
-  return <details className="agents-mission-group agents-task-disclosure">
-    <summary>{t("agentPipeline.projectRuns")}</summary>
-    <div className="agents-mission-group-card task-mission-evidence">
-      {pipeline.isError && <p role="alert">{t("agentPipeline.loadFailed")}</p>}
-      {pipeline.data && <p className="agents-task-meta">{count}</p>}
-      {usage.length > 0 && <details className="agents-task-disclosure">
-        <summary>{t("agentPipeline.projectUsage")}</summary>
-        <ul>{usage.map(([name, summary]) => <li key={name}>
-          {t(`agentPipeline.engine.${name}`)} · {summary.reported
-            ? t("agentPipeline.reportedTokens", { count: formatNumber(summary.tokens) })
-            : t("agentPipeline.tokensUnreported")}
-          {summary.reported > 0 && summary.unreported > 0
-            && ` · ${t("agentPipeline.unreportedRuns", { count: summary.unreported })}`}
-        </li>)}</ul>
-      </details>}
-      {runs.length > 0 && <>
-        <label className="agents-task-field">
-          {t("agentPipeline.filterEngine")}
-          <select value={engine} onChange={event => setEngine(event.currentTarget.value)}>
+  const rows = [...submissions.values()].flatMap(({ submission, runs }) => {
+    const task = byTask.get(submission.taskId);
+    const plan = plansByTask?.get(submission.taskId);
+    const steps = plan?.id === submission.planId && plan.version === submission.planVersion ? plan.steps : [];
+    return runs.map(run => ({ run, task, path: submission.worktreePath, step: steps.find(item => item.id === run.stepId) }));
+  });
+  const engines = [...new Set(rows.map(({ run }) => run.engine))].sort();
+  const filtered = Boolean(engine || status);
+  const visible = rows.filter(({ run }) => (!engine || run.engine === engine) && (!status || pipelineRunDisplayState(run) === status))
+    .sort((a, b) => order[a.run.state] - order[b.run.state] || b.run.updatedAtMs - a.run.updatedAtMs);
+  const counts = {
+    running: rows.filter(({ run }) => run.state === "running").length,
+    queued: rows.filter(({ run }) => run.state === "queued" || run.state === "claimed").length,
+    approval: rows.filter(({ run }) => run.state === "awaiting_approval").length,
+  };
+  return <div className="pipeline-monitor">
+    <section className="pipeline-workers" aria-label={t("agentPipeline.monitor.workers")}>
+      <dl className="pipeline-worker-counts">
+        {(["running", "queued", "approval"] as const).map(key => <div key={key} data-count={key}>
+          <dt><ActionIcon name={key === "running" ? "play" : key === "queued" ? "history" : "preflight"} />
+            {t(`agentPipeline.monitor.${key}`)}</dt>
+          <dd>{formatNumber(counts[key])}</dd>
+        </div>)}
+      </dl>
+      <div className="pipeline-filters">
+        <h3>{t("agentPipeline.monitor.workers")}</h3>
+        {(rows.length > 0 || filtered) && <>
+          <select aria-label={t("agentPipeline.filterEngine")} value={engine}
+            onChange={event => onFilter(event.currentTarget.value, status)}>
             <option value="">{t("agentPipeline.allEngines")}</option>
             {engines.map(value => <option value={value} key={value}>{t(`agentPipeline.engine.${value}`)}</option>)}
+            {engine && !engines.some(value => value === engine) && <option value={engine}>{t(`agentPipeline.engine.${engine as PipelineRun["engine"]}`)}</option>}
           </select>
-        </label>
-        <label className="agents-task-field">
-          {t("agentPipeline.filterStatus")}
-          <select value={status} onChange={event => setStatus(event.currentTarget.value)}>
+          <select aria-label={t("agentPipeline.filterStatus")} value={status}
+            onChange={event => onFilter(engine, event.currentTarget.value)}>
             <option value="">{t("agentPipeline.allStatuses")}</option>
             {filters.map(value => <option value={value} key={value}>{t(`agentPipeline.state.${value}`)}</option>)}
           </select>
-        </label>
-      </>}
-      {visible.length === 0 && !pipeline.isPending && !pipeline.isError && <p>{t("agentPipeline.noProjectRuns")}</p>}
-      {visible.map(run => {
-        const plan = byVersion.get(`${run.planId}:${run.planVersion}`);
-        const task = plan ? byTask.get(plan.taskId) : undefined;
-        return <div className="agents-task-field" key={run.id}>
-          <strong>{task?.title ?? run.stepId}</strong>
-          <p>{t(`agentPipeline.engine.${run.engine}`)} · {t(`agentPipeline.state.${pipelineRunDisplayState(run)}`)}</p>
-          {run.engine !== "local_test" && run.startedAtMs != null &&
-            <p className="agents-task-meta">{t("agentPipeline.contextUnreported")}</p>}
-          {task && onOpenTask && <Button size="small" variant="ghost" onClick={() => onOpenTask(task)}>{t("agentPipeline.openTask")}</Button>}
-          {onOpenConversation && <PipelineConversationButton projectPath={projectPath}
-            repoKey={repoKey} run={run} onOpen={onOpenConversation} />}
-          {plan && onOpenChanges && <Button size="small" variant="ghost"
-            onClick={() => onOpenChanges(plan.worktreePath, run.state === "completed" ? "branch" : "local")}>
-            {t("activeTask.openChanges")}
+          {filtered && <Button variant="ghost" size="small" onClick={() => onFilter("", "")}>
+            {t("agentPipeline.monitor.clear")}
           </Button>}
-        </div>;
-      })}
+        </>}
+      </div>
+      {!visible.length && <p className="pipeline-monitor-empty" role="status">
+        {filtered ? t("agentPipeline.noProjectRuns") : t("agentPipeline.monitor.empty")}
+      </p>}
+      <ul className="pipeline-worker-list">
+        {visible.map(({ run, task, path, step }) => {
+          const state = pipelineRunDisplayState(run);
+          const title = task?.title ?? step?.title ?? run.stepId;
+          const detail = task && run.engine !== "local_test" ? step?.title ?? t(run.writes
+            ? "agentsWorkspace.orchestrator.modeWrite" : "agentsWorkspace.orchestrator.modeReadOnly") : null;
+          const engineName = t(`agentPipeline.engine.${run.engine}`);
+          const subtitle = detail ? `${engineName} · ${detail}` : engineName;
+          return <li key={run.id}>
+            <div className="pipeline-worker-identity">
+              <span className="pipeline-worker-icon" data-brand={run.engine}>
+                {run.engine === "local_test" ? <ActionIcon name="terminal" /> : <AgentEngineBrandIcon tool={run.engine} />}
+              </span>
+              <div>
+                {task ? <button type="button" className="pipeline-worker-task" onClick={() => onOpenTask(task)}
+                  aria-label={t("agentPipeline.roster.openTask", { task: title })} title={title}><span>{title}</span><ActionIcon name="chevronRight" /></button>
+                  : <strong>{title}</strong>}
+                <small title={subtitle}>{subtitle}</small>
+              </div>
+            </div>
+            <span className="pipeline-worker-state" data-state={state}>{t(`agentPipeline.state.${state}`)}</span>
+            <div className="pipeline-worker-actions">
+              {onOpenConversation && <PipelineConversationButton projectPath={projectPath} compact
+                repoKey={repoKey} run={run} onOpen={onOpenConversation} />}
+              {onOpenChanges && <Button size="small" variant="ghost" title={t("activeTask.openChanges")}
+                aria-label={t("activeTask.openChanges")} onClick={() => onOpenChanges(path, run.state === "completed" ? "branch" : "local")}>
+                <ActionIcon name="diff" />
+              </Button>}
+            </div>
+          </li>;
+        })}
+      </ul>
+      {visible.some(({ run }) => run.engine !== "local_test" && run.startedAtMs != null) &&
+        <small className="pipeline-context-note"><ActionIcon name="info" />{t("agentPipeline.contextUnreported")}</small>}
+    </section>
+    <div className="pipeline-monitor-side">
+      <PipelineTokenUsage runs={allRuns} />
+      {children}
     </div>
-  </details>;
+  </div>;
 }

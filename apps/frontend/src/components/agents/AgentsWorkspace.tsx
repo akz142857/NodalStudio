@@ -187,8 +187,7 @@ import { ProjectMemoryDialog } from "./ProjectMemoryDialog";
 import { bindAgentHandoff, HANDOFF_ENGINES, prepareAgentHandoff, readAgentHandoff, type HandoffEngine, type LocalAgentHandoff } from "../../platform/agent-handoffs";
 import { listProjectMemory, memoryApplies } from "../../platform/project-memory";
 import { TaskMission } from "./TaskMission";
-import { ProjectPipelineBoard } from "./ProjectPipelineBoard";
-import { ProjectPipelineOverview } from "./ProjectPipelineOverview";
+import { ProjectPipelineBoard, type PipelineView } from "./ProjectPipelineBoard";
 import { missingPipelineRoles } from "./pipeline-team";
 import { findSessionTask } from "./task-session";
 import { taskGoalPrompt } from "./task-evidence";
@@ -880,6 +879,8 @@ export function AgentsWorkspace({
   const projectPipeline = useProjectPipeline(sessionProjectRoot, repoKey, pipelineAvailable);
   if ((conversationCanvasRepoKey && (!visible || conversationCanvasRepoKey !== repoKey))
     || (taskConversation && (!visible || taskConversation.repoKey !== repoKey))) showConversationCanvas(null);
+  const [pipelineView, setPipelineView] = useState<PipelineView & { repoKey: string }>({ repoKey, workers: false, engine: "", status: "" });
+  if (pipelineView.repoKey !== repoKey) setPipelineView({ repoKey, workers: false, engine: "", status: "" });
   if (pipelineLocation && pipelineLocation.repoKey !== repoKey) setPipelineLocation(null);
   if (locatedConversation && (!visible || locatedConversation.repoKey !== repoKey)) setLocatedConversation(null);
   const showPipeline = pipelineSupported || (nativeSessionsEnabled && pipelineRuntime.isLoading);
@@ -5419,11 +5420,9 @@ Task: `
         </div> : pipelineAvailable ? <ProjectPipelineBoard key={repoKey} projectPath={sessionProjectRoot}
           repoKey={repoKey} tasks={activeRepoTasks} decisionsByTask={pipelineDecisions}
           planningTasks={planningTasks} planningErrors={pipelineStartErrors} plansByTask={pipelinePlansByTask}
-          onOpenTask={openPipelineTask}
-          onStartTask={!pipelineStartBlockedReason ? task => { void startPipelineTask(task); } : undefined}>
-          <ProjectPipelineOverview projectPath={sessionProjectRoot} repoKey={repoKey} tasks={activeRepoTasks}
-            onOpenTask={openPipelineTask} onOpenConversation={locatePipelineConversation} onOpenChanges={onOpenWorktreeChanges} />
-        </ProjectPipelineBoard> : <section className="agents-pipeline-page">
+          view={pipelineView} onViewChange={view => setPipelineView({ ...view, repoKey })}
+          onOpenTask={openPipelineTask} onOpenConversation={locatePipelineConversation} onOpenChanges={onOpenWorktreeChanges}
+          onStartTask={!pipelineStartBlockedReason ? task => { void startPipelineTask(task); } : undefined} /> : <section className="agents-pipeline-page">
           <div className="agents-pipeline-content">
             <header className="agents-pipeline-heading">
               <div>

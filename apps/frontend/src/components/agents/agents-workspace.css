@@ -6406,41 +6406,6 @@ a.agents-user-brief-ref:hover {
   width: min(100%, 290px);
 }
 
-.agents-pipeline-activity {
-  display: grid;
-  gap: 6px;
-  padding: 10px 14px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-group);
-  background: var(--ds-field);
-}
-
-.agents-pipeline-activity h3 {
-  margin: 0;
-  font-size: var(--ds-text-heading);
-}
-
-.agents-pipeline-activity-list {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.agents-pipeline-activity-list li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 8px;
-  color: var(--ds-secondary);
-  font-size: var(--ds-text-caption);
-}
-
-.agents-pipeline-activity-list time {
-  font-variant-numeric: tabular-nums;
-}
-
 .agents-pipeline-lanes,
 .agents-pipeline-cards,
 .agents-pipeline-track {

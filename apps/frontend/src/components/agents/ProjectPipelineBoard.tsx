@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
@@ -7,14 +7,22 @@ import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import type { PendingHumanDecision } from "./agent-orchestration";
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { PipelineActivity } from "./PipelineActivity";
+import { ProjectPipelineOverview, type PipelineMonitorProps } from "./ProjectPipelineOverview";
 import { PipelineLanes } from "./PipelineLanes";
 import { currentPipelineTasks } from "./pipeline-presence";
 import { pipelineProgress, pipelineStages } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
+import "./pipeline-monitor.css";
+
+export interface PipelineView {
+  workers: boolean;
+  engine: string;
+  status: string;
+}
 
 export function ProjectPipelineBoard({
-  projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, children,
-}: {
+  projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange,
+}: Pick<PipelineMonitorProps, "onOpenConversation" | "onOpenChanges"> & {
   projectPath: string;
   repoKey: string;
   tasks: readonly AgentTaskRecord[];
@@ -24,10 +32,12 @@ export function ProjectPipelineBoard({
   plansByTask?: ReadonlyMap<string, OrchestratorPlan>;
   onOpenTask: (task: AgentTaskRecord) => void;
   onStartTask?: (task: AgentTaskRecord) => void;
-  children?: ReactNode;
+  view: PipelineView;
+  onViewChange: (view: PipelineView) => void;
 }) {
   const { t, formatNumber } = useI18n();
   const heading = useId();
+  const group = useId();
   const pipeline = useProjectPipeline(projectPath, repoKey);
   const [creating, setCreating] = useState(false);
   const [expandedStages, setExpandedStages] = useState<readonly string[]>([]);
@@ -71,17 +81,29 @@ export function ProjectPipelineBoard({
   });
   const visibleStages = new Map(lanes.flatMap(lane => lane.shown.map(({ task }) => [task.id, lane.stage] as const)));
 
+  const activity = pipeline.data && <PipelineActivity events={pipeline.data.events} runs={pipeline.data.runs}
+    live openTask={onOpenTask} taskByEvent={event => tasksByPlan.get(`${event.planId}:${event.planVersion}`)} />;
+
   return <section className="agents-pipeline-page" aria-labelledby={heading}>
     <div className="agents-pipeline-content">
       <header className="agents-pipeline-heading">
         <div>
           <h2 id={heading}>{t("agentPipeline.board.title")}</h2>
-          <p>{t("agentPipeline.board.intro")}</p>
+          <p>{view.workers ? t("agentPipeline.monitor.intro") : t("agentPipeline.board.intro")}</p>
         </div>
         <Button variant="primary" onClick={() => setCreating(true)}>
           <ActionIcon name="add" /> {t("agentsWorkspace.newTask")}
         </Button>
       </header>
+      <div className="pipeline-view-switch" role="radiogroup" aria-labelledby={heading}>
+        {[false, true].map(workers => <label key={String(workers)}>
+          <input type="radio" name={group} checked={view.workers === workers}
+            onChange={() => onViewChange({ ...view, workers })} />
+          <span><ActionIcon name={workers ? "viewer" : "grid"} />
+            {workers ? t("agentPipeline.projectRuns") : t("agentPipeline.monitor.board")}
+          </span>
+        </label>)}
+      </div>
       {creating && <NewPipelineTaskSheet repoKey={repoKey} canPlan={Boolean(onStartTask)}
         onDismiss={() => setCreating(false)}
         onCreate={(task, start) => {
@@ -95,7 +117,13 @@ export function ProjectPipelineBoard({
         </Button>
       </p>}
       {!pipeline.data && pipeline.isPending && <p role="status" className="agents-task-meta">{t("agentPipeline.progress.loading")}</p>}
-      {pipeline.data && <>
+      {pipeline.data && view.workers && <ProjectPipelineOverview projectPath={projectPath} repoKey={repoKey}
+        submissions={submissions} plansByTask={plansByTask} allRuns={pipeline.data.runs} tasks={tasks} onOpenTask={onOpenTask}
+        onOpenConversation={onOpenConversation} onOpenChanges={onOpenChanges}
+        engine={view.engine} status={view.status} onFilter={(engine, status) => onViewChange({ ...view, engine, status })}>
+        {activity}
+      </ProjectPipelineOverview>}
+      {pipeline.data && !view.workers && <>
         <dl className="agents-pipeline-metrics">
           {([
             ["total", cards.length],
@@ -106,8 +134,6 @@ export function ProjectPipelineBoard({
             <dd>{formatNumber(count)}</dd>
           </div>)}
         </dl>
-        <PipelineActivity events={pipeline.data.events} runs={pipeline.data.runs} live openTask={onOpenTask}
-          taskByEvent={event => tasksByPlan.get(`${event.planId}:${event.planVersion}`)} />
         {cards.length > 4 && <input type="search" className="agents-pipeline-search" value={search}
           aria-label={t("agentPipeline.board.search")} placeholder={t("agentPipeline.board.search")}
           onChange={event => setSearch(event.currentTarget.value)} />}
@@ -139,8 +165,8 @@ export function ProjectPipelineBoard({
             </li>
           ))}
         </PipelineLanes>
+        {activity}
       </>}
-      {children}
     </div>
   </section>;
 }
