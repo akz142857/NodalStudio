@@ -2110,6 +2110,14 @@ pub(crate) async fn choose_code_review_project(
     else {
         return Ok(None);
     };
+    register_chosen_project(app, root, relocate_id).await.map(Some)
+}
+
+pub(crate) async fn register_chosen_project(
+    app: AppHandle,
+    root: String,
+    relocate_id: Option<Uuid>,
+) -> Result<ProjectInfo, String> {
     let project = with_project_catalog(app.clone(), move |state, file, mut catalog| {
         let project = Project::open(PathBuf::from(root))?;
         let saved = catalog.register(
@@ -2125,7 +2133,7 @@ pub(crate) async fn choose_code_review_project(
     .await?;
     project.resume_language_services(&app);
     project.start_watcher(&app);
-    Ok(Some(project.info.clone()))
+    Ok(project.info.clone())
 }
 
 /// Register only the managed checkout returned by the user's create-and-authorize action.

@@ -113,6 +113,7 @@ pub enum SelectionKind {
     SaveBackup,
     Repository,
     CodeReviewFolder,
+    DocsFolder,
     #[cfg(all(target_os = "macos", not(feature = "code-syntax-only")))]
     CodeExtensionVsix,
     OpenSqlite,
@@ -161,6 +162,9 @@ pub(crate) async fn pick_workspace_path_from(
                 .blocking_pick_file(),
             SelectionKind::SqliteDirectory => picker
                 .set_title("Allow SQLite WAL folder access / 授权 SQLite 所在文件夹")
+                .blocking_pick_folder(),
+            SelectionKind::DocsFolder => picker
+                .set_title("Open documents folder / 打开文档文件夹")
                 .blocking_pick_folder(),
             SelectionKind::CodeReviewFolder => picker
                 .set_title("Open project folder / 打开项目文件夹")
@@ -218,6 +222,7 @@ pub(crate) async fn pick_workspace_path_from(
                 if matches!(
                     kind,
                     SelectionKind::Repository
+                        | SelectionKind::DocsFolder
                         | SelectionKind::CodeReviewFolder
                         | SelectionKind::OpenSqlite
                         | SelectionKind::SqliteDirectory

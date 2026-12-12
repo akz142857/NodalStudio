@@ -749,6 +749,7 @@ export function GlobalNote({ note }: {
     {note.selection && <SchemaObjectMenu name={t("globalNote.selectionActions")} showName={false}
       x={note.selection.x} y={note.selection.y} origin={note.selection.origin} onClose={() => note.setSelection(undefined)}
       actions={[
+        { label: t("docs.saveReply"), run: () => { if (note.selection) window.dispatchEvent(new CustomEvent("nodalstudio:save-reply", { detail: note.selection.text })); } },
         { label: t("globalNote.appendSelection"), run: () => { if (note.selection) note.append(note.selection.text); } },
       ]} />}
   </>;

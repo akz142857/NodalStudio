@@ -84,6 +84,7 @@ mod file_access;
 pub use connection_security::run_askpass_helper;
 mod change_review;
 mod code_view;
+mod docs;
 mod database_export;
 #[cfg(target_os = "macos")]
 mod desktop_menu;
@@ -2520,6 +2521,7 @@ pub fn run() {
         .manage(commands::agent_orchestrator_mcp::AgentOrchestratorState::default())
         .manage(discovery::DiscoveryAiState::default())
         .manage(knowledge::KnowledgeDrafts::default())
+        .manage(docs::Workspace::default())
         .manage(code_view::review::ReviewState::default())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -2644,6 +2646,11 @@ pub fn run() {
                 return true;
             }
             let handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                docs::docs_open,
+                docs::docs_action,
+                docs::docs_folders,
+                docs::docs_review,
+                docs::search::docs_search,
                 save_diagram_export,
                 save_diagram_export_binary,
                 save_schema_report,

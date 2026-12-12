@@ -304,10 +304,11 @@ function mapPrDiffStatus(status: string): CodeReviewChange["kind"] {
   return "modified";
 }
 
-export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
+export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
   eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest,
   offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
+  docsReview?: string;
   api: CodeReviewPlatform;
   layoutStore?: CodeReviewStore;
   allowDefinitions?: boolean;
@@ -383,6 +384,15 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     if (externalModalRequest) setShowProjects(false);
   }
   const [worktreeFocus, setWorktreeFocus] = useState<string>();
+  const [priorDocsReview, setPriorDocsReview] = useState<string>();
+  if (priorDocsReview !== docsReview) {
+    setPriorDocsReview(docsReview);
+    if (docsReview) {
+      setShowProjects(false);
+      setWorktreeFocus(docsReview);
+      setChangesView("local");
+    }
+  }
   const worktreeSwitch = useMutation({
     networkMode: "always",
     scope: projectMutationScope,

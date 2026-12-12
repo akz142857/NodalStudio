@@ -1,54 +1,18 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMediaObjectUrl } from "./use-media-object-url";
+import { useState, type ReactNode } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n } from "../../i18n";
-import type { CodeReviewMedia, CodeReviewMediaKind, CodeReviewPlatform } from "../../platform/code-review";
+import type { CodeReviewMediaKind, CodeReviewPlatform } from "../../platform/code-review";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { codeReviewKeys } from "./code-review-query-keys";
-
-function decodeBase64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = window.atob(base64);
-  const buffer = new ArrayBuffer(binary.length);
-  const bytes = new Uint8Array(buffer);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
 
 function formatByteSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function useMediaObjectUrl(media: CodeReviewMedia | undefined, inlineSvg?: string): string | undefined {
-  const url = useMemo(() => {
-    let blob: Blob | undefined;
-    if (inlineSvg !== undefined) {
-      blob = new Blob([inlineSvg], { type: "image/svg+xml" });
-    } else if (media) {
-      try {
-        blob = new Blob([decodeBase64ToBytes(media.dataBase64)], { type: media.mime });
-      } catch {
-        return undefined;
-      }
-    }
-    if (!blob) return undefined;
-    if (typeof URL.createObjectURL === "function") return URL.createObjectURL(blob);
-    return media && media.kind === "image" ? `data:${media.mime};base64,${media.dataBase64}` : undefined;
-  }, [inlineSvg, media]);
-
-  useEffect(() => {
-    if (!url || !url.startsWith("blob:")) return;
-    return () => {
-      URL.revokeObjectURL(url);
-    };
-  }, [url]);
-
-  return url;
 }
 
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;

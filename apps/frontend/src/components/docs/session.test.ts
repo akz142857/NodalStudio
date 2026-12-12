@@ -1,0 +1,130 @@
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { docs, type Root, type DocumentText } from "../../platform/docs";
+import { Session } from "./session";
+import { capture, prepareMessages } from "./sources";
+import { citations, localPath, relativeLink, wikiLinks, matchesWiki } from "./links";
+
+function deferred() {
+  let resolve!: (value: DocumentText) => void;
+  const promise = new Promise<DocumentText>((done) => {
+    resolve = done;
+  });
+  return { resolve, promise };
+}
+const root: Root = { key: "local", path: "/local", id: "one", git: null, watching: true, name: null };
+let disk: DocumentText;
+let session: Session;
+beforeEach(async () => {
+  localStorage.clear();
+  disk = { text: "初稿", version: "1" };
+  vi.spyOn(docs, "folders").mockResolvedValue([root]);
+  vi.spyOn(docs, "open").mockResolvedValue(root);
+  vi.spyOn(docs, "revision").mockResolvedValue(1);
+  vi.spyOn(docs, "drafts").mockResolvedValue([]);
+  vi.spyOn(docs, "backup").mockResolvedValue();
+  vi.spyOn(docs, "read").mockImplementation(() => Promise.resolve({ ...disk }));
+  vi.spyOn(docs, "save").mockImplementation((_root, _path, text, version) => {
+    if (disk.version !== version) return Promise.reject("conflict");
+    disk = { text, version: String(Number(version) + 1) };
+    return Promise.resolve(disk);
+  });
+  session = new Session();
+  await session.init();
+  await session.open("PRD.md");
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+describe("Docs lifecycle", () => {
+  it("keeps newer input dirty across a slow save, then writes against the new version", async () => {
+    const tab = session.active!;
+    const first = deferred();
+    vi.mocked(docs.save).mockReturnValueOnce(first.promise);
+    session.edit(tab, "first");
+    const pending = session.save(tab);
+    await vi.waitFor(() => expect(docs.save).toHaveBeenCalledTimes(1));
+    session.edit(tab, "second");
+    disk = { text: "first", version: "2" };
+    first.resolve(disk);
+    await pending;
+    expect(tab.dirty).toBe(true);
+    expect(await session.flush()).toBe(true);
+    expect(docs.save).toHaveBeenLastCalledWith(root, "PRD.md", "second", "2");
+    expect(disk.text).toBe("second");
+    expect(docs.backup).toHaveBeenLastCalledWith(root, "PRD.md", null, "3");
+  });
+  it("keeps the local draft and refuses folder changes after external edits", async () => {
+    const tab = session.active!;
+    session.edit(tab, "local");
+    disk = { text: "external", version: "other" };
+    await session.poll(true);
+    expect(tab.conflict).toEqual(disk);
+    await expect(session.switchRoot("other")).rejects.toThrow("pending");
+    expect(docs.open).toHaveBeenCalledTimes(1);
+    expect(docs.save).not.toHaveBeenCalled();
+    expect(tab.text).toBe("local");
+    await session.resolve(tab, false);
+    expect(tab.text).toBe("external");
+  });
+  it("does not silently restore a file deleted on disk", async () => {
+    const tab = session.active!;
+    session.edit(tab, "recover me");
+    vi.mocked(docs.read).mockRejectedValue("missing");
+    vi.mocked(docs.save).mockRejectedValue("conflict");
+    await session.poll(true);
+    expect(tab.error).toBe("missing");
+    await expect(session.close(tab)).rejects.toThrow("pending");
+    expect(session.active?.text).toBe("recover me");
+    await session.close(tab, true);
+    expect(session.tabs).toHaveLength(0);
+  });
+  it("offers recovered text for review without auto-writing it", async () => {
+    vi.mocked(docs.drafts).mockResolvedValue([{ path: "PRD.md", version: "1", text: "unsaved" }]);
+    const next = new Session();
+    await next.init();
+    expect(next.active).toMatchObject({ dirty: true, error: "recover", text: "unsaved", conflict: disk });
+    expect(await next.flush()).toBe(false);
+    expect(docs.save).not.toHaveBeenCalled();
+  });
+  it("renames open descendants but leaves same-prefix siblings alone", async () => {
+    vi.spyOn(docs, "move").mockResolvedValue();
+    await session.open("abc/demo.md");
+    await session.open("a/demo.md");
+    await session.manage("a", "z");
+    expect(session.tabs.map((t) => t.path)).toEqual(["PRD.md", "abc/demo.md", "z/demo.md"]);
+  });
+  it("does not apply a late file read to another folder", async () => {
+    const late = deferred();
+    vi.mocked(docs.read).mockReturnValueOnce(late.promise);
+    const pending = session.open("slow.md");
+    vi.mocked(docs.open).mockResolvedValueOnce({ ...root, id: "two", key: "two" });
+    await session.switchRoot("two");
+    late.resolve(disk);
+    await pending;
+    expect(session.tabs).toHaveLength(0);
+  });
+});
+describe("Docs references and Agent scope", () => {
+  it("preserves fenced syntax and resolves relative Unicode links without escaping the root", () => {
+    const code = "~~~\n[[ignore]]\n~~~";
+    expect(wikiLinks(code + "\n[[订单#退款|说明]]")).toBe(
+      code + "\n[说明](wiki:" + encodeURIComponent("订单#退款") + ")",
+    );
+    expect(matchesWiki("资料/渠道.md", "渠道")).toBe(true);
+    const relative = relativeLink("需求/PRD.md", "资料/费用 (旧).md");
+    expect(localPath("需求/PRD.md", relative)).toBe("资料/费用 (旧).md");
+    for (const unsafe of ["../x", "%2e%2e/x", "/x", "file:///x", "https://test", "%ZZ"])
+      expect(localPath("a.md", unsafe)).toBeUndefined();
+    expect(citations("[S1] [S2]", ["a.md"], "out/f.md")).toBe("[a.md](../a.md) [S2]");
+  });
+  it("only includes the exact selection and never adds the root or another open document", async () => {
+    await session.open("private.md");
+    const sources = await capture(session, ["PRD.md"], "selected");
+    const messages = prepareMessages("ask", "Compare", sources);
+    expect(messages.map((m) => m.role)).toEqual(["system", "user"]);
+    expect(messages[1].content).toContain("selected");
+    expect(messages[1].content).not.toMatch(/初稿|private|\/local/);
+    await expect(capture(session, Array<string>(9).fill("a.md"))).rejects.toThrow("limit");
+  });
+});

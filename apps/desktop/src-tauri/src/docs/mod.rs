@@ -1,0 +1,351 @@
+//! Native document folders. IPC carries opaque grant ids, never a trusted absolute path.
+mod files;
+pub(crate) mod search;
+
+use crate::code_view::files::{Repository, RootIdentity};
+use notify::Watcher;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tauri::{AppHandle, Manager};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Grant {
+    id: Uuid,
+    path: PathBuf,
+    identity: RootIdentity,
+}
+
+struct Session {
+    id: Uuid,
+    grant: Grant,
+    revision: Arc<AtomicU64>,
+    search: Arc<Mutex<Option<Uuid>>>,
+    _watcher: Option<notify::RecommendedWatcher>,
+    _repository: Repository,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.search.lock() {
+            *slot = None;
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct Workspace {
+    current: Mutex<Option<Session>>,
+}
+
+fn storage(app: &AppHandle) -> Result<PathBuf, String> {
+    let path = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "access")?
+        .join("docs");
+    std::fs::create_dir_all(&path).map_err(|_| "access")?;
+    Ok(path)
+}
+
+fn private_write(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let mut f =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or("write")?).map_err(|_| "write")?;
+    serde_json::to_writer(&mut f, value).map_err(|_| "write")?;
+    f.as_file().sync_all().map_err(|_| "write")?;
+    f.persist(path).map_err(|_| "write")?;
+    Ok(())
+}
+
+fn catalog(app: &AppHandle) -> Result<Vec<Grant>, String> {
+    let path = storage(app)?.join("folders.json");
+    match std::fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|_| "access".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(_) => Err("access".into()),
+    }
+}
+
+fn git_info(path: &Path) -> Option<Value> {
+    let repo = git2::Repository::discover(path).ok()?;
+    let root = repo.workdir()?.canonicalize().ok()?;
+    let relative = path.strip_prefix(&root).ok()?;
+    let branch = repo
+        .head()
+        .ok()
+        .and_then(|head| head.shorthand().ok().map(str::to_owned));
+    Some(json!({"root":root,"relative":relative,"branch":branch}))
+}
+fn describe(grant: &Grant) -> Value {
+    json!({"key":grant.id,"path":grant.path,"git":git_info(&grant.path)})
+}
+
+#[tauri::command]
+pub(crate) async fn docs_folders(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(Value::Array(catalog(&app)?.iter().map(describe).collect()))
+    })
+    .await
+    .map_err(|_| "access")?
+}
+
+#[tauri::command]
+pub(crate) async fn docs_open(
+    app: AppHandle,
+    key: Option<Uuid>,
+    new_document: bool,
+) -> Result<Option<Value>, String> {
+    let mut name = None;
+    let selected = if key.is_some() {
+        None
+    } else {
+        let mut initial = None;
+        if new_document {
+            use tauri_plugin_dialog::DialogExt;
+            let picker = app.clone();
+            let file = tauri::async_runtime::spawn_blocking(move || {
+                picker
+                    .dialog()
+                    .file()
+                    .set_title("New document / 新建文档")
+                    .set_file_name("Untitled.md")
+                    .blocking_save_file()
+            })
+            .await
+            .map_err(|_| "access")?;
+            let Some(file) = file else { return Ok(None) };
+            let path = file.into_path().map_err(|_| "invalid")?;
+            name = Some(
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or("invalid")?
+                    .to_owned(),
+            );
+            initial = path.parent().map(Path::to_owned);
+        }
+        // A file picker grants one file, never its entire parent. Ask for the actual folder.
+        let picked = crate::file_access::pick_workspace_path_from(
+            app.clone(),
+            crate::file_access::SelectionKind::DocsFolder,
+            initial.clone(),
+        )
+        .await?;
+        let Some(path) = picked else { return Ok(None) };
+        let root = PathBuf::from(path).canonicalize().map_err(|_| "access")?;
+        if initial.is_some_and(|p| p.canonicalize().ok().as_ref() != Some(&root)) {
+            return Err("invalid".into());
+        }
+        Some(root)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Workspace>();
+        let mut slot = state.current.lock().map_err(|_| "access")?;
+        let mut all = catalog(&app)?;
+        let saved = all.iter().find(|g| Some(g.id) == key);
+        let path = selected
+            .or_else(|| saved.map(|g| g.path.clone()))
+            .ok_or("access")?;
+        if path
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        {
+            return Err("invalid".into());
+        }
+        let (repository, identity) =
+            Repository::open_directory(&path, saved.map(|g| &g.identity)).map_err(|_| "access")?;
+        let grant = all
+            .iter()
+            .find(|g| g.path == path && g.identity == identity)
+            .cloned()
+            .unwrap_or_else(|| Grant {
+                id: Uuid::new_v4(),
+                path: path.clone(),
+                identity,
+            });
+        all.retain(|g| g.path != path);
+        all.insert(0, grant.clone());
+        all.truncate(18);
+        private_write(&storage(&app)?.join("folders.json"), &all)?;
+        let revision = Arc::new(AtomicU64::new(0));
+        let event = revision.clone();
+        let watcher = notify::recommended_watcher(move |_result: notify::Result<notify::Event>| {
+            event.fetch_add(1, Ordering::Relaxed);
+        })
+        .and_then(|mut w| {
+            w.watch(&path, notify::RecursiveMode::Recursive)?;
+            Ok(w)
+        })
+        .ok();
+        let id = Uuid::new_v4();
+        let mut result = describe(&grant);
+        result["id"] = json!(id);
+        result["name"] = json!(name);
+        result["watching"] = json!(watcher.is_some());
+        *slot = Some(Session {
+            id,
+            grant,
+            revision,
+            search: Arc::default(),
+            _watcher: watcher,
+            _repository: repository,
+        });
+        Ok(Some(result))
+    })
+    .await
+    .map_err(|_| "access")?
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum Action {
+    List,
+    Read,
+    Media,
+    OpenPdf,
+    Revision,
+    Close,
+    Mkdir,
+    Trash,
+    Move {
+        target: String,
+    },
+    Save {
+        text: String,
+        version: Option<String>,
+    },
+    Drafts,
+    Draft {
+        text: Option<String>,
+        version: String,
+    },
+    CopyTo {
+        key: Uuid,
+        text: String,
+        repository: Option<String>,
+    },
+}
+
+#[tauri::command]
+pub(crate) async fn docs_action(
+    app: AppHandle,
+    id: Uuid,
+    path: String,
+    action: Action,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Workspace>();
+        let mut slot = state.current.lock().map_err(|_| "access")?;
+        let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
+        if matches!(action, Action::Close) {
+            *slot = None;
+            return Ok(Value::Null);
+        }
+        if matches!(action, Action::Revision) {
+            return Ok(json!(s.revision.load(Ordering::Relaxed)));
+        }
+        if matches!(action, Action::Drafts | Action::Draft { .. }) {
+            let folder = storage(&app)?.join(s.grant.id.to_string());
+            std::fs::create_dir_all(&folder).map_err(|_| "write")?;
+            if let Action::Draft { text, version } = action {
+                use sha2::{Digest, Sha256};
+                let p = folder.join(format!("{:x}.json", Sha256::digest(path.as_bytes())));
+                if let Some(text) = text {
+                    private_write(&p, &json!({"path":path,"text":text,"version":version}))?;
+                } else if p.exists() {
+                    std::fs::remove_file(p).map_err(|_| "write")?;
+                }
+                return Ok(Value::Null);
+            }
+            let mut drafts = vec![];
+            for entry in std::fs::read_dir(folder).map_err(|_| "access")?.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "json")
+                    && entry.file_type().is_ok_and(|f| f.is_file())
+                {
+                    let bytes = std::fs::read(entry.path()).map_err(|_| "access")?;
+                    drafts.push(serde_json::from_slice::<Value>(&bytes).map_err(|_| "access")?);
+                }
+            }
+            return Ok(Value::Array(drafts));
+        }
+        let root = &s.grant.path;
+        let (repo, _) =
+            Repository::open_directory(root, Some(&s.grant.identity)).map_err(|_| "access")?;
+        let dir = &repo.dir;
+        match action {
+            Action::List => return Ok(json!(files::list(dir, &path)?)),
+            Action::Read => return Ok(json!(files::read(dir, &path)?)),
+            Action::Media => return files::media(dir, &path),
+            Action::OpenPdf => {
+                if !path.to_ascii_lowercase().ends_with(".pdf") {
+                    return Err("invalid".into());
+                }
+                files::media(dir, &path)?;
+                crate::code_view::files::open_in_default_editor(&root.join(path))
+                    .map_err(|_| "media")?;
+            }
+            Action::Mkdir => files::mkdir(dir, &path)?,
+            Action::Move { target } => files::change(dir, root, &path, Some(&target))?,
+            Action::Trash => files::change(dir, root, &path, None)?,
+            Action::Save { text, version } => {
+                return Ok(json!(files::save(dir, &path, &text, version.as_deref())?));
+            }
+            Action::CopyTo {
+                key,
+                text,
+                repository,
+            } => {
+                let target = catalog(&app)?
+                    .into_iter()
+                    .find(|g| g.id == key)
+                    .ok_or("access")?;
+                let (dest, _) = Repository::open_directory(&target.path, Some(&target.identity))
+                    .map_err(|_| "access")?;
+                let parent =
+                    crate::code_view::files::relative_path(&path, false).map_err(|_| "invalid")?;
+                let location = target.path.join(parent.parent().ok_or("invalid")?);
+                if git_info(&location).and_then(|v| v["root"].as_str().map(str::to_owned))
+                    != repository
+                {
+                    return Err("conflict".into());
+                }
+                files::save(&dest.dir, &path, &text, None)?;
+            }
+            _ => return Err("invalid".into()),
+        }
+        Ok(Value::Null)
+    })
+    .await
+    .map_err(|_| "access")?
+}
+
+#[tauri::command]
+pub(crate) async fn docs_review(
+    app: AppHandle,
+    id: Uuid,
+) -> Result<crate::code_view::review::ProjectInfo, String> {
+    let root = {
+        let state = app.state::<Workspace>();
+        let slot = state.current.lock().map_err(|_| "access")?;
+        let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
+        Repository::open_directory(&s.grant.path, Some(&s.grant.identity)).map_err(|_| "access")?;
+        git_info(&s.grant.path)
+            .and_then(|g| g["root"].as_str().map(PathBuf::from))
+            .ok_or("access")?
+    };
+    let picked = crate::file_access::pick_workspace_path_from(
+        app.clone(),
+        crate::file_access::SelectionKind::CodeReviewFolder,
+        Some(root.clone()),
+    )
+    .await?
+    .ok_or("cancel")?;
+    if Path::new(&picked).canonicalize().ok() != Some(root) {
+        return Err("invalid".into());
+    }
+    crate::code_view::review::register_chosen_project(app, picked, None).await
+}

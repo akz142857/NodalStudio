@@ -1,0 +1,60 @@
+import { invoke } from "./desktop-invoke";
+import type { CodeReviewMedia, CodeReviewProject } from "./code-review";
+
+export interface Folder {
+  key: string;
+  path: string;
+  git: { root: string; relative: string; branch: string | null } | null;
+}
+export interface Root extends Folder {
+  id: string;
+  name: string | null;
+  watching: boolean;
+}
+export interface Entry {
+  path: string;
+  folder: boolean;
+}
+export interface DocumentText {
+  text: string;
+  version: string;
+}
+export interface Draft extends DocumentText {
+  path: string;
+}
+export interface Hit {
+  path: string;
+  line?: number;
+  snippet?: string;
+}
+export interface Results {
+  hits: Hit[];
+  partial: boolean;
+}
+
+function action<T = void>(root: Root, path: string, kind: string, params: Record<string, unknown> = {}) {
+  return invoke<T>("docs_action", { id: root.id, path, action: { kind, ...params } });
+}
+export const docs = {
+  folders: () => invoke<Folder[]>("docs_folders"),
+  open: (key?: string, newDocument = false) => invoke<Root | null>("docs_open", { key: key ?? null, newDocument }),
+  close: (root: Root) => action(root, "", "close"),
+  revision: (root: Root) => action<number>(root, "", "revision"),
+  list: (root: Root, path: string) => action<Entry[]>(root, path, "list"),
+  read: (root: Root, path: string) => action<DocumentText>(root, path, "read"),
+  media: (root: Root, path: string) => action<CodeReviewMedia>(root, path, "media"),
+  pdf: (root: Root, path: string) => action(root, path, "openPdf"),
+  drafts: (root: Root) => action<Draft[]>(root, "", "drafts"),
+  backup: (root: Root, path: string, text: string | null, version: string) =>
+    action(root, path, "draft", { text, version }),
+  save: (root: Root, path: string, text: string, version: string | null) =>
+    action<DocumentText>(root, path, "save", { text, version }),
+  copy: (root: Root, to: Folder, path: string, text: string) =>
+    action(root, path, "copyTo", { key: to.key, text, repository: to.git?.root ?? null }),
+  mkdir: (root: Root, path: string) => action(root, path, "mkdir"),
+  move: (root: Root, path: string, target: string) => action(root, path, "move", { target }),
+  trash: (root: Root, path: string) => action(root, path, "trash"),
+  search: (root: Root, request: string, term: string | null, byName: boolean) =>
+    invoke<Results | null>("docs_search", { id: root.id, request, term, byName }),
+  review: (root: Root) => invoke<CodeReviewProject>("docs_review", { id: root.id }),
+};
