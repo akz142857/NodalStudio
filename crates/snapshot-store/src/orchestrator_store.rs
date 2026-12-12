@@ -186,9 +186,19 @@ impl LocalSnapshotStore {
         .execute(&mut *tx)
         .await?;
 
+        if let Ok(revision) = i64::try_from(plan_version(payload_json)) {
+            crate::pipeline_store::retire_superseded_claims(&mut tx, id, revision).await?;
+        }
+
         sqlx::query(
             "DELETE FROM local_orchestrator_plans
              WHERE repo_key = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_pipeline_runs
+                   WHERE plan_id = local_orchestrator_plans.id
+                     AND (state IN ('awaiting_approval', 'queued', 'claimed', 'running')
+                          OR (state = 'interrupted' AND recovered_at_ms IS NULL))
+               )
                AND id NOT IN (
                    SELECT id FROM local_orchestrator_plans
                    WHERE repo_key = ?1
@@ -198,6 +208,27 @@ impl LocalSnapshotStore {
         )
         .bind(repo_key)
         .bind(MAX_PLANS_PER_REPO)
+        .execute(&mut *tx)
+        .await?;
+
+        // Keep attempt and event history for retained plans and any run that
+        // still owns a claim or requires recovery.
+        sqlx::query(
+            "DELETE FROM local_pipeline_plans
+             WHERE repo_key = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_orchestrator_plans
+                   WHERE id = local_pipeline_plans.plan_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_pipeline_runs
+                   WHERE plan_id = local_pipeline_plans.plan_id
+                     AND plan_version = local_pipeline_plans.plan_version
+                     AND (state IN ('awaiting_approval', 'queued', 'claimed', 'running')
+                          OR (state = 'interrupted' AND recovered_at_ms IS NULL))
+               )",
+        )
+        .bind(repo_key)
         .execute(&mut *tx)
         .await?;
 

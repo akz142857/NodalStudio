@@ -10,6 +10,7 @@ use super::{
     client::{
         CreateDraftPrParams, GitHubClient, ListTasksParams, OAuthPollOutcome, TaskDetailParams,
         TaskStatusParams,
+        packaging::{PackagingInput, PackagingStatus},
     },
     credentials,
     types::{
@@ -686,6 +687,45 @@ pub async fn github_get_task_status(
     )
     .await?;
     Ok(snapshot)
+}
+
+/// Reads the configured workflow and artifacts for a linked PR's merge commit.
+///
+/// # Errors
+/// Returns a structured GitHub error if the repository or Actions data is unavailable.
+#[tauri::command]
+pub async fn github_get_packaging_status(
+    input: PackagingInput,
+    state: State<'_, GitHubState>,
+    app_state: State<'_, crate::AppState>,
+) -> Result<PackagingStatus, String> {
+    let client = GitHubClient::new(state.http_client()?);
+    if input.cache_only {
+        let account =
+            resolve_account_only(&state, &input.host, input.account_id.as_deref()).await?;
+        return client
+            .get_packaging_status(&state, &account.id, &Zeroizing::new(String::new()), &input)
+            .await;
+    }
+    ensure_online(&app_state)?;
+    let state_ref = &*state;
+    let (_, status) = run_with_account_token(
+        state_ref,
+        &input.host,
+        input.account_id.as_deref(),
+        input.background,
+        |account, token| {
+            let client = &client;
+            let input = &input;
+            async move {
+                client
+                    .get_packaging_status(state_ref, &account.id, &token, input)
+                    .await
+            }
+        },
+    )
+    .await?;
+    Ok(status)
 }
 
 /// Assigns one or more logins to a GitHub issue.

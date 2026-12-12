@@ -807,13 +807,34 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   };
   const decodeWrite = (data: string | Uint8Array) => typeof data === "string" ? data : new TextDecoder().decode(data);
 
-  // Case 1: Shell without OSC 133 (`prompt === undefined`) -> opens a new tab instead of reusing session 1
-  rerender(renderProps({ id: 1, cwd: "/project", command: "echo no-osc133" }));
-  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
-  expect(ui.getAllByRole("tab")).toHaveLength(2);
+  const showCommandReview = async (request: TerminalWorkspaceProps["openRequest"], sessionCount: number) => {
+    // Let the new session start before advancing the review timer.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(() => {
+        rerender(renderProps(request));
+        return Promise.resolve();
+      });
+      expect(spawn).toHaveBeenCalledTimes(sessionCount);
+      await act(async () => {
+        await vi.runOnlyPendingTimersAsync();
+      });
+      return ui.getByRole("button", { name: "Insert command" });
+    } finally {
+      vi.useRealTimers();
+    }
+  };
 
-  // Case 2: Active tab receives OSC 133;A (idle shell prompt) -> reuses tab 2 without spawning a new tab
-  await writeTo("prompt-guard-2", 1, `${osc133("A")}project> `);
+  // Case 1: An unconfirmed prompt opens a new tab and requires review.
+  const firstReview = await showCommandReview({ id: 1, cwd: "/project", command: "echo no-osc133" }, 2);
+  expect(ui.getAllByRole("tab")).toHaveLength(2);
+  expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data) === "echo no-osc133")).toBe(false);
+  fireEvent.click(firstReview);
+  expect(writeToPty.mock.calls.some(([sid, data]) =>
+    sid === "prompt-guard-2" && decodeWrite(data) === "echo no-osc133")).toBe(true);
+
+  // Case 2: A fresh idle prompt lets the workspace reuse tab 2.
+  await writeTo("prompt-guard-2", 1, `${osc133("C")}${osc133("D;0")}${osc133("A")}project> `);
   writeToPty.mockClear();
   rerender(renderProps({ id: 2, cwd: "/project", command: "echo idle-reuse" }));
   await waitFor(() => {
@@ -847,26 +868,11 @@ it("only reuses the active terminal for openRequest commands when confirmed at a
   await writeTo("prompt-guard-4", 3, "\x1b[?2004h");
   expect(await ui.findByText(/Paste cancelled because/)).toBeVisible();
   expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data).includes("echo alt-screen"))).toBe(false);
-  // Let the new session finish starting before advancing its review timer.
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  try {
-    await act(() => {
-      rerender(renderProps({ id: 5, cwd: "/project", command: "echo safe" }));
-      return Promise.resolve();
-    });
-    expect(spawn).toHaveBeenCalledTimes(5);
-    await act(async () => {
-      await vi.runOnlyPendingTimersAsync();
-    });
-
-    const confirm = ui.getByRole("button", { name: "Insert command" });
-    expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data) === "echo safe")).toBe(false);
-    fireEvent.click(confirm);
-    expect(writeToPty.mock.calls.some(([sid, data]) =>
-      sid === "prompt-guard-5" && decodeWrite(data) === "echo safe")).toBe(true);
-  } finally {
-    vi.useRealTimers();
-  }
+  const confirm = await showCommandReview({ id: 5, cwd: "/project", command: "echo safe" }, 5);
+  expect(writeToPty.mock.calls.some(([, data]) => decodeWrite(data) === "echo safe")).toBe(false);
+  fireEvent.click(confirm);
+  expect(writeToPty.mock.calls.some(([sid, data]) =>
+    sid === "prompt-guard-5" && decodeWrite(data) === "echo safe")).toBe(true);
 });
 
 it("copies long, wrapped and unterminated output without including commands or the following prompt", async () => {

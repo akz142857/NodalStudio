@@ -355,6 +355,36 @@
   line-height: 1.45;
 }
 
+.topbar-agent-hub-task-reasons {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-inline-start: 1em;
+  color: var(--ds-text);
+  font-size: var(--ds-text-caption);
+}
+
+.topbar-agent-hub-task-reasons span {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--ds-secondary);
+}
+
+details:is(.topbar-agent-hub-squad, .topbar-agent-hub-worktrees) {
+  display: block;
+}
+
+:is(.topbar-agent-hub-squad, .topbar-agent-hub-worktrees) > summary {
+  padding: 3px 4px;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  cursor: pointer;
+}
+
+:is(.topbar-agent-hub-squad, .topbar-agent-hub-worktrees)[open] > summary {
+  margin-block-end: var(--ds-space-2);
+}
+
 .topbar-agent-hub-approval-input {
   width: 100%;
   min-height: 28px;

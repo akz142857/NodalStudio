@@ -226,7 +226,7 @@ function isGhostGlobalNoteRecord(record: WorkspaceRecord): boolean {
   );
 }
 
-let hydrationStarted = false;
+let startupHydration: Promise<void> | undefined;
 
 function cacheNavigationOrder(record: WorkspaceRecord, versions: ReadonlyMap<NavigationOrderGroup, { local: number; saved: number }> | null): boolean {
   if (record.entityType !== "code_review_note" || record.scopeKey !== NAVIGATION_ORDER_SCOPE) return false;
@@ -251,9 +251,12 @@ function cacheNavigationOrder(record: WorkspaceRecord, versions: ReadonlyMap<Nav
  * Hydrates frontend caches from SQLite on desktop startup and migrates any
  * legacy `localStorage` records into `workspace_records` (idempotent).
  */
-export async function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
-  if (hydrationStarted || !isDesktopRecordStoreAvailable()) return;
-  hydrationStarted = true;
+export function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
+  if (!isDesktopRecordStoreAvailable()) return Promise.resolve();
+  return startupHydration ??= hydrateStartupRecords();
+}
+
+async function hydrateStartupRecords(): Promise<void> {
   try {
     for (const group of Object.keys(NAVIGATION_ORDER_KEYS) as NavigationOrderGroup[]) {
       const pending = localStorage.getItem(pendingOrderKey(group));

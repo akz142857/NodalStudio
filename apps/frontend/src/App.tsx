@@ -137,6 +137,7 @@ import { ActiveTaskBar } from "./components/github/ActiveTaskBar";
 import { GitHubSyncCoordinator } from "./components/github/GitHubSyncCoordinator";
 import type { ParsedGitHubUrl } from "./components/github/github-url";
 import type { AgentTaskRecord } from "./components/code-view/agents/agent-types";
+import type { PipelineDraftPrProof } from "./platform/agent-pipeline";
 import "./components/github/github.css";
 
 const platform = getPlatform();
@@ -363,22 +364,8 @@ export function App() {
   const terminalDetailsId = useId();
   const [agentsSidebarExpanded, setAgentsSidebarExpanded] = useState(true);
   const agentsSidebarId = useId();
-  const [agentsContextDockExpanded, setAgentsContextDockExpanded] = useState(() => {
-    try { return localStorage.getItem("nodalstudio:agents:inspector-visible") !== "false"; } catch { return true; }
-  });
-  useEffect(() => {
-    try { localStorage.setItem("nodalstudio:agents:inspector-visible", String(agentsContextDockExpanded)); }
-    catch { /* Keep the current layout when storage is unavailable. */ }
-  }, [agentsContextDockExpanded]);
-  const [agentsContextCompact, setAgentsContextCompact] = useState(false);
-  const [agentsContextOverlayOpen, setAgentsContextOverlayOpen] = useState(false);
-  const agentsInspectorOpen = agentsContextCompact ? agentsContextOverlayOpen : agentsContextDockExpanded;
-  const updateAgentsInspectorOpen = agentsContextCompact ? setAgentsContextOverlayOpen : setAgentsContextDockExpanded;
-  const updateAgentsInspectorLayout = useCallback((compact: boolean) => {
-    setAgentsContextCompact(compact);
-    if (!compact) setAgentsContextOverlayOpen(false);
-  }, []);
-  const agentsContextDockId = useId();
+  const [agentsWorkflowDrawerOpen, setAgentsWorkflowDrawerOpen] = useState(false);
+  const agentsWorkflowDrawerId = useId();
   const [databaseIdentifiersPanel, setDatabaseIdentifiersPanel] = useState<PanelPreference>({ expanded: false, width: 320 });
   const databaseIdentifiersId = useId();
   const [codeMounted, setCodeMounted] = useState(false);
@@ -1963,22 +1950,22 @@ export function App() {
       : mode === "terminal"
         ? terminalDetailsId
         : mode === "agents"
-          ? agentsContextDockId
+          ? agentsWorkflowDrawerId
           : mode === "database" ? databaseIdentifiersId : undefined;
-    if (mode !== "agents" && panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
+    if (panelId && document.getElementById(panelId)?.contains(document.activeElement)) rightSidebarToggle.current?.focus();
     if (mode === "code") {
       setCodeOutlineExpanded((expanded) => !expanded);
     } else if (mode === "terminal") {
       setTerminalDetailsExpanded((expanded) => !expanded);
     } else if (mode === "agents") {
-      updateAgentsInspectorOpen((expanded) => !expanded);
+      setAgentsWorkflowDrawerOpen((expanded) => !expanded);
     } else if (compact) {
       toggleCompact();
     } else if (mode === "database") {
       setDatabaseIdentifiersPanel((panel) => ({ ...panel, expanded: !panel.expanded }));
     } else if (preflightOpen) setPreflightDetailsExpanded(value => !value);
     else setRightPanel(value => ({ ...value, expanded: !value.expanded }));
-  }, [agentsContextDockId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, compact, toggleCompact, setRightPanel, updateAgentsInspectorOpen]);
+  }, [agentsWorkflowDrawerId, codeOutlineId, databaseIdentifiersId, terminalDetailsId, mode, preflightOpen, compact, toggleCompact, setRightPanel]);
   const terminalOps = runtime.data?.opsSsh ? platform.ops : undefined;
   const canOpenProjectTerminal = hasTerminalWorkspace && runtime.data?.terminalProjectCwd === true;
   const activeCodeProject = useQuery({
@@ -1989,6 +1976,8 @@ export function App() {
   });
   const managedRepoKey = resolveCodeProjectRepoKey(activeCodeProject.data ?? null);
   const managedProjectId = activeCodeProject.data?.id;
+  if (!agentsMounted && managedRepoKey && activeCodeProject.data?.git !== "folder"
+    && runtime.data?.kind === "desktop" && runtime.data.distribution === "community") setAgentsMounted(true);
   const showManagedWorktrees = Boolean(managedRepoKey && managedProjectId && activeCodeProject.data?.git !== "folder"
     && runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore");
   const managedProjectChanges = useQuery({
@@ -2044,8 +2033,9 @@ export function App() {
   const [pendingGitHubTaskUrl, setPendingGitHubTaskUrl] = useState<ParsedGitHubUrl | null>(null);
   const [externalTaskModalRequest, setExternalTaskModalRequest] = useState<{
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree" | "worktreeChanges";
-    worktree?: { repoKey: string; path: string; view: "local" | "branch" };
+    worktree?: { repoKey: string; path: string; view: "local" | "branch" | "auto" };
     task?: AgentTaskRecord;
+    pipelineProof?: PipelineDraftPrProof;
     nonce: number;
   } | null>(null);
   const externalTaskModalNonceRef = useRef(0);
@@ -2057,7 +2047,7 @@ export function App() {
     : terminalVisible
       ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
       : mode === "agents"
-        ? { id: agentsContextDockId, expanded: agentsInspectorOpen, label: t("agentsWorkspace.toggleContextDock") }
+        ? { id: agentsWorkflowDrawerId, expanded: agentsWorkflowDrawerOpen, label: t("agentsWorkspace.workflowDrawer") }
         : mode === "database"
           ? {
             id: databaseIdentifiersId,
@@ -2083,12 +2073,14 @@ export function App() {
   function requestExternalTaskModal(
     kind: "brief" | "changes" | "draftPr" | "reviewSummary" | "cleanWorktree",
     task?: AgentTaskRecord,
+    pipelineProof?: PipelineDraftPrProof,
   ) {
     if (!hasCodeWorkspace) return;
     externalTaskModalNonceRef.current += 1;
     setExternalTaskModalRequest({
       kind,
       task,
+      pipelineProof,
       nonce: externalTaskModalNonceRef.current,
     });
     openCodeReview();
@@ -2097,10 +2089,9 @@ export function App() {
     if (!managedRepoKey) return;
     worktreeInspectNonce.current += 1;
     setWorktreeInspectRequest({ repoKey: managedRepoKey, path, nonce: worktreeInspectNonce.current });
-    updateAgentsInspectorOpen(true);
     switchWorkspace("agents");
   }
-  function openManagedWorktreeChanges(path: string, view: "local" | "branch") {
+  function openManagedWorktreeChanges(path: string, view: "local" | "branch" | "auto") {
     if (!managedRepoKey || !hasCodeWorkspace) return;
     externalTaskModalNonceRef.current += 1;
     setExternalTaskModalRequest({
@@ -2733,7 +2724,7 @@ export function App() {
       repoKey={resolveCodeProjectRepoKey(activeCodeProject.data) ?? undefined}
       onOpenTaskBrief={(task) => requestExternalTaskModal("brief", task)}
       onOpenCodeChanges={handleOpenActiveTaskChanges}
-      onOpenDraftPr={(task) => requestExternalTaskModal("draftPr", task)}
+      onOpenDraftPr={(task, proof) => requestExternalTaskModal("draftPr", task, proof)}
       onOpenReviewSummary={(task) => requestExternalTaskModal("reviewSummary", task)}
       onCleanWorktree={(task) => requestExternalTaskModal("cleanWorktree", task)}
       onOpenExternalUrl={openExternalUrl}
@@ -2893,6 +2884,7 @@ export function App() {
               key={agentResetVersion}
               store={agentPresenceStore}
               inAgentsMode={mode === "agents"}
+              projectRepoKey={managedRepoKey}
               compact={mode !== "code" && mode !== "terminal" && mode !== "agents"}
               contextChips={((): TopbarAgentContextChip[] => {
                 const chips: TopbarAgentContextChip[] = [];
@@ -3432,7 +3424,6 @@ export function App() {
                 onConsumeCreatedDatabase={(nonce) => setCreatedAgentDatabase((current) => current?.nonce === nonce ? null : current)}
                 openConversationRequest={openAgentConversation}
                 onConsumeOpenConversation={(nonce) => setOpenAgentConversation((current) => current?.nonce === nonce ? null : current)}
-                onRestoreInspectorFocus={() => rightSidebarToggle.current?.focus()}
                 snapshot={snapshot}
                 isLatestSnapshot={Boolean(snapshot && recentSnapshots.data?.[0] === snapshot.id)}
                 historyPreview={historyPreview}
@@ -3441,14 +3432,13 @@ export function App() {
                 sidebarId={agentsSidebarId}
                 sidebarOpen={agentsSidebarExpanded}
                 setSidebarOpen={setAgentsSidebarExpanded}
-                contextDockId={agentsContextDockId}
-                contextDockOpen={agentsInspectorOpen}
+                workflowDrawerId={agentsWorkflowDrawerId}
+                workflowDrawerOpen={agentsWorkflowDrawerOpen}
                 managedWorktrees={projectManagedWorktrees}
                 worktreeInspectRequest={worktreeInspectRequest}
                 onConsumeWorktreeInspect={(nonce) => setWorktreeInspectRequest((request) => request?.nonce === nonce ? null : request)}
                 onOpenWorktreeChanges={platform.codeReview?.switchWorktree ? openManagedWorktreeChanges : undefined}
-                setContextDockOpen={updateAgentsInspectorOpen}
-                onContextDockCompactChange={updateAgentsInspectorLayout}
+                onOpenModelComparison={runtime.data?.kind === "desktop" ? handleComparison : undefined}
                 onOpenModelSettings={() => openSettings("model-connections")}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                 onOpenSqlInQuery={runtime.data?.kind === "desktop" ? openAgentSqlInQuery : undefined}

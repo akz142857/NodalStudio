@@ -659,7 +659,11 @@ it("switches the viewed worktree, preserves local review and staging, and shows 
   expect(changeIndex).toHaveBeenCalledTimes(1);
 });
 
-it("opens the requested managed Worktree in its committed changes view", async () => {
+it.each([
+  ["branch", true, "review.sql"],
+  ["auto", false, "review.sql"],
+  ["auto", true, "local.sql"],
+] as const)("opens a managed worktree with view %s and dirty=%s at %s", async (view, dirty, expected) => {
   const main = { id: "main-view", key: "main", repoKey: "repo", name: "Main", git: "ready", baseline: "base" } as const;
   const review = { ...main, id: "review-view", name: "pr-293-review" };
   const reviewedPath = "/demo/.nodalstudio-worktrees/pr-293-review";
@@ -675,6 +679,7 @@ it("opens the requested managed Worktree in its committed changes view", async (
       const isReview = id === review.id;
       return Promise.resolve({
         files: [], limited: false,
+        unstaged: isReview && dirty ? [{ path: "local.sql", previousPath: null, kind: "modified", staged: false, indexOnly: false, evidence: "local" }] : [],
         git: { branch: isReview ? null : "main", baseline: "base", baselineChanged: false, indexRevision: id,
           worktrees: [
             { path: "/demo", name: "Main", current: !isReview, primary: true, branch: "main", head: "base" },
@@ -687,11 +692,11 @@ it("opens the requested managed Worktree in its committed changes view", async (
   };
   render(<QueryClientProvider client={new QueryClient()}>
     <CodeReviewWorkspace api={api} outlineId="code-outline" outlineOpen={false} sidebarId="project-sidebar" sidebarOpen setSidebarOpen={vi.fn()}
-      externalModalRequest={{ kind: "worktreeChanges", worktree: { repoKey: main.repoKey, path: reviewedPath, view: "branch" }, nonce: 1 }}
+      externalModalRequest={{ kind: "worktreeChanges", worktree: { repoKey: main.repoKey, path: reviewedPath, view }, nonce: 1 }}
       onConsumeExternalModalRequest={consume} />
   </QueryClientProvider>);
-  expect(await screen.findByRole("button", { name: /review\.sql.*Pending review/ })).toBeVisible();
-  expect(screen.getByRole("button", { name: /Against origin\/main/ })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByRole("button", { name: new RegExp(expected + ".*Pending review") })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Against origin\/main/ })).toHaveAttribute("aria-pressed", String(expected === "review.sql"));
   expect(switchWorktree).toHaveBeenCalledExactlyOnceWith(main.id, reviewedPath);
   expect(consume).toHaveBeenCalledTimes(1);
 });

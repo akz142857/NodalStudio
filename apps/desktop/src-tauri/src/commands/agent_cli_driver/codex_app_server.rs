@@ -830,6 +830,7 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
         tool_activities: items.activities,
         exit_code: Some(0),
         completed_at: Utc::now().to_rfc3339(),
+        native_prompt_digest: None,
         native_turn_id: turn_id,
         native_messages: items.messages,
         native_approvals: receipts,
@@ -1053,6 +1054,8 @@ mod tests {
             ActiveCliEntry {
                 cancel_tx: Some(cancel_tx),
                 worktree_path: root.into(),
+                background: false,
+                read_only,
                 codex_approvals: Some(ApprovalInbox::new(approval_tx)),
             },
         );

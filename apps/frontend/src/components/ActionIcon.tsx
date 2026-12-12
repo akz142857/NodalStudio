@@ -35,6 +35,7 @@ const paths = {
   reset: <path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9M4.5 4.5V9H9" />,
   play: <path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none" />,
   breakpoint: <circle cx="12" cy="12" r="5" />,
+  pause: <path d="M8 5v14M16 5v14" strokeWidth="3" />,
   stop: <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />,
   expand: <path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5" />,
   collapse: <path d="M8 3v5H3m18 0h-5V3m0 18v-5h5M3 16h5v5" />,

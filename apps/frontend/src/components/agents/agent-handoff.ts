@@ -21,6 +21,7 @@ export interface AgentPromptRequest {
   switchToWorkspace?: boolean;
   attachments?: readonly AgentDraftAttachment[];
   autoStart?: boolean;
+  background?: boolean;
 }
 
 export type DraftOrigin = Pick<AgentPromptRequest, "id" | "source" | "originDatabase">;

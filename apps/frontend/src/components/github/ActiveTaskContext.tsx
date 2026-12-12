@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../platform/open-external-url";
+import type { PipelineDraftPrProof } from "../../platform/agent-pipeline";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   listAgentTasks,
@@ -30,7 +31,7 @@ export interface ActiveTaskContextValue {
   dismissActiveTask: () => void;
   openTaskBrief: (task?: AgentTaskRecord) => void;
   openCodeChanges: () => void;
-  openDraftPr: (task?: AgentTaskRecord) => void;
+  openDraftPr: (task?: AgentTaskRecord, proof?: PipelineDraftPrProof) => void;
   openReviewSummary: (task?: AgentTaskRecord) => void;
   cleanWorktree: (task?: AgentTaskRecord) => void;
   canCleanWorktree: boolean;
@@ -41,7 +42,7 @@ export interface ActiveTaskProviderProps {
   repoKey?: string;
   onOpenTaskBrief?: (task: AgentTaskRecord) => void;
   onOpenCodeChanges?: (task: AgentTaskRecord) => void;
-  onOpenDraftPr?: (task: AgentTaskRecord) => void;
+  onOpenDraftPr?: (task: AgentTaskRecord, proof?: PipelineDraftPrProof) => void;
   onOpenReviewSummary?: (task: AgentTaskRecord) => void;
   onCleanWorktree?: (task: AgentTaskRecord) => void;
   onOpenExternalUrl?: (url: string) => void;
@@ -322,9 +323,9 @@ export function ActiveTaskProvider({
   }, [activeTask, onOpenCodeChanges]);
 
   const openDraftPr = useCallback(
-    (task?: AgentTaskRecord) => {
+    (task?: AgentTaskRecord, proof?: PipelineDraftPrProof) => {
       const target = task ?? activeTask;
-      if (target) onOpenDraftPr?.(target);
+      if (target) onOpenDraftPr?.(target, proof);
     },
     [activeTask, onOpenDraftPr],
   );

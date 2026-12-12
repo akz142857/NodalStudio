@@ -1,25 +1,37 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import { getPlatform } from "../../platform";
+import { getPlatform, type DatabaseSnapshot, type SchemaChangeSet } from "../../platform";
 import { computeWorkspaceDiffFingerprint } from "../../platform/agent-cli-driver";
 import { listAgentRuns } from "../code-view/agents/agent-storage";
-import type { AgentRunRecord, AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { AgentRunRecord, AgentTaskRecord, TaskSchemaComparison } from "../code-view/agents/agent-types";
 import { worktreePathKey } from "./managed-worktree-items";
-import { schemaEvidenceStatus } from "./task-evidence";
+import { MissionPipeline, type MissionPipelineProps } from "./MissionPipeline";
+import { matchesSchemaEvidence, schemaEvidenceStatus } from "./task-evidence";
 
 interface Props {
   task: AgentTaskRecord;
   repoKey: string;
   worktreeName?: string | null;
   runs: readonly AgentRunRecord[];
+  onOpenCodeDiff?: (path: string, view: "local" | "branch") => void;
+  onOpenModelComparison?: (after: DatabaseSnapshot, changes: SchemaChangeSet) => void;
+  pipeline?: Omit<MissionPipelineProps, "repoKey" | "taskId">;
+  fullPage?: boolean;
 }
 
-export function TaskMission({ task, repoKey, worktreeName, runs }: Props) {
+export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullPage, onOpenCodeDiff, onOpenModelComparison }: Props) {
   const { t } = useI18n();
   const path = task.deviceWorktreePath;
   const comparison = task.attachedEvidence?.schemaComparison;
   const migration = task.attachedEvidence?.modelMigrationMarkdown;
+  const [verificationOpen, setVerificationOpen] = useState(false);
+  const runtime = useQuery({
+    queryKey: ["agent-pipeline-runtime"],
+    queryFn: () => getPlatform().getRuntimeInfo?.() ?? null,
+    enabled: Boolean(pipeline), networkMode: "always", staleTime: Infinity, retry: false,
+  });
   const sourceRuns = useQuery({
     queryKey: ["task-runs-original-scope", task.repoKey, task.id, task.updatedAt],
     queryFn: () => listAgentRuns(task.repoKey),
@@ -33,11 +45,27 @@ export function TaskMission({ task, repoKey, worktreeName, runs }: Props) {
     queryKey: ["task-evidence-checkout", repoKey, path, taskRuns[0]?.completedAt ?? null],
     queryFn: () => computeWorkspaceDiffFingerprint(path!),
     enabled: Boolean(path && (comparison || test)), networkMode: "always", staleTime: 15_000, retry: false,
+    refetchInterval: verificationOpen ? 5_000 : false,
   });
   const snapshots = useQuery({
     queryKey: ["task-evidence-snapshots", comparison?.sourceId, comparison?.beforeId, comparison?.afterId],
     queryFn: () => Promise.all([getPlatform().getSnapshot(comparison!.beforeId), getPlatform().getSnapshot(comparison!.afterId)]),
     enabled: Boolean(comparison), networkMode: "always", retry: false,
+  });
+  const openComparison = useMutation({
+    networkMode: "always",
+    mutationFn: async (evidence: TaskSchemaComparison) => {
+      const platform = getPlatform();
+      const [before, after] = await Promise.all([
+        platform.getSnapshot(evidence.beforeId), platform.getSnapshot(evidence.afterId),
+      ]);
+      if (!matchesSchemaEvidence(evidence, before, after)) throw new Error(t("taskEvidence.modelComparisonUnavailable"));
+      const changes = await platform.compareSnapshots(before.id, after.id);
+      if (changes.beforeSnapshotId !== before.id || changes.afterSnapshotId !== after.id) {
+        throw new Error(t("taskEvidence.modelComparisonUnavailable"));
+      }
+      return { after, changes };
+    },
   });
   const verifying = Boolean(path && (comparison || test) && checkout.isPending) || Boolean(comparison && snapshots.isPending);
   const status = schemaEvidenceStatus(comparison, checkout.data, snapshots.data?.[0], snapshots.data?.[1]);
@@ -47,23 +75,16 @@ export function TaskMission({ task, repoKey, worktreeName, runs }: Props) {
     ? `${t(test.passed ? "taskEvidence.pass" : "taskEvidence.fail")}${testStale ? ` · ${t("taskEvidence.stale")}` : ""}`
     : comparison && !verifying ? t(`taskEvidence.${status}`) : undefined;
 
-  return <section className="agents-mission-group">
-    <h3 className="agents-mission-group-title">{t("taskEvidence.title")}</h3>
-    <div className="agents-mission-group-card task-mission-evidence">
-      <strong>{task.title}</strong>
-      <small className="agents-task-worktree" title={path ?? undefined}>
-        {t("taskEvidence.worktree")} · {path ? worktreeName || worktreePathKey(path).split("/").at(-1) : t("taskEvidence.missingTree")}
-      </small>
-      {task.goal.trim() !== task.title.trim() && <div className="agents-task-field">
-        <strong>{t("taskEvidence.goal")}</strong><p>{task.goal}</p>
-      </div>}
-      {task.acceptanceCriteria && <div className="agents-task-field">
-        <strong>{t("taskEvidence.criteria")}</strong><p>{task.acceptanceCriteria}</p>
-      </div>}
-      {(comparison || migration || test) && <details className="agents-task-disclosure">
+  const verification = (comparison || migration || test) && <details className="agents-task-disclosure"
+        onToggle={event => setVerificationOpen(event.currentTarget.open)}>
         <summary>{summaryTag ? `${t("taskEvidence.verification")} · ${summaryTag}` : t("taskEvidence.verification")}</summary>
         {verifying && <p className="agents-task-meta" role="status">{t("agentsWorkspace.contextReadingChanges")}</p>}
         {comparison && !verifying && <p>{t(`taskEvidence.${status}`)} · {comparison.beforeFingerprint.slice(0, 8)} → {comparison.afterFingerprint.slice(0, 8)}</p>}
+        {comparison && onOpenModelComparison && <Button size="small" variant="ghost" disabled={openComparison.isPending}
+          onClick={() => openComparison.mutate(comparison, { onSuccess: ({ after, changes }) => onOpenModelComparison(after, changes) })}>
+          {t("taskEvidence.openModelComparison")}
+        </Button>}
+        {openComparison.isError && <p role="alert">{t("taskEvidence.modelComparisonUnavailable")}</p>}
         {migration && <details><summary>{t("activeTask.modelEvidenceAttached")}</summary><pre>{migration}</pre></details>}
         {test && <details><summary>{t("taskEvidence.tests")} · {t(test.passed ? "taskEvidence.pass" : "taskEvidence.fail")}{testStale && ` · ${t("taskEvidence.stale")}`}</summary><pre>{test.summary}</pre></details>}
         {checkout.data && <code>{checkout.data.headCommit?.slice(0, 10)} · {checkout.data.fingerprint}</code>}
@@ -71,7 +92,35 @@ export function TaskMission({ task, repoKey, worktreeName, runs }: Props) {
           void checkout.refetch();
           if (comparison) void snapshots.refetch();
         }}>{t("taskEvidence.refreshEvidence")}</Button>}
-      </details>}
+      </details>;
+
+  const brief = <section className="agents-mission-group">
+    <h3 className="agents-mission-group-title">{t("taskEvidence.title")}</h3>
+    <div className="agents-mission-group-card task-mission-evidence">
+      <strong>{task.title}</strong>
+      <small className="agents-task-worktree" title={path ?? undefined}>
+        {t("taskEvidence.worktree")} · {path ? worktreeName || worktreePathKey(path).split("/").at(-1)
+          : t(fullPage && task.stage === "plan" ? "agentPipeline.board.worktreePending" : "taskEvidence.missingTree")}
+      </small>
+      {task.goal.trim() !== task.title.trim() && <div className="agents-task-field">
+        <strong>{t("taskEvidence.goal")}</strong><p>{task.goal}</p>
+      </div>}
+      {task.acceptanceCriteria && <div className="agents-task-field">
+        <strong>{t("taskEvidence.criteria")}</strong><p>{task.acceptanceCriteria}</p>
+      </div>}
+      {path && onOpenCodeDiff && <div className="agents-task-actions">
+        <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
+        <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
+      </div>}
+      {verification}
     </div>
   </section>;
+  const pipelineEnabled = pipeline && runtime.data?.distribution === "community";
+  if (fullPage && pipelineEnabled) {
+    return <MissionPipeline {...pipeline} repoKey={task.repoKey} taskId={task.id} verification={verification} onOpenCodeDiff={onOpenCodeDiff} />;
+  }
+  return <div className="agents-mission-stack">
+    {brief}
+    {pipelineEnabled && <MissionPipeline {...pipeline} repoKey={task.repoKey} taskId={task.id} />}
+  </div>;
 }

@@ -49,6 +49,20 @@ export interface AgentPresenceReviewItem {
   summary: string;
 }
 
+export interface AgentPipelineAttention {
+  taskId: string;
+  title: string;
+  reasons: { kind: "planApproval" | "stepApproval" | "question" | "interrupted" | "blocked" | "rework"; detail?: string }[];
+}
+
+export interface AgentPipelinePresence {
+  repoKey: string;
+  runningCount: number;
+  attention: AgentPipelineAttention[];
+  decisionIds: readonly string[];
+  worktrees: ReadonlyMap<string, { taskId: string; title: string; expectedChanges: boolean }>;
+}
+
 export interface AgentPresenceActions {
   focusAgent?: (roleId: string) => void;
   cancelTurn?: (requestId: string) => void;
@@ -60,6 +74,7 @@ export interface AgentPresenceActions {
   }) => void;
   createNewAgent?: () => void;
   openRunDiff?: (item: AgentPresenceReviewItem) => void;
+  openPipeline?: (taskId?: string) => void;
 }
 
 export interface AgentPresenceSnapshot {
@@ -72,6 +87,7 @@ export interface AgentPresenceSnapshot {
   unreadCount: number;
   errorCount: number;
   interruptedPlanCount?: number;
+  pipeline?: AgentPipelinePresence | null;
 }
 
 export interface AgentPresenceState extends AgentPresenceSnapshot {
@@ -112,6 +128,7 @@ const INITIAL_SNAPSHOT: AgentPresenceSnapshot = {
   unreadCount: 0,
   errorCount: 0,
   interruptedPlanCount: 0,
+  pipeline: null,
 };
 
 export function createAgentPresenceStore(): AgentPresenceStore {

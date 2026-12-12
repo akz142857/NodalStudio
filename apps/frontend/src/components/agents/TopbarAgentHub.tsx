@@ -20,7 +20,7 @@ import {
   type AgentPresenceStore,
 } from "./agent-presence-store";
 import { usePremountAgentAwareness } from "./state/use-premount-agent-awareness";
-import { worktreeReasons, type ManagedWorktreeItem } from "./managed-worktree-items";
+import { worktreePathKey, worktreeReasons, type ManagedWorktreeItem } from "./managed-worktree-items";
 import "./topbar-agent-hub.css";
 
 export interface TopbarAgentContextChip {
@@ -32,6 +32,7 @@ export interface TopbarAgentContextChip {
 export interface TopbarAgentHubProps {
   store: AgentPresenceStore;
   inAgentsMode: boolean;
+  projectRepoKey?: string | null;
   compact?: boolean;
   contextChips?: readonly TopbarAgentContextChip[];
   onOpenAgentsWorkspace: () => void;
@@ -53,6 +54,7 @@ const EMPTY_REVIEW_ITEMS: readonly AgentPresenceReviewItem[] = [];
 export function TopbarAgentHub({
   store,
   inAgentsMode,
+  projectRepoKey,
   compact = false,
   contextChips = [],
   onOpenAgentsWorkspace,
@@ -64,23 +66,38 @@ export function TopbarAgentHub({
   const { t } = useI18n();
   const appleKeyboard = usesAppleKeyboard();
   const members = useAgentPresence(store, (s) => s.members);
+  const projectPipeline = useAgentPresence(store, (s) => s.pipeline);
+  const pipeline = projectRepoKey === undefined || projectPipeline?.repoKey === projectRepoKey ? projectPipeline : null;
   const pendingDecisions = useAgentPresence(store, (s) => s.pendingDecisions);
-  const reviewItems = useAgentPresence(store, (s) => s.reviewItems ?? EMPTY_REVIEW_ITEMS);
+  const storedReviewItems = useAgentPresence(store, (s) => s.reviewItems ?? EMPTY_REVIEW_ITEMS);
+  const reviewItems = pipeline ? EMPTY_REVIEW_ITEMS : storedReviewItems;
   const activeRoleId = useAgentPresence(store, (s) => s.activeRoleId);
-  const runningCount = useAgentPresence(store, (s) => s.runningCount);
+  const liveConversationCount = useAgentPresence(store, (s) => s.runningCount);
+  const runningCount = pipeline?.runningCount ?? liveConversationCount;
+  const taskAttentionCount = pipeline?.attention.length ?? 0;
   const pendingDecisionCount = useAgentPresence(store, (s) => s.pendingDecisionCount);
-  const unreadCount = useAgentPresence(store, (s) => s.unreadCount);
-  const errorCount = useAgentPresence(store, (s) => s.errorCount);
+  const conversationUnreadCount = useAgentPresence(store, (s) => s.unreadCount);
+  const conversationErrorCount = useAgentPresence(store, (s) => s.errorCount);
+  const unreadCount = pipeline ? 0 : conversationUnreadCount;
+  const errorCount = pipeline ? 0 : conversationErrorCount;
   const interruptedPlanCount = useAgentPresence(store, (s) => s.interruptedPlanCount ?? 0);
   const actions = useAgentPresence(store, (s) => s.actions);
   const premountAwareness = usePremountAgentAwareness(members.length === 0);
   const effectiveInterruptedPlans = members.length > 0
     ? interruptedPlanCount
     : premountAwareness.interruptedPlanCount;
-  const worktreeWarnings = managedWorktrees.filter(({ entry }) => entry.needsAttention);
+  const taskAttentionIds = new Set(pipeline?.attention.map(item => item.taskId));
+  const worktreeWarnings = managedWorktrees.filter(({ entry }) => {
+    if (!entry.needsAttention) return false;
+    const task = pipeline?.worktrees.get(worktreePathKey(entry.path));
+    if (!task) return true;
+    if (taskAttentionIds.has(task.taskId)) return false;
+    return !entry.exists || !task.expectedChanges;
+  });
   const worktreeNotice = worktreeWarnings.length > 0
     ? t("agentsWorkspace.topbarHub.hygieneWarningsNotice", { count: worktreeWarnings.length }) : null;
   const worktreeNoticeId = useId();
+  const pipelineSummaryId = useId();
 
   const [open, setOpen] = useState(false);
   const [fallbackPortraits, setFallbackPortraits] = useState<readonly AgentAvatarPortraitId[]>(
@@ -212,7 +229,7 @@ export function TopbarAgentHub({
   const overflowCount = Math.max(0, members.length - 3);
 
   const hubUrgency: "approval" | "error" | "review" | "running" | "unread" | "idle" =
-    pendingDecisionCount > 0
+    taskAttentionCount > 0 || pendingDecisionCount > 0
       ? "approval"
       : errorCount > 0
         ? "error"
@@ -225,7 +242,9 @@ export function TopbarAgentHub({
               : "idle";
 
   const statusPillText =
-    hubUrgency === "approval"
+    taskAttentionCount > 0
+      ? (compact ? String(taskAttentionCount) : t("agentsWorkspace.topbarHub.taskAttentionBadge", { count: taskAttentionCount }))
+      : hubUrgency === "approval"
       ? (compact
         ? String(pendingDecisionCount)
         : t("agentsWorkspace.topbarHub.approvalBadge", { count: pendingDecisionCount }))
@@ -249,8 +268,15 @@ export function TopbarAgentHub({
                   : t("agentsWorkspace.topbarHub.attentionBadge", { count: effectiveInterruptedPlans }))
                 : null;
 
+  const pipelineSummary = pipeline && [
+    taskAttentionCount ? t("agentsWorkspace.topbarHub.taskAttentionBadge", { count: taskAttentionCount }) : null,
+    runningCount ? t("agentsWorkspace.topbarHub.runningBadge", { count: runningCount }) : null,
+  ].filter(Boolean).join(" · ");
   const tooltipSummary = [
     t("agentsWorkspace.topbarHub.ariaLabel"),
+    taskAttentionCount > 0
+      ? t("agentsWorkspace.topbarHub.taskAttentionBadge", { count: taskAttentionCount })
+      : null,
     pendingDecisionCount > 0
       ? t("agentsWorkspace.topbarHub.approvalBadge", { count: pendingDecisionCount })
       : null,
@@ -316,6 +342,15 @@ export function TopbarAgentHub({
     }
   }
 
+  function openPipeline(taskId?: string) {
+    setOpen(false);
+    if (actions.openPipeline) actions.openPipeline(taskId);
+    else onOpenAgentsWorkspace();
+  }
+
+  const Squad = pipeline ? "details" : "section";
+  const WorktreeAlerts = pipeline ? "details" : "section";
+
   return (
     <div className="topbar-agent-hub" ref={anchorRef}>
       <button
@@ -325,7 +360,7 @@ export function TopbarAgentHub({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={t("agentsWorkspace.topbarHub.ariaLabel")}
-        aria-describedby={worktreeNotice ? worktreeNoticeId : undefined}
+        aria-describedby={[pipelineSummary && pipelineSummaryId, worktreeNotice && worktreeNoticeId].filter(Boolean).join(" ") || undefined}
         title={tooltipSummary}
         data-open={open ? "true" : "false"}
         data-urgency={hubUrgency}
@@ -372,12 +407,19 @@ export function TopbarAgentHub({
             <span>{statusPillText}</span>
           </span>
         )}
+        {pipeline && runningCount > 0 && hubUrgency !== "running" && (
+          <span className="topbar-agent-hub-status" data-urgency="running">
+            <span className="topbar-agent-hub-status-dot" aria-hidden="true" />
+            <span>{compact ? runningCount : t("agentsWorkspace.topbarHub.runningBadge", { count: runningCount })}</span>
+          </span>
+        )}
         {worktreeNotice && (
           <span className="topbar-agent-hub-worktree-badge" aria-hidden="true">
             <ActionIcon name="warning" />{worktreeWarnings.length}
           </span>
         )}
       </button>
+      {pipelineSummary && <span id={pipelineSummaryId} hidden>{pipelineSummary}</span>}
       {worktreeNotice && <span id={worktreeNoticeId} hidden>{worktreeNotice}</span>}
 
       {open && (
@@ -386,6 +428,33 @@ export function TopbarAgentHub({
           role="dialog"
           aria-label={t("agentsWorkspace.topbarHub.ariaLabel")}
         >
+          {pipeline && taskAttentionCount > 0 && (
+            <section className="topbar-agent-hub-approvals" aria-label={t("agentsWorkspace.topbarHub.taskAttentionBadge", { count: taskAttentionCount })}>
+              {pipeline.attention.map(item => (
+                <div key={item.taskId} className="topbar-agent-hub-approval-card">
+                  <div className="topbar-agent-hub-approval-head">
+                    <span className="topbar-agent-hub-approval-dot" aria-hidden="true" />
+                    <strong>{item.title}</strong>
+                  </div>
+                  <ul className="topbar-agent-hub-task-reasons">
+                    {item.reasons.map(reason => (
+                      <li key={JSON.stringify([reason.kind, reason.detail])}>
+                        {t(`agentsWorkspace.topbarHub.taskReason.${reason.kind}`)}
+                        {reason.detail && <span>{reason.detail}</span>}
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="topbar-agent-hub-approval-actions">
+                    <button type="button" className="topbar-agent-hub-btn topbar-agent-hub-btn-primary"
+                      aria-label={t("agentsWorkspace.topbarHub.openAttentionTask", { task: item.title })}
+                      onClick={() => openPipeline(item.taskId)}>
+                      {t("agentPipeline.openTask")}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
           {/* Block 1: Pending Human Approvals (In-Place Decision, Zero Context Loss) */}
           {pendingDecisions.length > 0 && (
             <section className="topbar-agent-hub-approvals">
@@ -500,22 +569,24 @@ export function TopbarAgentHub({
             </section>
           )}
           {worktreeNotice && onInspectWorktrees && (
-            <section className="topbar-agent-hub-worktrees" aria-label={worktreeNotice}>
-              <header><ActionIcon name="warning" /><strong>{worktreeNotice}</strong></header>
+            <WorktreeAlerts className="topbar-agent-hub-worktrees" aria-label={worktreeNotice}>
+              {pipeline ? <summary><strong>{worktreeNotice}</strong></summary>
+                : <header><ActionIcon name="warning" /><strong>{worktreeNotice}</strong></header>}
               <ul>
-                {worktreeWarnings.map(({ entry, reference, agents }, index) => {
+                {worktreeWarnings.map(({ entry, reference, agents, taskTitle }, index) => {
                   const reasonId = `${worktreeNoticeId}-reason-${index}`;
                   const agentsId = `${worktreeNoticeId}-agents-${index}`;
+                  const name = pipeline?.worktrees.get(worktreePathKey(entry.path))?.title ?? taskTitle ?? entry.branch ?? entry.name;
                   return (
                     <li key={entry.path}>
                       <button
                         type="button"
-                        aria-label={t("agentsWorkspace.worktreeInspect", { name: entry.name })}
+                        aria-label={t("agentsWorkspace.worktreeInspect", { name: pipeline ? name : entry.name })}
                         aria-describedby={`${reasonId} ${agentsId}`}
                         onClick={() => { setOpen(false); onInspectWorktrees(entry.path); }}
                       >
                         <span>
-                          <strong>{entry.name}</strong>{reference && <small>{reference}</small>}
+                          <strong title={entry.name}>{pipeline ? name : entry.name}</strong>{reference && <small>{reference}</small>}
                         </span>
                         <small id={reasonId}>{worktreeReasons(entry, t)}</small>
                         <small id={agentsId}>{agents.length ? agents.map((agent) => agent.label).join(", ") : t("agentsWorkspace.worktreeNoLinkedAgent")}</small>
@@ -530,13 +601,14 @@ export function TopbarAgentHub({
                   {t("agentsWorkspace.worktreeViewAll", { count: worktreeWarnings.length })}
                 </button>
               )}
-            </section>
+            </WorktreeAlerts>
           )}
 
           {/* Block 2: Active Squad Monitor, Stop & Direct Focus — only shown when squad has > 1 agent */}
           {members.length > 1 && (
-            <section className="topbar-agent-hub-squad">
-              <header className="topbar-agent-hub-section-header">
+            <Squad className="topbar-agent-hub-squad">
+              {pipeline ? <summary>{t("agentsWorkspace.topbarHub.squadTitle")}</summary> : (
+                <header className="topbar-agent-hub-section-header">
                 <span>{t("agentsWorkspace.topbarHub.squadTitle")}</span>
                 {actions.createNewAgent && (
                   <button
@@ -551,7 +623,8 @@ export function TopbarAgentHub({
                     <span>{t("agentsWorkspace.topbarHub.newAgent")}</span>
                   </button>
                 )}
-              </header>
+                </header>
+              )}
 
               <ul className="topbar-agent-hub-list">
                 {members.map((member) => {
@@ -657,7 +730,7 @@ export function TopbarAgentHub({
                   );
                 })}
               </ul>
-            </section>
+            </Squad>
           )}
 
           {/* Block 3: Context-Aware Background Quick Dispatch (Apple Unified Composer Card) */}
@@ -693,7 +766,7 @@ export function TopbarAgentHub({
                       <ActionIcon name="stop" />
                     </button>
                   )}
-                  {members.length <= 1 && actions.createNewAgent && (
+                  {!pipeline && members.length <= 1 && actions.createNewAgent && (
                     <button
                       type="button"
                       className="topbar-agent-hub-inline-action"
@@ -764,9 +837,13 @@ export function TopbarAgentHub({
             </section>
           )}
 
-          {inAgentsMode && members.length <= 1 && actions.createNewAgent && (
+          {(pipeline || (inAgentsMode && members.length <= 1 && actions.createNewAgent)) && (
             <footer className="topbar-agent-hub-footer">
-              <button
+              {pipeline && <button type="button" className="topbar-agent-hub-open-workspace" onClick={() => openPipeline()}>
+                <span>{t("agentPipeline.board.title")}</span>
+                <ActionIcon name="chevronRight" />
+              </button>}
+              {actions.createNewAgent && <button
                 type="button"
                 className="topbar-agent-hub-open-workspace"
                 onClick={() => {
@@ -776,11 +853,12 @@ export function TopbarAgentHub({
               >
                 <span>{t("agentsWorkspace.topbarHub.newAgent")}</span>
                 <ActionIcon name="add" />
-              </button>
+              </button>}
             </footer>
           )}
 
           {inAgentsMode
+            && !pipeline
             && members.length <= 1
             && !actions.createNewAgent
             && pendingDecisions.length === 0
@@ -792,7 +870,7 @@ export function TopbarAgentHub({
             </p>
           )}
 
-          {!inAgentsMode && (
+          {!inAgentsMode && !pipeline && (
             <footer className="topbar-agent-hub-footer">
               <button
                 type="button"

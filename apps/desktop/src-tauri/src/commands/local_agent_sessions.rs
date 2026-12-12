@@ -108,6 +108,7 @@ impl ProjectScope {
         task_id: &str,
         role_id: &str,
         worktree_path: &Path,
+        for_delegation: bool,
     ) -> Result<Option<LocalAgentSession>, SnapshotStoreError> {
         let path = normalize_path(worktree_path);
         let sessions = store
@@ -116,6 +117,7 @@ impl ProjectScope {
                 task_id,
                 role_id,
                 &path.to_string_lossy(),
+                for_delegation,
             )
             .await?;
         let mut current = sessions.into_iter().filter(|session| {
@@ -460,6 +462,7 @@ impl LocalAgentSessionInput {
             task_id: self.task_id,
             compare_run_id: self.compare_run_id,
             updated_at: self.updated_at,
+            pipeline_read_only: false,
             state: LocalAgentSessionState::Active,
         };
         Ok(SessionUpdate {
@@ -720,12 +723,19 @@ pub(crate) async fn find_task_local_session(
     task_id: String,
     role_id: String,
     worktree_path: String,
+    for_delegation: Option<bool>,
     app: AppHandle,
     review: State<'_, ReviewState>,
-    state: State<'_, AppState>,
 ) -> Result<Option<LocalAgentSession>, String> {
+    let state = app.state::<AppState>();
     scope_for(&app, &review, &project_root)?
-        .find_task_session(&state.store, &task_id, &role_id, Path::new(&worktree_path))
+        .find_task_session(
+            &state.store,
+            &task_id,
+            &role_id,
+            Path::new(&worktree_path),
+            for_delegation.unwrap_or(false),
+        )
         .await
         .map_err(safe_store_error)
 }
@@ -927,6 +937,7 @@ pub(crate) async fn claim_legacy_agent_sessions(
                     task_id: None,
                     compare_run_id: None,
                     updated_at: 0,
+                    pipeline_read_only: false,
                     state: LocalAgentSessionState::Active,
                 };
                 candidates.push((key, row));
@@ -1013,6 +1024,7 @@ pub(crate) async fn migrate_local_agent_runs(
                 task_id: run.task_id,
                 compare_run_id: None,
                 updated_at: run.updated_at,
+                pipeline_read_only: false,
                 state: LocalAgentSessionState::Active,
             },
             run_id: Some(run.id),
@@ -1075,7 +1087,7 @@ mod tests {
         assert!(recheck_execution_checkout(&first, &linked).is_ok());
         assert_eq!(
             original
-                .find_task_session(&db, "task", "reviewer", &linked)
+                .find_task_session(&db, "task", "reviewer", &linked, false)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1100,7 +1112,7 @@ mod tests {
         assert!(recheck_execution_checkout(&first, &linked).is_err());
         assert!(
             replacement
-                .find_task_session(&db, "task", "reviewer", &linked)
+                .find_task_session(&db, "task", "reviewer", &linked, false)
                 .await
                 .unwrap()
                 .is_none()

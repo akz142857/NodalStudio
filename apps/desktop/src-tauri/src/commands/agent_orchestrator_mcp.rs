@@ -33,12 +33,16 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use serde_json::{Value, json};
 #[cfg(any(test, not(feature = "mac-app-store")))]
-use sha2::{Digest, Sha256};
+mod fingerprint;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) use fingerprint::compute_workspace_fingerprint;
+#[cfg(test)]
+use fingerprint::{MAX_UNTRACKED_BYTES, compute_workspace_fingerprint_sync};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::convert::Infallible;
-#[cfg(any(test, not(feature = "mac-app-store")))]
+#[cfg(not(feature = "mac-app-store"))]
 use std::path::Path;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::sync::{Arc, Mutex};
@@ -77,6 +81,9 @@ use crate::AppState;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use crate::LocalSnapshotStore;
 
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) mod pipeline;
+
 #[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) const ORCHESTRATOR_EVENT_NAME: &str = "agent-orchestrator-event";
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -88,10 +95,6 @@ const MCP_SERVER_NAME: &str = "nodal-orchestrator";
 const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(any(test, not(feature = "mac-app-store")))]
 const MAX_INLINE_REPORT_CHARS: usize = 36_000;
-#[cfg(any(test, not(feature = "mac-app-store")))]
-const MAX_UNTRACKED_HASH_FILES: usize = 64;
-#[cfg(any(test, not(feature = "mac-app-store")))]
-const MAX_UNTRACKED_FILE_BYTES: u64 = 512 * 1024;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 3;
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -122,6 +125,7 @@ pub(crate) enum AutonomyLevel {
     #[default]
     L2,
     L3,
+    L4,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +172,12 @@ pub(crate) struct OrchestratorRosterMember {
 pub(crate) struct OrchestratorTurnConfig {
     pub repo_key: String,
     #[serde(default)]
+    pub background_project_path: Option<String>,
+    #[serde(default)]
+    pub background_task_revision: Option<u64>,
+    #[serde(default)]
+    pub background_policy_revision: Option<i64>,
+    #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default)]
     pub lead_run_id: Option<String>,
@@ -190,12 +200,23 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FingerprintIssue {
+    FileCount,
+    ByteLimit,
+    Unreadable,
+    Git,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkspaceFingerprint {
     pub head_commit: Option<String>,
     pub fingerprint: String,
     pub dirty_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<FingerprintIssue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +277,8 @@ pub(crate) struct OrchestratorPlanStep {
 pub(crate) struct OrchestratorPlan {
     pub id: String,
     pub repo_key: String,
+    #[serde(default)]
+    pub background: bool,
     #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +410,8 @@ struct OrchestratorDecisionPayload {
 pub(crate) struct OrchestratorContext {
     pub context_id: String,
     pub worktree_path: String,
+    pub background_worktree_identity: Option<String>,
+    pub background_test_command: Option<snapshot_store::pipeline_store::PipelineTestCommand>,
     pub lead_tool: AgentNativeToolKind,
     pub config: OrchestratorTurnConfig,
     pub attached_database_source_id: Option<Uuid>,
@@ -455,6 +480,10 @@ struct AgentOrchestratorEvent {
     goal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cross_engine: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -768,6 +797,9 @@ fn normalize_persisted_plan(
     plan: &mut OrchestratorPlan,
     active_contexts: &HashMap<String, OrchestratorContext>,
 ) -> bool {
+    if plan.background && plan.approved {
+        return false;
+    }
     let is_live = plan
         .active_context_id
         .as_deref()
@@ -948,6 +980,8 @@ pub(crate) struct AgentOrchestratorState {
     server: OnceCell<RunningMcpServer>,
     #[cfg(any(test, not(feature = "mac-app-store")))]
     inner: McpInner,
+    #[cfg(not(feature = "mac-app-store"))]
+    pipeline_shutdown: CancellationToken,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -998,6 +1032,9 @@ async fn cleanup_context_async(
             let mut changed = false;
             if plan.active_context_id.as_deref() == Some(context_id.as_str()) {
                 plan.active_context_id = None;
+            }
+            if plan.background && plan.approved {
+                continue;
             }
             if plan.status == "awaiting_approval" {
                 plan.status = "interrupted".to_string();
@@ -1348,12 +1385,36 @@ impl AgentOrchestratorState {
         if lifecycle.is_cancelled() {
             return Err("factory_reset::Agent sessions are closing for factory reset.".into());
         }
+        #[cfg(not(feature = "mac-app-store"))]
+        let (background_worktree_identity, background_test_command) =
+            if let Some(ref project_path) = config.background_project_path {
+                let app = app
+                    .as_ref()
+                    .ok_or("A desktop project is required for the queue.")?;
+                let checkout = crate::file_access::normalize_path(Path::new(&worktree_path));
+                let identity =
+                    pipeline::checkout_identity(app, project_path, &config.repo_key, &checkout)
+                        .await?;
+                let command = app
+                    .state::<AppState>()
+                    .store
+                    .pipeline_test_command(&config.repo_key)
+                    .await
+                    .map_err(crate::safe_store_error)?;
+                (Some(identity), command)
+            } else {
+                (None, None)
+            };
+        #[cfg(feature = "mac-app-store")]
+        let (background_worktree_identity, background_test_command) = (None, None);
         let (port, token) = self.ensure_started(app).await?;
         let context_id = format!("ctx_{}", Uuid::new_v4().simple());
         let cancel_token = CancellationToken::new();
         let ctx = OrchestratorContext {
             context_id: context_id.clone(),
             worktree_path,
+            background_worktree_identity,
+            background_test_command,
             lead_tool,
             config,
             attached_database_source_id,
@@ -2513,6 +2574,8 @@ fn make_event_from_meta(
         title: None,
         goal: None,
         status: None,
+        background: None,
+        test_exit_code: None,
         cross_engine: None,
         contract_violation: None,
         violation_reason: None,
@@ -2920,6 +2983,11 @@ async fn handle_tool_plan_upsert(
 
     let prev = if let Some(ref pid) = existing_plan {
         let found = ensure_plan_loaded_from_store(state, pid).await;
+        if found.as_ref().is_some_and(|plan| plan.background)
+            && ctx.config.background_project_path.is_none()
+        {
+            return Err("Revise this plan from the project queue.".into());
+        }
         if let Some(ref p) = found
             && (p.repo_key != ctx.config.repo_key
                 || p.worktree_path != ctx.worktree_path
@@ -2944,6 +3012,15 @@ async fn handle_tool_plan_upsert(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map_or_else(|| format!("step_{}", idx + 1), ToString::to_string);
+        #[cfg(not(feature = "mac-app-store"))]
+        if ctx.config.background_project_path.is_some()
+            && matches!(
+                step_id.as_str(),
+                pipeline::TEST_STEP_ID | pipeline::BASELINE_ID
+            )
+        {
+            continue;
+        }
         if !seen_step_ids.insert(step_id.clone()) {
             return Err(format!("Duplicate step id '{step_id}' in plan."));
         }
@@ -2994,7 +3071,8 @@ async fn handle_tool_plan_upsert(
                 reason,
             });
         }
-        let depends_on: Vec<String> = raw
+        #[allow(unused_mut)]
+        let mut depends_on: Vec<String> = raw
             .get("dependsOn")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -3005,6 +3083,10 @@ async fn handle_tool_plan_upsert(
                     .collect()
             })
             .unwrap_or_default();
+        #[cfg(not(feature = "mac-app-store"))]
+        if ctx.config.background_project_path.is_some() {
+            depends_on.retain(|id| id != pipeline::TEST_STEP_ID);
+        }
         let goal = raw
             .get("goal")
             .and_then(Value::as_str)
@@ -3070,6 +3152,29 @@ async fn handle_tool_plan_upsert(
         });
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    if ctx.config.background_project_path.is_some() && preflight_issues.is_empty() {
+        pipeline::prepare_delivery_steps(
+            ctx.background_test_command.as_ref(),
+            &mut steps,
+            prev.as_ref(),
+        )?;
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    if ctx.config.background_project_path.is_some() {
+        for step in steps
+            .iter_mut()
+            .filter(|step| step.mode != StepExecutionMode::Write)
+        {
+            if step.state == "completed" {
+                step.state = "pending".into();
+                step.artifact_id = None;
+                step.bound_diff_fingerprint = None;
+                step.specialist_verdict = None;
+                step.stale = false;
+            }
+        }
+    }
     validate_plan_dag(&steps)?;
 
     let candidate_snapshot = build_plan_snapshot(
@@ -3115,9 +3220,10 @@ async fn handle_tool_plan_upsert(
         };
         let reason = if !ctx.config.roster.iter().any(eligible) {
             Some(PlanPreflightReason::NoIndependentVerifier)
-        } else if steps
-            .iter()
-            .any(|step| step.mode != StepExecutionMode::Write)
+        } else if (ctx.config.background_project_path.is_some()
+            || steps
+                .iter()
+                .any(|step| step.mode != StepExecutionMode::Write))
             && !steps.iter().any(|step| {
                 step.mode != StepExecutionMode::Write
                     && ctx
@@ -3154,7 +3260,7 @@ async fn handle_tool_plan_upsert(
     let needs_human_approval = match ctx.config.autonomy_level {
         AutonomyLevel::L1 => !(prev_human_approved && unchanged_since_approval),
         AutonomyLevel::L2 => has_write_step && !(prev_human_approved && unchanged_since_approval),
-        AutonomyLevel::L3 => false,
+        AutonomyLevel::L3 | AutonomyLevel::L4 => false,
     };
 
     let now = Utc::now().to_rfc3339();
@@ -3181,6 +3287,7 @@ async fn handle_tool_plan_upsert(
 
     let mut plan = OrchestratorPlan {
         id: plan_id.clone(),
+        background: ctx.config.background_project_path.is_some(),
         task_id: ctx.config.task_id.clone(),
         lead_run_id: ctx
             .config
@@ -3218,7 +3325,13 @@ async fn handle_tool_plan_upsert(
         steps,
         last_write_tool: prev.as_ref().and_then(|p| p.last_write_tool),
         workspace_writer_role_ids: writers,
-        last_write_fingerprint: prev.as_ref().and_then(|p| p.last_write_fingerprint.clone()),
+        last_write_fingerprint: if ctx.config.background_project_path.is_some()
+            && !unchanged_since_approval
+        {
+            None
+        } else {
+            prev.as_ref().and_then(|p| p.last_write_fingerprint.clone())
+        },
         head_commit_at_approval,
         diff_fingerprint_at_approval,
         total_dispatches: prev.as_ref().map_or(0, |p| p.total_dispatches),
@@ -3302,6 +3415,10 @@ async fn handle_tool_plan_upsert(
     }
 
     if !needs_human_approval {
+        #[cfg(not(feature = "mac-app-store"))]
+        if plan.background {
+            pipeline::queue_approved_plan(state, ctx, &plan).await?;
+        }
         let mut ev = base_event(ctx, "plan_updated");
         ev.plan = Some(plan.clone());
         emit_orchestrator_event(state, ev).await;
@@ -3310,6 +3427,7 @@ async fn handle_tool_plan_upsert(
             "version": plan.version,
             "approved": true,
             "approvedByHuman": plan.approved_by_human,
+            "queued": plan.background,
             "status": plan.status,
             "autoApprovedReason": if has_write_step { "autonomy_policy_or_prior_approval" } else { "read_only_plan_auto_approved_under_l2" },
             "plan": plan,
@@ -3356,7 +3474,9 @@ async fn handle_tool_plan_upsert(
         plan.last_write_fingerprint = None;
         // Grant fresh dispatch budget on explicit human approval of a revised plan so
         // human-authorized revisions never deadlock against a prior circuit breaker.
-        plan.total_dispatches = 0;
+        if !plan.background {
+            plan.total_dispatches = 0;
+        }
         for step in &mut plan.steps {
             step.consecutive_failures = 0;
             if step.state != "completed" {
@@ -3390,6 +3510,12 @@ async fn handle_tool_plan_upsert(
         persist_plan(state, &plan).await;
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    let queue_result = if should_persist && plan.approved && plan.background {
+        pipeline::queue_approved_plan(state, ctx, &plan).await
+    } else {
+        Ok(())
+    };
     let context_still_active = !ctx.cancel_token.is_cancelled()
         && state.contexts.read().await.contains_key(&ctx.context_id);
     if !was_interrupted || context_still_active {
@@ -3416,11 +3542,14 @@ async fn handle_tool_plan_upsert(
         }));
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    queue_result?;
     Ok(json!({
         "planId": plan.id,
         "version": plan.version,
         "approved": decision.approved,
         "approvedByHuman": plan.approved_by_human,
+        "queued": plan.approved && plan.background,
         "status": plan.status,
         "humanFeedback": decision.answer,
         "plan": plan,
@@ -3468,7 +3597,7 @@ fn build_specialist_prompt(
                  1. DO NOT create, edit, format, rename, or delete ANY file in the workspace.\n\
                  2. DO NOT run git commit, git checkout, git reset, or any command that mutates tracked/untracked files.\n\
                  3. Inspect the actual files/diff directly and report concrete, grounded findings grouped by severity (`P0` blocker, `P1` major, `P2` minor/suggestion) with exact file paths and line numbers.\n\
-                 4. End with an explicit verdict line: `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`."
+                 4. If a fix is needed, include one concise REWORK: line describing the observed defect for the implementation agent, without secrets or commands. End with an explicit verdict line: `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`."
                     .to_string(),
             );
         }
@@ -3478,7 +3607,7 @@ fn build_specialist_prompt(
                  1. Be skeptical by default: trust empirical evidence, not prior claims.\n\
                  2. DO NOT edit source files; run real build/typecheck/lint/test/repro commands to verify each acceptance criterion.\n\
                  3. Report exact commands run, exit statuses, and concrete pass/fail mapping per criterion.\n\
-                 4. End with an explicit verdict line: `VERDICT: PASS` or `VERDICT: FAIL`."
+                 4. For a failure include one concise REWORK: line describing the observed defect without secrets or commands. End with an explicit verdict line: `VERDICT: PASS` or `VERDICT: FAIL`."
                     .to_string(),
             );
         }
@@ -3685,12 +3814,33 @@ enum WorktreeStepLockGuard {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+struct PreparedStepDispatch<'a> {
+    member: &'a OrchestratorRosterMember,
+    target_tool: AgentNativeToolKind,
+    mode: StepExecutionMode,
+    title: String,
+    goal: String,
+    plan_id: Option<String>,
+    step_id: Option<String>,
+    plan_version: Option<u64>,
+    acceptance_criteria: Vec<String>,
+    constraints: Vec<String>,
+    focus_paths: Vec<String>,
+    compare_engine: AgentNativeToolKind,
+    #[cfg(not(feature = "mac-app-store"))]
+    pipeline: Option<&'a pipeline::Execution>,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 #[allow(clippy::too_many_lines)]
 async fn handle_tool_step_dispatch(
     state: &McpInner,
     ctx: &OrchestratorContext,
     args: Value,
 ) -> Result<Value, String> {
+    if ctx.config.background_project_path.is_some() {
+        return Err("The project queue dispatches the steps of an approved plan.".into());
+    }
     let target_input = args
         .get("targetRoleId")
         .and_then(Value::as_str)
@@ -3803,8 +3953,12 @@ async fn handle_tool_step_dispatch(
         );
 
     // Hydrate plan from SQLite if it was persisted across a restart.
-    if let Some(ref pid) = plan_id {
-        let _ = ensure_plan_loaded_from_store(state, pid).await;
+    if let Some(ref pid) = plan_id
+        && ensure_plan_loaded_from_store(state, pid)
+            .await
+            .is_some_and(|plan| plan.background)
+    {
+        return Err("This plan is owned by the project queue.".into());
     }
 
     // Enforce plan approval & snapshot binding BEFORE asking L1 approval or mutating step state.
@@ -3947,6 +4101,64 @@ async fn handle_tool_step_dispatch(
         emit_orchestrator_event(state, resolved).await;
     }
 
+    execute_prepared_step(
+        state,
+        ctx,
+        PreparedStepDispatch {
+            member,
+            target_tool,
+            mode,
+            title,
+            goal,
+            plan_id,
+            step_id,
+            plan_version: dispatch_plan_version,
+            acceptance_criteria,
+            constraints,
+            focus_paths,
+            compare_engine,
+            #[cfg(not(feature = "mac-app-store"))]
+            pipeline: None,
+        },
+    )
+    .await
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(clippy::too_many_lines)]
+async fn execute_prepared_step(
+    state: &McpInner,
+    ctx: &OrchestratorContext,
+    dispatch: PreparedStepDispatch<'_>,
+) -> Result<Value, String> {
+    let PreparedStepDispatch {
+        member,
+        target_tool,
+        mode,
+        title,
+        goal,
+        plan_id,
+        step_id,
+        plan_version: dispatch_plan_version,
+        acceptance_criteria,
+        constraints,
+        focus_paths,
+        compare_engine,
+        #[cfg(not(feature = "mac-app-store"))]
+        pipeline,
+    } = dispatch;
+
+    #[cfg(not(feature = "mac-app-store"))]
+    let from_pipeline = pipeline.is_some();
+    #[cfg(feature = "mac-app-store")]
+    let from_pipeline = false;
+    #[cfg(not(feature = "mac-app-store"))]
+    let local_test = pipeline
+        .and_then(|execution| execution.test_command.as_ref())
+        .is_some();
+    #[cfg(feature = "mac-app-store")]
+    let local_test = false;
+
     // Acquire per-worktree RwLock: `Write` steps run exclusively against both other writes and
     // active `ReadOnly`/`Verify` fingerprint windows, while `ReadOnly`/`Verify` steps share the
     // read lock and run freely in parallel with each other.
@@ -3962,10 +4174,20 @@ async fn handle_tool_step_dispatch(
                 .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
                 .clone()
         };
-        match mode {
-            StepExecutionMode::Write => WorktreeStepLockGuard::Write(rwlock.write_owned().await),
-            StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
-                WorktreeStepLockGuard::Read(rwlock.read_owned().await)
+        let acquire = async {
+            match (mode, local_test) {
+                (StepExecutionMode::Write, _) | (_, true) => {
+                    WorktreeStepLockGuard::Write(rwlock.write_owned().await)
+                }
+                (StepExecutionMode::ReadOnly | StepExecutionMode::Verify, false) => {
+                    WorktreeStepLockGuard::Read(rwlock.read_owned().await)
+                }
+            }
+        };
+        tokio::select! {
+            guard = acquire => guard,
+            () = ctx.cancel_token.cancelled(), if from_pipeline => {
+                return Err("cancelled::The pipeline step was cancelled.".into());
             }
         }
     };
@@ -3980,7 +4202,8 @@ async fn handle_tool_step_dispatch(
         })?;
         let mut endpoints = Vec::new();
         let mut db_guard = None;
-        if ctx.allow_dynamic_db_tools
+        if !local_test
+            && ctx.allow_dynamic_db_tools
             && let Some(source_id) = ctx.attached_database_source_id
         {
             let port = *state.bound_port.read().await;
@@ -4002,6 +4225,9 @@ async fn handle_tool_step_dispatch(
     };
 
     let before_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
+    if before_fp.fingerprint == "unavailable" {
+        return Err("worktree_changed::Cannot verify the checkout. Check file access and keep untracked files within 1024 entries and 32 MiB total.".into());
+    }
     let protect_write = mode == StepExecutionMode::Write
         && matches!(
             ctx.config.autonomy_level,
@@ -4025,7 +4251,7 @@ async fn handle_tool_step_dispatch(
             target_tool,
         )?;
         let snapshot_plan = if let Some(plan) = plans.get_mut(pid) {
-            if protect_write && plan_workspace_changed(plan, &before_fp) {
+            if (protect_write || from_pipeline) && plan_workspace_changed(plan, &before_fp) {
                 return Err("Workspace changed since plan approval. Refresh the plan and obtain approval before dispatching writes.".into());
             }
 
@@ -4042,7 +4268,7 @@ async fn handle_tool_step_dispatch(
             if plan.status == "interrupted" {
                 plan.status = "in_progress".to_string();
             }
-            plan.active_context_id = Some(ctx.context_id.clone());
+            plan.active_context_id = (!from_pipeline).then(|| ctx.context_id.clone());
             plan.updated_at = Utc::now().to_rfc3339();
             Some(plan.clone())
         } else {
@@ -4058,6 +4284,12 @@ async fn handle_tool_step_dispatch(
     let cross_engine = target_tool != compare_engine;
 
     let delegation_id = format!("dlg_{}", Uuid::new_v4().simple());
+    #[cfg(not(feature = "mac-app-store"))]
+    let request_id = pipeline.map_or_else(
+        || format!("orch_{}", Uuid::new_v4().simple()),
+        |execution| execution.run_id.clone(),
+    );
+    #[cfg(feature = "mac-app-store")]
     let request_id = format!("orch_{}", Uuid::new_v4().simple());
 
     let mut start_ev = base_event(ctx, "delegation_started");
@@ -4069,6 +4301,7 @@ async fn handle_tool_step_dispatch(
     start_ev.target_role_id = Some(member.id.clone());
     start_ev.target_role_label = Some(member.label.clone());
     start_ev.target_tool = Some(target_tool);
+    start_ev.background = from_pipeline.then_some(true);
     start_ev.mode = Some(mode);
     start_ev.title = Some(title.clone());
     start_ev.goal = Some(goal.clone());
@@ -4078,7 +4311,29 @@ async fn handle_tool_step_dispatch(
     emit_orchestrator_event(state, start_ev).await;
 
     #[cfg(not(feature = "mac-app-store"))]
-    let turn_result = {
+    let mut native_evidence = super::agent_cli_driver::NativeTurnEvidence::default();
+    #[cfg(feature = "mac-app-store")]
+    let native_evidence = super::agent_cli_driver::NativeTurnEvidence::default();
+
+    #[cfg(not(feature = "mac-app-store"))]
+    let turn_result = if let Some(execution) = pipeline
+        && let Some(command) = execution.test_command.as_ref()
+    {
+        Box::pin(super::agent_cli_driver::pipeline_test::run_configured_test(
+            &app,
+            &request_id,
+            &ctx.worktree_path,
+            command,
+            pipeline::ProcessLaunch {
+                execution,
+                before: &before_fp,
+                model: None,
+                evidence: None,
+            },
+            Duration::from_secs(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
+        ))
+        .await
+    } else {
         let mut specialist_prompt = build_specialist_prompt(
             member,
             &ctx.config.lead_label,
@@ -4127,7 +4382,7 @@ async fn handle_tool_step_dispatch(
             before_fingerprint: before_fp.fingerprint.clone(),
             armed: true,
         };
-        let res = execute_cli_turn_internal(
+        let res = Box::pin(execute_cli_turn_internal(
             app,
             request_id.clone(),
             target_tool,
@@ -4149,7 +4404,14 @@ async fn handle_tool_step_dispatch(
             true,
             Some(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
             None,
-        )
+            pipeline.map(|execution| pipeline::ProcessLaunch {
+                execution,
+                before: &before_fp,
+                model: member.model.as_deref(),
+                evidence: Some(&mut native_evidence),
+            }),
+            super::agent_cli_driver::AgentHandoffLaunch::default(),
+        ))
         .await;
         specialist_drop_guard.disarm();
         res
@@ -4162,19 +4424,36 @@ async fn handle_tool_step_dispatch(
     let after_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
     let dirty_files_delta =
         compute_dirty_files_delta(&before_fp.dirty_files, &after_fp.dirty_files);
-    let mutated_workspace = before_fp.fingerprint != after_fp.fingerprint;
+    let mutated_workspace =
+        after_fp.fingerprint == "unavailable" || before_fp.fingerprint != after_fp.fingerprint;
 
-    let (status_str, raw_content, provider_session_id, err_msg) = match turn_result {
+    // Decide cancellation once, before writing either the plan or the evidence.
+    #[cfg(not(feature = "mac-app-store"))]
+    let cancellation = match pipeline {
+        Some(execution) => execution.begin_result().await,
+        None => Some(false),
+    };
+    #[cfg(feature = "mac-app-store")]
+    let cancellation = Some(false);
+    let owns_result = cancellation.is_some();
+    let turn_result = match cancellation {
+        Some(false) => turn_result,
+        Some(true) => Err("cancelled::The pipeline step was cancelled.".to_owned()),
+        None => Err("claim_changed::The run claim is no longer active.".to_owned()),
+    };
+    let (status_str, raw_content, provider_session_id, exit_code, err_msg) = match turn_result {
         Ok(res) => (
-            "completed".to_string(),
+            "completed",
             res.content,
             res.provider_session_id,
+            res.exit_code,
             None,
         ),
         Err(err) => (
-            "failed".to_string(),
+            "failed",
             format!("Specialist execution failed: {err}"),
             None,
+            native_evidence.exit_code,
             Some(err),
         ),
     };
@@ -4183,7 +4462,9 @@ async fn handle_tool_step_dispatch(
         mode,
         StepExecutionMode::ReadOnly | StepExecutionMode::Verify
     ) && mutated_workspace;
-    let violation_reason = if contract_violation {
+    let violation_reason = if contract_violation && after_fp.fingerprint == "unavailable" {
+        Some("Unable to verify the workspace after this read-only step.".to_owned())
+    } else if contract_violation {
         Some(format!(
             "Read-only/Verify contract violated: workspace fingerprint changed from {} to {} (changed files: {}).",
             before_fp.fingerprint,
@@ -4198,15 +4479,57 @@ async fn handle_tool_step_dispatch(
         None
     };
 
-    let final_status = if contract_violation {
-        "contract_violation".to_string()
-    } else {
-        status_str
-    };
-    let specialist_verdict = if final_status == "completed" && !contract_violation {
+    let specialist_verdict = if local_test && status_str == "completed" && !contract_violation {
+        Some(if exit_code == Some(0) { "PASS" } else { "FAIL" }.to_string())
+    } else if status_str == "completed" && !contract_violation {
         parse_specialist_verdict(mode, &raw_content)
     } else {
         None
+    };
+    #[cfg(not(feature = "mac-app-store"))]
+    let (verification, missing) = if let Some(execution) = pipeline
+        && !contract_violation
+        && status_str == "completed"
+    {
+        execution
+            .evaluation(
+                mode,
+                &raw_content,
+                native_evidence.observed_check(),
+                exit_code,
+                &after_fp,
+            )
+            .await
+    } else {
+        (serde_json::Value::Null, false)
+    };
+    #[cfg(feature = "mac-app-store")]
+    let (verification, missing) = (serde_json::Value::Null, false);
+    let final_status = if contract_violation {
+        "contract_violation".to_string()
+    } else if from_pipeline && status_str == "failed" {
+        if err_msg
+            .as_deref()
+            .is_some_and(|message| message.starts_with("cancelled::"))
+        {
+            "cancelled".to_string()
+        } else {
+            "blocked".to_string()
+        }
+    } else if missing && specialist_verdict.as_deref() != Some("REQUEST_CHANGES") {
+        "blocked".to_string()
+    } else if local_test
+        && verification["enforced"] == true
+        && verification["classification"] == "existing"
+    {
+        "completed".to_string()
+    } else if from_pipeline
+        && (mode == StepExecutionMode::ReadOnly && specialist_verdict.as_deref() != Some("APPROVE")
+            || mode == StepExecutionMode::Verify && specialist_verdict.as_deref() != Some("PASS"))
+    {
+        "failed".to_string()
+    } else {
+        status_str.to_owned()
     };
 
     let artifact_id = format!("art_{}", Uuid::new_v4().simple());
@@ -4239,9 +4562,11 @@ async fn handle_tool_step_dispatch(
     persist_artifact(state, &ctx.config.repo_key, &artifact).await;
 
     // Evidence collected before a write does not verify what that write did, even if it left the same fingerprint.
-    let updated_plan = if let Some(ref pid) = plan_id {
+    let updated_plan = if owns_result && let Some(ref pid) = plan_id {
         let mut plans = state.plans.write().await;
-        if let Some(plan) = plans.get_mut(pid) {
+        if let Some(plan) = plans.get_mut(pid)
+            && dispatch_plan_version == Some(plan.version)
+        {
             if mode == StepExecutionMode::Write {
                 invalidate_checks_after_write(&mut plan.steps);
                 if mutated_workspace {
@@ -4290,9 +4615,15 @@ async fn handle_tool_step_dispatch(
     done_ev.target_role_label = Some(member.label.clone());
     done_ev.target_tool = Some(target_tool);
     done_ev.mode = Some(mode);
-    done_ev.title = Some(title);
+    done_ev.title = Some(title.clone());
     done_ev.goal = Some(goal);
     done_ev.status = Some(final_status.clone());
+    done_ev.background = from_pipeline.then_some(true);
+    done_ev.test_exit_code = if local_test && cancellation == Some(false) {
+        exit_code
+    } else {
+        None
+    };
     done_ev.cross_engine = Some(cross_engine);
     done_ev.contract_violation = Some(contract_violation);
     done_ev.violation_reason = violation_reason.clone();
@@ -4301,7 +4632,7 @@ async fn handle_tool_step_dispatch(
     done_ev.after_fingerprint = Some(after_fp.fingerprint.clone());
     done_ev.dirty_files_delta = Some(dirty_files_delta.clone());
     done_ev.artifact = Some(artifact);
-    done_ev.provider_session_id = provider_session_id;
+    done_ev.provider_session_id.clone_from(&provider_session_id);
     done_ev.plan = updated_plan;
     emit_orchestrator_event(state, done_ev).await;
 
@@ -4327,6 +4658,7 @@ async fn handle_tool_step_dispatch(
         "artifactId": artifact_id,
         "targetRoleId": member.id,
         "targetRoleLabel": member.label,
+        "title": title,
         "engine": target_tool,
         "mode": mode,
         "status": final_status,
@@ -4336,6 +4668,18 @@ async fn handle_tool_step_dispatch(
         "violationReason": violation_reason,
         "beforeFingerprint": before_fp.fingerprint,
         "afterFingerprint": after_fp.fingerprint,
+        "headCommit": after_fp.head_commit,
+        "providerSessionId": provider_session_id,
+        "exitCode": exit_code,
+        "executionStatus": status_str,
+        "providerFailure": native_evidence.provider_failure,
+        "usage": native_evidence.usage,
+        "toolOutcomes": native_evidence.tool_outcomes,
+        "verification":verification,
+        "localTest": (local_test && cancellation == Some(false) && status_str == "completed").then(|| json!({
+            "exitCode": exit_code,
+            "passed": exit_code == Some(0) && !contract_violation && !missing
+        })),
         "mutatedWorkspace": mutated_workspace,
         "dirtyFilesDelta": dirty_files_delta,
         "truncated": truncated,
@@ -4543,6 +4887,9 @@ async fn handle_tool_task_verdict(
         let plan = plans
             .get_mut(&plan_id)
             .ok_or_else(|| format!("Plan '{plan_id}' not found."))?;
+        if plan.background {
+            return Err("The project queue owns verdicts for this plan.".into());
+        }
         if plan.repo_key != ctx.config.repo_key
             || plan.worktree_path != ctx.worktree_path
             || plan.task_id != ctx.config.task_id
@@ -4768,220 +5115,6 @@ fn compute_dirty_files_delta(before: &[String], after: &[String]) -> Vec<String>
         }
     }
     delta
-}
-
-#[cfg(any(test, not(feature = "mac-app-store")))]
-pub(crate) async fn compute_workspace_fingerprint(worktree_path: &str) -> WorkspaceFingerprint {
-    let path = worktree_path.to_string();
-    tokio::task::spawn_blocking(move || compute_workspace_fingerprint_sync(&path))
-        .await
-        .unwrap_or_else(|_| WorkspaceFingerprint {
-            head_commit: None,
-            fingerprint: "unavailable".to_string(),
-            dirty_files: Vec::new(),
-        })
-}
-
-#[cfg(any(test, not(feature = "mac-app-store")))]
-fn hash_non_git_workspace(root: &Path, hasher: &mut Sha256, dirty_files: &mut Vec<String>) {
-    fn walk(base: &Path, dir: &Path, depth: usize, entries: &mut Vec<(String, u64, u128)>) {
-        if depth > 4 || entries.len() >= 256 {
-            return;
-        }
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for item in read_dir.flatten() {
-            if entries.len() >= 256 {
-                break;
-            }
-            let path = item.path();
-            let name = item.file_name();
-            if matches!(
-                name.to_str(),
-                Some(".git" | "node_modules" | "target" | ".DS_Store")
-            ) {
-                continue;
-            }
-            if let Ok(meta) = item.metadata() {
-                if meta.is_dir() {
-                    walk(base, &path, depth + 1, entries);
-                } else if meta.is_file() {
-                    let rel = path
-                        .strip_prefix(base)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .to_string();
-                    let mtime_nanos = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    entries.push((rel, meta.len(), mtime_nanos));
-                }
-            }
-        }
-    }
-
-    let mut entries = Vec::new();
-    walk(root, root, 0, &mut entries);
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    hasher.update(b"--NON-GIT-TREE--\n");
-    for (rel, len, mtime) in entries {
-        hasher.update(rel.as_bytes());
-        hasher.update(b":");
-        hasher.update(len.to_le_bytes());
-        hasher.update(b":");
-        hasher.update(mtime.to_le_bytes());
-        hasher.update(b"\n");
-        dirty_files.push(rel);
-    }
-}
-
-#[cfg(any(test, not(feature = "mac-app-store")))]
-#[allow(clippy::too_many_lines)]
-fn compute_workspace_fingerprint_sync(worktree_path: &str) -> WorkspaceFingerprint {
-    let root = Path::new(worktree_path);
-    let is_git_repo = std::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success());
-
-    if !is_git_repo {
-        let mut hasher = Sha256::new();
-        let mut dirty_files = Vec::new();
-        hash_non_git_workspace(root, &mut hasher, &mut dirty_files);
-        let digest = hex::encode(hasher.finalize());
-        return WorkspaceFingerprint {
-            head_commit: None,
-            fingerprint: digest[..16].to_string(),
-            dirty_files,
-        };
-    }
-
-    let head_commit = std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let status_output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain=v1",
-            "-uall",
-        ])
-        .current_dir(root)
-        .output();
-    let Ok(status_res) = status_output else {
-        return WorkspaceFingerprint {
-            head_commit,
-            fingerprint: "unavailable".to_string(),
-            dirty_files: Vec::new(),
-        };
-    };
-    if !status_res.status.success() {
-        return WorkspaceFingerprint {
-            head_commit,
-            fingerprint: "unavailable".to_string(),
-            dirty_files: Vec::new(),
-        };
-    }
-    let status_out = String::from_utf8_lossy(&status_res.stdout).to_string();
-
-    let diff_out = if head_commit.is_some() {
-        let diff_output = std::process::Command::new("git")
-            .args(["diff", "HEAD", "--no-ext-diff"])
-            .current_dir(root)
-            .output();
-        match diff_output {
-            Ok(out) if out.status.success() => out.stdout,
-            _ => {
-                return WorkspaceFingerprint {
-                    head_commit,
-                    fingerprint: "unavailable".to_string(),
-                    dirty_files: Vec::new(),
-                };
-            }
-        }
-    } else {
-        // Unborn repository (no commits yet): combine staged and unstaged diffs.
-        let cached = std::process::Command::new("git")
-            .args(["diff", "--cached", "--no-ext-diff"])
-            .current_dir(root)
-            .output();
-        let unstaged = std::process::Command::new("git")
-            .args(["diff", "--no-ext-diff"])
-            .current_dir(root)
-            .output();
-        match (cached, unstaged) {
-            (Ok(c), Ok(u)) if c.status.success() && u.status.success() => {
-                let mut combined = c.stdout;
-                combined.extend_from_slice(b"\n--UNSTAGED--\n");
-                combined.extend_from_slice(&u.stdout);
-                combined
-            }
-            _ => {
-                return WorkspaceFingerprint {
-                    head_commit,
-                    fingerprint: "unavailable".to_string(),
-                    dirty_files: Vec::new(),
-                };
-            }
-        }
-    };
-
-    let mut hasher = Sha256::new();
-    hasher.update(head_commit.as_deref().unwrap_or("no-head").as_bytes());
-    hasher.update(b"\n--STATUS--\n");
-    hasher.update(status_out.as_bytes());
-    hasher.update(b"\n--DIFF--\n");
-    hasher.update(&diff_out);
-
-    let mut dirty_files = Vec::new();
-    let mut untracked_hashed = 0usize;
-    for line in status_out.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let code = &line[..2];
-        let rel = line[3..].trim();
-        if rel.is_empty() {
-            continue;
-        }
-        dirty_files.push(rel.to_string());
-        if code == "??" && untracked_hashed < MAX_UNTRACKED_HASH_FILES {
-            let full = root.join(rel);
-            if let Ok(meta) = std::fs::metadata(&full)
-                && meta.is_file()
-            {
-                untracked_hashed += 1;
-                hasher.update(b"\n--UNTRACKED:");
-                hasher.update(rel.as_bytes());
-                hasher.update(b":");
-                hasher.update(meta.len().to_le_bytes());
-                if meta.len() <= MAX_UNTRACKED_FILE_BYTES
-                    && let Ok(bytes) = std::fs::read(&full)
-                {
-                    hasher.update(&bytes);
-                }
-            }
-        }
-    }
-
-    let digest = hex::encode(hasher.finalize());
-    WorkspaceFingerprint {
-        head_commit,
-        fingerprint: digest[..16].to_string(),
-        dirty_files,
-    }
 }
 
 #[tauri::command]
@@ -5442,15 +5575,16 @@ pub(crate) async fn compute_workspace_diff_fingerprint(
 
 pub(crate) fn close_on_exit(app: &AppHandle) {
     #[cfg(not(feature = "mac-app-store"))]
-    if let Some(state) = tauri::Manager::try_state::<AgentOrchestratorState>(app)
-        && let Ok(mut pending) = state.inner.pending_decisions.lock()
-    {
-        for (_, entry) in pending.drain() {
-            let _ = entry.sender.send(OrchestratorDecisionPayload {
-                approved: false,
-                answer: Some("Application shutting down.".to_string()),
-                interrupted: true,
-            });
+    if let Some(state) = tauri::Manager::try_state::<AgentOrchestratorState>(app) {
+        state.pipeline_shutdown.cancel();
+        if let Ok(mut pending) = state.inner.pending_decisions.lock() {
+            for (_, entry) in pending.drain() {
+                let _ = entry.sender.send(OrchestratorDecisionPayload {
+                    approved: false,
+                    answer: Some("Application shutting down.".to_string()),
+                    interrupted: true,
+                });
+            }
         }
     }
     #[cfg(feature = "mac-app-store")]
@@ -5533,6 +5667,9 @@ mod tests {
     fn sample_config() -> OrchestratorTurnConfig {
         OrchestratorTurnConfig {
             repo_key: "repo_demo".into(),
+            background_project_path: None,
+            background_task_revision: None,
+            background_policy_revision: None,
             task_id: None,
             lead_run_id: None,
             lead_session_id: "sess_lead".into(),
@@ -5605,6 +5742,8 @@ mod tests {
             OrchestratorContext {
                 context_id: context_id.clone(),
                 worktree_path: dir.to_string_lossy().to_string(),
+                background_worktree_identity: None,
+                background_test_command: None,
                 lead_tool: AgentNativeToolKind::Codex,
                 config: sample_config(),
                 attached_database_source_id: None,
@@ -5933,6 +6072,56 @@ mod tests {
             verdict_resp["result"]["structuredContent"]["objectiveChecksPassed"],
             false
         );
+    }
+
+    #[test]
+    fn workspace_fingerprint_covers_the_tail_and_rejects_partial_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git2::Repository::init(root).unwrap();
+        let fingerprint = || compute_workspace_fingerprint_sync(root.to_str().unwrap()).fingerprint;
+        for index in 0..65 {
+            std::fs::write(root.join(format!("file-{index:02}")), "a").unwrap();
+        }
+        let before = fingerprint();
+        assert_ne!(before, "unavailable");
+        std::fs::write(root.join("file-64"), "b").unwrap();
+        assert_ne!(before, fingerprint());
+        let large = root.join("large");
+        std::fs::write(&large, vec![1; 524_289]).unwrap();
+        let before = fingerprint();
+        assert_ne!(before, "unavailable");
+        std::fs::write(&large, vec![2; 524_289]).unwrap();
+        assert_ne!(before, fingerprint());
+        std::fs::File::create(large)
+            .unwrap()
+            .set_len(MAX_UNTRACKED_BYTES)
+            .unwrap();
+        assert_eq!(fingerprint(), "unavailable");
+        assert_eq!(
+            compute_workspace_fingerprint_sync(root.to_str().unwrap()).issue,
+            Some(FingerprintIssue::ByteLimit)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_fingerprint_uses_exact_names_and_link_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git2::Repository::init(root).unwrap();
+        let fingerprint = || compute_workspace_fingerprint_sync(root.to_str().unwrap()).fingerprint;
+        let path = root.join(" spaced\nfile ");
+        std::fs::write(&path, "one").unwrap();
+        let before = fingerprint();
+        std::fs::write(&path, "two").unwrap();
+        assert_ne!(before, fingerprint());
+        let target = tempfile::NamedTempFile::new().unwrap();
+        std::os::unix::fs::symlink(target.path(), root.join("link")).unwrap();
+        let linked = fingerprint();
+        assert_ne!(linked, "unavailable");
+        std::fs::write(target.path(), "outside").unwrap();
+        assert_eq!(linked, fingerprint());
     }
 
     #[tokio::test]
@@ -6413,6 +6602,8 @@ mod tests {
             OrchestratorContext {
                 context_id: other_ctx_id.clone(),
                 worktree_path: other_dir.path().to_string_lossy().to_string(),
+                background_worktree_identity: None,
+                background_test_command: None,
                 lead_tool: AgentNativeToolKind::Codex,
                 config: sample_config(),
                 attached_database_source_id: None,
@@ -6814,6 +7005,7 @@ mod tests {
             "plan_drop".into(),
             OrchestratorPlan {
                 id: "plan_drop".into(),
+                background: false,
                 task_id: None,
                 lead_run_id: None,
                 preflight_issues: vec![],
@@ -7131,6 +7323,7 @@ mod tests {
             can_edit_workspace: false,
         };
         let fp = WorkspaceFingerprint {
+            issue: None,
             head_commit: Some("abc1234".into()),
             fingerprint: "deadbeef12345678".into(),
             dirty_files: Vec::new(),
@@ -7693,7 +7886,7 @@ mod tests {
             HeaderValue::from_static("application/json, text/event-stream"),
         );
 
-        let resp = handle_mcp_post(
+        let resp = Box::pin(handle_mcp_post(
             AxumState(state.inner.clone()),
             AxumPath(ctx_id),
             headers,
@@ -7717,7 +7910,7 @@ mod tests {
                     }
                 }
             })),
-        )
+        ))
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let content_type = resp

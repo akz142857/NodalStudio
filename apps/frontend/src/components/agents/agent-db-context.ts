@@ -179,6 +179,14 @@ function resolveViewTableIds(
   return [...result];
 }
 
+function truncateMarkdown(text: string, budget: number): string {
+  const suffix = "\n...(truncated)";
+  const marker = budget >= suffix.length ? suffix : "";
+  const end = Math.max(0, budget - marker.length);
+  const last = text.charCodeAt(end - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end) + marker;
+}
+
 function formatTableMarkdownWithBudget(
   table: TableDefinition,
   annotation: ObjectAnnotation | undefined,
@@ -251,12 +259,8 @@ function formatTableMarkdownWithBudget(
   }
   finalLines.push(...tailLines);
   const assembled = finalLines.join("\n");
-  if (assembled.length > maxChars && maxChars > 0) {
-    const ellipsis = "\n...(truncated)";
-    const hardCapped = maxChars <= ellipsis.length
-      ? assembled.slice(0, maxChars)
-      : `${assembled.slice(0, maxChars - ellipsis.length)}${ellipsis}`;
-    return { markdown: hardCapped, truncated: true };
+  if (assembled.length > maxChars) {
+    return { markdown: truncateMarkdown(assembled, maxChars), truncated: true };
   }
   return { markdown: assembled, truncated: true };
 }
@@ -502,7 +506,7 @@ export function compileAgentDatabaseContext(params: {
     tailSections.push(localSection.markdown);
   }
 
-  const budget = Math.max(0, Math.min(MAX_DB_CONTEXT_CHARS, maxChars));
+  const budget = Math.max(0, Math.min(MAX_DB_CONTEXT_CHARS, Math.floor(maxChars) || 0));
   const orderedTableIds = [...resolvedTableIds].sort();
   const resolvedTables = orderedTableIds
     .map((id) => ({ id, table: tableMap.get(id) }))
@@ -580,10 +584,7 @@ export function compileAgentDatabaseContext(params: {
   const rawMarkdown = [...headerSections, ...tableSections, ...tailSections].join("\n\n");
   const hardTruncated = rawMarkdown.length > budget;
   const truncated = fairTruncated || hardTruncated;
-  const suffix = "\n...(truncated)";
-  const markdown = hardTruncated
-    ? `${rawMarkdown.slice(0, Math.max(0, budget - suffix.length))}${suffix}`
-    : rawMarkdown;
+  const markdown = hardTruncated ? truncateMarkdown(rawMarkdown, budget) : rawMarkdown;
 
   const summaryParts: string[] = [];
   if (selectedViews.length > 0) summaryParts.push(`${selectedViews.length} view(s)`);

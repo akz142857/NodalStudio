@@ -22,6 +22,9 @@ use super::{
     },
 };
 
+#[path = "client/packaging.rs"]
+pub(super) mod packaging;
+
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_ACCEPT_JSON: &str = "application/vnd.github+json";
@@ -134,6 +137,12 @@ struct CachedFetchResult {
     from_cache: bool,
     rate_limit: RateLimitInfo,
     next_page: Option<u32>,
+}
+
+struct PrChecks {
+    items: Vec<GitHubCheckItem>,
+    from_cache: bool,
+    error: Option<String>,
 }
 
 /// HTTPS client wrapper for GitHub REST API and Device-Flow `OAuth` endpoints.
@@ -560,37 +569,71 @@ impl<'a> GitHubClient<'a> {
         repo: &str,
         head_sha: &str,
         cache_mode: CacheFetchMode,
-    ) -> Result<(Vec<GitHubCheckItem>, bool), String> {
-        let check_runs_url = self.build_api_url(
-            host,
-            &format!("/repos/{owner}/{repo}/commits/{head_sha}/check-runs"),
-            &[("per_page", "100".to_owned())],
-        )?;
-        let status_url = self.build_api_url(
-            host,
-            &format!("/repos/{owner}/{repo}/commits/{head_sha}/status"),
-            &[],
-        )?;
+    ) -> PrChecks {
+        let prefix = format!("/repos/{owner}/{repo}/commits/{head_sha}");
+        let fetch = async |resource: &str, key: &str, mut query: Vec<(&str, String)>| {
+            let path = format!("{prefix}/{resource}");
+            let mut all_from_cache = true;
+            let mut items = Vec::new();
+            let mut page = 1;
+            loop {
+                let url = self.build_api_url(host, &path, &query)?;
+                let response = self
+                    .get_json_cached(state, account_id, token, host, url, cache_mode)
+                    .await?;
+                all_from_cache &= response.from_cache;
+                let mut value = response.value;
+                let entries = value
+                    .get_mut(key)
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| {
+                        github_err(ERR_NETWORK, "GitHub returned an invalid CI response.")
+                    })?;
+                items.append(entries);
+                let Some(next) = response.next_page else {
+                    break;
+                };
+                if next <= page {
+                    return Err(github_err(
+                        ERR_NETWORK,
+                        "GitHub returned invalid CI pagination.",
+                    ));
+                }
+                page = next;
+                query.retain(|(key, _)| *key != "page");
+                query.push(("page", page.to_string()));
+            }
+            let payload = Value::Object(serde_json::Map::from_iter([(
+                key.to_owned(),
+                Value::Array(items),
+            )]));
+            Ok::<_, String>((payload, all_from_cache))
+        };
         let (runs_res, status_res) = tokio::join!(
-            self.get_json_cached(state, account_id, token, host, check_runs_url, cache_mode),
-            self.get_json_cached(state, account_id, token, host, status_url, cache_mode),
+            fetch(
+                "check-runs",
+                "check_runs",
+                vec![("per_page", "100".to_owned())]
+            ),
+            fetch("status", "statuses", vec![]),
         );
-
-        let mut checks = Vec::new();
-        let mut all_from_cache = true;
-        if let Ok(runs) = runs_res {
-            all_from_cache = all_from_cache && runs.from_cache;
-            checks.extend(parse_check_runs(&runs.value));
-        } else {
-            all_from_cache = false;
+        let mut checks = PrChecks {
+            items: Vec::new(),
+            from_cache: runs_res.as_ref().is_ok_and(|(_, cached)| *cached)
+                && status_res.as_ref().is_ok_and(|(_, cached)| *cached),
+            error: runs_res
+                .as_ref()
+                .err()
+                .or_else(|| status_res.as_ref().err())
+                .cloned(),
+        };
+        if let Ok((runs, _)) = runs_res {
+            checks.items.extend(parse_check_runs(&runs));
         }
-        if let Ok(status) = status_res {
-            all_from_cache = all_from_cache && status.from_cache;
-            checks.extend(parse_commit_statuses(&status.value));
-        } else {
-            all_from_cache = false;
+        if let Ok((status, _)) = status_res {
+            checks.items.extend(parse_commit_statuses(&status));
         }
-        Ok((checks, all_from_cache))
+        checks
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -655,13 +698,13 @@ impl<'a> GitHubClient<'a> {
         // Stage 2: fetch check runs + legacy commit statuses concurrently for valid head SHA.
         let mut checks = Vec::new();
         if let Some(head_sha) = valid_head_sha(item.head_sha.as_deref()) {
-            let (fetched_checks, checks_from_cache) = self
+            let fetched_checks = self
                 .fetch_pr_checks(
                     state, account_id, token, host, owner, repo, head_sha, cache_mode,
                 )
-                .await?;
-            all_from_cache = all_from_cache && checks_from_cache;
-            checks = fetched_checks;
+                .await;
+            all_from_cache = all_from_cache && fetched_checks.from_cache;
+            checks = fetched_checks.items;
             item.check_state = summarize_check_state(&checks);
         }
 
@@ -862,20 +905,42 @@ impl<'a> GitHubClient<'a> {
 
         let mut all_from_cache = primary.from_cache;
         let mut checks = Vec::new();
+        let mut checks_error = None;
+        let mut checks_synced_at = None;
         if params.kind == GitHubTaskKind::Pr
             && let Some(head_sha) = valid_head_sha(item.head_sha.as_deref())
             && (params.include_checks || params.known_head_sha.as_deref() != Some(head_sha))
         {
-            let (fetched_checks, checks_from_cache) = self
+            let fetched = self
                 .fetch_pr_checks(
                     state, account_id, token, &host, &owner, &repo, head_sha, cache_mode,
                 )
-                .await?;
-            all_from_cache = all_from_cache && checks_from_cache;
-            checks = fetched_checks;
+                .await;
+            all_from_cache = all_from_cache && fetched.from_cache;
+            checks_error = fetched.error;
+            checks = fetched.items;
             item.check_state = summarize_check_state(&checks);
+            if checks_error.is_none() && cache_mode != CacheFetchMode::CacheOnly {
+                checks_synced_at = Some(Utc::now().to_rfc3339());
+            }
         }
 
+        let merged = item.kind == GitHubTaskKind::Pr && item.state == "merged";
+        let merge_commit_sha = merged
+            .then(|| {
+                primary
+                    .value
+                    .get("merge_commit_sha")
+                    .and_then(Value::as_str)
+            })
+            .flatten()
+            .and_then(|sha| valid_head_sha(Some(sha)))
+            .map(str::to_owned);
+        let base_branch = merged
+            .then(|| primary.value.pointer("/base/ref").and_then(Value::as_str))
+            .flatten()
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_owned);
         Ok(GitHubTaskStatusSnapshot {
             kind: item.kind,
             number: item.number,
@@ -886,7 +951,12 @@ impl<'a> GitHubClient<'a> {
             requested_reviewers: item.requested_reviewers,
             check_state: item.check_state,
             checks,
+            checks_error,
+            checks_synced_at,
             head_sha: item.head_sha,
+            merge_commit_sha,
+            base_branch,
+            merge_confirmed: merged && cache_mode != CacheFetchMode::CacheOnly,
             updated_at: item.updated_at,
             fetched_at: primary.fetched_at,
             from_cache: all_from_cache,
@@ -1109,6 +1179,14 @@ impl<'a> GitHubClient<'a> {
         let headers = response.headers().clone();
         let body = read_bounded_text(response).await?;
         if !status.is_success() {
+            // Another publisher can create this PR between the lookup and POST.
+            if status == StatusCode::UNPROCESSABLE_ENTITY
+                && let Ok(Some(existing)) = self
+                    .find_existing_pull(&host, &owner, &repo, head, base, token)
+                    .await
+            {
+                return Ok(existing);
+            }
             return Err(map_github_http_error(status, &headers, &body, &host));
         }
         let pr: Value = serde_json::from_str(&body).map_err(|_| {
@@ -2322,7 +2400,13 @@ fn summarize_check_state(checks: &[GitHubCheckItem]) -> Option<String> {
     }) {
         return Some("failure".to_owned());
     }
-    if checks.iter().any(|c| c.status != "completed") {
+    if checks.iter().any(|c| {
+        c.status != "completed"
+            || !matches!(
+                c.conclusion.as_deref(),
+                Some("success" | "neutral" | "skipped")
+            )
+    }) {
         return Some("pending".to_owned());
     }
     Some("success".to_owned())
@@ -2475,6 +2559,155 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn task_status_reads_all_check_pages_and_reports_partial_ci_on_the_current_head() {
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        let reject_status = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reject_status_flag = Arc::clone(&reject_status);
+        let base = spawn_mock_server(Arc::new(move |_, path, _| {
+            let (path, query) = path.split_once('?').unwrap_or((path, ""));
+            let mut headers = Vec::new();
+            let payload = if path == "/repos/org/app/pulls/9" {
+                json!({"number": 9, "state": "closed", "merged_at": "2026-12-11T00:00:00Z",
+                    "title": "Delivery", "head": {"sha": HEAD}, "base": {"ref": "main"}})
+            } else if path == format!("/repos/org/app/commits/{HEAD}/status") {
+                if reject_status_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (403, vec![], json!({"message":"Status endpoint unavailable"}).to_string());
+                }
+                json!({"statuses": [{"context": "release", "state": "success"}]})
+            } else if path == format!("/repos/org/app/commits/{HEAD}/check-runs") && query.contains("page=2") {
+                json!({"check_runs": [{"id": 2, "name": "test", "status": "completed", "conclusion": "failure"}]})
+            } else if path == format!("/repos/org/app/commits/{HEAD}/check-runs") {
+                headers.push(("Link".to_owned(), format!("<https://api.github.com{path}?per_page=100&page=2>; rel=\"next\"")));
+                json!({"check_runs": [{"id": 1, "name": "build", "status": "completed", "conclusion": "success"}]})
+            } else {
+                return (403, vec![], "{}".to_owned());
+            };
+            (200, headers, payload.to_string())
+        })).await;
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::with_base_overrides(&http, &base, &base);
+        let token = Zeroizing::new("test".to_owned());
+        let params = TaskStatusParams {
+            host: "github.com".into(),
+            owner: "org".into(),
+            repo: "app".into(),
+            kind: GitHubTaskKind::Pr,
+            number: 9,
+            known_head_sha: Some(HEAD.into()),
+            include_checks: true,
+            force_refresh: false,
+            cache_only: false,
+        };
+        let complete = client
+            .get_task_status(&state, "account", &token, &params)
+            .await
+            .unwrap();
+        assert_eq!(complete.check_state.as_deref(), Some("failure"));
+        assert_eq!(complete.checks.len(), 3);
+        assert!(complete.checks_synced_at.is_some());
+        assert!(complete.checks_error.is_none());
+        reject_status.store(true, std::sync::atomic::Ordering::Relaxed);
+        let partial = client
+            .get_task_status(&state, "account", &token, &params)
+            .await
+            .unwrap();
+        assert!(partial.merge_confirmed);
+        assert!(partial.checks_synced_at.is_none());
+        assert!(partial.checks_error.unwrap().starts_with("forbidden::"));
+    }
+
+    #[tokio::test]
+    async fn packaging_uses_the_merge_commit_and_current_attempt_artifacts() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+        let base = spawn_mock_server(Arc::new(|_, path, _| {
+            let payload = match path.split_once('?').map_or(path, |(path, _)| path) {
+                "/repos/org/app/pulls/9" => json!({
+                    "number": 9, "state": "closed", "merged_at": "2026-12-11T00:00:00Z",
+                    "merge_commit_sha": SHA, "head": {"sha": "abcdef"}, "base": {"ref": "main"}
+                }),
+                "/repos/org/app/actions/workflows/build.yml/runs" if path.contains(&format!("head_sha={SHA}")) && path.contains("branch=main") => {
+                    let run = |id, head, repository| json!({
+                        "id": id, "head_sha": head, "head_branch": "main",
+                        "head_repository": {"full_name": repository},
+                        "status": "completed", "conclusion": "success", "run_attempt": 2, "run_number": id,
+                    });
+                    json!({"workflow_runs": [run(3, "wrong-commit", "org/app"), run(2, SHA, "fork/app"), run(1, SHA, "org/app")]})
+                }
+                "/repos/org/app/actions/runs/1/attempts/2" => json!({"run_started_at": "2026-12-10T19:00:00Z"}),
+                "/repos/org/app/actions/runs/1/artifacts" => {
+                    let artifact = |name, created_at, expired| json!({
+                        "name": name, "created_at": created_at, "expires_at": "2099-01-01T00:00:00Z", "expired": expired
+                    });
+                    json!({"artifacts": [
+                        artifact("macOS", "2026-12-10T19:05:00Z", false),
+                        artifact("Windows", "2026-12-10T18:30:00Z", false),
+                        artifact("Linux", "2026-12-10T19:05:00Z", true),
+                        artifact("Other", "2026-12-10T19:05:00Z", false)
+                    ]})
+                }
+                _ => return (403, vec![], "{}".to_owned()),
+            };
+            (200, vec![], payload.to_string())
+        })).await;
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::with_base_overrides(&http, &base, &base);
+        let token = Zeroizing::new("test".to_owned());
+        let snapshot = client
+            .get_task_status(
+                &state,
+                "account",
+                &token,
+                &TaskStatusParams {
+                    host: "github.com".into(),
+                    owner: "org".into(),
+                    repo: "app".into(),
+                    kind: GitHubTaskKind::Pr,
+                    number: 9,
+                    known_head_sha: Some("abcdef".into()),
+                    include_checks: false,
+                    force_refresh: true,
+                    cache_only: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.head_sha.as_deref(), Some("abcdef"));
+        let mut input = packaging::PackagingInput {
+            host: "github.com".into(),
+            owner: "org".into(),
+            repo: "app".into(),
+            sha: snapshot.merge_commit_sha.unwrap(),
+            branch: snapshot.base_branch.unwrap(),
+            workflow: "build.yml".into(),
+            artifacts: vec!["macOS".into(), "Windows".into(), "Linux".into()],
+            account_id: None,
+            background: false,
+            cache_only: false,
+        };
+        let result = client
+            .get_packaging_status(&state, "account", &token, &input)
+            .await
+            .unwrap();
+        let result = serde_json::to_value(result).unwrap();
+        assert_eq!(result["run"]["id"], 1);
+        assert_eq!(result["sha"], SHA);
+        assert_eq!(
+            result["artifacts"],
+            json!([{"name": "macOS", "expiresAt": "2099-01-01T00:00:00Z"}])
+        );
+        input.cache_only = true;
+        let cached = client
+            .get_packaging_status(&state, "account", &Zeroizing::new(String::new()), &input)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(cached).unwrap(), result);
     }
 
     #[test]
@@ -2978,6 +3211,64 @@ mod tests {
         assert_eq!(result.number, 77);
         assert_eq!(result.head_sha.as_deref(), Some("deadbeef"));
         assert_eq!(post_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn create_draft_pull_reuses_the_pr_when_publishers_race() {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&posts);
+        let base = spawn_mock_server(Arc::new(move |method, path, _| {
+            let url = Url::parse(&format!("http://localhost{path}")).unwrap();
+            match (method, url.path()) {
+                ("GET", "/repos/org/app/pulls")
+                    if url
+                        .query_pairs()
+                        .any(|(key, value)| key == "head" && value == "org:feat/demo")
+                        && url
+                            .query_pairs()
+                            .any(|(key, value)| key == "base" && value == "main") =>
+                {
+                    let response = if count.load(Ordering::SeqCst) == 0 {
+                        json!([])
+                    } else {
+                        json!([{ "number": 77, "draft": true, "head": { "sha": "deadbeef" } }])
+                    };
+                    (200, vec![], response.to_string())
+                }
+                ("POST", "/repos/org/app/pulls") => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (
+                        422,
+                        vec![],
+                        json!({"message":"A pull request already exists"}).to_string(),
+                    )
+                }
+                _ => (500, vec![], "{}".into()),
+            }
+        }))
+        .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = GitHubClient::with_base_overrides(&http, &base, &base);
+        let token = Zeroizing::new("test".to_owned());
+        let result = client
+            .create_draft_pull(
+                &CreateDraftPrParams {
+                    host: "github.com".into(),
+                    owner: "org".into(),
+                    repo: "app".into(),
+                    title: "Draft".into(),
+                    body: String::new(),
+                    head: "feat/demo".into(),
+                    base: "main".into(),
+                },
+                &token,
+            )
+            .await
+            .unwrap();
+        assert!(result.reused_existing);
+        assert_eq!(result.number, 77);
+        assert_eq!(result.head_sha.as_deref(), Some("deadbeef"));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

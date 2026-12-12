@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getPlatform } from "../../../platform";
 import { computeWorkspaceDiffFingerprint } from "../../../platform/agent-cli-driver";
+import { getAgentPipelineHandoff, type PipelineDraftPrProof } from "../../../platform/agent-pipeline";
 import { schemaEvidenceStatus } from "../../agents/task-evidence";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -23,6 +24,10 @@ import { listAgentRuns, saveAgentTask } from "../agents/agent-storage";
 import type { AgentTaskRecord, GitHubExternalRef } from "../agents/agent-types";
 import "./code-tasks.css";
 
+function quoteShellArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 export interface CodeDraftPrModalProps {
   projectId: string;
   repoKey: string;
@@ -35,6 +40,7 @@ export interface CodeDraftPrModalProps {
   defaultBaseBranch?: string;
   defaultHeadBranch?: string;
   task?: AgentTaskRecord | null;
+  pipelineProof?: PipelineDraftPrProof;
   detail?: GitHubTaskDetail | null;
   gitNetworkCliAvailable?: boolean;
   onPublished: (result: GitHubDraftPrResult, updatedTask?: AgentTaskRecord | null) => void;
@@ -53,6 +59,7 @@ export function CodeDraftPrModal({
   defaultBaseBranch,
   defaultHeadBranch,
   task = null,
+  pipelineProof,
   detail = null,
   gitNetworkCliAvailable = true,
   onPublished,
@@ -140,8 +147,8 @@ export function CodeDraftPrModal({
     summary: initialSummary,
     issueRef,
     closesIssue,
-    commitSha: attachedEvidence?.testedCommitSha ?? null,
-    testSummary: attachedEvidence?.testSummary ?? localTestSummary,
+    commitSha: pipelineProof?.headSha ?? attachedEvidence?.testedCommitSha ?? null,
+    testSummary: pipelineProof?.testsPassed ? t("agentPipeline.configuredTestsPassed") : attachedEvidence?.testSummary ?? localTestSummary,
     unverifiedItems: [
       ...(attachedEvidence?.unverifiedItems ?? []),
       ...(attachedEvidence?.schemaComparison && (!current || current.staleSchema || headChanged) ? [t("taskEvidence.review")] : []),
@@ -198,7 +205,10 @@ export function CodeDraftPrModal({
   const localBranch = trimmedHead.includes(":") ? trimmedHead.split(":").slice(1).join(":") : trimmedHead;
   const isDetachedHead = !trimmedHead || trimmedHead === "HEAD" || !localBranch || localBranch === "HEAD";
   const isSameBranch = !isDetachedHead && Boolean(trimmedBase) && trimmedHead === trimmedBase;
-  const pushCommand = `git push -u ${remoteName || "origin"} ${!isDetachedHead ? localBranch : "<branch>"}`;
+  const pushRemote = remoteName || "origin";
+  const pushCommand = pipelineProof
+    ? `git push -- ${quoteShellArgument(pushRemote)} ${quoteShellArgument(`${pipelineProof.headSha}:refs/heads/${pipelineProof.branch}`)}`
+    : `git push -u ${pushRemote} ${!isDetachedHead ? localBranch : "<branch>"}`;
   const modalTitle = t("codeReview.tasks.draftPrModalTitle");
   const accountDisplay = accountLogin ? `@${accountLogin}` : t("settings.github.defaultAccount");
   const targetBannerText = t("codeReview.tasks.draftPrTarget", {
@@ -227,6 +237,20 @@ export function CodeDraftPrModal({
     setClosesIssue(checked);
   };
 
+  const confirmPipelineProof = async () => {
+    if (!pipelineProof) return;
+    if (!task || (trimmedHead !== pipelineProof.branch && trimmedHead !== `${owner}:${pipelineProof.branch}`)) {
+      throw new Error(t("agentPipeline.publishStale"));
+    }
+    const verified = await getAgentPipelineHandoff(pipelineProof.projectPath, task.repoKey, task.id);
+    if (verified?.phase !== "ready_for_pr"
+      || verified.planId !== pipelineProof.planId || verified.planVersion !== pipelineProof.planVersion
+      || verified.headSha !== pipelineProof.headSha || verified.checkout.fingerprint !== pipelineProof.diffFingerprint
+      || verified.branch !== pipelineProof.branch) {
+      throw new Error(t("agentPipeline.publishStale"));
+    }
+  };
+
   const handleSubmit = async () => {
     if (
       publishedResult ||
@@ -244,9 +268,14 @@ export function CodeDraftPrModal({
     setError(null);
     setTaskSaveWarning(null);
     try {
+      await confirmPipelineProof();
       if (pushBeforeCreate && !sandboxPushRequired) {
         try {
-          await codeReviewGitPushBranch(projectId, remoteName || "origin", localBranch, true);
+          if (pipelineProof) {
+            await codeReviewGitPushBranch(projectId, pushRemote, localBranch, false, pipelineProof.headSha);
+          } else {
+            await codeReviewGitPushBranch(projectId, pushRemote, localBranch, true);
+          }
           void invalidateGitHubRepoSync(queryClient, { host, owner, repo });
         } catch (pushErr) {
           const parsedPushErr = parseGitHubError(pushErr);
@@ -254,6 +283,8 @@ export function CodeDraftPrModal({
             if (parsedPushErr.code === "sandbox_git_unavailable") {
               setSandboxPushRequired(true);
               setPushBeforeCreate(false);
+            } else if (parsedPushErr.code === "git_branch_head_changed") {
+              setError({ ...parsedPushErr, message: t("agentPipeline.publishStale") });
             } else {
               setError(parsedPushErr);
             }
@@ -262,6 +293,7 @@ export function CodeDraftPrModal({
         }
       }
 
+      if (pipelineProof && pushBeforeCreate && !sandboxPushRequired) await confirmPipelineProof();
       const result = await githubCreateDraftPr({
         host,
         owner,
@@ -276,11 +308,17 @@ export function CodeDraftPrModal({
 
       let updatedTask: AgentTaskRecord | null = task;
       if (task) {
+        const priorProof = task.externalRef?.linkedPrNumber === result.number
+          ? task.externalRef.pipelineVerifiedHeadSha : null;
+        const pipelineVerifiedHeadSha = result.headSha
+          && (result.headSha === pipelineProof?.headSha || result.headSha === priorProof)
+          ? result.headSha : null;
         const nextExternalRef: GitHubExternalRef | null = task.externalRef
           ? {
               ...task.externalRef,
               linkedPrNumber: result.number,
               linkedPrUrl: result.url,
+              pipelineVerifiedHeadSha,
               headSha: result.headSha ?? task.externalRef.headSha,
             }
           : detail
@@ -297,6 +335,7 @@ export function CodeDraftPrModal({
                 headSha: result.headSha ?? detail.item.headSha,
                 linkedPrNumber: result.number,
                 linkedPrUrl: result.url,
+                pipelineVerifiedHeadSha,
               }
             : null;
         updatedTask = {
@@ -315,6 +354,9 @@ export function CodeDraftPrModal({
 
       if (mountedRef.current) {
         setPublishedResult(result);
+        if (pipelineProof && result.headSha !== pipelineProof.headSha) {
+          setTaskSaveWarning(t("agentPipeline.publishHeadChanged"));
+        }
         onPublished(result, updatedTask);
       }
     } catch (err) {

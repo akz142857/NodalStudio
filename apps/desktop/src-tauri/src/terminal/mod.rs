@@ -343,6 +343,27 @@ pub(crate) async fn terminal_spawn(
         } else {
             None
         };
+        if verified_session
+            .as_ref()
+            .is_some_and(|session| session.pipeline_read_only)
+        {
+            return Err("Use Chat for a read-only pipeline review.".into());
+        }
+        if let Some(session) = &verified_session
+            && app
+                .state::<crate::AppState>()
+                .store
+                .target_agent_handoff(&session.repository_id, &session.local_session_id)
+                .await
+                .map_err(crate::safe_store_error)?
+                .is_some_and(|pack| {
+                    pack.read_only
+                        || pack.state != "acknowledged"
+                        || session.provider_session_id.is_none()
+                })
+        {
+            return Err("Use Chat for this restricted or pending handoff conversation.".into());
+        }
         let writer = agent
             .provider_session_id
             .as_deref()
@@ -356,11 +377,35 @@ pub(crate) async fn terminal_spawn(
                 }
             })
             .transpose()?;
-        let local_writer = agent
-            .local_session_id
-            .as_deref()
+        if verified_session.is_none()
+            && let Some(id) = &agent.provider_session_id
+        {
+            let engine = crate::commands::agent_cli_driver::engine_name(agent.tool);
+            let profile = crate::commands::local_agent_sessions::engine_profile(engine);
+            crate::commands::agent_cli_driver::require_unbound_provider_session(
+                &app.state::<crate::AppState>().store,
+                agent.tool,
+                &profile,
+                id,
+            )
+            .await?;
+        }
+        let local_writer = verified_session
+            .as_ref()
+            .map(|session| session.local_session_id.as_str())
+            .or(agent.local_session_id.as_deref())
             .map(|id| {
                 crate::commands::agent_cli_driver::SessionWriter::acquire_local(agent.tool, id)
+            })
+            .transpose()?;
+        let worktree_writer = (agent.runtime.cli_sandbox.as_deref() != Some("plan_readonly"))
+            .then(|| {
+                use crate::commands::agent_cli_driver::WorktreeWriter;
+                let root = verified_session
+                    .as_ref()
+                    .and_then(|session| session.worktree_path.as_deref())
+                    .map_or(path.as_path(), std::path::Path::new);
+                WorktreeWriter::acquire(root, false)
             })
             .transpose()?;
         let codex_args = match (
@@ -381,7 +426,7 @@ pub(crate) async fn terminal_spawn(
         };
         (
             Some(path),
-            Some((local_writer, writer)),
+            Some((local_writer, writer, worktree_writer)),
             verified_session,
             codex_args,
         )

@@ -28,6 +28,7 @@ export interface ManagedWorktreeItem {
   entry: ManagedWorktreeHygieneEntry;
   reference: string | null;
   agents: Pick<WorktreeAgent, "id" | "label">[];
+  taskTitle?: string;
 }
 
 interface WorktreeLinks {
@@ -98,8 +99,9 @@ export function buildManagedWorktreeItems(
 
   return entries.map((entry) => {
     const path = worktreePathKey(entry.path);
-    const persistedRef = tasks.find((task) => task.deviceWorktreePath && task.externalRef
-      && worktreePathKey(task.deviceWorktreePath) === path)?.externalRef;
+    const matchingTasks = tasks.filter(task => task.deviceWorktreePath && worktreePathKey(task.deviceWorktreePath) === path);
+    const task = matchingTasks.find(task => task.externalRef) ?? matchingTasks[0];
+    const persistedRef = task?.externalRef;
     const recordedRef = records.find((record) => worktreePathKey(record.worktreePath) === path)
       ?.externalKey.match(/#(pr|issue):(\d+)$/);
     const nameRef = entry.name.match(/^pr-(\d+)-review$/);
@@ -112,7 +114,7 @@ export function buildManagedWorktreeItems(
       const boundPath = agent.worktreePath ? worktreePathKey(agent.worktreePath) : persistedPaths.get(agent.id);
       return boundPath === path;
     }).map(({ id, label }) => ({ id, label }));
-    return { entry, reference, agents };
+    return { entry, reference, agents, taskTitle: task?.title };
   }).sort((a, b) => Number(b.entry.needsAttention) - Number(a.entry.needsAttention));
 }
 

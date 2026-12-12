@@ -17,6 +17,7 @@ export type GitHubErrorCode =
   | "validation"
   | "oauth_unconfigured"
   | "sandbox_git_unavailable"
+  | "git_branch_head_changed"
   | "worktree_not_clean"
   | "cache_miss"
   | "unknown";
@@ -127,12 +128,36 @@ export interface GitHubTaskStatusSnapshot {
   requestedReviewers: string[];
   checkState: string | null;
   checks: GitHubCheckItem[];
+  checksError?: string | null;
+  checksSyncedAt?: string | null;
   headSha: string | null;
+  mergeCommitSha?: string | null;
+  baseBranch?: string | null;
+  mergeConfirmed?: boolean;
   updatedAt: string;
   fetchedAt: string;
   fromCache: boolean;
   rateLimitRemaining: number | null;
   rateLimitResetAt: string | null;
+}
+
+export interface GitHubPackagingInput {
+  host: string;
+  owner: string;
+  repo: string;
+  sha: string;
+  branch: string;
+  workflow: string;
+  artifacts: string[];
+  background: boolean;
+  cacheOnly?: boolean;
+}
+
+export interface GitHubPackagingStatus {
+  sha: string;
+  fetchedAt: string;
+  run: { id: number; status: string; conclusion: string | null } | null;
+  artifacts: { name: string; expiresAt: string }[];
 }
 
 export interface GitHubOAuthStartResponse {
@@ -327,6 +352,7 @@ const KNOWN_ERROR_CODES = new Set<GitHubErrorCode>([
   "validation",
   "oauth_unconfigured",
   "sandbox_git_unavailable",
+  "git_branch_head_changed",
   "worktree_not_clean",
   "cache_miss",
 ]);
@@ -419,6 +445,10 @@ export function githubGetTaskDetail(input: TaskDetailInput): Promise<GitHubTaskD
 
 export function githubGetTaskStatus(input: TaskStatusInput): Promise<GitHubTaskStatusSnapshot> {
   return invoke<GitHubTaskStatusSnapshot>("github_get_task_status", { input });
+}
+
+export function githubGetPackagingStatus(input: GitHubPackagingInput): Promise<GitHubPackagingStatus> {
+  return invoke<GitHubPackagingStatus>("github_get_packaging_status", { input });
 }
 
 export function githubAssignIssue(input: AssignIssueInput): Promise<GitHubTaskItem> {
@@ -525,12 +555,14 @@ export function codeReviewGitPushBranch(
   remote: string,
   branch: string,
   setUpstream = true,
+  expectedHeadSha?: string,
 ): Promise<GitPushResult> {
   return invoke<GitPushResult>("code_review_git_push_branch", {
     projectId,
     remote,
     branch,
     setUpstream,
+    expectedHeadSha: expectedHeadSha ?? null,
   });
 }
 

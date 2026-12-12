@@ -1,0 +1,660 @@
+//! Evidence for a single approved submission. A sampled failure is never a pass.
+use super::{Execution, PipelineTestCommand, Value, WorkspaceFingerprint, json};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct Report {
+    cases: BTreeSet<String>,
+    failures: BTreeMap<String, String>,
+}
+
+fn parse(text: &str, code: Option<i32>, root: &str) -> Option<Report> {
+    let mut report = Report::default();
+    if text.contains("[Earlier output truncated]") || text.len() > 50_000 {
+        return None;
+    }
+    let body = text.trim();
+    if body.starts_with('{') {
+        let data: Value = serde_json::from_str(body).ok()?;
+        if data["schema"] != "nodal.tests.v1" || data["complete"] != true {
+            return None;
+        }
+        for case in data["cases"].as_array()? {
+            let id = case["id"].as_str()?.trim();
+            if id.is_empty() || !report.cases.insert(digest(id)) {
+                return None;
+            }
+            match case["status"].as_str()? {
+                "passed" => {}
+                "failed" => {
+                    let mut signature = Vec::new();
+                    for field in ["location", "exception", "assertion"] {
+                        let value = case[field].as_str()?.trim();
+                        if value.is_empty() {
+                            return None;
+                        }
+                        signature.push(value.replace(root, "."));
+                    }
+                    report
+                        .failures
+                        .insert(digest(id), digest(json!(signature).to_string()));
+                }
+                _ => return None,
+            }
+        }
+    } else {
+        let mut failed = BTreeSet::new();
+        let mut count = None;
+        let mut pending = None;
+        let mut trace = String::new();
+        for line in body.lines() {
+            if let Some((id, status)) = line.split_once(" ... ") {
+                if !id.ends_with(')') || !id.contains(" (") || !report.cases.insert(digest(id)) {
+                    return None;
+                }
+                match status {
+                    "ok" => {}
+                    "FAIL" => {
+                        failed.insert(digest(id));
+                    }
+                    _ => return None,
+                }
+            } else if let Some(id) = line.strip_prefix("FAIL: ") {
+                if pending.is_some() || !failed.contains(&digest(id)) {
+                    return None;
+                }
+                pending = Some(digest(id));
+                trace.clear();
+            } else if pending.is_some() && line.trim().starts_with("File ") {
+                trace.push_str(&line.replace(root, "."));
+            } else if pending.is_some() && line.starts_with("AssertionError: ") {
+                if trace.is_empty() {
+                    return None;
+                }
+                trace.push_str(line);
+                if report
+                    .failures
+                    .insert(pending.take()?, digest(&trace))
+                    .is_some()
+                {
+                    return None;
+                }
+            } else if let Some(n) = line.strip_prefix("Ran ") {
+                if count.is_some() || !(n.contains(" tests in ") || n.contains(" test in ")) {
+                    return None;
+                }
+                count = Some(n.split_whitespace().next()?.parse::<usize>().ok()?);
+            }
+        }
+        let summary = if failed.is_empty() {
+            "OK".to_owned()
+        } else {
+            format!("FAILED (failures={})", failed.len())
+        };
+        if pending.is_some()
+            || report.failures.len() != failed.len()
+            || count != Some(report.cases.len())
+            || body.lines().last() != Some(&summary)
+        {
+            return None;
+        }
+    }
+    if report.cases.is_empty() || code != Some(i32::from(!report.failures.is_empty())) {
+        return None;
+    }
+    Some(report)
+}
+
+fn environment(root: &Path, command: &PipelineTestCommand) -> Option<String> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(command).ok()?);
+    hash.update(std::env::consts::OS);
+    hash.update(std::env::consts::ARCH);
+    let program = Path::new(&command.program);
+    let executable = if program.components().count() > 1 {
+        root.join(program)
+    } else {
+        crate::commands::agent_tools::find_binary_on_system(&command.program)?
+    };
+    let resolved = executable.canonicalize().ok()?;
+    let meta = resolved.metadata().ok()?;
+    hash.update(resolved.as_os_str().as_encoded_bytes());
+    hash.update(format!("{:?}:{}", meta.modified().ok()?, meta.len()));
+    for key in [
+        "PATH",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "NODE_PATH",
+        "LANG",
+        "TZ",
+    ] {
+        hash.update(format!("{key}={:?}", std::env::var_os(key)));
+    }
+    for name in [
+        "Cargo.lock",
+        "go.sum",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "uv.lock",
+        "poetry.lock",
+        "requirements.txt",
+        "pyproject.toml",
+        ".python-version",
+        "package.json",
+    ] {
+        let path = root.join(name);
+        if !path.try_exists().ok()? {
+            continue;
+        }
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > 8_388_608 {
+            return None;
+        }
+        hash.update(name);
+        hash.update(digest(std::fs::read(path).ok()?));
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn python_suite(cmd: &PipelineTestCommand) -> bool {
+    Path::new(&cmd.program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.starts_with("python"))
+        && cmd.args.windows(2).any(|pair| pair == ["-m", "unittest"])
+}
+
+fn test_change(path: &str, python: bool) -> bool {
+    if python
+        && matches!(
+            path.rsplit('.').next(),
+            Some("html" | "css" | "js" | "svg" | "md")
+        )
+    {
+        return false;
+    }
+    let lower = path.to_lowercase();
+    lower.split('/').any(|part| {
+        part.starts_with("test")
+            || part.contains("_test")
+            || part.contains(".test.")
+            || part.contains(".spec.")
+            || part == "conftest.py"
+    })
+}
+
+fn classify(base: &Report, now: &Report, isolated: bool) -> &'static str {
+    if !now.cases.is_superset(&base.cases) {
+        return "incomplete";
+    }
+    if now.failures.is_empty() {
+        return "passed";
+    }
+    let added = now
+        .failures
+        .iter()
+        .filter(|(id, sig)| base.failures.get(*id) != Some(*sig))
+        .count();
+    if added > 0 {
+        return if added == now.failures.len() {
+            "regression"
+        } else {
+            "mixed"
+        };
+    }
+    if isolated { "existing" } else { "uncertain" }
+}
+
+impl Execution {
+    pub(in super::super) async fn sample(
+        &self,
+        text: &str,
+        code: Option<i32>,
+        fp: &WorkspaceFingerprint,
+        baseline: bool,
+    ) -> Value {
+        let Some(command) = self.test_command.clone() else {
+            return Value::Null;
+        };
+        let root = self.submission.worktree_path.clone();
+        let mut evidence = json!({"classification":"incomplete","command":digest(json!(command).to_string()),
+            "identity":digest(&self.submission.worktree_identity),"head":fp.head_commit,"runId":self.run_id,
+            "phase":if baseline {"baseline"}else{"project"},"fingerprint":fp.fingerprint,"exitCode":code});
+        let Some(report) = parse(text, code, &root) else {
+            if [
+                "ModuleNotFoundError",
+                "command not found",
+                "No such file or directory",
+                "ImportError:",
+            ]
+            .iter()
+            .any(|marker| text.contains(marker))
+            {
+                evidence["classification"] = json!("environment");
+            }
+            return evidence;
+        };
+        let Ok(Some(env)) =
+            tokio::task::spawn_blocking(move || environment(Path::new(&root), &command)).await
+        else {
+            return evidence;
+        };
+        evidence["environment"] = json!(env);
+        evidence["count"] = json!(report.cases.len());
+        evidence["failed"] = json!(report.failures.len());
+        evidence["report"] = json!(report);
+        if baseline {
+            evidence["classification"] = json!(if report.failures.is_empty() {
+                "passed"
+            } else {
+                "baseline_failure"
+            });
+            evidence["clean"] = json!(fp.dirty_files.is_empty());
+            return evidence;
+        }
+        self.compare(evidence, text, fp, &report).await
+    }
+
+    async fn compare(
+        &self,
+        mut evidence: Value,
+        text: &str,
+        fp: &WorkspaceFingerprint,
+        report: &Report,
+    ) -> Value {
+        let Ok(runs) = self.store.pipeline_submission_runs(&self.submission).await else {
+            return evidence;
+        };
+        let Some(old) = runs
+            .iter()
+            .filter(|r| {
+                r.step_id == super::BASELINE_ID && r.state == super::PipelineRunState::Completed
+            })
+            .max_by_key(|r| r.attempt)
+            .and_then(|r| serde_json::from_str::<Value>(r.result_json.as_ref()?).ok())
+        else {
+            return evidence;
+        };
+        let orig = &old["verification"];
+        evidence["baselineRunId"] = orig["runId"].clone();
+        evidence["baselineFailed"] = orig["failed"].clone();
+        let python = self.test_command.as_ref().is_some_and(python_suite);
+        if ["head", "environment", "identity", "command"]
+            .iter()
+            .any(|key| orig[*key].is_null() || orig[*key] != evidence[*key])
+            || fp.dirty_files.iter().any(|path| test_change(path, python))
+        {
+            return evidence;
+        }
+        let Ok(base) = serde_json::from_value::<Report>(orig["report"].clone()) else {
+            return evidence;
+        };
+        // Limit automatic isolation to static front-end files outside a root Python suite.
+        let isolated = orig["clean"] == true
+            && !fp.dirty_files.is_empty()
+            && python
+            && fp.dirty_files.iter().all(|file| {
+                (file.contains('/') || file == "README.md")
+                    && matches!(
+                        file.rsplit('.').next(),
+                        Some("html" | "css" | "js" | "svg" | "md")
+                    )
+            });
+        let related = super::task_binding(&self.store, &self.submission, false)
+            .await
+            .map_or(true, |task| {
+                let scope = format!("{} {} {}", task.title, task.goal, task.acceptance_criteria)
+                    .to_lowercase();
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("FAIL: "))
+                    .any(|line| {
+                        line.to_lowercase()
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|part| {
+                                part.len() >= 4
+                                    && !matches!(part, "test" | "fail")
+                                    && scope.contains(part)
+                            })
+                    })
+            });
+        let mut class = classify(&base, report, isolated && !related);
+        if report != &base && orig["fingerprint"] == evidence["fingerprint"] {
+            class = "unstable";
+        }
+        if let Some(prev) = runs
+            .iter()
+            .filter(|r| r.step_id == super::TEST_STEP_ID && r.id != self.run_id)
+            .max_by_key(|r| r.attempt)
+            .and_then(|r| serde_json::from_str::<Value>(r.result_json.as_ref()?).ok())
+        {
+            let prev = &prev["verification"];
+            if let Ok(last) = serde_json::from_value::<Report>(prev["report"].clone()) {
+                if prev["fingerprint"] == evidence["fingerprint"] && &last != report {
+                    class = "unstable";
+                }
+                if !report.cases.is_superset(&last.cases) {
+                    class = "incomplete";
+                }
+                evidence["progress"] = json!(
+                    report.failures.len() < last.failures.len()
+                        && report
+                            .failures
+                            .iter()
+                            .all(|(k, v)| last.failures.get(k) == Some(v))
+                );
+            }
+        }
+        evidence["classification"] = json!(class);
+        evidence
+    }
+}
+
+fn has_proof(raw: &str, number: usize) -> bool {
+    let prefix = format!("EVIDENCE {number}");
+    raw.lines().any(|line| {
+        line.trim()
+            .trim_start_matches(['*', '`', '-', ' '])
+            .strip_prefix(&prefix)
+            .map(|rest| rest.trim_start_matches(['*', '`', ' ']))
+            .and_then(|rest| rest.strip_prefix([':', '：', '—']))
+            .is_some_and(|proof| proof.trim().chars().count() >= 8)
+    })
+}
+
+impl Execution {
+    pub(in super::super) async fn evaluation(
+        &self,
+        mode: super::StepExecutionMode,
+        raw: &str,
+        observed: bool,
+        exit: Option<i32>,
+        fp: &WorkspaceFingerprint,
+    ) -> (Value, bool) {
+        let Ok(config) =
+            serde_json::from_str::<super::ExecutionConfig>(&self.submission.execution_json)
+        else {
+            return (Value::Null, true);
+        };
+        if self.test_command.is_some() && config.policy.as_ref().is_some_and(|p| p.rollout != "off")
+        {
+            let mut evidence = self.sample(raw, exit, fp, false).await;
+            evidence["enforced"] = json!(config.strict());
+            let blocked = config.strict()
+                && !matches!(
+                    evidence["classification"].as_str(),
+                    Some("passed" | "existing" | "regression" | "mixed")
+                );
+            return (evidence, blocked);
+        }
+        if mode == super::StepExecutionMode::ReadOnly && config.strict() {
+            let covered: Vec<_> = config
+                .criteria
+                .iter()
+                .enumerate()
+                .filter_map(|(index, _)| has_proof(raw, index + 1).then_some(index + 1))
+                .collect();
+            let missing = !observed || covered.len() != config.criteria.len() || covered.is_empty();
+            return (
+                json!({"classification":if missing{"missing_evidence"}else{"reviewed"},"covered":covered}),
+                missing,
+            );
+        }
+        (Value::Null, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numbered_proofs_respect_markdown_and_exact_indices() {
+        assert!(has_proof("**EVIDENCE 1** — checked 320 px", 1));
+        assert!(has_proof("EVIDENCE 2: 0.1 + 0.2 returned 0.3", 2));
+        assert!(!has_proof("EVIDENCE 10: checked 320 px", 1));
+        assert!(!has_proof("EVIDENCE 2: OK", 2));
+    }
+
+    fn report(a: &str, b: &str) -> Report {
+        let mut cases = vec![];
+        for (id, val) in [("cart", a), ("game", b)] {
+            if val == "omit" {
+                continue;
+            }
+            cases.push(json!({"id":id,"location":"test.py:7","exception":"AssertionError","assertion":val,"status":if val.is_empty(){"passed"}else{"failed"}}));
+        }
+        parse(
+            &json!({"schema":"nodal.tests.v1","complete":true,"cases":cases}).to_string(),
+            Some(i32::from([a, b].iter().any(|s| !matches!(*s, "" | "omit")))),
+            "/tmp/repo",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn no_credit_for_lost_tests_changed_assertions_or_unknown_formats() {
+        let base = report("3 != 330", "");
+        assert_eq!(classify(&base, &report("", "FAIL"), true), "regression");
+        assert_eq!(classify(&base, &report("4 != 330", ""), true), "regression");
+        assert_eq!(classify(&base, &report("3 != 330", "FAIL"), true), "mixed");
+        assert_eq!(classify(&base, &report("omit", ""), true), "incomplete");
+        assert_eq!(classify(&base, &base, false), "uncertain");
+        assert_eq!(classify(&base, &base, true), "existing");
+        assert_eq!(classify(&base, &report("", ""), false), "passed");
+        for text in [
+            "OK",
+            "Ran 0 tests in 0s\nOK",
+            "test_a (a.A) ... skipped\nRan 1 test in 1s\nOK",
+            "[Earlier output truncated]\ntest_a (a.A) ... ok\nRan 1 test in 0s\nOK",
+            "{}",
+        ] {
+            assert!(parse(text, Some(0), "/repo").is_none());
+        }
+        assert!(test_change("tests/test_cart.py", true));
+        assert!(!test_change("game/test_input_regression.js", true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_cart_demo_distinguishes_independent_changes_and_fixes() {
+        use std::{fs, process::Command};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("cart.py"),
+            "def total(prices): return len(prices)\n",
+        )
+        .unwrap();
+        fs::write(root.join("test_cart.py"),"import unittest\nfrom cart import total\nclass TestCart(unittest.TestCase):\n def test_total(self): self.assertEqual(total([125,200,5]),330)\n def test_empty(self): self.assertEqual(total([]),0)\n").unwrap();
+        let run = || {
+            let out = Command::new("python3")
+                .current_dir(root)
+                .args(["-B", "-m", "unittest", "-v"])
+                .output()
+                .unwrap();
+            parse(
+                &String::from_utf8(out.stderr).unwrap(),
+                out.status.code(),
+                root.to_str().unwrap(),
+            )
+            .unwrap()
+        };
+        let base = run();
+        assert_eq!(base.failures.len(), 1);
+        fs::create_dir(root.join("game")).unwrap();
+        fs::write(root.join("game/index.html"), "demo").unwrap();
+        assert_eq!(classify(&base, &run(), true), "existing");
+        fs::write(
+            root.join("cart.py"),
+            "def total(prices): return sum(prices)\n",
+        )
+        .unwrap();
+        let fixed = run();
+        assert_eq!(classify(&base, &fixed, false), "passed");
+        assert_eq!(classify(&fixed, &base, false), "regression");
+        let cmd = PipelineTestCommand {
+            program: "python3".into(),
+            args: vec![],
+        };
+        let env = environment(root, &cmd).unwrap();
+        fs::write(root.join("requirements.txt"), "library==2").unwrap();
+        assert_ne!(env, environment(root, &cmd).unwrap());
+    }
+    #[cfg(unix)]
+    async fn queued_baseline(path: &str) -> Execution {
+        use super::super::{
+            BASELINE_ID, LocalSnapshotStore, PipelineClaimLimits, PipelinePlan, PipelineRunState,
+            PipelineStep,
+        };
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+
+        let now = chrono::Utc::now().to_rfc3339();
+        store
+            .upsert_orchestrator_plan(
+                "p",
+                "repo",
+                path,
+                "in_progress",
+                &json!({"taskId":"task","approvedVersion":1,"approved":true,"version":1})
+                    .to_string(),
+                &now,
+                &now,
+            )
+            .await
+            .unwrap();
+        let command = PipelineTestCommand {
+            program: "python3".into(),
+            args: vec!["-B".into(), "-m".into(), "unittest".into(), "-v".into()],
+        };
+        let plan=PipelinePlan{repo_key:"repo".into(),plan_id:"p".into(),plan_version:1,task_id:"task".into(),worktree_path:path.into(),
+            worktree_identity:"tree".into(),paused:false,execution_json:json!({
+              "projectPath":path,"taskRevision":1,"planningContextId":"c","leadTool":"codex","criteria":["Verify controls"],
+              "testCommand":command,"policy":{"rollout":"verify","autonomy":"L4","revision":0},
+              "turnV2":{"repoKey":"repo","leadSessionId":"s","leadRoleId":"lead","leadLabel":"Lead","autonomyLevel":"L4"},
+              "allowDynamicDbTools":false,"allowFullSchemaDbMcp":false,"selectedDbTableKeys":[]
+            }).to_string()};
+        store.upsert_workspace_record(&serde_json::from_value(json!({
+            "entityType":"agent_task","scopeKey":"repo","recordKey":"task","status":"open",
+            "payloadJson":json!({"deviceWorktreePath":path,"revision":1,"goal":"Game controls"}).to_string()
+        })).unwrap()).await.unwrap();
+        let step = PipelineStep {
+            id: BASELINE_ID.into(),
+            state: PipelineRunState::Queued,
+            engine: "local_test".into(),
+            writes: true,
+            dependencies: vec![],
+        };
+        store.enqueue_pipeline(&plan, &[step]).await.unwrap();
+        let run = store
+            .claim_pipeline_run(
+                "local_test",
+                PipelineClaimLimits {
+                    project: 1,
+                    engine: 1,
+                    lease_ms: 30_000,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = run.lease_token.unwrap();
+        store
+            .start_pipeline_run(&run.id, &lease, "{}", 16)
+            .await
+            .unwrap();
+        Execution {
+            store,
+            submission: plan,
+            project_path: path.into(),
+            task_revision: 1,
+            run_id: run.id,
+            lease,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            test_command: Some(command),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn baseline_evidence_survives_the_queue_without_releasing_delivery() {
+        use super::super::PipelineOutcome;
+        let root = tempfile::tempdir().unwrap();
+        // Production submissions use checkout_identity with the canonical worktree path.
+        let path = root.path().canonicalize().unwrap();
+        let mut execution = queued_baseline(path.to_str().unwrap()).await;
+        super::super::task_binding(&execution.store, &execution.submission, false)
+            .await
+            .unwrap();
+        let mut fp = WorkspaceFingerprint {
+            head_commit: Some("abc".into()),
+            fingerprint: "before".into(),
+            dirty_files: vec![],
+            issue: None,
+        };
+        let raw = "test_total (test_cart.TestCart) ... FAIL\nFAIL: test_total (test_cart.TestCart)\n  File \"test_cart.py\", line 7\nAssertionError: 3 != 330\nRan 1 test in 0.01s\nFAILED (failures=1)";
+        let baseline = execution.sample(raw, Some(1), &fp, true).await;
+        assert_eq!(baseline["classification"], "baseline_failure");
+        execution
+            .store
+            .finish_pipeline_run(
+                &execution.run_id,
+                &execution.lease,
+                PipelineOutcome::Completed,
+                &json!({"verification":baseline}).to_string(),
+            )
+            .await
+            .unwrap();
+        execution.run_id = "post".into();
+        fp.fingerprint = "after".into();
+        fp.dirty_files = vec![
+            "README.md".into(),
+            "game/main.js".into(),
+            "game/test_input.js".into(),
+        ];
+        let (check, blocked) = execution
+            .evaluation(
+                super::super::StepExecutionMode::Verify,
+                raw,
+                false,
+                Some(1),
+                &fp,
+            )
+            .await;
+        assert_eq!(check["classification"], "existing");
+        assert!(!blocked);
+        assert_eq!(check["exitCode"], 1);
+        fp.dirty_files.push("test_cart.py".into());
+        let (_, blocked) = execution
+            .evaluation(
+                super::super::StepExecutionMode::Verify,
+                raw,
+                false,
+                Some(1),
+                &fp,
+            )
+            .await;
+        assert!(blocked);
+        execution.test_command = None;
+        for (observed, missing) in [(true, false), (false, true)] {
+            let (_, blocked) = execution
+                .evaluation(
+                    super::super::StepExecutionMode::ReadOnly,
+                    "EVIDENCE 1: tested both keys",
+                    observed,
+                    Some(0),
+                    &fp,
+                )
+                .await;
+            assert_eq!(blocked, missing);
+        }
+    }
+}
