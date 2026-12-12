@@ -3,7 +3,7 @@ import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
 import type { WorktreeBootstrapConfigPreview } from "../../../platform/agent-cli-driver";
-import type { NativeAgentModelCatalog } from "../../../platform/agent-tools";
+import type { NativeAgentModelCatalog, NativeAgentToolStatus } from "../../../platform/agent-tools";
 import { ActionIcon } from "../../ActionIcon";
 import { formatCommandShortcut, usesAppleKeyboard } from "../../command-shortcuts";
 import { isKeyboardComposing } from "../../keyboard-composition";
@@ -31,6 +31,7 @@ export function AgentCompareModal({
   baseBranch,
   bootstrapConfig,
   agents,
+  nativeTools,
   toolLabels,
   workspaceDefaults,
   catalogs,
@@ -46,6 +47,7 @@ export function AgentCompareModal({
   baseBranch: string | null;
   bootstrapConfig: WorktreeBootstrapConfigPreview | null;
   agents: readonly CompareAgentOption[];
+  nativeTools?: readonly NativeAgentToolStatus[];
   toolLabels: Record<AgentNativeTool, string>;
   workspaceDefaults: AgentWorkspaceDefaults;
   catalogs: Partial<Record<AgentNativeTool, NativeAgentModelCatalog>>;
@@ -250,6 +252,7 @@ export function AgentCompareModal({
                               }}
                               resolved={runtime}
                               workspaceDefaults={workspaceDefaults}
+                              nativeTools={nativeTools}
                               toolLabels={toolLabels}
                               catalogs={catalogs}
                               refreshingTool={refreshingTool}

@@ -109,7 +109,7 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
     const label = rejected ? t("agentPipeline.progress.rework") : check && attention ? t(`agentPipeline.l4.${check}`) : state === "failed" ? t("agentPipeline.detail.failed")
       : passed ? t("taskEvidence.pass") : t(`agentPipeline.state.${state}`);
     const engine = run.engine === "local_test" ? t("agentPipeline.testConfiguration")
-      : run.engine === "antigravity" ? `Antigravity · ${t("agentPipeline.engine.antigravity")}` : t(`agentPipeline.engine.${run.engine}`);
+      : t(`agentPipeline.engine.${run.engine}`);
     const role = run.engine !== "local_test" && !run.writes ? " · " + t("agentsWorkspace.orchestrator.modeReadOnly") : "";
     const contentId = id + "-content-" + run.id;
     return <div className="pipeline-step" key={run.id}>

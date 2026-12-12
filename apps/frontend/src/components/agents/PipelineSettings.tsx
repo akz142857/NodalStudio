@@ -1,3 +1,4 @@
+import { PIPELINE_ENGINES } from "../../platform/agent-engine-registry";
 import { useId, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
@@ -5,7 +6,7 @@ import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { updateAgentPipeline, type PipelineAction, type PipelineProjectLimits, type ProjectPipeline } from "../../platform/agent-pipeline";
 import type { AutonomyLevel } from "../../platform/agent-cli-driver";
-import { AGENT_NATIVE_TOOLS, NATIVE_TOOL_LABELS, type AgentNativeTool } from "../code-view/agents/agent-types";
+import { NATIVE_TOOL_LABELS, type AgentNativeTool } from "../code-view/agents/agent-types";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import { AUTONOMY_LEVELS } from "./task-autonomy";
@@ -181,8 +182,7 @@ function SettingsDialog({ repoKey, projectPath, projectName, installedTools, dat
               <legend>{t("agentPipeline.capacity")}</legend>
               <div className="pipeline-settings-group">
                 <CapacityRow field="project" initial={source.limits.project} onEdit={markDirty} />
-                {AGENT_NATIVE_TOOLS.filter((tool): tool is Exclude<keyof PipelineProjectLimits, "project"> =>
-                  Object.hasOwn(source.limits, tool)).map(tool =>
+                {PIPELINE_ENGINES.filter(tool => Object.hasOwn(source.limits, tool)).map(tool =>
                   <CapacityRow key={tool} field={tool} initial={source.limits[tool]}
                     installed={installedTools?.includes(tool)} onEdit={markDirty} />)}
               </div>

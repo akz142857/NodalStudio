@@ -1,3 +1,4 @@
+import { supportsEnforcedReadOnly } from "../../../platform/agent-engine-registry";
 import type { Translate } from "../../../i18n";
 import type { OrchestratorMode } from "../../../platform/agent-cli-driver";
 import type {
@@ -17,9 +18,7 @@ import {
 
 export type EffectiveCliSandbox = Exclude<AgentCliSandboxMode, "inherit">;
 
-export function supportsEnforcedReadOnly(tool: AgentNativeTool): tool is "codex" | "claude_code" {
-  return tool === "codex" || tool === "claude_code";
-}
+export { supportsEnforcedReadOnly };
 
 export function resolveLeadOrchestratorMode(mode: OrchestratorMode, tool: AgentNativeTool): OrchestratorMode {
   return mode !== "direct" && !supportsEnforcedReadOnly(tool) ? "direct" : mode;

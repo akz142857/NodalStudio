@@ -365,12 +365,7 @@ fn session_writers() -> &'static Mutex<std::collections::HashSet<SessionWriterKe
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn engine_name(tool: AgentNativeToolKind) -> &'static str {
-    match tool {
-        AgentNativeToolKind::Codex => "codex",
-        AgentNativeToolKind::ClaudeCode => "claude_code",
-        AgentNativeToolKind::Antigravity => "antigravity",
-        AgentNativeToolKind::Opencode => "opencode",
-    }
+    tool.id()
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -899,10 +894,12 @@ fn ensure_loopback_no_proxy(extra_env: &mut Vec<(String, String)>) {
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) fn supports_enforced_read_only(tool: AgentNativeToolKind) -> bool {
-    matches!(
-        tool,
-        AgentNativeToolKind::Codex | AgentNativeToolKind::ClaudeCode
-    )
+    // Only adapters with native read-only enforcement may opt in.
+    tool.supports_read_only()
+        && matches!(
+            tool,
+            AgentNativeToolKind::Codex | AgentNativeToolKind::ClaudeCode
+        )
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]

@@ -3,7 +3,6 @@
 #[cfg(not(feature = "mac-app-store"))]
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-#[cfg(not(feature = "mac-app-store"))]
 use std::collections::HashMap;
 #[cfg(all(unix, not(feature = "mac-app-store")))]
 use std::os::unix::fs::PermissionsExt;
@@ -83,13 +82,108 @@ pub(crate) struct LaunchNativeToolResult {
     pub message: String,
 }
 
-fn tool_metadata(tool: AgentNativeToolKind) -> (&'static str, &'static str, &'static str) {
-    match tool {
-        AgentNativeToolKind::Codex => ("Codex", "codex", "terminal"),
-        AgentNativeToolKind::ClaudeCode => ("Claude Code", "claude", "terminal"),
-        AgentNativeToolKind::Antigravity => ("Google Antigravity", "agy", "terminal"),
-        AgentNativeToolKind::Opencode => ("OpenCode", "opencode", "terminal"),
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CatalogSource {
+    CodexCache,
+    ClaudeConfig,
+    Curated,
+    OpencodeCli,
+}
+
+#[derive(Deserialize, Hash, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum EngineFeature {
+    Pipeline,
+    History,
+    Handoff,
+    ReadOnly,
+    DirectSubmit,
+    ReadOnlyHandoff,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineDefinition {
+    #[serde(skip)]
+    id: &'static str,
+    order: u8,
+    display_name: String,
+    binary_name: String,
+    catalog: CatalogSource,
+    features: HashMap<EngineFeature, bool>,
+    models: Vec<NativeAgentModelDescriptor>,
+}
+
+static ENGINES: std::sync::LazyLock<Vec<(AgentNativeToolKind, EngineDefinition)>> =
+    std::sync::LazyLock::new(|| {
+        let registry: HashMap<&'static str, EngineDefinition> =
+            serde_json::from_str(include_str!("../../../../../config/agent-engines.json"))
+                .expect("valid bundled agent engine registry");
+        let mut engines: Vec<_> = registry
+            .into_iter()
+            .map(|(id, mut entry)| {
+                let tool: AgentNativeToolKind = serde_json::from_value(id.into())
+                    .expect("registered engine must have a native adapter");
+                entry.id = id;
+                (tool, entry)
+            })
+            .collect();
+        engines.sort_by_key(|(_, entry)| entry.order);
+        engines
+    });
+
+pub(super) fn registered_tools() -> impl Iterator<Item = AgentNativeToolKind> {
+    ENGINES.iter().map(|(tool, _)| *tool)
+}
+
+impl AgentNativeToolKind {
+    fn definition(self) -> &'static EngineDefinition {
+        &ENGINES
+            .iter()
+            .find(|(tool, _)| *tool == self)
+            .expect("native tool must be registered")
+            .1
     }
+
+    pub(super) fn id(self) -> &'static str {
+        self.definition().id
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        registered_tools().find(|tool| tool.id() == id)
+    }
+
+    fn supports(self, feature: &EngineFeature) -> bool {
+        self.definition().features.get(feature) == Some(&true)
+    }
+
+    pub(super) fn supports_history(self) -> bool {
+        self.supports(&EngineFeature::History)
+    }
+
+    pub(super) fn supports_handoff(self) -> bool {
+        self.supports(&EngineFeature::Handoff)
+    }
+
+    pub(super) fn accepts_handoff(self, read_only: bool) -> bool {
+        self.supports_handoff() && (read_only || !self.supports(&EngineFeature::ReadOnlyHandoff))
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(super) fn supports_pipeline(self) -> bool {
+        self.supports(&EngineFeature::Pipeline)
+    }
+
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    pub(super) fn supports_read_only(self) -> bool {
+        self.supports(&EngineFeature::ReadOnly)
+    }
+}
+
+fn tool_metadata(tool: AgentNativeToolKind) -> (&'static str, &'static str, &'static str) {
+    let entry = tool.definition();
+    (&entry.display_name, &entry.binary_name, "terminal")
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -219,27 +313,21 @@ pub(crate) fn resolve_native_tool_binary(tool: AgentNativeToolKind) -> Option<Pa
 }
 
 fn tool_supports_dynamic_models(tool: AgentNativeToolKind) -> bool {
-    matches!(
-        tool,
-        AgentNativeToolKind::Codex
-            | AgentNativeToolKind::Antigravity
-            | AgentNativeToolKind::Opencode
-    )
+    !cfg!(feature = "mac-app-store")
+        && match tool.definition().catalog {
+            CatalogSource::Curated => false,
+            CatalogSource::OpencodeCli => cfg!(unix),
+            CatalogSource::ClaudeConfig | CatalogSource::CodexCache => true,
+        }
 }
 
 #[tauri::command]
 pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
-    let tools = [
-        AgentNativeToolKind::Codex,
-        AgentNativeToolKind::ClaudeCode,
-        AgentNativeToolKind::Antigravity,
-        AgentNativeToolKind::Opencode,
-    ];
+    let tools = registered_tools();
 
     #[cfg(feature = "mac-app-store")]
     {
         tools
-            .into_iter()
             .map(|id| {
                 let (display_name, binary_name, _) = tool_metadata(id);
                 NativeAgentToolStatus {
@@ -259,7 +347,6 @@ pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
     #[cfg(not(feature = "mac-app-store"))]
     {
         tools
-            .into_iter()
             .map(|id| {
                 let (display_name, binary_name, mode) = tool_metadata(id);
                 let resolved = resolve_native_tool_binary(id);
@@ -283,6 +370,7 @@ pub(crate) fn detect_native_agent_tools() -> Vec<NativeAgentToolStatus> {
     }
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 fn make_model_descriptor(
     id: &str,
     display_name: &str,
@@ -299,177 +387,10 @@ fn make_model_descriptor(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn curated_models_for_tool(
     tool: AgentNativeToolKind,
 ) -> Vec<NativeAgentModelDescriptor> {
-    match tool {
-        AgentNativeToolKind::Codex => vec![
-            make_model_descriptor(
-                "gpt-5.4",
-                "GPT-5.4",
-                "primary",
-                &["minimal", "low", "medium", "high", "xhigh"],
-                true,
-            ),
-            make_model_descriptor(
-                "gpt-5.4-mini",
-                "GPT-5.4 Mini",
-                "primary",
-                &["low", "medium", "high"],
-                true,
-            ),
-            make_model_descriptor(
-                "o4-mini",
-                "o4-mini",
-                "primary",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor("o3", "o3", "primary", &["low", "medium", "high"], false),
-            make_model_descriptor(
-                "gpt-5.3-codex",
-                "GPT-5.3 Codex",
-                "more",
-                &["minimal", "low", "medium", "high", "xhigh"],
-                true,
-            ),
-            make_model_descriptor(
-                "gpt-5.2-codex",
-                "GPT-5.2 Codex",
-                "more",
-                &["low", "medium", "high", "xhigh"],
-                false,
-            ),
-            make_model_descriptor("gpt-4.1", "GPT-4.1", "more", &[], false),
-            make_model_descriptor(
-                "codex-mini-latest",
-                "Codex Mini",
-                "more",
-                &["low", "medium", "high"],
-                false,
-            ),
-        ],
-        AgentNativeToolKind::ClaudeCode => vec![
-            make_model_descriptor(
-                "opus",
-                "Opus",
-                "primary",
-                &["low", "medium", "high", "max"],
-                true,
-            ),
-            make_model_descriptor(
-                "sonnet",
-                "Sonnet",
-                "primary",
-                &["low", "medium", "high", "max"],
-                true,
-            ),
-            make_model_descriptor(
-                "haiku",
-                "Haiku",
-                "primary",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor(
-                "claude-opus-4-6",
-                "Claude Opus 4.6",
-                "more",
-                &["low", "medium", "high", "max"],
-                true,
-            ),
-            make_model_descriptor(
-                "claude-sonnet-4-6",
-                "Claude Sonnet 4.6",
-                "more",
-                &["low", "medium", "high", "max"],
-                true,
-            ),
-            make_model_descriptor(
-                "claude-haiku-4-5",
-                "Claude Haiku 4.5",
-                "more",
-                &["low", "medium", "high"],
-                false,
-            ),
-        ],
-        AgentNativeToolKind::Antigravity => vec![
-            make_model_descriptor(
-                "gemini-4-neon",
-                "Gemini 4 Neon",
-                "primary",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor(
-                "gemini-4-carbon",
-                "Gemini 4 Carbon",
-                "primary",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor(
-                "gemini-4-hydrogen",
-                "Gemini 4 Hydrogen",
-                "primary",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor(
-                "gemini-3.1-pro",
-                "Gemini 3.1 Pro",
-                "primary",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor(
-                "gemini-3-flash",
-                "Gemini 3 Flash",
-                "primary",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor(
-                "claude-opus-4-6",
-                "Claude Opus 4.6",
-                "more",
-                &["low", "medium", "high"],
-                false,
-            ),
-            make_model_descriptor(
-                "claude-sonnet-4-6",
-                "Claude Sonnet 4.6",
-                "more",
-                &["low", "medium", "high"],
-                false,
-            ),
-        ],
-        AgentNativeToolKind::Opencode => vec![
-            make_model_descriptor(
-                "anthropic/claude-sonnet-4-6",
-                "anthropic/claude-sonnet-4-6",
-                "primary",
-                &[],
-                false,
-            ),
-            make_model_descriptor("openai/gpt-5.4", "openai/gpt-5.4", "primary", &[], false),
-            make_model_descriptor(
-                "google/gemini-3.1-pro",
-                "google/gemini-3.1-pro",
-                "primary",
-                &[],
-                false,
-            ),
-            make_model_descriptor(
-                "anthropic/claude-opus-4-6",
-                "anthropic/claude-opus-4-6",
-                "primary",
-                &[],
-                false,
-            ),
-        ],
-    }
+    tool.definition().models.clone()
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -635,8 +556,10 @@ async fn run_bounded_cli_stdout(binary: &Path, args: &[&str], timeout: Duration)
 }
 
 #[cfg(all(unix, not(feature = "mac-app-store")))]
-async fn probe_opencode_models() -> Option<Vec<NativeAgentModelDescriptor>> {
-    let bin = tokio::task::spawn_blocking(|| find_binary_on_system("opencode"))
+async fn probe_opencode_models(
+    tool: AgentNativeToolKind,
+) -> Option<Vec<NativeAgentModelDescriptor>> {
+    let bin = tokio::task::spawn_blocking(move || resolve_native_tool_binary(tool))
         .await
         .ok()??;
     let output = run_bounded_cli_stdout(&bin, &["models"], Duration::from_secs(3)).await?;
@@ -667,8 +590,8 @@ async fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentMode
     let mut models = curated_models_for_tool(tool);
     let mut source = "curated";
 
-    match tool {
-        AgentNativeToolKind::Codex => {
+    match tool.definition().catalog {
+        CatalogSource::CodexCache => {
             if let Ok(Some(local)) = tokio::task::spawn_blocking(|| {
                 cached_codex_models(&codex_model_directory()?.join("models_cache.json"))
             })
@@ -700,7 +623,7 @@ async fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentMode
                 }
             }
         }
-        AgentNativeToolKind::ClaudeCode => {
+        CatalogSource::ClaudeConfig => {
             if let Some(configured) = tokio::task::spawn_blocking(read_claude_configured_model)
                 .await
                 .ok()
@@ -724,17 +647,15 @@ async fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentMode
                 }
             }
         }
-        AgentNativeToolKind::Opencode =>
+        CatalogSource::OpencodeCli =>
         {
             #[cfg(unix)]
-            if let Some(probed) = probe_opencode_models().await {
+            if let Some(probed) = probe_opencode_models(tool).await {
                 models = probed;
                 source = "cli_probe";
             }
         }
-        AgentNativeToolKind::Antigravity => {
-            // Antigravity currently exposes curated models; refresh invalidates cache cleanly.
-        }
+        CatalogSource::Curated => {}
     }
 
     NativeAgentModelCatalog {
@@ -858,6 +779,24 @@ pub(crate) async fn launch_native_agent_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_preserves_handoff_permissions() {
+        for tool in registered_tools() {
+            assert_eq!(
+                tool.accepts_handoff(true),
+                tool != AgentNativeToolKind::Opencode
+            );
+            assert_eq!(
+                tool.accepts_handoff(false),
+                matches!(
+                    tool,
+                    AgentNativeToolKind::Codex | AgentNativeToolKind::ClaudeCode
+                )
+            );
+        }
+        assert!(AgentNativeToolKind::from_id("local_test").is_none());
+    }
 
     #[test]
     fn detects_all_four_native_tools_deterministically() {

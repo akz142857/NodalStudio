@@ -1,8 +1,9 @@
+import { NATIVE_HISTORY_ENGINES } from "../../platform/agent-engine-registry";
 import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import { invoke } from "../../platform/desktop-invoke";
 import type { CodexMessagePhase } from "../code-view/agents/agent-types";
 
-export const NATIVE_HISTORY_ENGINES = ["codex", "claude_code", "antigravity"] as const;
+export { NATIVE_HISTORY_ENGINES };
 export type NativeHistoryEngine = typeof NATIVE_HISTORY_ENGINES[number];
 type ExternalHistoryEngine = Exclude<NativeHistoryEngine, "codex">;
 

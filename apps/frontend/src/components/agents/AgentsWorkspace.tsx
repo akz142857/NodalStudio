@@ -1,3 +1,4 @@
+import { defaultAgentTool, isNativeTool, requiresReadOnlyHandoff, supportsPipelineLead } from "../../platform/agent-engine-registry";
 export type { AgentPromptRequest } from "./agent-handoff";
 import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRequest, type DraftOrigin, type Receipt } from "./agent-handoff";
 import { HandoffReview } from "./HandoffReview";
@@ -270,7 +271,7 @@ const EMPTY_API: CodeReviewPlatform = {
 };
 
 function normalizeNativeTool(tool: string | null | undefined, fallback: AgentNativeTool): AgentNativeTool {
-  if (tool === "codex" || tool === "claude_code" || tool === "antigravity" || tool === "opencode") {
+  if (isNativeTool(tool)) {
     return tool;
   }
   if (tool === "gemini_cli") {
@@ -1579,15 +1580,7 @@ export function AgentsWorkspace({
     };
   }, [orchestrationStore, queryClient, showToast, turnsStore]);
 
-  const defaultNativeTool = useMemo<AgentNativeTool>(() => {
-    const preferredOrder: AgentNativeTool[] = ["codex", "antigravity", "claude_code", "opencode"];
-    for (const id of preferredOrder) {
-      if (installedTools.includes(id)) {
-        return id;
-      }
-    }
-    return "codex";
-  }, [installedTools]);
+  const defaultNativeTool = defaultAgentTool(installedTools);
 
   const workspaceDefaults = useMemo(
     () => buildDefaultWorkspaceConfig(defaultNativeTool, workspaceDefaultsRaw),
@@ -2530,7 +2523,7 @@ export function AgentsWorkspace({
         const lead = effectiveSessions.find(session => session.isLead);
         if (!lead || !taskId || !useSessionList || !sessionProjectRoot || !effectiveTargetWorktree
           || remoteAiBlocked || resolvedExternalRef?.kind !== "issue" || interactionMode === "review"
-          || !supportsEnforcedReadOnly(resolveEffectiveAgentRuntime(lead, workspaceDefaults, defaultNativeTool).tool)) {
+          || !supportsPipelineLead(resolveEffectiveAgentRuntime(lead, workspaceDefaults, defaultNativeTool).tool)) {
           reject(t("agentPipeline.startUnavailable"));
           return;
         }
@@ -3119,7 +3112,7 @@ export function AgentsWorkspace({
       throw new Error(t("agentsWorkspace.sessions.leadUnavailable"));
     }
     const leadTool = resolveEffectiveAgentRuntime(leadSession, workspaceDefaults, defaultNativeTool).tool;
-    if (!supportsEnforcedReadOnly(leadTool)) {
+    if (!supportsPipelineLead(leadTool)) {
       throw new Error(t("agentsWorkspace.orchestrator.requiresReadOnlyEngine"));
     }
     const previousSubmission = (await getAgentPipeline(sessionProjectRoot, repoKey, 0)).plans.find(plan => plan.taskId === task.id);
@@ -3251,7 +3244,7 @@ export function AgentsWorkspace({
 
   const pipelineLeadTool = leadSession && resolveEffectiveAgentRuntime(leadSession, workspaceDefaults, defaultNativeTool).tool;
   const pipelineLeadAvailable = Boolean(pipelineLeadTool && installedTools.includes(pipelineLeadTool)
-    && supportsEnforcedReadOnly(pipelineLeadTool) && !legacyEngines.data?.includes(pipelineLeadTool));
+    && supportsPipelineLead(pipelineLeadTool) && !legacyEngines.data?.includes(pipelineLeadTool));
   const pipelineStartBlockedReason = remoteAiBlocked ? remoteAiBlockMessage
     : !pipelineLeadAvailable ? t("agentPipeline.startUnavailable") : undefined;
 
@@ -3508,7 +3501,7 @@ export function AgentsWorkspace({
     const conversation = params.conversation !== undefined ? params.conversation
       : params.consumeComposerDraft ? selectedLocalSession : null;
     const continuedHandoff = conversation && conversation.localSessionId === receivingHandoff?.targetSessionId ? receivingHandoff : null;
-    const restrictedAgy = turnRuntime.tool === "antigravity" && Boolean(params.handoffId || continuedHandoff);
+    const restrictedHandoff = requiresReadOnlyHandoff(turnRuntime.tool) && Boolean(params.handoffId || continuedHandoff);
     if (conversation?.source === "history" || (conversation && params.consumeComposerDraft && (readonlyConversation || handoffNeedsReview))) return;
     const effectiveWorktreePath = conversation ? conversation.cwd : params.worktreePathOverride ?? resolveSessionWorktreePath(params.session);
     if (!effectiveWorktreePath) return "worktree";
@@ -3580,7 +3573,7 @@ Task: `
     const queueKey = queued?.key ?? (!params.compareBaseCommit && (conversation || params.consumeComposerDraft || !useIndex)
       ? useIndex ? `${repoKey}:session:${liveId}` : activeScopedKey
       : undefined);
-    const usesComposerDatabase = includeDatabaseContext && !restrictedAgy && !params.handoffId
+    const usesComposerDatabase = includeDatabaseContext && !restrictedHandoff && !params.handoffId
       && !params.reviewHandoff && !params.backgroundProjectPath && submittedDraftKey === activeSessionKey;
     const turnDbContext = queued ? queued.database?.compiled : usesComposerDatabase ? compiledDbContext : undefined;
     const turnDbSourceId = queued ? queued.database?.sourceId : usesComposerDatabase ? snapshot?.sourceId : undefined;
@@ -3623,7 +3616,7 @@ Task: `
       && (isLeadOrchestrated || effectiveCliSandbox === "workspace_write" || effectiveCliSandbox === "plan_readonly")
       && (!conversation || conversation.source === "nodal")
       && (!conversation?.providerSessionId || sessionRuns.some(run => run.codexAppServer));
-    if (effectiveCliSandbox === "plan_readonly" && !supportsEnforcedReadOnly(effectiveTurnTool) && !restrictedAgy) {
+    if (effectiveCliSandbox === "plan_readonly" && !supportsEnforcedReadOnly(effectiveTurnTool) && !restrictedHandoff) {
       showToast(t("agentsWorkspace.progress.readOnlyEngineUnsupported", { engine: NATIVE_TOOL_LABELS[effectiveTurnTool] }), "error");
       return;
     }
@@ -3965,7 +3958,7 @@ Task: `
         allowDynamicDbTools: turnDbLookup,
         allowFullSchemaDbMcp: turnDbLookup && turnDbFullScope,
         selectedDbTableKeys: turnDbLookup && !turnDbFullScope ? turnDbContext?.resolvedTableKeys ?? [] : [],
-        enableBrowserMcp: !restrictedAgy && (queued ? Boolean(queued.browserMode) : enableBrowserMcp && !params.compareBaseCommit && !params.reviewHandoff && !params.handoffId),
+        enableBrowserMcp: !restrictedHandoff && (queued ? Boolean(queued.browserMode) : enableBrowserMcp && !params.compareBaseCommit && !params.reviewHandoff && !params.handoffId),
         browserMcpMode: queued?.browserMode ?? browserMcpMode,
         defaultPreviewUrl:
           filterPreviewPortsForWorktree(detectedPreviewPorts, effectiveWorktreePath).find(
@@ -5293,10 +5286,9 @@ Task: `
       return;
     }
     const currentEngine = selectedLocalSession?.engine ?? activeTool;
-    const preferredEngine: ReviewEngine = currentEngine === "claude_code" ? "claude_code" : "codex";
     const engines = installedTools.filter((engine): engine is ReviewEngine =>
       supportsEnforcedReadOnly(engine) && (!selectedTask || !legacyEngines.data?.includes(engine)))
-      .sort((a, b) => Number(b === preferredEngine) - Number(a === preferredEngine));
+      .sort((a, b) => Number(b === currentEngine) - Number(a === currentEngine));
     if (!engines.length) { showToast(t("taskEvidence.reviewUnavailable"), "error"); return; }
     setReview({
       repoKey, path, engines, worktreeName: sessionGitWorktree?.branch ?? selectedLocalSession?.branch ?? sessionWorktreeName ?? path,
@@ -5810,6 +5802,7 @@ Task: `
                   runtime,
                 };
               })}
+              nativeTools={nativeTools}
               toolLabels={NATIVE_TOOL_LABELS}
               workspaceDefaults={workspaceDefaults}
               catalogs={modelCatalogs}

@@ -1,4 +1,5 @@
-import type { AgentTaskRecord } from "./agent-types";
+import { isInstalledAgentCli, type NativeAgentToolStatus } from "../../../platform/agent-tools";
+import { NATIVE_TOOL_LABELS, type AgentTaskRecord } from "./agent-types";
 
 export function computeDiffFingerprint(changedPaths: readonly string[], headCommit: string | null): string {
   const sorted = [...changedPaths].sort();
@@ -77,7 +78,7 @@ export function buildTeamPlanningPrompt(params: {
   repoKey: string;
   goalText: string;
   task?: AgentTaskRecord | null;
-  installedTools: readonly { id: string; displayName: string; available: boolean }[];
+  installedTools: readonly NativeAgentToolStatus[];
   changedPaths?: readonly string[];
   databaseContextMarkdown?: string;
 }): string {
@@ -90,10 +91,11 @@ export function buildTeamPlanningPrompt(params: {
     changedPaths = [],
     databaseContextMarkdown,
   } = params;
-  const available = installedTools.filter((tool) => tool.available);
+  const available = installedTools.filter(isInstalledAgentCli);
+  const allowedIds = available.map(tool => JSON.stringify(tool.id)).join(" | ");
   const toolSummary = available.length > 0
-    ? available.map((tool) => `- ${tool.displayName} (\`${tool.id}\`)`).join("\n")
-    : "- Claude Code (`claude_code`), Codex (`codex`), Antigravity (`antigravity`), OpenCode (`opencode`)";
+    ? available.map((tool) => `- ${NATIVE_TOOL_LABELS[tool.id]} (\`${tool.id}\`)`).join("\n")
+    : "- No native CLI detected. Do not propose native specialists.";
 
   const lines: string[] = [
     `# Team Planning Request: ${task?.title || projectName}`,
@@ -127,7 +129,9 @@ export function buildTeamPlanningPrompt(params: {
     "## Instructions",
     "1. Decide whether a single Lead Agent is sufficient for this task, or if spawning specialist agents across the available native tools will meaningfully improve quality.",
     "2. If specialists are helpful, propose up to 3 focused specialists with clear non-overlapping mandates and handoff order.",
-    "3. Output any proposed specialist agents in a fenced ```nodal-agents JSON array with fields: `label`, `mandate`, `mode` (`\"native_agent\"`), `nativeTool` (`\"claude_code\" | \"codex\" | \"antigravity\" | \"opencode\"`), and `reason`.",
+    available.length
+      ? "3. Output any proposed specialist agents in a fenced ```nodal-agents JSON array with fields: `label`, `mandate`, `mode` (`\"native_agent\"`), `nativeTool` (`" + allowedIds + "`), and `reason`."
+      : "3. Explain how to proceed without a native specialist.",
   );
   return lines.join("\n");
 }

@@ -29,7 +29,7 @@ use crate::{
     code_view::review::{ReviewState, open_agent_checkout},
     commands::{
         agent_cli_driver::{engine_name, ensure_remote_ai_allowed, supports_enforced_read_only},
-        agent_tools::AgentNativeToolKind,
+        agent_tools::{AgentNativeToolKind, registered_tools},
         local_agent_sessions::{authorized_root, project_scope},
     },
     file_access::normalize_path,
@@ -61,11 +61,6 @@ const LEASE_MS: i64 = 30_000;
 const PROCESS_EXIT_GRACE: Duration = Duration::from_secs(2);
 pub(super) const TEST_STEP_ID: &str = "project-tests";
 const LOCAL_TEST_ENGINE: &str = "local_test";
-const ENGINES: [AgentNativeToolKind; 3] = [
-    AgentNativeToolKind::Codex,
-    AgentNativeToolKind::ClaudeCode,
-    AgentNativeToolKind::Antigravity,
-];
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -517,10 +512,9 @@ pub(super) async fn queue_approved_plan(
         .ok_or("No project was selected.")?;
     let task_id = plan.task_id.clone().ok_or("A project task is required.")?;
     let plan_version = i64::try_from(plan.version).map_err(|_| "The plan version is invalid.")?;
-    if !matches!(
-        ctx.lead_tool,
-        AgentNativeToolKind::Codex | AgentNativeToolKind::ClaudeCode
-    ) || !plan.approved
+    if !ctx.lead_tool.supports_pipeline()
+        || !supports_enforced_read_only(ctx.lead_tool)
+        || !plan.approved
         || plan.approved_version != Some(plan.version)
         || plan.approved_snapshot.as_ref()
             != Some(&build_plan_snapshot(
@@ -639,9 +633,9 @@ fn pipeline_steps(
         .map(|step| {
             let tool = step
                 .assignee_tool
-                .filter(|tool| ENGINES.contains(tool))
+                .filter(|tool| tool.supports_pipeline())
                 .ok_or(
-                    "engine_unavailable::Choose Codex, Claude Code or Gemini for a queue step.",
+                    "engine_unavailable::Choose an engine with pipeline support for this step.",
                 )?;
             let state = if step.state == "completed" && !step.stale && !step.contract_violation {
                 PipelineRunState::Completed
@@ -691,8 +685,8 @@ pub(crate) fn start_scheduler(app: AppHandle) {
             {
                 emit_change(&app, "");
             }
-            for engine in ENGINES
-                .into_iter()
+            for engine in registered_tools()
+                .filter(|tool| tool.supports_pipeline())
                 .map(engine_name)
                 .chain([LOCAL_TEST_ENGINE])
             {
@@ -1107,7 +1101,7 @@ fn checked_worker(
         .ok_or("plan_changed::The step's approved role is missing.")?;
     let target_tool = member
         .native_tool
-        .filter(|tool| (engine_name(*tool) == run.engine || local_test) && ENGINES.contains(tool))
+        .filter(|tool| (engine_name(*tool) == run.engine || local_test) && tool.supports_pipeline())
         .ok_or("plan_changed::The step's approved engine has changed.")?;
     if member.is_lead
         || member.id == ctx.config.lead_role_id
@@ -1635,6 +1629,22 @@ async fn recover_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_matches_cli_adapters_and_persisted_capacity_keys() {
+        let mut limits = serde_json::to_value(PipelineProjectLimits::default()).unwrap();
+        let keys = limits.as_object_mut().unwrap();
+        assert!(keys.remove("project").is_some());
+        for tool in registered_tools() {
+            assert_eq!(serde_json::to_value(tool).unwrap(), engine_name(tool));
+            assert_eq!(tool.supports_read_only(), supports_enforced_read_only(tool));
+            assert_eq!(
+                keys.remove(engine_name(tool)).is_some(),
+                tool.supports_pipeline()
+            );
+        }
+        assert!(keys.is_empty());
+    }
 
     #[test]
     fn board_model_only_uses_explicit_valid_launch_ids() {

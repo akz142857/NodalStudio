@@ -1,3 +1,4 @@
+import { NATIVE_TOOL_LABELS } from "../../platform/agent-engine-registry";
 export const en = {
   "capabilities.target.desktopSqlite": "Desktop · SQLite",
   "capabilities.target.webSqlite": "Web · SQLite",
@@ -6841,10 +6842,10 @@ export const en = {
   "agentPipeline.state.cancelled": "Cancelled",
   "agentPipeline.state.cancelling": "Cancelling",
   "agentPipeline.state.interrupted": "Interrupted · review checkout",
-  "agentPipeline.engine.codex": "Codex",
-  "agentPipeline.engine.claude_code": "Claude Code",
-  "agentPipeline.engine.antigravity": "Gemini",
-  "agentPipeline.engine.opencode": "OpenCode",
+  "agentPipeline.engine.codex": NATIVE_TOOL_LABELS.codex,
+  "agentPipeline.engine.claude_code": NATIVE_TOOL_LABELS.claude_code,
+  "agentPipeline.engine.antigravity": NATIVE_TOOL_LABELS.antigravity,
+  "agentPipeline.engine.opencode": NATIVE_TOOL_LABELS.opencode,
   "agentPipeline.engine.local_test": "Local tests",
   "agentPipeline.projectRuns": "Workers and activity",
   "agentPipeline.filterEngine": "Engine",

@@ -1,12 +1,13 @@
+import { NATIVE_TOOL_LABELS, type ReviewEngine } from "../../platform/agent-engine-registry";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { computeWorkspaceDiffFingerprint, type WorkspaceFingerprint } from "../../platform/agent-cli-driver";
-import type { AgentNativeTool, AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { buildTaskReviewPrompt } from "./task-evidence";
 
-export type ReviewEngine = Extract<AgentNativeTool, "codex" | "claude_code">;
+export type { ReviewEngine };
 
 interface Props {
   task?: AgentTaskRecord;
@@ -79,7 +80,7 @@ export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, eng
         <label className="agents-task-field">
           <span>{t("taskEvidence.reviewer")}</span>
           <select className="ds-select" value={selectedEngine} disabled={busy} onChange={e => setEngine(e.target.value as ReviewEngine)}>
-            {engines.map(tool => <option key={tool} value={tool}>{tool === "codex" ? "Codex" : "Claude Code"}</option>)}
+            {engines.map(tool => <option key={tool} value={tool}>{NATIVE_TOOL_LABELS[tool]}</option>)}
           </select>
         </label>
         <label className="agents-task-field">

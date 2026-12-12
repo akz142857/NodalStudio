@@ -1,16 +1,15 @@
+import { supportsPipeline, type ReviewEngine } from "../../platform/agent-engine-registry";
 import type { Translate } from "../../i18n/messages";
 import { createSpecialistAgent } from "../code-view/agents/agent-storage";
-import type { AgentNativeTool, AgentRoleRecord, AgentWorkspaceDefaults } from "../code-view/agents/agent-types";
+import type { AgentRoleRecord, AgentWorkspaceDefaults } from "../code-view/agents/agent-types";
 import { deriveRoleCapabilities } from "./agent-orchestration";
 import { resolveEffectiveAgentRuntime, supportsEnforcedReadOnly } from "./model-picker/engine-capabilities";
-
-const supportedTools: readonly AgentNativeTool[] = ["codex", "claude_code", "antigravity"];
 
 export function missingPipelineRoles(
   team: readonly AgentRoleRecord[],
   existingRoles: readonly AgentRoleRecord[],
   repoKey: string,
-  leadTool: "codex" | "claude_code",
+  leadTool: ReviewEngine,
   defaults: AgentWorkspaceDefaults,
   t: Translate,
 ) {
@@ -18,7 +17,7 @@ export function missingPipelineRoles(
     role,
     runtime: resolveEffectiveAgentRuntime(role, defaults, leadTool),
     capabilities: deriveRoleCapabilities(role),
-  })).filter(({ runtime }) => supportedTools.includes(runtime.tool));
+  })).filter(({ runtime }) => supportsPipeline(runtime.tool));
   const writers = specialists.filter(({ runtime, capabilities }) =>
     capabilities.canEditWorkspace && runtime.cliSandbox !== "plan_readonly");
   const reviewers = specialists.filter(({ runtime }) => supportsEnforcedReadOnly(runtime.tool));

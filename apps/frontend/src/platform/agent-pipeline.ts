@@ -1,3 +1,4 @@
+import type { PipelineEngine } from "./agent-engine-registry";
 import { listen } from "@tauri-apps/api/event";
 import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import type { AgentNativeTool } from "../components/code-view/agents/agent-types";
@@ -164,12 +165,7 @@ export interface PipelineCiFailure {
   checks: GitHubCheckItem[];
 }
 
-export interface PipelineProjectLimits {
-  project: number;
-  codex: number;
-  claude_code: number;
-  antigravity: number;
-}
+export type PipelineProjectLimits = Record<"project" | PipelineEngine, number>;
 
 export type PipelineAction =
   | { kind: "set_policy"; policy: PipelinePolicy }

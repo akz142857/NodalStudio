@@ -1,3 +1,4 @@
+import { DIRECT_SUBMIT_ENGINES, engineDefinition } from "../../platform/agent-engine-registry";
 import { createPortal } from "react-dom";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
@@ -18,7 +19,6 @@ import { isKeyboardComposing } from "../keyboard-composition";
 import type { AgentNativeTool } from "../code-view/agents/agent-types";
 import {
   buildInteractiveCliCommand,
-  TOOL_CLI_COMMAND,
   type InteractiveCliRuntimeOptions,
 } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
@@ -189,10 +189,10 @@ export function AgentSessionTerminal({
     codeFile?: CodeFileOpenRequest;
   } | null>(null);
 
-  const cliCommand = TOOL_CLI_COMMAND[tool];
+  const cliCommand = engineDefinition(tool).binaryName;
   const cliSandbox = runtime?.cliSandbox;
   const terminalBlocked = offlineMode || !remoteAiAllowed;
-  const supportsDirectSubmit = tool === "codex" || tool === "claude_code";
+  const supportsDirectSubmit = DIRECT_SUBMIT_ENGINES.some(engine => engine === tool);
 
   const deliverComposeDraft = useCallback((submitAfterWrite: boolean) => {
     const trimmed = composeDraft.trim();

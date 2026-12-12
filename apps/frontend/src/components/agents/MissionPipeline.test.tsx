@@ -776,7 +776,7 @@ it("counts native usage once per run across attempts and leaves missing reports 
   const usage = within(await screen.findByRole("region", { name: "Reported token usage" }));
   expect(usage.getByText("1 of 3 runs reported")).toBeVisible();
   expect(usage.getByText("Claude Code").closest("li")).toHaveTextContent(/107.*100%.*Unreported runs 1/);
-  expect(usage.getByText("Gemini").closest("li")).toHaveTextContent("Unreported");
+  expect(usage.getByText("Google Antigravity").closest("li")).toHaveTextContent("Unreported");
 });
 
 it("shows small engine shares without rounding the largest engine up to all usage", () => {
