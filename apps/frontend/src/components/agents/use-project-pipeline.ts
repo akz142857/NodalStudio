@@ -9,16 +9,16 @@ export function useProjectPipeline(projectPath: string, repoKey: string, enabled
     queryKey: key,
     queryFn: async (): Promise<ProjectPipeline> => {
       const previous = queryClient.getQueryData<ProjectPipeline>(key);
-      const events = new Map(previous?.events.map(event => [event.sequence, event]));
-      let after = previous?.events.at(-1)?.sequence ?? 0;
-      let update = await getAgentPipeline(projectPath, repoKey, after);
-      while (true) {
-        for (const event of update.events) events.set(event.sequence, event);
-        if (update.events.length < 200) break;
-        after = update.events.at(-1)!.sequence;
-        update = await getAgentPipeline(projectPath, repoKey, after);
+      const after = previous?.events.at(-1)?.sequence ?? 0;
+      const update = await getAgentPipeline(projectPath, repoKey, after);
+      // The IPC returns a bounded suffix, including when the cursor is far behind.
+      if (!previous || update.events.length === 200) return update;
+      const live = new Set(update.plans.map(plan => JSON.stringify([plan.planId, plan.planVersion])));
+      // Cascading retention deletes can expose older rows outside the cached window.
+      if (previous.events.some(event => !live.has(JSON.stringify([event.planId, event.planVersion])))) {
+        return getAgentPipeline(projectPath, repoKey, 0);
       }
-      return { ...update, events: [...events.values()].slice(-200) };
+      return { ...update, events: [...previous.events, ...update.events].slice(-200) };
     },
     enabled,
     networkMode: "always",

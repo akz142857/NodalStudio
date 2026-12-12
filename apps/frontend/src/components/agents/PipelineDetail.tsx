@@ -1,7 +1,7 @@
 import { useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import { pipelineRunDisplayState, type PipelineEvent, type PipelineHandoff, type PipelineRun } from "../../platform/agent-pipeline";
+import { readPipelineResult, pipelineRunDisplayState, type PipelineEvent, type PipelineHandoff, type PipelineRun } from "../../platform/agent-pipeline";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { PipelineActivity } from "./PipelineActivity";
@@ -50,7 +50,7 @@ export function PipelineRequirements({ task, path, evidence, onOpenCodeDiff }: {
 }
 
 export function PipelineDetail({ scope, runs, allRuns, history, evidence, verification, renderRun, titleOf,
-  savedView, onViewChange, trailing }: {
+  savedView, onViewChange }: {
   scope: string;
   runs: PipelineRun[];
   allRuns: PipelineRun[];
@@ -61,7 +61,6 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
   titleOf: (run: PipelineRun) => string;
   savedView?: DetailView;
   onViewChange?: (view: DetailView) => void;
-  trailing?: ReactNode;
 }) {
   const { t } = useI18n();
   const id = useId();
@@ -95,12 +94,13 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
     const step = previous ? undefined : proof.get(run.stepId);
     const passed = verified && step?.state === "completed" && state === "completed" && (run.engine === "local_test" ? step?.exitCode === 0 : step?.verdict === "APPROVE");
     const failed = state === "failed" || state === "blocked";
-    const attention = state === "awaiting_approval" || (state === "interrupted" && !run.recoveredAtMs);
+    const check = readPipelineResult(run)?.verification?.classification;
+    const attention = (check != null && check !== "passed" && check !== "reviewed") || (state === "cancelled" && run.cancelRequested) || state === "awaiting_approval" || (state === "interrupted" && !run.recoveredAtMs);
     const open = expanded[run.id] ?? (!previous && (failed || attention));
     const tone = previous || (stale && state === "completed") ? "neutral" : failed ? "danger" : attention ? "warning"
       : state === "completed" ? "success" : state === "checking" || state === "running" ? "active" : "neutral";
     const symbol = run.engine === "local_test" ? "terminal" : run.writes ? "codeDocument" : "preflight";
-    const label = state === "failed" ? t("agentPipeline.detail.failed")
+    const label = check && attention ? t(`agentPipeline.l4.${check}`) : state === "failed" ? t("agentPipeline.detail.failed")
       : passed ? t("taskEvidence.pass") : t(`agentPipeline.state.${state}`);
     const engine = run.engine === "local_test" ? t("agentPipeline.testConfiguration")
       : run.engine === "antigravity" ? `Antigravity · ${t("agentPipeline.engine.antigravity")}` : t(`agentPipeline.engine.${run.engine}`);
@@ -114,7 +114,7 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
           <small>{engine}{role}{previous && " · " + t("agentPipeline.detail.attempt", { count: run.attempt })}</small>
         </span>
         <span className="pipeline-result" data-tone={tone}>
-          <ActionIcon name={tone === "success" ? "check" : failed ? "error" : tone === "active" ? "play" : "history"} />
+          <ActionIcon name={state === "cancelled" || state === "cancelling" ? "stop" : tone === "success" ? "check" : failed ? "error" : tone === "active" ? "play" : "history"} />
           {label}
         </span>
         <ActionIcon name={open ? "chevronDown" : "chevronRight"} />
@@ -124,7 +124,7 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
   }
 
   const pending = runs.find(run => run.state === "awaiting_approval" || (run.state === "interrupted" && !run.recoveredAtMs))
-    ?? runs.find(run => run.state === "failed" || run.state === "blocked");
+    ?? runs.find(run => run.state === "failed" || run.state === "blocked" || (run.state === "cancelled" && run.cancelRequested));
   return <section className="pipeline-sections">
     <div className="pipeline-tabbar">
       <div role="tablist" aria-label={t("agentPipeline.title")}>
@@ -132,7 +132,7 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
           aria-controls={id + "-panel"} aria-selected={tab === item} tabIndex={tab === item ? 0 : -1}
           onClick={() => update({ ...view, tab: item })}
           onKeyDown={event => {
-            if (event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
+            if (event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             const next = event.key === "ArrowRight" ? index + 1 : event.key === "ArrowLeft" ? index - 1
               : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : null;
             if (next === null) return;
@@ -154,7 +154,6 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
           <summary>{t("agentPipeline.board.previousAttempts", { count: attempts.length })}</summary>
           {attempts.map(run => row(run, true))}
         </details>}
-        {trailing}
       </>}
       {tab === "verification" && <>
         {stale && <p role="status">{t("agentPipeline.staleReport")}</p>}

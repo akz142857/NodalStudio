@@ -6,7 +6,12 @@ import { Button } from "../../design-system/Button";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 
 const activityLabels = {
+  task_cancelled: "agentPipeline.l4.stopped",
+  environment_retry: "agentPipeline.l4.retry",
   submitted: "agentPipeline.event.submitted",
+  paused: "agentPipeline.progress.paused",
+  unpaused: "agentPipeline.event.unpaused",
+  late_result: "agentPipeline.event.lateResult",
   claimed: "agentPipeline.state.claimed",
   started: "agentPipeline.state.running",
   completed: "agentPipeline.state.completed",
@@ -19,6 +24,7 @@ const activityLabels = {
   declined: "agentPipeline.event.declined",
   recovered: "agentPipeline.event.recovered",
   retried: "agentPipeline.event.retried",
+  rework: "agentPipeline.event.rework",
   superseded: "agentPipeline.event.superseded",
 } as const;
 

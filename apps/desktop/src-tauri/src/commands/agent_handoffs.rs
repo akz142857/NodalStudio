@@ -128,15 +128,12 @@ async fn load_task(
     repo_key: &str,
     task_id: &str,
 ) -> Result<Task, String> {
-    let record = store
-        .list_workspace_records(Some("agent_task"), Some(repo_key), false)
+    let payload = store
+        .agent_task_payload(repo_key, task_id, true)
         .await
         .map_err(safe_store_error)?
-        .into_iter()
-        .find(|record| record.record_key == task_id)
         .ok_or("The handoff task is no longer available.")?;
-    serde_json::from_str(&record.payload_json)
-        .map_err(|_| "The handoff task could not be read.".into())
+    serde_json::from_str(&payload).map_err(|_| "The handoff task could not be read.".into())
 }
 
 #[cfg_attr(
@@ -785,6 +782,7 @@ mod tests {
             context_paths: vec![],
         };
         let checkout = Checkout {
+            issue: None,
             head_commit: Some("head".into()),
             fingerprint: "diff-1".into(),
             dirty_files: vec!["src/api.rs".into()],

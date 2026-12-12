@@ -226,6 +226,17 @@ describe("agent-db-context", () => {
     expect(compiled.markdown).not.toContain("SECRET_ORDER_ROW_99999");
   });
 
+  it.each([0, 1, 5, 14, 15, 16, -2, Number.NaN])("honors a tiny metadata budget of %s", maxChars => {
+    const compiled = compileAgentDatabaseContext({
+      snapshot: sampleSnapshot, semantics: sampleSemantics, ontologyDefinitions: sampleOntology,
+      selection: { selectedViewIds: ["view-checkout"], selectedTableIds: [], selectedOntologyIds: [], includeVirtualRelationships: true },
+      maxChars,
+    });
+    expect(compiled.truncated).toBe(true);
+    expect(compiled.markdown.length).toBeLessThanOrEqual(Math.max(0, maxChars || 0));
+    expect(compiled.charCount).toBe(compiled.markdown.length);
+  });
+
   it("truncates compiled markdown when exceeding maxChars budget", () => {
     const compiled = compileAgentDatabaseContext({
       snapshot: sampleSnapshot,

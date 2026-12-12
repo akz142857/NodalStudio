@@ -39,6 +39,30 @@ use crate::{
 
 pub(crate) mod continuity;
 pub(crate) mod delivery;
+mod projection;
+mod rework;
+mod verification;
+use snapshot_store::pipeline_store::PipelinePolicy;
+pub(super) const BASELINE_ID: &str = "project-baseline";
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Options {
+    priority: i8,
+    budget: u8,
+    confirm_each: bool,
+    verification: String,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            priority: 0,
+            budget: 2,
+            confirm_each: false,
+            verification: String::new(),
+        }
+    }
+}
 
 const CHANGE_EVENT: &str = "agent-pipeline-changed";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -55,6 +79,14 @@ const ENGINES: [AgentNativeToolKind; 3] = [
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskBinding {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    options: Options,
+    #[serde(default)]
+    acceptance_criteria: String,
     device_worktree_path: PathBuf,
     revision: u64,
     #[serde(default)]
@@ -91,11 +123,27 @@ struct ExecutionConfig {
     #[serde(default)]
     test_command: Option<PipelineTestCommand>,
     lead_tool: AgentNativeToolKind,
+    #[serde(rename = "turnV2", alias = "turn")]
     turn: OrchestratorTurnConfig,
+    #[serde(default)]
+    policy: Option<PipelinePolicy>,
+    #[serde(default)]
+    options: Options,
+    #[serde(default)]
+    criteria: Vec<String>,
     attached_database_source_id: Option<Uuid>,
     allow_dynamic_db_tools: bool,
     allow_full_schema_db_mcp: bool,
     selected_db_table_keys: Vec<String>,
+}
+
+impl ExecutionConfig {
+    fn strict(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| matches!(p.rollout.as_str(), "verify" | "auto"))
+            || !self.options.verification.is_empty()
+    }
 }
 
 pub(crate) struct Execution {
@@ -324,16 +372,11 @@ async fn task_binding(
     submission: &PipelinePlan,
     include_resolved: bool,
 ) -> Result<TaskBinding, String> {
-    let records = store
-        .list_workspace_records(Some("agent_task"), Some(&submission.repo_key), false)
+    let task: TaskBinding = store
+        .agent_task_payload(&submission.repo_key, &submission.task_id, include_resolved)
         .await
-        .map_err(safe_store_error)?;
-    let task: TaskBinding = records
-        .iter()
-        .find(|record| {
-            record.record_key == submission.task_id && (include_resolved || record.status == "open")
-        })
-        .and_then(|record| serde_json::from_str(&record.payload_json).ok())
+        .map_err(safe_store_error)?
+        .and_then(|payload| serde_json::from_str(&payload).ok())
         .ok_or("task_changed::The task or its checkout is unavailable.")?;
     if task.is_worktree_snapshot
         || normalize_path(&task.device_worktree_path) != Path::new(&submission.worktree_path)
@@ -403,6 +446,57 @@ pub(super) fn prepare_delivery_steps(
         steps.push(test_step);
     }
     Ok(())
+}
+
+async fn resolve_policy(
+    store: &LocalSnapshotStore,
+    ctx: &OrchestratorContext,
+    plan: &OrchestratorPlan,
+    task: &TaskBinding,
+) -> Result<(PipelinePolicy, Vec<String>), String> {
+    let policy = store
+        .pipeline_policy(&plan.repo_key)
+        .await
+        .map_err(safe_store_error)?;
+    if ctx
+        .config
+        .background_policy_revision
+        .is_some_and(|expected| expected != policy.revision)
+        || task.options.priority.abs_diff(0) > 1
+        || (!task.options.verification.is_empty()
+            && policy.rollout == "off"
+            && ctx.background_test_command.is_some())
+        || task.options.budget > 4
+        || task.options.verification.len() > 8192
+        || (task.options.confirm_each && plan.autonomy_level != AutonomyLevel::L1)
+        || policy
+            .autonomy
+            .as_deref()
+            .is_some_and(|level| format!("{:?}", plan.autonomy_level).as_str() > level)
+        || store
+            .pipeline_test_command(&plan.repo_key)
+            .await
+            .map_err(safe_store_error)?
+            != ctx.background_test_command
+    {
+        return Err(
+            "policy_changed::Check the task and project policy before planning again.".into(),
+        );
+    }
+    let mut criteria: Vec<String> = task
+        .acceptance_criteria
+        .lines()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if criteria.is_empty() {
+        criteria.clone_from(&plan.acceptance_criteria);
+    }
+    if !task.options.verification.trim().is_empty() {
+        criteria.push(task.options.verification.clone());
+    }
+    Ok((policy, criteria))
 }
 
 pub(super) async fn queue_approved_plan(
@@ -475,7 +569,11 @@ pub(super) async fn queue_approved_plan(
         // This submission opens new specialist sessions. A later handoff must verify a native binding.
         member.provider_session_id = None;
     }
+    let (policy, criteria) = resolve_policy(&store, ctx, plan, &task).await?;
     let config = ExecutionConfig {
+        policy: Some(policy),
+        options: task.options,
+        criteria,
         project_path: project_path.clone(),
         task_revision: task.revision,
         planning_context_id: ctx.context_id.clone(),
@@ -489,13 +587,47 @@ pub(super) async fn queue_approved_plan(
     };
     submission.execution_json = serde_json::to_string(&config)
         .map_err(|_| "The queue configuration could not be saved.")?;
-    let steps = pipeline_steps(plan, config.test_command.is_some())?;
+    let steps = approved_steps(plan, &config)?;
     store
         .enqueue_pipeline(&submission, &steps)
         .await
         .map_err(safe_store_error)?;
     emit_change(&app, &plan.repo_key);
     Ok(())
+}
+
+fn approved_steps(
+    plan: &OrchestratorPlan,
+    config: &ExecutionConfig,
+) -> Result<Vec<PipelineStep>, String> {
+    let mut steps = pipeline_steps(plan, config.test_command.is_some())?;
+    if config.policy.as_ref().is_some_and(|p| p.rollout != "off")
+        && config.test_command.is_some()
+        && steps
+            .iter()
+            .any(|s| s.id == TEST_STEP_ID && s.state != PipelineRunState::Completed)
+    {
+        for step in &mut steps {
+            if step.state != PipelineRunState::Completed {
+                step.dependencies.push(BASELINE_ID.into());
+            }
+        }
+        steps.insert(
+            0,
+            PipelineStep {
+                id: BASELINE_ID.into(),
+                engine: LOCAL_TEST_ENGINE.into(),
+                writes: true,
+                dependencies: vec![],
+                state: if plan.autonomy_level == AutonomyLevel::L1 {
+                    PipelineRunState::AwaitingApproval
+                } else {
+                    PipelineRunState::Queued
+                },
+            },
+        );
+    }
+    Ok(steps)
 }
 
 fn pipeline_steps(
@@ -634,8 +766,19 @@ async fn run_claim(
         details["recoveryReason"] =
             json!("A process from this run is still active. Inspect the worktree before resuming.");
     }
+    let correction = if matches!(outcome, PipelineOutcome::Failed) {
+        rework::prepare(&store, &submission, &run, &details).await
+    } else {
+        None
+    };
     if let Err(error) = store
-        .finish_pipeline_run(&run.id, lease, outcome, &details.to_string())
+        .finish_pipeline_run_with_rework(
+            &run.id,
+            lease,
+            outcome,
+            &details.to_string(),
+            correction.as_ref(),
+        )
         .await
     {
         eprintln!("[agent-pipeline] {}", safe_store_error(error));
@@ -711,6 +854,131 @@ async fn load_queued_plan(
     Ok(persisted)
 }
 
+async fn run_baseline(
+    app: &AppHandle,
+    plan: &OrchestratorPlan,
+    config: &ExecutionConfig,
+    execution: &Execution,
+    run: &PipelineRun,
+) -> Result<Value, String> {
+    let submission = &execution.submission;
+    let store = &execution.store;
+    let before = compute_workspace_fingerprint(&submission.worktree_path).await;
+    if run.engine != LOCAL_TEST_ENGINE
+        || plan_workspace_changed(plan, &before)
+        || config.policy.as_ref().is_none_or(|p| p.rollout == "off")
+        || store
+            .pipeline_policy(&submission.repo_key)
+            .await
+            .map_err(safe_store_error)?
+            .rollout
+            == "off"
+    {
+        return Err(
+            "baseline_unavailable::The approved starting checkout or policy has changed.".into(),
+        );
+    }
+    let command = execution
+        .test_command
+        .as_ref()
+        .ok_or("Missing baseline command")?;
+    let output = Box::pin(
+        crate::commands::agent_cli_driver::pipeline_test::run_configured_test(
+            app,
+            &run.id,
+            &submission.worktree_path,
+            command,
+            ProcessLaunch {
+                execution,
+                before: &before,
+                model: None,
+                evidence: None,
+            },
+            Duration::from_secs(super::DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
+        ),
+    )
+    .await?;
+    let after = compute_workspace_fingerprint(&submission.worktree_path).await;
+    if execution.begin_result().await != Some(false) {
+        return Err("cancelled::Baseline stopped.".into());
+    }
+    if after.fingerprint != before.fingerprint
+        || after.head_commit != before.head_commit
+        || after.fingerprint == "unavailable"
+    {
+        return Err("contract_violation::Project tests changed the initial workspace.".into());
+    }
+    let check = execution
+        .sample(&output.content, output.exit_code, &after, true)
+        .await;
+    let status = if config.strict()
+        && !matches!(
+            check["classification"].as_str(),
+            Some("passed" | "baseline_failure")
+        ) {
+        "blocked"
+    } else {
+        "completed"
+    };
+    Ok(
+        json!({"status":status,"mode":"baseline","verification":check,"afterFingerprint":after.fingerprint,
+            "headCommit":after.head_commit,"exitCode":output.exit_code}),
+    )
+}
+
+fn worker_goal(
+    plan: &OrchestratorPlan,
+    step: &super::OrchestratorPlanStep,
+    run: &PipelineRun,
+    strict: bool,
+    criteria: &[String],
+) -> String {
+    let mut goal = if step.goal.is_empty() {
+        plan.user_request.clone()
+    } else {
+        step.goal.clone()
+    };
+    if step.mode == StepExecutionMode::ReadOnly && strict {
+        goal.push_str("\nIndependently reproduce the following task checks. Do not change files or weaken tests. For each verified criterion output one line EVIDENCE <number>: <method and observable result>. Never approve missing evidence. Report unrelated project failures separately.\n");
+        for (index, item) in criteria.iter().enumerate() {
+            use std::fmt::Write;
+            let _ = writeln!(goal, "{}: {item}", index + 1);
+        }
+    }
+    if run.attempt > 1 && step.mode == StepExecutionMode::Write {
+        goal.push_str("\nReproduce the specific failure first. Change strategy if it recurs. Preserve all test assertions, unrelated behavior and the original scope.");
+    }
+    goal
+}
+
+async fn validate_launch(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    config: &ExecutionConfig,
+    run: &PipelineRun,
+) -> Result<(), String> {
+    let automatic = run.attempt > 1 && config.turn.autonomy_level == AutonomyLevel::L4;
+    if config.test_command.is_some()
+        && store
+            .pipeline_test_command(&submission.repo_key)
+            .await
+            .map_err(safe_store_error)?
+            != config.test_command
+    {
+        return Err("policy_changed::Project test authorization changed. Replan this task.".into());
+    }
+    if automatic && config.policy.as_ref().is_some_and(|p| p.rollout == "auto") {
+        let current = store
+            .pipeline_policy(&submission.repo_key)
+            .await
+            .map_err(safe_store_error)?;
+        if current.rollout != "auto" || current.autonomy.as_deref().is_some_and(|v| v != "L4") {
+            return Err("policy_changed::Automatic dispatch has been disabled.".into());
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_step(
     app: &AppHandle,
@@ -725,15 +993,40 @@ async fn run_step(
         .map_err(|_| "The saved execution configuration is invalid.")?;
     wait_for_planning_turn(state, &config.planning_context_id, &cancel).await?;
     let plan = load_queued_plan(state, store, submission).await?;
+    if plan.approved_snapshot.as_ref()
+        != Some(&build_plan_snapshot(
+            &plan.repo_key,
+            &plan.worktree_path,
+            &plan.acceptance_criteria,
+            &plan.constraints,
+            &plan.steps,
+        ))
+    {
+        return Err("plan_changed::The approved plan no longer matches.".into());
+    }
+    validate_launch(store, submission, &config, run).await?;
+    let execution = Execution {
+        store: store.clone(),
+        submission: submission.clone(),
+        project_path: config.project_path.clone(),
+        task_revision: config.task_revision,
+        run_id: run.id.clone(),
+        lease: lease.to_owned(),
+        cancel: cancel.clone(),
+        test_command: config
+            .test_command
+            .clone()
+            .filter(|_| matches!(run.step_id.as_str(), TEST_STEP_ID | BASELINE_ID)),
+    };
+    if run.step_id == BASELINE_ID {
+        return run_baseline(app, &plan, &config, &execution, run).await;
+    }
     let step = plan
         .steps
         .iter()
         .find(|step| step.id == run.step_id)
         .ok_or("plan_changed::The approved step could not be found.")?;
-    let test_command = config
-        .test_command
-        .clone()
-        .filter(|_| step.id == TEST_STEP_ID);
+    let test_command = &execution.test_command;
     if (run.engine == LOCAL_TEST_ENGINE) != test_command.is_some()
         || (test_command.is_some() && step.mode != StepExecutionMode::Verify)
     {
@@ -742,6 +1035,7 @@ async fn run_step(
     if test_command.is_none() {
         prepare_remote_context(app, store, &config).await?;
     }
+    let strict = config.strict();
     let mut ctx = OrchestratorContext {
         context_id: run.id.clone(),
         worktree_path: plan.worktree_path.clone(),
@@ -757,25 +1051,16 @@ async fn run_step(
     };
     ctx.config.autonomy_level = plan.autonomy_level;
     let (mut member, target_tool) = checked_worker(&ctx, step, run, test_command.is_some())?;
-    let mut goal = if step.goal.is_empty() {
-        plan.user_request.clone()
+    let mut goal = worker_goal(&plan, step, run, strict, &config.criteria);
+    let context = if test_command.is_none() {
+        Some(
+            continuity::attach_prior_execution(store, submission, run, &mut member, &mut goal)
+                .await?,
+        )
     } else {
-        step.goal.clone()
+        None
     };
-    if test_command.is_none() {
-        continuity::attach_prior_execution(store, submission, run, &mut member, &mut goal).await?;
-    }
-    let execution = Execution {
-        store: store.clone(),
-        submission: submission.clone(),
-        project_path: config.project_path,
-        task_revision: config.task_revision,
-        run_id: run.id.clone(),
-        lease: lease.to_owned(),
-        cancel,
-        test_command,
-    };
-    execute_prepared_step(
+    let mut result = execute_prepared_step(
         state,
         &ctx,
         PreparedStepDispatch {
@@ -794,7 +1079,11 @@ async fn run_step(
             pipeline: Some(&execution),
         },
     )
-    .await
+    .await?;
+    if let Some(context) = context {
+        result["context"] = context;
+    }
+    Ok(result)
 }
 
 fn checked_worker(
@@ -883,9 +1172,12 @@ fn summarize_result(result: Result<Value, String>) -> (PipelineOutcome, Value) {
         PipelineOutcome::Blocked
     } else if details["status"] == "completed"
         && match details["mode"].as_str() {
-            Some("write") => true,
+            Some("write" | "baseline") => true,
             Some("read_only") => details["specialistVerdict"] == "APPROVE",
-            Some("verify") => details["specialistVerdict"] == "PASS",
+            Some("verify") => {
+                details["specialistVerdict"] == "PASS"
+                    || details["verification"]["classification"] == "existing"
+            }
             _ => false,
         }
     {
@@ -903,6 +1195,7 @@ fn summarize_result(result: Result<Value, String>) -> (PipelineOutcome, Value) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectPipeline {
+    policy: PipelinePolicy,
     limits: PipelineProjectLimits,
     test_command: Option<PipelineTestCommand>,
     packaging: Option<PipelinePackagingConfig>,
@@ -921,7 +1214,18 @@ pub(crate) async fn get_agent_pipeline(
 ) -> Result<ProjectPipeline, String> {
     verify_project(&app, &project_path, &repo_key)?;
     let store = &app_state.store;
-    Ok(ProjectPipeline {
+    let (plans, mut runs, events) = store
+        .pipeline_snapshot(&repo_key, after)
+        .await
+        .map_err(safe_store_error)?;
+    for run in &mut runs {
+        run.result_json = run.result_json.as_deref().and_then(projection::for_board);
+    }
+    let policy = store
+        .pipeline_policy(&repo_key)
+        .await
+        .map_err(safe_store_error)?;
+    let snapshot = ProjectPipeline {
         packaging: store
             .pipeline_packaging(&repo_key)
             .await
@@ -934,19 +1238,21 @@ pub(crate) async fn get_agent_pipeline(
             .pipeline_project_limits(&repo_key)
             .await
             .map_err(safe_store_error)?,
-        plans: store
-            .list_pipeline_plans(&repo_key)
-            .await
-            .map_err(safe_store_error)?,
-        runs: store
-            .list_pipeline_runs(&repo_key)
-            .await
-            .map_err(safe_store_error)?,
-        events: store
-            .list_pipeline_events(&repo_key, after)
-            .await
-            .map_err(safe_store_error)?,
-    })
+        plans,
+        runs,
+        events,
+        policy,
+    };
+    if store
+        .pipeline_policy(&repo_key)
+        .await
+        .map_err(safe_store_error)?
+        .revision
+        != snapshot.policy.revision
+    {
+        return Err("policy_changed::Refresh project settings.".into());
+    }
+    Ok(snapshot)
 }
 
 #[derive(Deserialize)]
@@ -956,6 +1262,13 @@ pub(crate) async fn get_agent_pipeline(
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum PipelineAction {
+    SetPolicy {
+        policy: PipelinePolicy,
+    },
+    CancelTask {
+        plan_id: String,
+        plan_version: i64,
+    },
     ConfirmMerge {
         proof: snapshot_store::pipeline_store::PipelineMerge,
     },
@@ -977,12 +1290,15 @@ pub(crate) enum PipelineAction {
         retry: bool,
     },
     Configure {
+        revision: i64,
         limits: PipelineProjectLimits,
     },
     SetTestCommand {
+        revision: i64,
         command: Option<PipelineTestCommand>,
     },
     SetPackaging {
+        revision: i64,
         config: Option<PipelinePackagingConfig>,
     },
 }
@@ -998,6 +1314,18 @@ pub(crate) async fn update_agent_pipeline(
     verify_project(&app, &project_path, &repo_key)?;
     let store = &app_state.store;
     let changed = match action {
+        PipelineAction::SetPolicy { policy } => store
+            .set_pipeline_policy(&repo_key, &policy)
+            .await
+            .map(|()| true),
+        PipelineAction::CancelTask {
+            plan_id,
+            plan_version,
+        } => {
+            store
+                .cancel_pipeline_task(&repo_key, &plan_id, plan_version)
+                .await
+        }
         PipelineAction::ConfirmMerge { proof } => {
             let current = delivery::get_agent_pipeline_handoff(
                 app.clone(),
@@ -1037,16 +1365,16 @@ pub(crate) async fn update_agent_pipeline(
         } => {
             return recover_run(&app, &project_path, &repo_key, &run_id, &fingerprint, retry).await;
         }
-        PipelineAction::Configure { limits } => store
-            .set_pipeline_project_limits(&repo_key, limits)
+        PipelineAction::Configure { limits, revision } => store
+            .set_pipeline_project_limits_at(&repo_key, limits, Some(revision))
             .await
             .map(|()| true),
-        PipelineAction::SetTestCommand { command } => store
-            .set_pipeline_test_command(&repo_key, command.as_ref())
+        PipelineAction::SetTestCommand { command, revision } => store
+            .set_pipeline_test_command_at(&repo_key, command.as_ref(), Some(revision))
             .await
             .map(|()| true),
-        PipelineAction::SetPackaging { config } => store
-            .set_pipeline_packaging(&repo_key, config.as_ref())
+        PipelineAction::SetPackaging { config, revision } => store
+            .set_pipeline_packaging_at(&repo_key, config.as_ref(), Some(revision))
             .await
             .map(|()| true),
     }
@@ -1118,7 +1446,7 @@ pub(crate) struct RecoveryPreview {
     requires_reapproval: bool,
 }
 
-async fn verify_interrupted_run(
+async fn verify_recoverable_run(
     app: &AppHandle,
     project_path: &str,
     repo_key: &str,
@@ -1129,11 +1457,15 @@ async fn verify_interrupted_run(
         .get_pipeline_run(repo_key, run_id)
         .await
         .map_err(safe_store_error)?
-        .filter(|run| run.state == PipelineRunState::Interrupted && run.recovered_at_ms.is_none())
+        .filter(|run| {
+            run.recovered_at_ms.is_none()
+                && (run.state == PipelineRunState::Interrupted
+                    || (run.state == PipelineRunState::Cancelled && run.cancel_requested))
+        })
         .ok_or("The run is no longer awaiting recovery.")?;
     match run.process_id {
         Some(pid) if process_has_exited(pid).await => {}
-        None if run.started_at_ms.is_none() => {}
+        None if run.started_at_ms.is_none() || run.state == PipelineRunState::Cancelled => {}
         _ => return Err("The previous CLI process could not be confirmed stopped.".into()),
     }
     let submission = store
@@ -1176,6 +1508,7 @@ async fn verify_interrupted_run(
         || plan.as_ref().is_none_or(|plan| {
             i64::try_from(plan.version).ok() != Some(run.plan_version)
                 || !plan.approved
+                || plan.approved_version != Some(plan.version)
                 || plan_workspace_changed(plan, &current)
         });
     Ok((
@@ -1196,7 +1529,7 @@ pub(crate) async fn inspect_agent_pipeline_recovery(
 ) -> Result<RecoveryPreview, String> {
     verify_project(&app, &project_path, &repo_key)?;
     Ok(
-        verify_interrupted_run(&app, &project_path, &repo_key, &run_id)
+        verify_recoverable_run(&app, &project_path, &repo_key, &run_id)
             .await?
             .1,
     )
@@ -1218,7 +1551,7 @@ async fn recover_run(
     let _gate = crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
         .lock()
         .await;
-    let (run, preview) = verify_interrupted_run(app, project_path, repo_key, run_id).await?;
+    let (run, preview) = verify_recoverable_run(app, project_path, repo_key, run_id).await?;
     if preview.workspace.fingerprint != fingerprint || (retry && preview.requires_reapproval) {
         return Err(
             "The worktree or plan changed. Inspect the current state before continuing.".into(),
@@ -1226,7 +1559,18 @@ async fn recover_run(
     }
     let state = &orchestrator.inner;
     let store = &app.state::<AppState>().store;
-    let _ = ensure_plan_loaded_from_store(state, &run.plan_id).await;
+    if retry {
+        // A corrective attempt may have reopened a completed step in SQLite
+        // while this process still has the pre-correction plan cached.
+        let submission = store
+            .get_pipeline_plan(&run.plan_id, run.plan_version)
+            .await
+            .map_err(safe_store_error)?
+            .ok_or("The submitted plan is unavailable.")?;
+        load_queued_plan(state, store, &submission).await?;
+    } else {
+        let _ = ensure_plan_loaded_from_store(state, &run.plan_id).await;
+    }
     let mut current = state.plans.write().await;
     if !store
         .recover_pipeline_run(repo_key, run_id, retry)
@@ -1240,9 +1584,9 @@ async fn recover_run(
         .filter(|plan| i64::try_from(plan.version).ok() == Some(run.plan_version))
         .map(|plan| {
             if let Some(step) = plan.steps.iter_mut().find(|step| step.id == run.step_id)
-                && step.state == "running"
+                && matches!(step.state.as_str(), "running" | "cancelled")
             {
-                step.state = "blocked".to_string();
+                step.state = if retry { "pending" } else { "blocked" }.to_string();
             }
             if !retry {
                 plan.status = "needs_changes".to_string();
@@ -1436,6 +1780,7 @@ mod tests {
     #[test]
     fn interrupted_write_recovery_requires_the_original_launch_fingerprint() {
         let mut current = WorkspaceFingerprint {
+            issue: None,
             head_commit: Some("reviewed-head".into()),
             fingerprint: "original".into(),
             dirty_files: Vec::new(),

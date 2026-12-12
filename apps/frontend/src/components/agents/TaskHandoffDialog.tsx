@@ -75,6 +75,7 @@ export function TaskHandoffDialog({ engines, labels, checkout, requiresReadOnly,
         </label>
         <label className="agents-task-check"><input type="checkbox" disabled={busy} checked={includeHistory} onChange={event => setIncludeHistory(event.target.checked)} />{t("taskEvidence.handoffHistory")}</label>
         <label className="agents-task-check"><input type="checkbox" disabled={busy || readonlyRequired} checked={readonlyRequired || readOnly} onChange={event => setReadOnly(event.target.checked)} />{t("taskEvidence.handoffReadOnly")}</label>
+        {(readonlyRequired || readOnly) && <p className="agents-task-meta">{t("agentPipeline.readNotice")}</p>}
         {engine === "antigravity" && <p className="agents-task-meta">{t("taskEvidence.handoffEngineLimit")}</p>}
       </>}
       {error && <p role="alert" className="agents-task-error">{error}</p>}

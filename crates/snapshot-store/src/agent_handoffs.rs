@@ -543,6 +543,20 @@ mod tests {
             confirmed_at: 0,
         };
         store.insert_project_memory(&entry).await.unwrap();
+        let replacement = ProjectMemoryEntry {
+            id: "replacement".into(),
+            supersedes_id: Some(entry.id.clone()),
+            source_session_id: "missing".into(),
+            ..entry
+        };
+        assert!(matches!(
+            store.insert_project_memory(&replacement).await,
+            Err(SnapshotStoreError::KnowledgeConflict(_))
+        ));
+        assert_eq!(
+            store.list_project_memory("repo", true).await.unwrap()[0].id,
+            "memory"
+        );
         let record = pack("handoff", r#"["memory"]"#);
         store.insert_agent_handoff(&record).await.unwrap();
         assert!(

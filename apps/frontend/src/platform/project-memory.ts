@@ -31,6 +31,15 @@ export function revokeProjectMemory(projectRoot: string, memoryId: string) {
   return invoke<void>("revoke_agent_project_memory", { projectRoot, memoryId });
 }
 
+// Same lexical component rules as commands/project_memory.rs.
+function safeRelativePath(path: string) {
+  return path.split("/").every(part => part && part !== "." && part !== ".."
+    && !part.includes("\\") && !part.includes(":") && !part.includes("\0"));
+}
+
 export function memoryApplies(entry: ProjectMemoryEntry, paths: readonly string[]): boolean {
-  return entry.status === "active" && entry.sourceAvailable && (!entry.scopePath || paths.some(path => path === entry.scopePath || path.startsWith(`${entry.scopePath}/`)));
+  if (entry.status !== "active" || !entry.sourceAvailable) return false;
+  const scope = entry.scopePath;
+  return !scope || (safeRelativePath(scope) && paths.some(path =>
+    safeRelativePath(path) && (path === scope || path.startsWith(scope + "/"))));
 }

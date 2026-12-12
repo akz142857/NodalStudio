@@ -1,5 +1,7 @@
 # Agents 项目级任务调度与交付流水线方案
 
+后续设计见 [L4 自主执行、项目设置与验收升级方案](AGENT_L4_PROJECT_SETTINGS_AND_VERIFICATION_PLAN.md)，其中区分了本轮已交付的设置变更和待实施的失败归因、专项验收及自动返工策略。
+
 2026-12-11 · 待开发 · Community 桌面版首发 · 源码基线 `bff1dd3`
 
 ## 1. 目标与首版体验

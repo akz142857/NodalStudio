@@ -54,7 +54,7 @@ pub(crate) struct NativeAgentModelCatalog {
     pub tool: AgentNativeToolKind,
     pub models: Vec<NativeAgentModelDescriptor>,
     pub supports_refresh: bool,
-    pub source: String, // "curated" | "local_config" | "cli_probe"
+    pub source: String, // "curated" | "local_config" | "local_cache" | "cli_probe"
     pub refreshed_at: String,
 }
 
@@ -221,7 +221,9 @@ pub(crate) fn resolve_native_tool_binary(tool: AgentNativeToolKind) -> Option<Pa
 fn tool_supports_dynamic_models(tool: AgentNativeToolKind) -> bool {
     matches!(
         tool,
-        AgentNativeToolKind::Antigravity | AgentNativeToolKind::Opencode
+        AgentNativeToolKind::Codex
+            | AgentNativeToolKind::Antigravity
+            | AgentNativeToolKind::Opencode
     )
 }
 
@@ -490,9 +492,69 @@ fn is_safe_discovered_model_id(raw: &str) -> bool {
 }
 
 #[cfg(not(feature = "mac-app-store"))]
+fn codex_model_directory() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|p| p.join(".codex")))
+}
+
+// Cache membership is a discovery hint, never proof of account entitlement.
+#[cfg(not(feature = "mac-app-store"))]
+fn cached_codex_models(path: &Path) -> Option<Vec<NativeAgentModelDescriptor>> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).ok()? > MAX_BYTES {
+        return None;
+    }
+    let data: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for model in data["models"].as_array()?.iter().take(256) {
+        let Some(id) = model["slug"].as_str() else {
+            continue;
+        };
+        if model["visibility"] != "list"
+            || !is_safe_discovered_model_id(id)
+            || id.trim() != id
+            || !seen.insert(id.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let efforts: Vec<_> = model["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["effort"].as_str())
+            .filter(|effort| {
+                matches!(
+                    *effort,
+                    "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            })
+            .collect();
+        let fast = model["additional_speed_tiers"]
+            .as_array()
+            .is_some_and(|tiers| tiers.iter().any(|tier| tier == "fast"));
+        let tier = if models.len() < 5 { "primary" } else { "more" };
+        models.push(make_model_descriptor(id, id, tier, &efforts, fast));
+    }
+    (!models.is_empty()).then_some(models)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
 fn read_codex_configured_model() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let path = PathBuf::from(home).join(".codex/config.toml");
+    let path = codex_model_directory()?.join("config.toml");
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -607,10 +669,18 @@ async fn build_fresh_model_catalog(tool: AgentNativeToolKind) -> NativeAgentMode
 
     match tool {
         AgentNativeToolKind::Codex => {
-            if let Some(configured) = tokio::task::spawn_blocking(read_codex_configured_model)
-                .await
-                .ok()
-                .flatten()
+            if let Ok(Some(local)) = tokio::task::spawn_blocking(|| {
+                cached_codex_models(&codex_model_directory()?.join("models_cache.json"))
+            })
+            .await
+            {
+                source = "local_cache";
+                models = local;
+            } else if let Some(configured) =
+                tokio::task::spawn_blocking(read_codex_configured_model)
+                    .await
+                    .ok()
+                    .flatten()
             {
                 source = "local_config";
                 if !models
@@ -797,6 +867,31 @@ mod tests {
         assert_eq!(list[1].id, AgentNativeToolKind::ClaudeCode);
         assert_eq!(list[2].id, AgentNativeToolKind::Antigravity);
         assert_eq!(list[3].id, AgentNativeToolKind::Opencode);
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn codex_cache_uses_visible_models_and_discovered_capabilities_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("models_cache.json");
+        assert!(cached_codex_models(&file).is_none());
+        std::fs::write(
+            &file,
+            r#"{"models":[
+            {"slug":"hidden","visibility":"hide"},
+            {"slug":"-flag","visibility":"list"},
+            {"slug":"valid","visibility":"list","additional_speed_tiers":["fast"],
+              "supported_reasoning_levels":[{"effort":"high"},{"effort":"invalid"}]},
+            {"slug":"VALID","visibility":"list"}
+        ]}"#,
+        )
+        .unwrap();
+        let models = cached_codex_models(&file).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].effort_levels, ["high"]);
+        assert!(models[0].supports_fast);
+        std::fs::write(&file, "{").unwrap();
+        assert!(cached_codex_models(&file).is_none());
     }
 
     #[test]

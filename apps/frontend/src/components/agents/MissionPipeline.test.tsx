@@ -10,8 +10,9 @@ import {
 import { listAgentTasks } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { PipelineTokenUsage } from "./PipelineTokenUsage";
-import { orderedPipelineRuns } from "./pipeline-progress";
-import { MissionPipeline } from "./MissionPipeline";
+import { matchesPipelineSubmission, orderedPipelineRuns } from "./pipeline-progress";
+import { useProjectPipeline } from "./use-project-pipeline";
+import { MissionPipeline as MissionPipelineView } from "./MissionPipeline";
 import { ProjectPipelineBoard } from "./ProjectPipelineBoard";
 
 
@@ -50,9 +51,15 @@ function submission(step: PipelineRun): ProjectPipeline {
   };
 }
 
-function TestBoard(props: Omit<ComponentProps<typeof ProjectPipelineBoard>, "view" | "onViewChange">) {
+function MissionPipeline(props: Omit<ComponentProps<typeof MissionPipelineView>, "pipeline">) {
+  const pipeline = useProjectPipeline(props.projectPath, props.repoKey);
+  return <MissionPipelineView pipeline={pipeline} {...props} />;
+}
+
+function TestBoard(props: Omit<ComponentProps<typeof ProjectPipelineBoard>, "view" | "onViewChange" | "pipeline">) {
+  const pipeline = useProjectPipeline(props.projectPath, props.repoKey);
   const [view, setView] = useState({ workers: false, engine: "", status: "" });
-  return <ProjectPipelineBoard {...props} view={view} onViewChange={setView} />;
+  return <ProjectPipelineBoard pipeline={pipeline} {...props} view={view} onViewChange={setView} />;
 }
 
 function renderPipeline(onStart?: () => Promise<void>) {
@@ -216,6 +223,42 @@ it("moves a task through implementation, local tests and delivery based on actua
   }
 });
 
+it("does not drain another page for a full window of recent events", async () => {
+  const snapshot = submission(run);
+  const events = Array.from({ length: 200 }, (_, index) => ({ ...snapshot.events[0], sequence: 1001 + index }));
+  vi.mocked(getAgentPipeline).mockResolvedValueOnce({ ...snapshot, events }).mockResolvedValue({ ...snapshot, events: [] });
+  const client = new QueryClient();
+  render(<QueryClientProvider client={client}>
+    <MissionPipeline projectPath="/workspace" repoKey="repo" taskId="task" />
+  </QueryClientProvider>);
+  await waitFor(() => expect(client.getQueryData<ProjectPipeline>(["agent-pipeline", "/workspace", "repo"])?.events).toEqual(events));
+  expect(getAgentPipeline).toHaveBeenCalledOnce();
+});
+
+it("refills the latest window when retention removed a cached plan", async () => {
+  const client = new QueryClient();
+  const key = ["agent-pipeline", "/workspace", "repo"];
+  const snapshot = submission(run);
+  client.setQueryData(key, { ...snapshot, events: [{ ...snapshot.events[0], planId: "removed", sequence: 99 }] });
+  vi.mocked(getAgentPipeline).mockImplementation((_, __, after) => Promise.resolve(after === 0 ? snapshot : { ...snapshot, events: [] }));
+  render(<QueryClientProvider client={client}>
+    <MissionPipeline projectPath="/workspace" repoKey="repo" taskId="task" />
+  </QueryClientProvider>);
+  await waitFor(() => expect(client.getQueryData<ProjectPipeline>(key)?.events).toEqual(snapshot.events));
+  expect(getAgentPipeline).toHaveBeenCalledWith("/workspace", "repo", 99);
+  expect(getAgentPipeline).toHaveBeenCalledWith("/workspace", "repo", 0);
+});
+
+it("offers an immediate reload after checkout verification fails", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
+  vi.mocked(getAgentPipelineHandoff).mockRejectedValue(new Error("unavailable"));
+  renderPipeline();
+  const alert = await screen.findByRole("alert");
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue(null);
+  fireEvent.click(within(alert).getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+});
+
 it("keeps step approval bound to its decision and refreshes with the event cursor", async () => {
   vi.mocked(getAgentPipeline).mockResolvedValue(submission(run));
   vi.mocked(updateAgentPipeline).mockImplementation(() => {
@@ -229,6 +272,84 @@ it("keeps step approval bound to its decision and refreshes with the event curso
     kind: "decide", decisionId: "decision", approved: true,
   });
   expect(getAgentPipeline).toHaveBeenLastCalledWith("/workspace", "repo", 42);
+});
+
+it("keeps the current step by default and cancels only the confirmed attempt", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "running" }));
+  vi.mocked(updateAgentPipeline).mockResolvedValue(true);
+  renderPipeline();
+  fireEvent.click(await screen.findByRole("button", { name: /Implement task.*Running/ }));
+  const cancel = screen.getByRole("button", { name: "Cancel step" });
+  expect(cancel).toHaveAttribute("data-variant", "danger");
+  fireEvent.click(cancel);
+  const dialog = screen.getByRole("dialog", { name: "Cancel this step?" });
+  expect(within(dialog).getByText("Implement task")).toBeVisible();
+  expect(within(dialog).getByRole("button", { name: "Keep step" })).toHaveFocus();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(updateAgentPipeline).not.toHaveBeenCalled();
+  fireEvent.click(cancel);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel step" }));
+  await waitFor(() => expect(updateAgentPipeline).toHaveBeenCalledExactlyOnceWith("/workspace", "repo", {
+    kind: "cancel", runId: "run",
+  }));
+});
+
+it("pauses and resumes the queue without cancelling the current step", async () => {
+  const data = submission({ ...run, state: "running" });
+  vi.mocked(getAgentPipeline).mockImplementation(() => Promise.resolve(data));
+  vi.mocked(updateAgentPipeline).mockImplementation((_path, _repo, action) => {
+    if (action.kind === "pause") data.plans = [{ ...data.plans[0], paused: action.paused }];
+    return Promise.resolve(true);
+  });
+  renderPipeline();
+  fireEvent.click(await screen.findByRole("button", { name: "Pause queue" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Resume queue" }));
+  await waitFor(() => expect(updateAgentPipeline).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(updateAgentPipeline).mock.calls.map(call => call[2])).toEqual([true, false].map(paused => ({
+    kind: "pause", planId: "plan", planVersion: 1, paused,
+  })));
+});
+
+it("checks the checkout before restarting, never restarts cancelled work automatically", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({
+    ...run, state: "cancelled", cancelRequested: true,
+    resultJson: JSON.stringify({ error: "cancelled::The pipeline step was cancelled." }),
+  }));
+  const workspace = { headCommit: "head", fingerprint: "selected", dirtyFiles: ["cart.py"] };
+  vi.mocked(inspectAgentPipelineRecovery).mockResolvedValueOnce({ workspace, requiresReapproval: true })
+    .mockResolvedValueOnce({ workspace, requiresReapproval: false });
+  vi.mocked(updateAgentPipeline).mockResolvedValue(true);
+  render(<QueryClientProvider client={new QueryClient()}>
+    <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" planning />
+  </QueryClientProvider>);
+  const restart = await screen.findByRole("button", { name: "Restart step" });
+  expect(screen.getByText("Execution cancelled")).toBeVisible();
+  expect(screen.queryByText(/The pipeline step was cancelled/)).toBeNull();
+  expect(inspectAgentPipelineRecovery).not.toHaveBeenCalled();
+  fireEvent.click(restart);
+  await screen.findByText(/The checkout or approval changed/);
+  expect(updateAgentPipeline).not.toHaveBeenCalled();
+  fireEvent.click(restart);
+  await waitFor(() => expect(updateAgentPipeline).toHaveBeenCalledExactlyOnceWith("/workspace", "repo", {
+    kind: "recover", runId: "run", fingerprint: "selected", retry: true,
+  }));
+});
+
+it("does not offer restart for a declined step", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "cancelled" }));
+  renderPipeline();
+  fireEvent.click(await screen.findByRole("button", { name: /Implement task.*Cancelled/ }));
+  expect(screen.queryByRole("button", { name: "Restart step" })).toBeNull();
+});
+
+it("identifies an automatic corrective attempt without hiding history", async () => {
+  const data = submission({ ...run, state: "completed" });
+  data.runs.push({ ...run, id: "fix", attempt: 2, state: "running" });
+  data.events.push({ ...data.events[0], sequence: 43, runId: "fix", kind: "rework" });
+  vi.mocked(getAgentPipeline).mockResolvedValue(data);
+  renderPipeline();
+  expect(await screen.findByText("Automatic rework · round 1")).toBeVisible();
+  expect(screen.getByText(/Earlier attempts/)).toBeVisible();
 });
 
 it("requires the reviewed fingerprint before an interrupted step is released", async () => {
@@ -279,6 +400,7 @@ it("shows the persisted report and flags a changed checkout", async () => {
 });
 
 it.each([
+  ["model_unavailable", "Model unavailable"],
   ["rate_limit", "Engine rate limit reached"],
   ["connection", "Temporary engine connection failure"],
 ])("shows a blocked run with its %s diagnostic", async (providerFailure, message) => {
@@ -298,13 +420,19 @@ it.each([
   expect(screen.queryByText("Needs rework")).not.toBeInTheDocument();
 });
 
-it("rechecks delivery readiness before showing the existing draft PR preview", async () => {
+const completedStep = {
+  runId: run.id, stepId: run.stepId, state: "completed" as const, title: "Build",
+  artifactId: null, exitCode: null, verdict: null, detail: null,
+};
+
+it.each([{ phase: "stale" as const }, { branch: "renamed" }, { steps: [{ ...completedStep, runId: "retry" }] }])(
+  "rechecks delivery readiness before showing the draft PR preview %j", async change => {
   vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
   const ready = {
     planId: "plan", planVersion: 1, phase: "ready_for_pr" as const, branch: "nodal/task",
     headSha: "0123456789abcdef0123456789abcdef01234567",
     checkout: { headCommit: "0123456", fingerprint: "tested-diff", dirtyFiles: [] },
-    criteria: [], localTestRequired: true, steps: [],
+    criteria: [], localTestRequired: true, steps: [completedStep],
   };
   vi.mocked(getAgentPipelineHandoff).mockResolvedValue(ready);
   const openDraft = vi.fn();
@@ -317,10 +445,26 @@ it("rechecks delivery readiness before showing the existing draft PR preview", a
     headSha: ready.headSha,
   })));
   openDraft.mockClear();
-  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({ ...ready, phase: "stale" });
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({ ...ready, ...change });
   fireEvent.click(button);
   expect(await screen.findByRole("alert")).toHaveTextContent(/verified plan, branch or commit changed/);
   expect(openDraft).not.toHaveBeenCalled();
+});
+
+it("never reuses cached handoff evidence when a rework refresh fails", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
+    planId: "plan", planVersion: 1, phase: "stale", branch: null, headSha: null,
+    checkout: { headCommit: null, fingerprint: "old", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [completedStep],
+  });
+  const start = vi.fn();
+  renderPipeline(start);
+  const button = await screen.findByRole("button", { name: "Revise plan" });
+  vi.mocked(getAgentPipelineHandoff).mockRejectedValue(new Error("Checkout lost"));
+  fireEvent.click(button);
+  await screen.findByRole("button", { name: "Reload" });
+  expect(start).not.toHaveBeenCalled();
 });
 
 it("filters project workers without changing the live project counts", async () => {
@@ -407,7 +551,7 @@ it("distinguishes actual zero from missing, invalid and in-flight token reports"
 it("shows the latest project events first and expands earlier history without changing views", async () => {
   const snapshot = submission(run);
   vi.mocked(getAgentPipeline).mockResolvedValue({ ...snapshot, events: Array.from({ length: 6 }, (_, sequence) =>
-    ({ ...snapshot.events[0], sequence, atMs: sequence * 1000 })) });
+    ({ ...snapshot.events[0], sequence, atMs: sequence * 1000, kind: ["paused", "unpaused", "late_result"][sequence] ?? "submitted" })) });
   render(<QueryClientProvider client={new QueryClient()}>
     <TestBoard projectPath="/workspace" repoKey="repo" tasks={[]} onOpenTask={vi.fn()} />
   </QueryClientProvider>);
@@ -419,6 +563,9 @@ it("shows the latest project events first and expands earlier history without ch
   fireEvent.click(toggle);
   expect(toggle).toHaveAttribute("aria-expanded", "true");
   expect(within(log).getAllByRole("listitem")).toHaveLength(6);
+  for (const label of ["Queue paused", "Queue resumed", "Late result ignored"]) {
+    expect(within(log).getByText(label)).toBeVisible();
+  }
   fireEvent.click(toggle);
   expect(within(log).getAllByRole("listitem")).toHaveLength(4);
 });
@@ -437,6 +584,7 @@ it("routes worker and activity actions to the selected task and checkout", async
   </QueryClientProvider>);
   fireEvent.click(screen.getByRole("radio", { name: "Workers and activity" }));
   const workers = within(await screen.findByRole("region", { name: "Workers" }));
+  expect(workers.getByText("Implement task", { selector: "strong" })).toBeVisible();
   fireEvent.click(workers.getByRole("button", { name: /Export/ }));
   expect(open).toHaveBeenCalledWith(task);
   fireEvent.click(workers.getByRole("button", { name: "Changes" }));
@@ -445,9 +593,9 @@ it("routes worker and activity actions to the selected task and checkout", async
   expect(open).toHaveBeenCalledTimes(2);
 });
 
-it("opens the worker saved under the selected pipeline run", async () => {
+it.each([{ hasConversation: true }, { providerSessionId: "provider-run" }])("opens the worker for a projected or legacy result %j", async result => {
   vi.mocked(getAgentPipeline).mockResolvedValue(submission({
-    ...run, state: "completed", resultJson: JSON.stringify({ providerSessionId: "provider-run" }),
+    ...run, state: "completed", resultJson: JSON.stringify(result),
   }));
   const session = {
     localSessionId: "worker", repositoryId: "repo", providerSessionId: "provider-run", title: "Implementation",
@@ -471,7 +619,7 @@ it("keeps verification separate from delivery and links to a dirty task checkout
   const review: PipelineRun = { ...writer, stepId: "review", id: "review", engine: "codex", writes: false, startedAtMs: 3 };
   vi.mocked(getAgentPipeline).mockResolvedValue({ ...submission(writer), runs: [review, test, writer] });
   const steps = [writer, review, test].map(item => ({
-    stepId: item.stepId, title: item === writer ? "Sum prices" : item === review ? "Read-only review" : "Run configured project tests",
+    runId: item.id, stepId: item.stepId, title: item === writer ? "Sum prices" : item === review ? "Read-only review" : "Run configured project tests",
     state: item.state, exitCode: item === test ? 0 : null, verdict: item === review ? "APPROVE" : null, artifactId: null, detail: null,
   }));
   vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
@@ -499,7 +647,7 @@ it("keeps verification separate from delivery and links to a dirty task checkout
   expect(screen.getByText(/APPROVE/)).toBeVisible();
 });
 
-it("keeps a failed step open, hides prior attempt actions and scopes project settings to a dialog", async () => {
+it("keeps a failed step open, hides prior attempt actions and excludes project editing from task actions", async () => {
   vi.mocked(getAgentPipeline).mockResolvedValue({ ...submission(run), runs: [
     run, { ...run, id: "latest", attempt: 2, state: "failed", resultJson: JSON.stringify({ error: "Expected 330" }) },
   ] });
@@ -507,11 +655,7 @@ it("keeps a failed step open, hides prior attempt actions and scopes project set
   expect(await screen.findByText("Expected 330")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Approve step" })).not.toBeInTheDocument();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Project settings" }));
-  const dialog = screen.getByRole("dialog", { name: "Project settings" });
-  expect(within(dialog).getByText("Project test command")).toBeVisible();
-  fireEvent.keyDown(dialog, { key: "Escape" });
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Project settings" })).not.toBeInTheDocument();
 });
 
 it("places the appended project tests before the dependent review, even while queued", () => {
@@ -565,4 +709,88 @@ it("opens the selected parallel worker's output by run id", async () => {
   fireEvent.click(await screen.findByRole("button", { name: /Implement task.*Codex/ }));
   fireEvent.click(within(screen.getByRole("tabpanel")).getByRole("button", { name: "View live output" }));
   expect(open).toHaveBeenCalledExactlyOnceWith("other");
+});
+
+it("sums decimal u64 reports exactly and excludes malformed or overflowing counts", () => {
+  const values = ["18446744073709551615", "2", "18446744073709551616", "01", Number.MAX_SAFE_INTEGER + 1];
+  render(<PipelineTokenUsage runs={values.map((totalTokens, index) => ({
+    ...run, state: "completed", id: String(index), startedAtMs: 1, resultJson: JSON.stringify({ usage: { totalTokens } }),
+  }))} />);
+  expect(screen.getAllByText("18,446,744,073,709,551,617")).toHaveLength(2);
+  expect(screen.getByText("2 of 5 runs reported")).toBeVisible();
+  expect(screen.getByText("Invalid counts excluded: 3")).toBeVisible();
+});
+
+it("blocks approval until a workspace over the scan budget is readable again", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission(run));
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({
+    planId: "plan", planVersion: 1, phase: "waiting", branch: null, headSha: null,
+    checkout: { headCommit: null, fingerprint: "unavailable", dirtyFiles: [], issue: "byte_limit" },
+    criteria: [], localTestRequired: false, steps: [],
+  });
+  renderPipeline();
+  const warning = await screen.findByRole("alert");
+  expect(warning).toHaveTextContent("32 MiB");
+  expect(screen.getByRole("button", { name: "Approve step" })).toBeDisabled();
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue(null);
+  fireEvent.click(within(warning).getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Approve step" })).toBeEnabled());
+  expect(updateAgentPipeline).not.toHaveBeenCalled();
+});
+
+it("distinguishes a requested session from referenced summaries", async () => {
+  const source = { stepId: "spec", engine: "codex", planVersion: 1, attempt: 2, runId: "old" };
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({
+    ...run, state: "failed", resultJson: JSON.stringify({ context: {
+      resumed: { ...source, engine: "claude_code", stepId: "write" }, sources: [source],
+    } }),
+  }));
+  renderPipeline();
+  fireEvent.click(await screen.findByText("Context sources"));
+  expect(screen.getByText("Session requested from write · Claude Code · v1 · attempt 2")).toBeVisible();
+  expect(screen.getByText("spec · Codex · v1 · attempt 2")).toBeVisible();
+});
+
+it("rejects unavailable verification even when every attempt matches", () => {
+  const completed: PipelineRun = { ...run, state: "completed" };
+  const current = submission(completed);
+  const valid = {
+    planId: "plan", planVersion: 1, phase: "verified" as const, branch: "branch", headSha: "head",
+    checkout: { headCommit: "head", fingerprint: "valid", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [completedStep],
+  };
+  expect(matchesPipelineSubmission(current.plans[0], current.runs, valid)).toBe(true);
+  expect(matchesPipelineSubmission(current.plans[0], current.runs, {
+    ...valid, checkout: { ...valid.checkout, fingerprint: "unavailable" },
+  })).toBe(false);
+  expect(matchesPipelineSubmission(current.plans[0], current.runs, {
+    ...valid, checkout: { ...valid.checkout, issue: "git" },
+  })).toBe(false);
+});
+
+it("confirms a whole task stop separately and scopes it to the displayed version", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "running" }));
+  vi.mocked(updateAgentPipeline).mockResolvedValue(true);
+  renderPipeline();
+  const stop = await screen.findByRole("button", { name: "Cancel entire task" });
+  fireEvent.click(stop);
+  const dialog = screen.getByRole("dialog", { name: "Cancel entire task" });
+  expect(within(dialog).getByRole("button", { name: "Back to task" })).toHaveFocus();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(updateAgentPipeline).not.toHaveBeenCalled();
+  fireEvent.click(stop);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel entire task" }));
+  await waitFor(() => expect(updateAgentPipeline).toHaveBeenCalledExactlyOnceWith("/workspace", "repo", {
+    kind: "cancel_task", planId: "plan", planVersion: 1,
+  }));
+});
+
+it("orders the baseline before writes and never presents an existing failure as success", async () => {
+  const sample: PipelineRun = { ...run, id: "base", stepId: "project-baseline", state: "completed", engine: "local_test" };
+  expect(orderedPipelineRuns([run, sample], [{ id: run.stepId, dependsOn: [] }])[0]).toBe(sample);
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...sample, stepId: "project-tests",
+    resultJson: JSON.stringify({ verification: { classification: "existing", failed: 1, count: 2 } }) }));
+  renderPipeline();
+  expect((await screen.findAllByText("Pre-existing failure")).length).toBeGreaterThan(0);
+  expect(screen.queryByRole("button", { name: /pull request/i })).toBeNull();
 });

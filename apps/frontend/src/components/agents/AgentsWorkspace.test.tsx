@@ -187,6 +187,51 @@ describe("AgentsWorkspace Agent Roster", () => {
     driverMocks.cliTurnListeners.length = 0;
   });
 
+  it("remembers a project chosen in Agents and reopens it on a fresh Agents-only launch", async () => {
+    const key = "nodalstudio:code-review:last-project-id";
+    const saved = [
+      { id: "first", name: "First", path: "/tmp/first", pinned: true },
+      { id: "cart", name: "CartDemo", path: "/tmp/cart", pinned: false },
+    ];
+    const project = (id: string) => ({
+      id: "session-" + id, savedProjectId: id, name: saved.find(p => p.id === id)!.name,
+      key: id, git: "folder" as const, baseline: null,
+    });
+    const open = vi.fn((id: string) => Promise.resolve(project(id)));
+    const remove = vi.fn(() => Promise.resolve(null));
+    const codeReview: CodeReviewPlatform = {
+      current: () => Promise.resolve(project("first")),
+      choose: vi.fn(), directory: vi.fn(), file: vi.fn(),
+      changes: () => Promise.resolve({ files: [], limited: false }),
+      projects: {
+        list: () => Promise.resolve({ projects: saved, groups: [] }),
+        open, remove, pin: vi.fn(), relocate: vi.fn(), editGroups: vi.fn(),
+      },
+    };
+
+    const first = renderWorkspace({ codeReview });
+    await screen.findByRole("button", { name: "Switch project · First" });
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+    fireEvent.click(await screen.findByRole("button", { name: "CartDemo" }));
+    await screen.findByRole("button", { name: "Switch project · CartDemo" });
+    await waitFor(() => expect(localStorage.getItem(key)).toBe("cart"));
+    first.unmount();
+
+    open.mockClear();
+    renderWorkspace({ codeReview: { ...codeReview, current: () => Promise.resolve(null) } });
+    await screen.findByRole("button", { name: "Switch project · CartDemo" });
+    expect(open).toHaveBeenCalledExactlyOnceWith("cart");
+
+    fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+    const panel = within(await screen.findByRole("complementary", { name: "Projects" }));
+    fireEvent.contextMenu(await panel.findByRole("button", { name: "CartDemo" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove from List" }));
+    await waitFor(() => expect(localStorage.getItem(key)).toBeNull());
+    expect(remove).toHaveBeenCalledWith("cart");
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
   it("returns from an empty project list to the Agents sidebar with the back button", async () => {
     renderWorkspace({ codeReview: {
       current: () => Promise.resolve(null),
@@ -612,17 +657,17 @@ describe("AgentsWorkspace Agent Roster", () => {
     const task = within(screen.getByRole("tabpanel", { name: "Task" }));
     expect(task.queryByRole("button", { name: /Collaboration Mode|Task delegation/ })).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Chat" }));
-    const autonomyTrigger = await screen.findByRole("button", { name: "Plan · Delegate" });
+    const autonomyTrigger = await screen.findByRole("button", { name: "L4 · Delegate" });
     expect(autonomyTrigger.parentElement?.parentElement).toContainElement(screen.getByRole("button", { name: "Send" }));
     expect(screen.queryByText("Codex · Delegate as needed")).toBeNull();
-    expect(autonomyTrigger).toHaveAttribute("title", "Plan confirmation · Delegate as needed");
+    expect(autonomyTrigger).toHaveAttribute("title", "Goal-driven autonomy · Delegate as needed");
 
     fireEvent.click(autonomyTrigger);
     const settings = screen.getByRole("dialog", { name: "Execution settings" });
     const delegation = within(settings).getByText("Task delegation", { selector: "summary" });
     expect(delegation.closest("details")).not.toHaveAttribute("open");
     const slider = screen.getByRole("slider", { name: "Confirmation policy" });
-    expect(slider).toHaveAttribute("aria-valuenow", "2");
+    expect(slider).toHaveAttribute("aria-valuenow", "4");
     expect(slider).toHaveFocus();
     expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
     fireEvent.keyDown(slider, { key: "Home" });
@@ -630,11 +675,13 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(slider.style.getPropertyValue("--agents-autonomy-position")).toBe("0");
     expect(autonomyTrigger).toHaveAccessibleName("Step-by-step · Delegate");
     fireEvent.keyDown(slider, { key: "End" });
-    expect(slider).toHaveAttribute("aria-valuetext", "Automatic execution (L3)");
+    expect(slider).toHaveAttribute("aria-valuetext", "Goal-driven autonomy (L4)");
     expect(slider.style.getPropertyValue("--agents-autonomy-position")).toBe("1");
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(slider).toHaveAttribute("aria-valuetext", "Automatic execution (L3)");
     expect(autonomyTrigger).toHaveAccessibleName("Auto · Delegate");
     fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
-    expect(slider).toHaveAttribute("aria-valuenow", "2");
+    expect(slider).toHaveAttribute("aria-valuenow", "4");
     expect(slider).toHaveFocus();
     fireEvent.click(delegation);
     expect(screen.getByRole("radio", { name: "Delegate as needed" })).toBeChecked();
@@ -649,12 +696,12 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(reopenedDelegation).toHaveFocus();
     fireEvent.click(reopenedDelegation);
     fireEvent.click(screen.getByRole("radio", { name: "Force orchestration" }));
-    expect(autonomyTrigger).toHaveAccessibleName("Plan · Orchestrate");
+    expect(autonomyTrigger).toHaveAccessibleName("L4 · Orchestrate");
     const orchestratedSlider = screen.getByRole("slider", { name: "Confirmation policy" });
     fireEvent.keyDown(orchestratedSlider, { key: "Home" });
     expect(autonomyTrigger).toHaveAccessibleName("Step-by-step · Orchestrate");
     fireEvent.keyDown(orchestratedSlider, { key: "End" });
-    expect(autonomyTrigger).toHaveAccessibleName("Auto · Orchestrate");
+    expect(autonomyTrigger).toHaveAccessibleName("L4 · Orchestrate");
 
     fireEvent.click(screen.getByRole("button", { name: "Add Agent" }));
     await waitFor(() => {

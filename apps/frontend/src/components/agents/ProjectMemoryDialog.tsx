@@ -53,6 +53,7 @@ export function ProjectMemoryDialog({ projectRoot, sourceSessionId, paths, entri
       });
     }}>
       <h2 id={title}>{t("taskEvidence.memoryTitle")}</h2>
+      <p className="agents-task-meta">{t("agentPipeline.memoryNotice")}</p>
       <p className="agents-task-meta">{t("taskEvidence.memoryDescription")}</p>
       <label className="agents-task-field">{t("taskEvidence.memorySearch")}
         <input value={filter} data-modal-focus onChange={event => setFilter(event.target.value)} />

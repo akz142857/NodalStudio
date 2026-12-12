@@ -1,4 +1,4 @@
-import { isPipelineImplementation, type PipelineHandoff, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
+import { readPipelineResult, isPipelineImplementation, type PipelineHandoff, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
 
 export const pipelineStages = ["plan", "build", "check", "deliver"] as const;
 export type PipelineStage = typeof pipelineStages[number];
@@ -11,6 +11,24 @@ export function currentPipelineRuns(runs: readonly PipelineRun[]) {
     if (!previous || run.attempt > previous.attempt) attempts.set(key, run);
   }
   return [...attempts.values()];
+}
+
+export function checkoutIssue(value: PipelineHandoff) {
+  return value.checkout.issue ?? (value.checkout.fingerprint === "unavailable" ? "unreadable" : null);
+}
+
+export function matchesPipelineSubmission(
+  submission: PipelinePlan | undefined, current: readonly PipelineRun[], value: PipelineHandoff,
+) {
+  if (!submission || value.planId !== submission.planId || value.planVersion !== submission.planVersion) return false;
+  const verified = value.phase === "ready_for_pr" || value.phase === "verified";
+  if (verified && (checkoutIssue(value) || !current.length || value.steps.length !== current.length)) return false;
+  const attempts = new Map(current.map(run => [run.stepId, run]));
+  if (new Set(value.steps.map(step => step.stepId)).size !== value.steps.length) return false;
+  return value.steps.every(step => {
+    const run = attempts.get(step.stepId);
+    return run?.id === step.runId && run.state === step.state && (!verified || run.state === "completed");
+  });
 }
 
 export function pipelineProgress({
@@ -39,7 +57,7 @@ export function pipelineProgress({
   if (done) return { stage: "deliver", status: "finished", tone: "success" } as const;
   if (planApproval) return { stage: "plan", status: "planApproval", tone: "warning" } as const;
   if (humanQuestion) return { stage: "plan", status: "question", tone: "warning" } as const;
-  if (planning && (!submission || problem)) return { stage: "plan", status: "planning", tone: "active" } as const;
+  if (planning && (!submission || (problem && problem.state !== "cancelled"))) return { stage: "plan", status: "planning", tone: "active" } as const;
   if (planningBlocked) return { stage: "plan", status: "planningBlocked", tone: "danger" } as const;
   if (unavailable) return { stage: "plan", status: "unavailable", tone: "warning" } as const;
   if (!submission && linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
@@ -54,12 +72,15 @@ export function pipelineProgress({
     if (problem.state === "interrupted") return { stage, status: "recovered", tone: "warning" } as const;
     return { stage, status: "blocked", tone: "danger" } as const;
   }
+  if (active.some(run => run.stepId === "project-baseline")) return { stage: "check", status: "baseline", tone: "active" } as const;
   if (active.length) return { stage, status: stage === "build" ? "building" : "checking", tone: "active" } as const;
   if (submission.paused && runs.some(run => run.state === "queued")) {
     return { stage, status: "paused", tone: "warning" } as const;
   }
   if (work) return { stage, status: "queued", tone: "neutral" } as const;
   if (handoff?.phase === "stale") return { stage: "check", status: "stale", tone: "warning" } as const;
+  if (runs.some(run => readPipelineResult(run)?.verification?.classification === "existing")) return { stage: "check", status: "existing", tone: "warning" } as const;
+  if (handoff?.phase === "blocked") return { stage: "check", status: "blocked", tone: "warning" } as const;
   if (linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
   if (handoff?.phase === "ready_for_pr") return { stage: "deliver", status: "draft", tone: "success" } as const;
   if (handoff?.phase === "verified") return { stage: "deliver", status: "verified", tone: "success" } as const;
@@ -80,7 +101,7 @@ export function orderedPipelineRuns(
   const dependencies = new Map(plan.map(step => [step.id, step.dependsOn]));
   const started = runs.filter(run => run.startedAtMs != null)
     .sort((a, b) => a.startedAtMs! - b.startedAtMs!);
-  const order = new Set([...plan.map(step => step.id), ...started.map(run => run.stepId),
+  const order = new Set(["project-baseline", ...plan.map(step => step.id), ...started.map(run => run.stepId),
     ...evidence.map(step => step.stepId), ...pending.keys()]);
   const ordered: PipelineRun[] = [];
   while (pending.size) {

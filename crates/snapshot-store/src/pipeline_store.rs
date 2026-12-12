@@ -15,6 +15,7 @@ pub struct PipelinePlan {
     pub repo_key: String,
     pub task_id: String,
     pub worktree_path: String,
+    #[serde(skip)]
     pub worktree_identity: String,
     #[serde(skip)]
     pub execution_json: String,
@@ -76,6 +77,7 @@ pub struct PipelineRun {
     pub decision_id: Option<String>,
     pub cancel_requested: bool,
     pub started_at_ms: Option<i64>,
+    #[serde(skip)]
     pub start_json: Option<String>,
     #[serde(skip)]
     pub process_id: Option<i64>,
@@ -92,6 +94,7 @@ pub struct PipelineEvent {
     pub plan_version: i64,
     pub run_id: Option<String>,
     pub kind: String,
+    #[serde(skip)]
     pub detail: Option<String>,
     pub at_ms: i64,
 }
@@ -101,6 +104,30 @@ pub struct PipelineClaimLimits {
     pub project: u32,
     pub engine: u32,
     pub lease_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct PipelinePolicy {
+    pub revision: i64,
+    pub autonomy: Option<String>,
+    pub rollout: String,
+}
+
+async fn advance_policy(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo: &str,
+    expected: Option<i64>,
+) -> Result<(), SnapshotStoreError> {
+    let changed=sqlx::query("INSERT INTO local_pipeline_policy(repo_key,revision)
+        SELECT ?1,1 WHERE ?2 IS NULL OR ?2=0 OR EXISTS (SELECT 1 FROM local_pipeline_policy WHERE repo_key=?1)
+        ON CONFLICT(repo_key) DO UPDATE SET revision=revision+1 WHERE ?2 IS NULL OR revision=?2")
+        .bind(repo).bind(expected).execute(&mut **tx).await?;
+    if changed.rows_affected() != 1 {
+        return Err(SnapshotStoreError::OrchestratorConflict(
+            "Project settings changed. Reload before saving.".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -143,6 +170,14 @@ pub enum PipelineOutcome {
     Interrupted,
 }
 
+/// A scoped L4 correction. The queue commits this plan snapshot and all new
+/// attempts with the failed check, or keeps just the original failure.
+pub struct PipelineRework {
+    pub expected_plan: String,
+    pub updated_plan: String,
+    pub writer_step: String,
+}
+
 impl PipelineOutcome {
     fn state(self) -> &'static str {
         match self {
@@ -172,6 +207,8 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
         );
         CREATE INDEX IF NOT EXISTS idx_local_pipeline_plans_repo
             ON local_pipeline_plans (repo_key, submitted_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_local_pipeline_task
+            ON local_pipeline_plans (repo_key, task_id, submitted_at_ms DESC, plan_id, plan_version DESC);
         CREATE TABLE IF NOT EXISTS local_pipeline_runs (
             id TEXT PRIMARY KEY NOT NULL,
             plan_id TEXT NOT NULL,
@@ -214,6 +251,10 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
         );
         CREATE INDEX IF NOT EXISTS idx_local_pipeline_events_plan
             ON local_pipeline_events (plan_id, plan_version, sequence);
+        CREATE TABLE IF NOT EXISTS local_pipeline_policy (
+            repo_key TEXT PRIMARY KEY NOT NULL,
+            revision INTEGER NOT NULL, autonomy TEXT, rollout TEXT NOT NULL DEFAULT 'observe'
+        );
         CREATE TABLE IF NOT EXISTS local_pipeline_settings (
             repo_key TEXT PRIMARY KEY NOT NULL,
             limits_json TEXT NOT NULL
@@ -276,6 +317,204 @@ async fn record_run_event(
     .await
 }
 
+async fn next_attempt(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &PipelineRun,
+    now: i64,
+) -> Result<PipelineRun, SnapshotStoreError> {
+    let next_id = Uuid::new_v4().to_string();
+    let decision_id = run
+        .decision_id
+        .is_some()
+        .then(|| Uuid::new_v4().to_string());
+    let next: PipelineRun = sqlx::query_as(
+                "INSERT INTO local_pipeline_runs (
+                    id, plan_id, plan_version, step_id, attempt, engine, writes, dependencies_json,
+                    state, decision_id, updated_at_ms
+                 )
+                 SELECT ?1, plan_id, plan_version, step_id, attempt + 1, engine, writes,
+                     dependencies_json, CASE WHEN ?2 IS NULL THEN 'queued' ELSE 'awaiting_approval' END,
+                     ?2, ?3
+                 FROM local_pipeline_runs WHERE id = ?4
+                 RETURNING *",
+            )
+            .bind(next_id)
+            .bind(decision_id)
+            .bind(now)
+            .bind(&run.id)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(next)
+}
+
+async fn rework_limit(
+    tx: &mut Transaction<'_, Sqlite>,
+    failed: &PipelineRun,
+) -> Result<i64, SnapshotStoreError> {
+    let raw: String = sqlx::query_scalar(
+        "SELECT execution_json FROM local_pipeline_plans WHERE plan_id=? AND plan_version=?",
+    )
+    .bind(&failed.plan_id)
+    .bind(failed.plan_version)
+    .fetch_one(&mut **tx)
+    .await?;
+    let config = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_default();
+    let evidence = failed
+        .result_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .unwrap_or_default();
+    let max = if evidence["verification"]["progress"] == true {
+        4
+    } else {
+        2
+    };
+    Ok(config["options"]["budget"]
+        .as_i64()
+        .unwrap_or(2)
+        .clamp(0, max))
+}
+
+// Re-read the rollout switch under the same write lock as the follow-up.
+// Clients predating verification have no policy snapshot and retain their original gates.
+async fn can_automate(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &PipelineRun,
+) -> Result<bool, SnapshotStoreError> {
+    Ok(sqlx::query_scalar("SELECT CASE WHEN NOT json_valid(q.execution_json) THEN 1
+            WHEN json_type(q.execution_json, '$.policy') IS NULL THEN 1
+            ELSE COALESCE(json_extract(q.execution_json,'$.policy.rollout')='auto' AND p.rollout='auto'
+              AND (p.autonomy IS NULL OR p.autonomy='L4'),0) END
+        FROM local_pipeline_plans q LEFT JOIN local_pipeline_policy p USING(repo_key)
+        WHERE q.plan_id=? AND q.plan_version=?")
+        .bind(&run.plan_id).bind(run.plan_version).fetch_one(&mut **tx).await?)
+}
+
+async fn retry_environment(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &PipelineRun,
+    now: i64,
+) -> Result<(), SnapshotStoreError> {
+    // Never replay a writer with a potentially partial side effect.
+    if (run.writes && run.engine != "local_test")
+        || run.cancel_requested
+        || run.decision_id.is_some()
+        || run.started_at_ms.is_none()
+    {
+        return Ok(());
+    }
+    let Some(result) = run
+        .result_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    else {
+        return Ok(());
+    };
+    if result["contractViolation"] == true
+        || result["mutatedWorkspace"] == true
+        || !(matches!(
+            result["providerFailure"].as_str(),
+            Some("connection" | "rate_limit")
+        ) || result["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("timeout::")))
+    {
+        return Ok(());
+    }
+    let retries:Option<i64>=sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM local_pipeline_events e JOIN local_pipeline_plans p USING(plan_id,plan_version)
+        WHERE p.repo_key=q.repo_key AND p.task_id=q.task_id AND e.kind='environment_retry')
+        FROM local_pipeline_plans q JOIN local_orchestrator_plans a ON a.id=q.plan_id
+        WHERE q.plan_id=? AND q.plan_version=? AND json_valid(q.execution_json)
+          AND json_extract(q.execution_json,'$.policy.rollout')='auto'
+          AND json_extract(a.payload_json,'$.autonomyLevel')='L4' AND json_extract(a.payload_json,'$.approvedVersion')=q.plan_version
+          AND json_extract(a.payload_json,'$.version')=q.plan_version AND json_extract(a.payload_json,'$.approved')=1")
+        .bind(&run.plan_id).bind(run.plan_version).fetch_optional(&mut **tx).await?;
+    if let Some(count @ 0..=1) = retries
+        && can_automate(tx, run).await?
+    {
+        let next = next_attempt(tx, run, now + 5_000 * (1 + count)).await?;
+        record_run_event(tx, &next, "environment_retry", Some(&run.id), now).await?;
+    }
+    Ok(())
+}
+
+async fn queue_rework(
+    tx: &mut Transaction<'_, Sqlite>,
+    failed: &PipelineRun,
+    fix: &PipelineRework,
+    now: i64,
+) -> Result<(), SnapshotStoreError> {
+    // Only latest attempts count. Never reactivate cancelled, interrupted,
+    // declined or blocked work. The scheduler still observes the pause flag.
+    let latest: Vec<PipelineRun> = sqlx::query_as(
+        "SELECT r.* FROM local_pipeline_runs r
+         WHERE r.plan_id = ? AND r.plan_version = ?
+           AND NOT EXISTS (SELECT 1 FROM local_pipeline_runs newer
+             WHERE newer.plan_id=r.plan_id AND newer.plan_version=r.plan_version
+               AND newer.step_id=r.step_id AND newer.attempt>r.attempt)",
+    )
+    .bind(&failed.plan_id)
+    .bind(failed.plan_version)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !can_automate(tx, failed).await?
+        || !latest.iter().any(|r| r.id == failed.id)
+        || !latest.iter().any(|r| {
+            r.step_id == fix.writer_step
+                && r.writes
+                && r.engine != "local_test"
+                && r.state == PipelineRunState::Completed
+        })
+        || latest.iter().any(|r| {
+            r.cancel_requested
+                || r.decision_id.is_some()
+                || (r.id != failed.id
+                    && !matches!(
+                        r.state,
+                        PipelineRunState::Completed | PipelineRunState::Queued
+                    ))
+        })
+    {
+        return Ok(());
+    }
+    let changed = sqlx::query(
+        "UPDATE local_orchestrator_plans
+         SET payload_json = ?1, updated_at = json_extract(?1, '$.updatedAt')
+         WHERE id = ?2 AND payload_json = ?3
+           AND json_extract(payload_json, '$.autonomyLevel') = 'L4'
+           AND json_extract(payload_json, '$.version') = ?4
+           AND json_extract(payload_json, '$.approvedVersion') = ?4
+           AND json_extract(payload_json, '$.approved') = 1
+           AND (SELECT COUNT(*) FROM local_pipeline_events e
+               JOIN local_pipeline_plans p USING(plan_id,plan_version)
+               JOIN local_pipeline_plans q ON q.plan_id=?2 AND q.plan_version=?4
+               WHERE p.task_id=q.task_id AND p.repo_key=q.repo_key AND e.kind='rework') < ?5",
+    )
+    .bind(&fix.updated_plan)
+    .bind(&failed.plan_id)
+    .bind(&fix.expected_plan)
+    .bind(failed.plan_version)
+    .bind(rework_limit(tx, failed).await?)
+    .execute(&mut **tx)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Ok(());
+    }
+    for old in latest {
+        let writer = old.step_id == fix.writer_step;
+        if old.step_id == "project-baseline"
+            || old.state == PipelineRunState::Queued
+            || (!writer && old.writes && old.engine != "local_test")
+        {
+            continue;
+        }
+        let next = next_attempt(tx, &old, now).await?;
+        let kind = if writer { "rework" } else { "retried" };
+        record_run_event(tx, &next, kind, Some(&failed.id), now).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn retire_superseded_claims(
     tx: &mut Transaction<'_, Sqlite>,
     plan_id: &str,
@@ -296,6 +535,29 @@ pub(crate) async fn retire_superseded_claims(
     .await?;
     for run in &runs {
         record_run_event(tx, run, "superseded", None, now).await?;
+    }
+    Ok(())
+}
+
+async fn check_policy_revision(
+    tx: &mut Transaction<'_, Sqlite>,
+    plan: &PipelinePlan,
+) -> Result<(), SnapshotStoreError> {
+    if let Some(revision) = serde_json::from_str::<serde_json::Value>(&plan.execution_json)
+        .ok()
+        .and_then(|v| v["policy"]["revision"].as_i64())
+    {
+        let actual: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT revision FROM local_pipeline_policy WHERE repo_key=?),0)",
+        )
+        .bind(&plan.repo_key)
+        .fetch_one(&mut **tx)
+        .await?;
+        if actual != revision {
+            return Err(SnapshotStoreError::OrchestratorConflict(
+                "Refresh project settings before queuing.".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -354,6 +616,7 @@ impl LocalSnapshotStore {
                     .into(),
             ));
         }
+        check_policy_revision(&mut tx, plan).await?;
         if has_other_active_task(&mut tx, plan).await? {
             return Err(SnapshotStoreError::OrchestratorConflict(
                 "This task already has an active or interrupted plan.".into(),
@@ -503,7 +766,7 @@ impl LocalSnapshotStore {
                 JOIN local_pipeline_plans queue USING (plan_id, plan_version)
                 JOIN local_orchestrator_plans plan ON plan.id = run.plan_id
                 LEFT JOIN local_pipeline_settings settings ON settings.repo_key = queue.repo_key
-                WHERE run.state = 'queued' AND run.engine = ?4 AND queue.paused = 0
+                WHERE run.state = 'queued' AND run.updated_at_ms<=?3 AND run.engine = ?4 AND queue.paused = 0
                   AND json_extract(plan.payload_json, '$.version') = run.plan_version
                   AND json_extract(plan.payload_json, '$.approvedVersion') = run.plan_version
                   AND json_extract(plan.payload_json, '$.approved') = 1
@@ -538,7 +801,8 @@ impl LocalSnapshotStore {
                     WHERE active.state IN ('claimed', 'running')
                       AND active.engine = run.engine AND scope.repo_key = queue.repo_key
                   ) < COALESCE(json_extract(settings.limits_json, '$.' || run.engine), ?6)
-                ORDER BY run.updated_at_ms, queue.submitted_at_ms, run.rowid
+                ORDER BY CASE WHEN json_valid(queue.execution_json) THEN
+                  COALESCE(json_extract(queue.execution_json,'$.options.priority'),0) ELSE 0 END DESC, run.updated_at_ms, queue.submitted_at_ms, run.rowid
                 LIMIT 1
              )
              RETURNING *",
@@ -715,6 +979,22 @@ impl LocalSnapshotStore {
         outcome: PipelineOutcome,
         result_json: &str,
     ) -> Result<bool, SnapshotStoreError> {
+        self.finish_pipeline_run_with_rework(id, lease, outcome, result_json, None)
+            .await
+    }
+
+    /// Publishes an owned result and any eligible follow-up in one transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the result or follow-up cannot be saved.
+    pub async fn finish_pipeline_run_with_rework(
+        &self,
+        id: &str,
+        lease: &str,
+        outcome: PipelineOutcome,
+        result_json: &str,
+        rework: Option<&PipelineRework>,
+    ) -> Result<bool, SnapshotStoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = Utc::now().timestamp_millis();
         let run: Option<PipelineRun> = sqlx::query_as(
@@ -738,6 +1018,10 @@ impl LocalSnapshotStore {
         if let Some(ref run) = run {
             let kind = if run.state == PipelineRunState::Cancelled { "cancelled" } else { outcome.state() };
             record_run_event(&mut tx, run, kind, None, now).await?;
+            if run.state==PipelineRunState::Blocked {retry_environment(&mut tx,run,now).await?;}
+            if run.state == PipelineRunState::Failed && let Some(fix) = rework {
+                queue_rework(&mut tx, run, fix, now).await?;
+            }
         } else if let Some(late) = sqlx::query_as::<_, PipelineRun>(
             "SELECT * FROM local_pipeline_runs
              WHERE id = ? AND lease_token = ?
@@ -776,7 +1060,7 @@ impl LocalSnapshotStore {
         Ok(u64::try_from(runs.len()).unwrap_or(u64::MAX))
     }
 
-    /// Releases an interrupted claim after the caller verifies process exit and checkout state.
+    /// Releases an interrupted claim or retries a user cancellation after checkout verification.
     /// A retry creates a separate attempt and requires a new per-step approval when applicable.
     ///
     /// # Errors
@@ -792,7 +1076,13 @@ impl LocalSnapshotStore {
         let run: Option<PipelineRun> = sqlx::query_as(
             "UPDATE local_pipeline_runs
              SET recovered_at_ms = ?1
-             WHERE id = ?2 AND state = 'interrupted' AND recovered_at_ms IS NULL
+             WHERE id = ?2 AND recovered_at_ms IS NULL
+               AND (state = 'interrupted' OR (?4 AND state = 'cancelled' AND cancel_requested = 1))
+               AND NOT EXISTS (SELECT 1 FROM local_pipeline_runs newer
+                   WHERE newer.plan_id = local_pipeline_runs.plan_id
+                     AND newer.plan_version = local_pipeline_runs.plan_version
+                     AND newer.step_id = local_pipeline_runs.step_id
+                     AND newer.attempt > local_pipeline_runs.attempt)
                AND EXISTS (
                    SELECT 1 FROM local_pipeline_plans queue
                    LEFT JOIN local_orchestrator_plans plan ON plan.id = queue.plan_id
@@ -800,6 +1090,7 @@ impl LocalSnapshotStore {
                      AND queue.plan_version = local_pipeline_runs.plan_version
                      AND queue.repo_key = ?3
                      AND (NOT ?4 OR (
+                         NOT EXISTS (SELECT 1 FROM local_pipeline_events e WHERE e.plan_id=queue.plan_id AND e.plan_version=queue.plan_version AND kind='task_cancelled') AND
                          json_extract(plan.payload_json, '$.version') = queue.plan_version
                          AND json_extract(plan.payload_json, '$.approvedVersion') = queue.plan_version
                          AND json_extract(plan.payload_json, '$.approved') = 1
@@ -817,30 +1108,11 @@ impl LocalSnapshotStore {
             tx.commit().await?;
             return Ok(false);
         };
-        record_run_event(&mut tx, &run, "recovered", None, now).await?;
+        if run.state == PipelineRunState::Interrupted {
+            record_run_event(&mut tx, &run, "recovered", None, now).await?;
+        }
         if retry {
-            let next_id = Uuid::new_v4().to_string();
-            let decision_id = run
-                .decision_id
-                .is_some()
-                .then(|| Uuid::new_v4().to_string());
-            let next: PipelineRun = sqlx::query_as(
-                "INSERT INTO local_pipeline_runs (
-                    id, plan_id, plan_version, step_id, attempt, engine, writes, dependencies_json,
-                    state, decision_id, updated_at_ms
-                 )
-                 SELECT ?1, plan_id, plan_version, step_id, attempt + 1, engine, writes,
-                     dependencies_json, CASE WHEN ?2 IS NULL THEN 'queued' ELSE 'awaiting_approval' END,
-                     ?2, ?3
-                 FROM local_pipeline_runs WHERE id = ?4
-                 RETURNING *",
-            )
-            .bind(next_id)
-            .bind(decision_id)
-            .bind(now)
-            .bind(run_id)
-            .fetch_one(&mut *tx)
-            .await?;
+            let next = next_attempt(&mut tx, &run, now).await?;
             record_run_event(&mut tx, &next, "retried", None, now).await?;
         }
         tx.commit().await?;
@@ -903,7 +1175,8 @@ impl LocalSnapshotStore {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = sqlx::query(
             "UPDATE local_pipeline_plans SET paused = ?1
-             WHERE repo_key = ?2 AND plan_id = ?3 AND plan_version = ?4 AND paused <> ?1",
+             WHERE repo_key = ?2 AND plan_id = ?3 AND plan_version = ?4 AND paused <> ?1
+              AND NOT EXISTS (SELECT 1 FROM local_pipeline_events WHERE plan_id=?3 AND plan_version=?4 AND kind='task_cancelled')",
         )
         .bind(pause)
         .bind(repo_key)
@@ -919,6 +1192,62 @@ impl LocalSnapshotStore {
         }
         tx.commit().await?;
         Ok(changed)
+    }
+
+    /// # Errors
+    /// Returns an error if the full task ledger cannot be read.
+    pub async fn pipeline_usage(
+        &self,
+        plan: &PipelinePlan,
+    ) -> Result<(i64, i64, bool), SnapshotStoreError> {
+        Ok(sqlx::query_as("SELECT
+            (SELECT COUNT(*) FROM local_pipeline_runs r JOIN local_pipeline_plans p USING(plan_id,plan_version)
+                WHERE p.repo_key=?1 AND p.task_id=?2 AND r.started_at_ms IS NOT NULL),
+            (SELECT COUNT(*) FROM local_pipeline_events e JOIN local_pipeline_plans p USING(plan_id,plan_version)
+                WHERE p.repo_key=?1 AND p.task_id=?2 AND e.kind='rework'),
+            EXISTS(SELECT 1 FROM local_pipeline_events WHERE plan_id=?3 AND plan_version=?4 AND kind='task_cancelled')")
+            .bind(&plan.repo_key).bind(&plan.task_id).bind(&plan.plan_id).bind(plan.plan_version).fetch_one(&self.pool).await?)
+    }
+
+    /// Stop every branch under the same writer lock as claims and rework.
+    /// # Errors
+    /// Returns an error if the cancellation cannot be journaled.
+    pub async fn cancel_pipeline_task(
+        &self,
+        repo: &str,
+        plan: &str,
+        version: i64,
+    ) -> Result<bool, SnapshotStoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = Utc::now().timestamp_millis();
+        let changed=sqlx::query("UPDATE local_pipeline_plans SET paused=1 WHERE repo_key=?1 AND plan_id=?2 AND plan_version=?3
+            AND NOT EXISTS (SELECT 1 FROM local_pipeline_events WHERE plan_id=?2 AND plan_version=?3 AND kind='task_cancelled')
+            AND EXISTS (SELECT 1 FROM local_pipeline_runs WHERE plan_id=?2 AND plan_version=?3 AND state IN ('queued','claimed','running','awaiting_approval'))")
+            .bind(repo).bind(plan).bind(version).execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            return Ok(false);
+        }
+        let stopped:Vec<PipelineRun>=sqlx::query_as("UPDATE local_pipeline_runs
+            SET state=CASE WHEN state='running' THEN state ELSE 'cancelled' END, cancel_requested=1,updated_at_ms=?3
+            WHERE plan_id=?1 AND plan_version=?2 AND state IN ('queued','claimed','running','awaiting_approval') RETURNING *")
+            .bind(plan).bind(version).bind(now).fetch_all(&mut *tx).await?;
+        for run in stopped {
+            record_run_event(
+                &mut tx,
+                &run,
+                if run.state == PipelineRunState::Running {
+                    "cancel_requested"
+                } else {
+                    "cancelled"
+                },
+                None,
+                now,
+            )
+            .await?;
+        }
+        record_event(&mut tx, plan, version, None, "task_cancelled", None, now).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Cancels an unstarted step or requests cancellation by its active worker.
@@ -958,6 +1287,114 @@ impl LocalSnapshotStore {
         }
         tx.commit().await?;
         Ok(run.is_some())
+    }
+
+    /// Fetches plans, runs and the newest event suffix at one `SQLite` read snapshot.
+    /// Execution configuration is private and not needed for the board.
+    ///
+    /// # Errors
+    /// Returns an error if any part of the snapshot cannot be read.
+    pub async fn pipeline_snapshot(
+        &self,
+        repo_key: &str,
+        after: i64,
+    ) -> Result<(Vec<PipelinePlan>, Vec<PipelineRun>, Vec<PipelineEvent>), SnapshotStoreError> {
+        let mut tx = self.pool.begin().await?;
+        let plans = sqlx::query_as(
+            "SELECT plan_id, plan_version, repo_key, task_id, worktree_path, worktree_identity,
+                    '' AS execution_json, paused FROM local_pipeline_plans WHERE repo_key = ?
+             ORDER BY submitted_at_ms DESC, plan_id, plan_version DESC",
+        )
+        .bind(repo_key)
+        .fetch_all(&mut *tx)
+        .await?;
+        let runs = sqlx::query_as(
+            "SELECT run.* FROM local_pipeline_runs run
+             JOIN local_pipeline_plans plan USING (plan_id, plan_version)
+             WHERE plan.repo_key = ? ORDER BY run.updated_at_ms DESC, run.rowid DESC",
+        )
+        .bind(repo_key)
+        .fetch_all(&mut *tx)
+        .await?;
+        // This is a display window, not an audit cursor. Keep list_pipeline_events
+        // for consumers that need every intervening event.
+        let mut events = sqlx::query_as(
+            "SELECT event.sequence, event.plan_id, event.plan_version, event.run_id,
+                    event.kind, NULL AS detail, event.at_ms FROM local_pipeline_events event
+             JOIN local_pipeline_plans plan USING (plan_id, plan_version)
+             WHERE plan.repo_key = ? AND event.sequence > ?
+             ORDER BY event.sequence DESC LIMIT 200",
+        )
+        .bind(repo_key)
+        .bind(after)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        events.reverse();
+        Ok((plans, runs, events))
+    }
+
+    /// Finds the first matching submission in project list order, including tie breaks.
+    ///
+    /// # Errors
+    /// Returns an error if the submission cannot be read.
+    pub async fn latest_pipeline_plan_for_task(
+        &self,
+        repo_key: &str,
+        task_id: &str,
+    ) -> Result<Option<PipelinePlan>, SnapshotStoreError> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM local_pipeline_plans WHERE repo_key = ? AND task_id = ?
+             ORDER BY submitted_at_ms DESC, plan_id, plan_version DESC LIMIT 1",
+        )
+        .bind(repo_key)
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Reads only attempts belonging to this submission.
+    ///
+    /// # Errors
+    /// Returns an error if the runs cannot be read.
+    pub async fn pipeline_submission_runs(
+        &self,
+        plan: &PipelinePlan,
+    ) -> Result<Vec<PipelineRun>, SnapshotStoreError> {
+        Ok(sqlx::query_as(
+            "SELECT run.* FROM local_pipeline_runs run
+             JOIN local_pipeline_plans plan USING (plan_id, plan_version)
+             WHERE plan.repo_key = ? AND run.plan_id = ? AND run.plan_version = ?
+             ORDER BY run.updated_at_ms DESC, run.rowid DESC",
+        )
+        .bind(&plan.repo_key)
+        .bind(&plan.plan_id)
+        .bind(plan.plan_version)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Prior results in this exact task and checkout, newest first across revisions.
+    ///
+    /// # Errors
+    /// Returns an error if the history cannot be read.
+    pub async fn pipeline_task_history(
+        &self,
+        plan: &PipelinePlan,
+    ) -> Result<Vec<PipelineRun>, SnapshotStoreError> {
+        Ok(sqlx::query_as(
+            "SELECT run.* FROM local_pipeline_runs run
+             JOIN local_pipeline_plans plan USING (plan_id, plan_version)
+             WHERE plan.repo_key = ? AND plan.task_id = ? AND plan.worktree_path = ?
+               AND plan.worktree_identity = ? AND run.result_json IS NOT NULL
+             ORDER BY run.updated_at_ms DESC, run.rowid DESC",
+        )
+        .bind(&plan.repo_key)
+        .bind(&plan.task_id)
+        .bind(&plan.worktree_path)
+        .bind(&plan.worktree_identity)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Reads a project's stored attempts, newest first.
@@ -1035,6 +1472,52 @@ impl LocalSnapshotStore {
         })
     }
 
+    /// # Errors
+    /// Returns an error if the project settings cannot be read.
+    pub async fn pipeline_policy(&self, repo: &str) -> Result<PipelinePolicy, SnapshotStoreError> {
+        Ok(sqlx::query_as(
+            "SELECT revision,autonomy,rollout FROM local_pipeline_policy WHERE repo_key=?",
+        )
+        .bind(repo)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or(PipelinePolicy {
+            revision: 0,
+            autonomy: None,
+            rollout: "observe".into(),
+        }))
+    }
+
+    /// # Errors
+    /// Rejects stale edits and unknown capabilities.
+    pub async fn set_pipeline_policy(
+        &self,
+        repo: &str,
+        policy: &PipelinePolicy,
+    ) -> Result<(), SnapshotStoreError> {
+        if !matches!(
+            policy.autonomy.as_deref(),
+            None | Some("L1" | "L2" | "L3" | "L4")
+        ) || !matches!(
+            policy.rollout.as_str(),
+            "off" | "observe" | "verify" | "auto"
+        ) {
+            return Err(SnapshotStoreError::OrchestratorConflict(
+                "Invalid policy".into(),
+            ));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        advance_policy(&mut tx, repo, Some(policy.revision)).await?;
+        sqlx::query("UPDATE local_pipeline_policy SET autonomy=?,rollout=? WHERE repo_key=?")
+            .bind(&policy.autonomy)
+            .bind(&policy.rollout)
+            .bind(repo)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Saves device-local capacity settings for a project.
     ///
     /// # Errors
@@ -1044,6 +1527,20 @@ impl LocalSnapshotStore {
         repo_key: &str,
         limits: PipelineProjectLimits,
     ) -> Result<(), SnapshotStoreError> {
+        self.set_pipeline_project_limits_at(repo_key, limits, None)
+            .await
+    }
+
+    /// # Errors
+    /// Returns a conflict on stale revision, invalid input or storage failure.
+    pub async fn set_pipeline_project_limits_at(
+        &self,
+        repo_key: &str,
+        limits: PipelineProjectLimits,
+        expected: Option<i64>,
+    ) -> Result<(), SnapshotStoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        advance_policy(&mut tx, repo_key, expected).await?;
         if [
             limits.project,
             limits.codex,
@@ -1062,8 +1559,9 @@ impl LocalSnapshotStore {
         )
         .bind(repo_key)
         .bind(serde_json::to_string(&limits)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1095,6 +1593,20 @@ impl LocalSnapshotStore {
         repo_key: &str,
         command: Option<&PipelineTestCommand>,
     ) -> Result<(), SnapshotStoreError> {
+        self.set_pipeline_test_command_at(repo_key, command, None)
+            .await
+    }
+
+    /// # Errors
+    /// Returns a conflict on stale revision, invalid input or storage failure.
+    pub async fn set_pipeline_test_command_at(
+        &self,
+        repo_key: &str,
+        command: Option<&PipelineTestCommand>,
+        expected: Option<i64>,
+    ) -> Result<(), SnapshotStoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        advance_policy(&mut tx, repo_key, expected).await?;
         if let Some(command) = command {
             if command.program.trim().is_empty()
                 || command.program.contains(['\0', '\r', '\n'])
@@ -1110,14 +1622,15 @@ impl LocalSnapshotStore {
             )
             .bind(repo_key)
             .bind(serde_json::to_string(command)?)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         } else {
             sqlx::query("DELETE FROM local_pipeline_test_commands WHERE repo_key = ?")
                 .bind(repo_key)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1149,6 +1662,19 @@ impl LocalSnapshotStore {
         repo_key: &str,
         config: Option<&PipelinePackagingConfig>,
     ) -> Result<(), SnapshotStoreError> {
+        self.set_pipeline_packaging_at(repo_key, config, None).await
+    }
+
+    /// # Errors
+    /// Returns a conflict on stale revision, invalid input or storage failure.
+    pub async fn set_pipeline_packaging_at(
+        &self,
+        repo_key: &str,
+        config: Option<&PipelinePackagingConfig>,
+        expected: Option<i64>,
+    ) -> Result<(), SnapshotStoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        advance_policy(&mut tx, repo_key, expected).await?;
         if let Some(config) = config {
             let workflow = &config.workflow;
             if workflow.len() > 128
@@ -1181,14 +1707,15 @@ impl LocalSnapshotStore {
             )
             .bind(repo_key)
             .bind(serde_json::to_string(config)?)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         } else {
             sqlx::query("DELETE FROM local_pipeline_packaging WHERE repo_key = ?")
                 .bind(repo_key)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1274,6 +1801,163 @@ mod tests {
 
     async fn claim(store: &LocalSnapshotStore, engine: &str) -> Option<PipelineRun> {
         store.claim_pipeline_run(engine, LIMITS).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshots_and_history_respect_cursor_scope_and_order() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        for (id, version, repo, task, path, identity) in [
+            ("a", 1, "repo", "t", "/a", "aa"),
+            ("a", 2, "repo", "t", "/a", "aa"),
+            ("b", 1, "repo", "t", "/a", "changed"),
+            ("c", 1, "repo", "t", "/b", "aa"),
+            ("d", 1, "repo", "other", "/a", "aa"),
+            ("e", 1, "other", "t", "/a", "aa"),
+        ] {
+            sqlx::query("INSERT INTO local_pipeline_plans VALUES(?,?,?,?,?,?,'private',0,1)")
+                .bind(id)
+                .bind(version)
+                .bind(repo)
+                .bind(task)
+                .bind(path)
+                .bind(identity)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO local_pipeline_runs
+                (id,plan_id,plan_version,step_id,attempt,engine,writes,dependencies_json,state,updated_at_ms,result_json)
+                VALUES(?,?,?,'worker',1,'codex',0,'[]','completed',1,'{}')")
+                .bind(format!("{id}{version}")).bind(id).bind(version)
+                .execute(&store.pool).await.unwrap();
+        }
+        sqlx::query(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<405)
+            INSERT INTO local_pipeline_events (plan_id,plan_version,kind,at_ms)
+            SELECT CASE WHEN x%2=1 THEN 'a' ELSE 'e' END,1,'test',x FROM n",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let (plans, runs, events) = store.pipeline_snapshot("repo", 0).await.unwrap();
+        assert_eq!((plans.len(), runs.len(), events.len()), (5, 5, 200));
+        assert!(plans.iter().all(|p| p.execution_json.is_empty()));
+        let wire = serde_json::json!({"plan": plans[0], "run": runs[0], "event": events[0]});
+        for key in [
+            "executionJson",
+            "worktreeIdentity",
+            "startJson",
+            "leaseToken",
+            "detail",
+        ] {
+            assert!(
+                wire.as_object()
+                    .unwrap()
+                    .values()
+                    .all(|item| item.get(key).is_none())
+            );
+        }
+        assert_eq!(
+            events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            (7..=405).step_by(2).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            store.pipeline_snapshot("repo", 403).await.unwrap().2.len(),
+            1
+        );
+        assert!(
+            store
+                .pipeline_snapshot("repo", 405)
+                .await
+                .unwrap()
+                .2
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_pipeline_events("repo", 0).await.unwrap()[0].sequence,
+            1
+        );
+        let plan = store
+            .latest_pipeline_plan_for_task("repo", "t")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((&plan.plan_id, plan.plan_version), (&plans[0].plan_id, 2));
+        assert_eq!(plan.execution_json, "private");
+        let ids = |runs: Vec<PipelineRun>| runs.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.pipeline_submission_runs(&plan).await.unwrap()),
+            ["a2"]
+        );
+        assert_eq!(
+            ids(store.pipeline_task_history(&plan).await.unwrap()),
+            ["a2", "a1"]
+        );
+    }
+
+    // Timing is opt-in. Both paths use the same SQLx pool, rows and ordering.
+    #[tokio::test]
+    #[ignore = "local pipeline read benchmark"]
+    async fn benchmark_pipeline_window() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<50)
+            INSERT INTO local_pipeline_plans
+            SELECT 'p'||x,1,'repo','t'||x,'/'||x,'i'||x,json_quote(hex(zeroblob(1024))),0,x FROM n;
+            INSERT INTO local_pipeline_runs
+            (id,plan_id,plan_version,step_id,attempt,engine,writes,dependencies_json,state,updated_at_ms,result_json)
+            SELECT plan_id||'-'||value,plan_id,1,value,1,'codex',0,'[]','completed',1,json_quote(hex(zeroblob(256)))
+            FROM local_pipeline_plans,json_each('[1,2,3,4]');")
+            .execute(&store.pool).await.unwrap();
+        for count in [1000, 20000] {
+            sqlx::query(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?)
+                INSERT INTO local_pipeline_events(plan_id,plan_version,kind,at_ms)
+                SELECT 'p'||(1+x%50),1,'test',x FROM n",
+            )
+            .bind(count)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..22 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = std::time::Instant::now();
+                    let (plans, runs, events) = if mode == 0 {
+                        let mut all = vec![];
+                        let mut after = 0;
+                        loop {
+                            let plans = store.list_pipeline_plans("repo").await.unwrap();
+                            let runs = store.list_pipeline_runs("repo").await.unwrap();
+                            let page = store.list_pipeline_events("repo", after).await.unwrap();
+                            let last = page.len() < 200;
+                            all.extend(page);
+                            if last {
+                                break (plans, runs, all.split_off(all.len() - 200));
+                            }
+                            after = all.last().unwrap().sequence;
+                        }
+                    } else {
+                        store.pipeline_snapshot("repo", 0).await.unwrap()
+                    };
+                    let elapsed = start.elapsed().as_micros();
+                    assert_eq!((plans.len(), runs.len(), events.len()), (50, 200, 200));
+                    assert_eq!((events[0].at_ms, events[199].at_ms), (count - 199, count));
+                    if round >= 2 {
+                        samples[mode].push(elapsed);
+                    }
+                }
+            }
+            for times in &mut samples {
+                times.sort_unstable();
+            }
+            eprintln!(
+                "events={count} old p50/p95={} / {} us, new={} / {} us",
+                samples[0][9], samples[0][18], samples[1][9], samples[1][18]
+            );
+            sqlx::query("DELETE FROM local_pipeline_events")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1370,6 +2054,84 @@ mod tests {
         store.close().await;
         second_connection.close().await;
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_decision_cannot_release_a_revision_after_restart() {
+        let path = std::env::temp_dir().join(format!("nodal-restart-{}.sqlite3", Uuid::new_v4()));
+        let store = LocalSnapshotStore::open_path(&path).await.unwrap();
+        let steps = [
+            implementation(PipelineRunState::AwaitingApproval),
+            PipelineStep {
+                id: "review".into(),
+                engine: "codex".into(),
+                writes: false,
+                dependencies: vec!["implement".into()],
+                state: PipelineRunState::Queued,
+            },
+        ];
+        let first = approve_plan(&store, "plan", "/task", 1).await;
+        store.enqueue_pipeline(&first, &steps).await.unwrap();
+        let decision = store
+            .pipeline_submission_runs(&first)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|run| run.decision_id)
+            .unwrap();
+        assert!(
+            store
+                .resolve_pipeline_decision("repo", &decision, false)
+                .await
+                .unwrap()
+        );
+        assert!(claim(&store, "codex").await.is_none());
+        let second = approve_plan(&store, "plan", "/task", 2).await;
+        store.enqueue_pipeline(&second, &steps).await.unwrap();
+        store.close().await;
+
+        let store = LocalSnapshotStore::open_path(&path).await.unwrap();
+        assert!(
+            !store
+                .resolve_pipeline_decision("repo", &decision, true)
+                .await
+                .unwrap()
+        );
+        assert!(claim(&store, "claude_code").await.is_none());
+        let (_, runs, _) = store.pipeline_snapshot("repo", 0).await.unwrap();
+        let replacement = runs
+            .iter()
+            .find(|run| run.plan_version == 2 && run.writes)
+            .and_then(|run| run.decision_id.as_deref())
+            .unwrap();
+        assert_ne!(replacement, decision);
+        assert!(
+            store
+                .resolve_pipeline_decision("repo", replacement, true)
+                .await
+                .unwrap()
+        );
+        let writer = claim(&store, "claude_code").await.unwrap();
+        let lease = writer.lease_token.as_deref().unwrap();
+        assert_eq!(writer.plan_version, 2);
+        assert!(
+            store
+                .start_pipeline_run(&writer.id, lease, "{}", 16)
+                .await
+                .unwrap()
+        );
+        assert!(claim(&store, "codex").await.is_none());
+        assert!(
+            store
+                .finish_pipeline_run(&writer.id, lease, PipelineOutcome::Completed, "{}")
+                .await
+                .unwrap()
+        );
+        let review = claim(&store, "codex").await.unwrap();
+        assert_eq!(review.plan_version, 2);
+        assert_eq!(review.step_id, "review");
+        store.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -1558,6 +2320,320 @@ mod tests {
         assert_eq!(
             store.list_pipeline_runs("repo").await.unwrap()[0].state,
             PipelineRunState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_only_user_cancelled_attempts_and_require_fresh_approval() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let plan = approve_plan(&store, "plan", "/tree", 1).await;
+        store
+            .enqueue_pipeline(&plan, &[implementation(PipelineRunState::AwaitingApproval)])
+            .await
+            .unwrap();
+        let old = store
+            .list_pipeline_runs("repo")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let decision = old.decision_id.as_deref().unwrap();
+        assert!(
+            store
+                .resolve_pipeline_decision("repo", decision, true)
+                .await
+                .unwrap()
+        );
+        assert!(store.cancel_pipeline_run("repo", &old.id).await.unwrap());
+        assert!(
+            !store
+                .recover_pipeline_run("other", &old.id, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .recover_pipeline_run("repo", &old.id, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .recover_pipeline_run("repo", &old.id, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .recover_pipeline_run("repo", &old.id, true)
+                .await
+                .unwrap()
+        );
+        let next = store
+            .list_pipeline_runs("repo")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.attempt == 2)
+            .unwrap();
+        assert_eq!(next.state, PipelineRunState::AwaitingApproval);
+        assert_ne!(next.decision_id, old.decision_id);
+        assert!(claim(&store, "claude_code").await.is_none());
+        assert!(
+            store
+                .resolve_pipeline_decision("repo", next.decision_id.as_deref().unwrap(), false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .recover_pipeline_run("repo", &next.id, true)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn project_revision_guards_all_sections_and_isolated_repositories() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let mut old = store.pipeline_policy("a").await.unwrap();
+        old.autonomy = Some("L4".into());
+        store.set_pipeline_policy("a", &old).await.unwrap();
+        assert!(
+            store
+                .set_pipeline_test_command_at("a", None, Some(0))
+                .await
+                .is_err()
+        );
+        store
+            .set_pipeline_packaging_at("b", None, Some(0))
+            .await
+            .unwrap();
+        assert!(store.pipeline_policy("b").await.unwrap().autonomy.is_none());
+        store
+            .set_pipeline_project_limits_at("a", PipelineProjectLimits::default(), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(store.pipeline_policy("a").await.unwrap().revision, 2);
+        assert!(store.set_pipeline_policy("a", &old).await.is_err());
+    }
+    #[tokio::test]
+    async fn task_stop_fences_claim_recovery_and_remaining_branches() {
+        let store = l4_store_with_test_and_review().await;
+        let run = claim(&store, "claude_code").await.unwrap();
+        assert!(
+            !store
+                .cancel_pipeline_task("another", "plan", 1)
+                .await
+                .unwrap()
+        );
+        assert!(store.cancel_pipeline_task("repo", "plan", 1).await.unwrap());
+        assert!(
+            !store
+                .start_pipeline_run(&run.id, run.lease_token.as_deref().unwrap(), "{}", 16)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_pipeline_paused("repo", "plan", 1, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .recover_pipeline_run("repo", &run.id, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .pipeline_snapshot("repo", 0)
+                .await
+                .unwrap()
+                .1
+                .iter()
+                .all(|r| r.state == PipelineRunState::Cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn environment_retry_has_backoff_and_is_fenced_by_task_cancel() {
+        let store = l4_store_with_test_and_review().await;
+        let mut policy = store.pipeline_policy("repo").await.unwrap();
+        policy.rollout = "auto".into();
+        store.set_pipeline_policy("repo", &policy).await.unwrap();
+        sqlx::query("UPDATE local_pipeline_plans SET execution_json=json_object('policy',json_object('rollout','auto'))")
+            .execute(&store.pool).await.unwrap();
+        for (engine, outcome, report) in [
+            ("claude_code", PipelineOutcome::Completed, "{}"),
+            (
+                "local_test",
+                PipelineOutcome::Blocked,
+                r#"{"error":"timeout::Test timed out."}"#,
+            ),
+        ] {
+            let run = claim(&store, engine).await.unwrap();
+            let lease = run.lease_token.as_deref().unwrap();
+            assert!(
+                store
+                    .start_pipeline_run(&run.id, lease, "{}", 16)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .finish_pipeline_run(&run.id, lease, outcome, report)
+                    .await
+                    .unwrap()
+            );
+        }
+        let (_, runs, events) = store.pipeline_snapshot("repo", 0).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "environment_retry")
+                .count(),
+            1
+        );
+        assert!(
+            runs.iter().any(|r| r.step_id == "test"
+                && r.attempt == 2
+                && r.state == PipelineRunState::Queued)
+        );
+        assert!(claim(&store, "local_test").await.is_none());
+        assert!(store.cancel_pipeline_task("repo", "plan", 1).await.unwrap());
+        assert!(
+            store
+                .pipeline_snapshot("repo", 0)
+                .await
+                .unwrap()
+                .1
+                .iter()
+                .all(|r| r.state != PipelineRunState::Queued)
+        );
+    }
+
+    async fn l4_store_with_test_and_review() -> LocalSnapshotStore {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let plan = approve_plan(&store, "plan", "/tree", 1).await;
+        store
+            .enqueue_pipeline(
+                &plan,
+                &[
+                    implementation(PipelineRunState::Queued),
+                    PipelineStep {
+                        id: "test".into(),
+                        engine: "local_test".into(),
+                        writes: true,
+                        state: PipelineRunState::Queued,
+                        dependencies: vec!["implement".into()],
+                    },
+                    PipelineStep {
+                        id: "review".into(),
+                        engine: "codex".into(),
+                        writes: false,
+                        state: PipelineRunState::Queued,
+                        dependencies: vec!["test".into()],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE local_orchestrator_plans SET payload_json=json_set(payload_json,'$.autonomyLevel','L4')")
+            .execute(&store.pool).await.unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn l4_rework_is_bounded_and_rechecks_dependencies_after_every_fix() {
+        let store = l4_store_with_test_and_review().await;
+        for attempt in 1..=3 {
+            for engine in ["claude_code", "local_test", "codex"] {
+                if engine != "codex" {
+                    assert!(claim(&store, "codex").await.is_none());
+                }
+                let run = claim(&store, engine).await.unwrap();
+                assert_eq!(run.attempt, attempt);
+                let lease = run.lease_token.as_deref().unwrap();
+                assert!(
+                    store
+                        .start_pipeline_run(&run.id, lease, "{}", 16)
+                        .await
+                        .unwrap()
+                );
+                if engine != "codex" {
+                    assert!(
+                        store
+                            .finish_pipeline_run(&run.id, lease, PipelineOutcome::Completed, "{}")
+                            .await
+                            .unwrap()
+                    );
+                    continue;
+                }
+                let expected = store
+                    .get_orchestrator_plan("plan")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .payload_json;
+                let mut next: serde_json::Value = serde_json::from_str(&expected).unwrap();
+                next["updatedAt"] = serde_json::json!(Utc::now().to_rfc3339());
+                let fix = PipelineRework {
+                    expected_plan: expected,
+                    updated_plan: next.to_string(),
+                    writer_step: "implement".into(),
+                };
+                assert!(
+                    store
+                        .set_pipeline_paused("repo", "plan", 1, true)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    store
+                        .finish_pipeline_run_with_rework(
+                            &run.id,
+                            lease,
+                            PipelineOutcome::Failed,
+                            "{}",
+                            Some(&fix)
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .finish_pipeline_run_with_rework(
+                            &run.id,
+                            lease,
+                            PipelineOutcome::Failed,
+                            "{}",
+                            Some(&fix)
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(claim(&store, "claude_code").await.is_none());
+                assert!(
+                    store
+                        .set_pipeline_paused("repo", "plan", 1, false)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        assert!(claim(&store, "claude_code").await.is_none());
+        assert_eq!(store.list_pipeline_runs("repo").await.unwrap().len(), 9);
+        assert_eq!(
+            store
+                .list_pipeline_events("repo", 0)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "rework")
+                .count(),
+            2
         );
     }
 

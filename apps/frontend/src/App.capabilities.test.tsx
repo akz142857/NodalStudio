@@ -60,6 +60,8 @@ describe("App capability integration", () => {
       const model = navigation.getByRole("button", { name: "Model" });
       fireEvent.click(model);
       fireEvent.click(agents);
+      // This integration assertion depends on the lazy workspace module, not transform speed.
+      await act(async () => { await vi.dynamicImportSettled(); });
       const agentsWorkspace = await screen.findByRole("region", { name: "Agents" });
       expect(agentsWorkspace).toBeVisible();
       fireEvent.click(model);

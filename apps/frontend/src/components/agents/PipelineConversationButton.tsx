@@ -23,7 +23,7 @@ export function PipelineConversationButton({ projectPath, repoKey, run, onOpen, 
     },
   });
   const result = readPipelineResult(run);
-  if (!result?.providerSessionId || result.contractViolation
+  if (!(result?.hasConversation ?? result?.providerSessionId) || result?.contractViolation
     || (run.state !== "completed" && run.state !== "failed")) return null;
   return <>
     <Button size="small" variant="ghost" disabled={open.isPending} onClick={() => open.mutate()}

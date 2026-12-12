@@ -25,6 +25,15 @@ fn safe_scope(path: &str) -> bool {
         })
 }
 
+fn matches_scope(scope: &str, path: &str) -> bool {
+    safe_scope(scope)
+        && safe_scope(path)
+        && (path == scope
+            || path
+                .strip_prefix(scope)
+                .is_some_and(|suffix| suffix.starts_with('/')))
+}
+
 pub(super) async fn applicable(
     store: &LocalSnapshotStore,
     repository_id: &str,
@@ -37,12 +46,9 @@ pub(super) async fn applicable(
         .into_iter()
         .filter(|entry| {
             entry.scope_path.is_empty()
-                || paths.iter().any(|path| {
-                    path == &entry.scope_path
-                        || path
-                            .strip_prefix(&entry.scope_path)
-                            .is_some_and(|suffix| suffix.starts_with('/'))
-                })
+                || paths
+                    .iter()
+                    .any(|path| matches_scope(&entry.scope_path, path))
         })
         .collect())
 }
@@ -140,4 +146,21 @@ pub(crate) async fn revoke_agent_project_memory(
         .revoke_project_memory(&repository, &memory_id)
         .await
         .map_err(safe_store_error)
+}
+
+#[test]
+fn scoped_memory_requires_normalized_relative_components() {
+    assert!(matches_scope("src", "src"));
+    assert!(matches_scope("src", "src/模块/file.rs"));
+    for path in [
+        "src2/lib",
+        "src/../other",
+        "src//lib",
+        "src/./lib",
+        "src/a\\b",
+        "/src",
+    ] {
+        assert!(!matches_scope("src", path));
+    }
+    assert!(!matches_scope("src/..", "src/../lib"));
 }

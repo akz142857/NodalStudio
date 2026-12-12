@@ -11,7 +11,7 @@ import { invoke } from "./desktop-invoke";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
 
 export type OrchestratorMode = "auto" | "orchestrate" | "direct";
-export type AutonomyLevel = "L1" | "L2" | "L3";
+export type AutonomyLevel = "L1" | "L2" | "L3" | "L4";
 export type StepExecutionMode = "read_only" | "write" | "verify";
 
 export interface OrchestratorRosterMember {
@@ -37,6 +37,7 @@ export interface OrchestratorTurnConfig {
   repoKey: string;
   backgroundProjectPath?: string;
   backgroundTaskRevision?: number;
+  backgroundPolicyRevision?: number;
   leadSessionId: string;
   leadRoleId: string;
   leadLabel: string;
@@ -48,6 +49,7 @@ export interface OrchestratorTurnConfig {
 }
 
 export interface WorkspaceFingerprint {
+  issue?: "file_count" | "byte_limit" | "unreadable" | "git";
   headCommit: string | null;
   fingerprint: string;
   dirtyFiles: string[];

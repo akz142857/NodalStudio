@@ -22,6 +22,35 @@ use super::{
 
 const MAX_LOG_BYTES: usize = 24 * 1024;
 
+// Project tests execute arbitrary project code. Keep the user's build toolchain,
+// but do not forward agent credentials, CI tokens or launcher overrides.
+fn private_environment_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    crate::terminal::shell::is_leaked_launcher_env_key(&key)
+        || [
+            "_TOKEN",
+            "_API_KEY",
+            "_SECRET",
+            "_PASSWORD",
+            "_PRIVATE_KEY",
+            "_ACCESS_KEY_ID",
+            "_SECRET_ACCESS_KEY",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+        || matches!(
+            key.as_str(),
+            "SSH_AUTH_SOCK"
+                | "GIT_ASKPASS"
+                | "GIT_DIR"
+                | "GIT_WORK_TREE"
+                | "GIT_INDEX_FILE"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_CONFIG_PARAMETERS"
+                | "NPM_CONFIG_USERCONFIG"
+        )
+}
+
 fn command_in_checkout(config: &PipelineTestCommand, checkout: &Path) -> Command {
     let program = Path::new(&config.program);
     let executable = if program.is_relative() && program.components().count() > 1 {
@@ -43,10 +72,7 @@ fn command_in_checkout(config: &PipelineTestCommand, checkout: &Path) -> Command
         command.env("PATH", path);
     }
     for (key, _) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(crate::terminal::shell::is_leaked_launcher_env_key)
-        {
+        if key.to_str().is_some_and(private_environment_key) {
             command.env_remove(key);
         }
     }
@@ -149,7 +175,7 @@ pub(crate) async fn run_configured_test(
     Ok(AgentCliTurnResult {
         request_id: request_id.into(),
         provider_session_id: None,
-        content: format!("Exit status: {status}\n\n{stdout}{stderr}"),
+        content: format!("{stdout}\n{stderr}"),
         thinking_text: None,
         tools_used: vec![],
         tool_activities: vec![],
@@ -165,6 +191,22 @@ pub(crate) async fn run_configured_test(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_agent_and_git_authority_but_keeps_build_paths() {
+        for name in [
+            "OPENAI_API_KEY",
+            "github_token",
+            "GIT_DIR",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(private_environment_key(name));
+        }
+        for name in ["PATH", "HOME", "CARGO_HOME", "LANG"] {
+            assert!(!private_environment_key(name));
+        }
+    }
 
     #[tokio::test]
     async fn captures_real_exit_status_and_output_in_the_checkout() {

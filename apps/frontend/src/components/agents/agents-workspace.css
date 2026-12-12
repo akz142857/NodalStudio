@@ -1580,6 +1580,11 @@
   container-type: inline-size;
 }
 
+.agents-workspace-main:has(> .agents-conversation-drawer) {
+  /* The drawer slides behind the sidebar, never across its controls. */
+  overflow: clip;
+}
+
 .agents-conversation-drawer {
   position: absolute;
   inset-block: var(--ds-workspace-toolbar-height) 0;
@@ -1589,7 +1594,25 @@
   border-inline-end: 1px solid var(--ds-separator);
   background: var(--ds-surface);
   box-shadow: 15px 0 36px color-mix(in srgb, var(--ds-text) 12%, transparent);
-  animation: agents-conversation-enter var(--ds-motion-fast) ease-out;
+  transition:
+    transform var(--ds-motion-panel) var(--ds-ease-apple),
+    opacity var(--ds-motion-ui) var(--ds-ease-out);
+}
+
+@starting-style {
+  .agents-conversation-drawer {
+    transform: translateX(-100%);
+    opacity: 0;
+  }
+}
+
+.agents-conversation-drawer[data-closing] {
+  transform: translateX(-100%);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform var(--ds-motion-ui) cubic-bezier(0.4, 0, 0.6, 1),
+    opacity var(--ds-motion-ui) ease-in;
 }
 
 .agents-conversation-detail-panel {
@@ -1652,19 +1675,6 @@
 
 .agents-canvas-overlay:has(> *) {
   z-index: 15;
-}
-
-@keyframes agents-conversation-enter {
-  from { opacity: 0; transform: translateX(-10px); }
-  to { opacity: 1; transform: translateX(0); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .agents-conversation-drawer { animation: none; }
-}
-
-:root[data-reduce-motion="true"] .agents-conversation-drawer {
-  animation: none;
 }
 
 .agents-task-conversation-toolbar {
@@ -5359,7 +5369,7 @@ a.agents-user-brief-ref:hover {
   background: color-mix(in srgb, var(--ds-accent-fill) 9%, transparent);
 }
 
-.ds-surface .agents-composer-autonomy-trigger[data-level="L3"] {
+.ds-surface .agents-composer-autonomy-trigger:is([data-level="L3"], [data-level="L4"]) {
   color: var(--ds-accent-fill);
   border-color: color-mix(in srgb, var(--ds-accent-fill) 32%, transparent);
   background: color-mix(in srgb, var(--ds-accent-fill) 7%, transparent);
@@ -6270,6 +6280,20 @@ a.agents-user-brief-ref:hover {
 .agents-task-error {
   color: var(--ds-danger);
   overflow-wrap: anywhere;
+}
+
+.agents-pipeline-autonomy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  color: var(--ds-secondary);
+}
+
+.agents-pipeline-autonomy .ds-select {
+  inline-size: auto;
+  min-inline-size: 0;
+  font-size: var(--ds-text-caption);
 }
 
 .agents-pipeline-slot:not([hidden]) {

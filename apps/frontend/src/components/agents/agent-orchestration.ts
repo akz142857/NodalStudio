@@ -219,11 +219,16 @@ const MAX_STORED_REPOS = 12;
 
 export interface LeadOrchestratorPrefs {
   autonomy: AutonomyLevel;
+  pipelineByRepo?: Record<string, AutonomyLevel>;
   modeBySession: Record<string, Exclude<OrchestratorMode, "auto">>;
 }
 
+function isAutonomyLevel(value: unknown): value is AutonomyLevel {
+  return value === "L1" || value === "L2" || value === "L3" || value === "L4";
+}
+
 export function loadLeadOrchestratorPrefs(): LeadOrchestratorPrefs {
-  const defaults: LeadOrchestratorPrefs = { autonomy: "L2", modeBySession: {} };
+  const defaults: LeadOrchestratorPrefs = { autonomy: "L4", modeBySession: {} };
   try {
     const raw = window.localStorage.getItem(LEAD_PREFS_STORAGE_KEY);
     if (!raw) return defaults;
@@ -232,16 +237,20 @@ export function loadLeadOrchestratorPrefs(): LeadOrchestratorPrefs {
       return defaults;
     }
     const rec = parsed as Record<string, unknown>;
-    const autonomy: AutonomyLevel = rec.autonomy === "L1" || rec.autonomy === "L2" || rec.autonomy === "L3"
-      ? rec.autonomy
-      : "L2";
+    const autonomy = isAutonomyLevel(rec.autonomy) ? rec.autonomy : "L2";
+    const pipelineByRepo: Record<string, AutonomyLevel> = {};
+    if (rec.pipelineByRepo && typeof rec.pipelineByRepo === "object" && !Array.isArray(rec.pipelineByRepo)) {
+      for (const [key, level] of Object.entries(rec.pipelineByRepo)) {
+        if (isAutonomyLevel(level)) pipelineByRepo[key] = level;
+      }
+    }
     const modeBySession: LeadOrchestratorPrefs["modeBySession"] = {};
     if (rec.modeBySession && typeof rec.modeBySession === "object" && !Array.isArray(rec.modeBySession)) {
       for (const [key, mode] of Object.entries(rec.modeBySession as Record<string, unknown>)) {
         if (mode === "direct" || mode === "orchestrate") modeBySession[key] = mode;
       }
     }
-    return { autonomy, modeBySession };
+    return { autonomy, pipelineByRepo, modeBySession };
   } catch {
     return defaults;
   }

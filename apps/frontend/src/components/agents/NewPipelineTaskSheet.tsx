@@ -15,14 +15,15 @@ const fields = [
 ] as const;
 type TaskField = typeof fields[number]["name"];
 
-function readTaskField(form: FormData, name: TaskField) {
+function readTaskField(form: FormData, name: TaskField | "verification") {
   const value = form.get(name);
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function NewPipelineTaskSheet({ repoKey, canPlan, onDismiss, onCreate }: {
+export function NewPipelineTaskSheet({ repoKey, canPlan, related, onDismiss, onCreate }: {
   repoKey: string;
   canPlan: boolean;
+  related?: { taskId: string; runId: string; title: string };
   onDismiss: () => void;
   onCreate: (task: AgentTaskRecord, start: boolean) => void;
 }) {
@@ -57,6 +58,11 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, onDismiss, onCreate }: 
     const task: AgentTaskRecord = {
       id: generateAgentRecordId("task"), repoKey,
       title: readTaskField(data, "title"), goal: readTaskField(data, "goal"), acceptanceCriteria: readTaskField(data, "criteria"),
+      ...(related ? { relatedFailure: { taskId: related.taskId, runId: related.runId } } : {}),
+      options: {
+        verification: readTaskField(data, "verification"), priority: Number(data.get("priority")),
+        budget: Number(data.get("budget")), confirmEach: data.has("confirmEach"),
+      },
       stage: "plan", revision: 1, deviceWorktreePath: null, baseCommit: null, targetCommit: null,
       isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [],
       createdAt: timestamp, updatedAt: timestamp,
@@ -83,6 +89,7 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, onDismiss, onCreate }: 
           const fieldId = `${id}-${field.name}`;
           const invalid = missing.includes(field.name);
           const props = {
+            defaultValue: related ? t(`agentPipeline.l4.repair.${field.name}`, { title: related.title }) : undefined,
             id: fieldId, name: field.name, required: true,
             placeholder: t(field.placeholder), "aria-invalid": invalid || undefined,
             "aria-describedby": invalid ? `${fieldId}-error` : undefined,
@@ -94,6 +101,20 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, onDismiss, onCreate }: 
             {invalid && <p id={`${fieldId}-error`} className="agents-task-error" role="alert">{t(field.required)}</p>}
           </div>;
         })}
+        <details className="pipeline-advanced">
+          <summary>{t("agentPipeline.l4.advanced")}</summary>
+          <p className="agents-task-meta">{t("agentPipeline.l4.inherit")}</p>
+          <label>{t("agentPipeline.l4.custom")}<textarea rows={2} name="verification" maxLength={2000} placeholder={t("agentPipeline.l4.autoCheck")} /></label>
+          <label>{t("agentPipeline.l4.priority")}<select name="priority" defaultValue="0">
+            <option value="1">{t("agentPipeline.l4.high")}</option>
+            <option value="0">{t("agentPipeline.l4.normal")}</option>
+            <option value="-1">{t("agentPipeline.l4.low")}</option>
+          </select></label>
+          <label>{t("agentPipeline.l4.budget")}<select name="budget" defaultValue="2">
+            {[0, 1, 2, 3, 4].map(n => <option value={n} key={n}>{n}</option>)}
+          </select></label>
+          <label><input type="checkbox" name="confirmEach" />{t("agentPipeline.l4.confirmEach")}</label>
+        </details>
       </fieldset>
       {create.isError && <p className="agents-task-error" role="alert">{parseAgentError(create.error).message}</p>}
       <footer className="agents-task-actions">

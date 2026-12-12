@@ -1,0 +1,343 @@
+//! Fingerprints used by the queue, interactive review and session handoff.
+use super::{FingerprintIssue, WorkspaceFingerprint};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+const MAX_UNTRACKED_HASH_FILES: usize = 1024;
+pub(super) const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
+
+fn unavailable(head_commit: Option<String>, issue: FingerprintIssue) -> WorkspaceFingerprint {
+    WorkspaceFingerprint {
+        head_commit,
+        fingerprint: "unavailable".into(),
+        dirty_files: Vec::new(),
+        issue: Some(issue),
+    }
+}
+
+pub(crate) async fn compute_workspace_fingerprint(worktree_path: &str) -> WorkspaceFingerprint {
+    let path = worktree_path.to_string();
+    tokio::task::spawn_blocking(move || compute_workspace_fingerprint_sync(&path))
+        .await
+        .unwrap_or_else(|_| unavailable(None, FingerprintIssue::Unreadable))
+}
+
+fn non_git_workspace(root: &Path) -> Result<WorkspaceFingerprint, FingerprintIssue> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_owned()];
+    let mut visited = 0;
+    while let Some(dir) = dirs.pop() {
+        for item in std::fs::read_dir(dir).map_err(|_| FingerprintIssue::Unreadable)? {
+            let item = item.map_err(|_| FingerprintIssue::Unreadable)?;
+            if matches!(
+                item.file_name().to_str(),
+                Some(".git" | "node_modules" | "target" | ".DS_Store")
+            ) {
+                continue;
+            }
+            visited += 1;
+            if visited > MAX_UNTRACKED_HASH_FILES {
+                return Err(FingerprintIssue::FileCount);
+            }
+            if item
+                .file_type()
+                .map_err(|_| FingerprintIssue::Unreadable)?
+                .is_dir()
+            {
+                dirs.push(item.path());
+            } else {
+                let path = item.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or(FingerprintIssue::Unreadable)?;
+                files.push(rel.to_owned());
+            }
+        }
+    }
+    files.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(b"--NON-GIT-CONTENT--\n");
+    let mut remaining = MAX_UNTRACKED_BYTES;
+    for path in &files {
+        hash_untracked_file(root, path, &mut hasher, &mut remaining)?;
+    }
+    Ok(WorkspaceFingerprint {
+        head_commit: None,
+        fingerprint: hex::encode(hasher.finalize()),
+        dirty_files: files,
+        issue: None,
+    })
+}
+
+fn hash_untracked_file(
+    root: &Path,
+    rel: &str,
+    hasher: &mut Sha256,
+    remaining: &mut u64,
+) -> Result<(), FingerprintIssue> {
+    use std::io::Read;
+    if !Path::new(rel)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(FingerprintIssue::Unreadable);
+    }
+    let full = root.join(rel);
+    let meta = std::fs::symlink_metadata(&full).map_err(|_| FingerprintIssue::Unreadable)?;
+    hasher.update(b"\n--UNTRACKED:");
+    hasher.update(rel.as_bytes());
+    hasher.update(b":");
+    if meta.is_symlink() {
+        // Git records the link text, never the contents of its destination.
+        let target = std::fs::read_link(full).map_err(|_| FingerprintIssue::Unreadable)?;
+        hasher.update(b"symlink:");
+        hasher.update(target.as_os_str().as_encoded_bytes());
+        return Ok(());
+    }
+    if meta.len() > *remaining {
+        return Err(FingerprintIssue::ByteLimit);
+    }
+    if !meta.is_file() {
+        return Err(FingerprintIssue::Unreadable);
+    }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let mut file = options
+        .open(full)
+        .map_err(|_| FingerprintIssue::Unreadable)?;
+    let actual = file.metadata().map_err(|_| FingerprintIssue::Unreadable)?;
+    if !actual.is_file() || actual.len() != meta.len() {
+        return Err(FingerprintIssue::Unreadable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if actual.permissions().mode() & 0o111 != 0 {
+            hasher.update(b"executable:");
+        }
+    }
+    hasher.update(actual.len().to_le_bytes());
+    let mut buffer = [0; 8192];
+    let mut read = 0;
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|_| FingerprintIssue::Unreadable)?;
+        if n == 0 {
+            return (read == actual.len())
+                .then_some(())
+                .ok_or(FingerprintIssue::Unreadable);
+        }
+        let bytes = u64::try_from(n).map_err(|_| FingerprintIssue::Unreadable)?;
+        read += bytes;
+        if read > actual.len() {
+            return Err(FingerprintIssue::Unreadable);
+        }
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or(FingerprintIssue::ByteLimit)?;
+        hasher.update(&buffer[..n]);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn compute_workspace_fingerprint_sync(worktree_path: &str) -> WorkspaceFingerprint {
+    let root = Path::new(worktree_path);
+    let is_git_repo = std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success());
+
+    if !is_git_repo {
+        if root
+            .ancestors()
+            .any(|p| p.join(".git").symlink_metadata().is_ok())
+        {
+            return unavailable(None, FingerprintIssue::Git);
+        }
+        return non_git_workspace(root).unwrap_or_else(|issue| unavailable(None, issue));
+    }
+
+    let head_commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let status_output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "-uall",
+        ])
+        .current_dir(root)
+        .output();
+    let Ok(status_res) = status_output else {
+        return unavailable(head_commit, FingerprintIssue::Git);
+    };
+    if !status_res.status.success() {
+        return unavailable(head_commit, FingerprintIssue::Git);
+    }
+    let Ok(status_out) = std::str::from_utf8(&status_res.stdout) else {
+        return unavailable(head_commit, FingerprintIssue::Git);
+    };
+
+    let diff_out = if head_commit.is_some() {
+        let diff_output = std::process::Command::new("git")
+            .args(["diff", "HEAD", "--no-ext-diff", "--no-textconv"])
+            .current_dir(root)
+            .output();
+        match diff_output {
+            Ok(out) if out.status.success() => out.stdout,
+            _ => {
+                return unavailable(head_commit, FingerprintIssue::Git);
+            }
+        }
+    } else {
+        // Unborn repository (no commits yet): combine staged and unstaged diffs.
+        let cached = std::process::Command::new("git")
+            .args(["diff", "--cached", "--no-ext-diff", "--no-textconv"])
+            .current_dir(root)
+            .output();
+        let unstaged = std::process::Command::new("git")
+            .args(["diff", "--no-ext-diff", "--no-textconv"])
+            .current_dir(root)
+            .output();
+        match (cached, unstaged) {
+            (Ok(c), Ok(u)) if c.status.success() && u.status.success() => {
+                let mut combined = c.stdout;
+                combined.extend_from_slice(b"\n--UNSTAGED--\n");
+                combined.extend_from_slice(&u.stdout);
+                combined
+            }
+            _ => {
+                return unavailable(head_commit, FingerprintIssue::Git);
+            }
+        }
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(head_commit.as_deref().unwrap_or("no-head").as_bytes());
+    hasher.update(b"\n--STATUS--\n");
+    // Keep ordinary pre-upgrade status fingerprints stable. Parse the original
+    // NUL-delimited records below without trimming or unquoting any filenames.
+    hasher.update(status_out.replace('\0', "\n").as_bytes());
+    hasher.update(b"\n--DIFF--\n");
+    hasher.update(&diff_out);
+
+    let mut dirty_files = Vec::new();
+    let mut remaining = MAX_UNTRACKED_BYTES;
+    let mut count = 0;
+    let mut issue = None;
+    for record in status_out.split_terminator('\0') {
+        let Some(rel) = record.get(3..).filter(|name| !name.is_empty()) else {
+            issue.get_or_insert(FingerprintIssue::Unreadable);
+            continue;
+        };
+        dirty_files.push(rel.to_owned());
+        if issue.is_none() && record.starts_with("?? ") {
+            count += 1;
+            issue = if count > MAX_UNTRACKED_HASH_FILES {
+                Some(FingerprintIssue::FileCount)
+            } else {
+                hash_untracked_file(root, rel, &mut hasher, &mut remaining).err()
+            };
+        }
+    }
+    if issue.is_some() {
+        return WorkspaceFingerprint {
+            head_commit,
+            fingerprint: "unavailable".into(),
+            dirty_files,
+            issue,
+        };
+    }
+
+    let digest = hex::encode(hasher.finalize());
+    WorkspaceFingerprint {
+        head_commit,
+        fingerprint: digest[..16].to_string(),
+        issue: None,
+        dirty_files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "explicit local Git timing benchmark"]
+    fn benchmark_workspace_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let author = git2::Signature::now("Benchmark", "bench@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "baseline", &tree, &[])
+            .unwrap();
+        let root = dir.path().to_str().unwrap();
+        for count in [0, 1000] {
+            for i in 0..count {
+                std::fs::write(dir.path().join(format!("item-{i}")), [0u8; 8192]).unwrap();
+            }
+            let expected = compute_workspace_fingerprint_sync(root);
+            assert!(expected.issue.is_none() && expected.head_commit.is_some());
+            assert_eq!(expected.dirty_files.len(), count);
+            let mut samples = Vec::new();
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                let actual = compute_workspace_fingerprint_sync(root);
+                samples.push(start.elapsed());
+                assert_eq!(actual.fingerprint, expected.fingerprint);
+            }
+            samples.sort_unstable();
+            println!(
+                "scan count={count} bytes_per_file=8192 p50={:?} p95={:?}",
+                samples[9], samples[18]
+            );
+        }
+    }
+
+    #[test]
+    fn deep_non_git_changes_and_missing_paths_are_not_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/b/c/d/e/f");
+        std::fs::create_dir_all(&path).unwrap();
+        let file = path.join("sample");
+        std::fs::write(&file, "one").unwrap();
+        let before = non_git_workspace(dir.path()).unwrap();
+        std::fs::write(&file, "two").unwrap();
+        assert_ne!(
+            before.fingerprint,
+            non_git_workspace(dir.path()).unwrap().fingerprint
+        );
+        assert_eq!(
+            non_git_workspace(&path.join("absent")).unwrap_err(),
+            FingerprintIssue::Unreadable
+        );
+    }
+}

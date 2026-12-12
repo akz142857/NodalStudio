@@ -127,6 +127,7 @@
   border-radius: var(--ds-radius-group);
 }
 .pipeline-worker-icon svg { width: 21px; height: 21px; }
+.pipeline-worker-identity > div { min-width: 0; }
 .pipeline-worker-identity :is(strong, .pipeline-worker-task, small) {
   display: block;
   max-width: 100%;
@@ -139,8 +140,8 @@
   align-items: center;
   gap: 3px;
   text-align: start;
-  font-size: var(--ds-text-body);
-  font-weight: var(--ds-weight-emphasis);
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
   padding: 0;
   min-height: 22px;
   border: 0;
@@ -175,18 +176,21 @@
 .pipeline-worker-actions .ds-button { padding: 4px; min-width: 28px; color: var(--ds-secondary); }
 .pipeline-worker-actions p { flex-basis: 100%; overflow-wrap: anywhere; color: var(--ds-danger); }
 
+.pipeline-usage > small { display: block; margin-top: 12px; line-height: 1.45; }
 .pipeline-usage-summary { display: flex; align-items: center; gap: 16px; margin-block: 18px; }
 .pipeline-usage-summary svg { width: 74px; flex: none; }
 .pipeline-usage-summary strong { display: block; overflow-wrap: anywhere; margin-bottom: 4px; }
 .pipeline-usage li {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content) 4.6em;
+  grid-template-columns: auto minmax(5em, 1fr) minmax(0, max-content) 4.6em;
   align-items: center;
   column-gap: 7px;
   padding-block: 10px;
   border-top: 1px solid var(--ds-separator);
   overflow-wrap: anywhere;
 }
+.pipeline-usage li[data-long-count="true"] { grid-template-columns: auto minmax(0, 1fr) 4.6em; }
+.pipeline-usage li[data-long-count="true"] strong { grid-area: 2 / 2 / auto / -1; text-align: start; }
 .pipeline-usage li:last-child { padding-bottom: 0; }
 .pipeline-usage li svg { color: var(--brand); }
 .pipeline-usage li strong, .pipeline-usage li small { text-align: end; }
@@ -227,14 +231,14 @@
 }
 @container agent-pipeline (width < 810px) {
   .pipeline-monitor { grid-template-columns: minmax(0, 1fr); }
-  .pipeline-monitor-side { grid-row: 1; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); }
+  .pipeline-monitor-side { grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr)); }
 }
 @container agent-pipeline (width < 650px) {
   .pipeline-monitor-side { display: contents; }
-  .pipeline-usage { grid-row: 1; }
   .pipeline-view-switch span { padding-inline: 6px; }
 }
 @container workers (width < 470px) {
+  .pipeline-worker-identity strong { white-space: normal; overflow-wrap: anywhere; }
   .pipeline-filters h3 { width: 100%; }
   .pipeline-filters select { flex: 1; max-width: 49%; }
   .pipeline-worker-counts > div { padding-inline: 6px; }

@@ -182,6 +182,8 @@ export interface AgentTaskEvidenceBundle {
 }
 
 export interface AgentTaskRecord {
+  relatedFailure?: { taskId: string; runId: string };
+  options?: { priority: number; budget: number; verification: string; confirmEach: boolean };
   id: string;
   repoKey: string;
   title: string;

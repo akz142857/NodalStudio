@@ -33,7 +33,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use serde_json::{Value, json};
 #[cfg(any(test, not(feature = "mac-app-store")))]
-use sha2::{Digest, Sha256};
+mod fingerprint;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) use fingerprint::compute_workspace_fingerprint;
+#[cfg(test)]
+use fingerprint::{MAX_UNTRACKED_BYTES, compute_workspace_fingerprint_sync};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -92,10 +96,6 @@ const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(any(test, not(feature = "mac-app-store")))]
 const MAX_INLINE_REPORT_CHARS: usize = 36_000;
 #[cfg(any(test, not(feature = "mac-app-store")))]
-const MAX_UNTRACKED_HASH_FILES: usize = 64;
-#[cfg(any(test, not(feature = "mac-app-store")))]
-const MAX_UNTRACKED_FILE_BYTES: u64 = 512 * 1024;
-#[cfg(any(test, not(feature = "mac-app-store")))]
 const MAX_CONSECUTIVE_STEP_FAILURES: u32 = 3;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 const MAX_STEP_DISPATCHES: u32 = 6;
@@ -125,6 +125,7 @@ pub(crate) enum AutonomyLevel {
     #[default]
     L2,
     L3,
+    L4,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,6 +176,8 @@ pub(crate) struct OrchestratorTurnConfig {
     #[serde(default)]
     pub background_task_revision: Option<u64>,
     #[serde(default)]
+    pub background_policy_revision: Option<i64>,
+    #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default)]
     pub lead_run_id: Option<String>,
@@ -197,12 +200,23 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FingerprintIssue {
+    FileCount,
+    ByteLimit,
+    Unreadable,
+    Git,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkspaceFingerprint {
     pub head_commit: Option<String>,
     pub fingerprint: String,
     pub dirty_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<FingerprintIssue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2999,7 +3013,12 @@ async fn handle_tool_plan_upsert(
             .filter(|s| !s.is_empty())
             .map_or_else(|| format!("step_{}", idx + 1), ToString::to_string);
         #[cfg(not(feature = "mac-app-store"))]
-        if ctx.config.background_project_path.is_some() && step_id == pipeline::TEST_STEP_ID {
+        if ctx.config.background_project_path.is_some()
+            && matches!(
+                step_id.as_str(),
+                pipeline::TEST_STEP_ID | pipeline::BASELINE_ID
+            )
+        {
             continue;
         }
         if !seen_step_ids.insert(step_id.clone()) {
@@ -3241,7 +3260,7 @@ async fn handle_tool_plan_upsert(
     let needs_human_approval = match ctx.config.autonomy_level {
         AutonomyLevel::L1 => !(prev_human_approved && unchanged_since_approval),
         AutonomyLevel::L2 => has_write_step && !(prev_human_approved && unchanged_since_approval),
-        AutonomyLevel::L3 => false,
+        AutonomyLevel::L3 | AutonomyLevel::L4 => false,
     };
 
     let now = Utc::now().to_rfc3339();
@@ -3578,7 +3597,7 @@ fn build_specialist_prompt(
                  1. DO NOT create, edit, format, rename, or delete ANY file in the workspace.\n\
                  2. DO NOT run git commit, git checkout, git reset, or any command that mutates tracked/untracked files.\n\
                  3. Inspect the actual files/diff directly and report concrete, grounded findings grouped by severity (`P0` blocker, `P1` major, `P2` minor/suggestion) with exact file paths and line numbers.\n\
-                 4. End with an explicit verdict line: `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`."
+                 4. If a fix is needed, include one concise REWORK: line describing the observed defect for the implementation agent, without secrets or commands. End with an explicit verdict line: `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`."
                     .to_string(),
             );
         }
@@ -3588,7 +3607,7 @@ fn build_specialist_prompt(
                  1. Be skeptical by default: trust empirical evidence, not prior claims.\n\
                  2. DO NOT edit source files; run real build/typecheck/lint/test/repro commands to verify each acceptance criterion.\n\
                  3. Report exact commands run, exit statuses, and concrete pass/fail mapping per criterion.\n\
-                 4. End with an explicit verdict line: `VERDICT: PASS` or `VERDICT: FAIL`."
+                 4. For a failure include one concise REWORK: line describing the observed defect without secrets or commands. End with an explicit verdict line: `VERDICT: PASS` or `VERDICT: FAIL`."
                     .to_string(),
             );
         }
@@ -4206,6 +4225,9 @@ async fn execute_prepared_step(
     };
 
     let before_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
+    if before_fp.fingerprint == "unavailable" {
+        return Err("worktree_changed::Cannot verify the checkout. Check file access and keep untracked files within 1024 entries and 32 MiB total.".into());
+    }
     let protect_write = mode == StepExecutionMode::Write
         && matches!(
             ctx.config.autonomy_level,
@@ -4402,7 +4424,8 @@ async fn execute_prepared_step(
     let after_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
     let dirty_files_delta =
         compute_dirty_files_delta(&before_fp.dirty_files, &after_fp.dirty_files);
-    let mutated_workspace = before_fp.fingerprint != after_fp.fingerprint;
+    let mutated_workspace =
+        after_fp.fingerprint == "unavailable" || before_fp.fingerprint != after_fp.fingerprint;
 
     // Decide cancellation once, before writing either the plan or the evidence.
     #[cfg(not(feature = "mac-app-store"))]
@@ -4439,7 +4462,9 @@ async fn execute_prepared_step(
         mode,
         StepExecutionMode::ReadOnly | StepExecutionMode::Verify
     ) && mutated_workspace;
-    let violation_reason = if contract_violation {
+    let violation_reason = if contract_violation && after_fp.fingerprint == "unavailable" {
+        Some("Unable to verify the workspace after this read-only step.".to_owned())
+    } else if contract_violation {
         Some(format!(
             "Read-only/Verify contract violated: workspace fingerprint changed from {} to {} (changed files: {}).",
             before_fp.fingerprint,
@@ -4461,6 +4486,25 @@ async fn execute_prepared_step(
     } else {
         None
     };
+    #[cfg(not(feature = "mac-app-store"))]
+    let (verification, missing) = if let Some(execution) = pipeline
+        && !contract_violation
+        && status_str == "completed"
+    {
+        execution
+            .evaluation(
+                mode,
+                &raw_content,
+                native_evidence.observed_check(),
+                exit_code,
+                &after_fp,
+            )
+            .await
+    } else {
+        (serde_json::Value::Null, false)
+    };
+    #[cfg(feature = "mac-app-store")]
+    let (verification, missing) = (serde_json::Value::Null, false);
     let final_status = if contract_violation {
         "contract_violation".to_string()
     } else if from_pipeline && status_str == "failed" {
@@ -4472,6 +4516,13 @@ async fn execute_prepared_step(
         } else {
             "blocked".to_string()
         }
+    } else if missing && specialist_verdict.as_deref() != Some("REQUEST_CHANGES") {
+        "blocked".to_string()
+    } else if local_test
+        && verification["enforced"] == true
+        && verification["classification"] == "existing"
+    {
+        "completed".to_string()
     } else if from_pipeline
         && (mode == StepExecutionMode::ReadOnly && specialist_verdict.as_deref() != Some("APPROVE")
             || mode == StepExecutionMode::Verify && specialist_verdict.as_deref() != Some("PASS"))
@@ -4624,9 +4675,10 @@ async fn execute_prepared_step(
         "providerFailure": native_evidence.provider_failure,
         "usage": native_evidence.usage,
         "toolOutcomes": native_evidence.tool_outcomes,
+        "verification":verification,
         "localTest": (local_test && cancellation == Some(false) && status_str == "completed").then(|| json!({
             "exitCode": exit_code,
-            "passed": exit_code == Some(0) && !contract_violation
+            "passed": exit_code == Some(0) && !contract_violation && !missing
         })),
         "mutatedWorkspace": mutated_workspace,
         "dirtyFilesDelta": dirty_files_delta,
@@ -5063,220 +5115,6 @@ fn compute_dirty_files_delta(before: &[String], after: &[String]) -> Vec<String>
         }
     }
     delta
-}
-
-#[cfg(any(test, not(feature = "mac-app-store")))]
-pub(crate) async fn compute_workspace_fingerprint(worktree_path: &str) -> WorkspaceFingerprint {
-    let path = worktree_path.to_string();
-    tokio::task::spawn_blocking(move || compute_workspace_fingerprint_sync(&path))
-        .await
-        .unwrap_or_else(|_| WorkspaceFingerprint {
-            head_commit: None,
-            fingerprint: "unavailable".to_string(),
-            dirty_files: Vec::new(),
-        })
-}
-
-#[cfg(any(test, not(feature = "mac-app-store")))]
-fn hash_non_git_workspace(root: &Path, hasher: &mut Sha256, dirty_files: &mut Vec<String>) {
-    fn walk(base: &Path, dir: &Path, depth: usize, entries: &mut Vec<(String, u64, u128)>) {
-        if depth > 4 || entries.len() >= 256 {
-            return;
-        }
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for item in read_dir.flatten() {
-            if entries.len() >= 256 {
-                break;
-            }
-            let path = item.path();
-            let name = item.file_name();
-            if matches!(
-                name.to_str(),
-                Some(".git" | "node_modules" | "target" | ".DS_Store")
-            ) {
-                continue;
-            }
-            if let Ok(meta) = item.metadata() {
-                if meta.is_dir() {
-                    walk(base, &path, depth + 1, entries);
-                } else if meta.is_file() {
-                    let rel = path
-                        .strip_prefix(base)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .to_string();
-                    let mtime_nanos = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    entries.push((rel, meta.len(), mtime_nanos));
-                }
-            }
-        }
-    }
-
-    let mut entries = Vec::new();
-    walk(root, root, 0, &mut entries);
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    hasher.update(b"--NON-GIT-TREE--\n");
-    for (rel, len, mtime) in entries {
-        hasher.update(rel.as_bytes());
-        hasher.update(b":");
-        hasher.update(len.to_le_bytes());
-        hasher.update(b":");
-        hasher.update(mtime.to_le_bytes());
-        hasher.update(b"\n");
-        dirty_files.push(rel);
-    }
-}
-
-#[cfg(any(test, not(feature = "mac-app-store")))]
-#[allow(clippy::too_many_lines)]
-fn compute_workspace_fingerprint_sync(worktree_path: &str) -> WorkspaceFingerprint {
-    let root = Path::new(worktree_path);
-    let is_git_repo = std::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success());
-
-    if !is_git_repo {
-        let mut hasher = Sha256::new();
-        let mut dirty_files = Vec::new();
-        hash_non_git_workspace(root, &mut hasher, &mut dirty_files);
-        let digest = hex::encode(hasher.finalize());
-        return WorkspaceFingerprint {
-            head_commit: None,
-            fingerprint: digest[..16].to_string(),
-            dirty_files,
-        };
-    }
-
-    let head_commit = std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let status_output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain=v1",
-            "-uall",
-        ])
-        .current_dir(root)
-        .output();
-    let Ok(status_res) = status_output else {
-        return WorkspaceFingerprint {
-            head_commit,
-            fingerprint: "unavailable".to_string(),
-            dirty_files: Vec::new(),
-        };
-    };
-    if !status_res.status.success() {
-        return WorkspaceFingerprint {
-            head_commit,
-            fingerprint: "unavailable".to_string(),
-            dirty_files: Vec::new(),
-        };
-    }
-    let status_out = String::from_utf8_lossy(&status_res.stdout).to_string();
-
-    let diff_out = if head_commit.is_some() {
-        let diff_output = std::process::Command::new("git")
-            .args(["diff", "HEAD", "--no-ext-diff"])
-            .current_dir(root)
-            .output();
-        match diff_output {
-            Ok(out) if out.status.success() => out.stdout,
-            _ => {
-                return WorkspaceFingerprint {
-                    head_commit,
-                    fingerprint: "unavailable".to_string(),
-                    dirty_files: Vec::new(),
-                };
-            }
-        }
-    } else {
-        // Unborn repository (no commits yet): combine staged and unstaged diffs.
-        let cached = std::process::Command::new("git")
-            .args(["diff", "--cached", "--no-ext-diff"])
-            .current_dir(root)
-            .output();
-        let unstaged = std::process::Command::new("git")
-            .args(["diff", "--no-ext-diff"])
-            .current_dir(root)
-            .output();
-        match (cached, unstaged) {
-            (Ok(c), Ok(u)) if c.status.success() && u.status.success() => {
-                let mut combined = c.stdout;
-                combined.extend_from_slice(b"\n--UNSTAGED--\n");
-                combined.extend_from_slice(&u.stdout);
-                combined
-            }
-            _ => {
-                return WorkspaceFingerprint {
-                    head_commit,
-                    fingerprint: "unavailable".to_string(),
-                    dirty_files: Vec::new(),
-                };
-            }
-        }
-    };
-
-    let mut hasher = Sha256::new();
-    hasher.update(head_commit.as_deref().unwrap_or("no-head").as_bytes());
-    hasher.update(b"\n--STATUS--\n");
-    hasher.update(status_out.as_bytes());
-    hasher.update(b"\n--DIFF--\n");
-    hasher.update(&diff_out);
-
-    let mut dirty_files = Vec::new();
-    let mut untracked_hashed = 0usize;
-    for line in status_out.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let code = &line[..2];
-        let rel = line[3..].trim();
-        if rel.is_empty() {
-            continue;
-        }
-        dirty_files.push(rel.to_string());
-        if code == "??" && untracked_hashed < MAX_UNTRACKED_HASH_FILES {
-            let full = root.join(rel);
-            if let Ok(meta) = std::fs::metadata(&full)
-                && meta.is_file()
-            {
-                untracked_hashed += 1;
-                hasher.update(b"\n--UNTRACKED:");
-                hasher.update(rel.as_bytes());
-                hasher.update(b":");
-                hasher.update(meta.len().to_le_bytes());
-                if meta.len() <= MAX_UNTRACKED_FILE_BYTES
-                    && let Ok(bytes) = std::fs::read(&full)
-                {
-                    hasher.update(&bytes);
-                }
-            }
-        }
-    }
-
-    let digest = hex::encode(hasher.finalize());
-    WorkspaceFingerprint {
-        head_commit,
-        fingerprint: digest[..16].to_string(),
-        dirty_files,
-    }
 }
 
 #[tauri::command]
@@ -5831,6 +5669,7 @@ mod tests {
             repo_key: "repo_demo".into(),
             background_project_path: None,
             background_task_revision: None,
+            background_policy_revision: None,
             task_id: None,
             lead_run_id: None,
             lead_session_id: "sess_lead".into(),
@@ -6233,6 +6072,56 @@ mod tests {
             verdict_resp["result"]["structuredContent"]["objectiveChecksPassed"],
             false
         );
+    }
+
+    #[test]
+    fn workspace_fingerprint_covers_the_tail_and_rejects_partial_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git2::Repository::init(root).unwrap();
+        let fingerprint = || compute_workspace_fingerprint_sync(root.to_str().unwrap()).fingerprint;
+        for index in 0..65 {
+            std::fs::write(root.join(format!("file-{index:02}")), "a").unwrap();
+        }
+        let before = fingerprint();
+        assert_ne!(before, "unavailable");
+        std::fs::write(root.join("file-64"), "b").unwrap();
+        assert_ne!(before, fingerprint());
+        let large = root.join("large");
+        std::fs::write(&large, vec![1; 524_289]).unwrap();
+        let before = fingerprint();
+        assert_ne!(before, "unavailable");
+        std::fs::write(&large, vec![2; 524_289]).unwrap();
+        assert_ne!(before, fingerprint());
+        std::fs::File::create(large)
+            .unwrap()
+            .set_len(MAX_UNTRACKED_BYTES)
+            .unwrap();
+        assert_eq!(fingerprint(), "unavailable");
+        assert_eq!(
+            compute_workspace_fingerprint_sync(root.to_str().unwrap()).issue,
+            Some(FingerprintIssue::ByteLimit)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_fingerprint_uses_exact_names_and_link_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git2::Repository::init(root).unwrap();
+        let fingerprint = || compute_workspace_fingerprint_sync(root.to_str().unwrap()).fingerprint;
+        let path = root.join(" spaced\nfile ");
+        std::fs::write(&path, "one").unwrap();
+        let before = fingerprint();
+        std::fs::write(&path, "two").unwrap();
+        assert_ne!(before, fingerprint());
+        let target = tempfile::NamedTempFile::new().unwrap();
+        std::os::unix::fs::symlink(target.path(), root.join("link")).unwrap();
+        let linked = fingerprint();
+        assert_ne!(linked, "unavailable");
+        std::fs::write(target.path(), "outside").unwrap();
+        assert_eq!(linked, fingerprint());
     }
 
     #[tokio::test]
@@ -7434,6 +7323,7 @@ mod tests {
             can_edit_workspace: false,
         };
         let fp = WorkspaceFingerprint {
+            issue: None,
             head_commit: Some("abc1234".into()),
             fingerprint: "deadbeef12345678".into(),
             dirty_files: Vec::new(),

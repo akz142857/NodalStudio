@@ -11,7 +11,7 @@ import { ProjectPipelineOverview, type PipelineMonitorProps } from "./ProjectPip
 import { PipelineLanes } from "./PipelineLanes";
 import { currentPipelineTasks } from "./pipeline-presence";
 import { pipelineProgress, pipelineStages } from "./pipeline-progress";
-import { useProjectPipeline } from "./use-project-pipeline";
+import type { useProjectPipeline } from "./use-project-pipeline";
 import "./pipeline-monitor.css";
 
 export interface PipelineView {
@@ -24,8 +24,9 @@ export interface PipelineView {
 }
 
 export function ProjectPipelineBoard({
-  projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange, pageRef,
+  pipeline, projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange, pageRef,
 }: Pick<PipelineMonitorProps, "onOpenConversation" | "onOpenChanges"> & {
+  pipeline: ReturnType<typeof useProjectPipeline>;
   projectPath: string;
   repoKey: string;
   tasks: readonly AgentTaskRecord[];
@@ -42,7 +43,6 @@ export function ProjectPipelineBoard({
   const { t, formatNumber } = useI18n();
   const heading = useId();
   const group = useId();
-  const pipeline = useProjectPipeline(projectPath, repoKey);
   const [creating, setCreating] = useState(false);
   const { search = "", expandedStages = [] } = view;
 

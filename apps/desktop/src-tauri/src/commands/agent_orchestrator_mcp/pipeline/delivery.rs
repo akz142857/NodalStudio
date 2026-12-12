@@ -36,6 +36,8 @@ struct StepResult {
     after_fingerprint: Option<String>,
     specialist_verdict: Option<String>,
     local_test: Option<LocalProof>,
+    #[serde(default)]
+    verification: serde_json::Value,
     artifact_id: Option<String>,
     error: Option<String>,
 }
@@ -50,6 +52,7 @@ struct LocalProof {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HandoffStep {
+    run_id: String,
     step_id: String,
     title: String,
     state: PipelineRunState,
@@ -73,6 +76,15 @@ pub(crate) struct PipelineHandoff {
     criteria: Vec<String>,
     steps: Vec<HandoffStep>,
     local_test_required: bool,
+    policy: Option<snapshot_store::pipeline_store::PipelinePolicy>,
+    autonomy: super::AutonomyLevel,
+    budget: u8,
+    test_command: Option<snapshot_store::pipeline_store::PipelineTestCommand>,
+    project_status: String,
+    goal_verified: bool,
+    task_cancelled: bool,
+    starts: i64,
+    corrections: i64,
 }
 
 impl PipelineHandoff {
@@ -141,6 +153,7 @@ fn assess_delivery(
 ) -> Phase {
     if task_changed
         || !plan.approved
+        || plan.approved_version != Some(plan.version)
         || i64::try_from(plan.version).ok() != Some(submission.plan_version)
     {
         return Phase::Stale;
@@ -210,6 +223,13 @@ fn assess_delivery(
             .steps
             .iter()
             .any(|step| step.mode == StepExecutionMode::Write);
+    if runs
+        .get(TEST_STEP_ID)
+        .and_then(|r| result(r))
+        .is_some_and(|r| r.verification["classification"] == "existing")
+    {
+        return Phase::Blocked;
+    }
     if (has_writes && !review_current) || (local_test_required && !local_test_current) {
         return Phase::Stale;
     }
@@ -221,6 +241,8 @@ fn assess_delivery(
 }
 
 pub(super) fn tail(text: &str) -> String {
+    // Redact before taking a suffix. Cutting first can remove a credential's key.
+    let text = crate::commands::agent_handoffs::redact(text);
     let start = text
         .char_indices()
         .rev()
@@ -240,11 +262,9 @@ pub(crate) async fn get_agent_pipeline_handoff(
     verify_project(&app, &project_path, &repo_key)?;
     let store = &app_state.store;
     let Some(submission) = store
-        .list_pipeline_plans(&repo_key)
+        .latest_pipeline_plan_for_task(&repo_key, &task_id)
         .await
         .map_err(safe_store_error)?
-        .into_iter()
-        .find(|plan| plan.task_id == task_id)
     else {
         return Ok(None);
     };
@@ -279,7 +299,7 @@ pub(crate) async fn get_agent_pipeline_handoff(
     .await
     .map_err(|_| "worktree_changed::The task branch couldn't be inspected.")?;
     let runs = store
-        .list_pipeline_runs(&repo_key)
+        .pipeline_submission_runs(&submission)
         .await
         .map_err(safe_store_error)?;
     let runs = latest_runs(&runs, &submission);
@@ -294,6 +314,20 @@ pub(crate) async fn get_agent_pipeline_handoff(
         local_test_required,
         task.github_issue() && branch_head.is_some(),
     );
+    let (starts, corrections, task_cancelled) = store
+        .pipeline_usage(&submission)
+        .await
+        .map_err(safe_store_error)?;
+    let (phase, goal_verified, project_status) = verify_current(
+        &plan,
+        &submission,
+        &config,
+        &checkout,
+        &runs,
+        task.revision,
+        phase,
+        task_cancelled,
+    );
     let steps = handoff_steps(store, &plan, &submission, &runs).await?;
     let (branch, head_sha) =
         branch_head.map_or((None, None), |(branch, sha)| (Some(branch), Some(sha)));
@@ -305,10 +339,113 @@ pub(crate) async fn get_agent_pipeline_handoff(
         checkout,
         branch,
         head_sha,
-        criteria: plan.acceptance_criteria,
+        criteria: if config.strict() {
+            config.criteria
+        } else {
+            plan.acceptance_criteria
+        },
+        policy: config.policy,
+        autonomy: plan.autonomy_level,
+        budget: config.options.budget,
+        test_command: config.test_command,
+        project_status,
+        goal_verified,
+        task_cancelled,
+        starts,
+        corrections,
         steps,
         local_test_required,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_current(
+    plan: &OrchestratorPlan,
+    submission: &PipelinePlan,
+    config: &ExecutionConfig,
+    checkout: &WorkspaceFingerprint,
+    runs: &HashMap<&str, &PipelineRun>,
+    revision: u64,
+    mut phase: Phase,
+    task_cancelled: bool,
+) -> (Phase, bool, String) {
+    let local_test_required =
+        config.test_command.is_some() && plan.steps.iter().any(|s| s.id == TEST_STEP_ID);
+    let fresh = revision == config.task_revision
+        && plan.approved
+        && plan.approved_version == Some(plan.version)
+        && i64::try_from(plan.version).ok() == Some(submission.plan_version)
+        && plan.approved_snapshot.as_ref()
+            == Some(&super::build_plan_snapshot(
+                &plan.repo_key,
+                &plan.worktree_path,
+                &plan.acceptance_criteria,
+                &plan.constraints,
+                &plan.steps,
+            ))
+        && checkout.fingerprint != "unavailable"
+        && !plan_workspace_changed(plan, checkout);
+    let current = |step: &super::super::OrchestratorPlanStep| {
+        let run = runs.get(step.id.as_str())?;
+        let proof = result(run)?;
+        (fresh
+            && run.state == PipelineRunState::Completed
+            && step.state == "completed"
+            && !step.stale
+            && !step.contract_violation
+            && step.artifact_id.is_some()
+            && proof.artifact_id == step.artifact_id
+            && bound_to_checkout(&proof, checkout))
+        .then_some(proof)
+    };
+    let goal_verified = !task_cancelled
+        && plan.steps.iter().any(|step| {
+            step.mode == StepExecutionMode::ReadOnly
+                && is_independent_verifier(
+                    &step.assignee_role_id,
+                    &plan.steps,
+                    &plan.workspace_writer_role_ids,
+                )
+                && current(step).is_some_and(|proof| {
+                    proof.specialist_verdict.as_deref() == Some("APPROVE")
+                        && (!config.strict()
+                            || (proof.verification["classification"] == "reviewed"
+                                && proof.verification["covered"].as_array().is_some_and(|v| {
+                                    !v.is_empty() && v.len() == config.criteria.len()
+                                })))
+                })
+        });
+    let project = plan
+        .steps
+        .iter()
+        .find(|s| s.id == TEST_STEP_ID)
+        .and_then(current);
+    let project_status = if local_test_required {
+        project
+            .as_ref()
+            .and_then(|check| check.verification["classification"].as_str())
+            .unwrap_or("unknown")
+            .to_owned()
+    } else {
+        "unconfigured".to_owned()
+    };
+    if task_cancelled {
+        phase = Phase::Cancelled;
+    } else if matches!(phase, Phase::Verified | Phase::ReadyForPr) {
+        if !fresh
+            || plan.steps.iter().any(|s| {
+                s.mode == StepExecutionMode::Verify
+                    && current(s).is_none_or(|r| r.specialist_verdict.as_deref() != Some("PASS"))
+            })
+        {
+            phase = Phase::Stale;
+        } else if config.strict()
+            && (!goal_verified || (local_test_required && project_status != "passed"))
+        {
+            phase = Phase::Blocked;
+        }
+    }
+    (phase, goal_verified, project_status)
 }
 
 async fn handoff_steps(
@@ -317,7 +454,23 @@ async fn handoff_steps(
     submission: &PipelinePlan,
     runs: &HashMap<&str, &PipelineRun>,
 ) -> Result<Vec<HandoffStep>, String> {
-    let mut steps = Vec::with_capacity(plan.steps.len());
+    let mut steps = Vec::with_capacity(plan.steps.len() + 1);
+    if let Some(run) = runs.get(super::BASELINE_ID) {
+        steps.insert(
+            0,
+            HandoffStep {
+                run_id: run.id.clone(),
+                step_id: run.step_id.clone(),
+                title: "Project baseline".into(),
+                state: run.state,
+                artifact_id: None,
+                exit_code: None,
+                verdict: None,
+                detail: None,
+            },
+        );
+    }
+
     for step in &plan.steps {
         let Some(run) = runs.get(step.id.as_str()) else {
             continue;
@@ -343,6 +496,7 @@ async fn handoff_steps(
             detail = Some(tail(&artifact.content));
         }
         steps.push(HandoffStep {
+            run_id: run.id.clone(),
             step_id: step.id.clone(),
             title: step.title.clone(),
             state: run.state,
@@ -362,6 +516,12 @@ async fn handoff_steps(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn diagnostics_are_redacted_before_truncation() {
+        let text = format!("password={} end", "secret".repeat(600));
+        assert_eq!(tail(&text), "[REDACTED] end");
+    }
 
     #[test]
     fn publish_branch_resolves_the_verified_head_to_a_full_sha() {
@@ -448,6 +608,7 @@ mod tests {
     fn delivery_requires_the_current_head_and_a_real_test_exit_code() {
         let (plan, submission) = fixture_plan();
         let mut checkout = WorkspaceFingerprint {
+            issue: None,
             head_commit: Some("first-head".into()),
             fingerprint: "verified".into(),
             dirty_files: vec![],
@@ -478,6 +639,24 @@ mod tests {
             )
         };
         assert_eq!(phase(&runs, &checkout), Phase::ReadyForPr);
+        let mut existing = runs.clone();
+        existing[1].result_json=Some(json!({"headCommit":"first-head","afterFingerprint":"verified",
+            "specialistVerdict":"FAIL","verification":{"classification":"existing"},"localTest":{"passed":false,"exitCode":1}}).to_string());
+        assert_eq!(phase(&existing, &checkout), Phase::Blocked);
+        let mut wrong_version = plan.clone();
+        wrong_version.approved_version = Some(0);
+        assert_eq!(
+            assess_delivery(
+                &wrong_version,
+                &submission,
+                &latest_runs(&runs, &submission),
+                &checkout,
+                false,
+                true,
+                true
+            ),
+            Phase::Stale
+        );
         checkout.head_commit = Some("new-head".into());
         assert_eq!(phase(&runs, &checkout), Phase::Stale);
         checkout.head_commit = Some("first-head".into());

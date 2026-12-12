@@ -45,7 +45,26 @@ export function pipelineRunDisplayState(run: PipelineRun): PipelineRunState | "c
   return isPipelineImplementation(run) ? "running" : "checking";
 }
 
+interface PipelineContextSource {
+  stepId: string;
+  engine: PipelineRun["engine"];
+  planVersion: number;
+  attempt: number;
+  runId: string;
+}
+
+export type VerificationStatus = "incomplete" | "environment" | "passed" | "existing" | "regression" | "mixed" | "unstable"
+  | "baseline_failure" | "uncertain" | "missing_evidence" | "reviewed" | "unconfigured" | "unknown";
+export interface PipelinePolicy {
+  revision: number;
+  autonomy: "L1" | "L2" | "L3" | "L4" | null;
+  rollout: "off" | "observe" | "verify" | "auto";
+}
+
 interface PipelineRunResult {
+  verification?: { classification: VerificationStatus; count?: number; failed?: number; baselineFailed?: number; covered?: number[] };
+  hasConversation?: boolean;
+  context?: { resumed: PipelineContextSource | null; sources: PipelineContextSource[] };
   error?: unknown;
   recoveryReason?: unknown;
   artifactId?: unknown;
@@ -54,7 +73,7 @@ interface PipelineRunResult {
   providerSessionId?: unknown;
   contractViolation?: unknown;
   executionStatus?: "completed" | "failed";
-  providerFailure?: "rate_limit" | "connection" | null;
+  providerFailure?: "rate_limit" | "connection" | "model_unavailable" | null;
   exitCode?: number | null;
   toolOutcomes?: Pick<AgentToolActivity, "category" | "phase" | "exitCode">[];
   usage?: { totalTokens?: unknown };
@@ -79,6 +98,7 @@ export interface PipelineEvent {
 }
 
 export interface ProjectPipeline {
+  policy?: PipelinePolicy;
   limits: PipelineProjectLimits;
   testCommand?: PipelineTestCommand | null;
   packaging?: PipelinePackagingConfig | null;
@@ -98,6 +118,15 @@ export interface PipelinePackagingConfig {
 }
 
 export interface PipelineHandoff {
+  policy?: PipelinePolicy | null;
+  testCommand?: PipelineTestCommand | null;
+  autonomy?: PipelinePolicy["autonomy"];
+  budget?: number;
+  taskCancelled?: boolean;
+  corrections?: number;
+  starts?: number;
+  goalVerified?: boolean;
+  projectStatus?: VerificationStatus;
   planId: string;
   planVersion: number;
   phase: "waiting" | "blocked" | "cancelled" | "needs_changes" | "stale" | "verified" | "ready_for_pr";
@@ -107,6 +136,7 @@ export interface PipelineHandoff {
   criteria: string[];
   localTestRequired: boolean;
   steps: {
+    runId: string;
     stepId: string;
     title: string;
     state: PipelineRunState;
@@ -141,6 +171,8 @@ export interface PipelineProjectLimits {
 }
 
 export type PipelineAction =
+  | { kind: "set_policy"; policy: PipelinePolicy }
+  | { kind: "cancel_task"; planId: string; planVersion: number }
   | { kind: "confirm_merge"; proof: {
       taskId: string; taskRevision: number; planId: string; planVersion: number;
       host: string; owner: string; repo: string; number: number; headSha: string;
@@ -149,15 +181,16 @@ export type PipelineAction =
   | { kind: "cancel"; runId: string }
   | { kind: "decide"; decisionId: string; approved: boolean }
   | { kind: "recover"; runId: string; fingerprint: string; retry: boolean }
-  | { kind: "configure"; limits: PipelineProjectLimits }
-  | { kind: "set_test_command"; command: PipelineTestCommand | null }
-  | { kind: "set_packaging"; config: PipelinePackagingConfig | null };
+  | { kind: "configure"; revision?: number; limits: PipelineProjectLimits }
+  | { kind: "set_test_command"; revision?: number; command: PipelineTestCommand | null }
+  | { kind: "set_packaging"; revision?: number; config: PipelinePackagingConfig | null };
 
 export interface PipelineRecovery {
   workspace: WorkspaceFingerprint;
   requiresReapproval: boolean;
 }
 
+/** Current project state plus at most the newest 200 events after the cursor, in ascending order. */
 export function getAgentPipeline(projectPath: string, repoKey: string, after: number): Promise<ProjectPipeline> {
   return invoke("get_agent_pipeline", { projectPath, repoKey, after });
 }

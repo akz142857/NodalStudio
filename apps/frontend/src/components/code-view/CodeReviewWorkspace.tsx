@@ -12,11 +12,12 @@ import {
   resolveCodeProjectRepoKey,
   type CodeChangeComparison, type CodeDefinitionRequest, type CodeDefinitionTarget, type CodeExtension, type CodeExtensionPlatform, type CodeIndexChange,
   type CodeFileOpenRequest, type CodeFinderAction, type CodeFinderTarget, type CodeLanguageStatus, type CodeNewEntryKind, type CodePasteResult, type CodeReviewChange, type CodeReviewChanges,
-  type CodeRestoreChanges, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSavedProjectGroup, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
+  type CodeRestoreChanges, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
 import { setUpdateBlocker } from "../../platform/update-guard";
-import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
+import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
+import { forgetRemovedProject, projectMutationScope, useStartupProject } from "./use-startup-project";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
@@ -138,55 +139,14 @@ import "./code-review.css";
 
 const compactFoldersKey = "nodalstudio:code-review:compact-folders";
 const confirmFinderPasteKey = "nodalstudio:code-review:confirm-finder-paste";
-const lastProjectIdKey = "nodalstudio:code-review:last-project-id";
 const basename = (path: string) => path.split("/").at(-1) ?? path;
 const folderName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const noChanges: readonly CodeReviewChange[] = [];
-const projectMutationScope = { id: "code-review-active-project" };
 const gitRevisionInterval = 2_000;
 const AUTO_FETCH_COOLDOWN_MS = 5 * 60 * 1000;
 const lastAutoFetchByProject = new Map<string, number>();
 const changeMarks = { added: "A", untracked: "U", modified: "M", deleted: "D", renamed: "R", conflict: "!" } as const;
 const reviewMarks = { reviewed: "check", needsChanges: "error", recheck: "refresh" } as const;
-
-function readLastProjectId(): string | undefined {
-  try {
-    const value = window.localStorage.getItem(lastProjectIdKey)?.trim();
-    return value || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function writeLastProjectId(id: string | undefined) {
-  try {
-    if (id) {
-      window.localStorage.setItem(lastProjectIdKey, id);
-      syncWorkspaceRecordInBackground({
-        entityType: "user_preference",
-        scopeKey: "global",
-        recordKey: lastProjectIdKey,
-        payloadJson: JSON.stringify({ value: id }),
-      });
-    } else {
-      window.localStorage.removeItem(lastProjectIdKey);
-      deleteWorkspaceRecordInBackground("user_preference", "global", lastProjectIdKey);
-    }
-  } catch { /* ignore storage errors */ }
-}
-
-function firstSavedProject(
-  savedProjects: readonly CodeSavedProject[],
-  groups: readonly CodeSavedProjectGroup[],
-): CodeSavedProject | undefined {
-  const pinned = savedProjects.find((entry) => entry.pinned);
-  if (pinned) return pinned;
-  for (const group of groups) {
-    const member = savedProjects.find((entry) => entry.groupId === group.id);
-    if (member) return member;
-  }
-  return savedProjects.find((entry) => !entry.pinned && !entry.groupId) ?? savedProjects[0];
-}
 
 type CodeSidebarProps = { sidebarId: string; sidebarOpen: boolean; setSidebarOpen: (open: boolean) => void };
 type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
@@ -230,7 +190,6 @@ type WorkspaceViewMemory = {
   projectFilter: string;
   projectScrollTop: number;
   changesView: RequestedChangesView;
-  autoRestoreDone: boolean;
 };
 
 const reviewContexts = new WeakMap<CodeReviewPlatform, Map<string, ReviewContext>>();
@@ -400,18 +359,14 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     setShowProjects(next);
   }, []);
   const [changesView, setChangesView] = useState<RequestedChangesView>(rememberedWorkspace?.changesView ?? "local");
-  const [autoRestoreDone, setAutoRestoreDone] = useState(rememberedWorkspace?.autoRestoreDone ?? false);
-  const autoRestoreInFlightRef = useRef(false);
-  const projectOpenRevisionRef = useRef(0);
   useLayoutEffect(() => {
     workspaceViewMemories.set(api, {
       showProjects,
       projectFilter,
       projectScrollTop: projectScrollTopRef.current,
       changesView,
-      autoRestoreDone,
     });
-  }, [api, autoRestoreDone, changesView, projectFilter, showProjects]);
+  }, [api, changesView, projectFilter, showProjects]);
   const [prevFileOpenRequest, setPrevFileOpenRequest] = useState(fileOpenRequest);
   if (fileOpenRequest !== prevFileOpenRequest) {
     setPrevFileOpenRequest(fileOpenRequest);
@@ -432,7 +387,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     networkMode: "always",
     scope: projectMutationScope,
     mutationFn: ({ id, path }: { id: string; path: string }) => {
-      projectOpenRevisionRef.current += 1;
       return api.switchWorktree!(id, path);
     },
     onSuccess: (next) => {
@@ -497,9 +451,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     scope: projectMutationScope,
     mutationFn: async (input: ProjectAction) => {
       setNotification(null);
-      if (input.kind === "add" || input.kind === "open" || input.kind === "relocate" || input.kind === "remove") {
-        projectOpenRevisionRef.current += 1;
-      }
       if (input.kind === "add") return api.choose();
       if (input.kind === "open") return library?.open(input.id);
       if (input.kind === "relocate") return library?.relocate(input.id);
@@ -531,9 +482,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       setNotification({ text, tone: "error" });
     },
     onSuccess: async (result, input) => {
-      if (input.kind === "remove" && readLastProjectId() === input.id) {
-        writeLastProjectId(undefined);
-      }
+      if (input.kind === "remove") forgetRemovedProject(input.id);
       if (result || input.kind === "remove") {
         const quick = input.kind === "add" && input.quickOpen;
         const enterFiles = (input.kind === "open" || input.kind === "add") && !quick;
@@ -553,7 +502,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       if (library) await client.invalidateQueries({ queryKey: codeReviewKeys.projects });
     },
   });
-  const projectBusy = managing || worktreeSwitch.isPending;
   const refreshActiveRef = useRef<(() => void) | undefined>(undefined);
   const finderPastePending = useRef(false);
   const runFinder = async (target: CodeFinderTarget, action: CodeFinderAction, intoParent = false) => {
@@ -631,82 +579,14 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
       ] : []),
     ];
   };
-  const savedProjects = useMemo(() => {
-    if (!catalogEntries) return undefined;
-    const collator = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
-    return [...catalogEntries].sort((a, b) => collator.compare(a.name, b.name)
-      || collator.compare(a.path, b.path) || a.id.localeCompare(b.id));
-  }, [locale, catalogEntries]);
-  const firstProject = useMemo(
-    () => (savedProjects ? firstSavedProject(savedProjects, projects.data?.groups ?? []) : undefined),
-    [projects.data?.groups, savedProjects],
-  );
-  if (!autoRestoreDone && (!library || project.data || (!project.isPending && !projects.isPending && (projects.isError || !firstProject)))) {
-    setAutoRestoreDone(true);
-  }
-  const awaitingStartupRestore = Boolean(
-    library
-    && !autoRestoreDone
-    && !project.isPending
-    && !project.data
-    && !projects.isError
-    && (projects.isPending || Boolean(firstProject)),
-  );
-  useEffect(() => {
-    if (project.data?.savedProjectId) writeLastProjectId(project.data.savedProjectId);
-  }, [project.data?.savedProjectId]);
-  useEffect(() => {
-    if (!library || autoRestoreDone || autoRestoreInFlightRef.current) return;
-    if (project.isPending || project.data || projects.isPending || projects.isError || !savedProjects || !firstProject) return;
-    autoRestoreInFlightRef.current = true;
-    const rememberedId = readLastProjectId();
-    const rememberedProject = rememberedId
-      ? savedProjects.find((entry) => entry.id === rememberedId)
-      : undefined;
-    const targetId = rememberedProject?.id ?? firstProject.id;
-    const fallbackId = rememberedProject && firstProject.id !== rememberedProject.id ? firstProject.id : undefined;
-    const revision = ++projectOpenRevisionRef.current;
-    let cancelled = false;
-    let settled = false;
-    void (async () => {
-      let opened: CodeReviewProject | null | undefined;
-      try {
-        opened = await library.open(targetId);
-      } catch {
-        if (!cancelled && projectOpenRevisionRef.current === revision && fallbackId) {
-          try {
-            opened = await library.open(fallbackId);
-          } catch {
-            opened = undefined;
-          }
-        }
-      } finally {
-        settled = true;
-        autoRestoreInFlightRef.current = false;
-      }
-      if (cancelled) return;
-      if (projectOpenRevisionRef.current !== revision) {
-        setAutoRestoreDone(true);
-        return;
-      }
-      if (opened && !client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)) {
-        setChangesView("local");
-        setActivePrDiff(null);
-        setUnmatchedTaskUrl(null);
-        setWorktreeFocus(undefined);
-        resetWorktreeSwitch();
-        client.setQueryData(codeReviewKeys.current, opened);
-        setAutoRestoreDone(true);
-        await client.invalidateQueries({ queryKey: codeReviewKeys.projects });
-      } else {
-        setAutoRestoreDone(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (!settled) autoRestoreInFlightRef.current = false;
-    };
-  }, [api, autoRestoreDone, client, firstProject, library, project.data, project.isPending, projects.isError, projects.isPending, resetWorktreeSwitch, savedProjects]);
+  const { savedProjects, awaitingStartupRestore } = useStartupProject(library, project, projects, locale, () => {
+    setChangesView("local");
+    setActivePrDiff(null);
+    setUnmatchedTaskUrl(null);
+    setWorktreeFocus(undefined);
+    resetWorktreeSwitch();
+  });
+  const projectBusy = managing || worktreeSwitch.isPending || awaitingStartupRestore;
   const focusProjectsFrameRef = useRef(0);
   const focusProjectsFilter = useCallback(() => {
     setSidebarOpen(true);
@@ -798,7 +678,6 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         const matchedSaved = bindings.find((entry): entry is CodeSavedProject => Boolean(entry));
         if (matchedSaved) {
           try {
-            projectOpenRevisionRef.current += 1;
             const opened = await library.open(matchedSaved.id);
             if (!active || seq !== pendingUrlRouteSeqRef.current) return;
             setActivePrDiff(null);
@@ -840,7 +719,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
         onClick={library ? openProjectList : () => manage({ kind: "add" })} />
     : <Button variant="primary" busy={projectBusy} onClick={() => manage({ kind: "add" })}><ActionIcon name="folder" />{t("codeReview.openFolder")}</Button>;
   const missingProject = String(actionError) === "codeReviewSavedProjectUnavailable";
-  const panel = library ? <CodeProjectsPanel projects={savedProjects ?? []} groups={projects.data?.groups ?? []} currentId={project.data?.savedProjectId}
+  const panel = library ? <CodeProjectsPanel projects={savedProjects} groups={projects.data?.groups ?? []} currentId={project.data?.savedProjectId}
     filter={projectFilter} onFilterChange={setProjectFilter} scrollTopRef={projectScrollTopRef}
     onBack={project.data ? closeProjectList : undefined} backLabel={t("codeReview.tasks.backToFiles")}
     animateIn={explorerTransition === "to-projects"}
@@ -850,7 +729,7 @@ export function CodeReviewWorkspace({ api, layoutStore: suppliedLayoutStore, all
     loading={projects.isPending} loadFailed={projects.isError} onRetry={() => { void projects.refetch(); }}
     onAction={manage} onActionAsync={manageAsync} /> : undefined;
   const switcher = library && project.data ? <CodeProjectSwitcher name={project.data.name} currentId={project.data.savedProjectId}
-    projects={savedProjects ?? []} groups={projects.data?.groups ?? []} busy={projectBusy}
+    projects={savedProjects} groups={projects.data?.groups ?? []} busy={projectBusy}
     showBack onAction={manage} onManage={openProjectList} /> : undefined;
   const renderOutline = useCallback((outline?: React.ReactNode) => (
     <CodeOutlinePane layoutStore={layoutStore} outlineId={outlineId} outlineOpen={outlineOpen}>{outline}</CodeOutlinePane>

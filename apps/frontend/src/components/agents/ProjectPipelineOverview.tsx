@@ -31,7 +31,7 @@ export interface PipelineMonitorProps {
   children: ReactNode;
 }
 
-const order = { running: 0, awaiting_approval: 1, interrupted: 2, blocked: 3, failed: 4, claimed: 5, queued: 6, completed: 7, cancelled: 8 };
+const order = { awaiting_approval: 0, interrupted: 1, failed: 2, blocked: 3, running: 4, claimed: 5, queued: 6, completed: 7, cancelled: 8 };
 
 export function ProjectPipelineOverview({
   projectPath, repoKey, tasks, submissions, plansByTask, allRuns, engine, status, onFilter,
@@ -43,7 +43,8 @@ export function ProjectPipelineOverview({
     const task = byTask.get(submission.taskId);
     const plan = plansByTask?.get(submission.taskId);
     const steps = plan?.id === submission.planId && plan.version === submission.planVersion ? plan.steps : [];
-    return runs.map(run => ({ run, task, path: submission.worktreePath, step: steps.find(item => item.id === run.stepId) }));
+    const byId = new Map(steps.map(step => [step.id, step]));
+    return runs.map(run => ({ run, task, path: submission.worktreePath, step: byId.get(run.stepId) }));
   });
   const engines = [...new Set(rows.map(({ run }) => run.engine))].sort();
   const filtered = Boolean(engine || status);
@@ -88,21 +89,21 @@ export function ProjectPipelineOverview({
       <ul className="pipeline-worker-list">
         {visible.map(({ run, task, path, step }) => {
           const state = pipelineRunDisplayState(run);
-          const title = task?.title ?? step?.title ?? run.stepId;
-          const detail = task && run.engine !== "local_test" ? step?.title ?? t(run.writes
-            ? "agentsWorkspace.orchestrator.modeWrite" : "agentsWorkspace.orchestrator.modeReadOnly") : null;
+          const title = !task ? step?.title ?? run.stepId
+            : run.engine === "local_test" ? t("agentPipeline.detail.test")
+            : step?.title || t(run.writes ? "agentPipeline.detail.implement" : "agentPipeline.detail.review");
           const engineName = t(`agentPipeline.engine.${run.engine}`);
-          const subtitle = detail ? `${engineName} · ${detail}` : engineName;
           return <li key={run.id}>
             <div className="pipeline-worker-identity">
               <span className="pipeline-worker-icon" data-brand={run.engine}>
                 {run.engine === "local_test" ? <ActionIcon name="terminal" /> : <AgentEngineBrandIcon tool={run.engine} />}
               </span>
               <div>
+                <strong title={title}>{title}</strong>
                 {task ? <button type="button" className="pipeline-worker-task" onClick={() => onOpenTask(task)}
-                  aria-label={t("agentPipeline.roster.openTask", { task: title })} title={title}><span>{title}</span><ActionIcon name="chevronRight" /></button>
-                  : <strong>{title}</strong>}
-                <small title={subtitle}>{subtitle}</small>
+                  aria-label={t("agentPipeline.roster.openTask", { task: task.title })} title={task.title}>
+                  <span>{engineName} · {task.title}</span><ActionIcon name="chevronRight" /></button>
+                  : <small>{engineName}</small>}
               </div>
             </div>
             <span className="pipeline-worker-state" data-state={state}>{t(`agentPipeline.state.${state}`)}</span>

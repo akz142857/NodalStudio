@@ -119,6 +119,7 @@ function transport() {
       case "get_agent_pipeline": return pipelineFixture ?? {
         plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
       };
+      case "update_agent_pipeline": return true;
       case "get_agent_pipeline_handoff": return null;
       case "read_agent_handoff": return null;
       case "list_agent_project_memory": return [];
@@ -300,6 +301,155 @@ describe("project-native Codex conversations", () => {
     expect(canvas()).not.toBeVisible();
   });
 
+  it("saves the verification rollout against the displayed revision without executing commands", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const policy = { revision: 7, autonomy: "L4", rollout: "observe" } as const;
+    pipelineFixture = { policy, plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
+    render(workspace(project(tree), query));
+    const settings = await screen.findByRole("button", { name: "Project settings" });
+    await waitFor(() => expect(settings).toBeEnabled());
+    fireEvent.click(settings);
+    const dialog = within(screen.getByRole("dialog", { name: "Project settings" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Verification" }));
+    fireEvent.change(dialog.getByRole("combobox"), { target: { value: "auto" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Save verification" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
+      repoKey: "repo", projectPath: main, action: { kind: "set_policy", policy: { ...policy, rollout: "auto" } },
+    }));
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("edits project settings before the first task and preserves drafts across refreshes", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(workspace(project(tree), query));
+    const settings = await screen.findByRole("button", { name: "Project settings" });
+    await waitFor(() => expect(settings).toBeEnabled());
+    fireEvent.click(settings);
+    const dialog = screen.getByRole("dialog", { name: "Project settings" });
+    const panel = within(dialog);
+    expect(panel.getByRole("spinbutton", { name: "Project total" })).toHaveValue(2);
+    fireEvent.click(panel.getByRole("button", { name: "Tests" }));
+    fireEvent.click(panel.getByRole("checkbox"));
+    const program = panel.getByPlaceholderText("pnpm");
+    fireEvent.change(program, { target: { value: "python3" } });
+    fireEvent.change(panel.getByPlaceholderText("test"), { target: { value: "-B\n-m\nunittest\n-v" } });
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    expect(program).toHaveValue("python3");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.click(panel.getByRole("button", { name: "Continue editing" }));
+    expect(program).toHaveValue("python3");
+    fireEvent.click(panel.getByRole("button", { name: "Save test command" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
+      repoKey: "repo", projectPath: main, action: { kind: "set_test_command", command: {
+        program: "python3", args: ["-B", "-m", "unittest", "-v"],
+      } },
+    }));
+    await panel.findByText("Settings saved");
+    fireEvent.click(panel.getByRole("button", { name: "Packaging" }));
+    expect(panel.getByRole("checkbox")).not.toBeChecked();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(dialog).not.toBeInTheDocument();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit save to remove a project test and blocks overwriting newer settings", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    pipelineFixture = { limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
+      plans: [], runs: [], events: [], testCommand: { program: "python3", args: ["-B"] } };
+    render(workspace(project(tree), query));
+    const settings = await screen.findByRole("button", { name: "Project settings" });
+    await waitFor(() => expect(settings).toBeEnabled());
+    fireEvent.click(settings);
+    const dialog = within(screen.getByRole("dialog", { name: "Project settings" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Tests" }));
+    fireEvent.change(dialog.getByPlaceholderText("pnpm"), { target: { value: "python" } });
+    pipelineFixture = { ...pipelineFixture, testCommand: { program: "npm", args: ["test"] } };
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    const submit = dialog.getByRole("button", { name: "Save test command" });
+    await waitFor(() => expect(submit).toBeDisabled());
+    expect(dialog.getByPlaceholderText("pnpm")).toHaveValue("python");
+    fireEvent.click(dialog.getByRole("button", { name: "Concurrency" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Discard changes" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Tests" }));
+    expect(dialog.getByPlaceholderText("pnpm")).toHaveValue("npm");
+    fireEvent.click(dialog.getByRole("checkbox"));
+    expect(invoke).not.toHaveBeenCalledWith("update_agent_pipeline", expect.anything());
+    fireEvent.click(dialog.getByRole("button", { name: "Save test command" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("update_agent_pipeline", {
+      repoKey: "repo", projectPath: main, action: { kind: "set_test_command", command: null },
+    }));
+  });
+
+  it("keeps the project policy separate from the global default and other projects", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const key = "nodalstudio.agents.leadPrefs.v1";
+    localStorage.setItem(key, JSON.stringify({ autonomy: "L2", pipelineByRepo: { other: "L1" } }));
+    const first = render(workspace(project(tree), query));
+    const select = await screen.findByRole("combobox", { name: "Project autonomy" });
+    expect(select).toHaveDisplayValue("Use global · L2");
+    fireEvent.change(select, { target: { value: "L4" } });
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ autonomy: "L2", pipelineByRepo: { repo: "L4", other: "L1" } });
+    first.unmount();
+    render(workspace(project(tree), query));
+    const restored = await screen.findByRole("combobox", { name: "Project autonomy" });
+    expect(restored).toHaveValue("L4");
+    fireEvent.change(restored, { target: { value: "" } });
+    expect(restored).toHaveDisplayValue("Use global · L2");
+    expect(JSON.parse(localStorage.getItem(key)!)).toHaveProperty("pipelineByRepo", { other: "L1" });
+  });
+
+  it("dismisses the drawer outside without consuming the workflow click or stealing its focus", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const view = render(workspace(project(tree), query));
+    await screen.findByRole("radio", { name: "Workers and activity" });
+    const chat = await screen.findByRole("button", { name: "Chat with Taoist Brows" });
+    fireEvent.click(chat);
+    const drawer = screen.getByRole("region", { name: "Temporary conversation" });
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Context" }));
+    expect(drawer).toBeVisible();
+    const workers = screen.getByRole("radio", { name: "Workers and activity" });
+    workers.focus();
+    fireEvent.click(workers);
+    expect(workers).toBeChecked();
+    expect(workers).toHaveFocus();
+    expect(drawer).not.toBeVisible();
+
+    fireEvent.click(chat);
+    fireEvent.click(view.container.querySelector(".agents-pipeline-page")!);
+    expect(drawer).not.toBeVisible();
+    fireEvent.click(chat);
+    fireEvent.click(view.container.querySelector(".agents-workspace-main > header")!);
+    expect(drawer).not.toBeVisible();
+  });
+
+  it("keeps exiting content inert and ignores a superseded exit when the agent reopens", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(workspace(project(tree), query));
+    await screen.findByRole("radio", { name: "Workers and activity" });
+    const chat = await screen.findByRole("button", { name: "Chat with Taoist Brows" });
+    fireEvent.click(chat);
+    const drawer = screen.getByRole("region", { name: "Temporary conversation" });
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    Object.defineProperty(drawer, "getAnimations", { value: () => [{ finished }] });
+    fireEvent.click(screen.getByRole("button", { name: "Close conversation" }));
+    expect(drawer).toHaveAttribute("inert");
+    expect(drawer).not.toHaveAttribute("hidden");
+    expect(chat).toHaveFocus();
+    fireEvent.click(chat);
+    await act(async () => { finish(); await finished; });
+    expect(drawer).toBeVisible();
+    expect(drawer).not.toHaveAttribute("inert");
+    fireEvent.keyDown(drawer, { key: "Escape" });
+    await waitFor(() => expect(drawer).not.toBeVisible());
+  });
+
   it("keeps read-only PR tasks out of writable project planning", async () => {
     await saveAgentTask({
       id: "review-only", repoKey: "repo", title: "Audit PR", goal: "Review changes",
@@ -332,6 +482,7 @@ describe("project-native Codex conversations", () => {
     query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
     const view = render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
     fireEvent.click(await screen.findByRole("button", { name: /Export selected rows.*Ready to plan/ }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Project autonomy" }), { target: { value: "L2" } });
     const taskPage = view.container.querySelector(".agents-pipeline-page");
     fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
     expect(taskPage).toBeVisible();
@@ -342,6 +493,7 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
     const planningCall = vi.mocked(runAgentCliTurn).mock.calls[0][0];
     expect(planningCall.projectMemoryRepoKey).toBe("repo");
+    expect(planningCall.orchestration?.autonomyLevel).toBe("L2");
     expect(planningCall.nativeSession?.localSessionId).toMatch(/.+/);
     expect(invoke).toHaveBeenCalledWith("code_review_create_managed_worktree", expect.objectContaining({
       projectId: "code", authorizeCreatedCheckout: true,
@@ -438,7 +590,13 @@ describe("project-native Codex conversations", () => {
     expect(drawerQueries.getByRole("tabpanel", { name: "Task" })).toBeVisible();
     fireEvent.click(drawerQueries.getByRole("tab", { name: "Chat" }));
     expect(drawerQueries.getByText("Updated cart.py.")).toBeVisible();
-    expect(screen.getByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    fireEvent.click(screen.getByRole("heading", { name: "Task pipeline" }));
+    expect(drawer).not.toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Chat with Live builder" }));
+    expect(drawerQueries.getByText("Updated cart.py.")).toBeVisible();
+    fireEvent.click(drawerQueries.getByRole("button", { name: "Open task" }));
+    expect(drawer).not.toBeVisible();
+    expect(screen.getByRole("heading", { name: task.title })).toBeVisible();
     expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 

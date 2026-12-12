@@ -51,8 +51,10 @@ export function PipelineTaskConversation({
   const answers = codexAnswerItems(nativeMessages);
   const progress = nativeMessages.filter(item => item.phase !== "final_answer" && item.phase !== "partial_answer"
     && !answers.includes(item) && item.text.trim());
-  const reply = report.data?.content || savedRun?.responseText || localSnapshot?.text;
-  const output: AgentMessageBlock[] = answers.length && !report.data?.content
+  const content = pipelineRun && report.data?.planId === pipelineRun.planId && report.data.stepId === pipelineRun.stepId
+    ? report.data.content : undefined;
+  const reply = content || savedRun?.responseText || localSnapshot?.text;
+  const output: AgentMessageBlock[] = answers.length && !content
     ? answers.map((item, index) => ({
       type: "markdown", id: item.id, text: item.text, streaming: Boolean(live) && index === answers.length - 1,
     }))

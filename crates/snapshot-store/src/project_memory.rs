@@ -61,6 +61,20 @@ impl LocalSnapshotStore {
         entry: &ProjectMemoryEntry,
     ) -> Result<(), SnapshotStoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // A session may be deleted between the command's lookup and this write.
+        let available: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM local_agent_sessions
+             WHERE repository_id=? AND local_session_id=? AND state<>2)",
+        )
+        .bind(&entry.repository_id)
+        .bind(&entry.source_session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !available {
+            return Err(SnapshotStoreError::KnowledgeConflict(
+                "The source conversation is unavailable in this project.".into(),
+            ));
+        }
         if let Some(id) = &entry.supersedes_id {
             let result = sqlx::query("UPDATE local_project_memory SET status='superseded' WHERE repository_id=? AND id=? AND status='active'")
                 .bind(&entry.repository_id).bind(id).execute(&mut *tx).await?;
