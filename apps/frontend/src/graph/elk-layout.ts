@@ -127,8 +127,7 @@ export function restoreLayout(snapshotFingerprint: string, nodes: TableNode[]): 
       localStorage.getItem(legacyLayoutStorageKey(snapshotFingerprint));
     if (!raw) return null;
     const stored = JSON.parse(raw) as Record<string, StoredNodeLayout>;
-    if (!nodes.every((node) => validPosition(stored[node.id]))) return null;
-    return nodes.map((node) => applyStoredNodeLayout(node, stored[node.id]));
+    return applyStoredPositions(nodes, stored);
   } catch {
     return null;
   }
@@ -138,8 +137,15 @@ export function applyStoredPositions(
   nodes: TableNode[],
   positions: Record<string, CanvasNodeLayout> | undefined,
 ): TableNode[] | null {
-  if (!positions || !nodes.every((node) => validPosition(positions[node.id]))) return null;
-  return nodes.map((node) => applyStoredNodeLayout(node, positions[node.id]));
+  if (!positions) return null;
+  const restored: TableNode[] = [];
+  for (const node of nodes) {
+    const legacy = node.data.legacyLayoutId;
+    const saved = positions[node.id] ?? (legacy ? positions[legacy] : undefined);
+    if (!saved || !validPosition(saved)) return null;
+    restored.push(applyStoredNodeLayout(node, saved));
+  }
+  return restored;
 }
 
 /** Restore existing nodes exactly and place only missing nodes around them. */
@@ -155,17 +161,30 @@ export async function restoreOrExtendLayout(nodes: TableNode[], edges: Edge[], p
 }
 
 export function persistLayout(snapshotFingerprint: string, nodes: TableNode[]): void {
-  localStorage.setItem(layoutStorageKey(snapshotFingerprint), JSON.stringify(serializeCanvasLayout(nodes)));
+  const old = localStorage.getItem(layoutStorageKey(snapshotFingerprint)) ?? localStorage.getItem(legacyLayoutStorageKey(snapshotFingerprint));
+  let previous: Record<string, CanvasNodeLayout> | undefined;
+  if (old) {
+    try { previous = JSON.parse(old) as Record<string, CanvasNodeLayout>; } catch { /* Unreadable legacy cache. */ }
+  }
+  localStorage.setItem(layoutStorageKey(snapshotFingerprint), JSON.stringify(serializeCanvasLayout(nodes, previous)));
   localStorage.removeItem(legacyLayoutStorageKey(snapshotFingerprint));
 }
 
-export function serializeCanvasLayout(nodes: TableNode[]): Record<string, CanvasNodeLayout> {
-  return Object.fromEntries(nodes.map((node) => [node.id, {
+export function serializeCanvasLayout(nodes: TableNode[], previous?: Record<string, CanvasNodeLayout>): Record<string, CanvasNodeLayout> {
+  // Retain original dotted coordinates for rollback. Ambiguous aliases
+  // are never assigned to either node during restore.
+  const positions: Record<string, CanvasNodeLayout> = Object.fromEntries(nodes.map((node) => [node.id, {
     ...node.position,
     ...(node.data.layoutPinned ? { pinned: true } : {}),
     width: nodeDimension(node, "width"),
     height: nodeDimension(node, "height"),
   }]));
+  if (previous) {
+    for (const [id, value] of Object.entries(previous)) {
+      if (id.indexOf(".") !== id.lastIndexOf(".") && validPosition(value)) positions[id] = value;
+    }
+  }
+  return positions;
 }
 
 interface StoredNodeLayout {

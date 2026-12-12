@@ -1,4 +1,4 @@
-import { indexTableChanges, modelTableKey } from "./model-table-changes";
+import { indexTableChanges, modelTableKey, type AttributionDiagnostics } from "./model-table-changes";
 import type { DatabaseSnapshot, SchemaChangeSet, TableDefinition } from "../platform";
 import type { ForeignKeyDefinition } from "../platform/types";
 
@@ -42,6 +42,7 @@ export function comparisonTables(
   after: DatabaseSnapshot,
   before: DatabaseSnapshot | undefined,
   changes: SchemaChangeSet | undefined,
+  diagnostics?: AttributionDiagnostics,
 ): ComparisonTable[] {
   const afterTables = after.schemas.flatMap((schema) => schema.tables);
   if (!changes || changes.afterSnapshotId !== after.id) {
@@ -55,7 +56,7 @@ export function comparisonTables(
   const oldTables = new Map(beforeTables.map((table) => [keyOf(table), table]));
   const newTables = new Map(afterTables.map((table) => [keyOf(table), table]));
   const allTables = baseline ? new Map([...newTables, ...[...oldTables].filter(([id]) => !newTables.has(id))]) : newTables;
-  const byTable = indexTableChanges(allTables, changes.operations);
+  const byTable = indexTableChanges(allTables, changes.operations, diagnostics);
 
   return Array.from(allTables, ([id, definition]): ComparisonTable => {
     const current = newTables.get(id);

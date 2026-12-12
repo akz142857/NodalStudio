@@ -65,3 +65,26 @@ export function handleMenuNavigation(event: KeyboardEvent<HTMLElement>) {
       : (index + (key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
   focusMenuItem(currentTarget, items[next]);
 }
+
+/** Position a connected submenu in viewport coordinates even under body zoom. */
+export function placeSubmenu(menu: HTMLElement, parent: HTMLElement, trigger: HTMLElement, inset: number) {
+  const row = trigger.getBoundingClientRect();
+  const root = parent.getBoundingClientRect();
+  const bounds = menu.getBoundingClientRect();
+  const first = menu.querySelector<HTMLElement>('button:not(:disabled)')?.getBoundingClientRect();
+  const scale = appUiScale();
+  const spaceRight = window.innerWidth - root.right;
+  const needed = bounds.width + (inset - 1) * scale;
+  const openLeft = getComputedStyle(trigger).direction === "rtl"
+    ? root.left >= needed || root.left > spaceRight
+    : spaceRight < needed && root.left > spaceRight;
+  const y = first ? row.top + (row.height - first.height) / 2 - (first.top - bounds.top) : row.top;
+  placeViewportMenu(menu, { x: openLeft ? root.left + scale : root.right - scale, y, alignRight: openLeft, inset }, scale);
+  return row;
+}
+
+export function restoreMenuFocus(origin?: HTMLElement) {
+  if (origin?.isConnected && !origin.closest("[hidden], [inert], :disabled, [aria-hidden=true]")) {
+    origin.focus({ preventScroll: true });
+  }
+}

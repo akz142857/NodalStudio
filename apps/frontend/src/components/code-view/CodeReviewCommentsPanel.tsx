@@ -206,6 +206,9 @@ export function CodeReviewCommentsPanel({
   return (
     <section className="code-comments-panel" aria-label={title}>
       <header className="code-review-header">
+        {(worktreePath || headSha) && <code className="code-comments-origin" title={[worktreePath, headSha].filter(Boolean).join(" · ")}>
+          {worktreePath?.split(/[\\/]/).filter(Boolean).at(-1)}{headSha ? ` @ ${headSha.slice(0, 8)}` : ""}
+        </code>}
         <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: title })}>
           {(onSendAttachmentToAgent || onSendToAgent) && (
             <IconButton

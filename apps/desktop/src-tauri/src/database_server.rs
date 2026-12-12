@@ -263,6 +263,9 @@ async fn create_database(
         DatabaseType::Sqlite => unreachable!("Only network database names are supported"),
     }?;
     let ssh_connected = server.security.ssh.is_some();
+    let admission = crate::write_guard::WriteAdmission::capture(state, &server)
+        .await
+        .map_err(configuration)?;
     let session = connect(&server, state).await?;
     let normalize_name = match &session.pool {
         DatabasePool::MySql(pool) => {
@@ -287,6 +290,10 @@ async fn create_database(
             false
         }
     };
+    admission
+        .recheck(state, &server)
+        .await
+        .map_err(configuration)?;
     // The only dynamic SQL is a validated and quoted identifier.
     let sql_text = format!("CREATE DATABASE {quoted}");
     let statement = AssertSqlSafe(sql_text.clone());

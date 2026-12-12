@@ -364,8 +364,20 @@ describe("TableDataPreview network row editing", () => {
       table: ordersTable,
       editTarget: { ...defaultEditTarget, readOnlyLock: true },
     });
-    expect(await screen.findByText("Read-only lock enabled")).toBeVisible();
+    expect(screen.queryByText("Read-only lock enabled")).toBeNull();
     expect(screen.getByText(/Read-only lock is enabled for this connection/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "+ Add Row" })).toBeNull();
+  });
+
+  it.each([
+    ["global", "Global Read-Only is on."],
+    ["parent", "The parent server is locked."],
+    ["missing", "The parent server is unavailable."],
+  ] as const)("explains a %s lock without suggesting the child can override it", async (lockSource, message) => {
+    vi.spyOn(getPlatform(), "executeReadonlyQuery").mockResolvedValue(makePageResult([], "q-lock"));
+    renderPreview({ table: ordersTable, editTarget: { ...defaultEditTarget, readOnlyLock: true, lockSource } });
+    expect(await screen.findByText(message, { exact: false })).toBeVisible();
+    expect(screen.queryByText(/Read-only lock is enabled for this connection/i)).toBeNull();
     expect(screen.queryByRole("button", { name: "+ Add Row" })).toBeNull();
   });
 
@@ -527,6 +539,7 @@ describe("TableDataPreview network row editing", () => {
     });
 
     await waitFor(() => expect(screen.getByText("PROD")).toBeVisible());
-    expect(screen.getByText("RO")).toBeVisible();
+    expect(screen.queryByText("RO")).toBeNull();
+    expect(screen.getByText(/Read-only lock is enabled for this connection/i)).toBeVisible();
   });
 });

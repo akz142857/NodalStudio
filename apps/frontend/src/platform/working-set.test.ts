@@ -117,6 +117,7 @@ describe("working-set", () => {
   });
 
   it("reacts to mutations in hooks and strictly short-circuits when adaptation is disabled", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const enabledTables = renderHook(
       () => useWorkingSetTables("db-1", sampleCodeLinks, "proj-1"),
       { wrapper: adaptationWrapper(true) },

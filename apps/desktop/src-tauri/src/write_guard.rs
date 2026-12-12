@@ -29,6 +29,7 @@ pub const DEFAULT_STATEMENT_PREVIEW_MAX_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy)]
 struct GlobalReadOnlyInner {
+    revision: u64,
     locked: bool,
     unlock_expires_at: Option<DateTime<Utc>>,
     unlock_deadline: Option<Instant>,
@@ -41,21 +42,45 @@ struct GlobalReadOnlyInner {
 /// read-only mode. Supports optional timed unlock that automatically re-locks
 /// once the expiration timestamp passes.
 #[derive(Clone, Debug)]
-pub(crate) struct GlobalReadOnlyState(Arc<Mutex<GlobalReadOnlyInner>>);
+pub(crate) struct GlobalReadOnlyState {
+    policy: Arc<Mutex<GlobalReadOnlyInner>>,
+    audit_failures: tokio::sync::broadcast::Sender<Uuid>,
+}
 
 impl GlobalReadOnlyState {
     #[must_use]
     pub(crate) fn new(locked: bool) -> Self {
-        Self(Arc::new(Mutex::new(GlobalReadOnlyInner {
-            locked,
-            unlock_expires_at: None,
-            unlock_deadline: None,
-        })))
+        Self {
+            policy: Arc::new(Mutex::new(GlobalReadOnlyInner {
+                revision: 0,
+                locked,
+                unlock_expires_at: None,
+                unlock_deadline: None,
+            })),
+            audit_failures: tokio::sync::broadcast::channel(32).0,
+        }
+    }
+
+    pub(crate) fn forward_audit_failures(&self, app: tauri::AppHandle) {
+        use tauri::Emitter;
+        use tokio::sync::broadcast::error::RecvError;
+        let mut failures = self.audit_failures.subscribe();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match failures.recv().await {
+                    Ok(id) => {
+                        let _ = app.emit_to("main", "nodalstudio-audit-failed", id);
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     fn read_snapshot(&self) -> GlobalReadOnlyInner {
         let mut guard = self
-            .0
+            .policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let expired_by_wall_clock = guard
@@ -65,6 +90,7 @@ impl GlobalReadOnlyState {
             .unlock_deadline
             .is_some_and(|deadline| deadline <= Instant::now());
         if !guard.locked && (expired_by_wall_clock || expired_by_monotonic) {
+            guard.revision = guard.revision.wrapping_add(1);
             guard.locked = true;
             guard.unlock_expires_at = None;
             guard.unlock_deadline = None;
@@ -104,9 +130,10 @@ impl GlobalReadOnlyState {
             })
         };
         let mut guard = self
-            .0
+            .policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.revision = guard.revision.wrapping_add(1);
         guard.locked = locked;
         guard.unlock_expires_at = if locked { None } else { unlock_expires_at };
         guard.unlock_deadline = unlock_deadline;
@@ -408,8 +435,72 @@ pub async fn verify_source_write_allowed(
     Ok(profile)
 }
 
+/// A write may wait for credentials, a tunnel and a pool. Revalidate at
+/// dispatch. After dispatch the driver owns the transaction and its outcome.
+#[derive(Clone, Copy)]
+pub(crate) struct WriteAdmission {
+    revision: u64,
+    pub(crate) safety: EffectiveProfileSafety,
+}
+
+impl WriteAdmission {
+    pub(crate) async fn capture(
+        state: &AppState,
+        profile: &DataSourceProfile,
+    ) -> Result<Self, String> {
+        let gate = state.global_read_only.read_snapshot();
+        if gate.locked {
+            return Err(GLOBAL_READ_ONLY_MESSAGE.into());
+        }
+        let safety = ensure_effective_profile_writable(&state.store, profile).await?;
+        Ok(Self {
+            revision: gate.revision,
+            safety,
+        })
+    }
+
+    pub(crate) async fn recheck(
+        self,
+        state: &AppState,
+        original: &DataSourceProfile,
+    ) -> Result<(), String> {
+        let latest = state
+            .store
+            .get_data_source(original.id)
+            .await
+            .map_err(safe_store_error)?
+            .ok_or_else(|| "The selected data source no longer exists.".to_owned())?;
+        let safety = ensure_effective_profile_writable(&state.store, &latest).await?;
+        // Organization policy can change independently of the in-memory switch.
+        ensure_global_write_allowed(state).await?;
+        let gate = state.global_read_only.read_snapshot();
+        if gate.locked
+            || gate.revision != self.revision
+            || &latest != original
+            || safety != self.safety
+        {
+            return Err(
+                "Write permissions or the database connection changed. Review the operation again."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 pub async fn record_write_audit(state: &AppState, entry: WriteAuditLogEntry) {
-    let _ = state.store.save_write_audit_log(&entry).await;
+    record_operation_audit(state, entry.id, entry).await;
+}
+
+pub(crate) async fn record_operation_audit(
+    state: &AppState,
+    operation: Uuid,
+    entry: WriteAuditLogEntry,
+) {
+    // Never turn a committed write into a retryable error or send SQL to the UI.
+    if state.store.save_write_audit_log(&entry).await.is_err() {
+        let _ = state.global_read_only.audit_failures.send(operation);
+    }
 }
 
 #[must_use]
@@ -587,6 +678,7 @@ mod tests {
             profile
         );
 
+        let permit = WriteAdmission::capture(&state, &profile).await.unwrap();
         // Enforcing organization policy immediately blocks writes AND rejects unlock attempts
         state
             .store
@@ -599,6 +691,10 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(
+            permit.recheck(&state, &profile).await.unwrap_err(),
+            POLICY_READ_ONLY_MESSAGE,
+        );
         let status = current_global_read_only_status(&state).await.unwrap();
         assert!(status.enabled);
         assert!(status.enforced_by_policy);
@@ -737,8 +833,52 @@ mod tests {
             vec![entry.clone()]
         );
 
+        let mut failures = state.global_read_only.audit_failures.subscribe();
         state.store.close().await;
+        let id = entry.id;
         record_write_audit(&state, entry).await;
+        assert_eq!(failures.try_recv().unwrap(), id);
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_relock_reopen_target_drift_and_parent_policy_changes() {
+        let mut parent = sample_profile(false);
+        parent.database.clear();
+        let mut child = sample_profile(false);
+        child.server_source_id = Some(parent.id);
+        child.environment = Some(ConnectionEnvironment::Development);
+        parent.environment = child.environment;
+        let state = test_state(Some(&parent), false).await;
+        state.store.save_data_source(&child).await.unwrap();
+        let child = state
+            .store
+            .get_data_source(child.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let permit = WriteAdmission::capture(&state, &child).await.unwrap();
+        permit.recheck(&state, &child).await.unwrap();
+        state
+            .global_read_only
+            .policy
+            .lock()
+            .unwrap()
+            .unlock_deadline = Some(Instant::now());
+        assert!(permit.recheck(&state, &child).await.is_err());
+        state.global_read_only.set_locked(false);
+        let permit = WriteAdmission::capture(&state, &child).await.unwrap();
+        state.global_read_only.set_locked(true);
+        state.global_read_only.set_locked(false);
+        assert!(permit.recheck(&state, &child).await.is_err());
+        let permit = WriteAdmission::capture(&state, &child).await.unwrap();
+        parent.environment = Some(ConnectionEnvironment::Production);
+        state.store.save_data_source(&parent).await.unwrap();
+        assert!(permit.recheck(&state, &child).await.is_err());
+        let permit = WriteAdmission::capture(&state, &child).await.unwrap();
+        let mut changed = child.clone();
+        changed.database.push_str("_other");
+        state.store.save_data_source(&changed).await.unwrap();
+        assert!(permit.recheck(&state, &child).await.is_err());
     }
 
     #[test]

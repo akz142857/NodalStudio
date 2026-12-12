@@ -165,6 +165,7 @@ async fn execute_view(state: &AppState, input: ExecuteViewDdlInput) -> Result<Dd
 
     let target = view_target_fingerprint(&input)?;
     let profile = verify_network_write_allowed(state, &target).await?;
+    let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
     let built = match profile.database_type {
         DatabaseType::PostgreSql => {
             build_postgres_view_ddl(&input.action).map_err(|error| error.to_string())?
@@ -190,6 +191,7 @@ async fn execute_view(state: &AppState, input: ExecuteViewDdlInput) -> Result<Dd
 
     let capture = match run_network_view_ddl_and_inspect(
         state,
+        admission,
         &profile,
         &input.action,
         &built,
@@ -243,7 +245,9 @@ async fn execute_sqlite_view_locked(
         DEFAULT_STATEMENT_PREVIEW_MAX_CHARS,
     ));
     let ddl_result = {
+        let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
         let _access = sqlite_source::access(file)?;
+        admission.recheck(state, &profile).await?;
         schema_edit::execute_view_statements(Path::new(&file.path), &built.statements).await
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -301,6 +305,7 @@ async fn execute_routine(
 
     let target = routine_target_fingerprint(&input);
     let profile = verify_network_write_allowed(state, &target).await?;
+    let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
     let built = match profile.database_type {
         DatabaseType::PostgreSql => {
             build_postgres_routine_ddl(&input.action).map_err(|error| error.to_string())?
@@ -324,6 +329,7 @@ async fn execute_routine(
 
     let (capture, warnings) = match run_network_routine_ddl_and_inspect(
         state,
+        admission,
         &profile,
         &input.action,
         &built,
@@ -350,6 +356,7 @@ async fn execute_routine(
 #[allow(clippy::too_many_arguments)]
 async fn run_network_view_ddl_and_inspect(
     state: &AppState,
+    admission: crate::write_guard::WriteAdmission,
     profile: &DataSourceProfile,
     action: &ViewDdlAction,
     built: &BuiltObjectDdl,
@@ -387,6 +394,10 @@ async fn run_network_view_ddl_and_inspect(
             let pool = postgres_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_connection_error)?;
+            if let Err(reason) = admission.recheck(state, profile).await {
+                pool.close().await;
+                return Err(reason);
+            }
             if let Err(error) = execute_postgres_view_ddl(&pool, &profile.database, action).await {
                 pool.close().await;
                 record_write_audit(
@@ -418,6 +429,10 @@ async fn run_network_view_ddl_and_inspect(
             let pool = mysql_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_mysql_error)?;
+            if let Err(reason) = admission.recheck(state, profile).await {
+                pool.close().await;
+                return Err(reason);
+            }
             if let Err(error) = execute_mysql_view_ddl(&pool, &profile.database, action).await {
                 pool.close().await;
                 record_write_audit(
@@ -449,6 +464,7 @@ async fn run_network_view_ddl_and_inspect(
 #[allow(clippy::too_many_arguments)]
 async fn run_network_routine_ddl_and_inspect(
     state: &AppState,
+    admission: crate::write_guard::WriteAdmission,
     profile: &DataSourceProfile,
     action: &RoutineDdlAction,
     built: &BuiltObjectDdl,
@@ -478,6 +494,12 @@ async fn run_network_routine_ddl_and_inspect(
         error_message,
     };
 
+    let failed = |error: &DdlError| {
+        record(
+            WriteAuditStatus::Failed,
+            Some(error.audit_message().to_owned()),
+        )
+    };
     match profile.database_type {
         DatabaseType::PostgreSql => {
             let options = crate::connection_options_from_profile(profile, password)
@@ -486,19 +508,16 @@ async fn run_network_routine_ddl_and_inspect(
             let pool = postgres_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_connection_error)?;
+            if let Err(reason) = admission.recheck(state, profile).await {
+                pool.close().await;
+                return Err(reason);
+            }
             let executed =
                 match execute_postgres_routine_ddl(&pool, &profile.database, action).await {
                     Ok(executed) => executed,
                     Err(error) => {
                         pool.close().await;
-                        record_write_audit(
-                            state,
-                            record(
-                                WriteAuditStatus::Failed,
-                                Some(error.audit_message().to_owned()),
-                            ),
-                        )
-                        .await;
+                        record_write_audit(state, failed(&error)).await;
                         return ddl_run_failure(&error);
                     }
                 };
@@ -521,18 +540,15 @@ async fn run_network_routine_ddl_and_inspect(
             let pool = mysql_adapter::connect(&options)
                 .await
                 .map_err(crate::safe_mysql_error)?;
+            if let Err(reason) = admission.recheck(state, profile).await {
+                pool.close().await;
+                return Err(reason);
+            }
             let executed = match execute_mysql_routine_ddl(&pool, &profile.database, action).await {
                 Ok(executed) => executed,
                 Err(error) => {
                     pool.close().await;
-                    record_write_audit(
-                        state,
-                        record(
-                            WriteAuditStatus::Failed,
-                            Some(error.audit_message().to_owned()),
-                        ),
-                    )
-                    .await;
+                    record_write_audit(state, failed(&error)).await;
                     return ddl_run_failure(&error);
                 }
             };

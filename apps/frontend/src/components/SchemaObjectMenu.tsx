@@ -3,7 +3,7 @@ import { useI18n } from "../i18n";
 import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { WorkspaceVisibleContext } from "../design-system/workspace-visibility";
-import { anchorMoved, appUiScale, focusMenuItem, placeViewportMenu } from "./popup-layout";
+import { anchorMoved, appUiScale, placeSubmenu, restoreMenuFocus, focusMenuItem, placeViewportMenu } from "./popup-layout";
 
 type MenuItem = {
   id?: string;
@@ -76,22 +76,8 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
   useLayoutEffect(() => {
     const menu = sub.current;
     if (!menu || !submenu || !root.current) return;
-    const trigger = submenu.trigger.getBoundingClientRect();
-    submenuBounds.current = trigger;
-    const parent = root.current.getBoundingClientRect();
-    const bounds = menu.getBoundingClientRect();
+    submenuBounds.current = placeSubmenu(menu, root.current, submenu.trigger, 6);
     const entries = items(menu);
-    const first = entries[0]?.getBoundingClientRect();
-    const scale = appUiScale();
-    const spaceRight = window.innerWidth - parent.right;
-    const spaceLeft = parent.left;
-    const needed = bounds.width + 5 * scale;
-    const rtl = getComputedStyle(submenu.trigger).direction === "rtl";
-    const openLeft = rtl ? spaceLeft >= needed || spaceLeft > spaceRight
-      : spaceRight < needed && spaceLeft > spaceRight;
-    // Align the first choice with the parent row and keep the menu edges connected.
-    const top = first ? trigger.top + (trigger.height - first.height) / 2 - (first.top - bounds.top) : trigger.top;
-    placeViewportMenu(menu, { x: openLeft ? parent.left + scale : parent.right - scale, y: top, alignRight: openLeft, inset: 6 }, scale);
     if (submenu.focus) {
       const selected = entries.find((entry) => entry.getAttribute("aria-checked") === "true");
       focusMenuItem(menu, selected ?? entries[0] ?? menu);
@@ -127,7 +113,7 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
     const active = enabled[index];
     const key = event.key;
     if (key === "Tab") {
-      onClose(true);
+      returnToInvoker();
       // Resume at the invoker and let the browser advance to the next control.
       event.stopPropagation();
       return;
@@ -140,7 +126,7 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
       focusMenuItem(root.current, submenu?.trigger);
       setSubmenu(undefined);
     } else if (key === "Escape") {
-      onClose(true);
+      returnToInvoker();
     } else if (key === openKey && !inSubmenu && active?.dataset.submenu) {
       setSubmenu({ label: active.dataset.submenu, trigger: active, focus: true });
     } else if ((key === "Enter" || key === " ") && active) {
@@ -178,7 +164,7 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
             window.clearTimeout(closeTimer.current);
             closeTimer.current = window.setTimeout(() => setSubmenu(undefined), 220);
           }}
-          onClick={() => { onClose(true); action.run(); }}>
+          onClick={() => { returnToInvoker(); action.run(); }}>
           {action.checked !== undefined && !(action.checkbox && action.leading)
             && <span className="schema-menu-check" aria-hidden="true">{action.checked ? "✓" : ""}</span>}
           {action.leading && <span className="schema-menu-leading" aria-hidden="true">{action.leading}</span>}
@@ -188,6 +174,11 @@ function ObjectMenuSurface({ x = 0, y = 0, anchor, origin, name, actions, onClos
             && <span className="schema-menu-check" aria-hidden="true">{action.checked ? "✓" : ""}</span>}
         </button>}
     </Fragment>);
+  }
+
+  function returnToInvoker() {
+    restoreMenuFocus(anchor ?? origin);
+    onClose(true);
   }
 
   function syncPointerFocus(event: ReactPointerEvent<HTMLDivElement>) {

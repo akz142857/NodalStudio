@@ -1,5 +1,7 @@
 import type { Terminal } from "@xterm/xterm";
 
+export const MAX_PENDING_INPUT_BYTES = 1024 * 1024;
+const MAX_PENDING_INPUT_ITEMS = 4096;
 const MAX_INPUT_BATCH = 32 * 1024;
 const encoder = new TextEncoder();
 
@@ -39,9 +41,10 @@ export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">,
 }
 
 /** Send the first keystroke immediately and keep later text and control bytes in PTY order. */
-export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<void>, onPause: () => void) {
+export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<void>, onPause: (reason: "failed" | "overflow") => void) {
   const queue: { bytes: Uint8Array; onWritten?: () => void }[] = [];
   let pendingBytes = 0;
+  let inFlight = 0;
   let offset = 0;
   let sending = false;
   let closed = false;
@@ -76,6 +79,7 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
         }
         pendingBytes -= written;
         try {
+          inFlight = batch.length;
           await send(batch);
         } catch {
           // A failed write may have partially reached the PTY. In particular, discard
@@ -84,8 +88,10 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
           paused = true;
           revision++;
           clearQueue();
-          onPause();
+          onPause("failed");
           return;
+        } finally {
+          inFlight = 0;
         }
         if (!closed) completions?.forEach((onWritten) => onWritten());
       }
@@ -100,7 +106,16 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
     get revision() { return revision; },
     write(input: string | Uint8Array, onWritten?: () => void) {
       if (closed || paused || !input.length) return false;
-      const bytes = typeof input === "string" ? encoder.encode(input) : input;
+      // Admit an entire input event or none. Already accepted bytes drain in order.
+      const room = MAX_PENDING_INPUT_BYTES - pendingBytes - inFlight;
+      const bytes = input.length > room || queue.length >= MAX_PENDING_INPUT_ITEMS
+        ? undefined : typeof input === "string" ? encoder.encode(input) : input;
+      if (!bytes || bytes.length > room) {
+        paused = true;
+        revision++;
+        onPause("overflow");
+        return false;
+      }
       queue.push({ bytes, onWritten });
       pendingBytes += bytes.length;
       void flush();

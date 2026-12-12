@@ -119,6 +119,7 @@ export interface TerminalPaneController {
   isBracketedPasteEnabled?(): boolean;
   isAtShellPrompt?(): boolean;
   hasPendingInput?(): boolean;
+  inputRevision?(): number;
   isCommandRunning?(): boolean;
   selectAll(): void;
   openSearch(): void;

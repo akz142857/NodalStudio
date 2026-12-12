@@ -18,6 +18,7 @@ export interface WriteSqlConfirmOptions {
 }
 
 export interface WriteSqlConfirmDialogProps {
+  queryId?: string;
   report: SqlClassificationReport;
   databaseName: string;
   connectionName?: string;
@@ -94,6 +95,7 @@ const reasonLabelKey: Record<
 };
 
 export function WriteSqlConfirmDialog({
+  queryId,
   report,
   databaseName,
   connectionName,
@@ -180,6 +182,7 @@ export function WriteSqlConfirmDialog({
                     <span className="write-sql-dialect-tag">{dialectLabel}</span>
                   </dd>
                 </div>
+              {queryId && <div><dt>{t("writeSql.operation")}</dt><dd><code title={queryId}>{queryId.slice(0, 8)}</code></dd></div>}
               </dl>
             </div>
           </header>

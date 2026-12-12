@@ -1,3 +1,4 @@
+import { tableNodeId, uniqueLegacyIds } from "./table-identity";
 import { modelTableKey } from "./model-table-changes";
 import { seedCanvasGeometry } from "./canvas-geometry";
 import { MarkerType, type Edge, type Node } from "@xyflow/react";
@@ -20,6 +21,7 @@ import type {
 } from "../platform";
 
 export interface TableNodeData extends Record<string, unknown> {
+  legacyLayoutId?: string;
   schema: string;
   layoutPinned?: boolean;
   table: TableDefinition;
@@ -78,6 +80,7 @@ export interface FieldEdgeData extends Record<string, unknown> {
 export type FieldEdge = Edge<FieldEdgeData>;
 
 export interface SchemaGraph {
+  ambiguousChangeCount?: number;
   nodes: TableNode[];
   edges: FieldEdge[];
   physicalRelationshipCount: number;
@@ -127,9 +130,7 @@ export interface InferredRelationship {
   evidence: string[];
 }
 
-export function tableNodeId(schema: string, table: string): string {
-  return `${schema}.${table}`;
-}
+export { tableNodeId } from "./table-identity";
 
 export function logicalRelationshipKey(
   sourceId: string,
@@ -148,7 +149,8 @@ export function buildSchemaGraph(
   snapshot: DatabaseSnapshot,
   options: SchemaGraphOptions = {},
 ): SchemaGraph {
-  const allTables = comparisonTables(snapshot, options.beforeSnapshot, options.changeSet);
+  const diagnostics = { ambiguous: 0 };
+  const allTables = comparisonTables(snapshot, options.beforeSnapshot, options.changeSet, diagnostics);
   const afterTables = snapshot.schemas.flatMap((schema) => schema.tables.map((table) => ({ schema: schema.name, table })));
   const comparing = options.changeSet?.afterSnapshotId === snapshot.id;
   const currentTableMap = new Map(afterTables.map(({ schema, table }) => [tableNodeId(schema, table.key.name), table]));
@@ -250,6 +252,8 @@ export function buildSchemaGraph(
       .filter((column) => (comparing && columnChanges?.[column.name]) || required.has(column.name))
       .map((column) => column.name)] as const;
   }));
+  // Resolve aliases against the whole snapshot before view/search filtering.
+  const aliases = uniqueLegacyIds(allTables);
   const tableSemantics = indexTableSemantics(options.annotations, options.domainGroups);
   const nodes: TableNode[] = tables.map(({ schema, table, inspectionTable, changeStatus, columnChanges, columnNotes }, index) => ({
     id: tableNodeId(schema, table.key.name),
@@ -271,6 +275,7 @@ export function buildSchemaGraph(
       cursor: "default",
     },
     data: {
+      legacyLayoutId: aliases.get(tableNodeId(schema, table.key.name)),
       schema,
       table,
       changeStatus,
@@ -314,7 +319,7 @@ export function buildSchemaGraph(
           const targetColumn = foreignKey.referencedColumns[columnIndex];
           if (!targetColumn) return [];
           return [{
-            id: `${schema}.${table.key.name}.${foreignKey.name}.${columnIndex}${snapshotSide ? `.${snapshotSide}` : ""}`,
+            id: `${tableNodeId(schema, table.key.name)}.${foreignKey.name}.${columnIndex}${snapshotSide ? `.${snapshotSide}` : ""}`,
             source: tableNodeId(schema, table.key.name),
             target: tableNodeId(foreignKey.referencedSchema, foreignKey.referencedTable),
             sourceHandle: options.fieldLevelEdges === false ? "table-source-right" : fieldHandleId("source", sourceColumn, "right"),
@@ -471,6 +476,7 @@ export function buildSchemaGraph(
     : [];
 
   return {
+    ambiguousChangeCount: diagnostics.ambiguous,
     nodes: nodes.length >= 100 ? nodes.map((node) => seedCanvasGeometry(node, options.fieldLevelEdges !== false, options.showTableComments !== false)) : nodes,
     edges: [...physicalEdges, ...logicalEdges, ...inferredEdges],
     physicalRelationshipCount,

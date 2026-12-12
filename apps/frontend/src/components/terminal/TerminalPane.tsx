@@ -395,7 +395,7 @@ export function TerminalPane({
   );
 
   const [searchQuery, setSearchQuery] = useState("");
-  const [inputPaused, setInputPaused] = useState(false);
+  const [inputPaused, setInputPaused] = useState<false | "failed" | "overflow">(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
   const [matchStatus, setMatchStatus] = useState<{ index: number; count: number } | null>(null);
@@ -690,8 +690,8 @@ export function TerminalPane({
       const sessionId = sessionIdRef.current;
       if (!sessionId) return Promise.resolve();
       return inputPerf.measureWrite(() => api.write(sessionId, bytes));
-    }, () => {
-      setInputPaused(true);
+    }, (reason) => {
+      setInputPaused(reason);
       setImageNotice(undefined);
       if (resolvePasteReview.current) finishPasteReview();
     });
@@ -934,6 +934,7 @@ export function TerminalPane({
       isAtShellPrompt: () => term.buffer.active.type === "normal" && !promptEdited.current
         && history.isAtPrompt() && !pasteQueue.current.pending,
       hasPendingInput: () => promptEdited.current || pasteQueue.current.pending > 0,
+      inputRevision: () => inputVersion.current,
       isCommandRunning: () => Boolean(commandHistoryRef.current?.isCommandRunning()),
       pasteCommand: (command: string) => {
         if (inputWriter.paused || term.buffer.active.type === "alternate" || history.isCommandRunning()
@@ -945,7 +946,7 @@ export function TerminalPane({
         }
         markEdit();
         term.paste(clean);
-        return true;
+        return !inputWriter.paused;
       },
       selectAll: () => term.selectAll(),
       openSearch: () => onSearchOpenChangeRef.current(paneIdRef.current, true),
@@ -1628,7 +1629,7 @@ export function TerminalPane({
       label: t("terminal.paneMenu.paste"),
       leading: <ActionIcon name="paste" />,
       trailing: menuShortcut("Mod+V", "Ctrl+Shift+V"),
-      disabled: inputPaused,
+      disabled: Boolean(inputPaused),
       run: () => { void pasteFromClipboard(); },
     },
     ...(onUploadFiles ? [{
@@ -2049,7 +2050,7 @@ export function TerminalPane({
         </div>
       )}
 
-      {inputPaused && pane.status === "running" && <TerminalInputPausedBanner onResume={() => {
+      {inputPaused && pane.status === "running" && <TerminalInputPausedBanner overflow={inputPaused === "overflow"} onResume={() => {
         if (inputWriterRef.current?.resume()) {
           setInputPaused(false);
           terminalRef.current?.focus();

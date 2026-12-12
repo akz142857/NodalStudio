@@ -81,6 +81,7 @@ function formatWriteSqlError(bt: Translate, error: unknown): string {
 type NetworkWriteTarget = Extract<SchemaDdlTarget, { databaseType: "postgreSql" | "mySql" }>;
 
 interface PendingWriteConfirmation {
+  queryId: string;
   target: NetworkWriteTarget;
   targetKey: string;
   sql: string;
@@ -426,7 +427,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       return;
     }
     const revision = sourceRevision.current;
-    const queryId = crypto.randomUUID();
+    const { queryId } = activeWriteConfirm;
     const execution: ActiveQueryRun = { queryId, stopped: false, write: true };
     activeQuery.current = execution;
     setPendingWriteConfirm(undefined);
@@ -558,6 +559,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
         return;
       }
       setPendingWriteConfirm({
+        queryId: crypto.randomUUID(),
         target,
         targetKey: reviewTargetKey,
         sql: sqlText,
@@ -1118,6 +1120,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     if (drafting || (key === "enter" && event.shiftKey)) return;
     void run(key === "r" && event.shiftKey ? editorRef.current?.getCurrentStatementSql() ?? "" : editorRef.current?.getExecutableSql() ?? "");
   }}>
+    {activity === "writing" && readOnlyLock && <div className="table-data-readonly-lock-note" role="alert">{bt("connectionSafety.relocked")}</div>}
     <header className="query-toolbar">
       <div className="query-source"><ActionIcon name="database" /><div><div className="query-source-title-row"><strong>{snapshot?.database.name ?? bt("business.queryDetail")}</strong><ConnectionEnvironmentBadge environment={connectionEnvironment} readOnlyLock={connectionReadOnlyLock} readOnlyLabel={bt("connectionSafety.badge.connectionReadOnly")} compact /></div><span>{snapshot ? `${snapshot.database.databaseType === "sqlite" ? "SQLite" : snapshot.database.databaseType === "postgreSql" ? "PostgreSQL" : "MySQL"} · ${snapshot.schemas.length === 1 ? bt("businessExtra.oneSchema") : bt("businessExtra.countSchemas", { count: snapshot.schemas.length })}` : bt("business.selectDatabase")}</span></div></div>
       <div className="query-toolbar-actions">
@@ -1340,6 +1343,7 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
     {interactive && activeDdlPreview && <SchemaDdlDialog request={activeDdlPreview} environment={connectionEnvironment} onCancel={() => setDdlPreview(undefined)} onConfirm={() => void applyDdl(activeDdlPreview)} />}
     {active && activeWriteConfirm ? (
       <WriteSqlConfirmDialog
+        queryId={activeWriteConfirm.queryId}
         report={activeWriteConfirm.report}
         databaseName={activeWriteConfirm.target.database}
         connectionName={connectionName}

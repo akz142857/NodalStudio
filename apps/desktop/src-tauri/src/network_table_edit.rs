@@ -266,6 +266,7 @@ async fn save_changes(
 
     let started = Instant::now();
     let executed_at = Utc::now().to_rfc3339();
+    let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
     let session = match prepare_read_session(state, &profile, None).await {
         Ok(session) => session,
         Err(error) => {
@@ -286,6 +287,7 @@ async fn save_changes(
         }
     };
 
+    admission.recheck(state, &profile).await?;
     let outcome = match session.pool {
         DatabasePool::MySql(pool) => {
             save_network_table_changes_mysql(

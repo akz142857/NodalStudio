@@ -152,8 +152,11 @@ describe("App snapshot operation feedback", () => {
     vi.spyOn(getPlatform(), "listOntology").mockResolvedValue([]);
     await mount();
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
-    fireEvent.click(screen.getByRole("button", { name: "Ontology" }));
-    const add = await screen.findByRole("button", { name: "New Definition" });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Ontology" }));
+      await import("./components/ontology/OntologyWorkspace");
+    });
+    const add = screen.getByRole("button", { name: "New Definition" });
     await waitFor(() => expect(add).toBeEnabled());
     fireEvent.click(add);
     const draft = screen.getByLabelText("Definition Name");

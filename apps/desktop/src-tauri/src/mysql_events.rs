@@ -129,6 +129,7 @@ async fn execute(state: &AppState, input: ExecuteMySqlEventDdlInput) -> Result<D
         .map_err(|_| "Unable to lock the schema workspace.".to_owned())?;
     let target = target_fingerprint(&input);
     let profile = verify_network_write_allowed(state, &target).await?;
+    let admission = crate::write_guard::WriteAdmission::capture(state, &profile).await?;
     // Validate and render DDL before touching keychain or opening a network connection.
     let built =
         build_mysql_event_ddl(&profile.database, &input.action).map_err(|err| err.to_string())?;
@@ -144,6 +145,7 @@ async fn execute(state: &AppState, input: ExecuteMySqlEventDdlInput) -> Result<D
         .map_err(|error| error.public_message())?;
     let capture = match run_event_ddl_and_inspect(
         state,
+        admission,
         &profile,
         &input.action,
         &built,
@@ -173,6 +175,7 @@ enum EventDdlRunOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn run_event_ddl_and_inspect(
     state: &AppState,
+    admission: crate::write_guard::WriteAdmission,
     profile: &DataSourceProfile,
     action: &MySqlEventAction,
     built: &BuiltMySqlEventDdl,
@@ -207,6 +210,10 @@ async fn run_event_ddl_and_inspect(
     let pool = mysql_adapter::connect(&options)
         .await
         .map_err(crate::safe_mysql_error)?;
+    if let Err(reason) = admission.recheck(state, profile).await {
+        pool.close().await;
+        return Err(reason);
+    }
     if let Err(error) = run_mysql_event_ddl(&pool, &profile.database, action).await {
         pool.close().await;
         record_write_audit(

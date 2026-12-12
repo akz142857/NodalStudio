@@ -60,6 +60,7 @@ export interface DatabaseWorkbenchProps {
   countProfile?: DataSourceProfile;
   connectionEnvironment?: ConnectionEnvironment;
   connectionReadOnlyLock: boolean;
+  inheritedLock?: "parent" | "missing";
   globalReadOnlyStatus?: GlobalReadOnlyStatus;
   settings: EffectiveSettings;
   semantics: SemanticBundle;
@@ -117,6 +118,7 @@ export function DatabaseWorkbench({
   countProfile,
   connectionEnvironment,
   connectionReadOnlyLock,
+  inheritedLock,
   globalReadOnlyStatus,
   settings,
   semantics,
@@ -328,8 +330,9 @@ export function DatabaseWorkbench({
       connectionName: activeProfile.displayName,
       environment: connectionEnvironment,
       readOnlyLock,
+      lockSource: globalReadOnlyStatus?.enabled ? "global" as const : inheritedLock,
     };
-  }, [activeProfile, connectionEnvironment, readOnlyLock, snapshot]);
+  }, [activeProfile, connectionEnvironment, globalReadOnlyStatus?.enabled, inheritedLock, readOnlyLock, snapshot]);
 
   // Keep the active tab across mode switches and dirty editors across tab switches.
   const retainedSqliteTabs = useMemo(() => {

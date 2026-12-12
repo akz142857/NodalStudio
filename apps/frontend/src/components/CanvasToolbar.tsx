@@ -1,3 +1,4 @@
+import { canvasFitPadding } from "./canvas-fit";
 import { useI18n } from "../i18n";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { ActionIcon } from "./ActionIcon";
@@ -68,7 +69,7 @@ export function CanvasNavigationControls({ locked, onToggleLock }: { locked: boo
   return <Controls aria-label={t("businessExtra.zoomControls")} orientation="horizontal" showZoom={false} showFitView={false} showInteractive={false}>
     <ControlButton className="react-flow__controls-zoomin" aria-label={labels.zoomIn} title={labels.zoomIn} disabled={atMaximum} onClick={() => void zoomIn()}><ActionIcon name="add" /></ControlButton>
     <ControlButton className="react-flow__controls-zoomout" aria-label={labels.zoomOut} title={labels.zoomOut} disabled={atMinimum} onClick={() => void zoomOut()}><ActionIcon name="remove" /></ControlButton>
-    <ControlButton className="react-flow__controls-fitview" aria-label={labels.fit} title={labels.fit} onClick={() => void fitView()}><ActionIcon name="fit" /></ControlButton>
+    <ControlButton className="react-flow__controls-fitview" aria-label={labels.fit} title={labels.fit} onClick={(event) => void fitView({ padding: canvasFitPadding(event.currentTarget.closest(".schema-canvas-workspace")) })}><ActionIcon name="fit" /></ControlButton>
     <ControlButton className="react-flow__controls-interactive" aria-label={labels.lock}
       title={t(locked ? "businessExtra.unlockCanvas" : "businessExtra.lockCanvasHelp")}
       aria-pressed={locked} onClick={onToggleLock}>
