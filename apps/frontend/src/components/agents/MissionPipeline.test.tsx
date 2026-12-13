@@ -1,4 +1,4 @@
-import { useState, type ComponentProps } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import {
 } from "../../platform/agent-pipeline";
 import { listAgentTasks } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { PipelineDocumentHost } from "./pipeline-document-host";
 import { PipelineTokenUsage } from "./PipelineTokenUsage";
 import { matchesPipelineSubmission, orderedPipelineRuns } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
@@ -53,7 +54,10 @@ function submission(step: PipelineRun): ProjectPipeline {
 
 function MissionPipeline(props: Omit<ComponentProps<typeof MissionPipelineView>, "pipeline">) {
   const pipeline = useProjectPipeline(props.projectPath, props.repoKey);
-  return <MissionPipelineView pipeline={pipeline} {...props} />;
+  const host = useRef<HTMLDivElement>(null);
+  return <PipelineDocumentHost.Provider value={host}>
+    <div ref={host}><MissionPipelineView pipeline={pipeline} {...props} /></div>
+  </PipelineDocumentHost.Provider>;
 }
 
 function TestBoard(props: Omit<ComponentProps<typeof ProjectPipelineBoard>, "view" | "onViewChange" | "pipeline">) {
@@ -606,7 +610,10 @@ it("shows the persisted report and flags a changed checkout", async () => {
   renderPipeline();
   fireEvent.click(await screen.findByRole("button", { name: /Implement task/ }));
   fireEvent.click(await screen.findByText("View report"));
-  expect(await within(screen.getByRole("dialog")).findByText("Saved worker report")).toBeVisible();
+  const drawer = within(screen.getByRole("dialog"));
+  expect(await drawer.findByText("Saved worker report")).toBeVisible();
+  expect(drawer.getByRole("region", { name: "Report" })).toHaveFocus();
+  expect(screen.queryByRole("tooltip")).toBeNull();
   expect(await screen.findByText("This report describes an earlier version of the worktree.")).toBeVisible();
   expect(screen.getByText(/failure count refers to individual tool calls/)).toBeVisible();
   expect(screen.getByText("Native CLI turn completed · Exit code 0")).toBeVisible();

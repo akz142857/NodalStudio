@@ -107,6 +107,7 @@ import {
   type GitRemoteInfo,
   type PrDiffFileEntry,
 } from "../../platform/github";
+import { PipelineDocumentHost } from "../agents/pipeline-document-host";
 import { CodeTaskAcceptance } from "./CodeTaskAcceptance";
 import { inCheckout, type FailedCheck } from "../agents/task-acceptance";
 import { useActiveTask } from "../github/ActiveTaskContext";
@@ -777,6 +778,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
     )}
     {finderPastePrompt && <CodeFinderPasteDialog {...finderPastePrompt}
       onCancel={() => finishFinderPastePrompt()} onPaste={finishFinderPastePrompt} />}
+    <PipelineDocumentHost.Provider value={visible ? workspace : null}>
     {project.isPending || awaitingStartupRestore ? <p className="code-review-status" role="status">{t("navigation.loadingWorkspace")}</p>
       : project.data ? <ProjectReview key={project.data.id} api={api} project={project.data} choose={choose}
         layoutStore={layoutStore} refreshRef={refreshActiveRef}
@@ -822,6 +824,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         openProjectList={openProjectList} focusProjectsFilter={focusProjectsFilter}
         layoutStore={layoutStore} renderOutline={renderOutline}
         sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />}
+    </PipelineDocumentHost.Provider>
     <WorkspaceNotification message={notification?.projectId && notification.projectId !== currentProjectId ? null : notification}
       onDismiss={() => setNotification(null)} />
   </section>;

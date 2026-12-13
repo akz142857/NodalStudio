@@ -32,18 +32,16 @@ export function PipelineRequirements({ projectPath, task, path, evidence, runs, 
     <div className="pipeline-detail-box">
       <TaskAcceptance projectPath={projectPath} task={task} evidence={evidence} runs={runs} showGoal={task.goal.trim() !== task.title.trim()} />
       {onRevise && <Button size="small" variant="ghost" onClick={onRevise}>{t("taskEvidence.editRequirements")}</Button>}
-      <details>
-        <summary>{t("agentPipeline.detail.worktree")}</summary>
-        <div className="pipeline-worktree">
-          {evidence?.branch && <strong>{evidence.branch}</strong>}
-          <code>{path || t(task.stage === "plan" ? "agentPipeline.board.worktreePending" : "taskEvidence.missingTree")}</code>
-          {evidence?.checkout.headCommit && <code>HEAD · {evidence.checkout.headCommit}</code>}
-          {path && onOpenCodeDiff && <div className="agents-task-actions">
-            <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
-            <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
-          </div>}
-        </div>
-      </details>
+      <div className="pipeline-worktree">
+        <h4>{t("agentPipeline.detail.worktree")}</h4>
+        {evidence?.branch && <strong>{evidence.branch}</strong>}
+        <code>{path || t(task.stage === "plan" ? "agentPipeline.board.worktreePending" : "taskEvidence.missingTree")}</code>
+        {evidence?.checkout.headCommit && <code>HEAD · {evidence.checkout.headCommit}</code>}
+        {path && onOpenCodeDiff && <div className="agents-task-actions">
+          <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
+          <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
+        </div>}
+      </div>
     </div>
   </aside>;
 }
