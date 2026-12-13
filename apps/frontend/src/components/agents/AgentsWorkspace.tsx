@@ -8,6 +8,7 @@ import { startTransition, useCallback, useContext, useEffect, useId, useLayoutEf
 import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
 import { useResolvedTheme } from "../../design-system/theme";
+import { PipelineDocumentHost } from "./pipeline-document-host";
 import { finishDrawerClose } from "./drawer-motion";
 import { reviewFinding } from "./pipeline-progress";
 import { taskAutonomy } from "./task-autonomy";
@@ -947,6 +948,7 @@ export function AgentsWorkspace({
   }, [drawerOpen, drawerClosing]);
   const pipelineTask = pipelineAvailable && pipelineLocation?.repoKey === repoKey
     ? activeRepoTasks.find(task => task.repoKey === repoKey && task.id === pipelineLocation.taskId) : undefined;
+  const pipelineSlot = useRef<HTMLDivElement>(null);
   const pageOffsets = useRef(new Map<string, number>());
   const pageKey = JSON.stringify([repoKey, pipelineTask?.id, pipelineView.workers]);
   const pipelinePageRef = useCallback((page: HTMLElement | null) => {
@@ -5565,6 +5567,7 @@ Task: `
       </div>
 
       {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
+      <PipelineDocumentHost.Provider value={visible ? pipelineSlot : null}>
       <div className="agents-workspace-main">
         {showPipeline && <header className="agents-workspace-toolbar" tabIndex={-1}>
           <div className="agents-workspace-toolbar-source"><strong>{projectName}</strong></div>
@@ -5577,7 +5580,7 @@ Task: `
           </div>}
         </header>}
         {/* Session Canvas */}
-        {showPipeline && <div className="agents-pipeline-slot">
+        {showPipeline && <div className="agents-pipeline-slot" ref={pipelineSlot}>
           {pipelineTask ? <div ref={pipelinePageRef} className="agents-pipeline-page">
           <div className="agents-pipeline-content agents-pipeline-detail">
             {renderTaskMission(pipelineTask, true)}
@@ -6796,6 +6799,7 @@ Task: `
           </>}
         </section>
       </div>
+      </PipelineDocumentHost.Provider>
 
       <aside id={workflowDrawerId} className="agents-workflow-drawer" aria-label={t("agentsWorkspace.workflowDrawer")}
         hidden={!workflowDrawerOpen} />

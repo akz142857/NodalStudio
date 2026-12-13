@@ -126,7 +126,7 @@
   justify-items: start;
   gap: 8px;
 }
-.pipeline-worktree { padding: 0 20px 18px; }
+details > .pipeline-worktree { padding: 0 20px 18px; }
 .pipeline-detail-box pre, .pipeline-detail-box code {
   box-sizing: border-box;
   max-width: 100%;
@@ -224,9 +224,11 @@
 .pipeline-step-documents .ds-button { color: var(--ds-accent); }
 
 .pipeline-document-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 13;
   display: flex;
   justify-content: flex-end;
-  height: 100%;
   overflow: clip;
   background-color: var(--ds-overlay);
   transition: background-color var(--ds-motion-ui) var(--ds-ease-out);
@@ -242,12 +244,10 @@
   grid-template-rows: auto auto minmax(0, 1fr);
   grid-template-columns: minmax(0, 1fr);
   width: min(100%, clamp(540px, 58%, 900px));
+  border-inline-start: 1px solid var(--ds-separator);
   background: var(--ds-surface);
   color: var(--ds-text);
   box-shadow: var(--ds-shadow-dialog);
-}
-.ds-modal-root[open]:has(> .pipeline-document-overlay) {
-  animation: none;
 }
 .pipeline-document-drawer > header {
   display: flex;

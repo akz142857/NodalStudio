@@ -6290,6 +6290,7 @@ a.agents-user-brief-ref:hover {
 }
 
 .agents-pipeline-slot:not([hidden]) {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;

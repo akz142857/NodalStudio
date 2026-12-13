@@ -35,18 +35,16 @@ export function PipelineRequirements({ task, path, evidence, onOpenCodeDiff }: {
         {criteria.length === 1 ? <p>{criteria[0]}</p>
           : <ul>{criteria.map((line, index) => <li key={index}>{line}</li>)}</ul>}
       </div> : null}
-      <details>
-        <summary>{t("agentPipeline.detail.worktree")}</summary>
-        <div className="pipeline-worktree">
-          {evidence?.branch && <strong>{evidence.branch}</strong>}
-          <code>{path || t(task.stage === "plan" ? "agentPipeline.board.worktreePending" : "taskEvidence.missingTree")}</code>
-          {evidence?.checkout.headCommit && <code>HEAD · {evidence.checkout.headCommit}</code>}
-          {path && onOpenCodeDiff && <div className="agents-task-actions">
-            <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
-            <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
-          </div>}
-        </div>
-      </details>
+      <div className="pipeline-worktree">
+        <h4>{t("agentPipeline.detail.worktree")}</h4>
+        {evidence?.branch && <strong>{evidence.branch}</strong>}
+        <code>{path || t(task.stage === "plan" ? "agentPipeline.board.worktreePending" : "taskEvidence.missingTree")}</code>
+        {evidence?.checkout.headCommit && <code>HEAD · {evidence.checkout.headCommit}</code>}
+        {path && onOpenCodeDiff && <div className="agents-task-actions">
+          <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
+          <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
+        </div>}
+      </div>
     </div>
   </aside>;
 }
