@@ -51,6 +51,7 @@ export const en = {
   "docs.otherProject": "This folder is linked to another project. Open the matching folder first.",
   "docs.localLookup": "Search stays in this folder. Choose one section to review.",
   "docs.returnTask": "Return to task",
+  "docs.openLinked": "Open {project}",
   "docs.saveReply": "Save as document…",
   "docs.saved": "Saved",
   "docs.pending": "Resolve unsaved documents before continuing.",

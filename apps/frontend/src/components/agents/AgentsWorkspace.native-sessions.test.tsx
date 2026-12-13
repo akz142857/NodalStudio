@@ -614,6 +614,8 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
     const planningCall = vi.mocked(runAgentCliTurn).mock.calls[0][0];
     expect(planningCall.projectMemoryRepoKey).toBe("repo");
+    expect((await listAgentTasks(task.repoKey)).find(item => item.id === task.id))
+      .toMatchObject({ deviceWorktreePath: tree, revision: task.revision, acceptanceCriteria: task.acceptanceCriteria });
     expect(planningCall.prompt).not.toContain("Local Git setup");
     expect(planningCall.orchestration?.autonomyLevel).toBe("L2");
     expect(planningCall.nativeSession?.localSessionId).toMatch(/.+/);

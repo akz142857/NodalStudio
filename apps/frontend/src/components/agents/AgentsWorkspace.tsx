@@ -3235,7 +3235,12 @@ export function AgentsWorkspace({
         baseRef,
         detached: false,
       }, true);
-      boundTask = { ...task, deviceWorktreePath: worktree.path, baseCommit: worktree.head ?? task.baseCommit, revision: task.revision + 1 };
+      // The first checkout belongs to the approved draft. Rebinding an existing
+      // checkout still invalidates its prior evidence.
+      boundTask = {
+        ...task, deviceWorktreePath: worktree.path, baseCommit: worktree.head ?? task.baseCommit,
+        revision: task.deviceWorktreePath ? task.revision + 1 : task.revision,
+      };
       await saveAgentTask(boundTask);
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
     }

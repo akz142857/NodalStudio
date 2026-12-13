@@ -322,6 +322,11 @@ describe("Docs handoff", () => {
         text: "# 会员退款\n30 天\n## 验收标准\n- [ ] 第 30 天允许\n- 第 31 天拒绝\n## 附录\n内部资料\n- [ ] 私人备注",
       }),
     ).toEqual({ title: "会员退款", goal: "30 天", criteria: "第 30 天允许\n第 31 天拒绝" });
+    expect(
+      taskFields({
+        text: "## Appendix: PRIVATE\n### Details\nSECRET\n### Acceptance criteria\n- PRIVATE\n## Goal\nPublic\n## 验收条件\n- OK",
+      }),
+    ).toEqual({ title: "Goal", goal: "Public", criteria: "OK" });
     expect(taskFields({ text: "# Title\n## Appendix\nConfidential" }).goal).toBe("");
     expect(taskFields({ text: "# Title\n" + "x".repeat(301) })).toEqual({ title: "Title", goal: "", criteria: "" });
   });

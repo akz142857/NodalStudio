@@ -53,6 +53,7 @@ export const zhCN = {
   "docs.otherProject": "此文件夹关联了其他项目。请先打开对应的文档目录。",
   "docs.localLookup": "仅在当前文件夹内查找。选择一段原文后再审阅。",
   "docs.returnTask": "回到任务",
+  "docs.openLinked": "打开 {project}",
   "docs.saveReply": "保存为文档…",
   "docs.saved": "已保存",
   "docs.pending": "请先处理未保存的文档。",

@@ -2760,7 +2760,7 @@ export function App() {
     <WorkingSetBridgeContext.Provider value={workingSetBridge}>
     <SearchAliasesContext.Provider value={aliasContext}>
     <DocsContext.Provider value={desktopShortcuts ? {
-      repo: managedRepoKey ?? undefined, project: activeCodeProject.data?.name,
+      repo: managedRepoKey ?? undefined, project: activeCodeProject.data?.name, library: platform.codeReview?.projects,
       canTask: runtime.data?.distribution === "community" && activeCodeProject.data?.git !== "folder",
       session: docsSession, register: registerDocs, offer: docOffer, locate: locateDoc,
       located: () => setLocateDoc(undefined),

@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { CodeProjectLibrary } from "../../platform/code-review";
 import { docs, type TaskSource, type LinkChange } from "../../platform/docs";
 import type { Session } from "./session";
 import { DOCS_CONTEXT_LIMIT, capture, checkSources, type Source } from "./sources";
@@ -31,6 +32,7 @@ export interface DocUpdate {
 export const DocsContext = createContext<{
   repo?: string;
   project?: string;
+  library?: Pick<CodeProjectLibrary, "list" | "open">;
   canTask: boolean;
   session?: Session;
   register: (session?: Session) => void;
@@ -114,23 +116,25 @@ export async function checkDocs(session: Session | undefined, repo: string, file
 
 export function taskFields(source: Pick<DocSource, "text" | "selection">) {
   const lines = source.text.split(/\r?\n/);
-  const title =
-    lines
-      .find((l) => /^#{1,6}\s+/.test(l))
-      ?.replace(/^#+\s+/, "")
-      .trim() ?? "";
+  let title = "";
   const criteria: string[] = [];
   const body: string[] = [];
   let accepting = false;
-  let appendix = false;
+  let appendixDepth = 0;
   for (const raw of lines) {
     const line = raw.trim();
-    if (/^#+\s/.test(line)) {
-      appendix = /^#+\s*(?:附录|appendix|private notes)(?:\s|[:：]|$)/i.test(line);
-      accepting = /^#+\s*(?:验收(?:条件|标准|要求)|acceptance criteria)\s*[:：]?$/i.test(line);
+    const heading = /^(#{1,6})\s+(.+)/.exec(line);
+    // A nested heading (even "Acceptance criteria") is still inside the private section.
+    if (appendixDepth && (!heading || heading[1].length > appendixDepth)) continue;
+    if (heading) {
+      const name = heading[2].trim();
+      appendixDepth = /^(?:附录|私人备注|appendix|private notes)(?:\s|[:：]|$)/i.test(name)
+        ? heading[1].length
+        : 0;
+      accepting = /^(?:验收(?:条件|标准|要求)|acceptance criteria)\s*[:：]?$/i.test(name);
+      if (!title && !appendixDepth && !accepting) title = name;
       continue;
     }
-    if (appendix) continue;
     const item = /^[-*+]\s+(?:\[[ xX]\]\s*)?(.+)/.exec(line);
     if (item && accepting) criteria.push(item[1]);
     else if (/^[-*+]\s+\[[ xX]\]/.test(line)) continue;
