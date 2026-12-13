@@ -61,9 +61,12 @@ export function matchesWiki(path: string, ref: string) {
   const normalize = (value: string) => value.replace(/\.(md|markdown)$/i, "").toLowerCase();
   return normalize(ref.includes("/") ? path : leaf(path)) === normalize(ref);
 }
-export function citations(text: string, sources: string[], target: string) {
+export function citations(text: string, sources: string[], target: string, lines?: (number | undefined)[]) {
   return text.replace(/\[S(\d+)\](?!\()/g, (raw: string, index: string) => {
     const source = sources[Number(index) - 1];
-    return source ? "[" + leaf(source).replace(/[[\]]/g, "") + "](" + relativeLink(target, source) + ")" : raw;
+    const line = lines?.[Number(index) - 1];
+    return source
+      ? "[" + leaf(source).replace(/[[\]]/g, "") + "](" + relativeLink(target, source) + (line ? "#L" + line : "") + ")"
+      : raw;
   });
 }
