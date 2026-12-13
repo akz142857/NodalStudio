@@ -39,7 +39,27 @@ export interface Results {
 function action<T = void>(root: Root, path: string, kind: string, params: Record<string, unknown> = {}) {
   return invoke<T>("docs_action", { id: root.id, path, action: { kind, ...params } });
 }
+export interface TaskSource {
+  repo: string;
+  folder: string;
+  task: string;
+  revision: number;
+  path: string;
+  version: string;
+  line?: number;
+}
+export interface DocLinks {
+  projects: [string, string][];
+  sources: TaskSource[];
+}
+export type LinkChange =
+  | { kind: "remember"; id: string; repo: string }
+  | { kind: "unlink"; folder: string; repo: string }
+  | { kind: "forget"; task: string; repo: string }
+  | { kind: "bind"; id: string; source: TaskSource };
+
 export const docs = {
+  links: (change?: LinkChange) => invoke<DocLinks>("docs_links", { change: change ?? null }),
   folders: () => invoke<Folder[]>("docs_folders"),
   open: (key?: string, newDocument = false) => invoke<Root | null>("docs_open", { key: key ?? null, newDocument }),
   close: (root: Root) => action(root, "", "close"),

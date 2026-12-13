@@ -553,3 +553,20 @@
     outline-offset: -1px;
   }
 }
+
+.docs-dialog label.docs-remember {
+  flex-direction: row;
+  align-items: center;
+  cursor: pointer;
+}
+.docs-dialog label.docs-remember input[type="checkbox"] {
+  appearance: auto;
+  width: auto;
+  height: auto;
+  margin: 0;
+}
+.docs-dialog details pre {
+  max-height: 25vh;
+  overflow: auto;
+  white-space: pre-wrap;
+}

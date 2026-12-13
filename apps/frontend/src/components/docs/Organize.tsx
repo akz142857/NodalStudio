@@ -3,7 +3,7 @@ import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { cancelAgentChatRequest, parseAgentError, sendAgentChatCompletion } from "../../platform/agent-models";
-import { docs, type Root } from "../../platform/docs";
+import { type Root } from "../../platform/docs";
 import { listAgentConnections } from "../code-view/agents/agent-storage";
 import type { AgentConnectionRecord } from "../code-view/agents/agent-types";
 import { ActionIcon } from "../ActionIcon";
@@ -11,7 +11,7 @@ import { Editor } from "./Editor";
 import { citations } from "./links";
 import { errorText } from "./error";
 import type { Session } from "./session";
-import { prepareMessages, type Source, type Intent } from "./sources";
+import { DOCS_CONTEXT_LIMIT, checkSources, prepareMessages, type Source, type Intent } from "./sources";
 
 interface Props {
   session: Session;
@@ -36,7 +36,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
   const connection = connections.find((c) => c.id === selected) ?? connections[0];
   const model = connection?.defaultModel || connection?.availableModels[0];
   const messages = prepareMessages(intent, instruction, sources, target);
-  const overLimit = sources.length + (target ? 1 : 0) > 8 || messages[1].content.length > 28000;
+  const overLimit = sources.length + (target ? 1 : 0) > 8 || messages[1].content.length > DOCS_CONTEXT_LIMIT;
   useEffect(() => {
     const lifecycle = guard.current;
     lifecycle.active = true;
@@ -53,20 +53,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
       if (lifecycle.id) void cancelAgentChatRequest(lifecycle.id).catch(() => false);
     };
   }, [guard]);
-  async function check() {
-    if (root !== session.root) throw new Error("changed");
-    for (const file of [...sources, ...(target ? [target] : [])]) {
-      const tab = session.tabs.find((tab) => tab.path === file.path);
-      const disk = await docs.read(root, file.path);
-      if (
-        file.version !== disk.version ||
-        file.version !== (tab?.version ?? disk.version) ||
-        file.revision !== (tab?.revision ?? 0) ||
-        tab?.conflict
-      )
-        throw new Error("changed");
-    }
-  }
+  const check = () => checkSources(session, root, target ? [...sources, target] : sources);
   async function send() {
     if (!connection || !model || overLimit || running) return;
     busy(true);

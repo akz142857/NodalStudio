@@ -1,3 +1,5 @@
+import { DocsContext, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
+import { DocTransfer } from "./DocTransfer";
 import { CodeDocumentBreadcrumb, FileReaderToolbar } from "../code-view/FileReaderToolbar";
 import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
 import { createFileActions, fileEditActions, filePathActions } from "../code-view/file-menu-actions";
@@ -75,6 +77,7 @@ interface Menu {
   entry?: Entry;
   row?: number;
   agent?: boolean;
+  selection?: { text: string; line?: number };
 }
 function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
   const { key, currentTarget: panel, target } = event;
@@ -111,6 +114,14 @@ export default function DocsWorkspace({
   const visible = useContext(WorkspaceVisibleContext);
   const [s] = useState(() => new Session());
   useSyncExternalStore(s.subscribe, s.snapshot);
+  const bridge = useContext(DocsContext);
+  const register = bridge?.register;
+  useEffect(() => {
+    register?.(s);
+    return () => register?.(undefined);
+  }, [s, register]);
+  const [transfer, setTransfer] = useState<DocSource>();
+  const links = useDocLinks(!!s.root);
   const [width, resize] = useState(() => readPanelWidth(widthKey, WORKSPACE_LEFT_WIDTH, min, max));
   const [selected, select] = useState<string[]>([]);
   const [search, query] = useState("");
@@ -158,7 +169,7 @@ export default function DocsWorkspace({
     byName(false);
     compose(false);
   };
-  const blocked = s.pending || !!task || !!agent || !!inline;
+  const blocked = !!transfer || s.pending || !!task || !!agent || !!inline;
   useUpdateBlocker(t("docs.pending"), blocked);
   const closing = useEffectEvent(() => {
     showDocs();
@@ -309,6 +320,46 @@ export default function DocsWorkspace({
       onDismiss: finish,
     });
   };
+  const locateSource = useEffectEvent(async () => {
+    const requested = bridge?.locate;
+    if (!requested || s.busy || !visible) return;
+    bridge.located();
+    if (requested.repo !== bridge.repo) throw new Error("changed");
+    // A rename or unlink may have happened since the task was displayed.
+    const source = (await docs.links()).sources.find(
+      (item) =>
+        item.task === requested.task &&
+        item.repo === requested.repo &&
+        item.folder === requested.folder &&
+        item.revision === requested.revision &&
+        item.version === requested.version,
+    );
+    if (!source) throw new Error("changed");
+    if (source.folder !== s.root?.key) await toggleFolder(source.folder);
+    const folder = s.root;
+    if (!folder || folder.key !== source.folder) throw new Error("access");
+    const disk = await docs.read(folder, source.path);
+    if (
+      folder !== s.root ||
+      source.version !== disk.version ||
+      s.tabs.some((item) => item.path === source.path && (item.dirty || item.version !== source.version))
+    )
+      throw new Error("changed");
+    await s.open(source.path, source.line);
+  });
+  useEffect(() => {
+    if (!bridge?.locate || !visible || s.busy) return;
+    let cancelled = false;
+    void s
+      .init()
+      .then(() => {
+        if (!cancelled) return locateSource();
+      })
+      .catch(s.fail);
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge?.locate, visible, s, s.busy]);
   const closeTab = (current: Tab) => {
     if (current.dirty && current.error) show({ kind: "discard", tab: current, path: current.path });
     else run(s.close(current));
@@ -501,6 +552,28 @@ export default function DocsWorkspace({
       },
     };
   }
+  function selectionSnapshot() {
+    const view = editorHost.view;
+    const range = view?.state.selection.main;
+    if (view && range && !range.empty)
+      return { text: view.state.sliceDoc(range.from, range.to), line: view.state.doc.lineAt(range.from).number };
+    const selected = window.getSelection();
+    if (selected && !selected.isCollapsed) {
+      const preview = main.current?.querySelector(".docs-preview");
+      if (!preview?.contains(selected.focusNode) || !preview.contains(selected.anchorNode)) return { text: "" };
+      return { text: selected.toString() };
+    }
+  }
+  function transferAction(selection?: Menu["selection"]): SchemaObjectMenuAction {
+    return {
+      label: t("docs.transfer"),
+      leading: <ActionIcon name="agent" />,
+      run: () => {
+        if (!tab || !bridge) return;
+        run(snapshotDoc(s, bridge.repo ?? "", tab.path, selection?.text, selection?.line).then(setTransfer));
+      },
+    };
+  }
   function actions(m: Menu): SchemaObjectMenuAction[] {
     const entry = m.entry;
     const path = entry?.path ?? tab?.path ?? "";
@@ -524,6 +597,7 @@ export default function DocsWorkspace({
             leading: <ActionIcon name="edit" />,
             run: () => run(prepare("update", paths)),
           });
+        if (m.agent && bridge) assistant.unshift(transferAction(m.selection));
         if (m.agent) return assistant;
       }
       if (!entry && path === tab?.path) {
@@ -732,6 +806,19 @@ export default function DocsWorkspace({
                     showBack
                     onManage={() => manage(true)}
                     onAction={(action) => run(projectAction(action))}
+                    projectActions={
+                      bridge?.repo &&
+                      (links.data?.projects.some(([folder, repo]) => folder === root.key && repo === bridge.repo) ||
+                        links.data?.sources.some((item) => item.folder === root.key && item.repo === bridge.repo))
+                        ? [
+                            {
+                              label: t("docs.unlink", { project: bridge.project ?? "" }),
+                              separatorBefore: true,
+                              run: () => run(links.update({ kind: "unlink", folder: root.key, repo: bridge.repo! })),
+                            },
+                          ]
+                        : undefined
+                    }
                     closeAction={{
                       label: t("docs.closeFolder"),
                       leading: <ActionIcon name="close" />,
@@ -889,6 +976,39 @@ export default function DocsWorkspace({
       <main
         ref={main}
         className="docs-main code-review ds-surface"
+        onContextMenu={(event) => {
+          if (!bridge || !tab || !isText(tab.path) || !(event.target as Element).closest(".docs-preview,.cm-content"))
+            return;
+          const selection = selectionSnapshot();
+          if (!selection?.text) return;
+          const view = editorHost.view;
+          const replace = (text: string) => {
+            if (view && view === editorHost.view && tab === s.active && selectionSnapshot()?.text === selection.text) {
+              view.dispatch(view.state.replaceSelection(text));
+              view.focus();
+            }
+          };
+          tabMenu.show(event, leaf(tab.path), [
+            ...(view
+              ? [
+                  {
+                    label: t("codeReview.files.cutItem"),
+                    run: () => run(navigator.clipboard.writeText(selection.text).then(() => replace(""))),
+                  },
+                ]
+              : []),
+            { label: t("codeReview.copy"), run: () => run(navigator.clipboard.writeText(selection.text)) },
+            ...(view
+              ? [
+                  {
+                    label: t("codeReview.files.pasteItem"),
+                    run: () => run(navigator.clipboard.readText().then(replace)),
+                  },
+                ]
+              : []),
+            transferAction(selection),
+          ]);
+        }}
         style={tab?.contentWidth ? ({ "--file-content-width": tab.contentWidth + "px" } as CSSProperties) : undefined}
       >
         {s.error && (
@@ -979,7 +1099,8 @@ export default function DocsWorkspace({
                   aria-haspopup="menu"
                   aria-expanded={!!menu?.agent}
                   label={t("docs.ask")}
-                  onClick={(e) => popup({ origin: e.currentTarget, agent: true })}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => popup({ origin: e.currentTarget, agent: true, selection: selectionSnapshot() })}
                 />
                 {documentActions}
               </FileReaderToolbar>
@@ -1051,6 +1172,7 @@ export default function DocsWorkspace({
           !s.busy && empty
         )}
       </main>
+      {root && transfer && visible && bridge && <DocTransfer source={transfer} close={() => setTransfer(undefined)} />}
       {root && quickOpen && (
         <DocsQuickOpen
           key={root.id}

@@ -2,6 +2,8 @@ import type { AgentChatMessage } from "../../platform/agent-models";
 import { docs, type Draft } from "../../platform/docs";
 import { isText, type Session } from "./session";
 
+export const DOCS_CONTEXT_LIMIT = 28_000;
+
 export type Intent = "ask" | "compose" | "update";
 export interface Source extends Draft {
   revision: number;
@@ -13,19 +15,34 @@ export async function capture(session: Session, paths: string[], selection?: str
   if (paths.length > 8) throw new Error("limit");
   return Promise.all(
     paths.map(async (path) => {
+      if (selection !== undefined && !selection.trim()) throw new Error("invalid");
       if (!isText(path)) throw new Error("invalid");
       const tab = session.tabs.find((t) => t.path === path);
       const disk = tab ?? (await docs.read(root, path));
       return {
         path,
         version: disk.version,
-        text: selection || disk.text,
+        text: selection ?? disk.text,
         selection: !!selection,
         revision: tab?.revision ?? 0,
         dirty: tab?.dirty,
       };
     }),
   );
+}
+
+export async function checkSources(session: Session, root: NonNullable<Session["root"]>, sources: Source[]) {
+  for (const file of sources) {
+    if (session.root !== root) throw new Error("changed");
+    const disk = await docs.read(root, file.path);
+    if (file.version !== disk.version) throw new Error("changed");
+  }
+  if (session.root !== root) throw new Error("changed");
+  for (const file of sources) {
+    const tab = session.tabs.find((item) => item.path === file.path);
+    if ((tab && file.version !== tab.version) || file.revision !== (tab?.revision ?? 0) || tab?.conflict)
+      throw new Error("changed");
+  }
 }
 
 export function prepareMessages(

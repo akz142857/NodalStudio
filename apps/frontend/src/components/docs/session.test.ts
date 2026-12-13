@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { docs, type Root, type DocumentText } from "../../platform/docs";
 import { togglePinTab, createTabGroup, toggleGroupCollapsed, visualTabOrder } from "../code-view/code-review-tabs";
+import { snapshotDoc, checkDocs, taskFields } from "./handoff";
 import { Session } from "./session";
 import { capture, prepareMessages } from "./sources";
 import { citations, localPath, relativeLink, wikiLinks, matchesWiki } from "./links";
@@ -142,7 +143,9 @@ describe("Docs lifecycle", () => {
     next.subscribe(() => {
       if (next.root) states.push(next.active?.path);
     });
-    await next.init();
+    const restored = next.init();
+    expect(next.init()).toBe(restored);
+    await restored;
     expect(states).toEqual([undefined, "PRD.md"]);
     expect(next.tabs.map((t) => t.path)).toEqual(["PRD.md", "second.md"]);
   });
@@ -286,5 +289,40 @@ describe("Docs references and Agent scope", () => {
     expect(messages[1].content).toContain("selected");
     expect(messages[1].content).not.toMatch(/初稿|private|\/local/);
     await expect(capture(session, Array<string>(9).fill("a.md"))).rejects.toThrow("limit");
+  });
+});
+
+describe("Docs handoff", () => {
+  it("never widens a blank selection or follows a namesake in another project", async () => {
+    await expect(snapshotDoc(session, "shop", "PRD.md", " ")).rejects.toThrow("invalid");
+    await expect(snapshotDoc(session, "shop", "PRD.pdf")).rejects.toThrow("invalid");
+    const source = await snapshotDoc(session, "shop", "PRD.md", "稿", 1);
+    expect(source.text).toBe("稿");
+    await expect(checkDocs(session, "store", [source])).rejects.toThrow("changed");
+    session.root = { ...root, id: "two", key: "other" };
+    await expect(checkDocs(session, "shop", [source])).rejects.toThrow("changed");
+  });
+
+  it("rechecks in-memory revisions and directory identity across an asynchronous read", async () => {
+    const source = await snapshotDoc(session, "shop", "PRD.md");
+    const pending = deferred();
+    vi.mocked(docs.read).mockReturnValueOnce(pending.promise);
+    const check = checkDocs(session, "shop", [source]);
+    session.active!.revision++;
+    pending.resolve(disk);
+    await expect(check).rejects.toThrow("changed");
+    const next = await snapshotDoc(session, "shop", "PRD.md");
+    disk.version = "external";
+    await expect(checkDocs(session, "shop", [next])).rejects.toThrow("changed");
+  });
+
+  it("extracts explicit acceptance criteria without importing checklists or appendices", () => {
+    expect(
+      taskFields({
+        text: "# 会员退款\n30 天\n## 验收标准\n- [ ] 第 30 天允许\n- 第 31 天拒绝\n## 附录\n内部资料\n- [ ] 私人备注",
+      }),
+    ).toEqual({ title: "会员退款", goal: "30 天", criteria: "第 30 天允许\n第 31 天拒绝" });
+    expect(taskFields({ text: "# Title\n## Appendix\nConfidential" }).goal).toBe("");
+    expect(taskFields({ text: "# Title\n" + "x".repeat(301) })).toEqual({ title: "Title", goal: "", criteria: "" });
   });
 });

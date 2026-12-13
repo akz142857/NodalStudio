@@ -1,6 +1,7 @@
 //! Native document folders. IPC carries opaque grant ids, never a trusted absolute path.
 mod cache;
 mod files;
+pub(crate) mod links;
 pub(crate) mod search;
 mod snapshot;
 mod tree;
@@ -427,7 +428,10 @@ pub(crate) async fn docs_action(
                     .map_err(|_| "media")?;
             }
             Action::Mkdir => files::mkdir(dir, &path)?,
-            Action::Move { target } => files::change(dir, root, &path, Some(&target))?,
+            Action::Move { target } => {
+                files::change(dir, root, &path, Some(&target))?;
+                let _ = links::moved(&app, s.grant.id, &path, &target);
+            }
             Action::Trash => files::change(dir, root, &path, None)?,
             Action::Save { text, version } => {
                 let doc = files::save(dir, &path, &text, version.as_deref())?;

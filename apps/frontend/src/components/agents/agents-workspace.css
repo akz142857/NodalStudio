@@ -6372,7 +6372,30 @@ a.agents-user-brief-ref:hover {
   font-weight: var(--ds-weight-medium);
 }
 
-.agents-pipeline-task-fields :is(input:not([type="radio"]), textarea) {
+.docs-task-source {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.docs-task-source :is(summary, label) {
+  cursor: pointer;
+}
+
+.docs-task-source label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.docs-task-excerpt {
+  max-height: 20vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--ds-text-control);
+}
+
+.agents-pipeline-task-fields :is(input:not([type="radio"], [type="checkbox"]), textarea) {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;

@@ -27,7 +27,7 @@ function projectLocation(project: CodeSavedProject, projects: readonly CodeSaved
   return project.path.replace(/[\\/]$/, "").replace(/[\\/][^\\/]+$/, "");
 }
 
-export function CodeProjectSwitcher({ projects, groups = [], currentId, name, busy, onAction, onManage, showBack, closeAction }: {
+export function CodeProjectSwitcher({ projects, groups = [], currentId, name, busy, onAction, onManage, showBack, closeAction, projectActions }: {
   projects: readonly CodeSavedProject[];
   groups?: readonly CodeSavedProjectGroup[];
   currentId: string | null | undefined;
@@ -37,6 +37,7 @@ export function CodeProjectSwitcher({ projects, groups = [], currentId, name, bu
   onManage: () => void;
   showBack?: boolean;
   closeAction?: SchemaObjectMenuAction;
+  projectActions?: SchemaObjectMenuAction[];
 }) {
   const { t } = useI18n();
   const [anchor, setAnchor] = useState<HTMLButtonElement>();
@@ -114,6 +115,7 @@ export function CodeProjectSwitcher({ projects, groups = [], currentId, name, bu
           leading: <ActionIcon name="sliders" />,
           run: onManage,
         },
+        ...(projectActions ?? []),
         ...(closeAction ? [closeAction] : []),
       ]} onClose={(restoreFocus) => {
         setAnchor(undefined);

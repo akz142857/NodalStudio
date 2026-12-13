@@ -1,4 +1,5 @@
-import { useId, useRef, useState, type ReactNode } from "react";
+import { DocsContext, useDocLinks } from "../docs/handoff";
+import { useContext, useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { unsupportedCodexChatGPTModel } from "../../platform/agent-models";
@@ -23,10 +24,16 @@ export function PipelineRequirements({ task, path, evidence, onOpenCodeDiff }: {
   onOpenCodeDiff?: (path: string, view: "local" | "branch") => void;
 }) {
   const { t } = useI18n();
+  const bridge = useContext(DocsContext);
+  const links = useDocLinks();
+  const source = links.data?.sources.find(item => item.repo === task.repoKey && item.task === task.id && item.revision === task.revision);
   const criteria = task.acceptanceCriteria?.split(/\r?\n|(?<=。)(?=\S)/u).filter(line => line.trim());
   return <aside className="pipeline-requirements">
     <h3><ActionIcon name="report" />{t("agentPipeline.detail.requirements")}</h3>
     <div className="pipeline-detail-box">
+      {source && bridge?.repo === task.repoKey && <Button size="small" variant="ghost" onClick={() => bridge.openDocs(source)}>
+        <ActionIcon name="documents" />{t("docs.openSource")}
+      </Button>}
       {task.goal.trim() !== task.title.trim() && <div>
         <h4>{t("taskEvidence.goal")}</h4><p>{task.goal}</p>
       </div>}

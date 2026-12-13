@@ -2652,6 +2652,7 @@ pub fn run() {
                 docs::docs_open,
                 docs::docs_action,
                 docs::docs_folders,
+                docs::links::docs_links,
                 docs::docs_review,
                 docs::search::docs_search,
                 save_diagram_export,

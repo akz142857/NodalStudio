@@ -9,6 +9,9 @@ import { WorkspaceVisibleContext } from "./design-system/workspace-visibility";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
+import { DocsContext, type DocOffer } from "./components/docs/handoff";
+import type { Session as DocsSession } from "./components/docs/session";
+import type { TaskSource } from "./platform/docs";
 import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
 import {
   buildManagedWorktreeItems, managedWorktreeHygieneKey, managedWorktreeLinksKey,
@@ -377,6 +380,9 @@ export function App() {
   const docsSidebarId = useId();
   const docsQuit = useRef<() => Promise<boolean>>(() => Promise.resolve(true));
   const [docsReview, setDocsReview] = useState<{ projectId: string }>();
+  const [docsSession, registerDocs] = useState<DocsSession>();
+  const [docOffer, setDocOffer] = useState<DocOffer>();
+  const [locateDoc, setLocateDoc] = useState<TaskSource>();
   const [docsReply, setDocsReply] = useState<{ text: string }>();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
@@ -2147,6 +2153,7 @@ export function App() {
     switchWorkspace("database");
   }
   function sendPromptToAgent(request: Omit<AgentPromptRequest, "id">) {
+    if (request.source === "docs" && request.originRepoKey !== managedRepoKey) return false;
     const { id, accepted, head } = agentInbox.enqueue({
       ...request, originRepoKey: managedRepoKey ?? undefined,
       originDatabase: snapshot && (request.tableContext || request.source === "query-sql" || request.source === "query-error")
@@ -2154,7 +2161,7 @@ export function App() {
     });
     if (!accepted) {
       setReceipt({ id, state: "rejected", detail: t("handoff.full") });
-      return;
+      return false;
     }
     setReceipt({ id, state: "queued", detail: "" });
     setAgentPromptRequest(head);
@@ -2163,6 +2170,7 @@ export function App() {
     if (request.switchToWorkspace !== false) {
       switchWorkspace("agents");
     }
+    return true;
   }
   function findSnapshotTableByRef(ref: { schema: string; name: string }, target?: DatabaseSnapshot): TableDefinition | undefined {
     return target?.schemas.find((schema) => schema.name === ref.schema)?.tables.find((item) => item.key.name === ref.name);
@@ -2749,6 +2757,23 @@ export function App() {
     <LocalSemanticEnabled.Provider value={semanticSearchEnabled}>
     <WorkingSetBridgeContext.Provider value={workingSetBridge}>
     <SearchAliasesContext.Provider value={aliasContext}>
+    <DocsContext.Provider value={desktopShortcuts ? {
+      repo: managedRepoKey ?? undefined, project: activeCodeProject.data?.name,
+      canTask: runtime.data?.distribution === "community" && activeCodeProject.data?.git !== "folder",
+      session: docsSession, register: registerDocs, offer: docOffer, locate: locateDoc,
+      located: () => setLocateDoc(undefined),
+      clear: id => setDocOffer(current => current?.source.id === id ? undefined : current),
+      openCode: openCodeReview,
+      openDocs: source => { setLocateDoc(source); switchWorkspace("docs"); },
+      forward: offer => {
+        if (!managedRepoKey || offer.source.repo !== managedRepoKey) return false;
+        if (offer.kind === "chat" && !sendPromptToAgent({source:"docs", docsId:offer.source.id,
+          originRepoKey:offer.source.repo, prompt:"", deliveryMode:"attach"})) return false;
+        setDocOffer(offer);
+        if (offer.kind === "task") switchWorkspace("agents");
+        return true;
+      }
+    } : null}>
     <ActiveTaskProvider
       repoKey={resolveCodeProjectRepoKey(activeCodeProject.data) ?? undefined}
       onOpenTaskBrief={(task) => requestExternalTaskModal("brief", task)}
@@ -4009,6 +4034,7 @@ export function App() {
       <NavigationReorderToast />
     </main>
     </ActiveTaskProvider>
+    </DocsContext.Provider>
     {ddlMounted ? <div ref={ddlHost} className="ddl-session-host" hidden={!ddlPreviewOpen}><Suspense fallback={<div role="status">{t("navigation.loadingWorkspace")}</div>}><DdlImportPanel active={ddlPreviewOpen} canvasSettings={settings.app.canvas} runtimeKind={runtime.data?.kind} onReturn={() => setDdlPreviewOpen(false)} onClose={() => { setDdlPreviewOpen(false); setDdlMounted(false); }} /></Suspense></div> : null}
     {aliasesLatest && aliasDialog && aliasDialog.snapshot === snapshot && <PersonalAliasDialog
       snapshot={aliasDialog.snapshot} term={aliasDialog.term} table={aliasDialog.table}

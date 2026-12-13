@@ -1,6 +1,10 @@
 import { defaultAgentTool, isNativeTool, requiresReadOnlyHandoff, supportsPipelineLead } from "../../platform/agent-engine-registry";
 export type { AgentPromptRequest } from "./agent-handoff";
 import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRequest, type DraftOrigin, type Receipt } from "./agent-handoff";
+import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
+import { DOCS_CONTEXT_LIMIT } from "../docs/sources";
+import { useDocSuggestions } from "./use-doc-suggestions";
+import { checkDocs, snapshotDoc, type DocSource, DocsContext } from "../docs/handoff";
 import { HandoffReview } from "./HandoffReview";
 import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -642,7 +646,7 @@ export function AgentsWorkspace({
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
   const [handoffBySession, setHandoffBySession] = useState<Record<string, DraftOrigin[]>>({});
-  const [sendReview, setSendReview] = useState<{ key: string; mode: "queue" | "interrupt" | "send" }>();
+  const [sendReview, setSendReview] = useState<{ target?: string; key: string; mode: "queue" | "interrupt" | "send" }>();
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
   const [mentionsBySession, setMentionsBySession] = useState<Record<string, { text: string; mentions: readonly ComposerMention[] }>>({});
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>(
@@ -811,6 +815,9 @@ export function AgentsWorkspace({
   const [enableBrowserMcp, setEnableBrowserMcp] = useState(false);
   const [browserMcpModeOverride, setBrowserMcpModeOverride] = useState<BrowserBridgeMcpMode | null>(null);
   const browserMcpMode: BrowserBridgeMcpMode = browserMcpModeOverride ?? browserBridgeSettings?.defaultMcpMode ?? "observe_only";
+  const docsBridge = useContext(DocsContext);
+  const docOffer = docsBridge?.offer;
+  const [pendingDocs, setPendingDocs] = useState<string>();
   const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, AgentDraftAttachment[]>>({});
   const [expandedAttachmentId, setExpandedAttachmentId] = useState<string | null>(null);
   const detectedPreviewPorts = useLocalPreviewPorts();
@@ -2267,20 +2274,21 @@ export function AgentsWorkspace({
   const suggestionKey = suggestionToken && `${activeSessionKey}\0${activeDraft}\0${suggestionToken.start}\0${suggestionToken.query}`;
   const suggestionsOpen = Boolean(suggestionKey && suggestionKey !== dismissedToken);
   const referencePickerOpen = suggestionsOpen && suggestionToken?.kind === "mention";
+  const referenceQuery = suggestionToken?.query.toLowerCase() ?? "";
+  const docSuggestions = useDocSuggestions(referencePickerOpen, repoKey, referenceQuery);
   const referenceWorktree = displayedWorktreePath;
   const referenceFileQuery = useQuery({
     queryKey: ["agent-reference-paths", referenceWorktree, sessionWorktreeHead],
     queryFn: codeReview?.agentReferencePaths && referenceWorktree
       ? () => codeReview.agentReferencePaths!(referenceWorktree)
       : inspectingActiveWorktree && codeReview?.paths && activeProject ? () => codeReview.paths!(activeProject.id) : skipToken,
-    enabled: Boolean(referencePickerOpen && referenceWorktree),
+    enabled: Boolean(referencePickerOpen && !docSuggestions.explicit && referenceWorktree),
     staleTime: 10_000,
     retry: false,
   });
   const suggestionKind = suggestionToken?.kind;
-  const referenceQuery = suggestionToken?.query.toLowerCase() ?? "";
-  const suggestionGroups = useMemo<ComposerSuggestionGroup[]>(() => {
-    if (!suggestionsOpen) return [];
+  const builtInGroups = useMemo<ComposerSuggestionGroup[]>(() => {
+    if (!suggestionsOpen || docSuggestions.explicit) return [];
     if (suggestionKind === "command") return [{
       kind: "command", label: t("agentsWorkspace.references.commands"),
       items: [{ id: "compare", command: "compare", label: "/compare", detail: t("agentsWorkspace.compare.launchButton") }],
@@ -2324,16 +2332,18 @@ export function AgentsWorkspace({
         label: role.label, roleId: role.id }, NATIVE_TOOL_SHORT_LABELS[role.nativeTool ?? defaultNativeTool]));
     return [...files, ...objects, agents].filter(({ items }) => items.length > 0).sort((a, b) => b.rank - a.rank);
   }, [allTables, availableTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, referenceFileQuery.data?.paths,
-    referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, t]);
+    referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, docSuggestions.explicit, t]);
+  const suggestionGroups = docSuggestions.explicit ? docSuggestions.groups : [...builtInGroups, ...docSuggestions.groups];
   const composerSuggestions = suggestionGroups.flatMap((group) => group.items);
   const activeSuggestion = (highlightedSuggestion?.token === suggestionKey
     ? composerSuggestions.find(item => item.id === highlightedSuggestion?.id) : undefined) ?? composerSuggestions[0];
   const suggestionStatus = referencePickerOpen ? [
-    referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
+    docSuggestions.explicit ? (docSuggestions.searching ? t("agentsWorkspace.references.loadingFiles") : undefined)
+      : referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
       : referenceFileQuery.isError ? t("agentsWorkspace.references.fileSearchUnavailable")
       : referenceFileQuery.data?.limited ? t("agentsWorkspace.references.fileSearchLimited") : undefined,
     !referenceQuery && !snapshotSourceId && databaseChoices ? t("agentsWorkspace.references.chooseDatabase") : undefined,
-    !referenceFileQuery.isFetching && !composerSuggestions.length ? t("agentsWorkspace.references.empty") : undefined,
+    !(docSuggestions.explicit ? docSuggestions.searching : referenceFileQuery.isFetching) && !composerSuggestions.length ? t("agentsWorkspace.references.empty") : undefined,
   ].filter((status): status is string => Boolean(status)) : [];
 
   function updateComposerSelection(input: HTMLTextAreaElement) {
@@ -2365,10 +2375,53 @@ export function AgentsWorkspace({
     composerRef.current?.focus();
   }
 
+  const docTargetFor = (key: string) => JSON.stringify([repoKey, key, activeSessionWorktreePath, activeTool, activeRuntime.model]);
+  const docTarget = docTargetFor(activeSessionKey);
+  const latestDocTarget = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    latestDocTarget.current = visible ? docTarget : undefined;
+    return () => { latestDocTarget.current = undefined; };
+  }, [visible, docTarget]);
+  function attachDoc(source: DocSource) {
+    const current = attachmentsBySession[activeSessionKey] ?? [];
+    if (latestDocTarget.current !== docTarget || docsBridge?.session?.root?.id !== source.rootId || source.repo !== repoKey) {
+      showToast(t("handoff.projectChanged"),"error");
+      return false;
+    }
+    const others = current.filter(item => item.kind !== "docs" || item.meta.folder !== source.folder ||
+      item.meta.path !== source.path || item.meta.text !== source.text);
+    const merged = mergeAttachments(others, [{
+      kind: "docs", id: source.id, title: source.path + " · " + t(source.selection ? "docs.selection" : "docs.full"),
+      excerpt: source.text, redactedCount: 0, truncated: false,
+      meta: { ...source, sessionKey: activeSessionKey, worktree: activeSessionWorktreePath, engine: activeTool },
+    }]);
+    if (!merged) {
+      showToast(t("handoff.attachmentsFull"), "error");
+      return false;
+    }
+    setAttachmentsBySession(old => ({ ...old, [activeSessionKey]: merged }));
+    setComposerFocusTick(value => value + 1);
+    return true;
+  }
+  const pickingDoc = useRef(false);
   function selectComposerSuggestion(suggestion: ComposerSuggestion) {
     if (!suggestionToken) return;
     const reference = suggestion.reference;
     setDismissedToken(suggestionKey);
+    if (suggestion.command === "docs") {
+      if (!suggestion.docPath) { docsBridge?.openDocs(); return; }
+      const session = docsBridge?.session;
+      if (pickingDoc.current || !session || session.root?.id !== suggestion.rootId) return;
+      pickingDoc.current = true;
+      void snapshotDoc(session, repoKey, suggestion.docPath).then(source => {
+        if (composerRef.current?.value !== activeDraft || !attachDoc(source)) return;
+        applyComposerEdit(removeComposerToken(activeDraft, activeMentions, suggestionToken));
+        composerRef.current?.focus();
+      }).catch((error: unknown) => {
+        showToast(t(error instanceof Error && error.message === "limit" ? "docs.limit" : "docs.changed"), "error");
+      }).finally(() => { pickingDoc.current = false; });
+      return;
+    }
     if (reference) {
       applyComposerEdit(insertComposerMention(activeDraft, activeMentions, suggestionToken, reference));
       composerRef.current?.focus();
@@ -2477,6 +2530,26 @@ export function AgentsWorkspace({
     };
     if (promptRequest.originRepoKey && promptRequest.originRepoKey !== repoKey) {
       reject(t("handoff.projectChanged"));
+      return;
+    }
+    if (promptRequest.source === "docs") {
+      if (!docOffer || docOffer.kind !== "chat" || docOffer.source.id !== promptRequest.docsId ||
+          docOffer.source.repo !== repoKey || promptRequest.deliveryMode !== "attach" || promptRequest.autoStart || promptRequest.background) {
+        reject(t("handoff.projectChanged"));
+        return;
+      }
+      if (!installedTools.length) {
+        docsBridge?.clear(docOffer.source.id);
+        reject(t("agentsWorkspace.noInstalledCli"));
+        docsBridge?.openDocs();
+        return;
+      }
+      setPendingDocs(docOffer.source.id);
+      onPromptReceipt?.({ id: promptRequest.id, state: "draft", detail: t("docs.attachHint") });
+      setActiveCompareRunId(null);
+      showConversationCanvas(repoKey);
+      setViewMode("chat");
+      onConsumePromptRequest?.(promptRequest.id);
       return;
     }
     const context = promptRequest.tableContext;
@@ -2735,7 +2808,7 @@ export function AgentsWorkspace({
     messageQueueStore,
     onConsumePromptRequest,
     onPromptReceipt,
-    attachmentsBySession,
+    attachmentsBySession, docOffer, docsBridge, setActiveCompareRunId,
     workspaceSnapshot,
     promptRequest,
     remoteAiBlocked,
@@ -3248,6 +3321,14 @@ export function AgentsWorkspace({
   const pipelineStartBlockedReason = remoteAiBlocked ? remoteAiBlockMessage
     : !pipelineLeadAvailable ? t("agentPipeline.startUnavailable") : undefined;
 
+  useEffect(() => {
+    if (!visible || !docOffer || waitingForProjectScope) return;
+    if (docOffer.source.repo !== repoKey || (docOffer.kind === "task" && !pipelineAvailable && !pipelineRuntime.isLoading)) {
+      docsBridge?.clear(docOffer.source.id);
+      showToast(t("handoff.projectChanged"), "error");
+    }
+  }, [visible, docOffer, docsBridge, waitingForProjectScope, repoKey, pipelineAvailable, pipelineRuntime.isLoading, showToast, t]);
+
   function renderPipelineDecisions(taskId: string) {
     const decisions = pipelineDecisions.get(taskId);
     return decisions && <OrchestratorTurnDecisions
@@ -3493,6 +3574,7 @@ export function AgentsWorkspace({
     compareBaseCommit?: string;
     compareRunId?: string;
     queued?: QueuedTurnContext;
+    docsReviewed?: boolean;
     composerDraft?: QueuedMessageDraft;
   }): Promise<QueuedTurnResult | undefined> {
     const queued = params.queued;
@@ -3583,6 +3665,12 @@ Task: `
     const submittedAttachments = queued?.attachments ?? (params.consumeComposerDraft && !params.compareBaseCommit
       ? params.composerDraft?.attachments ?? attachmentsBySession[submittedDraftKey] ?? []
       : []);
+    const docAttachments = submittedAttachments.filter(item=>item.kind==="docs");
+    if (docAttachments.length && (queued || !params.docsReviewed || docAttachments.some(item =>
+      item.meta.sessionKey !== submittedDraftKey || item.meta.worktree !== effectiveWorktreePath ||
+      item.meta.engine !== turnRuntime.tool || item.excerpt !== item.meta.text))) {
+      showToast(t("docs.changed"),"error"); return;
+    }
     const attachmentsSuffix = formatAttachmentsForPrompt(submittedAttachments);
     const rawTurnGitHubMeta = queued ? params.taskMeta : params.taskMeta ?? githubTaskMetaBySession[scopedSessionKey]
       ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
@@ -3645,7 +3733,7 @@ Task: `
       targetCommit: queued ? queued.checkout.headCommit : sameCheckout ? targetCommit : activeScopedKey === activeSessionKey ? sessionWorktreeHead : null,
       worktreePath: conversation?.worktreePath ?? effectiveWorktreePath,
       attachedEvidenceSummaries: submittedAttachments.length + submittedReferences.length > 0
-        ? [...submittedAttachments.map(item => ({ kind: item.kind, title: item.title })),
+        ? [...submittedAttachments.map(item => ({ kind: item.kind, title: item.kind === "docs" ? "Docs" : item.title })),
           ...submittedReferences.map(item => ({ kind: `reference_${item.kind}`, title: item.label }))]
         : undefined,
       prompt: cleanPrompt,
@@ -3934,6 +4022,15 @@ Task: `
       const preChangeFingerprint = preChanges ? fingerprintChanges(preChanges.files) : null;
       preflightFailure = stopRequested.current.has(requestId) ? "stopped" : queued?.canStart();
       if (preflightFailure) throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
+      if (docAttachments.length) {
+        await checkDocs(docsBridge?.session,repoKey,docAttachments.map(item=>item.meta));
+        const persisted = newDraftKey && runBindings.current.get(runId)?.input.localSessionId;
+        const target = latestDocTarget.current;
+        if (repoKeyRef.current !== repoKey || stopRequested.current.has(requestId) ||
+          (target !== docTarget && (!persisted || target !== docTargetFor(repoKey + ":session:" + persisted)))) {
+          throw new Error(t("docs.changed"));
+        }
+      }
       waitingForCliResult = true;
       for (const origin of submittedOrigins ?? []) onPromptReceipt?.({ id: origin.id, state: "started", detail: params.session.label });
       const result = await runAgentCliTurn({
@@ -5173,13 +5270,41 @@ Task: `
   const altEnterShortcut = formatCommandShortcut("Alt+Enter", appleComposer);
 
   const origins = handoffBySession[activeSessionKey] ?? [];
+  const currentDocs = attachmentsBySession[activeSessionKey]?.filter(item=>item.kind==="docs") ?? [];
+  const checkingDocs = useRef(false);
+  const [validatingDocs, setValidatingDocs] = useState(false);
+  const reviewKey = currentDocs.length && sendReview ? JSON.stringify([
+    docTarget, attachmentsBySession[activeSessionKey]?.map(item => [item.id, item.excerpt]),
+    activeDraft, activeReferences, forwardedQuoteBySession[activeSessionKey], compiledContextPayload,
+  ]) : undefined;
+  const latestReview = useRef<string | undefined>(undefined);
+  useLayoutEffect(()=>{
+    latestReview.current = visible && sendReview && !composerQueues ? reviewKey : undefined;
+    return ()=>{latestReview.current=undefined;};
+  },[sendReview,visible,reviewKey,composerQueues]);
+  async function confirmDocs(){
+    if (checkingDocs.current || composerQueues) return;
+    checkingDocs.current=true;
+    setValidatingDocs(true);
+    try {
+      if (sendReview?.target!==docTarget || currentDocs.reduce((size,item)=>size+item.excerpt.length, 0) > DOCS_CONTEXT_LIMIT) {
+        showToast(t(sendReview?.target!==docTarget?"docs.changed":"docs.limit"),"error");
+        return;
+      }
+      await checkDocs(docsBridge?.session,repoKey,currentDocs.map(item=>item.meta));
+      if (!reviewKey || latestReview.current !== reviewKey) return;
+      submitComposer(undefined,true);
+    } catch { showToast(t("docs.changed"),"error"); }
+    finally {checkingDocs.current=false;setValidatingDocs(false);}
+  }
   const pinned = databaseBinding?.handoffSnapshot;
   const staleSnapshot = Boolean(pinned && (pinned.id !== snapshot?.id || pinned.fingerprint !== snapshot?.fingerprint));
   function submitComposer(mode?: "interrupt" | "queue", reviewed = false) {
     if (!canSubmitComposer || suggestionsOpen || composerComposing) return;
+    if (composerQueues && currentDocs.length) { showToast(t("docs.waitIdle"),"error"); return; }
     setSubmitMenuAnchor(null);
     if (!reviewed && (origins.length || attachmentsBySession[activeSessionKey]?.length || (includeDatabaseContext && pinned))) {
-      setSendReview({ key: activeSessionKey, mode: composerQueues ? mode ?? (prefersInterruptOnEnter ? "interrupt" : "queue") : "send" });
+      setSendReview({ target:docTarget, key: activeSessionKey, mode: composerQueues ? mode ?? (prefersInterruptOnEnter ? "interrupt" : "queue") : "send" });
       return;
     }
     if (reviewed && (attachmentsBySession[activeSessionKey]?.length ?? 0) > 8) return;
@@ -5191,7 +5316,7 @@ Task: `
     composerRef.current?.focus();
     if (!composerQueues) {
       void executeStreamingTurn({
-        session: activeSession, consumeComposerDraft: true, composerDraft: draft,
+        session: activeSession, consumeComposerDraft: true, composerDraft: draft, docsReviewed: reviewed && currentDocs.length>0,
         userMessage: composerMessage(draft, t),
       });
       return;
@@ -5566,6 +5691,16 @@ Task: `
 
       {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
       <div className="agents-workspace-main">
+        {visible && docOffer?.kind === "task" && pipelineAvailable && docOffer.source.repo === repoKey && docsBridge &&
+          <NewPipelineTaskSheet key={docOffer.source.id} repoKey={repoKey} documentSource={docOffer.source}
+            canPlan={!pipelineStartBlockedReason} ceiling={projectLevel} autoRework={policy?.rollout === "auto"}
+            onDismiss={() => { docsBridge.clear(docOffer.source.id); docsBridge.openDocs(); }}
+            onCreate={(task, start) => {
+              docsBridge.clear(docOffer.source.id);
+              showConversationCanvas(null);
+              openPipelineTask(task);
+              if (start && !pipelineStartBlockedReason) void startPipelineTask(task);
+            }} />}
         {showPipeline && <header className="agents-workspace-toolbar" tabIndex={-1}>
           <div className="agents-workspace-toolbar-source"><strong>{projectName}</strong></div>
           {pipelineAvailable && <div className="agents-pipeline-controls">
@@ -6229,10 +6364,20 @@ Task: `
                             selection: dbSelection, included: false } }))}
                         onRefresh={() => snapshot && updateAgentDatabase((current) => ({ ...current,
                           handoffSnapshot: { id: snapshot.id, fingerprint: snapshot.fingerprint } }))}
-                        disabled={!canSubmitComposer || composerQueues !== (sendReview.mode !== "send")}
+                        disabled={validatingDocs || !canSubmitComposer || composerQueues !== (sendReview.mode !== "send")}
                         onDismiss={() => setSendReview(undefined)}
-                        onConfirm={() => submitComposer(sendReview.mode === "send" ? undefined : sendReview.mode, true)}
+                        onConfirm={() => currentDocs.length ? void confirmDocs() : submitComposer(sendReview.mode === "send" ? undefined : sendReview.mode, true)}
                       />}
+                      {docOffer?.kind === "chat" && pendingDocs === docOffer.source.id && docsBridge && docOffer.source.repo === repoKey &&
+                        <div className="agents-composer-attachment-card">
+                          <div className="agents-composer-attachment-bar">
+                            <span className="agents-composer-attachment-title" title={t("docs.attachHint")}>{docOffer.source.path}</span>
+                            <Button size="small" onClick={()=>docsBridge.clear(pendingDocs)}>{t("docs.cancel")}</Button>
+                            <Button size="small" variant="primary" onClick={()=>{
+                              if(attachDoc(docOffer.source)) docsBridge.clear(pendingDocs);
+                            }}>{t("docs.attachHere")}</Button>
+                          </div>
+                        </div>}
                       <div className="agents-chat-composer-card">
                       {suggestionsOpen && (
                         <ComposerSuggestions listId={suggestionListId} label={t(suggestionKind === "command"
@@ -6260,7 +6405,7 @@ Task: `
                                       ) : (
                                         <ActionIcon
                                           name={
-                                            item.kind === "code_review_batch"
+                                            item.kind === "docs" ? "documents" : item.kind === "code_review_batch"
                                               ? "comment"
                                               : item.kind === "browser_evidence"
                                                 ? "globe"
@@ -6313,6 +6458,7 @@ Task: `
                                         className="agents-composer-attachment-editor"
                                         rows={6}
                                         value={item.excerpt}
+                                        readOnly={item.kind === "docs"}
                                         onChange={(event) => {
                                           const nextExcerpt = event.currentTarget.value;
                                           setAttachmentsBySession((prev) => ({

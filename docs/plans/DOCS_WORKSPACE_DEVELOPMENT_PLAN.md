@@ -1,6 +1,8 @@
 # Docs 文档模式开发计划
 
-2026-12-12 · 方案待实施 · NodalStudio 桌面端 · 参考基线 `c6e2ad81`
+2026-12-12 · 首版设计基线 · NodalStudio 桌面端 · 参考基线 `c6e2ad81`
+
+后续开发见[从私人 PRD 到可验证的交付](DOCS_CODE_AGENTS_DEVELOPMENT_PLAN.md)，覆盖文档交接、Agents 任务、Code 验收与文档更新。基础功能的实测范围见[验收记录](../DOCS_WORKSPACE_ACCEPTANCE.md)。
 
 ## 1. 产品目标
 

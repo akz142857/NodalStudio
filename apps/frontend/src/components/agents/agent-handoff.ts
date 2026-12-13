@@ -6,7 +6,8 @@ export interface AgentPromptRequest {
   originRepoKey?: string;
   originDatabase?: string;
   id: number;
-  source: "code-comments" | "query-sql" | "query-error" | "terminal-output" | "model" | "database" | "github-task";
+  docsId?: string;
+  source: "docs" | "code-comments" | "query-sql" | "query-error" | "terminal-output" | "model" | "database" | "github-task";
   prompt: string;
   notice?: string;
   tableContext?: { sourceId: string; snapshotId: string; ids: readonly string[] };

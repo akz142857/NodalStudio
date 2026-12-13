@@ -1,3 +1,6 @@
+import { DocsContext, snapshotDoc } from "../docs/handoff";
+import { Session } from "../docs/session";
+import { docs } from "../../platform/docs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -130,6 +133,7 @@ const mockSemantics: SemanticBundle = {
 };
 
 function renderWorkspace(props?: {
+  docsBridge?: React.ContextType<typeof DocsContext>;
   sidebarOpen?: boolean;
   workflowDrawerOpen?: boolean;
   managedWorktrees?: readonly ManagedWorktreeItem[];
@@ -151,6 +155,7 @@ function renderWorkspace(props?: {
   return render(
     <LocalAdaptationEnabled.Provider value={props?.localAdaptationEnabled ?? false}>
       <QueryClientProvider client={queryClient}>
+        <DocsContext.Provider value={props?.docsBridge ?? null}>
         <AgentsWorkspace
           codeReview={props?.codeReview}
           terminal={props?.terminal}
@@ -170,6 +175,7 @@ function renderWorkspace(props?: {
           onConsumePromptRequest={props?.onConsumePromptRequest}
           onOpenModelSettings={vi.fn()}
         />
+        </DocsContext.Provider>
       </QueryClientProvider>
     </LocalAdaptationEnabled.Provider>,
   );
@@ -607,6 +613,49 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(await screen.findByPlaceholderText(/Message Codex/)).toHaveValue("");
     expect(screen.queryByRole("checkbox", { name: "public.orders", checked: true })).toBeNull();
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("Docs handoff requires review, blocks changed files and sends only the selected excerpt", async () => {
+    const session = new Session();
+    session.root = { id: "docs1", key: "folder", path: "/private", git: null, watching: true, name: null };
+    const disk = { version: "1", text: "Share only this\nPRIVATE-APPENDIX" };
+    const read = vi.spyOn(docs, "read").mockResolvedValue(disk);
+    const links = vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [] });
+    try {
+      const source = await snapshotDoc(session, "repo-review", "private-name.md", "Share only this");
+      const clear = vi.fn();
+      driverMocks.runAgentCliTurn.mockResolvedValue({ content: "done", exitCode: 0 });
+      renderWorkspace({
+        codeReview: reviewProject(),
+        docsBridge: { repo: source.repo, session, canTask: true, register: vi.fn(), openCode: vi.fn(),
+          openDocs: vi.fn(), located: vi.fn(), clear, forward: vi.fn(), offer: { kind: "chat", source } },
+        promptRequest: { id: 10, source: "docs", docsId: source.id, prompt: "", deliveryMode: "attach", originRepoKey: source.repo },
+      });
+      const attach = await screen.findByRole("button", { name: "Attach here" });
+      const input = await screen.findByRole("textbox", { name: "Message" });
+      fireEvent.change(input, { target: { value: "Check policy" } });
+      fireEvent.click(attach);
+      expect(clear).toHaveBeenCalledWith(source.id);
+      expect(input).toHaveValue("Check policy");
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      const review = await screen.findByRole("dialog", { name: "Review before sending" });
+      expect(review).toHaveTextContent("Share only this");
+      expect(review).not.toHaveTextContent("PRIVATE-APPENDIX");
+      const confirm = within(review).getByRole("button", { name: "Confirm and send" });
+      read.mockResolvedValueOnce({ ...disk, version: "modified" });
+      fireEvent.click(confirm);
+      await screen.findByText(/A source or target changed/);
+      expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+      expect(input).toHaveValue("Check policy");
+      fireEvent.click(confirm);
+      await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1));
+      const sent = driverMocks.runAgentCliTurn.mock.calls[0][0] as RunAgentCliTurnInput;
+      expect(sent.prompt.split("Share only this")).toHaveLength(2);
+      expect(sent.prompt).not.toMatch(/PRIVATE-APPENDIX|private-name|\/private/);
+    } finally {
+      read.mockRestore();
+      links.mockRestore();
+    }
   });
 
   it("consumes cross-mode promptRequest into the composer, auto-mounts tables, and keeps Chat selected", async () => {

@@ -143,7 +143,7 @@ export class Session {
   busy = false;
   error = "";
   refresh = 0;
-  initialized = false;
+  private initialization?: Promise<void>;
   subscribe = (listener: Listener) => {
     this.listeners.add(listener);
     return () => {
@@ -196,9 +196,14 @@ export class Session {
       /* Session hints are optional. */
     }
   }
-  async init() {
-    if (this.initialized) return;
-    this.initialized = true;
+  init() {
+    // A task deep link must wait for the same restore as the workspace.
+    return (this.initialization ??= this.restore().catch((error: unknown) => {
+      this.initialization = undefined;
+      throw error;
+    }));
+  }
+  private async restore() {
     this.folders = (await docs.folders()).filter((f) => this.projects.visible(f.key));
     this.emit();
     const last = localStorage.getItem("nodalstudio:docs-last");

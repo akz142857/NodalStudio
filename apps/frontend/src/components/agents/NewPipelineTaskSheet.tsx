@@ -1,4 +1,5 @@
-import { useId, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useId, useRef, useState } from "react";
+import { DocsContext, checkDocs, taskFields, useDocLinks, type DocSource } from "../docs/handoff";
 import { useMutation } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -22,11 +23,12 @@ function readTaskField(form: FormData, name: TaskField) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, related, onDismiss, onCreate }: {
+export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, related, documentSource, onDismiss, onCreate }: {
   repoKey: string;
   canPlan: boolean;
   ceiling?: AutonomyLevel | null;
   autoRework?: boolean;
+  documentSource?: DocSource;
   related?: { taskId: string; runId: string; title: string };
   onDismiss: () => void;
   onCreate: (task: AgentTaskRecord, start: boolean) => void;
@@ -35,25 +37,46 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
   const id = useId();
   const formRef = useRef<HTMLFormElement>(null);
   const submitting = useRef(false);
+  const bridge = useContext(DocsContext);
+  const links = useDocLinks(!!documentSource);
+  const [taskId] = useState(() => documentSource ? generateAgentRecordId("task") : undefined);
+  const [keepSource, setKeepSource] = useState(!documentSource?.dirty);
+  const [savedTask, setSavedTask] = useState<AgentTaskRecord>();
+  const initial = documentSource && taskFields(documentSource);
+  const live = useRef(true);
+  useLayoutEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
   const [selectedLevel, setSelectedLevel] = useState<AutonomyLevel>(() => limitAutonomy(DEFAULT_AUTONOMY, ceiling));
   const level = limitAutonomy(selectedLevel, ceiling);
   const [missing, setMissing] = useState<readonly TaskField[]>([]);
   const create = useMutation({
     mutationFn: async ({ task }: { task: AgentTaskRecord; start: boolean }) => {
-      await saveAgentTask(task);
+      if (documentSource) {
+        await checkDocs(bridge?.session, repoKey, [documentSource]);
+        if (!live.current) throw new Error(t("handoff.projectChanged"));
+      }
+      if (!savedTask) await saveAgentTask(task);
+      if (documentSource && keepSource) {
+        setSavedTask(task);
+        const {folder, path, version, rootId, line} = documentSource;
+        await links.update({ kind: "bind", id: rootId,
+          source: { repo: repoKey, folder, path, version, line, task: task.id, revision: task.revision } });
+      }
     },
     onSettled: () => { submitting.current = false; },
     networkMode: "always",
   });
 
   function dismiss() {
-    if (!submitting.current && !create.isPending) onDismiss();
+    if (!submitting.current && !create.isPending) {
+      if (savedTask) onCreate(savedTask, false);
+      else onDismiss();
+    }
   }
 
   function submit(form: HTMLFormElement, start: boolean) {
     if (submitting.current || create.isPending || hasActiveKeyboardComposition(document.activeElement)) return;
     const data = new FormData(form);
-    const invalid = fields.filter(field => !readTaskField(data, field.name)).map(field => field.name);
+    const invalid = savedTask ? [] : fields.filter(field => !readTaskField(data, field.name)).map(field => field.name);
     setMissing(invalid);
     if (invalid.length) {
       const first = form.elements.namedItem(invalid[0]);
@@ -62,7 +85,7 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
     }
     const timestamp = new Date().toISOString();
     const task: AgentTaskRecord = {
-      id: generateAgentRecordId("task"), repoKey,
+      id: taskId ?? generateAgentRecordId("task"), repoKey,
       title: readTaskField(data, "title"), goal: readTaskField(data, "goal"), acceptanceCriteria: readTaskField(data, "criteria"),
       ...(related ? { relatedFailure: { taskId: related.taskId, runId: related.runId } } : {}),
       options: {
@@ -74,27 +97,35 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
       createdAt: timestamp, updatedAt: timestamp,
     };
     submitting.current = true;
-    create.mutate({ task, start }, { onSuccess: (_, saved) => onCreate(saved.task, saved.start) });
+    create.mutate({ task: savedTask ?? task, start: !savedTask && start }, { onSuccess: (_, saved) => onCreate(saved.task, saved.start) });
   }
 
   return <ModalSurface labelledBy={`${id}-heading`} onDismiss={dismiss}>
     <form ref={formRef} className="ds-surface agents-task-dialog agents-task-form agents-pipeline-task-sheet" noValidate
-      onSubmit={event => { event.preventDefault(); submit(event.currentTarget, canPlan); }}>
+      onSubmit={event => { event.preventDefault(); submit(event.currentTarget, canPlan && !documentSource); }}>
       <header>
         <h2 id={`${id}-heading`}>{t("agentsWorkspace.newTask")}</h2>
       </header>
-      <fieldset className="agents-pipeline-task-fields" disabled={create.isPending}
+      <fieldset className="agents-pipeline-task-fields" disabled={create.isPending || !!savedTask}
         onInput={event => {
           const target = event.target;
           if ((target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && target.value.trim()) {
             setMissing(previous => previous.filter(field => field !== target.name));
           }
         }}>
+        {documentSource && <div className="agents-task-field docs-task-source">
+          <strong>{bridge?.project}</strong>
+          <details><summary>{documentSource.path} · {t(documentSource.selection ? "docs.selection" : "docs.full")}</summary>
+            <pre className="docs-task-excerpt">{documentSource.text}</pre></details>
+          <p className="agents-task-meta">{t("docs.taskPrivacy")}</p>
+          {!documentSource.dirty && <label><input type="checkbox" checked={keepSource} disabled={create.isPending || !!savedTask}
+            onChange={event => setKeepSource(event.target.checked)} /> {t("docs.keepSource")}</label>}
+        </div>}
         {fields.map(field => {
           const fieldId = `${id}-${field.name}`;
           const invalid = missing.includes(field.name);
           const props = {
-            defaultValue: related ? t(`agentPipeline.l4.repair.${field.name}`, { title: related.title }) : undefined,
+            defaultValue: initial ? initial[field.name] : related ? t(`agentPipeline.l4.repair.${field.name}`, { title: related.title }) : undefined,
             id: fieldId, name: field.name, required: true,
             placeholder: t(field.placeholder), "aria-invalid": invalid || undefined,
             "aria-describedby": invalid ? `${fieldId}-error` : undefined,
@@ -140,14 +171,16 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
         </div>
       </fieldset>
       <footer className="agents-task-actions">
-        {create.isError && <p className="agents-task-error" role="alert">{parseAgentError(create.error).message}</p>}
-        {canPlan && <Button variant="ghost" className="pipeline-save-draft" disabled={create.isPending} busy={create.isPending && !create.variables?.start}
+        {create.isError && <p className="agents-task-error" role="alert">{savedTask ? t("docs.bindFailed") : documentSource && String(create.error).includes("changed") ? t("docs.changed") : parseAgentError(create.error).message}</p>}
+        {documentSource && canPlan && !savedTask && <Button variant="ghost" disabled={create.isPending}
+          onClick={() => { if (formRef.current) submit(formRef.current, true); }}>{t("agentPipeline.board.createAndPlan")}</Button>}
+        {!documentSource && canPlan && <Button variant="ghost" className="pipeline-save-draft" disabled={create.isPending} busy={create.isPending && !create.variables?.start}
           onClick={() => { if (formRef.current) submit(formRef.current, false); }}>
           {t("agentPipeline.board.saveDraft")}
         </Button>}
-        <Button variant="secondary" disabled={create.isPending} onClick={dismiss}>{t("codeReview.cancel")}</Button>
+        <Button variant="secondary" disabled={create.isPending} onClick={dismiss}>{t(savedTask ? "docs.close" : "codeReview.cancel")}</Button>
         <Button type="submit" variant="primary" disabled={create.isPending} busy={create.isPending && (!canPlan || create.variables?.start)}>
-          {t(canPlan ? "agentPipeline.board.createAndPlan" : "agentPipeline.board.createTask")}
+          {t(savedTask ? "docs.retry" : documentSource ? "agentPipeline.board.saveDraft" : canPlan ? "agentPipeline.board.createAndPlan" : "agentPipeline.board.createTask")}
         </Button>
       </footer>
     </form>
