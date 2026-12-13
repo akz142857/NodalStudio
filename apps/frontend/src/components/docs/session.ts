@@ -6,7 +6,6 @@ export const isText = (path: string) => /\.(md|markdown|txt)$/i.test(path);
 export const isMedia = (path: string) => /\.(png|jpe?g|gif|webp|bmp|ico|avif|pdf)$/i.test(path);
 export const under = (path: string, entry: string) => path === entry || path.startsWith(entry + "/");
 export interface Tab extends Draft {
-  saved: string;
   dirty: boolean;
   preview: boolean;
   conflict?: DocumentText;
@@ -52,9 +51,13 @@ export class Session {
   private writes = new Map<Tab, Promise<void>>();
   private timers = new Map<Tab, number>();
   private backups = new Map<Tab, Promise<void>>();
+  private activation = 0;
   private opening = new Map<string, Promise<Tab | undefined>>();
   private pollBusy = false;
   private watchRevision = -1;
+  get searchRevision() {
+    return this.watchRevision;
+  }
   root?: Root;
   folders: Folder[] = [];
   tabs: Tab[] = [];
@@ -168,7 +171,7 @@ export class Session {
     }
   }
   private add(path: string, data: DocumentText) {
-    const tab: Tab = { ...data, path, dirty: false, preview: false, saved: data.text, revision: 0 };
+    const tab: Tab = { ...data, path, dirty: false, preview: false, revision: 0 };
     this.tabs.push(tab);
     return tab;
   }
@@ -176,6 +179,7 @@ export class Session {
     const root = this.root;
     if (!root) return;
     if (!isText(path) && !isMedia(path)) throw new Error("invalid");
+    const intent = ++this.activation;
     let tab = this.tabs.find((t) => t.path === path);
     if (!tab) {
       const key = root.id + ":" + path;
@@ -189,6 +193,10 @@ export class Session {
         this.opening.set(key, promise);
       }
       tab = await promise;
+    }
+    if (intent !== this.activation) {
+      this.emit();
+      return;
     }
     if (tab && this.root === root) {
       this.active = tab;
@@ -256,7 +264,6 @@ export class Session {
         await this.backups.get(tab);
         const disk = await docs.save(root, tab.path, text, tab.version);
         tab.version = disk.version;
-        tab.saved = text;
         if (revision === tab.revision) {
           tab.dirty = false;
           await this.backup(tab, null);
@@ -304,7 +311,6 @@ export class Session {
     const disk = tab.conflict;
     if (!disk) return;
     tab.version = disk.version;
-    tab.saved = disk.text;
     tab.conflict = undefined;
     tab.error = undefined;
     if (keepLocal) {
@@ -348,7 +354,7 @@ export class Session {
           window.clearTimeout(this.timers.get(tab));
         } else {
           tab.version = disk.version;
-          tab.text = tab.saved = disk.text;
+          tab.text = disk.text;
           tab.error = undefined;
           tab.revision++;
         }

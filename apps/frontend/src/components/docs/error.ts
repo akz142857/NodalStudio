@@ -16,6 +16,9 @@ const messages = {
   media: "docs.media",
   backup: "docs.backup",
   changed: "docs.changed",
+  queryLimit: "docs.queryLimit",
+  searchChanged: "docs.searchChanged",
+  treeLimit: "docs.treeLimit",
   limit: "docs.limit",
   linkMissing: "docs.linkMissing",
 } as const;

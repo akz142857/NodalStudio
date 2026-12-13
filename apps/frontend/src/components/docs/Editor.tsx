@@ -11,10 +11,11 @@ import { useI18n } from "../../i18n";
 import { docs, type Root } from "../../platform/docs";
 import type { CodeReviewMedia } from "../../platform/code-review";
 import { useMediaObjectUrl } from "../code-view/use-media-object-url";
-import { AgentContentCanvas } from "../agents/renderer";
+import { MarkdownContent } from "../code-view/CodeMarkdownPreview";
+import { CodeMediaPreview } from "../code-view/CodeMediaPreview";
+import "../code-view/code-review.css";
 import { localPath, wikiLinks } from "./links";
 import { leaf } from "./session";
-import "../code-view/markdown-content.css";
 
 const externalChange = Annotation.define<boolean>();
 const documentStyle = HighlightStyle.define([
@@ -116,60 +117,59 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
   return <div ref={host} className={"docs-editor" + (source ? " is-source" : "")} />;
 }
 
-export function Media({
-  root,
-  path,
-  inline = false,
-  alt,
-}: {
-  root: Root;
-  path: string;
-  inline?: boolean;
-  alt?: string;
-}) {
+export function Media({ root, path, fail }: { root: Root; path: string; fail: (err: unknown) => void }) {
   const { t } = useI18n();
+  const pdf = /\.pdf$/i.test(path);
+  return (
+    <CodeMediaPreview
+      source={{ projectId: root.id, path, readMedia: () => docs.media(root, path), ephemeral: true }}
+      kind={pdf ? "pdf" : "image"}
+      filename={leaf(path)}
+      heading={
+        pdf && (
+          <button className="docs-link" type="button" onClick={() => void docs.pdf(root, path).catch(fail)}>
+            {t("docs.reader")}
+          </button>
+        )
+      }
+      footer={<span>{path}</span>}
+    />
+  );
+}
+
+// A Markdown file can contain thousands of images. Only decode nearby attachments.
+function InlineImage({ root, path, alt }: { root: Root; path: string; alt: string }) {
+  const anchor = useRef<HTMLSpanElement>(null);
   const [data, set] = useState<CodeReviewMedia>();
-  const [failed, fail] = useState(false);
   useEffect(() => {
-    let live = true;
-    void docs.media(root, path).then(
-      (media) => {
-        if (live) set(media);
+    let generation = 0;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        const current = ++generation;
+        if (!entry.isIntersecting) {
+          set(undefined);
+          return;
+        }
+        void docs.media(root, path).then(
+          (media) => {
+            if (current === generation && media.kind === "image") set(media);
+          },
+          () => {},
+        );
       },
-      () => {
-        if (live) fail(true);
-      },
+      { rootMargin: "200px" },
     );
+    observer.observe(anchor.current!);
     return () => {
-      live = false;
+      generation++;
+      observer.disconnect();
     };
   }, [root, path]);
   const url = useMediaObjectUrl(data);
-  const pdf = /\.pdf$/i.test(path);
-  const content =
-    failed || (data && !url) ? (
-      <span>{t("docs.media")}</span>
-    ) : !url ? (
-      <span>{t("docs.loading")}</span>
-    ) : pdf ? (
-      <iframe title={leaf(path)} src={url} />
-    ) : (
-      <img src={url} alt={alt ?? leaf(path)} />
-    );
-  if (inline) return content;
   return (
-    <div className="docs-media">
-      {content}
-      {pdf && (
-        <button
-          onClick={() => {
-            void docs.pdf(root, path).catch(() => fail(true));
-          }}
-        >
-          {t("docs.reader")}
-        </button>
-      )}
-    </div>
+    <span ref={anchor} className="docs-inline-image">
+      {url ? <img src={url} alt={alt} /> : alt || leaf(path)}
+    </span>
   );
 }
 
@@ -187,33 +187,30 @@ export function Preview({
   external: (url: string) => void;
 }) {
   return (
-    <div className="docs-preview">
-      <AgentContentCanvas
+    <article className="docs-preview code-review-markdown-article">
+      <MarkdownContent
         text={wikiLinks(text)}
         onCopy={(value) => {
           void navigator.clipboard.writeText(value);
         }}
-        allowLocalImages={false}
-        allowRemoteImages={false}
-        onOpenExternalUrl={external}
-        enableCitations={false}
-        generateHeadingIds
-        className="code-review-markdown-content"
-        renderDocumentRef={({ href, label, image }) => {
-          if (!image)
-            return (
-              <button type="button" className="docs-link" title={href} onClick={() => navigate(href)}>
-                {label}
-              </button>
+        documentLinks={{
+          onOpenExternalUrl: external,
+          renderDocumentRef: ({ href, label, image }) => {
+            if (!image)
+              return (
+                <button type="button" className="docs-link" title={href} onClick={() => navigate(href)}>
+                  {label}
+                </button>
+              );
+            const target = localPath(path, href);
+            return target && /\.(png|jpe?g|webp|gif|bmp|avif|ico)$/i.test(target) ? (
+              <InlineImage key={target} root={root} path={target} alt={label} />
+            ) : (
+              <span>{label || href}</span>
             );
-          const target = localPath(path, href);
-          return target && /\.(png|jpe?g|webp|gif|bmp|avif|ico)$/i.test(target) ? (
-            <Media inline key={target} root={root} path={target} alt={label} />
-          ) : (
-            <span>{label || href}</span>
-          );
+          },
         }}
       />
-    </div>
+    </article>
   );
 }

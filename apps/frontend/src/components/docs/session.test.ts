@@ -95,6 +95,15 @@ describe("Docs lifecycle", () => {
     await session.manage("a", "z");
     expect(session.tabs.map((t) => t.path)).toEqual(["PRD.md", "abc/demo.md", "z/demo.md"]);
   });
+  it("never steals selection back when an older read resolves last", async () => {
+    const read = deferred();
+    vi.mocked(docs.read).mockReturnValueOnce(read.promise);
+    const slow = session.open("first.md");
+    await session.open("second.md");
+    read.resolve(disk);
+    await slow;
+    expect(session.active?.path).toBe("second.md");
+  });
   it("does not apply a late file read to another folder", async () => {
     const late = deferred();
     vi.mocked(docs.read).mockReturnValueOnce(late.promise);

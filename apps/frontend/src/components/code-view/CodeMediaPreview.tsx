@@ -19,7 +19,7 @@ const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;
 
 type MediaSource = { inlineSvg: string; source?: never } | {
   inlineSvg?: never;
-  source: { projectId: string; path: string; readMedia: NonNullable<CodeReviewPlatform["readMedia"]> };
+  source: { projectId: string; path: string; readMedia: NonNullable<CodeReviewPlatform["readMedia"]>; ephemeral?: boolean };
 };
 
 export function CodeMediaPreview({
@@ -55,7 +55,7 @@ export function CodeMediaPreview({
     queryKey: source ? codeReviewKeys.media(source.projectId, source.path) : ["code-review-inline-svg"],
     queryFn: source ? () => source.readMedia(source.projectId, source.path) : skipToken,
     retry: false,
-    gcTime: 30_000,
+    gcTime: source?.ephemeral ? 0 : 30_000,
   });
 
   const media = mediaQuery.data;

@@ -1,6 +1,7 @@
 //! Native document folders. IPC carries opaque grant ids, never a trusted absolute path.
 mod files;
 pub(crate) mod search;
+mod tree;
 
 use crate::code_view::files::{Repository, RootIdentity};
 use notify::Watcher;
@@ -27,15 +28,14 @@ struct Session {
     id: Uuid,
     grant: Grant,
     revision: Arc<AtomicU64>,
-    search: Arc<Mutex<Option<Uuid>>>,
-    _watcher: Option<notify::RecommendedWatcher>,
+    search: Arc<search::Index>,
+    tree: Arc<Mutex<tree::Tree>>,
+    watcher: Option<notify::RecommendedWatcher>,
     _repository: Repository,
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.search.lock() {
-            *slot = None;
-        }
+        self.search.stop();
     }
 }
 #[derive(Default)]
@@ -94,6 +94,41 @@ pub(crate) async fn docs_folders(app: AppHandle) -> Result<Value, String> {
     .map_err(|_| "access")?
 }
 
+fn watch_folder(
+    path: &Path,
+    index: Arc<search::Index>,
+    event: Arc<AtomicU64>,
+) -> Option<notify::RecommendedWatcher> {
+    let base = path.to_path_buf();
+    notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        match result {
+            Ok(e) if e.kind.is_access() && !e.need_rescan() => return,
+            Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
+                for change in e.paths {
+                    let relative = change
+                        .strip_prefix(&base)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .map(|p| p.replace('\\', "/"));
+                    if relative.as_deref().is_some_and(|p| {
+                        p.split('/')
+                            .any(|segment| segment.starts_with(".nodal-doc-"))
+                    }) {
+                        continue;
+                    }
+                    index.invalidate(relative.as_deref());
+                }
+            }
+            _ => index.invalidate(None),
+        }
+        event.fetch_add(1, Ordering::Release);
+    })
+    .and_then(|mut w| {
+        w.watch(path, notify::RecursiveMode::Recursive)?;
+        Ok(w)
+    })
+    .ok()
+}
 #[tauri::command]
 pub(crate) async fn docs_open(
     app: AppHandle,
@@ -173,16 +208,9 @@ pub(crate) async fn docs_open(
         private_write(&storage(&app)?.join("folders.json"), &all)?;
         let revision = Arc::new(AtomicU64::new(0));
         let event = revision.clone();
-        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            if !matches!(result, Ok(e) if e.kind.is_access()) {
-                event.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-        .and_then(|mut w| {
-            w.watch(&path, notify::RecursiveMode::Recursive)?;
-            Ok(w)
-        })
-        .ok();
+        let search = Arc::new(search::Index::default());
+        let index = search.clone();
+        let watcher = watch_folder(&path, index, event);
         let id = Uuid::new_v4();
         let mut result = describe(&grant);
         result["id"] = json!(id);
@@ -192,8 +220,9 @@ pub(crate) async fn docs_open(
             id,
             grant,
             revision,
-            search: Arc::default(),
-            _watcher: watcher,
+            search,
+            tree: Arc::default(),
+            watcher,
             _repository: repository,
         });
         Ok(Some(result))
@@ -205,7 +234,10 @@ pub(crate) async fn docs_open(
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Action {
-    List,
+    List {
+        offset: usize,
+        expanded: Vec<String>,
+    },
     Read,
     Media,
     OpenPdf,
@@ -232,6 +264,30 @@ pub(crate) enum Action {
     },
 }
 
+fn drafts(app: &AppHandle, grant: Uuid, path: &str, action: Action) -> Result<Value, String> {
+    let folder = storage(app)?.join(grant.to_string());
+    std::fs::create_dir_all(&folder).map_err(|_| "write")?;
+    if let Action::Draft { text, version } = action {
+        use sha2::{Digest, Sha256};
+        let p = folder.join(format!("{:x}.json", Sha256::digest(path.as_bytes())));
+        if let Some(text) = text {
+            private_write(&p, &json!({"path":path,"text":text,"version":version}))?;
+        } else if p.exists() {
+            std::fs::remove_file(p).map_err(|_| "write")?;
+        }
+        return Ok(Value::Null);
+    }
+    let mut drafts = vec![];
+    for entry in std::fs::read_dir(folder).map_err(|_| "access")?.flatten() {
+        if entry.path().extension().is_some_and(|e| e == "json")
+            && entry.file_type().is_ok_and(|f| f.is_file())
+        {
+            let bytes = std::fs::read(entry.path()).map_err(|_| "access")?;
+            drafts.push(serde_json::from_slice::<Value>(&bytes).map_err(|_| "access")?);
+        }
+    }
+    Ok(Value::Array(drafts))
+}
 #[tauri::command]
 pub(crate) async fn docs_action(
     app: AppHandle,
@@ -251,35 +307,27 @@ pub(crate) async fn docs_action(
             return Ok(json!(s.revision.load(Ordering::Relaxed)));
         }
         if matches!(action, Action::Drafts | Action::Draft { .. }) {
-            let folder = storage(&app)?.join(s.grant.id.to_string());
-            std::fs::create_dir_all(&folder).map_err(|_| "write")?;
-            if let Action::Draft { text, version } = action {
-                use sha2::{Digest, Sha256};
-                let p = folder.join(format!("{:x}.json", Sha256::digest(path.as_bytes())));
-                if let Some(text) = text {
-                    private_write(&p, &json!({"path":path,"text":text,"version":version}))?;
-                } else if p.exists() {
-                    std::fs::remove_file(p).map_err(|_| "write")?;
-                }
-                return Ok(Value::Null);
+            return drafts(&app, s.grant.id, &path, action);
+        }
+        if let Action::List { offset, expanded } = action {
+            let grant = s.grant.clone();
+            let tree = s.tree.clone();
+            let revision = s.revision.load(Ordering::Acquire);
+            let watching = s.watcher.is_some();
+            drop(slot);
+            let (repo, _) = Repository::open_directory(&grant.path, Some(&grant.identity))
+                .map_err(|_| "access")?;
+            let mut cache = tree.lock().map_err(|_| "access")?;
+            if !watching {
+                *cache = tree::Tree::default();
             }
-            let mut drafts = vec![];
-            for entry in std::fs::read_dir(folder).map_err(|_| "access")?.flatten() {
-                if entry.path().extension().is_some_and(|e| e == "json")
-                    && entry.file_type().is_ok_and(|f| f.is_file())
-                {
-                    let bytes = std::fs::read(entry.path()).map_err(|_| "access")?;
-                    drafts.push(serde_json::from_slice::<Value>(&bytes).map_err(|_| "access")?);
-                }
-            }
-            return Ok(Value::Array(drafts));
+            return cache.page(&repo.dir, revision, offset, &expanded, &path);
         }
         let root = &s.grant.path;
         let (repo, _) =
             Repository::open_directory(root, Some(&s.grant.identity)).map_err(|_| "access")?;
         let dir = &repo.dir;
         match action {
-            Action::List => return Ok(json!(files::list(dir, &path)?)),
             Action::Read => return Ok(json!(files::read(dir, &path)?)),
             Action::Media => return files::media(dir, &path),
             Action::OpenPdf => {
@@ -294,7 +342,10 @@ pub(crate) async fn docs_action(
             Action::Move { target } => files::change(dir, root, &path, Some(&target))?,
             Action::Trash => files::change(dir, root, &path, None)?,
             Action::Save { text, version } => {
-                return Ok(json!(files::save(dir, &path, &text, version.as_deref())?));
+                let doc = files::save(dir, &path, &text, version.as_deref())?;
+                s.search.invalidate(Some(&path));
+                s.revision.fetch_add(1, Ordering::Release);
+                return Ok(json!(doc));
             }
             Action::CopyTo {
                 key,
@@ -322,6 +373,8 @@ pub(crate) async fn docs_action(
             }
             _ => return Err("invalid".into()),
         }
+        s.search.invalidate(None);
+        s.revision.fetch_add(1, Ordering::Release);
         Ok(Value::Null)
     })
     .await

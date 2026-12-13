@@ -42,7 +42,8 @@ export const docs = {
   open: (key?: string, newDocument = false) => invoke<Root | null>("docs_open", { key: key ?? null, newDocument }),
   close: (root: Root) => action(root, "", "close"),
   revision: (root: Root) => action<number>(root, "", "revision"),
-  list: (root: Root, path: string) => action<Entry[]>(root, path, "list"),
+  list: (root: Root, offset: number, expanded: string[], focus = "") =>
+    action<{ total: number; entries: Entry[]; position?: number | null }>(root, focus, "list", { offset, expanded }),
   read: (root: Root, path: string) => action<DocumentText>(root, path, "read"),
   media: (root: Root, path: string) => action<CodeReviewMedia>(root, path, "media"),
   pdf: (root: Root, path: string) => action(root, path, "openPdf"),
@@ -56,8 +57,8 @@ export const docs = {
   mkdir: (root: Root, path: string) => action(root, path, "mkdir"),
   move: (root: Root, path: string, target: string) => action(root, path, "move", { target }),
   trash: (root: Root, path: string) => action(root, path, "trash"),
-  search: (root: Root, request: string, term: string | null, byName: boolean) =>
-    invoke<Results | null>("docs_search", { id: root.id, request, term, byName }),
+  search: (root: Root, request: string, term: string | null, byName: boolean, exact = false) =>
+    invoke<Results | null>("docs_search", { id: root.id, request, term, byName, exact }),
   review: (root: Root) => invoke<CodeReviewProject>("docs_review", { id: root.id }),
 };
 

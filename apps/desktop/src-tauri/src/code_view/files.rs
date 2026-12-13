@@ -503,7 +503,15 @@ fn review_media_spec(path: &Path) -> Option<(&'static str, &'static str, u64)> {
     }
 }
 
-pub(crate) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, String> {
+pub(super) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, String> {
+    read_media(root, path, false)
+}
+
+pub(crate) fn read_document_media(root: &Dir, path: &str) -> Result<ReviewMedia, String> {
+    read_media(root, path, true)
+}
+
+fn read_media(root: &Dir, path: &str, document: bool) -> Result<ReviewMedia, String> {
     const UNAVAILABLE: &str = "codeReviewUnavailable";
     let relative = review_relative_path(path, false).map_err(|_| UNAVAILABLE)?;
     let (kind, mime, max_bytes) =
@@ -511,29 +519,20 @@ pub(crate) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, S
     let parent_rel = relative.parent().ok_or(UNAVAILABLE)?;
     let filename = Path::new(relative.file_name().ok_or(UNAVAILABLE)?);
     let directory = open_nested_directory(root, parent_rel).map_err(|_| UNAVAILABLE)?;
-    let before = directory
-        .symlink_metadata(filename)
-        .map_err(|_| UNAVAILABLE)?;
-    if !before.is_file() {
+    if document && (!matches!(kind, "image" | "pdf") || mime == "image/svg+xml") {
         return Err(UNAVAILABLE.into());
     }
-    if before.len() > max_bytes {
-        return Err("codeReviewMediaTooLarge".into());
-    }
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
-    }
-    let file = directory
-        .open_with(filename, &options)
-        .map_err(|_| UNAVAILABLE)?;
-    if !file.metadata().map_err(|_| UNAVAILABLE)?.is_file() {
+    let (file, len) = open_regular_file_nofollow(&directory, filename, max_bytes).map_err(|e| {
+        if e.kind() == ErrorKind::FileTooLarge {
+            "codeReviewMediaTooLarge"
+        } else {
+            UNAVAILABLE
+        }
+    })?;
+    if document && cap_fs_ext::MetadataExt::nlink(&file.metadata().map_err(|_| UNAVAILABLE)?) != 1 {
         return Err(UNAVAILABLE.into());
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| UNAVAILABLE)?;

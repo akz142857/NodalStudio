@@ -1,86 +1,236 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import { docs, type Entry, type Root, type Results } from "../../platform/docs";
 import { ActionIcon } from "../ActionIcon";
 import { CodeFileIcon } from "../code-view/CodeFileIcon";
-import { leaf } from "./session";
+import { isKeyboardComposing } from "../keyboard-composition";
+import { leaf, under } from "./session";
 import { errorText } from "./error";
 
 interface TreeProps {
   root: Root;
-  path: string;
   revision: number;
+  hidden?: boolean;
   selected: string[];
   active?: string;
-  depth?: number;
   choose: (path: string, multi: boolean) => void;
   menu: (event: React.MouseEvent<HTMLElement>, entry: Entry) => void;
 }
-export function Tree(props: TreeProps) {
-  const { root, path, revision, depth = 0 } = props;
-  const [entries, set] = useState<Entry[]>([]);
-  const [error, fail] = useState("");
-  const [expanded, toggle] = useState<string[]>([]);
+
+const rowHeight = 28;
+function pageAt(top: number) {
+  // Native pages hold 128 rows. Recenter in 32-row steps, with overlap in both directions.
+  return Math.max(0, Math.floor(top / rowHeight / 32) * 32 - 32);
+}
+export function Tree({ root, revision, active, selected, choose, menu, hidden }: TreeProps) {
   const { t } = useI18n();
-  useEffect(() => {
-    let live = true;
-    void docs.list(root, path).then(
-      (data) => {
-        if (live) {
-          set(data);
-          fail("");
-        }
-      },
-      (err) => {
-        if (live) fail(String(err));
-      },
+  const id = useId();
+  const [expanded, toggle] = useState<string[]>([]);
+  const [prior, remember] = useState<string>();
+  const [cursor, move] = useState<number>();
+  if (active !== prior) {
+    move(undefined);
+    remember(active);
+    if (active?.includes("/")) {
+      const parts = active.split("/");
+      const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
+      const next = [...new Set([...parents, ...expanded])];
+      if (next.length > expanded.length && next.length <= 256) toggle(next);
+    }
+  }
+  const [offset, shift] = useState(0);
+  const pane = useRef<HTMLDivElement>(null);
+  const { data, error, isFetching, isPlaceholderData, refetch } = useQuery({
+    queryKey: ["docs-tree", root.id, revision, expanded, offset, active],
+    queryFn: async () => ({ ...(await docs.list(root, offset, expanded, active)), offset }),
+    placeholderData: keepPreviousData,
+    networkMode: "always",
+    retry: false,
+    staleTime: Infinity,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+  const revealed = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const host = pane.current;
+    if (!active) {
+      revealed.current = undefined;
+      return;
+    }
+    if (!host || hidden || isPlaceholderData || data?.position == null || revealed.current === active) return;
+    revealed.current = active;
+    const top = data.position * rowHeight;
+    if (top < host.scrollTop || top + rowHeight > host.scrollTop + host.clientHeight) {
+      host.scrollTop = Math.max(0, top - Math.floor(host.clientHeight / 2));
+    }
+  }, [active, hidden, data?.position, isPlaceholderData]);
+  const total = data?.total ?? 0;
+  const position = Math.max(0, Math.min(cursor ?? data?.position ?? 0, total - 1));
+  const current = data?.entries[position - data.offset];
+  function activate(entry: Entry, multi = false) {
+    if (isPlaceholderData) return;
+    if (!entry.folder) {
+      choose(entry.path, multi);
+      return;
+    }
+    if (!expanded.includes(entry.path) && expanded.length >= 256) return;
+    toggle((prev) =>
+      prev.includes(entry.path) ? prev.filter((path) => !under(path, entry.path)) : [...prev, entry.path],
     );
-    return () => {
-      live = false;
-    };
-  }, [root, path, revision]);
+  }
+  function jump(index: number) {
+    const host = pane.current;
+    if (!host) return;
+    const next = Math.max(0, Math.min(index, total - 1));
+    move(next);
+    if (next * rowHeight < host.scrollTop) host.scrollTop = next * rowHeight;
+    else if ((next + 1) * rowHeight > host.scrollTop + host.clientHeight)
+      host.scrollTop = (next + 1) * rowHeight - host.clientHeight;
+    shift(pageAt(host.scrollTop));
+  }
   return (
     <>
+      {expanded.length >= 256 && <p role="status">{t("docs.treeLimit")}</p>}
       {error && <p role="alert">{errorText(t, error)}</p>}
-      {entries.map((entry) => {
-        const open = expanded.includes(entry.path);
-        const selected = props.selected.includes(entry.path);
-        return (
-          <div key={entry.path}>
-            <button
-              className="docs-tree-item"
-              aria-expanded={entry.folder ? open : undefined}
-              aria-pressed={entry.folder ? undefined : selected}
-              aria-current={props.active === entry.path ? "page" : undefined}
-              style={{ paddingInlineStart: 10 + depth * 16 }}
-              title={entry.path}
-              onContextMenu={(e) => props.menu(e, entry)}
-              onClick={(e) =>
-                entry.folder
-                  ? toggle(open ? expanded.filter((p) => p !== entry.path) : [...expanded, entry.path])
-                  : props.choose(entry.path, e.metaKey || e.ctrlKey)
+      {error && (
+        <button
+          type="button"
+          className="docs-link"
+          onClick={() => {
+            if (expanded.length) toggle([]);
+            else void refetch();
+            jump(0);
+          }}
+        >
+          {t("docs.retry")}
+        </button>
+      )}
+      {!data && !error && <p role="status">{t("docs.loading")}</p>}
+      {data && total === 0 && <p role="status">{t("docs.emptyFolder")}</p>}
+      <div
+        ref={pane}
+        className="docs-tree docs-scroll"
+        role="tree"
+        tabIndex={0}
+        aria-label={t("docs.files")}
+        aria-multiselectable="true"
+        aria-busy={isFetching}
+        aria-activedescendant={current ? id + "-" + position : undefined}
+        onScroll={(e) => shift(pageAt(e.currentTarget.scrollTop))}
+        onKeyDown={(e) => {
+          if (!data || isKeyboardComposing(e.nativeEvent) || e.altKey || e.metaKey || e.ctrlKey) return;
+          const step = Math.max(1, Math.floor(e.currentTarget.clientHeight / rowHeight) - 1);
+          switch (e.key) {
+            case "ArrowDown":
+              jump(position + 1);
+              break;
+            case "ArrowUp":
+              jump(position - 1);
+              break;
+            case "Home":
+              jump(0);
+              break;
+            case "End":
+              jump(total - 1);
+              break;
+            case "PageDown":
+              jump(position + step);
+              break;
+            case "PageUp":
+              jump(position - step);
+              break;
+            case "ArrowRight":
+              if (current?.folder) {
+                if (expanded.includes(current.path)) jump(position + 1);
+                else activate(current);
               }
-            >
-              {entry.folder ? (
-                <>
-                  <ActionIcon name={open ? "chevronDown" : "chevronRight"} />
-                  <ActionIcon name={open ? "folderOpen" : "folder"} />
-                </>
-              ) : (
-                <>
-                  <i />
-                  <CodeFileIcon path={entry.path} />
-                </>
-              )}
-              <span>{leaf(entry.path)}</span>
-            </button>
-            {open && <Tree {...props} depth={depth + 1} path={entry.path} />}
-          </div>
-        );
-      })}
+              break;
+            case "ArrowLeft":
+              if (current?.folder && expanded.includes(current.path)) activate(current);
+              break;
+            case "Enter":
+            case " ":
+              if (current) activate(current, e.key === " ");
+              break;
+            case "ContextMenu":
+            case "F10": {
+              if (e.key === "F10" && !e.shiftKey) return;
+              const item = document.getElementById(id + "-" + position);
+              if (item) {
+                const rect = item.getBoundingClientRect();
+                item.dispatchEvent(
+                  new MouseEvent("contextmenu", {
+                    bubbles: true,
+                    cancelable: true,
+                    clientX: rect.left + 18,
+                    clientY: rect.bottom,
+                  }),
+                );
+              }
+              break;
+            }
+            default:
+              return;
+          }
+          e.preventDefault();
+        }}
+      >
+        <div role="presentation" style={{ height: total * rowHeight, position: "relative" }}>
+          {data?.entries.map((entry, i) => {
+            const index = data.offset + i,
+              level = entry.path.split("/").length;
+            const open = expanded.includes(entry.path);
+            return (
+              <button
+                type="button"
+                key={entry.path}
+                id={id + "-" + index}
+                role="treeitem"
+                tabIndex={-1}
+                className="docs-tree-item"
+                aria-level={level}
+                aria-expanded={entry.folder ? open : undefined}
+                aria-selected={selected.includes(entry.path)}
+                aria-current={active === entry.path ? "page" : undefined}
+                data-cursor={index === position}
+                title={entry.path}
+                style={{
+                  top: index * rowHeight,
+                  height: rowHeight,
+                  paddingInlineStart: 6 + Math.min(8, level - 1) * 15,
+                }}
+                onContextMenu={(e) => {
+                  move(index);
+                  menu(e, entry);
+                }}
+                onClick={(e) => {
+                  move(index);
+                  pane.current?.focus({ preventScroll: true });
+                  activate(entry, e.metaKey || e.ctrlKey);
+                }}
+              >
+                {entry.folder ? (
+                  <>
+                    <ActionIcon name={open ? "chevronDown" : "chevronRight"} />
+                    <ActionIcon name={open ? "folderOpen" : "folder"} />
+                  </>
+                ) : (
+                  <>
+                    <i />
+                    <CodeFileIcon path={entry.path} />
+                  </>
+                )}
+                <span>{leaf(entry.path)}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
     </>
   );
 }
+
 export function Matches({
   root,
   term,
@@ -95,37 +245,61 @@ export function Matches({
   const { t } = useI18n();
   const [results, set] = useState<Results>();
   const [error, fail] = useState("");
+  const [cancelled, cancel] = useState(false);
   useEffect(() => {
-    let live = true;
+    if (cancelled) return;
+    let live = true,
+      started = false;
     const request = crypto.randomUUID();
-    const timeout = window.setTimeout(() => {
-      void docs.search(root, request, term, byName).then(
-        (data) => {
-          if (live && data) set(data);
-        },
-        (err) => {
-          if (live) fail(String(err));
-        },
-      );
-    }, 160);
+    const timeout = window.setTimeout(
+      () => {
+        started = true;
+        void docs.search(root, request, term, byName).then(
+          (data) => {
+            if (live && data) set(data);
+          },
+          (err) => {
+            if (live) fail(errorText(t, err));
+          },
+        );
+      },
+      byName ? 0 : 12,
+    );
     return () => {
       live = false;
       window.clearTimeout(timeout);
-      void docs.search(root, request, null, byName).catch(() => null);
+      if (started) void docs.search(root, request, null, byName).catch(() => null);
     };
-  }, [root, term, byName]);
-  if (error) return <p role="alert">{errorText(t, error)}</p>;
-  if (!results) return <p>{t("docs.loading")}</p>;
+  }, [root, term, byName, cancelled, t]);
+  if (error) return <p role="alert">{error}</p>;
+  if (!results)
+    return (
+      <div className="docs-progress" role="status">
+        <span>{t(cancelled ? "docs.stopped" : "docs.looking")}</span>
+        <button type="button" className="docs-link" onClick={() => cancel(!cancelled)}>
+          {t(cancelled ? "docs.retry" : "docs.cancel")}
+        </button>
+      </div>
+    );
   return (
     <>
+      <div className="docs-results-count" role="status">
+        {results.hits.length ? t("docs.results") + " · " + results.hits.length : t("docs.empty")}
+      </div>
       {results.partial && <p>{t("docs.partial")}</p>}
-      {!results.hits.length && <p>{t("docs.empty")}</p>}
       {results.hits.map((hit) => (
-        <button className="docs-hit" key={hit.path + ":" + hit.line} onClick={() => open(hit.path, hit.line)}>
+        <button
+          className="docs-hit"
+          key={hit.path + ":" + hit.line}
+          title={hit.path}
+          onClick={() => open(hit.path, hit.line)}
+        >
           <strong>
-            {hit.path}
+            <CodeFileIcon path={hit.path} />
+            {leaf(hit.path)}
             {hit.line ? " · " + hit.line : ""}
           </strong>
+          {hit.path.includes("/") && <span dir="auto">{hit.path.slice(0, hit.path.lastIndexOf("/"))}</span>}
           {hit.snippet && <span>{hit.snippet}</span>}
         </button>
       ))}

@@ -20,6 +20,7 @@ import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
+import { Segmented } from "../Segmented";
 import { SidebarRail } from "../SidebarRail";
 import { tabIndexShortcutDigit, tabCycleBracketDirection, usesAppleKeyboard } from "../command-shortcuts";
 import { isKeyboardComposing } from "../keyboard-composition";
@@ -84,10 +85,18 @@ export default function DocsWorkspace({
   const [task, show] = useState<Task>();
   const [agent, organize] = useState<{ intent: Intent; sources: Source[]; target?: Source }>();
   const [link, linkTo] = useState<{ term: string; choices?: string[]; heading?: string }>();
+  const [composing, compose] = useState(false);
+
   const input = useRef<HTMLInputElement>(null);
   const [editorHost] = useState(() => new EditorHost());
   const root = s.root,
     tab = s.active;
+  const searching = !!search || quick;
+  const tabStrip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (visible)
+      tabStrip.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [visible, tab?.path]);
   const blocked = s.pending || !!task || !!agent;
   useUpdateBlocker(t("docs.pending"), blocked);
   const closing = useEffectEvent(() => {
@@ -151,6 +160,7 @@ export default function DocsWorkspace({
     if (!opened) return;
     select([]);
     query("");
+    byName(false);
     setSidebar(true);
     if (opened.name && !reply) show({ kind: "new", path: opened.name });
   };
@@ -246,7 +256,7 @@ export default function DocsWorkspace({
     if (href.startsWith("wiki:")) {
       const [ref, heading] = decodeURIComponent(href.slice(5)).split("#");
       if (!ref) return follow(tab.path, heading);
-      const results = await docs.search(root, crypto.randomUUID(), ref, true);
+      const results = await docs.search(root, crypto.randomUUID(), ref, true, true);
       const choices = results?.hits.map((h) => h.path).filter((p) => matchesWiki(p, ref)) ?? [];
       if (!choices.length) throw new Error("linkMissing");
       if (choices.length === 1 && !results?.partial) return follow(choices[0], heading);
@@ -351,6 +361,7 @@ export default function DocsWorkspace({
         <>
           <aside id={sidebarId} className="docs-sidebar">
             <header className="docs-row">
+              <ActionIcon name="folderOpen" />
               <select
                 aria-label={t("docs.open")}
                 value={root.key}
@@ -369,7 +380,9 @@ export default function DocsWorkspace({
               </select>
               <IconButton label={t("docs.new")} icon="documentAdd" onClick={() => create()} />
               <IconButton label={t("docs.folder")} icon="folderAdd" onClick={() => create("", true)} />
-              <IconButton label={t("docs.refresh")} icon="refresh" onClick={() => run(s.poll(true))} />
+              {!root.watching && (
+                <IconButton label={t("docs.refresh")} icon="refresh" onClick={() => run(s.poll(true))} />
+              )}
             </header>
             <div className="docs-row docs-search">
               <ActionIcon name="search" />
@@ -380,23 +393,82 @@ export default function DocsWorkspace({
                 aria-label={t(quick ? "docs.quick" : "docs.search")}
                 value={search}
                 onChange={(e) => query(e.target.value)}
+                onCompositionStart={() => compose(true)}
+                onCompositionEnd={() => compose(false)}
                 onKeyDown={(e) => {
+                  if (isKeyboardComposing(e.nativeEvent)) return;
                   if (e.key === "Escape") {
+                    e.preventDefault();
                     query("");
                     byName(false);
+                    e.currentTarget.blur();
+                  }
+                  if (e.key === "ArrowDown" || e.key === "Enter") {
+                    const first = e.currentTarget.closest("aside")?.querySelector<HTMLButtonElement>(".docs-hit");
+                    if (first) {
+                      e.preventDefault();
+                      if (e.key === "Enter") first.click();
+                      else first.focus();
+                    }
                   }
                 }}
               />
-              <IconButton
-                icon={quick ? "documents" : "textLine"}
-                label={t(quick ? "docs.search" : "docs.quick")}
-                onClick={() => focus(!quick)}
+              {!search && (
+                <kbd>
+                  {usesAppleKeyboard() ? "⌘" : "Ctrl+"}
+                  {quick ? "P" : usesAppleKeyboard() ? "⇧F" : "Shift+F"}
+                </kbd>
+              )}
+            </div>
+            {searching && (
+              <Segmented
+                className="docs-scope"
+                label={t("docs.scopeSearch")}
+                value={quick ? "name" : "text"}
+                options={[
+                  { value: "text", label: t("docs.body") },
+                  { value: "name", label: t("docs.filename") },
+                ]}
+                onChange={(v) => focus(v === "name")}
+              />
+            )}
+            <div className="docs-tree-container" hidden={searching} title={t("docs.select")}>
+              <Tree
+                key={root.id}
+                root={root}
+                revision={s.refresh}
+                hidden={searching || !visible}
+                active={tab?.path}
+                selected={selected}
+                choose={choose}
+                menu={(e, entry) => {
+                  e.preventDefault();
+                  popup({ origin: e.currentTarget, entry, x: e.clientX, y: e.clientY });
+                }}
               />
             </div>
-            <div className="docs-scroll" title={t("docs.select")}>
-              {search || quick ? (
+            {searching && !composing && (
+              <div
+                className="docs-scroll docs-matches"
+                onKeyDown={(e) => {
+                  if (isKeyboardComposing(e.nativeEvent)) return;
+                  if (e.key === "Escape") {
+                    query("");
+                    byName(false);
+                    input.current?.focus();
+                    return;
+                  }
+                  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+                  const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(".docs-hit"));
+                  const index = rows.indexOf(e.target as HTMLButtonElement);
+                  if (index < 0) return;
+                  e.preventDefault();
+                  if (e.key === "ArrowUp" && index === 0) input.current?.focus();
+                  else rows[index + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+                }}
+              >
                 <Matches
-                  key={root.id + search + quick}
+                  key={JSON.stringify([root.id, s.searchRevision, search, quick])}
                   root={root}
                   byName={quick}
                   term={search}
@@ -408,22 +480,8 @@ export default function DocsWorkspace({
                     }
                   }}
                 />
-              ) : (
-                <Tree
-                  key={root.id}
-                  root={root}
-                  path=""
-                  revision={s.refresh}
-                  active={tab?.path}
-                  selected={selected}
-                  choose={choose}
-                  menu={(e, entry) => {
-                    e.preventDefault();
-                    popup({ origin: e.currentTarget, entry, x: e.clientX, y: e.clientY });
-                  }}
-                />
-              )}
-            </div>
+              </div>
+            )}
             {selected.length > 1 && (
               <Button onClick={() => run(prepare("compose", selected))}>
                 {t("docs.compose")} · {selected.length}
@@ -474,7 +532,7 @@ export default function DocsWorkspace({
         {root && tab ? (
           <>
             <header className="docs-row docs-tabs">
-              <div className="docs-tablist">
+              <div className="docs-tablist" ref={tabStrip}>
                 {s.tabs.map((item) => (
                   <div
                     key={item.path}
@@ -492,8 +550,12 @@ export default function DocsWorkspace({
                   >
                     <button title={item.path} aria-pressed={tab === item} onClick={() => choose(item.path)}>
                       <CodeFileIcon path={item.path} />
-                      {item.dirty ? "● " : ""}
-                      {leaf(item.path)}
+                      {item.dirty && (
+                        <span className="docs-dirty" aria-label={t("docs.unsaved")}>
+                          ●
+                        </span>
+                      )}
+                      <span>{leaf(item.path)}</span>
                     </button>
                     <IconButton
                       icon="close"
@@ -505,11 +567,16 @@ export default function DocsWorkspace({
               </div>
               {isText(tab.path) && (
                 <>
-                  <IconButton
-                    icon={tab.preview ? "edit" : "eye"}
-                    label={t(tab.preview ? "docs.edit" : "docs.preview")}
-                    onClick={() => {
-                      s.togglePreview(tab);
+                  <Segmented
+                    label={t("docs.view")}
+                    className="docs-view"
+                    value={tab.preview ? "preview" : "edit"}
+                    options={[
+                      { value: "edit", label: t("docs.edit"), icon: "edit" },
+                      { value: "preview", label: t("docs.preview"), icon: "eye" },
+                    ]}
+                    onChange={(v) => {
+                      if ((v === "preview") !== tab.preview) s.togglePreview(tab);
                     }}
                   />
                   <IconButton
@@ -538,7 +605,7 @@ export default function DocsWorkspace({
               </div>
             )}
             {!isText(tab.path) ? (
-              <Media key={root.id + tab.path} root={root} path={tab.path} />
+              <Media key={root.id + tab.path} root={root} path={tab.path} fail={s.fail} />
             ) : tab.preview ? (
               <Preview
                 key={root.id + tab.path}
@@ -563,12 +630,15 @@ export default function DocsWorkspace({
                 position={tab}
               />
             )}
-            <footer className="docs-row docs-status">
-              <span>{tab.path}</span>
-              {isText(tab.path) && (
-                <span>{t(tab.saving ? "docs.saving" : tab.dirty ? "docs.unsaved" : "docs.saved")}</span>
-              )}
-            </footer>
+            {isText(tab.path) && (
+              <footer className="docs-row docs-status">
+                <span title={tab.path}>{tab.path.split("/").join("  ›  ")}</span>
+                <span role="status">
+                  {!tab.dirty && !tab.saving && <ActionIcon name="check" />}
+                  {t(tab.saving ? "docs.saving" : tab.dirty ? "docs.unsaved" : "docs.saved")}
+                </span>
+              </footer>
+            )}
           </>
         ) : (
           !s.busy && empty
@@ -644,7 +714,7 @@ export default function DocsWorkspace({
                   />
                   <div className="docs-scroll">
                     <Matches
-                      key={link.term}
+                      key={JSON.stringify([root.id, s.searchRevision, link.term])}
                       root={root}
                       byName
                       term={link.term}

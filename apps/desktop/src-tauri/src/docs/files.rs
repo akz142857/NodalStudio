@@ -1,6 +1,6 @@
 use super::{Path, PathBuf, Serialize, Uuid, Value, json};
 use crate::code_view::files::{
-    open_nested_directory, open_regular_file_nofollow, read_review_media, relative_path,
+    open_nested_directory, open_regular_file_nofollow, read_document_media, relative_path,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_fs_ext::MetadataExt;
@@ -19,7 +19,7 @@ pub(super) fn is_text(path: &str) -> bool {
         "md" | "markdown" | "txt"
     )
 }
-fn valid(path: &str) -> Result<PathBuf, String> {
+pub(super) fn valid(path: &str) -> Result<PathBuf, String> {
     relative_path(path, false).map_err(|_| "invalid".into())
 }
 
@@ -43,7 +43,8 @@ pub(super) struct Document {
     bom: bool,
     crlf: bool,
 }
-fn load(dir: &Dir, name: &str) -> Result<Document, String> {
+// Search needs validated bytes, not a save token or a second normalized copy.
+fn read_bytes(dir: &Dir, name: &str) -> Result<(Vec<u8>, cap_std::fs::Metadata), String> {
     let (file, _) = open_regular_file_nofollow(dir, Path::new(name), MAX_TEXT).map_err(|err| {
         if err.kind() == std::io::ErrorKind::FileTooLarge {
             "large"
@@ -52,6 +53,9 @@ fn load(dir: &Dir, name: &str) -> Result<Document, String> {
         }
     })?;
     let meta = file.metadata().map_err(|_| "missing")?;
+    if meta.nlink() != 1 {
+        return Err("access".into());
+    }
     let mut raw = Vec::new();
     file.take(MAX_TEXT + 1)
         .read_to_end(&mut raw)
@@ -62,6 +66,15 @@ fn load(dir: &Dir, name: &str) -> Result<Document, String> {
     if raw.contains(&0) {
         return Err("encoding".into());
     }
+    Ok((raw, meta))
+}
+pub(super) fn search_text(dir: &Dir, path: &str) -> Result<String, String> {
+    let (folder, name) = parent(dir, path)?;
+    let (bytes, _) = read_bytes(&folder, &name)?;
+    String::from_utf8(bytes).map_err(|_| "encoding".into())
+}
+fn load(dir: &Dir, name: &str) -> Result<Document, String> {
+    let (raw, meta) = read_bytes(dir, name)?;
     let version = format!("{}-{}-{:x}", meta.dev(), meta.ino(), Sha256::digest(&raw));
     let raw = std::str::from_utf8(&raw).map_err(|_| "encoding")?;
     Ok(Document {
@@ -84,10 +97,7 @@ pub(super) fn read(dir: &Dir, path: &str) -> Result<Document, String> {
 
 pub(super) fn media(dir: &Dir, path: &str) -> Result<Value, String> {
     valid(path)?;
-    let media = read_review_media(dir, path).map_err(|_| "media")?;
-    if !matches!(media.kind, "image" | "pdf") || media.mime.contains("svg") {
-        return Err("media".into());
-    }
+    let media = read_document_media(dir, path).map_err(|_| "media")?;
     Ok(
         json!({"kind":media.kind,"mime":media.mime,"size":media.size,"dataBase64":STANDARD.encode(media.bytes)}),
     )
@@ -236,7 +246,7 @@ pub(super) fn change(
 ) -> Result<(), String> {
     let (source, name) = parent(dir, path)?;
     let meta = source.symlink_metadata(&name).map_err(|_| "missing")?;
-    if !(meta.is_file() || meta.is_dir()) {
+    if !(meta.is_dir() || (meta.is_file() && meta.nlink() == 1)) {
         return Err("invalid".into());
     }
     if meta.is_dir() {
@@ -278,11 +288,24 @@ pub(super) struct Entry {
     pub path: String,
     pub folder: bool,
 }
+pub(super) const MAX_ENTRIES: usize = 200_000;
+pub(super) const MAX_PATH_BYTES: usize = 64 * 1024 * 1024;
 pub(super) fn list(dir: &Dir, path: &str) -> Result<Vec<Entry>, String> {
+    list_cancellable(dir, path, &|| false)
+}
+pub(super) fn list_cancellable(
+    dir: &Dir,
+    path: &str,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<Entry>, String> {
+    let mut bytes = 0;
     let relative = relative_path(path, true).map_err(|_| "invalid")?;
     let folder = open_nested_directory(dir, &relative).map_err(|_| "missing")?;
     let mut entries = vec![];
     for entry in folder.entries().map_err(|_| "missing")? {
+        if cancelled() {
+            return Err("cancel".into());
+        }
         let entry = entry.map_err(|_| "missing")?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -299,16 +322,17 @@ pub(super) fn list(dir: &Dir, path: &str) -> Result<Vec<Entry>, String> {
             continue;
         };
         if kind.is_dir() || kind.is_file() {
+            bytes += child.len();
             entries.push(Entry {
                 path: child,
                 folder: kind.is_dir(),
             });
         }
-        if entries.len() > 10000 {
+        if entries.len() > MAX_ENTRIES || bytes > MAX_PATH_BYTES {
             return Err("large".into());
         }
     }
-    entries.sort_by_cached_key(|e| (!e.folder, e.path.to_lowercase()));
+    entries.sort_by_cached_key(|e| (!e.folder, e.path.to_lowercase(), e.path.clone()));
     Ok(entries)
 }
 
@@ -317,6 +341,22 @@ mod tests {
     use super::*;
     fn open(root: &Path) -> Dir {
         Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap()
+    }
+    #[test]
+    fn refuses_text_and_media_hard_linked_from_another_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("docs");
+        std::fs::create_dir(&root).unwrap();
+        let dir = open(&root);
+        let source = temp.path().join("private");
+        std::fs::write(&source, "unselected").unwrap();
+        for name in ["linked.md", "linked.png"] {
+            std::fs::hard_link(&source, root.join(name)).unwrap();
+        }
+        assert!(read(&dir, "linked.md").is_err());
+        assert!(search_text(&dir, "linked.md").is_err());
+        assert!(media(&dir, "linked.png").is_err());
+        assert!(change(&dir, &root, "linked.md", Some("other.md")).is_err());
     }
     #[test]
     fn preserves_prior_version_when_a_writer_changes_the_file_during_publish() {

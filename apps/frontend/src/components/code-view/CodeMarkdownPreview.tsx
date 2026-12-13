@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, type ReactNode, type ComponentProps } from "react";
 import { Text } from "@codemirror/state";
 import { useI18n } from "../../i18n";
 import { AgentContentCanvas, parseAgentDocument } from "../agents/renderer";
@@ -19,6 +19,7 @@ export function MarkdownContent({
   allowRemoteImages = true,
   renderBlockedImage,
   headingPrefix,
+  documentLinks,
 }: {
   text: string;
   onCopy: (text: string) => void;
@@ -26,14 +27,16 @@ export function MarkdownContent({
   allowRemoteImages?: boolean;
   renderBlockedImage?: (image: { src: string; alt: string }) => ReactNode;
   headingPrefix?: string;
+  documentLinks?: Pick<ComponentProps<typeof AgentContentCanvas>, "renderDocumentRef" | "onOpenExternalUrl">;
 }) {
   const allowLinkedImages = useContext(MarkdownImageLoading);
   return (
     <AgentContentCanvas
       text={text}
       onCopy={onCopy}
-      allowLocalImages={allowLinkedImages}
-      allowRemoteImages={allowLinkedImages && allowRemoteImages}
+      {...documentLinks}
+      allowLocalImages={allowLinkedImages && !documentLinks}
+      allowRemoteImages={allowLinkedImages && !documentLinks && allowRemoteImages}
       renderBlockedImage={renderBlockedImage}
       headingPrefix={headingPrefix}
       generateHeadingIds
