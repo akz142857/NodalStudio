@@ -2,6 +2,7 @@
 mod cache;
 mod files;
 pub(crate) mod search;
+mod snapshot;
 mod tree;
 
 use crate::code_view::files::{Repository, RootIdentity};
@@ -47,6 +48,12 @@ impl Session {
                 .app_cache_dir()
                 .ok()
                 .and_then(|root| cache::folder(&root, &grant));
+            if let Some(root) = &cache_path
+                && let Ok(store) = storage(app)
+                && let Some(pages) = snapshot::Snapshot::open(root, grant.id, &store)
+            {
+                let _ = search.pages.set(pages);
+            }
             search.start(dir, cache_path);
         }
         Self {

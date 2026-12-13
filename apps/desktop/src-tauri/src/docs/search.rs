@@ -1,6 +1,7 @@
 //! Per-grant, in-memory trigram filters. A filter hit is never a result: verify the
 //! literal against the scoped file before returning any text to the renderer.
 use super::cache::{Cache, Item, Signature};
+use super::snapshot::{PAGE, Snapshot};
 use super::{Repository, Uuid, Value, Workspace, files, json};
 use cap_std::fs::Dir;
 use std::{
@@ -105,7 +106,6 @@ struct Catalog {
     names: Filter<1024>,
     contents: Filter<8192>,
     indexed: usize,
-    seeded: bool,
     changed: HashSet<u32>,
     partial: bool,
     unreadable: bool,
@@ -354,6 +354,8 @@ fn read_ordered<T: Send>(
 #[derive(Default)]
 pub(super) struct Index {
     catalog: Mutex<Option<Catalog>>,
+    pub(super) pages: OnceLock<Snapshot>,
+    ready: AtomicBool,
     stopped: AtomicBool,
     running: AtomicBool,
     worker: OnceLock<std::thread::Thread>,
@@ -416,41 +418,63 @@ impl Index {
                 .collect()
         })
     }
-    fn seed(&self, cache: &mut Cache, paths: &Arc<Vec<String>>, partial: bool) -> bool {
-        if !cache.empty() {
-            // Persisted bits can suggest early positives. Until the metadata
-            // pass finishes, a miss never establishes absence.
-            let mut seed = Filter::default();
-            for (i, path) in paths.iter().enumerate() {
-                if self.stopped.load(Ordering::Acquire) {
-                    return false;
-                }
-                if let Some(sig) = cache.cached(path) {
-                    seed.replace(doc_id(i), false, Some(sig));
-                }
-            }
-            if !partial {
-                cache.retain(paths);
-            }
-            let Ok(mut slot) = self.catalog.lock() else {
-                return false;
-            };
-            let Some(c) = slot.as_mut() else {
-                return false;
-            };
-            if !Arc::ptr_eq(paths, &c.paths) {
-                return false;
-            }
-            c.contents = seed;
-            c.seeded = true;
+    // Independent of catalog.lock(): enumeration or full reconciliation may
+    // already be in progress. Never turn a cached miss into a definitive answer.
+    fn preview(
+        &self,
+        dir: &Dir,
+        term: &str,
+        by_name: bool,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Option<Value> {
+        if self.ready.load(Ordering::Acquire) || cancelled() {
+            return None;
         }
-        true
+        let pages = self.pages.get()?;
+        let paths = pages.candidates(&term.to_lowercase(), by_name, cancelled);
+        let mut candidates = Catalog::default();
+        for path in paths {
+            if cancelled() {
+                return None;
+            }
+            if by_name {
+                if !files::search_metadata(dir, &path)
+                    .is_ok_and(|m| m.is_file() && cap_fs_ext::MetadataExt::nlink(&m) == 1)
+                {
+                    continue;
+                }
+                candidates
+                    .names
+                    .add(doc_id(candidates.paths.len()), &path.to_lowercase());
+            } else if !files::is_text(&path) {
+                continue;
+            }
+            Arc::make_mut(&mut candidates.paths).push(path);
+        }
+        if candidates.paths.is_empty() {
+            return None;
+        }
+        let mut result = candidates.query(dir, term, by_name, false, false, cancelled);
+        if result["hits"].as_array()?.is_empty() {
+            return None;
+        }
+        result["partial"] = json!(true);
+        result["restoring"] = json!(true);
+        Some(result)
     }
+
     fn build(&self, dir: &Dir, cache_path: Option<std::path::PathBuf>) {
         let stopped = || self.stopped.load(Ordering::Acquire);
-        let mut cache = Cache::open(cache_path);
+        let mut cache = std::thread::scope(|scope| {
+            let loading = scope.spawn(move || Cache::open(cache_path));
+            if let Ok(mut slot) = self.catalog.lock() {
+                let _ = self.prepare(dir, &mut slot, &stopped);
+            }
+            loading.join().expect("docs cache reader")
+        });
         let mut last_flush = std::time::Instant::now();
         let mut prior = std::sync::Weak::new();
+        let mut dirty = HashSet::new();
         while !stopped() {
             let (paths, start, end, mut ids, epoch, partial) = {
                 let Ok(mut slot) = self.catalog.lock() else {
@@ -463,7 +487,7 @@ impl Index {
                 let Some(c) = slot.as_ref() else {
                     return;
                 };
-                let end = (c.indexed + 2048).min(c.paths.len());
+                let end = (c.indexed + PAGE).min(c.paths.len());
                 let ids: Vec<u32> = c
                     .changed
                     .iter()
@@ -472,13 +496,16 @@ impl Index {
                     .collect();
                 (c.paths.clone(), c.indexed, end, ids, epoch, c.partial)
             };
-            if !std::sync::Weak::ptr_eq(&prior, &Arc::downgrade(&paths)) {
-                if !self.seed(&mut cache, &paths, partial) {
-                    continue;
+            if start == end && ids.is_empty() {
+                self.ready.store(true, Ordering::Release);
+                let changed = !std::sync::Weak::ptr_eq(&prior, &Arc::downgrade(&paths));
+                if changed && !partial && !cache.empty() {
+                    cache.retain(&paths);
+                }
+                if let Some(pages) = self.pages.get() {
+                    pages.reconcile(&paths, &cache, &mut dirty, changed, stopped);
                 }
                 prior = Arc::downgrade(&paths);
-            }
-            if start == end && ids.is_empty() {
                 cache.flush(stopped);
                 if !stopped() {
                     std::thread::park();
@@ -506,15 +533,15 @@ impl Index {
                 for (id, item) in items {
                     let old = (id as usize) < start;
                     c.changed.remove(&id);
-                    if !c.seeded || !item.as_ref().is_ok_and(|item| item.reused) {
-                        let clear =
-                            old || (c.seeded && cache.cached(&paths[id as usize]).is_some());
-                        c.contents.replace(
-                            id,
-                            clear,
-                            item.as_ref().ok().and_then(|item| item.signature.as_ref()),
-                        );
+                    let reused = item.as_ref().is_ok_and(|item| item.reused);
+                    if !reused {
+                        dirty.insert(id as usize / PAGE);
                     }
+                    c.contents.replace(
+                        id,
+                        old,
+                        item.as_ref().ok().and_then(|item| item.signature.as_ref()),
+                    );
                     if let Ok(item) = item {
                         cache.record(item);
                     } else {
@@ -576,6 +603,7 @@ impl Index {
             _ => false,
         };
         if !reuse {
+            self.ready.store(false, Ordering::Release);
             *catalog = None;
             *catalog = Catalog::collect(dir, cancelled);
         }
@@ -651,6 +679,17 @@ pub(crate) async fn docs_search(
             }
             let invalidated = || revision.load(Ordering::Acquire) != generation;
             let term = term.unwrap_or_default();
+            let cancelled = || flag.load(Ordering::Acquire) || invalidated();
+            let mut previewed = false;
+            if !exact.unwrap_or(false)
+                && let Some(early) = index.preview(&repo.dir, &term, by_name, &cancelled)
+                && !cancelled()
+            {
+                Repository::open_directory(&grant.path, Some(&grant.identity))
+                    .map_err(|_| "access")?;
+                progress.send(early).map_err(|_| "cancel")?;
+                previewed = true;
+            }
             loop {
                 let result =
                     index.run(&repo.dir, &term, by_name, exact.unwrap_or(false), || {
@@ -667,7 +706,14 @@ pub(crate) async fn docs_search(
                 if result.get("indexing").is_none() {
                     return Ok(result);
                 }
-                progress.send(result).map_err(|_| "cancel")?;
+                if !previewed
+                    || result["hits"]
+                        .as_array()
+                        .is_some_and(|hits| !hits.is_empty())
+                {
+                    progress.send(result).map_err(|_| "cancel")?;
+                    previewed = false;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(96));
             }
         })();
@@ -953,5 +999,116 @@ mod tests {
         assert_eq!(query(&reopened, &dir, "after", false)["hits"], json!([]));
         reopened.stop();
         wait(&|| !reopened.running.load(Ordering::Acquire));
+    }
+    #[test]
+    fn restart_hits_bypass_catalog_but_never_bypass_live_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        let dir = open(tmp.path());
+        let path = "private-name.md";
+        dir.write(path, "line one\nprivate-keyword").unwrap();
+        let mut cache = Cache::open(Some(root.clone()));
+        cache.record(cache.lookup(&dir, path, false).unwrap());
+        let grant = Uuid::new_v4();
+        let pages = Snapshot::open(&root, grant, tmp.path()).unwrap();
+        let paths = vec![path.to_owned()];
+        pages.save(0, &paths, &cache).unwrap();
+        let file = root.join("resume-v1-0.bin");
+        let bytes = std::fs::read(&file).unwrap();
+        for word in [path, "private-keyword"] {
+            assert!(!bytes.windows(word.len()).any(|w| w == word.as_bytes()));
+        }
+        let wrong = Snapshot::open(&root, Uuid::new_v4(), tmp.path()).unwrap();
+        assert!(wrong.candidates("private", true, &|| false).is_empty());
+        let index = Index::default();
+        assert!(
+            index
+                .pages
+                .set(Snapshot::open(&root, grant, tmp.path()).unwrap())
+                .is_ok()
+        );
+        let _busy = index.catalog.lock().unwrap();
+        let preview = |word: &str, name: bool| index.preview(&dir, word, name, &|| false);
+        let early = preview("KEYWORD", false).unwrap();
+        assert_eq!(
+            early["hits"][0],
+            json!({"path":path,"line":2,"snippet":"private-keyword"})
+        );
+        assert_eq!(early["partial"], true);
+        assert_eq!(early["restoring"], true);
+        assert_eq!(preview("name", true).unwrap()["hits"][0]["path"], path);
+        assert!(index.preview(&dir, "name", true, &|| true).is_none());
+        std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(preview("name", true).is_none());
+        pages.reconcile(&paths, &cache, &mut HashSet::new(), true, || false);
+        assert!(preview("name", true).is_some());
+        dir.write(path, "replaced offline").unwrap();
+        assert!(preview("keyword", false).is_none());
+        dir.remove_file(path).unwrap();
+        assert!(preview("name", true).is_none());
+        assert!(preview("keyword", false).is_none());
+    }
+
+    #[test]
+    fn restart_pages_handle_boundaries_reordering_and_shrinking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(None);
+        let pages = Snapshot::open(tmp.path(), Uuid::new_v4(), tmp.path()).unwrap();
+        let mut paths: Vec<String> = (0..=PAGE).map(|i| format!("资料-{i:05}.md")).collect();
+        let check =
+            |paths: &[String]| pages.reconcile(paths, &cache, &mut HashSet::new(), true, || false);
+        check(&paths);
+        for id in [0, 63, 64, PAGE - 1, PAGE] {
+            assert_eq!(
+                pages.candidates(&paths[id], true, &|| false),
+                [paths[id].clone()]
+            );
+        }
+        paths.remove(0);
+        check(&paths);
+        assert!(!tmp.path().join("resume-v1-1.bin").exists());
+        // Repeated trigrams also suggest e.g. 00001. Only the removed path must disappear.
+        assert!(
+            !pages
+                .candidates("资料-00000", true, &|| false)
+                .iter()
+                .any(|p| p == "资料-00000.md")
+        );
+        assert!(
+            pages
+                .candidates("资料-02048", true, &|| false)
+                .iter()
+                .any(|p| p == "资料-02048.md")
+        );
+    }
+
+    #[test]
+    #[ignore = "set DOCS_BENCH_ROOT, DOCS_BENCH_CACHE and DOCS_BENCH_STORE for a generated fixture"]
+    fn measure_restart() {
+        use std::{path::PathBuf, time::Instant};
+        let env = |key| PathBuf::from(std::env::var_os(key).unwrap());
+        let dir = open(&env("DOCS_BENCH_ROOT"));
+        let root = env("DOCS_BENCH_CACHE");
+        let grant = Uuid::parse_str(root.file_name().unwrap().to_str().unwrap()).unwrap();
+        let index = Index::default();
+        let start = Instant::now();
+        let pages = Snapshot::open(&root, grant, &env("DOCS_BENCH_STORE")).unwrap();
+        assert!(index.pages.set(pages).is_ok());
+        eprintln!("Open restart key {:?}", start.elapsed());
+        for word in ["order 97861", "e2edelta"] {
+            let start = Instant::now();
+            let hit = index.preview(&dir, word, false, &|| false).unwrap();
+            eprintln!("Verified preview {word} {:?}", start.elapsed());
+            assert_eq!(hit["hits"][0]["path"], "资料-97861.md");
+        }
+        let start = Instant::now();
+        let cache = Cache::open(Some(root));
+        eprintln!("Load shards {:?}", start.elapsed());
+        assert!(!cache.empty());
+        let start = Instant::now();
+        let catalog = Catalog::collect(&dir, &|| false).unwrap();
+        eprintln!("Discover names {:?}", start.elapsed());
+        assert_eq!(catalog.paths.len(), 100_000);
     }
 }

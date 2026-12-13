@@ -33,6 +33,7 @@ export interface Results {
   hits: Hit[];
   partial: boolean;
   indexing?: [number, number];
+  restoring?: boolean;
 }
 
 function action<T = void>(root: Root, path: string, kind: string, params: Record<string, unknown> = {}) {

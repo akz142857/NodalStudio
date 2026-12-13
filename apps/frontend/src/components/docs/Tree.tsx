@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useId, useRef, useState } from "react";
+import { useLayoutEffect, useId, useRef, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import { docs, type Entry, type Root, type Results } from "../../platform/docs";
@@ -246,18 +246,19 @@ export function Matches({
   const [results, set] = useState<Results>();
   const [error, fail] = useState("");
   const [cancelled, cancel] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (cancelled) return;
     let live = true,
       settled = false,
       started = false;
     const request = crypto.randomUUID();
-    const timeout = window.setTimeout(() => {
+    queueMicrotask(() => {
+      if (!live) return;
       started = true;
       const progress = (data: Results) => {
         if (live && !settled) set(data);
       };
-      void docs.search(root, request, term, byName, false, byName ? undefined : progress).then(
+      void docs.search(root, request, term, byName, false, progress).then(
         (data) => {
           settled = true;
           if (live && data) set(data);
@@ -267,16 +268,15 @@ export function Matches({
           if (live) fail(errorText(t, err));
         },
       );
-    }, 0);
+    });
     return () => {
       live = false;
-      window.clearTimeout(timeout);
       if (started && !settled) void docs.search(root, request, null, byName).catch(() => null);
     };
   }, [root, term, byName, cancelled, t]);
   if (error) return <p role="alert">{error}</p>;
   const progress = results?.indexing;
-  const pending = cancelled || !results || !!progress;
+  const pending = cancelled || !results || !!progress || !!results.restoring;
   return (
     <>
       {pending ? (
@@ -286,7 +286,9 @@ export function Matches({
               ? t("docs.stopped")
               : progress
                 ? t("docs.indexing") + " " + Math.floor((100 * progress[0]) / progress[1]) + "%"
-                : t("docs.looking")}
+                : results?.restoring
+                  ? t("docs.verifying")
+                  : t("docs.looking")}
           </span>
           <button
             type="button"

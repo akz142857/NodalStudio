@@ -141,3 +141,22 @@ it("shows verified early hits without claiming completion and ignores progress a
   expect(screen.queryByText("late.md")).toBeNull();
   expect(screen.queryByText("first.md")).toBeNull();
 });
+
+it("shows a verified filename during restore and replaces it on completion", async () => {
+  let finish!: (result: { hits: { path: string }[]; partial: boolean }) => void;
+  vi.spyOn(docs, "search").mockImplementation((_, _id, term, byName, _exact, progress) => {
+    if (!term) return Promise.resolve(null);
+    expect(byName).toBe(true);
+    progress!({ hits: [{ path: "early.md" }], partial: true, restoring: true });
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  });
+  render(<Matches root={root} term="md" byName open={vi.fn()} />);
+  await screen.findByText("early.md");
+  expect(screen.getByRole("status")).toHaveTextContent("Checking for changes");
+  finish({ hits: [{ path: "current.md" }], partial: false });
+  await screen.findByText("current.md");
+  expect(screen.queryByText("early.md")).toBeNull();
+  expect(screen.queryByText("Checking for changes…")).toBeNull();
+});

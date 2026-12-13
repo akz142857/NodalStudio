@@ -18,6 +18,7 @@ export const zhCN = {
   "docs.body": "正文",
   "docs.filename": "文件名",
   "docs.results": "搜索结果",
+  "docs.verifying": "正在检查文件变更…",
   "docs.indexing": "正在索引本地文档",
   "docs.looking": "正在搜索…",
   "docs.stopped": "搜索已停止",
