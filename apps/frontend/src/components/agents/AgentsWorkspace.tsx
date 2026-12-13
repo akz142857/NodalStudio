@@ -792,7 +792,7 @@ export function AgentsWorkspace({
   useEffect(() => {
     if (!visible) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229 || workspaceRef.current?.querySelector(":scope > .pipeline-document-overlay")) return;
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "m") {
         event.preventDefault();
         setEditingRole(null);
@@ -960,7 +960,6 @@ export function AgentsWorkspace({
   }, [drawerOpen, drawerClosing]);
   const pipelineTask = pipelineAvailable && pipelineLocation?.repoKey === repoKey
     ? activeRepoTasks.find(task => task.repoKey === repoKey && task.id === pipelineLocation.taskId) : undefined;
-  const pipelineSlot = useRef<HTMLDivElement>(null);
   const pageOffsets = useRef(new Map<string, number>());
   const pageKey = JSON.stringify([repoKey, pipelineTask?.id, pipelineView.workers]);
   const pipelinePageRef = useCallback((page: HTMLElement | null) => {
@@ -5724,7 +5723,7 @@ Task: `
       </div>
 
       {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
-      <PipelineDocumentHost.Provider value={visible ? pipelineSlot : null}>
+      <PipelineDocumentHost.Provider value={visible ? workspaceRef : null}>
       <div className="agents-workspace-main">
         {visible && docOffer?.kind === "task" && pipelineAvailable && docOffer.source.repo === repoKey && docsBridge &&
           <NewPipelineTaskSheet key={docOffer.source.id} repoKey={repoKey} documentSource={docOffer.source}
@@ -5747,7 +5746,7 @@ Task: `
           </div>}
         </header>}
         {/* Session Canvas */}
-        {showPipeline && <div className="agents-pipeline-slot" ref={pipelineSlot}>
+        {showPipeline && <div className="agents-pipeline-slot">
           {pipelineTask ? <div ref={pipelinePageRef} className="agents-pipeline-page">
           <div className="agents-pipeline-content agents-pipeline-detail">
             {renderTaskMission(pipelineTask, true)}
