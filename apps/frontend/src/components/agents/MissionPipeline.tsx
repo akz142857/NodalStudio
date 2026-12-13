@@ -421,12 +421,12 @@ export function MissionPipeline({
     {actions.isError && actions.variables?.kind !== "recover" && <p role="alert">{String(actions.error)}</p>}
     {openDraft.isError && <p role="alert">{String(openDraft.error)}</p>}
     {decisionPanel}
-    {!onBack && task && <TaskAcceptance task={task} showGoal={false} evidence={evidence} runs={latestRuns} />}
+    {!onBack && task && <TaskAcceptance projectPath={projectPath} task={task} showGoal={false} evidence={evidence} runs={latestRuns} />}
     <div className="pipeline-detail-layout">
       <PipelineDetail key={scope} scope={scope}
         runs={latestRuns} allRuns={runs} evidence={evidence} history={history} verification={verification}
         savedView={savedView} onViewChange={onViewChange} renderRun={renderRun} titleOf={titleOf} />
-      {onBack && task && <PipelineRequirements task={task} runs={latestRuns} path={path} evidence={evidence} onOpenCodeDiff={onOpenCodeDiff}
+      {onBack && task && <PipelineRequirements projectPath={projectPath} task={task} runs={latestRuns} path={path} evidence={evidence} onOpenCodeDiff={onOpenCodeDiff}
         onRevise={!startAvailable && editable ? () => setConfirmation({scope, settings, action: "replan"}) : undefined} />}
     </div>
     {task?.externalRef?.linkedPrNumber &&

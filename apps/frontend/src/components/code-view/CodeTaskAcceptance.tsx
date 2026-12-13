@@ -104,6 +104,7 @@ function Checks({
   return (
     <>
       <TaskAcceptance
+        projectPath={projectPath}
         task={task}
         showGoal={task.goal.trim() !== task.title.trim()}
         evidence={evidence}

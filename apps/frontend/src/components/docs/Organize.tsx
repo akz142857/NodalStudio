@@ -13,7 +13,15 @@ import { retrieve, fitSources, type SearchProgress, type Findings } from "./retr
 import { citations } from "./links";
 import { errorText } from "./error";
 import type { Session } from "./session";
-import { DOCS_CONTEXT_LIMIT, checkSources, prepareMessages, replaceTarget, type Source, type Intent } from "./sources";
+import {
+  DOCS_CONTEXT_LIMIT,
+  saveSelection,
+  checkSources,
+  prepareMessages,
+  replaceTarget,
+  type Source,
+  type Intent,
+} from "./sources";
 
 interface Props {
   session: Session;
@@ -21,10 +29,11 @@ interface Props {
   intent: Intent;
   initial: Source[];
   target?: Source;
+  update?: { text: string; summary?: string; check: () => Promise<void>; back: () => void };
   close: () => void;
   saveAs: (text: string, sources: Source[]) => void;
 }
-export function Organize({ session, root, intent, initial, target, close, saveAs }: Props) {
+export function Organize({ session, root, intent, initial, target, update, close, saveAs }: Props) {
   const { t } = useI18n();
   const [sources, setSources] = useState(initial);
   const [keywords, setKeywords] = useState<string>();
@@ -40,11 +49,12 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
   const [request, setRequest] = useState("");
   const [error, fail] = useState("");
   const [draft, edit] = useState<string>();
+  const [saved, remember] = useState<Source>();
   const [running, busy] = useState(false);
   const guard = useRef({ active: true, id: "" });
   const connection = connections.find((c) => c.id === selected) ?? connections[0];
   const model = connection?.defaultModel || connection?.availableModels[0];
-  const messages = prepareMessages(intent, instruction, sources, target);
+  const messages = prepareMessages(intent, instruction, sources, target, update);
   const overLimit = sources.length + (target ? 1 : 0) > 8 || messages[1].content.length > DOCS_CONTEXT_LIMIT;
   useEffect(() => {
     const lifecycle = guard.current;
@@ -63,7 +73,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
       if (lifecycle.id) void cancelAgentChatRequest(lifecycle.id).catch(() => false);
     };
   }, [guard]);
-  const check = () => checkSources(session, root, target ? [...sources, target] : sources);
+  const check = update?.check ?? (() => checkSources(session, root, target ? [...sources, target] : sources));
   function resetLookup(term?: string) {
     lookup.current?.abort();
     lookup.current = undefined;
@@ -156,7 +166,11 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
       await check();
     } catch (err) {
       if (guard.current.active && guard.current.id === requestId)
-        fail(String(err) === "Error: changed" ? t("docs.changed") : parseAgentError(err).message);
+        fail(
+          err instanceof Error && ["changed", "changedEvidence", "pending"].includes(err.message)
+            ? errorText(t, err)
+            : parseAgentError(err).message,
+        );
     } finally {
       if (guard.current.active && guard.current.id === requestId) {
         guard.current.id = "";
@@ -166,10 +180,23 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
     }
   }
   async function apply() {
-    if (!draft?.trim() || running) return;
+    if (!draft?.trim() || running || hasActiveKeyboardComposition(document.activeElement)) return;
     busy(true);
     fail("");
     try {
+      if (update && target) {
+        const written = await saveSelection(
+          session,
+          root,
+          saved ?? target,
+          saved ? target.text : draft,
+          saved ? () => checkSources(session, root, [saved]) : check,
+          () => guard.current.active,
+        );
+        if (saved) close();
+        else remember(written);
+        return;
+      }
       await check();
       if (!guard.current.active) return;
       if (!target) {
@@ -198,13 +225,15 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
     }
   }
   const title = t(
-    target?.range
-      ? "docs.rewrite"
-      : intent === "ask"
-        ? "docs.ask"
-        : intent === "compose"
-          ? "docs.compose"
-          : "docs.update",
+    update
+      ? "docs.updateExisting"
+      : target?.range
+        ? "docs.rewrite"
+        : intent === "ask"
+          ? "docs.ask"
+          : intent === "compose"
+            ? "docs.compose"
+            : "docs.update",
   );
   const cancel = () => {
     if (running && !request) return;
@@ -221,6 +250,26 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
   const describe = (file: Source) =>
     file.path +
     (file.line ? " · L" + file.line + (file.endLine && file.endLine !== file.line ? "–" + file.endLine : "") : "");
+  if (saved)
+    return (
+      <ModalSurface label={t("docs.saved")} onDismiss={cancel}>
+        <div className="docs-shade">
+          <section className="ds-surface docs-dialog">
+            <h3>{t("docs.saved")}</h3>
+            <p>{describe(saved)}</p>
+            {error && <p role="alert">{error}</p>}
+            <footer>
+              <Button disabled={running} onClick={() => void apply()}>
+                {t("docs.undoUpdate")}
+              </Button>
+              <Button variant="primary" data-modal-focus disabled={running} onClick={close}>
+                {t("business.close")}
+              </Button>
+            </footer>
+          </section>
+        </div>
+      </ModalSurface>
+    );
   if (reading)
     return (
       <Button className="docs-return-answer" onClick={() => read(false)}>
@@ -235,6 +284,14 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
             <ActionIcon name="agent" />
             {draft === undefined ? title : t(intent === "ask" ? "docs.answer" : "docs.result")}
           </h3>
+          {update && (
+            <details className="docs-cited">
+              <summary>
+                {t("docs.excerpt")} · {update.summary ?? t("docs.replyWarning")}
+              </summary>
+              <pre>{update.text}</pre>
+            </details>
+          )}
           {draft === undefined ? (
             <>
               <div className="docs-scroll">
@@ -346,9 +403,12 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   </div>
                 ))}
                 {target && (
-                  <strong>
-                    {t("docs.target")} · {describe(target)}
-                  </strong>
+                  <div>
+                    <strong>
+                      {t("docs.target")} · {describe(target)}
+                    </strong>
+                    {update && <pre>{target.text}</pre>}
+                  </div>
                 )}
                 <details>
                   <summary>{t("docs.requestPreview")}</summary>
@@ -405,6 +465,16 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
             <Button disabled={running && !request} onClick={cancel}>
               {t("docs.cancel")}
             </Button>
+            {update && draft === undefined && (
+              <>
+                <Button disabled={running} onClick={update.back}>
+                  {t("business.back")}
+                </Button>
+                <Button disabled={running} onClick={() => edit(target?.text)}>
+                  {t("docs.editManually")}
+                </Button>
+              </>
+            )}
             {draft === undefined ? (
               <Button
                 busy={running}
@@ -413,7 +483,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   overLimit ||
                   !!searching ||
                   (!target?.range && !sources.length) ||
-                  (!instruction.trim() && (intent === "ask" || !!target?.range))
+                  (!update && !instruction.trim() && (intent === "ask" || !!target?.range))
                 }
                 variant="primary"
                 onClick={() => {
@@ -430,7 +500,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   </Button>
                 )}
                 <Button
-                  disabled={running || !draft.trim()}
+                  disabled={running || !draft.trim() || (!!update && draft === target?.text)}
                   variant="primary"
                   onClick={() => {
                     void apply();

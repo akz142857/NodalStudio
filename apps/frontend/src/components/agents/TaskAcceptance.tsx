@@ -1,3 +1,4 @@
+import { documentEvidence } from "./document-evidence";
 import { useContext } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -14,12 +15,14 @@ export function TaskAcceptance({
   evidence,
   runs,
   onReview,
+  projectPath,
   showGoal = true,
 }: {
   task: AgentTaskRecord;
   evidence?: PipelineHandoff | null;
   runs?: readonly PipelineRun[];
   onReview?: (row: Criterion) => void;
+  projectPath?: string;
   showGoal?: boolean;
 }) {
   const { t } = useI18n();
@@ -29,6 +32,18 @@ export function TaskAcceptance({
     (item) => item.repo === task.repoKey && item.task === task.id && item.revision <= task.revision,
   );
   const rows = acceptanceRows(task, evidence, runs);
+  const update = (row: Criterion) => {
+    if (
+      bridge?.repo !== task.repoKey ||
+      !bridge.updateDocument ||
+      !projectPath ||
+      !evidence ||
+      rows.some((item) => item.state === "fail")
+    )
+      return;
+    const request = documentEvidence(projectPath, task, evidence, row);
+    return request ? () => bridge.updateDocument?.(request) : undefined;
+  };
   return (
     <div className="task-acceptance">
       {showGoal && (
@@ -50,9 +65,11 @@ export function TaskAcceptance({
                   <details>
                     <summary data-result={state}>{t(`taskEvidence.${state}`)}</summary>
                     <code>
-                      {run.id} · HEAD {step.review.headCommit?.slice(0, 10)} · {step.review.fingerprint?.slice(0, 12)}
+                      {run.id} · HEAD {step.review.headCommit?.slice(0, 10)} ·{" "}
+                      {step.review.fingerprint?.slice(0, 12)}
                     </code>
                     <PipelineStepDocuments
+                      onUpdate={update(rows[i])}
                       run={run}
                       title={step.title}
                       report={{ artifactId: step.artifactId, worktreePath: task.deviceWorktreePath }}

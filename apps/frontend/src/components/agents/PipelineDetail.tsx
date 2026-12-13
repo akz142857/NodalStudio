@@ -17,7 +17,8 @@ export interface DetailView {
   expanded: Record<string, boolean>;
 }
 
-export function PipelineRequirements({ task, path, evidence, runs, onRevise, onOpenCodeDiff }: {
+export function PipelineRequirements({ projectPath, task, path, evidence, runs, onRevise, onOpenCodeDiff }: {
+  projectPath: string;
   task: AgentTaskRecord;
   onRevise?: () => void;
   runs: readonly PipelineRun[];
@@ -29,7 +30,7 @@ export function PipelineRequirements({ task, path, evidence, runs, onRevise, onO
   return <aside className="pipeline-requirements">
     <h3><ActionIcon name="report" />{t("agentPipeline.detail.requirements")}</h3>
     <div className="pipeline-detail-box">
-      <TaskAcceptance task={task} evidence={evidence} runs={runs} showGoal={task.goal.trim() !== task.title.trim()} />
+      <TaskAcceptance projectPath={projectPath} task={task} evidence={evidence} runs={runs} showGoal={task.goal.trim() !== task.title.trim()} />
       {onRevise && <Button size="small" variant="ghost" onClick={onRevise}>{t("taskEvidence.editRequirements")}</Button>}
       <details>
         <summary>{t("agentPipeline.detail.worktree")}</summary>

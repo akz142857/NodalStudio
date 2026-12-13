@@ -9,7 +9,7 @@ import { WorkspaceVisibleContext } from "./design-system/workspace-visibility";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
-import { DocsContext, type DocOffer } from "./components/docs/handoff";
+import { DocsContext, type DocOffer, type DocUpdate } from "./components/docs/handoff";
 import type { Session as DocsSession } from "./components/docs/session";
 import type { TaskSource } from "./platform/docs";
 import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
@@ -384,7 +384,7 @@ export function App() {
   const [docsSession, registerDocs] = useState<DocsSession>();
   const [docOffer, setDocOffer] = useState<DocOffer>();
   const [locateDoc, setLocateDoc] = useState<TaskSource>();
-  const [docsReply, setDocsReply] = useState<{ text: string }>();
+  const [docsReply, setDocsReply] = useState<{ text: string; update?: DocUpdate }>();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
   const [terminalOpenRequest, setTerminalOpenRequest] = useState<TerminalOpenRequest | undefined>(undefined);
@@ -2766,6 +2766,10 @@ export function App() {
       located: () => setLocateDoc(undefined),
       clear: id => setDocOffer(current => current?.source.id === id ? undefined : current),
       openCode: openCodeReview,
+      updateDocument: input => {
+        setDocsReply({ text: input.text, update: input });
+        switchWorkspace("docs");
+      },
       openDocs: source => { setLocateDoc(source); switchWorkspace("docs"); },
       forward: offer => {
         if (!managedRepoKey || offer.source.repo !== managedRepoKey) return false;

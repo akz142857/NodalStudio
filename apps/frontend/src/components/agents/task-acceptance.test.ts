@@ -1,4 +1,7 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { documentEvidence } from "./document-evidence";
+import * as pipeline from "../../platform/agent-pipeline";
+import * as storage from "../code-view/agents/agent-storage";
 import type { PipelineHandoff, PipelineRun } from "../../platform/agent-pipeline";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { acceptanceRows } from "./task-acceptance";
@@ -86,4 +89,29 @@ it("retains a failed duplicate even when a second review approved both", () => {
   ]);
   expect(result.map((r) => r.state)).toEqual(["pass", "fail"]);
   expect(result[1].run?.id).toBe("bad");
+});
+
+it("requires the same verified task, run, report and live checkout for document updates", async () => {
+  const row = acceptanceRows(task, handoff, [run])[1];
+  expect(documentEvidence("/tmp/one", task, handoff, { ...row, state: "fail" })).toBeUndefined();
+  expect(documentEvidence("/tmp/one", task, { ...handoff, phase: "needs_changes" }, row)).toBeUndefined();
+  const input = documentEvidence("/tmp/one", task, handoff, row)!;
+  const tasks = vi.spyOn(storage, "listAgentTasks").mockResolvedValue([task]);
+  const plan = { planId: "p", planVersion: 1, taskId: "t", repoKey: "repo" };
+  vi.spyOn(pipeline, "getAgentPipeline").mockResolvedValue({
+    plans: [plan],
+    runs: [run],
+  } as pipeline.ProjectPipeline);
+  const proof = vi.spyOn(pipeline, "getAgentPipelineHandoff").mockResolvedValue(handoff);
+  try {
+    await expect(input.evidence!.check()).resolves.toBeUndefined();
+    tasks.mockResolvedValueOnce([{ ...task, revision: 4 }]);
+    await expect(input.evidence!.check()).rejects.toThrow("changedEvidence");
+    proof.mockResolvedValueOnce({ ...handoff, checkout: { ...handoff.checkout, fingerprint: "other" } });
+    await expect(input.evidence!.check()).rejects.toThrow("changedEvidence");
+    proof.mockResolvedValueOnce({ ...handoff, steps: [{ ...handoff.steps[0], artifactId: "rerun" }] });
+    await expect(input.evidence!.check()).rejects.toThrow("changedEvidence");
+  } finally {
+    vi.restoreAllMocks();
+  }
 });

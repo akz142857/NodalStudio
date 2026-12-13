@@ -19,6 +19,7 @@ interface DocumentProps {
   run: PipelineRun;
   title: string;
   context?: Result["context"];
+  onUpdate?: () => void;
   report?: { artifactId: string; worktreePath: string };
 }
 
@@ -42,7 +43,7 @@ function reportMarkdown(text: string) {
   return text.replace(/^[ \t]*::browser-complete\{title="(?:[^"\\\r\n]|\\[^\r\n])*"\}[ \t]*\r?$/gmu, "").trim();
 }
 
-function DocumentDrawer({ run, title, context, report, page, select, dismiss }: DocumentProps & {
+function DocumentDrawer({ run, title, context, report, page, select, dismiss, onUpdate }: DocumentProps & {
   page: Page; select: (page: Page) => void; dismiss: () => void;
 }) {
   const { t } = useI18n();
@@ -130,6 +131,10 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss }: 
               }}>{labels[item]}</button>)}
           </div> : <strong>{labels[page]}</strong>}
           <span role="status">{notice}</span>
+          {activeReport && onUpdate && reportText && checkout.data && !stale && !checkout.isError &&
+            <Button size="small" variant="ghost" onClick={() => { dismiss(); onUpdate(); }}>
+              <ActionIcon name="edit" />{t("docs.updateExisting")}
+            </Button>}
           <IconButton icon="copy" label={t("codeReview.copy")} disabled={!text} onClick={() => void copy(text)} />
         </div>
         <div ref={reader} key={page} className="pipeline-document-reader" id={id + "-panel"} tabIndex={0}

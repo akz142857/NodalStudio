@@ -1,4 +1,5 @@
-import { DocsContext, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
+import { UpdateDocument } from "./UpdateDocument";
+import { type DocUpdate, DocsContext, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
 import { DocTransfer } from "./DocTransfer";
 import { CodeDocumentBreadcrumb, FileReaderToolbar } from "../code-view/FileReaderToolbar";
 import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
@@ -66,7 +67,7 @@ interface Props {
   sidebar: boolean;
   setSidebar: (open: boolean) => void;
   quitRef: RefObject<() => Promise<boolean>>;
-  reply?: { text: string };
+  reply?: { text: string; update?: DocUpdate };
   consumeReply: () => void;
   openExternal: (url: string) => void;
   showDocs: () => void;
@@ -216,7 +217,7 @@ export default function DocsWorkspace({
     };
   }, [visible, root, s]);
   const receive = useEffectEvent(() => {
-    if (reply && s.root && !s.busy && !task && !agent) {
+    if (reply && !reply.update && s.root && !s.busy && !task && !agent) {
       show({ kind: "saveAs", path: "", text: reply.text });
       consumeReply();
     }
@@ -739,7 +740,7 @@ export default function DocsWorkspace({
     <section className="docs-empty">
       <ActionIcon name={root ? "folderOpen" : "documents"} />
       <h2 title={root?.path}>{root ? folderName(root.path) : t("docs.title")}</h2>
-      <p>{t(root ? "docs.start" : reply ? "docs.replyFolder" : "docs.intro")}</p>
+      <p>{t(root ? "docs.start" : reply?.update ? "docs.updateFolder" : reply ? "docs.replyFolder" : "docs.intro")}</p>
       <div className="ds-surface">
         <Button variant="primary" onClick={() => (root ? startEntry() : run(toggleFolder()))}>
           <ActionIcon name={root ? "documentAdd" : "folderOpen"} />
@@ -1237,6 +1238,10 @@ export default function DocsWorkspace({
             onReview(await docs.review(root), path);
           }}
         />
+      )}
+      {root && visible && reply?.update && !s.busy && !agent && !task && (
+        <UpdateDocument key={root.id} session={s} root={root} input={reply.update} close={consumeReply}
+          saveAs={text => { consumeReply(); show({kind:"saveAs",path:"",text}); }} />
       )}
       {root && agent && (
         <Organize

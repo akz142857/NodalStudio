@@ -16,7 +16,7 @@ import { docs, type Entry, type Root, type Results } from "../../platform/docs";
 import { FileTreeRow, InlineEntryField, type InlineEntryEdit } from "../code-view/FileTreeEntry";
 import { CodeFileIcon } from "../code-view/CodeFileIcon";
 import { isKeyboardComposing } from "../keyboard-composition";
-import { leaf, parent, under } from "./session";
+import { leaf, parent, under, isText } from "./session";
 import { errorText } from "./error";
 
 interface TreeProps {
@@ -435,12 +435,14 @@ function useMatches(root: Root, term: string, byName: boolean) {
 export function DocsQuickOpen({
   root,
   initialMode,
+  destination,
   opened,
   open,
   dismiss,
 }: {
   root: Root;
   initialMode: FileSearchMode;
+  destination?: boolean;
   opened: { path: string }[];
   open: (path: string, line?: number, column?: number) => void;
   dismiss: () => void;
@@ -457,12 +459,13 @@ export function DocsQuickOpen({
   const target = files ? parseFileTarget(query) : undefined;
   const term = target?.name ?? query;
   const { results, error } = useMatches(root, composing ? "" : term, files);
-  const hits: Results["hits"] = composing ? [] : term.trim() ? (results?.hits ?? []) : files ? opened : [];
+  const choices: Results["hits"] = composing ? [] : term.trim() ? (results?.hits ?? []) : files ? opened : [];
+  const hits = destination ? choices.filter(hit => isText(hit.path)) : choices;
   const active = Math.min(hits.length - 1, selected);
   const choose = (index: number) => {
     const hit = hits[index];
     if (!hit) return;
-    dismiss();
+    if (!destination) dismiss();
     open(hit.path, target?.line ?? hit.line, target?.column);
   };
   usePopupPointerFocus(true, input, list);
@@ -483,6 +486,7 @@ export function DocsQuickOpen({
   );
   return (
     <QuickOpenDialog onDismiss={dismiss}>
+      {destination && <strong>{t("docs.choose")} · {root.path}</strong>}
       {!files && scope}
       <FileSearchField
         ref={input}

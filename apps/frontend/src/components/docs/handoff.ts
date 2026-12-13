@@ -15,6 +15,17 @@ export interface DocOffer {
   source: DocSource;
   kind: "task" | "chat";
 }
+export interface DocUpdate {
+  text: string;
+  evidence?: {
+    repo: string;
+    task: string;
+    revision: number;
+    fingerprint: string;
+    summary: string;
+    check: () => Promise<void>;
+  };
+}
 export const DocsContext = createContext<{
   repo?: string;
   project?: string;
@@ -24,6 +35,7 @@ export const DocsContext = createContext<{
   offer?: DocOffer;
   forward: (offer: DocOffer) => boolean;
   clear: (id: string) => void;
+  updateDocument?: (input: DocUpdate) => void;
   openCode: () => void;
   openDocs: (source?: TaskSource) => void;
   locate?: TaskSource;

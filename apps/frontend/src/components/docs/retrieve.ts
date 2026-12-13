@@ -55,6 +55,7 @@ export function sections(source: Source, terms: string[]): Match[] {
     from = 0,
     fence = "";
   const score = (text: string) => {
+    if (!terms.length) return 1; // Document order for the explicit section picker.
     const folded = text.toLowerCase();
     return terms.reduce((n, q, i) => n + (folded.includes(q) ? (i === 0 ? 8 : 2) : 0), 0);
   };
