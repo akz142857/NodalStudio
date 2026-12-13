@@ -29,7 +29,13 @@ interface Props {
   intent: Intent;
   initial: Source[];
   target?: Source;
-  update?: { text: string; summary?: string; check: () => Promise<void>; back: () => void };
+  update?: {
+    text: string;
+    summary?: string;
+    check: () => Promise<void>;
+    returnToTask?: () => void;
+    back: () => void;
+  };
   close: () => void;
   saveAs: (text: string, sources: Source[]) => void;
 }
@@ -73,7 +79,16 @@ export function Organize({ session, root, intent, initial, target, update, close
       if (lifecycle.id) void cancelAgentChatRequest(lifecycle.id).catch(() => false);
     };
   }, [guard]);
-  const check = update?.check ?? (() => checkSources(session, root, target ? [...sources, target] : sources));
+  const [expired, expire] = useState(false);
+  async function check() {
+    if (!update) return checkSources(session, root, target ? [...sources, target] : sources);
+    try {
+      await update.check();
+    } catch (error) {
+      if (error instanceof Error && error.message === "changedEvidence") expire(true);
+      throw error;
+    }
+  }
   function resetLookup(term?: string) {
     lookup.current?.abort();
     lookup.current = undefined;
@@ -465,7 +480,7 @@ export function Organize({ session, root, intent, initial, target, update, close
             <Button disabled={running && !request} onClick={cancel}>
               {t("docs.cancel")}
             </Button>
-            {update && draft === undefined && (
+            {!expired && update && draft === undefined && (
               <>
                 <Button disabled={running} onClick={update.back}>
                   {t("business.back")}
@@ -475,7 +490,18 @@ export function Organize({ session, root, intent, initial, target, update, close
                 </Button>
               </>
             )}
-            {draft === undefined ? (
+            {expired && update?.returnToTask ? (
+              <>
+                {draft && (
+                  <Button disabled={running} onClick={() => saveAs(draft, sources)}>
+                    {t("docs.saveAs")}
+                  </Button>
+                )}
+                <Button variant="primary" disabled={running} onClick={update.returnToTask}>
+                  {t("docs.returnTask")}
+                </Button>
+              </>
+            ) : draft === undefined ? (
               <Button
                 busy={running}
                 disabled={

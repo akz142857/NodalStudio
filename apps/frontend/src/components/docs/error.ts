@@ -16,6 +16,7 @@ const messages = {
   media: "docs.media",
   backup: "docs.backup",
   changed: "docs.changed",
+  otherProject: "docs.otherProject",
   changedEvidence: "docs.changedEvidence",
   verifyWrite: "docs.verifyWrite",
   queryLimit: "docs.queryLimit",

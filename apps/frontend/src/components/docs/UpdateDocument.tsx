@@ -8,6 +8,7 @@ import { DocsQuickOpen } from "./Tree";
 import { Organize } from "./Organize";
 import { errorText } from "./error";
 import { DocsContext, type DocUpdate } from "./handoff";
+import { RelatedDocuments } from "./RelatedDocuments";
 import { sections } from "./retrieve";
 import type { Session } from "./session";
 import { checkSources, type Source } from "./sources";
@@ -32,8 +33,9 @@ export function UpdateDocument({ input, session, root, close, saveAs }: Props) {
   const pending = useRef(0);
   const [parts, setParts] = useState<Source[]>([]);
   const evidence = input.evidence;
+  const [related, find] = useState(!!input.findRelated);
 
-  async function choose(path: string) {
+  async function choose(path: string, match?: Source) {
     const token = ++pending.current;
     busy(true);
     fail("");
@@ -45,19 +47,26 @@ export function UpdateDocument({ input, session, root, close, saveAs }: Props) {
       if (session.root !== root || (tab && (tab.version !== disk.version || tab.text !== disk.text)))
         throw new Error("changed");
       const source = { ...disk, path, revision: tab?.revision ?? 0 };
+      if (match && (match.revision !== source.revision || match.version !== source.version))
+        throw new Error("changed");
       setFile(source);
-      setParts(
-        sections(source, []).map((part) => {
-          // Leave the separator before the next heading and the final newline on disk.
-          const text = part.text.replace(/\n+$/, "");
-          return {
-            ...part,
-            text,
-            endLine: part.line + text.split("\n").length - 1,
-            range: { from: part.range.from, to: part.range.from + text.length },
-          };
-        }),
-      );
+      const choices = sections(source, []).map((part) => {
+        // Leave the separator before the next heading and the final newline on disk.
+        const text = part.text.replace(/\n+$/, "");
+        return {
+          ...part,
+          text,
+          endLine: part.line + text.split("\n").length - 1,
+          range: { from: part.range.from, to: part.range.from + text.length },
+        };
+      });
+      setParts(choices);
+      if (match)
+        select(
+          choices.find(
+            (item) => item.range.from === match.range?.from && item.text === match.text.replace(/\n+$/, ""),
+          ),
+        );
     } catch (err) {
       if (pending.current === token) fail(errorText(t, err));
     } finally {
@@ -86,7 +95,25 @@ export function UpdateDocument({ input, session, root, close, saveAs }: Props) {
         intent="update"
         initial={[]}
         target={target}
-        update={{ text, summary: evidence?.summary, check, back: () => setReview(false) }}
+        update={{
+          text,
+          summary: evidence?.summary,
+          check,
+          returnToTask: input.returnToTask,
+          back: () => setReview(false),
+        }}
+      />
+    );
+  if (!file && !loading && !error && related && evidence && input.findRelated && bridge?.repo === evidence.repo)
+    return (
+      <RelatedDocuments
+        session={session}
+        root={root}
+        evidence={evidence}
+        query={input.findRelated}
+        choose={(match) => void choose(match.path, match)}
+        manual={() => find(false)}
+        close={close}
       />
     );
   if (!file && !loading && !error)

@@ -19,7 +19,7 @@ interface DocumentProps {
   run: PipelineRun;
   title: string;
   context?: Result["context"];
-  onUpdate?: () => void;
+  onUpdate?: (related?: boolean) => void;
   report?: { artifactId: string; worktreePath: string };
 }
 
@@ -33,6 +33,9 @@ export function PipelineStepDocuments(props: DocumentProps) {
     </Button>}
     {props.context && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={() => setPage("context")}>
       <ActionIcon name="documents" />{t("agentPipeline.contextSources")}
+    </Button>}
+    {props.onUpdate && <Button size="small" variant="ghost" onClick={() => props.onUpdate?.(true)}>
+      <ActionIcon name="search" />{t("docs.findRelated")}
     </Button>}
     {page && createPortal(<DocumentDrawer {...props} page={page} select={setPage} dismiss={() => setPage(undefined)} />, document.body)}
   </div>;

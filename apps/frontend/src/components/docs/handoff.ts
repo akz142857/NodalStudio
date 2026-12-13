@@ -17,6 +17,8 @@ export interface DocOffer {
 }
 export interface DocUpdate {
   text: string;
+  findRelated?: string;
+  returnToTask?: () => void;
   evidence?: {
     repo: string;
     task: string;

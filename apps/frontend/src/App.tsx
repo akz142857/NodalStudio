@@ -2767,7 +2767,9 @@ export function App() {
       clear: id => setDocOffer(current => current?.source.id === id ? undefined : current),
       openCode: openCodeReview,
       updateDocument: input => {
-        setDocsReply({ text: input.text, update: input });
+        setDocsReply({ text: input.text, update: input.evidence ? {
+          ...input, returnToTask: () => { setDocsReply(undefined); switchWorkspace(mode); },
+        } : input });
         switchWorkspace("docs");
       },
       openDocs: source => { setLocateDoc(source); switchWorkspace("docs"); },

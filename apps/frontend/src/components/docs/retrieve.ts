@@ -1,4 +1,4 @@
-import { docs, type Root, type Results } from "../../platform/docs";
+import { docs, type Root, type Results, type TaskSource } from "../../platform/docs";
 import { isText, type Session } from "./session";
 import { DOCS_CONTEXT_LIMIT, prepareMessages, type Source, type Intent } from "./sources";
 
@@ -97,6 +97,7 @@ export async function retrieve(
   query: string,
   signal: AbortSignal,
   progress?: (stage: SearchProgress) => void,
+  linked?: TaskSource,
 ): Promise<Findings> {
   function current() {
     if (signal.aborted || session.root !== root || session.busy) throw new Error("searchChanged");
@@ -136,6 +137,7 @@ export async function retrieve(
       paths.set(path, (paths.get(path) ?? 0) + (i < 2 ? 8 : 2) + (i % 2 === 0 ? 1 : 0));
     }
   });
+  if (linked && isText(linked.path)) paths.set(linked.path, Number.MAX_SAFE_INTEGER);
   const ranked = [...paths].sort((a, b) => b[1] - a[1]);
   const groups = await Promise.all(
     ranked.slice(0, 8).map(async ([path]) => {
@@ -150,6 +152,14 @@ export async function retrieve(
           dirty: tab?.dirty,
           revision: tab?.revision ?? 0,
         };
+        if (linked?.path === path && linked.version === disk.version && !tab?.dirty) {
+          const location = linked.line;
+          const anchor =
+            location && sections(source, []).find((part) => part.line <= location && part.endLine >= location);
+          if (anchor) return [anchor];
+          const best = sections(source, terms)[0] ?? sections(source, [])[0];
+          return best ? [best] : [];
+        }
         const hits = sections(source, terms);
         if (hits.length) return hits;
         if (names.has(path) && source.text.trim())
@@ -181,7 +191,13 @@ export async function retrieve(
   };
 }
 
-export function fitSources(intent: Intent, instruction: string, manual: Source[], found: Match[], target?: Source) {
+export function fitSources(
+  intent: Intent,
+  instruction: string,
+  manual: Source[],
+  found: Match[],
+  target?: Source,
+) {
   const included = [...manual],
     skipped: Match[] = [];
   for (const item of found) {

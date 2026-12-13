@@ -32,17 +32,13 @@ export function TaskAcceptance({
     (item) => item.repo === task.repoKey && item.task === task.id && item.revision <= task.revision,
   );
   const rows = acceptanceRows(task, evidence, runs);
+  const failed = rows.some((item) => item.state === "fail");
   const update = (row: Criterion) => {
-    if (
-      bridge?.repo !== task.repoKey ||
-      !bridge.updateDocument ||
-      !projectPath ||
-      !evidence ||
-      rows.some((item) => item.state === "fail")
-    )
-      return;
+    if (bridge?.repo !== task.repoKey || !bridge.updateDocument || !projectPath || !evidence || failed) return;
     const request = documentEvidence(projectPath, task, evidence, row);
-    return request ? () => bridge.updateDocument?.(request) : undefined;
+    return request
+      ? (related = false) => bridge.updateDocument?.(related ? { ...request, findRelated: task.title } : request)
+      : undefined;
   };
   return (
     <div className="task-acceptance">
