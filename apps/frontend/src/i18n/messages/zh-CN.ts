@@ -6834,6 +6834,7 @@ export const zhCN = {
   "taskEvidence.sendReview": "发送只读审查",
   "taskEvidence.tests": "测试结果",
   "taskEvidence.pass": "通过",
+  "taskEvidence.failedRun": "第 {index} 项未通过 · 运行 {run}",
   "taskEvidence.fail": "失败",
   "taskEvidence.staleTest": "需在任务当前工作树上复核测试结果。",
   "taskEvidence.title": "任务",

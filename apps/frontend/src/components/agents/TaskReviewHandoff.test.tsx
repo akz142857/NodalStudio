@@ -48,3 +48,23 @@ it("reviews the conversation's task, rechecks its worktree, and sends only selec
   expect(prompt).not.toContain(".private.env");
   expect(prompt).not.toContain("migration.sql");
 });
+
+it("limits a failed-check handoff to the selected condition and refuses a changed checkout", async () => {
+  const task = { id: "local", repoKey: "repo", title: "Returns", goal: "Refund customers",
+    revision: 2, deviceWorktreePath: "/tree", acceptanceCriteria: "Private exception\nDay 31 denied" } as AgentTaskRecord;
+  const failedCheck = { taskId: task.id, repoKey: task.repoKey, path: "/tree", revision: 2, index: 2,
+    headCommit: "head", fingerprint: "original", runId: "r2" };
+  const send = vi.fn();
+  probe.mockResolvedValueOnce({ headCommit: "head", fingerprint: "original", dirtyFiles: [] })
+    .mockResolvedValue({ headCommit: "head", fingerprint: "new", dirtyFiles: [] });
+  render(<TaskReviewHandoff path="/tree" worktreeName="Task" task={task} engines={["codex"]}
+    failedCheck={failedCheck} sourceSummary="" onReview={send} onDismiss={vi.fn()} />);
+  expect(screen.getByLabelText("Acceptance criteria for this review")).toHaveValue("Day 31 denied");
+  expect(screen.getByLabelText("Summary to share")).toHaveValue("Check 2 failed · Run r2");
+  const submit = screen.getByRole("button", { name: "Send for read-only review" });
+  await waitFor(() => expect(submit).toBeEnabled());
+  expect(document.querySelector(".task-review-preview")).not.toHaveTextContent("Private exception");
+  fireEvent.click(submit);
+  await waitFor(() => expect(submit).toBeDisabled());
+  expect(send).not.toHaveBeenCalled();
+});

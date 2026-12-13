@@ -70,7 +70,7 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
   });
   const verifying = Boolean(path && (comparison || test) && checkout.isPending) || Boolean(comparison && snapshots.isPending);
   const status = schemaEvidenceStatus(comparison, checkout.data, snapshots.data?.[0], snapshots.data?.[1]);
-  const testStale = !verifying && Boolean(testRun && (!checkout.data || checkout.isError || testRun.taskRevision !== task.revision
+  const testStale = Boolean(testRun && (verifying || !checkout.data || checkout.isError || testRun.taskRevision !== task.revision
     || !path || !testRun.worktreePath || worktreePathKey(testRun.worktreePath) !== worktreePathKey(path)
     || !testRun.diffFingerprint || testRun.diffFingerprint !== checkout.data.fingerprint
     || testRun.targetCommit !== checkout.data.headCommit));

@@ -13,7 +13,7 @@ import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
 import { useResolvedTheme } from "../../design-system/theme";
 import { finishDrawerClose } from "./drawer-motion";
-import { reviewFinding } from "./pipeline-progress";
+import { currentPipelineRuns, matchesPipelineSubmission, reviewFinding } from "./pipeline-progress";
 import { taskAutonomy } from "./task-autonomy";
 import { useI18n } from "../../i18n";
 import type { Translate } from "../../i18n/messages";
@@ -66,7 +66,7 @@ import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
 import { isDesktopRecordStoreAvailable } from "../../platform/workspace-records";
 import { codeReviewCreateManagedWorktree } from "../../platform/github";
-import { getAgentPipeline, updateAgentPipeline, type PipelineCiFailure, type PipelineHandoff } from "../../platform/agent-pipeline";
+import { getAgentPipeline, getAgentPipelineHandoff, updateAgentPipeline, type PipelineCiFailure, type PipelineHandoff } from "../../platform/agent-pipeline";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { SearchChoice } from "../SearchSelect";
 import { isKeyboardComposing } from "../keyboard-composition";
@@ -194,7 +194,8 @@ import {
   filterPreviewPortsForWorktree,
   useLocalPreviewPorts,
 } from "../terminal/terminal-preview-ports";
-import type { Requirements } from "./task-acceptance";
+import { acceptanceRows, inCheckout, type FailedCheck, type Requirements } from "./task-acceptance";
+import { ModalSurface } from "../../design-system/ModalSurface";
 import { TaskReviewHandoff, type ReviewEngine } from "./TaskReviewHandoff";
 import { TaskHandoffDialog } from "./TaskHandoffDialog";
 import { ProjectMemoryDialog } from "./ProjectMemoryDialog";
@@ -516,6 +517,7 @@ export function AgentsWorkspace({
   workflowDrawerId,
   workflowDrawerOpen = false,
   managedWorktrees,
+  failedCheck, onDismissCheck,
   worktreeInspectRequest,
   onConsumeWorktreeInspect,
   onOpenWorktreeChanges,
@@ -564,6 +566,8 @@ export function AgentsWorkspace({
   workflowDrawerId?: string;
   workflowDrawerOpen?: boolean;
   managedWorktrees?: readonly ManagedWorktreeItem[];
+  failedCheck?: FailedCheck;
+  onDismissCheck?: () => void;
   worktreeInspectRequest?: WorktreeInspectRequest | null;
   onConsumeWorktreeInspect?: (nonce: number) => void;
   onOpenWorktreeChanges?: (path: string, view: "local" | "branch" | "auto") => void;
@@ -3196,19 +3200,6 @@ export function AgentsWorkspace({
       throw new Error(t("agentPipeline.publishStale"));
     }
     let boundTask = task;
-    if (revision) {
-      const latest = (await listAgentTasks(repoKey)).find(item => item.id === task.id);
-      if (!latest || !task.deviceWorktreePath || latest.repoKey !== repoKey || repoKeyRef.current !== repoKey || latest.revision !== task.revision
-        || latest.stage === "done" || latest.deviceWorktreePath !== task.deviceWorktreePath
-        || latest.goal !== task.goal || latest.acceptanceCriteria !== task.acceptanceCriteria
-        || !previousSubmission || previousPlan !== previousSubmission.planId || !handoff
-        || queue.runs.some(run => run.planId === previousPlan && run.planVersion === previousSubmission.planVersion
-          && !["completed", "failed", "blocked", "cancelled"].includes(run.state))) {
-        throw new Error(t("agentPipeline.publishStale"));
-      }
-      boundTask = { ...latest, ...revision, revision: latest.revision + 1, stage: "plan" };
-      await saveAgentTask(boundTask);
-    }
     // Code handoffs may already point at the primary checkout. It is never a queue worktree.
     const primary = changesQuery.data?.git?.worktrees?.find(tree => tree.primary
       && worktreePathKey(tree.path) === worktreePathKey(task.deviceWorktreePath ?? ""));
@@ -3219,6 +3210,22 @@ export function AgentsWorkspace({
       if (!current.headCommit || current.fingerprint === "unavailable") throw new Error(t("taskEvidence.missingTree"));
       if (current.dirtyFiles.length) throw new Error(t("agentPipeline.primaryDirty"));
       baseRef = task.targetCommit ?? current.headCommit;
+    }
+    if (revision) {
+      const latest = (await listAgentTasks(repoKey)).find(item => item.id === task.id);
+      const attempts = currentPipelineRuns(queue.runs.filter(run =>
+        run.planId === previousPlan && run.planVersion === previousSubmission?.planVersion));
+      if (!latest || !task.deviceWorktreePath || latest.repoKey !== repoKey || repoKeyRef.current !== repoKey || latest.revision !== task.revision
+        || latest.stage === "done" || latest.deviceWorktreePath !== task.deviceWorktreePath
+        || latest.goal !== task.goal || latest.acceptanceCriteria !== task.acceptanceCriteria
+        || !previousSubmission || previousPlan !== previousSubmission.planId || !handoff
+        || !inCheckout(latest, repoKey, previousSubmission.worktreePath)
+        || !matchesPipelineSubmission(previousSubmission, attempts, handoff)
+        || attempts.some(run => !["completed", "failed", "blocked", "cancelled"].includes(run.state))) {
+        throw new Error(t("agentPipeline.publishStale"));
+      }
+      boundTask = { ...latest, ...revision, revision: latest.revision + 1, stage: "plan" };
+      await saveAgentTask(boundTask);
     }
     if (!boundTask.deviceWorktreePath || primary) {
       const name = `task-${task.id.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(-48)}`;
@@ -5417,6 +5424,11 @@ Task: `
     t("agentsWorkspace.starter.review"),
     t("agentsWorkspace.starter.schema"),
   ];
+  const failureTask = failedCheck && failedCheck.repoKey === repoKey ? activeRepoTasks.find(task =>
+    task.id === failedCheck.taskId && task.revision === failedCheck.revision && inCheckout(task, repoKey, failedCheck.path)) : undefined;
+  const reviewTools = (task?: AgentTaskRecord) => installedTools.filter((engine): engine is ReviewEngine =>
+    supportsEnforcedReadOnly(engine) && (!task || !legacyEngines.data?.includes(engine)));
+
   function openWorktreeReview() {
     if (remoteAiBlocked) { showToast(remoteAiBlockMessage, "error"); return; }
     const path = selectedLocalSession ? selectedLocalSession.worktreePath : displayedWorktreePath;
@@ -5427,8 +5439,7 @@ Task: `
       return;
     }
     const currentEngine = selectedLocalSession?.engine ?? activeTool;
-    const engines = installedTools.filter((engine): engine is ReviewEngine =>
-      supportsEnforcedReadOnly(engine) && (!selectedTask || !legacyEngines.data?.includes(engine)))
+    const engines = reviewTools(selectedTask ?? undefined)
       .sort((a, b) => Number(b === currentEngine) - Number(a === currentEngine));
     if (!engines.length) { showToast(t("taskEvidence.reviewUnavailable"), "error"); return; }
     setReview({
@@ -6962,7 +6973,37 @@ Task: `
       <aside id={workflowDrawerId} className="agents-workflow-drawer" aria-label={t("agentsWorkspace.workflowDrawer")}
         hidden={!workflowDrawerOpen} />
 
-      {visible && review?.repoKey === repoKey && (
+      {visible && failedCheck && nativeToolsLoaded && !legacyEngines.isPending && (
+        !failureTask || remoteAiBlocked || !reviewTools(failureTask).length
+          ? <ModalSurface label={t("taskEvidence.crossReview")} onDismiss={() => onDismissCheck?.()}>
+            <div className="ds-surface agents-task-dialog">
+              <p role="alert">{t(failureTask ? "taskEvidence.reviewUnavailable" : "taskEvidence.expired")}</p>
+              <Button onClick={onDismissCheck}>{t("codeReview.cancel")}</Button>
+            </div>
+          </ModalSurface>
+          : <TaskReviewHandoff key={failedCheck.runId + ":" + failedCheck.index} path={failedCheck.path}
+              worktreeName={failedCheck.path} task={failureTask} failedCheck={failedCheck}
+              engines={reviewTools(failureTask)} sourceSummary="" onDismiss={() => onDismissCheck?.()}
+              onReview={async (engine, prompt) => {
+                const [latest, proof, board] = await Promise.all([listAgentTasks(repoKey),
+                  getAgentPipelineHandoff(sessionProjectRoot, repoKey, failureTask.id),
+                  getAgentPipeline(sessionProjectRoot, repoKey, 0)]);
+                const fresh = latest.find(item => item.id === failureTask.id && item.revision === failedCheck.revision
+                  && item.goal === failureTask.goal && item.acceptanceCriteria === failureTask.acceptanceCriteria
+                  && item.stage !== "done" && inCheckout(item, repoKey, failedCheck.path));
+                const plan = board.plans.find(item => item.taskId === failureTask.id && item.repoKey === repoKey);
+                const attempts = currentPipelineRuns(board.runs.filter(run =>
+                  run.planId === plan?.planId && run.planVersion === plan.planVersion));
+                const row = fresh && proof && matchesPipelineSubmission(plan, attempts, proof)
+                  ? acceptanceRows(fresh, proof, attempts)[failedCheck.index - 1] : undefined;
+                if (!fresh || repoKeyRef.current !== repoKey || row?.state !== "fail" || row.run?.id !== failedCheck.runId
+                  || proof?.checkout.headCommit !== failedCheck.headCommit || proof.checkout.fingerprint !== failedCheck.fingerprint)
+                  throw new Error(t("taskEvidence.expired"));
+                await runWorktreeReview({ repoKey, path: failedCheck.path, task: fresh,
+                  worktreeName: failedCheck.path, engines: [engine], sourceSummary: "" }, engine, prompt);
+              }} />
+      )}
+      {visible && !failedCheck && review?.repoKey === repoKey && (
         <TaskReviewHandoff path={review.path} worktreeName={review.worktreeName} task={review.task}
           engines={review.engines} sourceSummary={review.sourceSummary}
           onReview={(engine, prompt) => runWorktreeReview(review, engine, prompt)}

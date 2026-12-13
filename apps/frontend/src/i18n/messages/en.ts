@@ -6832,6 +6832,7 @@ export const en = {
   "taskEvidence.sendReview": "Send for read-only review",
   "taskEvidence.tests": "Test result",
   "taskEvidence.pass": "Passed",
+  "taskEvidence.failedRun": "Check {index} failed · Run {run}",
   "taskEvidence.fail": "Failed",
   "taskEvidence.staleTest": "Test results need review against the current task worktree.",
   "taskEvidence.title": "Task",

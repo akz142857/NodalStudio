@@ -180,6 +180,8 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
         {evidence && <details>
           <summary>{t("agentPipeline.detail.version")}</summary>
           <div className="pipeline-worktree">
+            {evidence.taskRevision != null && <strong>{t("taskEvidence.revision", { revision: evidence.taskRevision })}</strong>}
+            {evidence.taskGoal && <p>{evidence.taskGoal}</p>}
             <code>{evidence.checkout.headCommit} · {evidence.checkout.fingerprint}</code>
             {evidence.criteria.length > 0 && <ul>{evidence.criteria.map((text, index) => <li key={index}>{text}</li>)}</ul>}
           </div>

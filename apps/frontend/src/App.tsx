@@ -135,6 +135,7 @@ import { useAvailableUpdate } from "./components/settings/use-available-update";
 import { UpdateBanner } from "./components/settings/UpdateBanner";
 import { isQuietHours, useUpgradeCelebration } from "./components/settings/use-upgrade-celebration";
 import { UpgradeCelebrationNotice } from "./components/settings/UpgradeCelebrationNotice";
+import type { FailedCheck } from "./components/agents/task-acceptance";
 import { ActiveTaskProvider } from "./components/github/ActiveTaskContext";
 import { ActiveTaskBar } from "./components/github/ActiveTaskBar";
 import { GitHubSyncCoordinator } from "./components/github/GitHubSyncCoordinator";
@@ -2016,6 +2017,7 @@ export function App() {
     () => buildManagedWorktreeItems(managedWorktrees.data?.entries ?? [], managedRepoKey, managedLinks.data, worktreeMembers),
     [managedLinks.data, managedRepoKey, managedWorktrees.data, worktreeMembers],
   );
+  const [failedCheck, setFailedCheck] = useState<FailedCheck>();
   const [worktreeInspectRequest, setWorktreeInspectRequest] = useState<WorktreeInspectRequest | null>(null);
   const worktreeInspectNonce = useRef(0);
   const watchManagedWorktrees = platform.codeReview?.subscribeWorkspaceChanges;
@@ -3505,6 +3507,8 @@ export function App() {
                 workflowDrawerId={agentsWorkflowDrawerId}
                 workflowDrawerOpen={agentsWorkflowDrawerOpen}
                 managedWorktrees={projectManagedWorktrees}
+                failedCheck={failedCheck}
+                onDismissCheck={() => setFailedCheck(undefined)}
                 worktreeInspectRequest={worktreeInspectRequest}
                 onConsumeWorktreeInspect={(nonce) => setWorktreeInspectRequest((request) => request?.nonce === nonce ? null : request)}
                 onOpenWorktreeChanges={platform.codeReview?.switchWorktree ? openManagedWorktreeChanges : undefined}
@@ -3606,6 +3610,8 @@ export function App() {
                 }) : undefined}
                 offlineMode={Boolean(settings.app.privacy.offlineMode)}
                 gitNetworkCliAvailable={runtime.data?.gitNetworkCliAvailable}
+                onReviewFailure={desktopShortcuts && runtime.data?.distribution === "community" && !settings.app.privacy.offlineMode && settings.remoteAiAllowed !== false
+                  ? check => { setFailedCheck(check); switchWorkspace("agents"); } : undefined}
                 pendingTaskUrl={pendingGitHubTaskUrl}
                 onConsumePendingTaskUrl={() => setPendingGitHubTaskUrl(null)}
                 onOpenGitHubSettings={() => openSettings("integrations")}

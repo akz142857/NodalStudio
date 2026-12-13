@@ -20,7 +20,7 @@ export function acceptanceRows(
   evidence?: PipelineHandoff | null,
   runs: readonly PipelineRun[] = [],
 ): Criterion[] {
-  const criteria = task.acceptanceCriteria
+  const criteria = (task.acceptanceCriteria ?? "")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
@@ -34,8 +34,9 @@ export function acceptanceRows(
     !task.deviceWorktreePath ||
     worktreePathKey(task.deviceWorktreePath) !== worktreePathKey(worktreePath) ||
     (evidence.taskGoal != null && evidence.taskGoal !== task.goal) ||
-    criteria.some((text, i) => text !== evidence.criteria[i]);
+    (evidence.steps.some(step => step.review) && criteria.some((text, i) => text !== evidence.criteria[i]));
   const blocked =
+    !!checkout.issue ||
     !checkout.headCommit ||
     !checkout.fingerprint ||
     checkout.fingerprint === "unavailable" ||
@@ -59,7 +60,8 @@ export function acceptanceRows(
     if (!run) continue;
     const current = checkout.headCommit === review.headCommit && checkout.fingerprint === review.fingerprint;
     const failure = step.state === "failed" && step.verdict === "REQUEST_CHANGES";
-    const success = step.state === "completed" && step.verdict === "APPROVE" && evidence.goalVerified === true;
+    const success =
+      step.state === "completed" && step.verdict === "APPROVE" && (!current || evidence.goalVerified === true);
     if (!failure && !success) continue;
     const indices = failure ? review.failed : review.passed;
     if (!indices.every((i) => Number.isSafeInteger(i) && i > 0 && i <= evidence.criteria.length)) continue;
@@ -71,4 +73,25 @@ export function acceptanceRows(
     }
   }
   return rows;
+}
+
+// Only carry identifiers across modes. Read the approved task again before sending.
+export interface FailedCheck {
+  repoKey: string;
+  taskId: string;
+  revision: number;
+  index: number;
+  path: string;
+  runId: string;
+  headCommit: string;
+  fingerprint: string;
+}
+
+export function inCheckout(task: AgentTaskRecord, repoKey: string, path?: string | null) {
+  return (
+    task.repoKey === repoKey &&
+    !!path &&
+    !!task.deviceWorktreePath &&
+    worktreePathKey(path) === worktreePathKey(task.deviceWorktreePath)
+  );
 }

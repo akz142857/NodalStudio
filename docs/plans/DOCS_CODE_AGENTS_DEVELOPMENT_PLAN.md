@@ -2,7 +2,7 @@
 
 NodalStudio 桌面端 · Docs、Agents 与 Code 分阶段开发计划 · 2026-12-13
 
-**状态**　第一、二阶段已实现，十万篇重启首查仍有两次超过 100 ms。桌面实测范围及待验证项见[验收记录](../DOCS_WORKSPACE_ACCEPTANCE.md)。第三、四阶段仍为设计。代码核对基线为 `codex/docs-mode` 的 `0da95bf9`，包含主干 `f7d8b454`。本文中的“现有”指该基线，数据契约和验收目标用于指导各阶段实施。实施前若基线变化，先复核第 2 节的调用链。
+**状态**　第一至第三阶段已实现，十万篇重启首查仍有两次超过 100 ms。桌面实测范围及待验证项见[验收记录](../DOCS_WORKSPACE_ACCEPTANCE.md)。第四阶段仍为设计。代码核对基线为 `codex/docs-mode` 的 `0da95bf9`，包含主干 `f7d8b454`。本文中的“现有”指该基线，数据契约和验收目标用于指导各阶段实施。实施前若基线变化，先复核第 2 节的调用链。
 
 **第一版交付一件事。** 用户在本地选中 PRD 的一段话，把它交给正确的代码项目，在现有 Agents 中确认任务，随后从任务打开对应的 Code 变更。原始文档留在原处。即使只交付第一阶段，用户也能独立完成这件事。
 
@@ -210,7 +210,7 @@ NodalStudio 桌面端 · Docs、Agents 与 Code 分阶段开发计划 · 2026-12
 | P0 · 1A | [文档工作区](../../apps/frontend/src/components/docs/DocsWorkspace.test.tsx)、[交接](../../apps/frontend/src/components/agents/agent-handoff.test.ts)、[附件](../../apps/frontend/src/components/agents/agent-draft-attachments.test.ts)、[Agents](../../apps/frontend/src/components/agents/AgentsWorkspace.test.tsx) | 在 `Shop` 复核后切到 `Billing`、同名文件替换、目录撤权、队列满、第九份附件、双击发送、失败后继续打字。误投与未确认发送均为 0，拒绝时原草稿完整 |
 | P0 · 1B/1C | [任务看板与流水线](../../apps/frontend/src/components/agents/MissionPipeline.test.tsx)、[模式切换](../../apps/frontend/src/App.navigation.test.tsx)、[能力控制](../../apps/frontend/src/App.capabilities.test.tsx) | 表单取消零写入，连续确认只建一条任务，保存不启动，来源关联失败可补绑。重启后回跳正确。用独特测试串区分允许段和禁止段，禁止段在模型请求、任务、运行、同步导出、日志、Git 差异和 PR 草稿中均不得出现 |
 | P0 · 2 | [搜索与阅读](../../apps/frontend/src/components/docs/Tree.test.tsx)、[原生检索](../../apps/desktop/src-tauri/src/docs/search.rs) | 中文、同名、重复标题、无答案、冲突、限额、取消、迟到结果与不受信任文本。引用跳转正确或明确失效，已移除资料不出现在请求中。普通搜索不触发模型调用 |
-| P1 · 3 | [任务验证](../../apps/frontend/src/components/agents/TaskMission.test.tsx)、[审阅](../../apps/frontend/src/components/agents/TaskReviewHandoff.test.tsx)、[Code](../../apps/frontend/src/components/code-view/CodeReviewWorkspace.test.tsx) | 同仓库不同工作树、同 HEAD 不同未提交变更、测试环境失败、需求新修订、无 GitHub 引用。旧结果不能显示为当前通过，未关联的变更不出现其他任务资料 |
+| P1 · 3 | [逐项证据](../../apps/frontend/src/components/agents/task-acceptance.test.ts)、[任务验证](../../apps/frontend/src/components/agents/TaskMission.test.tsx)、[变更对照](../../apps/frontend/src/components/code-view/CodeTaskAcceptance.test.tsx)、[审阅](../../apps/frontend/src/components/agents/TaskReviewHandoff.test.tsx)、[Code](../../apps/frontend/src/components/code-view/CodeReviewWorkspace.test.tsx) | 同仓库不同工作树、同 HEAD 不同未提交变更、测试环境失败、需求新修订、无 GitHub 引用。旧结果不能显示为当前通过，未关联的变更不出现其他任务资料 |
 | P1 · 4 | [会话](../../apps/frontend/src/components/docs/session.test.ts)、[文件写入](../../apps/desktop/src-tauri/src/docs/files.rs)、[文档工作区](../../apps/frontend/src/components/docs/DocsWorkspace.test.tsx) | 模型超时、返回截断、磁盘改写、对照组手写段落、BOM 与 CRLF、拒绝和撤销。取消零写入，应用仅改选定范围，无自动 Git 操作 |
 | P2 · 各期 | 上述模式切换与各组件的交互测试，辅以真实桌面走查 | 键盘完成全程，Esc 逐层返回原触发点。中文输入法候选回车不提交。检查长中英文、浅深色、窄窗、100%/125%/150% 缩放、减少动态效果及可访问名称。返回时标签、滚动位置、选区和未发草稿仍在 |
 

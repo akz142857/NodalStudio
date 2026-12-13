@@ -1087,6 +1087,8 @@ it("keeps changed requirements local until the user confirms a new revision", as
     fireEvent.click(await screen.findByRole("button", { name: "Revise plan" }));
     const dialog = within(screen.getByRole("dialog"));
     fireEvent.click(dialog.getByText("Edit requirements"));
+    fireEvent.change(dialog.getByDisplayValue("Headers"), { target: { value: "Headers " } });
+    expect(dialog.queryByRole("button", { name: "Save revision and replan" })).toBeNull();
     fireEvent.change(dialog.getByDisplayValue("Headers"), { target: { value: "UTF-8 headers" } });
     return dialog;
   };

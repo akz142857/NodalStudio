@@ -140,8 +140,9 @@ export function MissionPipeline({
     networkMode: "always",
   });
   const packaging = pipeline.data?.packaging;
-  const evidence = !handoffFailed && !pipelineFailed && handoff.data && matchesSubmission(handoff.data)
-    ? handoff.data : null;
+  const matched = !handoffFailed && !pipelineFailed && handoff.data && matchesSubmission(handoff.data) ? handoff.data : null;
+  const evidence = matched && task && matched.taskRevision != null && task.revision !== matched.taskRevision
+    ? { ...matched, phase: "stale" as const, goalVerified: false, projectStatus: "unknown" as const } : matched;
   const plan = activePlan && activePlan.id === submission?.planId && activePlan.version === submission.planVersion ? activePlan : null;
   const latestRuns = orderedPipelineRuns(current, plan?.steps ?? [], evidence?.steps);
   const taskPlans = new Set(pipeline.data?.plans.filter(item => item.taskId === taskId).map(item => item.planId));
@@ -342,7 +343,7 @@ export function MissionPipeline({
     </header>
     {evidence && evidence.goalVerified != null && <section className="pipeline-outcomes" aria-label={t("agentPipeline.settings.verification")}>
       <div><small>{t("taskEvidence.goal")}</small><strong>{t(evidence.goalVerified ? "agentPipeline.l4.reviewed" : "agentPipeline.l4.pending")}</strong></div>
-      <div><small>{t("agentPipeline.l4.health")}</small><strong>{t(`agentPipeline.l4.${diagnosis?.classification ?? evidence.projectStatus ?? "unknown"}`)}</strong></div>
+      <div><small>{t("agentPipeline.l4.health")}</small><strong>{t(`agentPipeline.l4.${evidence.phase === "stale" ? "unknown" : diagnosis?.classification ?? evidence.projectStatus ?? "unknown"}`)}</strong></div>
       <div><small>{t("agentPipeline.l4.delivery")}</small><strong>{verified ? status : t("agentPipeline.l4.locked")}</strong></div>
       {onRelatedTask && projectCheck && diagnosis?.classification === "existing" && !stopped && <>
         <Button size="small" variant="secondary" onClick={() => setRepairRun(projectCheck.id)}>
@@ -360,7 +361,7 @@ export function MissionPipeline({
       </details>
     </section>}
     {submission && confirmation?.scope === scope && confirmation.action === "replan" &&
-      <PipelineReplanSheet key={scope + ":" + task?.revision} requirements={editable ? task : undefined} title={task?.title} level={taskLevel ?? pipeline.data?.policy?.autonomy} project={pipeline.data} evidence={evidence}
+      <PipelineReplanSheet editOnly={!startAvailable} key={scope + ":" + task?.revision} requirements={editable ? task : undefined} title={task?.title} level={taskLevel ?? pipeline.data?.policy?.autonomy} project={pipeline.data} evidence={evidence}
         previousLevel={plan?.autonomyLevel} changed={confirmation.settings !== settings}
         onReviewSettings={() => setConfirmation({ ...confirmation, settings })}
         disabled={(!startAvailable && !editable) || start.isPending} onDismiss={() => setConfirmation(undefined)}

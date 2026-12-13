@@ -170,6 +170,20 @@ fn bound_to_checkout(result: &StepResult, checkout: &WorkspaceFingerprint) -> bo
         && result.after_fingerprint.as_deref() == Some(checkout.fingerprint.as_str())
 }
 
+async fn inspect_branch(
+    submission: &PipelinePlan,
+    checkout: &WorkspaceFingerprint,
+) -> Result<Option<(String, String)>, String> {
+    let worktree_path = submission.worktree_path.clone();
+    let expected_head = checkout.head_commit.clone();
+    tokio::task::spawn_blocking(move || {
+        let repo = super::open_agent_checkout(Path::new(&worktree_path)).ok()?;
+        matching_branch(&repo, expected_head.as_deref())
+    })
+    .await
+    .map_err(|_| "worktree_changed::The task branch couldn't be inspected.".to_owned())
+}
+
 fn matching_branch(
     repo: &git2::Repository,
     checkout_head: Option<&str>,
@@ -334,14 +348,7 @@ pub(crate) async fn get_agent_pipeline_handoff(
         return Ok(None);
     };
     let checkout = compute_workspace_fingerprint(&submission.worktree_path).await;
-    let worktree_path = submission.worktree_path.clone();
-    let expected_head = checkout.head_commit.clone();
-    let branch_head = tokio::task::spawn_blocking(move || {
-        let repo = super::open_agent_checkout(Path::new(&worktree_path)).ok()?;
-        matching_branch(&repo, expected_head.as_deref())
-    })
-    .await
-    .map_err(|_| "worktree_changed::The task branch couldn't be inspected.")?;
+    let branch_head = inspect_branch(&submission, &checkout).await?;
     let runs = store
         .pipeline_submission_runs(&submission)
         .await

@@ -107,6 +107,8 @@ import {
   type GitRemoteInfo,
   type PrDiffFileEntry,
 } from "../../platform/github";
+import { CodeTaskAcceptance } from "./CodeTaskAcceptance";
+import { inCheckout, type FailedCheck } from "../agents/task-acceptance";
 import { useActiveTask } from "../github/ActiveTaskContext";
 import {
   buildTaskBriefPrompt,
@@ -237,6 +239,7 @@ interface CodeFileOpenProps {
 }
 
 interface CodeGitHubTasksProps {
+  onReviewFailure?: (check: FailedCheck) => void;
   offlineMode?: boolean;
   gitNetworkCliAvailable?: boolean;
   pendingTaskUrl?: ParsedGitHubUrl | null;
@@ -300,7 +303,7 @@ function mapPrDiffStatus(status: string): CodeReviewChange["kind"] {
 
 export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
   eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest,
-  offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
+  onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   docsReview?: { projectId: string };
   api: CodeReviewPlatform;
@@ -808,6 +811,8 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         pendingTaskUrl={routedPendingTaskUrl}
         onConsumePendingTaskUrl={() => setRoutedPendingTaskUrl(null)}
         onOpenGitHubSettings={onOpenGitHubSettings}
+        onReviewFailure={onReviewFailure}
+        savedProjectPath={savedProjects.find(item => item.id === project.data?.savedProjectId)?.path}
         onSendGitHubTaskToAgent={onSendGitHubTaskToAgent}
         externalModalRequest={externalModalRequest}
         onConsumeExternalModalRequest={onConsumeExternalModalRequest}
@@ -1064,7 +1069,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   </>;
 }
 
-type ProjectProps = { api: CodeReviewPlatform; project: CodeReviewProject };
+type ProjectProps = { savedProjectPath?: string; api: CodeReviewPlatform; project: CodeReviewProject };
 type ReturnPoint = { key: string; mode: ReadingMode; viewport: ReadingPosition };
 type DefinitionDialog = { point: ReturnPoint; targets: CodeDefinitionTarget[] };
 
@@ -1088,10 +1093,10 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
   </>;
 }
 
-function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
+function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
   changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
-  offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
+  onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
   layoutStore: CodeReviewStore;
@@ -4443,7 +4448,11 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               </Button>
             </div>
           )}
-          {view === "changes" && activeTask?.externalRef && activeTask.repoKey === project.key && (
+          {visible && view === "changes" && !activePrDiff && !historical && currentWorktreePath && !worktreeBusy &&
+            <CodeTaskAcceptance key={JSON.stringify([stableRepoKey, currentWorktreePath])}
+              repoKey={stableRepoKey} path={currentWorktreePath} projectPath={savedProjectPath ?? currentWorktreePath}
+              tasks={activeContextTasks} onReview={onReviewFailure} />}
+          {view === "changes" && activeTask?.externalRef && inCheckout(activeTask, stableRepoKey, currentWorktreePath) && (
             <div className="code-tasks-header" role="region" aria-label={t("activeTask.label")}>
               <span className="code-tasks-header-title" title={activeTask.title}>
                 <ActionIcon name={activeTask.externalRef.kind === "pr" ? "pullRequest" : "issueOpen"} />
