@@ -2,7 +2,7 @@ import { useLayoutEffect, useId, useRef, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import { docs, type Entry, type Root, type Results } from "../../platform/docs";
-import { ActionIcon } from "../ActionIcon";
+import { FileTreeIcon, FileTreeName, InlineEntryField, type InlineEntryEdit } from "../code-view/FileTreeEntry";
 import { CodeFileIcon } from "../code-view/CodeFileIcon";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { leaf, under } from "./session";
@@ -15,7 +15,10 @@ interface TreeProps {
   selected: string[];
   active?: string;
   choose: (path: string, multi: boolean) => void;
-  menu: (event: React.MouseEvent<HTMLElement>, entry: Entry) => void;
+  menu: (event: React.MouseEvent<HTMLElement>, entry: Entry, index: number) => void;
+  edit?: InlineEntryEdit & { row: number };
+  keep?: (path: string) => void;
+  reveal?: number;
 }
 
 const rowHeight = 28;
@@ -23,7 +26,7 @@ function pageAt(top: number) {
   // Native pages hold 128 rows. Recenter in 32-row steps, with overlap in both directions.
   return Math.max(0, Math.floor(top / rowHeight / 32) * 32 - 32);
 }
-export function Tree({ root, revision, active, selected, choose, menu, hidden }: TreeProps) {
+export function Tree({ root, revision, active, selected, choose, menu, hidden, edit, keep, reveal }: TreeProps) {
   const { t } = useI18n();
   const id = useId();
   const [expanded, toggle] = useState<string[]>([]);
@@ -53,20 +56,30 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden }:
     refetchOnWindowFocus: false,
   });
   const revealed = useRef<string | undefined>(undefined);
+  const editDirectory = edit?.directory;
+  if (editDirectory && !expanded.includes(editDirectory) && expanded.length < 256) {
+    toggle([...expanded, editDirectory]);
+  }
+  useLayoutEffect(() => {
+    revealed.current = undefined;
+  }, [reveal]);
   useLayoutEffect(() => {
     const host = pane.current;
     if (!active) {
       revealed.current = undefined;
       return;
     }
-    if (!host || hidden || isPlaceholderData || data?.position == null || revealed.current === active) return;
+    if (edit || !host || hidden || isPlaceholderData || data?.position == null || revealed.current === active) return;
     revealed.current = active;
     const top = data.position * rowHeight;
     if (top < host.scrollTop || top + rowHeight > host.scrollTop + host.clientHeight) {
       host.scrollTop = Math.max(0, top - Math.floor(host.clientHeight / 2));
     }
-  }, [active, hidden, data?.position, isPlaceholderData]);
+  }, [active, hidden, data?.position, isPlaceholderData, reveal, edit]);
   const total = data?.total ?? 0;
+  const inserting = edit && !edit.rename;
+  const editRow = Math.min(edit?.row ?? 0, total);
+  const depth = editDirectory ? editDirectory.split("/").length : 0;
   const position = Math.max(0, Math.min(cursor ?? data?.position ?? 0, total - 1));
   const current = data?.entries[position - data.offset];
   function activate(entry: Entry, multi = false) {
@@ -108,19 +121,27 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden }:
         </button>
       )}
       {!data && !error && <p role="status">{t("docs.loading")}</p>}
-      {data && total === 0 && <p role="status">{t("docs.emptyFolder")}</p>}
+      {data && !edit && total === 0 && <p role="status">{t("docs.emptyFolder")}</p>}
       <div
         ref={pane}
-        className="docs-tree docs-scroll"
+        className="docs-tree docs-scroll code-review-tree"
         role="tree"
         tabIndex={0}
         aria-label={t("docs.files")}
         aria-multiselectable="true"
         aria-busy={isFetching}
-        aria-activedescendant={current ? id + "-" + position : undefined}
+        aria-activedescendant={!edit && current ? id + "-" + position : undefined}
         onScroll={(e) => shift(pageAt(e.currentTarget.scrollTop))}
         onKeyDown={(e) => {
-          if (!data || isKeyboardComposing(e.nativeEvent) || e.altKey || e.metaKey || e.ctrlKey) return;
+          if (
+            e.target instanceof HTMLInputElement ||
+            !data ||
+            isKeyboardComposing(e.nativeEvent) ||
+            e.altKey ||
+            e.metaKey ||
+            e.ctrlKey
+          )
+            return;
           const step = Math.max(1, Math.floor(e.currentTarget.clientHeight / rowHeight) - 1);
           switch (e.key) {
             case "ArrowDown":
@@ -177,10 +198,27 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden }:
           e.preventDefault();
         }}
       >
-        <div role="presentation" style={{ height: total * rowHeight, position: "relative" }}>
+        <div role="presentation" style={{ height: (total + (inserting ? 1 : 0)) * rowHeight, position: "relative" }}>
+          {edit && (
+            <div
+              key={edit.id}
+              role="treeitem"
+              className="code-review-tree code-review-tree-inline-edit"
+              style={{ top: editRow * rowHeight, "--code-tree-depth": depth } as React.CSSProperties}
+            >
+              <InlineEntryField entry={edit} expanded={!!edit.rename && expanded.includes(edit.rename.path)} />
+              {root.git && (
+                <small>
+                  {t("docs.git")} {root.git.root}
+                </small>
+              )}
+              {edit.rename && <small>{t("docs.linksWarning")}</small>}
+            </div>
+          )}
           {data?.entries.map((entry, i) => {
             const index = data.offset + i,
               level = entry.path.split("/").length;
+            if (edit?.rename?.path === entry.path) return null;
             const open = expanded.includes(entry.path);
             return (
               <button
@@ -190,20 +228,26 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden }:
                 role="treeitem"
                 tabIndex={-1}
                 className="docs-tree-item"
+                data-code-row=""
+                aria-label={leaf(entry.path)}
+                aria-haspopup="menu"
+                aria-keyshortcuts="Shift+F10"
                 aria-level={level}
                 aria-expanded={entry.folder ? open : undefined}
-                aria-selected={selected.includes(entry.path)}
-                aria-current={active === entry.path ? "page" : undefined}
+                aria-selected={selected.length > 1 ? selected.includes(entry.path) : active === entry.path}
+                aria-current={active === entry.path || undefined}
                 data-cursor={index === position}
                 title={entry.path}
-                style={{
-                  top: index * rowHeight,
-                  height: rowHeight,
-                  paddingInlineStart: 6 + Math.min(8, level - 1) * 15,
-                }}
+                style={
+                  {
+                    top: (index + (inserting && index >= editRow ? 1 : 0)) * rowHeight,
+                    "--code-tree-depth": level - 1,
+                  } as React.CSSProperties
+                }
+                onDoubleClick={entry.folder ? undefined : () => keep?.(entry.path)}
                 onContextMenu={(e) => {
                   move(index);
-                  menu(e, entry);
+                  menu(e, entry, index);
                 }}
                 onClick={(e) => {
                   move(index);
@@ -211,18 +255,8 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden }:
                   activate(entry, e.metaKey || e.ctrlKey);
                 }}
               >
-                {entry.folder ? (
-                  <>
-                    <ActionIcon name={open ? "chevronDown" : "chevronRight"} />
-                    <ActionIcon name={open ? "folderOpen" : "folder"} />
-                  </>
-                ) : (
-                  <>
-                    <i />
-                    <CodeFileIcon path={entry.path} />
-                  </>
-                )}
-                <span>{leaf(entry.path)}</span>
+                <FileTreeIcon folder={entry.folder} open={open} path={entry.path} />
+                <FileTreeName filename={leaf(entry.path)} folder={entry.folder} />
               </button>
             );
           })}

@@ -66,6 +66,9 @@ export interface AppSettings {
   };
   appearance: {
     density: Density;
+    centerDocuments: boolean;
+    centerVideos: boolean;
+    readingWidth: number;
     uiFontSize: number;
     nodeFontSize: number;
     monospaceFontSize: number;

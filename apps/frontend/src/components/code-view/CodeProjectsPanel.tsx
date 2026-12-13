@@ -27,7 +27,7 @@ function projectLocation(project: CodeSavedProject, projects: readonly CodeSaved
   return project.path.replace(/[\\/]$/, "").replace(/[\\/][^\\/]+$/, "");
 }
 
-export function CodeProjectSwitcher({ projects, groups = [], currentId, name, busy, onAction, onManage, showBack }: {
+export function CodeProjectSwitcher({ projects, groups = [], currentId, name, busy, onAction, onManage, showBack, closeAction }: {
   projects: readonly CodeSavedProject[];
   groups?: readonly CodeSavedProjectGroup[];
   currentId: string | null | undefined;
@@ -36,6 +36,7 @@ export function CodeProjectSwitcher({ projects, groups = [], currentId, name, bu
   onAction: (action: ProjectAction) => void;
   onManage: () => void;
   showBack?: boolean;
+  closeAction?: SchemaObjectMenuAction;
 }) {
   const { t } = useI18n();
   const [anchor, setAnchor] = useState<HTMLButtonElement>();
@@ -113,6 +114,7 @@ export function CodeProjectSwitcher({ projects, groups = [], currentId, name, bu
           leading: <ActionIcon name="sliders" />,
           run: onManage,
         },
+        ...(closeAction ? [closeAction] : []),
       ]} onClose={(restoreFocus) => {
         setAnchor(undefined);
         if (restoreFocus && anchor.isConnected) anchor.focus({ preventScroll: true });
@@ -307,8 +309,9 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
         if (onActionAsync) {
           setEditing({ ...editing, error: undefined });
           void onActionAsync(input).then(() => setEditing(undefined), (error: unknown) => {
-            const key = String(error) === "codeReviewDuplicateGroupName" ? "codeReview.projects.duplicateGroup"
-              : String(error) === "codeReviewInvalidGroupName" ? "codeReview.projects.invalidGroup"
+            const reason = error instanceof Error ? error.message : String(error);
+            const key = reason === "codeReviewDuplicateGroupName" ? "codeReview.projects.duplicateGroup"
+              : reason === "codeReviewInvalidGroupName" ? "codeReview.projects.invalidGroup"
                 : "codeReview.projects.actionFailed";
             setEditing((current) => current ? { ...current, error: t(key) } : current);
           });

@@ -1305,6 +1305,10 @@ export function App() {
     document.documentElement.style.setProperty("--ui-font-size", `${settings.app.appearance.uiFontSize}px`);
     document.documentElement.style.setProperty("--node-font-size", `${settings.app.appearance.nodeFontSize}px`);
     document.documentElement.style.setProperty("--monospace-font-size", `${settings.app.appearance.monospaceFontSize}px`);
+    const { centerDocuments, centerVideos, readingWidth } = settings.app.appearance;
+    const column = `${readingWidth}px`;
+    document.documentElement.style.setProperty("--file-content-width", centerDocuments ? column : "none");
+    document.documentElement.style.setProperty("--file-video-width", centerVideos ? column : "100%");
     const uiScale = String(settings.app.general.uiScalePercent / 100);
     document.documentElement.style.setProperty("--ui-scale", uiScale);
     document.body.style.setProperty("zoom", uiScale);

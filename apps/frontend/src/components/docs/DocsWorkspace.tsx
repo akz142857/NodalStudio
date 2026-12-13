@@ -26,7 +26,13 @@ import { Segmented } from "../Segmented";
 import { SidebarRail } from "../SidebarRail";
 import { tabIndexShortcutDigit, tabCycleBracketDirection, usesAppleKeyboard } from "../command-shortcuts";
 import { isKeyboardComposing } from "../keyboard-composition";
-import { CodeFileIcon } from "../code-view/CodeFileIcon";
+import { CodeProjectSwitcher, CodeProjectsPanel, type ProjectAction } from "../code-view/CodeProjectsPanel";
+import { disambiguateTabLabels, scrollFileTabs } from "../code-view/code-review-tabs";
+import { FileTabButton } from "../code-view/FileTabButton";
+import { isCodeContextMenuKey } from "../code-view/use-code-context-menu";
+import type { InlineEntryEdit } from "../code-view/FileTreeEntry";
+import { folderName } from "./projects";
+import "../code-view/code-review.css";
 import { codeReviewSidebarMaxWidth as max, codeReviewSidebarMinWidth as min } from "../code-view/code-review-store";
 import { Editor, Media, Preview } from "./Editor";
 import { Session, leaf, parent, isText, type Tab } from "./session";
@@ -58,6 +64,8 @@ interface Props {
 interface Menu {
   origin: HTMLElement;
   entry?: Entry;
+  tab?: Tab;
+  row?: number;
   x?: number;
   y?: number;
   agent?: boolean;
@@ -81,16 +89,6 @@ function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
   }
 }
 
-const folderName = (path: string) => path.split(/[\\/]/).at(-1) || path;
-function duplicates(paths: string[]) {
-  const seen = new Set<string>();
-  const repeated = new Set<string>();
-  for (const path of paths) {
-    if (seen.has(path)) repeated.add(path);
-    seen.add(path);
-  }
-  return repeated;
-}
 const widthKey = "nodalstudio:docs-width";
 export default function DocsWorkspace({
   sidebarId,
@@ -112,6 +110,12 @@ export default function DocsWorkspace({
   const [search, query] = useState("");
   const [quick, byName] = useState(false);
   const [source, toggleSource] = useState(false);
+  const [managing, manage] = useState(false);
+  const [filter, setFilter] = useState("");
+  const projectScroll = useRef(0);
+  const [reveal, setReveal] = useState(0);
+  const [cut, setCut] = useState<string>();
+  const [inline, editInline] = useState<InlineEntryEdit & { row: number }>();
   const [menu, popup] = useState<Menu>();
   const [task, show] = useState<Task>();
   const [agent, organize] = useState<{ intent: Intent; sources: Source[]; target?: Source }>();
@@ -150,9 +154,11 @@ export default function DocsWorkspace({
   const tabStrip = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (visible)
-      tabStrip.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      tabStrip.current
+        ?.querySelector('[data-active="true"]')
+        ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [visible, tab?.path]);
-  const blocked = s.pending || !!task || !!agent;
+  const blocked = s.pending || !!task || !!agent || !!inline;
   useUpdateBlocker(t("docs.pending"), blocked);
   const closing = useEffectEvent(() => {
     showDocs();
@@ -166,10 +172,10 @@ export default function DocsWorkspace({
     void s.init().catch(s.fail);
   }, [s]);
   useEffect(() => {
-    quitRef.current = async () => !task && !agent && (await s.flush());
+    quitRef.current = async () => !task && !agent && !inline && (await s.flush());
     const guard = (e: BeforeUnloadEvent) => {
       s.persist();
-      if (s.pending || task || agent) {
+      if (s.pending || task || agent || inline) {
         e.preventDefault();
         e.returnValue = true;
       }
@@ -179,7 +185,7 @@ export default function DocsWorkspace({
       window.removeEventListener("beforeunload", guard);
       quitRef.current = () => Promise.resolve(true);
     };
-  }, [s, quitRef, task, agent]);
+  }, [s, quitRef, task, agent, inline]);
   useEffect(() => {
     if (!visible || !root) return;
     const refresh = () => {
@@ -211,25 +217,102 @@ export default function DocsWorkspace({
     void work.catch(s.fail);
   };
   const toggleFolder = async (key?: string, create = false) => {
+    if (key && key === root?.key) {
+      manage(false);
+      return;
+    }
     const opened = await s.switchRoot(key, create);
     if (!opened) return;
+    s.nextEntry();
+    editInline(undefined);
+    setCut(undefined);
+    manage(false);
     select([]);
     resetSearch();
     setSidebar(true);
-    if (opened.name && !reply) show({ kind: "new", path: opened.name });
+    if (opened.name && !reply) startEntry("", false, 0, undefined, opened.name);
+    return opened;
   };
-  const create = (folder = "", directory = false) => {
+  async function projectAction(action: ProjectAction) {
+    if (s.busy) return;
+    switch (action.kind) {
+      case "open":
+        return toggleFolder(action.id);
+      case "add":
+        return toggleFolder();
+      case "remove":
+        return s.removeProject(action.id);
+      case "relocate": {
+        const next = await toggleFolder();
+        if (next && next.key !== action.id) {
+          s.relocateProject(action.id, next.key);
+        }
+        return;
+      }
+      case "group":
+        s.projects.edit(action.input);
+        break;
+      case "pin":
+        s.projects.update(action.id, { pinned: action.pinned });
+        break;
+    }
+    s.emit();
+  }
+  const startEntry = (directory = "", folder = false, row = 0, rename?: string, initialName?: string) => {
+    const root = s.root;
     if (!root) {
       run(toggleFolder(undefined, true));
       return;
     }
-    show({ kind: directory ? "folder" : "new", path: folder ? folder + "/" : "" });
+    if (s.busy) return;
+    const id = s.nextEntry();
+    setSidebar(true);
+    manage(false);
+    resetSearch();
+    const origin = document.activeElement;
+    const finish = (restore = false) => {
+      if (!s.currentEntry(id)) return;
+      editInline(undefined);
+      if (!restore) return;
+      if (origin instanceof HTMLElement && origin.isConnected && origin.tabIndex >= 0)
+        origin.focus({ preventScroll: true });
+      else document.getElementById(sidebarId)?.querySelector<HTMLElement>(".docs-tree")?.focus();
+    };
+    editInline({
+      id,
+      directory,
+      initialName,
+      row,
+      kind: folder ? "folder" : "file",
+      rename: rename ? { path: rename, name: leaf(rename) } : undefined,
+      failure: (err) => errorText(t, err),
+      save: async (name) => {
+        if (root !== s.root || name === "." || name === ".." || name.includes("/") || name.includes("\\"))
+          throw new Error("invalid");
+        let path = directory ? directory + "/" + name : name;
+        if (!folder && !isText(path) && (!rename || isText(rename))) path += ".md";
+        if (rename) {
+          if (path !== rename) await s.manage(rename, path);
+        } else if (folder) await docs.mkdir(root, path);
+        else await docs.copy(root, root, path, "");
+        if (s.root === root) s.reload();
+        return path;
+      },
+      onSaved: (path) => {
+        if (!s.currentEntry(id) || s.root !== root) return;
+        finish();
+        select([]);
+        if (!folder && !rename) choose(path, false, undefined, true);
+        else document.getElementById(sidebarId)?.querySelector<HTMLElement>(".docs-tree")?.focus();
+      },
+      onDismiss: finish,
+    });
   };
   const closeTab = (current: Tab) => {
     if (current.dirty && current.error) show({ kind: "discard", tab: current, path: current.path });
     else run(s.close(current));
   };
-  const choose = (path: string, multi = false, line?: number, focusAfter = false) => {
+  const choose = (path: string, multi = false, line?: number, focusAfter = false, temporary = false) => {
     if (multi) {
       if (!isText(path)) return;
       select((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev.filter(isText), path]));
@@ -237,7 +320,7 @@ export default function DocsWorkspace({
     }
     select([path]);
     run(
-      s.open(path, line).then((opened) => {
+      s.open(path, line, temporary).then((opened) => {
         if (opened && focusAfter) returnToDocument();
       }),
     );
@@ -247,7 +330,11 @@ export default function DocsWorkspace({
     if (!root) return;
     byName(name);
     // A paste can arrive before the next frame. Transfer focus within the shortcut event.
-    if (!input.current) flushSync(() => setSidebar(true));
+    if (!input.current || managing)
+      flushSync(() => {
+        manage(false);
+        setSidebar(true);
+      });
     input.current?.focus();
     input.current?.select();
   };
@@ -260,6 +347,7 @@ export default function DocsWorkspace({
       (e && isKeyboardComposing(e))
     )
       return;
+    if (document.activeElement?.closest(".code-review-tree-inline-edit")) return;
     if (root && e && (usesAppleKeyboard() ? e.metaKey : e.ctrlKey) && !e.altKey) {
       const key = e.key.toLowerCase();
       if ((!e.shiftKey && key === "p") || (e.shiftKey && key === "f")) {
@@ -268,10 +356,14 @@ export default function DocsWorkspace({
         return;
       }
     }
-    if (s.busy) return;
-    if (native === "new") return create();
+    if (s.busy || managing) return;
+    if (native === "new") return startEntry();
     if (native === "close" && tab) return closeTab(tab);
     if (!e) return;
+    if (cut && !menu && e.key === "Escape") {
+      setCut(undefined);
+      return;
+    }
     const digit = tabIndexShortcutDigit(e);
     const step = tabCycleBracketDirection(e) ?? (e.ctrlKey && e.key === "Tab" ? (e.shiftKey ? -1 : 1) : 0);
     if ((digit || step) && s.tabs.length) {
@@ -287,7 +379,7 @@ export default function DocsWorkspace({
     if (e.shiftKey) return;
     if (key === "s" && tab) run(s.save(tab));
     else if (key === "w" && tab) closeTab(tab);
-    else if (key === "n" || key === "t") create();
+    else if (key === "n" || key === "t") startEntry();
     else return;
     e.preventDefault();
   });
@@ -355,7 +447,51 @@ export default function DocsWorkspace({
     );
     if (root === s.root) organize({ intent, sources, target });
   }
+  function pathActions(path: string): SchemaObjectMenuAction[] {
+    const base = root!.path;
+    const separator = base.includes("\\") ? "\\" : "/";
+    const full = path ? base.replace(/[\\/]$/, "") + separator + path.replaceAll("/", separator) : base;
+    return [
+      {
+        label: t("codeReview.menu.copyPath"),
+        separatorBefore: true,
+        run: () => run(navigator.clipboard.writeText(full)),
+      },
+      ...(path
+        ? [{ label: t("codeReview.menu.copyRelativePath"), run: () => run(navigator.clipboard.writeText(path)) }]
+        : []),
+    ];
+  }
   function actions(m: Menu): SchemaObjectMenuAction[] {
+    if (m.tab) {
+      const target = m.tab;
+      const index = s.tabs.indexOf(target);
+      if (index < 0) return [];
+      const right = s.tabs.slice(index + 1);
+      const closeGroup = (tabs: Tab[]) => run(s.closeTabs(tabs).then(returnToDocument));
+      return [
+        ...(s.temporary === target ? [{ label: t("codeReview.tabs.keepOpen"), run: () => s.keep(target) }] : []),
+        {
+          label: t("codeReview.menu.reveal"),
+          run: () => {
+            manage(false);
+            resetSearch();
+            setSidebar(true);
+            choose(target.path);
+            setReveal((value) => value + 1);
+          },
+        },
+        ...pathActions(target.path),
+        { label: t("codeReview.menu.close"), separatorBefore: true, run: () => closeTab(target) },
+        {
+          label: t("codeReview.menu.closeOthers"),
+          disabled: s.tabs.length < 2,
+          run: () => closeGroup(s.tabs.filter((item) => item !== target)),
+        },
+        { label: t("codeReview.menu.closeRight"), disabled: !right.length, run: () => closeGroup(right) },
+        { label: t("codeReview.menu.closeAll"), run: () => closeGroup([...s.tabs]) },
+      ];
+    }
     const entry = m.entry;
     const path = entry?.path ?? tab?.path ?? "";
     const folder = entry?.folder ? path : parent(path);
@@ -380,7 +516,7 @@ export default function DocsWorkspace({
           });
         if (m.agent) return assistant;
       }
-      if (path === tab?.path) {
+      if (!entry && path === tab?.path) {
         items.push(
           {
             label: t("docs.saveAs"),
@@ -391,6 +527,11 @@ export default function DocsWorkspace({
             label: t("docs.copy"),
             leading: <ActionIcon name="copy" />,
             run: () => run(navigator.clipboard.writeText(tab.text)),
+          },
+          {
+            label: t("docs.contentWidth"),
+            leading: <ActionIcon name="sliders" />,
+            run: () => show({ kind: "width", path, tab }),
           },
         );
         if (!tab.preview)
@@ -406,21 +547,58 @@ export default function DocsWorkspace({
           );
       }
     }
-    items.push(
-      {
-        label: t("docs.new"),
-        leading: <ActionIcon name="documentAdd" />,
-        separatorBefore: !!items.length,
-        run: () => create(folder),
-      },
-      { label: t("docs.folder"), leading: <ActionIcon name="folderAdd" />, run: () => create(folder, true) },
-    );
-    if (path)
+    if (entry && !entry.folder && isText(path)) {
       items.push({
-        label: t("docs.move"),
-        leading: <ActionIcon name="edit" />,
-        run: () => show({ kind: "move", path }),
+        label: t("codeReview.menu.openSource"),
+        run: () => {
+          select([path]);
+          run(
+            s.open(path).then((opened) => {
+              if (!opened) return;
+              s.keep(opened);
+              if (opened.preview) s.togglePreview(opened);
+              returnToDocument();
+            }),
+          );
+        },
       });
+    }
+    const row = entry ? (m.row ?? 0) + (entry.folder && path ? 1 : 0) : 0;
+    if (entry) {
+      items.push(
+        {
+          label: t("codeReview.files.newFile"),
+          separatorBefore: !!items.length,
+          run: () => startEntry(folder, false, row),
+        },
+        { label: t("codeReview.files.newFolder"), run: () => startEntry(folder, true, row) },
+      );
+    }
+    items.push(...pathActions(path));
+    if (entry && path)
+      items.push({ label: t("codeReview.files.cutItem"), separatorBefore: true, run: () => setCut(path) });
+    if (entry && cut && cut !== path && !folder.startsWith(cut + "/") && folder !== parent(cut)) {
+      items.push({
+        label: t(entry.folder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
+        run: () =>
+          run(
+            s.manage(cut, folder ? folder + "/" + leaf(cut) : leaf(cut)).then(() => {
+              setCut(undefined);
+              select([]);
+            }),
+          ),
+      });
+    }
+    if (path)
+      items.push(
+        entry
+          ? {
+              label: t("codeReview.files.renameItem"),
+              separatorBefore: true,
+              run: () => startEntry(parent(path), entry.folder, m.row, path),
+            }
+          : { label: t("docs.move"), leading: <ActionIcon name="edit" />, run: () => show({ kind: "move", path }) },
+      );
     if (assistant.length) {
       assistant[0].separatorBefore = true;
       items.push(...assistant);
@@ -435,22 +613,22 @@ export default function DocsWorkspace({
       });
     return items;
   }
-  const repeatedFolders = duplicates(s.folders.map((item) => folderName(item.path)));
-  const repeatedFiles = duplicates(s.tabs.map((item) => leaf(item.path)));
+  const projects = s.projects.list(s.folders);
+  const labels = disambiguateTabLabels(s.tabs.map((item) => ({ key: item.path, displayPath: item.path })));
   const empty = (
     <section className="docs-empty">
       <ActionIcon name={root ? "folderOpen" : "documents"} />
       <h2 title={root?.path}>{root ? folderName(root.path) : t("docs.title")}</h2>
       <p>{t(root ? "docs.start" : reply ? "docs.replyFolder" : "docs.intro")}</p>
       <div className="ds-surface">
-        <Button variant="primary" onClick={() => (root ? create() : run(toggleFolder()))}>
+        <Button variant="primary" onClick={() => (root ? startEntry() : run(toggleFolder()))}>
           <ActionIcon name={root ? "documentAdd" : "folderOpen"} />
           {t(root ? "docs.new" : "docs.open")}
         </Button>
         {reply && !root ? (
           <Button onClick={consumeReply}>{t("docs.cancel")}</Button>
         ) : (
-          <Button onClick={() => (root ? focus(true) : create())}>
+          <Button onClick={() => (root ? focus(true) : startEntry())}>
             <ActionIcon name={root ? "search" : "documentAdd"} />
             {t(root ? "docs.quick" : "docs.new")}
             {root && <kbd>{modifier}P</kbd>}
@@ -482,7 +660,7 @@ export default function DocsWorkspace({
             id={sidebarId}
             className="docs-sidebar"
             onKeyDown={(e) => {
-              if (e.defaultPrevented || isKeyboardComposing(e.nativeEvent)) return;
+              if (managing || e.defaultPrevented || isKeyboardComposing(e.nativeEvent)) return;
               if (e.key !== "Escape") return navigateMatches(e);
               if (searching || e.target === input.current) {
                 e.preventDefault();
@@ -494,124 +672,188 @@ export default function DocsWorkspace({
               }
             }}
           >
-            <header className="docs-row">
-              <ActionIcon name="folderOpen" />
-              <select
-                aria-label={t("docs.open")}
-                value={root.key}
-                title={root.path}
-                onChange={(e) =>
-                  run(e.target.value === "close" ? s.closeRoot() : toggleFolder(e.target.value || undefined))
-                }
-              >
-                {s.folders.map((f) => (
-                  <option key={f.key} value={f.key}>
-                    {repeatedFolders.has(folderName(f.path)) ? f.path : folderName(f.path)}
-                  </option>
-                ))}
-                <option value="">{t("docs.open")}</option>
-                <option value="close">{t("docs.closeFolder")}</option>
-              </select>
-              <IconButton
-                label={t("docs.new")}
-                description={modifier + "N"}
-                icon="documentAdd"
-                onClick={() => create()}
-              />
-              <IconButton label={t("docs.folder")} icon="folderAdd" onClick={() => create("", true)} />
-              {!root.watching && (
-                <IconButton label={t("docs.refresh")} icon="refresh" onClick={() => run(s.poll(true))} />
-              )}
-            </header>
-            <div className="docs-row docs-search">
-              <ActionIcon name="search" />
-              <input
-                ref={input}
-                type="search"
-                placeholder={t(quick ? "docs.findFile" : "docs.search")}
-                spellCheck={false}
-                autoComplete="off"
-                aria-label={t(quick ? "docs.quick" : "docs.search")}
-                value={search}
-                onChange={(e) => query(e.target.value)}
-                onCompositionStart={() => compose(true)}
-                onCompositionEnd={() => compose(false)}
-              />
-              {quick || search ? (
-                <IconButton
-                  label={t("docs.closeSearch")}
-                  icon="close"
-                  description="Esc"
-                  onClick={() => {
-                    resetSearch();
-                    input.current?.focus();
-                  }}
+            {managing && (
+              <div className="code-review ds-surface docs-projects">
+                <CodeProjectsPanel
+                  projects={projects}
+                  groups={s.projects.groups}
+                  currentId={root.key}
+                  failedId={undefined}
+                  busy={s.busy}
+                  loading={false}
+                  loadFailed={false}
+                  onRetry={() => run(s.init())}
+                  onAction={(action) => run(projectAction(action))}
+                  onActionAsync={projectAction}
+                  filter={filter}
+                  onFilterChange={setFilter}
+                  scrollTopRef={projectScroll}
+                  onBack={() => manage(false)}
+                  backLabel={folderName(root.path)}
+                  animateIn
                 />
-              ) : (
-                <kbd aria-hidden="true">{findKeys}</kbd>
-              )}
-            </div>
-            {searching && (
-              <Segmented
-                className="docs-scope"
-                label={t("docs.scopeSearch")}
-                value={quick ? "name" : "text"}
-                options={[
-                  { value: "text", label: t("docs.body"), title: findKeys },
-                  { value: "name", label: t("docs.filename"), title: modifier + "P" },
-                ]}
-                onChange={(v) => focus(v === "name")}
-              />
+              </div>
             )}
-            <div className="docs-tree-container" hidden={searching} title={t("docs.select")}>
-              <Tree
-                key={root.id}
-                root={root}
-                revision={s.refresh}
-                hidden={searching || !visible}
-                active={tab?.path}
-                selected={selected}
-                choose={choose}
-                menu={(e, entry) => {
-                  e.preventDefault();
-                  popup({ origin: e.currentTarget, entry, x: e.clientX, y: e.clientY });
+            <div className="docs-files" hidden={managing}>
+              <div className="code-review ds-surface docs-project-header">
+                <header className="code-review-header">
+                  <CodeProjectSwitcher
+                    projects={projects}
+                    groups={s.projects.groups}
+                    name={folderName(root.path)}
+                    busy={s.busy}
+                    currentId={root.key}
+                    showBack
+                    onManage={() => manage(true)}
+                    onAction={(action) => run(projectAction(action))}
+                    closeAction={{
+                      label: t("docs.closeFolder"),
+                      leading: <ActionIcon name="close" />,
+                      separatorBefore: true,
+                      run: () => run(s.closeRoot()),
+                    }}
+                  />
+                  <div className="code-review-header-actions" role="group" aria-label={t("docs.files")}>
+                    <IconButton
+                      icon="refresh"
+                      className="code-review-tool"
+                      disabled={s.busy}
+                      label={t("codeReview.refreshFiles")}
+                      onClick={() => run(s.poll(true))}
+                    />
+                    <IconButton
+                      icon="documentAdd"
+                      className="code-review-tool"
+                      disabled={s.busy}
+                      label={t("codeReview.files.newFile")}
+                      description={modifier + "N"}
+                      onClick={() => startEntry()}
+                    />
+                    <IconButton
+                      icon="folderAdd"
+                      className="code-review-tool"
+                      disabled={s.busy}
+                      label={t("codeReview.files.newFolder")}
+                      onClick={() => startEntry("", true)}
+                    />
+                  </div>
+                </header>
+              </div>
+              <div className="docs-row docs-search">
+                <ActionIcon name="search" />
+                <input
+                  ref={input}
+                  type="search"
+                  placeholder={t(quick ? "docs.findFile" : "docs.search")}
+                  spellCheck={false}
+                  autoComplete="off"
+                  aria-label={t(quick ? "docs.quick" : "docs.search")}
+                  value={search}
+                  onChange={(e) => query(e.target.value)}
+                  onCompositionStart={() => compose(true)}
+                  onCompositionEnd={() => compose(false)}
+                />
+                {quick || search ? (
+                  <IconButton
+                    label={t("docs.closeSearch")}
+                    icon="close"
+                    description="Esc"
+                    onClick={() => {
+                      resetSearch();
+                      input.current?.focus();
+                    }}
+                  />
+                ) : (
+                  <kbd aria-hidden="true">{findKeys}</kbd>
+                )}
+              </div>
+              {searching && (
+                <Segmented
+                  className="docs-scope"
+                  label={t("docs.scopeSearch")}
+                  value={quick ? "name" : "text"}
+                  options={[
+                    { value: "text", label: t("docs.body"), title: findKeys },
+                    { value: "name", label: t("docs.filename"), title: modifier + "P" },
+                  ]}
+                  onChange={(v) => focus(v === "name")}
+                />
+              )}
+              <div
+                className="docs-tree-container code-review-file-list"
+                hidden={searching}
+                onContextMenu={(e) => {
+                  if (!e.defaultPrevented) {
+                    e.preventDefault();
+                    popup({ origin: e.currentTarget, entry: { path: "", folder: true }, x: e.clientX, y: e.clientY });
+                  }
                 }}
-              />
-            </div>
-            {searching && !composing && (
-              <div className="docs-scroll docs-matches">
-                <Matches
-                  key={JSON.stringify([root.id, s.searchRevision, search, quick])}
+                title={t("docs.select")}
+              >
+                <Tree
+                  key={root.id}
                   root={root}
-                  byName={quick}
-                  term={search}
-                  opened={s.tabs}
-                  open={(path, line) => {
-                    choose(path, false, line, true);
-                    if (quick) resetSearch();
+                  revision={s.refresh}
+                  hidden={managing || searching || !visible}
+                  edit={inline}
+                  reveal={reveal}
+                  keep={(path) => {
+                    const item = s.tabs.find((t) => t.path === path);
+                    if (item) s.keep(item);
+                    else choose(path);
+                  }}
+                  active={tab?.path}
+                  selected={selected}
+                  choose={(path, multi) => choose(path, multi, undefined, false, true)}
+                  menu={(e, entry, row) => {
+                    e.preventDefault();
+                    popup({ origin: e.currentTarget, entry, row, x: e.clientX, y: e.clientY });
                   }}
                 />
               </div>
-            )}
-            {selected.length > 1 && (
-              <div className="docs-row docs-selection ds-surface">
-                <Button onClick={() => run(prepare("compose", selected))}>
-                  <ActionIcon name="agent" />
-                  {t("docs.compose")} · {selected.length}
-                </Button>
-                <IconButton icon="close" label={t("docs.clearSelection")} onClick={() => select([])} />
-              </div>
-            )}
-            {root.git && (
-              <button
-                className="docs-git docs-row"
-                title={root.git.root}
-                onClick={() => show({ kind: "review", path: root.git!.root })}
-              >
-                <ActionIcon name="git" />
-                {root.git.branch ?? "Git"} · {t("docs.review")}
-              </button>
-            )}
+              {searching && !composing && (
+                <div className="docs-scroll docs-matches">
+                  <Matches
+                    key={JSON.stringify([root.id, s.searchRevision, search, quick])}
+                    root={root}
+                    byName={quick}
+                    term={search}
+                    opened={s.tabs}
+                    open={(path, line) => {
+                      choose(path, false, line, true);
+                      if (quick) resetSearch();
+                    }}
+                  />
+                </div>
+              )}
+              {cut && (
+                <div className="docs-row docs-selection ds-surface">
+                  <span role="status" title={cut}>
+                    {t("codeReview.files.cutNotice", { name: leaf(cut) })}
+                  </span>
+                  <IconButton icon="close" label={t("docs.cancel")} onClick={() => setCut(undefined)} />
+                </div>
+              )}
+              {selected.length > 1 && (
+                <div className="docs-row docs-selection ds-surface">
+                  <Button onClick={() => run(prepare("compose", selected))}>
+                    <ActionIcon name="agent" />
+                    {t("docs.compose")} · {selected.length}
+                  </Button>
+                  <IconButton icon="close" label={t("docs.clearSelection")} onClick={() => select([])} />
+                </div>
+              )}
+              {root.git && (
+                <button
+                  className="docs-git docs-row"
+                  title={root.git.root}
+                  onClick={() => show({ kind: "review", path: root.git!.root })}
+                >
+                  <ActionIcon name="git" />
+                  {root.git.branch ?? "Git"} · {t("docs.review")}
+                </button>
+              )}
+            </div>
           </aside>
           <SidebarRail
             side="left"
@@ -630,7 +872,11 @@ export default function DocsWorkspace({
       {root && sidebar && (
         <button className="docs-scrim" aria-label={t("docs.close")} onClick={() => setSidebar(false)} />
       )}
-      <main ref={main} className="docs-main">
+      <main
+        ref={main}
+        className="docs-main"
+        style={tab?.contentWidth ? ({ "--file-content-width": tab.contentWidth + "px" } as CSSProperties) : undefined}
+      >
         {s.error && (
           <div role="alert" className="docs-row docs-alert ds-surface">
             {errorText(t, s.error)}
@@ -647,39 +893,48 @@ export default function DocsWorkspace({
         {root && tab ? (
           <>
             <header className="docs-row docs-tabs">
-              <div className="docs-tablist" ref={tabStrip}>
+              <div className="docs-tablist code-review-tabs-scroll ds-surface" ref={tabStrip} onWheel={scrollFileTabs}>
                 {s.tabs.map((item) => (
                   <div
                     key={item.path}
                     data-active={tab === item}
-                    className="docs-row docs-tab"
+                    className="docs-tab code-review-tab"
+                    data-preview={s.temporary === item || undefined}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       popup({
-                        origin: e.currentTarget,
-                        entry: { path: item.path, folder: false },
+                        origin: e.currentTarget.querySelector("button")!,
+                        tab: item,
                         x: e.clientX,
                         y: e.clientY,
                       });
                     }}
+                    onKeyDown={(e) => {
+                      if (isKeyboardComposing(e.nativeEvent) || !isCodeContextMenuKey(e)) return;
+                      e.preventDefault();
+                      popup({ origin: e.currentTarget.querySelector("button")!, tab: item });
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        closeTab(item);
+                      }
+                    }}
                   >
-                    <button title={item.path} aria-pressed={tab === item} onClick={() => choose(item.path)}>
-                      <CodeFileIcon path={item.path} />
-                      {item.dirty && (
-                        <span className="docs-dirty" aria-label={t("docs.unsaved")}>
-                          ●
-                        </span>
-                      )}
-                      <span>
-                        {leaf(item.path)}
-                        {repeatedFiles.has(leaf(item.path)) && (
-                          <small> · {parent(item.path) || folderName(root.path)}</small>
-                        )}
-                      </span>
-                    </button>
+                    <FileTabButton
+                      path={item.path}
+                      title={s.temporary === item ? item.path + " · " + t("codeReview.tabs.previewHint") : item.path}
+                      active={tab === item}
+                      label={labels.get(item.path)!}
+                      tone={item.error ? "danger" : item.dirty ? "accent" : undefined}
+                      status={item.error ? errorText(t, item.error) : item.dirty ? t("docs.unsaved") : undefined}
+                      onClick={() => choose(item.path)}
+                      onDoubleClick={() => s.keep(item)}
+                    />
                     <IconButton
                       icon="close"
-                      label={t("docs.close") + " " + item.path}
+                      className="code-review-tab-close"
+                      label={t("codeReview.close", { path: item.path })}
                       description={tab === item ? modifier + "W" : undefined}
                       onClick={() => closeTab(item)}
                     />
@@ -712,7 +967,7 @@ export default function DocsWorkspace({
               <IconButton
                 icon="more"
                 aria-haspopup="menu"
-                aria-expanded={!!menu && !menu.agent && !menu.entry}
+                aria-expanded={!!menu && !menu.agent && !menu.entry && !menu.tab}
                 label={t("docs.actions")}
                 onClick={(e) => popup({ origin: e.currentTarget })}
               />
@@ -793,10 +1048,6 @@ export default function DocsWorkspace({
         <FileDialog
           task={task}
           session={s}
-          onCreated={() => {
-            resetSearch();
-            returnToDocument();
-          }}
           close={() => {
             show(undefined);
             select([]);

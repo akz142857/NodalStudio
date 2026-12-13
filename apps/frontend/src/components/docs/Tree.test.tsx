@@ -25,18 +25,18 @@ it("bounds the mounted tree and navigates to the final document by keyboard", as
       <Tree root={root} revision={1} selected={[]} choose={choose} menu={vi.fn()} />
     </QueryClientProvider>,
   );
-  await screen.findByText("0.md");
+  await screen.findByRole("treeitem", { name: "0.md" });
   const tree = screen.getByRole("tree");
   expect(screen.getAllByRole("treeitem")).toHaveLength(128);
   fireEvent.keyDown(tree, { key: "End", isComposing: true });
   expect(docs.list).toHaveBeenCalledTimes(1);
   fireEvent.keyDown(tree, { key: "End" });
-  await screen.findByText("99999.md");
-  expect(screen.queryByText("0.md")).toBeNull();
+  await screen.findByRole("treeitem", { name: "99999.md" });
+  expect(screen.queryByRole("treeitem", { name: "0.md" })).toBeNull();
   fireEvent.keyDown(tree, { key: "Enter" });
   expect(choose).toHaveBeenCalledWith("99999.md", false);
   fireEvent.keyDown(tree, { key: "Home" });
-  await screen.findByText("0.md");
+  await screen.findByRole("treeitem", { name: "0.md" });
 });
 
 it("reveals a quick-open result and resumes keyboard navigation from that row", async () => {
@@ -59,13 +59,13 @@ it("reveals a quick-open result and resumes keyboard navigation from that row", 
     </QueryClientProvider>
   );
   const { rerender } = render(show());
-  await screen.findByText("0.md");
+  await screen.findByRole("treeitem", { name: "0.md" });
   const tree = screen.getByRole("tree");
   fireEvent.keyDown(tree, { key: "ArrowDown" });
   rerender(show("notes/99999.md"));
   await waitFor(() => expect(tree.scrollTop).toBeGreaterThan(2700000));
   fireEvent.scroll(tree);
-  await screen.findByText("99999.md");
+  await screen.findByRole("treeitem", { name: "99999.md" });
   fireEvent.keyDown(tree, { key: "Enter" });
   expect(choose).toHaveBeenCalledWith("notes/99999.md", false);
 });
@@ -119,6 +119,21 @@ it("uses the shared image zoom viewer with the current Docs grant", async () => 
   expect(await screen.findByRole("img", { name: "a.png" })).toHaveClass("code-review-media-image");
   expect(container.querySelector(".code-review-media-zoom")).toBeTruthy();
   expect(docs.media).toHaveBeenCalledWith(root, "a.png");
+});
+
+it("plays local video inline using the Files player without autoplay", async () => {
+  vi.spyOn(docs, "media").mockResolvedValue({ kind: "video", mime: "video/mp4", size: 3, dataBase64: "YWJj" });
+  const { container } = render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Media path="demo.mp4" root={root} fail={vi.fn()} />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(container.querySelector("video")).toHaveAttribute("playsinline"));
+  const player = container.querySelector("video")!;
+  expect(player).toHaveClass("code-review-media-video");
+  expect(player.controls).toBe(true);
+  expect(player.autoplay).toBe(false);
+  expect(docs.media).toHaveBeenCalledWith(root, "demo.mp4");
 });
 
 it("shows verified early hits without claiming completion and ignores progress after the final result", async () => {
@@ -203,10 +218,10 @@ it("returns to the reading position of a long preview after switching tabs", () 
     </QueryClientProvider>
   );
   const { rerender } = render(preview("a.md", position));
-  expect(screen.getByRole("article").scrollTop).toBe(160);
-  screen.getByRole("article").scrollTop = 480;
+  expect(screen.getByRole("article").parentElement!.scrollTop).toBe(160);
+  screen.getByRole("article").parentElement!.scrollTop = 480;
   rerender(preview("b.md", { previewScroll: 0 }));
-  expect(screen.getByRole("article").scrollTop).toBe(0);
+  expect(screen.getByRole("article").parentElement!.scrollTop).toBe(0);
   rerender(preview("a.md", position));
-  expect(screen.getByRole("article").scrollTop).toBe(480);
+  expect(screen.getByRole("article").parentElement!.scrollTop).toBe(480);
 });

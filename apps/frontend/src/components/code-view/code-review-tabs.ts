@@ -604,3 +604,10 @@ export function moveTabInState(
 
   return unchanged ? state : candidate;
 }
+
+export function scrollFileTabs(event: React.WheelEvent<HTMLDivElement>) {
+  const node = event.currentTarget;
+  if (node.scrollWidth > node.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+    node.scrollLeft += event.deltaY;
+  }
+}

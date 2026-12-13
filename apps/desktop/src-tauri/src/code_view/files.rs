@@ -519,7 +519,7 @@ fn read_media(root: &Dir, path: &str, document: bool) -> Result<ReviewMedia, Str
     let parent_rel = relative.parent().ok_or(UNAVAILABLE)?;
     let filename = Path::new(relative.file_name().ok_or(UNAVAILABLE)?);
     let directory = open_nested_directory(root, parent_rel).map_err(|_| UNAVAILABLE)?;
-    if document && (!matches!(kind, "image" | "pdf") || mime == "image/svg+xml") {
+    if document && (!matches!(kind, "image" | "pdf" | "video") || mime == "image/svg+xml") {
         return Err(UNAVAILABLE.into());
     }
     let (file, meta) =

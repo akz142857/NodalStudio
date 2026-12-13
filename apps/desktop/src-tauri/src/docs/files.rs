@@ -117,7 +117,13 @@ pub(super) fn read(dir: &Dir, path: &str) -> Result<Document, String> {
 
 pub(super) fn media(dir: &Dir, path: &str) -> Result<Value, String> {
     valid(path)?;
-    let media = read_document_media(dir, path).map_err(|_| "media")?;
+    let media = read_document_media(dir, path).map_err(|error| {
+        if error == "codeReviewMediaTooLarge" {
+            error
+        } else {
+            "media".into()
+        }
+    })?;
     Ok(
         json!({"kind":media.kind,"mime":media.mime,"size":media.size,"dataBase64":STANDARD.encode(media.bytes)}),
     )
@@ -367,6 +373,18 @@ mod tests {
         Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap()
     }
     #[test]
+    fn document_video_uses_the_shared_media_limit_and_excludes_active_formats() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        std::fs::write(temp.path().join("demo.mp4"), b"sample").unwrap();
+        assert_eq!(media(&dir, "demo.mp4").unwrap()["kind"], "video");
+        let large = std::fs::File::create(temp.path().join("large.mov")).unwrap();
+        large.set_len(50 * 1024 * 1024 + 1).unwrap();
+        assert!(media(&dir, "large.mov").is_err());
+        std::fs::write(temp.path().join("active.svg"), b"<svg/>").unwrap();
+        assert!(media(&dir, "active.svg").is_err());
+    }
+    #[test]
     fn refuses_text_and_media_hard_linked_from_another_folder() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("docs");
@@ -374,12 +392,13 @@ mod tests {
         let dir = open(&root);
         let source = temp.path().join("private");
         std::fs::write(&source, "unselected").unwrap();
-        for name in ["linked.md", "linked.png"] {
+        for name in ["linked.md", "linked.png", "linked.mp4"] {
             std::fs::hard_link(&source, root.join(name)).unwrap();
         }
         assert!(read(&dir, "linked.md").is_err());
         assert!(search_text(&dir, "linked.md").is_err());
         assert!(media(&dir, "linked.png").is_err());
+        assert!(media(&dir, "linked.mp4").is_err());
         assert!(change(&dir, &root, "linked.md", Some("other.md")).is_err());
     }
     #[test]

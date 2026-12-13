@@ -4,14 +4,13 @@ import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { docs, type Root } from "../../platform/docs";
 import { errorText } from "./error";
-import { ActionIcon } from "../ActionIcon";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { Editor } from "./Editor";
 import { isMedia, isText, leaf, type Session, type Tab } from "./session";
 import { citations } from "./links";
 import type { Source } from "./sources";
 
-export type Operation = "new" | "folder" | "move" | "trash" | "saveAs" | "discard" | "compare" | "review";
+export type Operation = "width" | "move" | "trash" | "saveAs" | "discard" | "compare" | "review";
 export interface Task {
   kind: Operation;
   path: string;
@@ -62,9 +61,7 @@ export function FileDialog({
   session,
   close,
   review,
-  onCreated,
 }: {
-  onCreated?: () => void;
   task: Task;
   session: Session;
   close: () => void;
@@ -73,21 +70,19 @@ export function FileDialog({
   const { t } = useI18n();
   const root = session.root!;
   const { kind, path, tab } = task;
+  const [width, setWidth] = useState(String(tab?.contentWidth ?? ""));
   const [compared] = useState(tab?.conflict);
-  const creating = kind === "new" || kind === "folder";
-  const prefix = creating && path.endsWith("/") ? path : "";
-  const [name, rename] = useState(prefix ? "" : path);
+  const [name, rename] = useState(path);
   const [destination, choose] = useState(root.key);
   const [text, edit] = useState(task.text ?? tab?.text ?? "");
   const [error, fail] = useState("");
   const [running, busy] = useState(false);
   const target = session.folders.find((folder) => folder.key === destination) ?? root;
-  const hasName = ["new", "folder", "move", "saveAs"].includes(kind);
+  const hasName = kind === "move" || kind === "saveAs";
   const title = t(
     (
       {
-        new: "docs.new",
-        folder: "docs.folder",
+        width: "docs.contentWidth",
         move: "docs.move",
         trash: "docs.trash",
         saveAs: "docs.saveAs",
@@ -97,9 +92,11 @@ export function FileDialog({
       } as const
     )[kind],
   );
-  const relative = prefix + (creating ? name.trim() : name);
-  const filename = (kind === "new" || kind === "saveAs") && !isText(relative) ? relative + ".md" : relative;
-  const invalid = hasName && (!leaf(relative).trim() || (kind === "move" && relative === path));
+  const filename = kind === "saveAs" && !isText(name) ? name + ".md" : name;
+  const invalid =
+    kind === "width"
+      ? !!width && (!Number.isSafeInteger(Number(width)) || Number(width) <= 0)
+      : hasName && (!leaf(name).trim() || (kind === "move" && name === path));
   const content = !task.sources
     ? text
     : target.key === root.key
@@ -112,9 +109,16 @@ export function FileDialog({
           const ref = task.sources?.[Number(index) - 1];
           return ref ? leaf(ref.path) : original;
         });
-  const refs = content.match(/!?\[[^\]\n]*\]\([^)\n]*\)|\[\[.*?\]\]|(?:file:\/\/|\/Users\/|\/home\/|[A-Z]:\\)\S+/g);
+  const refs =
+    kind === "saveAs" &&
+    content.match(/!?\[[^\]\n]*\]\([^)\n]*\)|\[\[.*?\]\]|(?:file:\/\/|\/Users\/|\/home\/|[A-Z]:\\)\S+/g);
   async function submit() {
     if (running || invalid) return;
+    if (kind === "width") {
+      session.setContentWidth(tab!, width ? Number(width) : undefined);
+      close();
+      return;
+    }
     busy(true);
     fail("");
     try {
@@ -137,9 +141,6 @@ export function FileDialog({
           await session.resolve(tab, true);
           if (tab.dirty) throw new Error(tab.error ?? "write");
           break;
-        case "folder":
-          await docs.mkdir(root, filename);
-          break;
         default:
           for (const source of task.sources ?? []) {
             const current = session.tabs.find((t) => t.path === source.path);
@@ -155,7 +156,6 @@ export function FileDialog({
       }
       session.reload();
       close();
-      if (kind === "new") onCreated?.();
     } catch (err) {
       if (String(err) === "cancel") close();
       else fail(errorText(t, err));
@@ -172,10 +172,7 @@ export function FileDialog({
         <section
           className={"ds-surface docs-dialog" + (kind === "saveAs" || kind === "compare" ? " docs-organize" : "")}
         >
-          <h3 className="docs-row">
-            {creating && <ActionIcon name={kind === "folder" ? "folderAdd" : "documentAdd"} />}
-            {title}
-          </h3>
+          <h3 className="docs-row">{title}</h3>
           {kind === "saveAs" && (
             <label>
               {t("docs.target")}
@@ -195,18 +192,33 @@ export function FileDialog({
               </select>
             </label>
           )}
-          {hasName ? (
+          {kind === "width" ? (
             <label>
-              {t(kind === "new" ? "docs.documentName" : kind === "folder" ? "docs.folderName" : "docs.name")}
+              {t("docs.widthHint")}
+              <input
+                data-modal-focus
+                type="number"
+                min="1"
+                placeholder={t("docs.autoWidth")}
+                value={width}
+                onChange={(e) => setWidth(e.target.value)}
+                onFocus={(e) => e.currentTarget.select()}
+                onKeyDown={(e) => {
+                  if (!isKeyboardComposing(e.nativeEvent) && e.key === "Enter") void submit();
+                }}
+              />
+            </label>
+          ) : hasName ? (
+            <label>
+              {t("docs.name")}
               <input
                 data-modal-focus
                 disabled={running}
                 spellCheck={false}
                 autoComplete="off"
-                placeholder={kind === "new" ? t("docs.untitled") : undefined}
                 value={name}
                 onFocus={(e) => {
-                  if (kind === "folder" || !name) return;
+                  if (!name) return;
                   const start = name.lastIndexOf("/") + 1;
                   const dot = name.lastIndexOf(".");
                   e.target.setSelectionRange(start, dot > start && (isText(name) || isMedia(name)) ? dot : name.length);
@@ -225,14 +237,6 @@ export function FileDialog({
             </label>
           ) : (
             <strong>{path}</strong>
-          )}
-          {creating && (
-            <p className="docs-location">
-              <ActionIcon name="folder" />
-              <span>
-                {t("docs.location")} · {root.path.replace(/[\\/]$/, "")}/{invalid ? prefix : filename}
-              </span>
-            </p>
           )}
           {kind === "review" && <p>{t("docs.grant")}</p>}
           {kind === "trash" && <p>{t("docs.trashWarning")}</p>}
@@ -281,8 +285,8 @@ export function FileDialog({
                 void submit();
               }}
             >
-              {creating
-                ? t("docs.create")
+              {kind === "width"
+                ? t("settings.save")
                 : kind === "compare"
                   ? t("docs.overwrite")
                   : kind === "saveAs"

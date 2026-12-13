@@ -3,7 +3,7 @@ import { usesAppleKeyboard } from "../command-shortcuts";
 import DocsWorkspace from "./DocsWorkspace";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { docs, type Root } from "../../platform/docs";
 import * as models from "../../platform/agent-models";
 import * as storage from "../code-view/agents/agent-storage";
@@ -157,31 +157,26 @@ describe("Docs review", () => {
 });
 
 it("creates a Markdown document in the chosen subfolder without submitting an IME composition", async () => {
-  const session = base();
   const copy = vi.spyOn(docs, "copy").mockResolvedValue();
-  const onCreated = vi.fn();
-  render(
-    <FileDialog
-      task={{ kind: "new", path: "合同/" }}
-      session={session}
-      close={vi.fn()}
-      review={vi.fn()}
-      onCreated={onCreated}
-    />,
-  );
-  const input = screen.getByRole("textbox", { name: "Document name" });
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });
+  Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => new DOMRect() });
+  onTestFinished(() => {
+    Reflect.deleteProperty(Range.prototype, "getClientRects");
+    Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+  });
+  await openWorkspace([], true);
+  fireEvent.contextMenu(screen.getByRole("treeitem", { name: "合同" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "New File…" }));
+  const input = screen.getByRole("textbox", { name: "New File…" });
   expect(input).toHaveFocus();
   expect(input).toHaveValue("");
-  expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
-  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.change(input, { target: { value: " 需求 " } });
-  expect(screen.getByText(/合同\/需求\.md/)).toBeInTheDocument();
   fireEvent.keyDown(input, { key: "Enter", isComposing: true });
   expect(copy).not.toHaveBeenCalled();
   fireEvent.keyDown(input, { key: "Enter" });
-  await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
-  expect(copy).toHaveBeenCalledWith(root, root, "合同/需求.md", "");
-  expect(session.active?.path).toBe("合同/需求.md");
+  await waitFor(() => expect(copy).toHaveBeenCalledWith(root, root, "合同/需求.md", ""));
+  expect(await screen.findByRole("button", { name: "需求.md" })).toHaveAttribute("aria-current", "true");
 });
 
 it("preserves the folder and extension when renaming and clears stale errors", async () => {
@@ -200,13 +195,20 @@ it("preserves the folder and extension when renaming and clears stale errors", a
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("moves focus within the shortcut event, respects composition and returns to the tree on Escape", async () => {
+async function openWorkspace(tabs: string[] = [], withFolder = false) {
+  localStorage.setItem(
+    "nodalstudio:docs:" + root.key,
+    JSON.stringify({ tabs: tabs.map((path) => ({ path, preview: true })) }),
+  );
+  vi.spyOn(docs, "read").mockResolvedValue({ text: "# test", version: "1" });
   localStorage.setItem("nodalstudio:docs-last", root.key);
   vi.spyOn(docs, "folders").mockResolvedValue([root]);
   vi.spyOn(docs, "open").mockResolvedValue(root);
   vi.spyOn(docs, "drafts").mockResolvedValue([]);
   vi.spyOn(docs, "revision").mockResolvedValue(1);
-  vi.spyOn(docs, "list").mockResolvedValue({ total: 1, entries: [{ path: "目录.md", folder: false }] });
+  const entries = [{ path: "目录.md", folder: false }];
+  if (withFolder) entries.unshift({ path: "合同", folder: true });
+  vi.spyOn(docs, "list").mockResolvedValue({ total: entries.length, entries });
   vi.spyOn(docs, "search").mockResolvedValue({ hits: [], partial: false });
   function Workspace() {
     const [sidebar, setSidebar] = useState(true);
@@ -228,7 +230,10 @@ it("moves focus within the shortcut event, respects composition and returns to t
       <Workspace />
     </QueryClientProvider>,
   );
-  await screen.findByText("目录.md");
+  await screen.findByRole("treeitem", { name: "目录.md" });
+}
+it("moves focus within the shortcut event, respects composition and returns to the tree on Escape", async () => {
+  await openWorkspace();
   const tree = screen.getByRole("tree");
   tree.focus();
   const keys = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
@@ -250,4 +255,84 @@ it("moves focus within the shortcut event, respects composition and returns to t
   expect(input).toHaveFocus();
   expect(input).toHaveValue("");
   expect(tree).toBeVisible();
+});
+
+it("opens and renames inline with the Files controls, and keeps native writes inside the selected folder", async () => {
+  const mkdir = vi.spyOn(docs, "mkdir").mockResolvedValue();
+  const move = vi.spyOn(docs, "move").mockResolvedValue();
+  await openWorkspace();
+  fireEvent.click(screen.getByRole("button", { name: "New Folder…" }));
+  const field = screen.getByRole("textbox", { name: "New Folder…" });
+  expect(field).toHaveFocus();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.change(field, { target: { value: "笔记" } });
+  fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+  expect(mkdir).not.toHaveBeenCalled();
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(mkdir).toHaveBeenCalledWith(root, "笔记"));
+  await waitFor(() => expect(field).not.toBeInTheDocument());
+  fireEvent.contextMenu(screen.getByRole("treeitem", { name: "目录.md" }));
+  expect(screen.queryByRole("menuitem", { name: "Close All Tabs" })).toBeNull();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  const rename = screen.getByRole("textbox", { name: "Rename" });
+  expect(rename).toHaveValue("目录.md");
+  fireEvent.change(rename, { target: { value: "更新.md" } });
+  fireEvent.keyDown(rename, { key: "Enter" });
+  await waitFor(() => expect(move).toHaveBeenCalledWith(root, "目录.md", "更新.md"));
+});
+
+it("uses the clicked tab as the close boundary and disables impossible actions", async () => {
+  await openWorkspace(["one.md", "two.md", "three.md"]);
+  const tab = (name: string) => screen.getByRole("button", { name });
+  const item = (name: string) => screen.getByRole("menuitem", { name });
+  fireEvent.contextMenu(tab("two.md"));
+  expect(screen.queryByRole("menuitem", { name: "Move to Trash" })).toBeNull();
+  fireEvent.click(item("Close Tabs to the Right"));
+  await waitFor(() => expect(screen.queryByTitle("three.md")).toBeNull());
+  expect(tab("two.md")).toHaveAttribute("aria-current", "true");
+  fireEvent.keyDown(tab("two.md"), { key: "F10", shiftKey: true });
+  expect(item("Close Tabs to the Right")).toBeDisabled();
+  fireEvent.click(item("Close Other Tabs"));
+  expect(screen.queryByTitle("one.md")).toBeNull();
+  fireEvent.contextMenu(tab("two.md"));
+  expect(item("Close Other Tabs")).toBeDisabled();
+  fireEvent.click(item("Close All Tabs"));
+  expect(document.querySelector(".docs-tab")).toBeNull();
+  expect(screen.getByRole("tree")).toBeInTheDocument();
+});
+
+it("reuses the Files project menu and restores the active document on return", async () => {
+  await openWorkspace(["one.md"]);
+  const other = { ...root, key: "b", id: "second", path: "/work/private" };
+  vi.mocked(docs.open).mockResolvedValueOnce(other).mockResolvedValueOnce(root);
+  const switcher = () => screen.getByRole("button", { name: "Switch project · private" });
+  fireEvent.click(switcher());
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add Project…" }));
+  await waitFor(() => expect(document.querySelector(".docs-tab")).toBeNull());
+  fireEvent.click(switcher());
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "private" }));
+  await screen.findByRole("button", { name: "one.md" });
+  fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
+  expect(screen.getByRole("searchbox", { name: /filter|search/i })).toBeInTheDocument();
+});
+
+it("uses the shared full-width Markdown frame and supports resetting the document width", async () => {
+  await openWorkspace(["one.md"]);
+  const menu = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Document actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Document width" }));
+  };
+  const main = screen.getByRole("main");
+  expect(
+    main.querySelector(".code-review-markdown-frame .code-review-markdown-article .code-review-markdown-content"),
+  ).toBeTruthy();
+  expect(main.style.getPropertyValue("--file-content-width")).toBe("");
+  menu();
+  fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "720" } });
+  fireEvent.keyDown(screen.getByRole("spinbutton"), { key: "Enter" });
+  expect(main.style.getPropertyValue("--file-content-width")).toBe("720px");
+  menu();
+  fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "" } });
+  fireEvent.keyDown(screen.getByRole("spinbutton"), { key: "Enter" });
+  expect(main.style.getPropertyValue("--file-content-width")).toBe("");
 });

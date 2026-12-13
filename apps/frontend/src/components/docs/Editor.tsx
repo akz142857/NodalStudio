@@ -11,11 +11,11 @@ import { useI18n } from "../../i18n";
 import { docs, type Root } from "../../platform/docs";
 import type { CodeReviewMedia } from "../../platform/code-review";
 import { useMediaObjectUrl } from "../code-view/use-media-object-url";
-import { MarkdownContent } from "../code-view/CodeMarkdownPreview";
+import { MarkdownFrame } from "../code-view/CodeMarkdownPreview";
 import { CodeMediaPreview } from "../code-view/CodeMediaPreview";
 import "../code-view/code-review.css";
 import { localPath, wikiLinks } from "./links";
-import { leaf } from "./session";
+import { documentMediaKind, leaf } from "./session";
 
 const externalChange = Annotation.define<boolean>();
 const documentStyle = HighlightStyle.define([
@@ -68,6 +68,7 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
           syntaxHighlighting(documentStyle),
           EditorView.contentAttributes.of({ "aria-label": label, role: "textbox", "aria-multiline": "true" }),
           EditorView.updateListener.of((update) => {
+            if (start.position && update.selectionSet) start.position.cursor = update.state.selection.main.head;
             if (update.docChanged && !update.transactions.some((tr) => tr.annotation(externalChange)))
               change(update.state.doc.toString());
           }),
@@ -80,12 +81,18 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
     editor.current = view;
     ready(view);
     view.scrollDOM.scrollTop = start.position?.scroll ?? 0;
-    if (!host.current?.closest("[hidden]") && !document.activeElement?.closest(".docs-search")) view.focus();
+    const remember = () => {
+      if (start.position) start.position.scroll = view.scrollDOM.scrollTop;
+    };
+    view.scrollDOM.addEventListener("scroll", remember);
+    if (!host.current?.closest("[hidden]") && !document.activeElement?.closest(".docs-search, .docs-tree"))
+      view.focus();
     return () => {
       if (start.position) {
         start.position.scroll = view.scrollDOM.scrollTop;
         start.position.cursor = view.state.selection.main.head;
       }
+      view.scrollDOM.removeEventListener("scroll", remember);
       ready(undefined);
       view.destroy();
       editor.current = null;
@@ -119,14 +126,15 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
 
 export function Media({ root, path, fail }: { root: Root; path: string; fail: (err: unknown) => void }) {
   const { t } = useI18n();
-  const pdf = /\.pdf$/i.test(path);
+  const kind = documentMediaKind(path);
+  if (!kind) return null;
   return (
     <CodeMediaPreview
       source={{ projectId: root.id, path, readMedia: () => docs.media(root, path), ephemeral: true }}
-      kind={pdf ? "pdf" : "image"}
+      kind={kind}
       filename={leaf(path)}
       heading={
-        pdf && (
+        kind === "pdf" && (
           <button className="docs-link" type="button" onClick={() => void docs.pdf(root, path).catch(fail)}>
             {t("docs.reader")}
           </button>
@@ -188,40 +196,46 @@ export function Preview({
   navigate: (url: string) => void;
   external: (url: string) => void;
 }) {
-  const article = useRef<HTMLElement>(null);
+  const article = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const node = article.current;
     if (!node || !position) return;
     node.scrollTop = position.previewScroll ?? 0;
+    const remember = () => {
+      position.previewScroll = node.scrollTop;
+    };
+    node.addEventListener("scroll", remember);
     return () => {
+      node.removeEventListener("scroll", remember);
       position.previewScroll = node.scrollTop;
     };
   }, [position]);
   return (
-    <article ref={article} tabIndex={-1} aria-label={path} className="docs-preview code-review-markdown-article">
-      <MarkdownContent
-        text={wikiLinks(text)}
-        onCopy={(value) => {
-          void navigator.clipboard.writeText(value);
-        }}
-        documentLinks={{
-          onOpenExternalUrl: external,
-          renderDocumentRef: ({ href, label, image }) => {
-            if (!image)
-              return (
-                <button type="button" className="docs-link" title={href} onClick={() => navigate(href)}>
-                  {label}
-                </button>
-              );
-            const target = localPath(path, href);
-            return target && /\.(png|jpe?g|webp|gif|bmp|avif|ico)$/i.test(target) ? (
-              <InlineImage key={target} root={root} path={target} alt={label} />
-            ) : (
-              <span>{label || href}</span>
+    <MarkdownFrame
+      frameRef={article}
+      label={path}
+      className="docs-preview"
+      text={wikiLinks(text)}
+      onCopy={(value) => {
+        void navigator.clipboard.writeText(value);
+      }}
+      documentLinks={{
+        onOpenExternalUrl: external,
+        renderDocumentRef: ({ href, label, image }) => {
+          if (!image)
+            return (
+              <button type="button" className="docs-link" title={href} onClick={() => navigate(href)}>
+                {label}
+              </button>
             );
-          },
-        }}
-      />
-    </article>
+          const target = localPath(path, href);
+          return target && documentMediaKind(target) === "image" ? (
+            <InlineImage key={target} root={root} path={target} alt={label} />
+          ) : (
+            <span>{label || href}</span>
+          );
+        },
+      }}
+    />
   );
 }

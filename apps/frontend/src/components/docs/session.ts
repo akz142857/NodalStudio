@@ -1,9 +1,16 @@
+import { previewableMediaKind } from "../code-view/code-review-file-types";
+import { DocsProjects } from "./projects";
 import { docs, type Root, type Draft, type DocumentText, type Folder } from "../../platform/docs";
 
 export const leaf = (path: string) => path.split("/").at(-1) ?? path;
 export const parent = (path: string) => path.substring(0, path.lastIndexOf("/"));
 export const isText = (path: string) => /\.(md|markdown|txt)$/i.test(path);
-export const isMedia = (path: string) => /\.(png|jpe?g|gif|webp|bmp|ico|avif|pdf)$/i.test(path);
+export function documentMediaKind(path: string) {
+  const kind = previewableMediaKind(path);
+  if (kind === "audio" || /\.svg$/i.test(path)) return;
+  return kind;
+}
+export const isMedia = (path: string) => !!documentMediaKind(path);
 export const under = (path: string, entry: string) => path === entry || path.startsWith(entry + "/");
 export interface Tab extends Draft {
   dirty: boolean;
@@ -14,17 +21,66 @@ export interface Tab extends Draft {
   jump?: { line: number };
   scroll?: number;
   previewScroll?: number;
+  contentWidth?: number;
   cursor?: number;
   revision: number;
 }
 type Listener = () => void;
 export class Session {
+  private entryId = 0;
+  nextEntry() {
+    return ++this.entryId;
+  }
+  currentEntry(id: number) {
+    return id === this.entryId;
+  }
+  relocateProject(previous: string, key: string) {
+    this.projects.replace(previous, key);
+    this.folders = this.folders.filter((f) => f.key !== previous);
+    this.emit();
+  }
+  private widths = new Map<string, number>();
+
+  private persistWidths() {
+    try {
+      const key = this.key + ":widths";
+      if (this.widths.size) localStorage.setItem(key, JSON.stringify(Object.fromEntries(this.widths)));
+      else localStorage.removeItem(key);
+    } catch {
+      // A full preference store must not block document operations.
+    }
+  }
+
+  setContentWidth(tab: Tab, width?: number) {
+    if (!this.tabs.includes(tab)) return;
+    if (width !== undefined && (!Number.isSafeInteger(width) || width < 1)) return;
+    tab.contentWidth = width;
+    if (width === undefined) this.widths.delete(tab.path);
+    else this.widths.set(tab.path, width);
+    this.persistWidths();
+    this.emit();
+  }
+  readonly projects = new DocsProjects();
+  temporary?: Tab;
+  keep(tab: Tab) {
+    if (tab !== this.temporary) return;
+    this.temporary = undefined;
+    this.emit();
+  }
+
+  async removeProject(key: string) {
+    if (this.root?.key === key) await this.closeRoot();
+    this.projects.update(key, { removed: true });
+    this.folders = this.folders.filter((folder) => folder.key !== key);
+    this.emit();
+  }
   async closeRoot() {
     if (!this.root || !(await this.flush()) || this.pending) throw new Error("pending");
     this.busy = true;
     this.emit();
     try {
       await docs.close(this.root);
+      this.temporary = undefined;
       this.tabs = [];
       this.active = undefined;
       this.root = undefined;
@@ -54,7 +110,7 @@ export class Session {
   private timers = new Map<Tab, number>();
   private backups = new Map<Tab, Promise<void>>();
   private activation = 0;
-  private opening = new Map<string, Promise<Tab | undefined>>();
+  private opening = new Map<string, Promise<DocumentText>>();
   private pollBusy = false;
   private watchRevision = -1;
   get searchRevision() {
@@ -98,7 +154,13 @@ export class Session {
         this.key,
         JSON.stringify({
           active: this.active?.path,
-          tabs: this.tabs.map(({ path, scroll, cursor, preview }) => ({ path, scroll, cursor, preview })),
+          tabs: this.tabs.map(({ path, scroll, cursor, preview, previewScroll }) => ({
+            path,
+            scroll,
+            cursor,
+            preview,
+            previewScroll,
+          })),
         }),
       );
     } catch {
@@ -108,7 +170,7 @@ export class Session {
   async init() {
     if (this.initialized) return;
     this.initialized = true;
-    this.folders = await docs.folders();
+    this.folders = (await docs.folders()).filter((f) => this.projects.visible(f.key));
     this.emit();
     const last = localStorage.getItem("nodalstudio:docs-last");
     if (this.folders.some((f) => f.key === last) && last) await this.switchRoot(last);
@@ -123,18 +185,34 @@ export class Session {
       if (!next) return;
       this.persist();
       this.root = next;
+      this.widths.clear();
+      try {
+        const widths = JSON.parse(localStorage.getItem(this.key + ":widths") ?? "{}") as Record<string, number>;
+        for (const [path, width] of Object.entries(widths)) {
+          if (Number.isSafeInteger(width) && width > 0) this.widths.set(path, width);
+        }
+      } catch {
+        // Ignore invalid local reading preferences.
+      }
+      if (!this.projects.visible(next.key)) this.projects.update(next.key, { removed: false });
       try {
         localStorage.setItem("nodalstudio:docs-last", next.key);
       } catch {
         /* optional */
       }
+      this.temporary = undefined;
       this.tabs = [];
       this.active = undefined;
       this.watchRevision = -1;
       this.error = "";
       this.refresh++;
       this.folders = [next, ...this.folders.filter((f) => f.key !== next.key && f.path !== next.path)];
-      let layout: { tabs: Pick<Tab, "path" | "scroll" | "cursor" | "preview">[]; active?: string } = { tabs: [] };
+      let layout: {
+        tabs: Pick<Tab, "path" | "scroll" | "cursor" | "preview" | "previewScroll">[];
+        active?: string;
+      } = {
+        tabs: [],
+      };
       try {
         const value = JSON.parse(localStorage.getItem(this.key) ?? "null") as typeof layout | null;
         if (Array.isArray(value?.tabs)) layout = value;
@@ -152,6 +230,7 @@ export class Session {
           tab.scroll = hint.scroll;
           tab.cursor = hint.cursor;
           tab.preview = !!hint.preview;
+          tab.previewScroll = hint.previewScroll;
         }
       }
       if (restoring === this.activation) {
@@ -179,38 +258,48 @@ export class Session {
     }
   }
   private add(path: string, data: DocumentText) {
-    const tab: Tab = { ...data, path, dirty: false, preview: false, revision: 0 };
+    const tab: Tab = { ...data, path, contentWidth: this.widths.get(path), dirty: false, preview: false, revision: 0 };
     this.tabs.push(tab);
     return tab;
   }
-  private async loadTab(root: Root, path: string) {
+  private async loadTab(root: Root, path: string, previewIntent?: number) {
     if (!isText(path) && !isMedia(path)) throw new Error("invalid");
-    let tab = this.tabs.find((t) => t.path === path);
-    if (!tab) {
-      const key = root.id + ":" + path;
-      let promise = this.opening.get(key);
-      if (!promise) {
-        promise = (async () => {
-          const file = isText(path) ? await docs.read(root, path) : { text: "", version: "media" };
-          if (this.root !== root) return;
-          return this.add(path, file);
-        })().finally(() => this.opening.delete(key));
-        this.opening.set(key, promise);
-      }
-      tab = await promise;
+    const existing = this.tabs.find((t) => t.path === path);
+    if (existing) return existing;
+    const key = root.id + ":" + path;
+    let promise = this.opening.get(key);
+    if (!promise) {
+      const read = isText(path) ? docs.read(root, path) : Promise.resolve({ text: "", version: "media" });
+      promise = read.finally(() => this.opening.delete(key));
+      this.opening.set(key, promise);
     }
-    return tab;
+    const file = await promise;
+    if (this.root !== root || (previewIntent !== undefined && previewIntent !== this.activation)) return;
+    return this.tabs.find((t) => t.path === path) ?? this.add(path, file);
   }
-  async open(path: string, line?: number) {
+  async open(path: string, line?: number, temporary = false) {
     const root = this.root;
     if (!root) return;
     const intent = ++this.activation;
-    const tab = await this.loadTab(root, path);
+    const existing = this.tabs.some((item) => item.path === path);
+    const tab = await this.loadTab(root, path, temporary ? intent : undefined);
     if (intent !== this.activation) {
       this.emit();
       return;
     }
     if (tab && this.root === root) {
+      if (temporary && !existing && !this.busy && !tab.dirty) {
+        const previous = this.temporary;
+        if (previous && previous !== tab && !previous.dirty && !previous.saving && !previous.error) {
+          const index = this.tabs.indexOf(previous);
+          if (index >= 0) {
+            this.tabs.splice(this.tabs.indexOf(tab), 1);
+            this.tabs[index] = tab;
+            this.backups.delete(previous);
+          }
+        }
+        this.temporary = tab;
+      }
       this.active = tab;
       tab.jump = line ? { line } : undefined;
       if (line) {
@@ -223,6 +312,7 @@ export class Session {
   }
   edit(tab: Tab, text: string) {
     if (this.busy || !this.tabs.includes(tab) || tab.text === text) return;
+    if (this.temporary === tab) this.temporary = undefined;
     tab.text = text;
     tab.dirty = true;
     tab.revision++;
@@ -300,22 +390,56 @@ export class Session {
     return !this.pending;
   }
   async close(tab: Tab, discard = false) {
+    if (!discard) return this.closeTabs([tab]);
+    if (!this.tabs.includes(tab)) return;
     if (tab.saving) await this.writes.get(tab);
-    if (tab.dirty && !discard) {
-      await this.save(tab);
-      if (tab.dirty) {
-        this.active = tab;
-        this.emit();
-        throw new Error("pending");
-      }
+    await this.backup(tab, null);
+    this.removeTabs(new Set([tab]));
+  }
+
+  async closeTabs(targets: readonly Tab[]) {
+    const root = this.root;
+    const closing = new Set(targets);
+    const tabs = this.tabs.filter((tab) => closing.has(tab));
+    if (!tabs.length) return;
+
+    // Save only the requested tabs. Commit the layout once, after checking for
+    // conflicts and edits that arrived while another tab was saving.
+    for (const tab of tabs) {
+      if (!tab.dirty && !tab.saving) continue;
+      if (this.root !== root) return;
+      if (!this.tabs.includes(tab)) continue;
+      if (tab.saving) await this.writes.get(tab);
+      if (tab.dirty && !tab.error && !tab.saving) await this.save(tab);
     }
-    if (discard) await this.backup(tab, null);
-    window.clearTimeout(this.timers.get(tab));
-    this.timers.delete(tab);
-    const index = this.tabs.indexOf(tab);
-    if (index < 0) return;
-    this.tabs.splice(index, 1);
-    if (tab === this.active) this.active = this.tabs[Math.min(index, this.tabs.length - 1)];
+    if (this.root !== root) return;
+    const blocked = this.tabs.find((tab) => closing.has(tab) && (tab.dirty || tab.saving));
+    if (blocked) {
+      this.active = blocked;
+      this.emit();
+      throw new Error("pending");
+    }
+    this.removeTabs(closing);
+  }
+
+  private removeTabs(closing: Set<Tab>) {
+    if (this.temporary && closing.has(this.temporary)) this.temporary = undefined;
+    const active = this.active;
+    if (active && closing.has(active)) {
+      const index = this.tabs.indexOf(active);
+      this.active =
+        this.tabs.slice(index + 1).find((tab) => !closing.has(tab)) ??
+        this.tabs
+          .slice(0, index)
+          .reverse()
+          .find((tab) => !closing.has(tab));
+    }
+    for (const tab of closing) {
+      window.clearTimeout(this.timers.get(tab));
+      this.timers.delete(tab);
+      this.backups.delete(tab);
+    }
+    this.tabs = this.tabs.filter((tab) => !closing.has(tab));
     this.persist();
     this.emit();
   }
@@ -383,6 +507,12 @@ export class Session {
     try {
       if (target) await docs.move(this.root!, path, target);
       else await docs.trash(this.root!, path);
+      for (const [name, width] of [...this.widths]) {
+        if (!under(name, path)) continue;
+        this.widths.delete(name);
+        if (target) this.widths.set(target + name.slice(path.length), width);
+      }
+      this.persistWidths();
       for (const tab of [...this.tabs]) {
         if (!under(tab.path, path)) continue;
         if (target) tab.path = target + tab.path.slice(path.length);

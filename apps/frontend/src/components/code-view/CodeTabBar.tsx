@@ -9,7 +9,6 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
@@ -19,11 +18,13 @@ import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { appUiScale } from "../popup-layout";
 import { CodeFileIcon } from "./CodeReviewReader";
+import { FileTabButton } from "./FileTabButton";
 import { isCodeContextMenuKey } from "./use-code-context-menu";
 import {
   TAB_GROUP_COLORS,
   buildTabBarLayout,
   disambiguateTabLabels,
+  scrollFileTabs,
   normalizePath,
   type CodeTabGroup,
   type CodeTabState,
@@ -311,14 +312,6 @@ export function CodeTabBar({
       window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [overviewOpen, groupEditor, onCloseGroupEditor, visible]);
-
-  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
-    const node = scrollRef.current;
-    if (!node || node.scrollWidth <= node.clientWidth) return;
-    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-      node.scrollLeft += event.deltaY;
-    }
-  };
 
   const scrollByStep = (direction: -1 | 1) => {
     const node = scrollRef.current;
@@ -641,26 +634,18 @@ export function CodeTabBar({
           }
         }}
       >
-        <Button
-          variant="ghost"
-          size="small"
+        <FileTabButton
+          path={path}
+          label={label}
           title={tooltip}
-          aria-current={isActive ? "true" : undefined}
-          aria-haspopup="menu"
-          aria-keyshortcuts="Shift+F10"
+          active={isActive}
+          tone={tone}
           onClick={() => {
             if (suppressClickRef.current) return;
             onSelectTab(key);
           }}
           onDoubleClick={() => { if (isPreview) onPromoteTab(key); }}
-        >
-          <CodeFileIcon path={path} />
-          <span className="code-review-tab-name">{label.basename}</span>
-          {label.disambiguator ? (
-            <span className="code-review-tab-dir" aria-hidden="true">{label.disambiguator}</span>
-          ) : null}
-          {tone ? <span className="code-review-tab-status" data-tone={tone} aria-hidden="true" /> : null}
-        </Button>
+        />
         {pinned ? (
           <button
             type="button"
@@ -790,7 +775,7 @@ export function CodeTabBar({
           className="code-review-tabs-scroll"
           data-overflow-left={overflow.left ? "true" : undefined}
           data-overflow-right={overflow.right ? "true" : undefined}
-          onWheel={handleWheel}
+          onWheel={scrollFileTabs}
         >
           {dragState?.target?.kind === "rail-start" ? (
             <span className="code-review-tab-drop-tail" aria-hidden="true" />

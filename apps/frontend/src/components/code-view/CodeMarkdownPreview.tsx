@@ -48,6 +48,23 @@ export function MarkdownContent({
   );
 }
 
+export function MarkdownFrame({
+  articleRef, frameRef, label, className = "", ...content
+}: Omit<ComponentProps<typeof MarkdownContent>, "className"> & {
+  label: string;
+  articleRef?: React.Ref<HTMLElement>;
+  frameRef?: React.Ref<HTMLDivElement>;
+  className?: string;
+}) {
+  return (
+    <div className={("code-review-markdown-frame " + className).trim()} ref={frameRef} tabIndex={frameRef ? -1 : undefined}>
+      <article ref={articleRef} className="code-review-markdown-article" aria-label={label}>
+        <MarkdownContent {...content} />
+      </article>
+    </div>
+  );
+}
+
 export function CodeMarkdownPreview({
   text,
   diskBaseline,
@@ -104,11 +121,7 @@ export function CodeMarkdownPreview({
       </div>
     </div>
     <div className="code-review-reader-body">
-      <div className="code-review-markdown-frame">
-        <article ref={article} className="code-review-markdown-article" aria-label={t("codeReview.preview")}>
-          <MarkdownContent text={text} onCopy={onCopy} />
-        </article>
-      </div>
+      <MarkdownFrame articleRef={article} label={t("codeReview.preview")} text={text} onCopy={onCopy} />
       {outline}
     </div>
     {dock}

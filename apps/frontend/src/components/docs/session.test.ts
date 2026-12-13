@@ -38,6 +38,74 @@ afterEach(() => {
   localStorage.clear();
 });
 describe("Docs lifecycle", () => {
+  it("reuses only a clean temporary tab and keeps it as soon as it is edited", async () => {
+    const first = await session.open("first.md", undefined, true);
+    const next = await session.open("second.md", undefined, true);
+    expect(session.tabs).not.toContain(first);
+    expect(session.temporary).toBe(next);
+    session.edit(next!, "draft");
+    expect(session.temporary).toBeUndefined();
+    const third = await session.open("third.md", undefined, true);
+    session.keep(third!);
+    await session.open("fourth.md", undefined, true);
+    expect(session.tabs.map((item) => item.path)).toEqual(["PRD.md", "second.md", "third.md", "fourth.md"]);
+    await session.flush();
+  });
+
+  it("does not close any tab when one save conflicts, and never discards the draft", async () => {
+    const first = session.active!;
+    const dirty = (await session.open("draft.md"))!;
+    session.edit(dirty, "local");
+    vi.mocked(docs.save).mockRejectedValue("conflict");
+    const last = (await session.open("last.md"))!;
+    await expect(session.closeTabs(session.tabs)).rejects.toThrow("pending");
+    expect(session.tabs).toEqual([first, dirty, last]);
+    expect(session.active).toBe(dirty);
+    expect(dirty.text).toBe("local");
+    expect(dirty.conflict).toBeDefined();
+    expect(docs.backup).not.toHaveBeenCalledWith(root, dirty.path, null, expect.anything());
+  });
+
+  it("keeps an edit made to a different tab while a batch save is pending", async () => {
+    const first = session.active!;
+    const second = (await session.open("second.md"))!;
+    const pending = deferred();
+    vi.mocked(docs.save).mockReturnValueOnce(pending.promise);
+    session.edit(second, "draft");
+    const closing = session.closeTabs([first, second]);
+    await vi.waitFor(() => expect(docs.save).toHaveBeenCalled());
+    session.edit(first, "later input");
+    pending.resolve({ text: "draft", version: "2" });
+    await expect(closing).rejects.toThrow("pending");
+    expect(session.tabs).toEqual([first, second]);
+    expect(first.dirty).toBe(true);
+    await session.flush();
+  });
+
+  it("restores tabs, explicit width and preview position independently for each project", async () => {
+    const first = session.active!;
+    first.previewScroll = 271;
+    session.setContentWidth(first, 900);
+    session.togglePreview(first);
+    const other = { ...root, id: "other", key: "other", path: "/other" };
+    vi.mocked(docs.open).mockResolvedValueOnce(other).mockResolvedValueOnce(root);
+    await session.switchRoot(other.key);
+    expect(session.tabs).toHaveLength(0);
+    await session.open("PRD.md");
+    expect(session.active?.contentWidth).toBeUndefined();
+    await session.switchRoot(root.key);
+    expect(session.active).toMatchObject({ path: "PRD.md", preview: true, previewScroll: 271, contentWidth: 900 });
+    expect(session.folders.map((f) => f.key)).toEqual(["local", "other"]);
+    session.projects.edit({ kind: "create", name: "产品" });
+    const groupId = session.projects.groups[0].id;
+    session.projects.edit({ kind: "move", projectId: other.key, groupId });
+    session.projects.update(other.key, { pinned: true });
+    const next = new Session();
+    expect(next.projects.list([other])[0]).toMatchObject({ pinned: true, groupId });
+    await session.removeProject(other.key);
+    expect(new Session().projects.visible(other.key)).toBe(false);
+    expect(session.root).toBe(root);
+  });
   it("makes the folder available without activating each restored tab", async () => {
     await session.open("second.md");
     await session.open("PRD.md");
@@ -120,12 +188,34 @@ describe("Docs lifecycle", () => {
     expect(await next.flush()).toBe(false);
     expect(docs.save).not.toHaveBeenCalled();
   });
+  it("keeps a width override across close and rename, then drops it on reset", async () => {
+    vi.spyOn(docs, "move").mockResolvedValue();
+    const file = session.active!;
+    session.setContentWidth(file, 700);
+    await session.close(file);
+    await session.manage("PRD.md", "renamed.md");
+    const restored = await session.open("renamed.md");
+    expect(restored?.contentWidth).toBe(700);
+    session.setContentWidth(restored!);
+    await session.close(restored!);
+    expect((await session.open("renamed.md"))?.contentWidth).toBeUndefined();
+  });
   it("renames open descendants but leaves same-prefix siblings alone", async () => {
     vi.spyOn(docs, "move").mockResolvedValue();
     await session.open("abc/demo.md");
     await session.open("a/demo.md");
     await session.manage("a", "z");
     expect(session.tabs.map((t) => t.path)).toEqual(["PRD.md", "abc/demo.md", "z/demo.md"]);
+  });
+  it("does not keep stale temporary tabs after rapid single clicks", async () => {
+    const read = deferred();
+    vi.mocked(docs.read).mockReturnValueOnce(read.promise);
+    const slow = session.open("slow.md", undefined, true);
+    const latest = await session.open("latest.md", undefined, true);
+    read.resolve(disk);
+    await slow;
+    expect(session.tabs.map((t) => t.path)).toEqual(["PRD.md", "latest.md"]);
+    expect(session.temporary).toBe(latest);
   });
   it("never steals selection back when an older read resolves last", async () => {
     const read = deferred();

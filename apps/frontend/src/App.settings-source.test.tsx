@@ -108,6 +108,38 @@ describe("source settings during recent workspace persistence", () => {
     vi.unstubAllEnvs();
   });
 
+  it("updates reading and video widths independently in the shared file viewers", async () => {
+    mount();
+    const platform = getPlatform();
+    vi.spyOn(platform, "updateAppSettings").mockImplementation((app) => {
+      const saved = { ...effectiveSettings(), app };
+      vi.spyOn(platform, "getSettings").mockResolvedValue(saved);
+      return Promise.resolve(saved);
+    });
+    await screen.findByText("Settings test runtime");
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    const panel = within(await screen.findByRole("dialog", { name: "Settings" }));
+    fireEvent.click(panel.getByRole("button", { name: "Appearance" }));
+    const width = (name: string) => document.documentElement.style.getPropertyValue("--file-" + name + "-width");
+    expect(width("content")).toBe("none");
+    expect(width("video")).toBe("100%");
+    const layout = panel.getByRole("combobox", { name: "Document layout" });
+    fireEvent.change(layout, { target: { value: "center" } });
+    await waitFor(() => expect(width("content")).toBe("880px"));
+    const input = panel.getByRole("spinbutton", { name: "Maximum centered width" });
+    fireEvent.change(input, { target: { value: "720" } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(width("content")).toBe("720px"));
+    expect(width("video")).toBe("100%");
+    fireEvent.change(panel.getByRole("combobox", { name: "Video preview" }), { target: { value: "center" } });
+    await waitFor(() => expect(width("video")).toBe("720px"));
+    fireEvent.change(layout, { target: { value: "fit" } });
+    await waitFor(() => expect(width("content")).toBe("none"));
+    expect(width("video")).toBe("720px");
+    fireEvent.click(panel.getByRole("button", { name: "Reset appearance" }));
+    await waitFor(() => expect(width("video")).toBe("100%"));
+  });
+
   it("keeps source AI configuration and project/managed policy after an app-only save", async () => {
     vi.stubEnv("VITE_ENABLE_TEAM_CLOUD_SYNC", "true");
     const pending = mount();

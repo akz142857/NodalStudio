@@ -1,13 +1,12 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
-import type { CodeNewEntryKind, CodeReviewChange, CodeReviewCompactFolders, CodeReviewPlatform } from "../../platform/code-review";
-import { ActionIcon } from "../ActionIcon";
+import type { CodeReviewChange, CodeReviewCompactFolders, CodeReviewPlatform } from "../../platform/code-review";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
-import { CodeFolderIcon } from "./CodeFileIcon";
+import { FileTreeIcon, FileTreeName, InlineEntryField, type InlineEntryEdit } from "./FileTreeEntry";
+export type { InlineEntryEdit } from "./FileTreeEntry";
 import type { ReadingMode } from "./code-review-checks";
-import { supportsCodeNavigation } from "./code-review-file-types";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { treeEntryKey, type ChangedPaths, type TreeEntry } from "./code-directory-tree-utils";
 import { isCodeContextMenuKey } from "./use-code-context-menu";
@@ -25,112 +24,6 @@ const folderStatusMessage = {
 const folderStatusMarker: Partial<Record<CodeReviewChange["kind"], string>> = {
   added: "+", modified: "•", renamed: "•", deleted: "−", conflict: "!",
 };
-
-export interface InlineEntryEdit {
-  id: number;
-  directory: string;
-  kind: CodeNewEntryKind;
-  rename?: { path: string; name: string };
-  save: (name: string) => Promise<string>;
-  onSaved: (path: string) => void;
-  onDismiss: (restoreFocus?: boolean) => void;
-}
-
-function InlineEntryField({ entry, expanded = false }: { entry: InlineEntryEdit; expanded?: boolean }) {
-  const { t } = useI18n();
-  const [name, setName] = useState(entry.rename?.name ?? "");
-  const inputRef = useRef<HTMLInputElement>(null);
-  const closedRef = useRef(false);
-  const submittingRef = useRef(false);
-  const errorId = useId();
-  const mutation = useMutation({
-    mutationFn: entry.save,
-    onSuccess: (savedPath) => {
-      closedRef.current = true;
-      entry.onSaved(savedPath);
-    },
-    onError: () => { submittingRef.current = false; },
-    networkMode: "always",
-  });
-  useLayoutEffect(() => {
-    const input = inputRef.current;
-    if (!input) return;
-    input.scrollIntoView?.({ block: "nearest" });
-    input.focus({ preventScroll: true });
-    input.select();
-  }, []);
-  useLayoutEffect(() => {
-    if (mutation.isError) inputRef.current?.focus({ preventScroll: true });
-  }, [mutation.isError]);
-  const error = mutation.error instanceof Error ? mutation.error.message : String(mutation.error);
-  const errorMessage = error === "codeReviewEntryInvalidName" ? "codeReview.files.invalidName"
-    : error === "codeReviewEntryExists" ? "codeReview.files.alreadyExists"
-    : entry.rename ? "codeReview.files.renameFailed" : "codeReview.files.createFailed";
-  const cancel = (restoreFocus: boolean) => {
-    if (closedRef.current || submittingRef.current) return;
-    closedRef.current = true;
-    entry.onDismiss(restoreFocus);
-  };
-  const trimmed = name.trim();
-  const submit = (restoreFocus: boolean) => {
-    if (closedRef.current || submittingRef.current) return;
-    if (!trimmed || name === entry.rename?.name || trimmed === entry.rename?.name) {
-      cancel(restoreFocus && Boolean(entry.rename));
-      return;
-    }
-    submittingRef.current = true;
-    mutation.mutate(trimmed);
-  };
-  return <>
-    <div className="code-review-tree-inline-row">
-      <span className="code-review-disclosure">
-        {entry.kind === "folder" && <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />}
-      </span>
-      {entry.kind === "folder"
-        ? <CodeFolderIcon open={expanded} className="code-review-folder-icon" />
-        : <ActionIcon name={supportsCodeNavigation(name) ? "codeDocument" : "document"} className="code-review-tree-file-icon" />}
-      <input
-        ref={inputRef}
-        type="text"
-        className="code-review-tree-inline-input"
-        value={name}
-        maxLength={255}
-        readOnly={mutation.isPending}
-        aria-busy={mutation.isPending || undefined}
-        aria-label={t(entry.rename ? "codeReview.files.renameTitle" : entry.kind === "file" ? "codeReview.files.newFile" : "codeReview.files.newFolder")}
-        aria-invalid={mutation.isError || undefined}
-        aria-describedby={mutation.isError ? errorId : undefined}
-        aria-errormessage={mutation.isError ? errorId : undefined}
-        spellCheck={false}
-        autoComplete="off"
-        onChange={(event) => {
-          if (mutation.isPending) return;
-          setName(event.target.value);
-          if (mutation.isError) mutation.reset();
-        }}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-          if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            cancel(true);
-          } else if (event.key === "Enter") {
-            event.preventDefault();
-            event.stopPropagation();
-            submit(true);
-          }
-        }}
-        onBlur={(event) => {
-          const movingToToolbar = event.relatedTarget instanceof Element
-            && Boolean(event.relatedTarget.closest(".code-review-header-actions, .code-review-activity"));
-          if (movingToToolbar || mutation.isError) cancel(false);
-          else submit(false);
-        }}
-      />
-    </div>
-    {mutation.isError && <div id={errorId} className="code-review-tree-inline-error" role="alert">{t(errorMessage)}</div>}
-  </>;
-}
 
 function folderRow(entry: TreeEntry, changedPaths: ChangedPaths, showHidden: boolean, compact: boolean, edit?: InlineEntryEdit) {
   const names = [entry.name];
@@ -261,9 +154,6 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
         Boolean(compact && onDisk && !directory.isPlaceholderData && !directory.isError), inlineEdit);
       const compacted = names.length > 1;
       const label = compacted ? names.join(" / ") : entry.name;
-      const extensionStart = entry.directory ? -1 : entry.name.lastIndexOf(".");
-      const extension = extensionStart > 0 && entry.name.length - extensionStart <= 12 ? entry.name.slice(extensionStart) : "";
-      const name = extension ? entry.name.slice(0, extensionStart) : entry.name;
       const menu = entry.directory
         ? onDisk && onFolderMenu && ((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => {
           const folder = event.type === "contextmenu" && event.target instanceof Element
@@ -303,20 +193,14 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
             onToggle(paths);
           }}
           onDoubleClick={entry.directory ? undefined : () => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}>
-          <span className="code-review-disclosure">{entry.directory && <ActionIcon name={isOpen ? "chevronDown" : "chevronRight"} />}</span>
-          {entry.directory
-            ? <CodeFolderIcon open={isOpen} className="code-review-folder-icon" />
-            : <ActionIcon name={supportsCodeNavigation(entry.path) ? "codeDocument" : "document"} className="code-review-tree-file-icon" />}
+          <FileTreeIcon folder={entry.directory} path={entry.path} open={isOpen} />
           {compacted ? <span className="code-review-compact-name" aria-hidden="true">
             <span className="code-review-filename code-review-compact-prefix">{names.slice(0, -1).map((name, index) => <Fragment key={paths[index]}>
               {index ? " / " : ""}<span data-code-folder-path={paths[index]}>{name}</span>
             </Fragment>)}</span>
             <span className="code-review-compact-separator">/</span>
             <span className="code-review-filename code-review-compact-tail" data-code-folder-path={tail}>{names.at(-1)}</span>
-          </span> : <span className="code-review-filename code-review-tree-name" aria-hidden="true">
-            <span className="code-review-tree-name-stem" dir="auto">{name}</span>
-            {extension && <span className="code-review-tree-extension">{extension}</span>}
-          </span>}
+          </span> : <FileTreeName filename={entry.name} folder={entry.directory} />}
           {kind && (entry.directory ? <span className="code-review-tree-folder-status" aria-hidden="true">{folderStatusMarker[kind]}</span>
             : <span className="code-review-kind code-review-tree-file-status" data-kind={kind} aria-hidden="true">{fileStatusMarker[kind]}</span>)}
         </button>}
