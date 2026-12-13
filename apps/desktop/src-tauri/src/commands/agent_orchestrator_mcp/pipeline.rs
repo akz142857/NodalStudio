@@ -103,6 +103,8 @@ impl TaskBinding {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExecutionConfig {
+    #[serde(default)]
+    task_goal: Option<String>,
     project_path: String,
     task_revision: u64,
     planning_context_id: String,
@@ -559,6 +561,7 @@ pub(super) async fn queue_approved_plan(
     }
     let (policy, criteria) = resolve_policy(&store, ctx, plan, &task).await?;
     let config = ExecutionConfig {
+        task_goal: Some(task.goal),
         approved_plan_rework: policy.rollout == "auto"
             && match plan.autonomy_level {
                 AutonomyLevel::L1 => false,
@@ -933,7 +936,7 @@ fn worker_goal(
         step.goal.clone()
     };
     if step.mode == StepExecutionMode::ReadOnly && strict {
-        goal.push_str("\nIndependently reproduce the following task checks. Do not change files or weaken tests. For each verified criterion output one line EVIDENCE <number>: <method and observable result>. Never approve missing evidence. Report unrelated project failures separately.\n");
+        goal.push_str("\nIndependently reproduce the following task checks. Do not change files or weaken tests. For each verified criterion output one line EVIDENCE <number>: <method and observable result>. For a reproduced failure output FAILED <number>: <expected and actual result> and request changes. Never approve missing evidence. Report unrelated project failures separately.\n");
         for (index, item) in criteria.iter().enumerate() {
             use std::fmt::Write;
             let _ = writeln!(goal, "{}: {item}", index + 1);

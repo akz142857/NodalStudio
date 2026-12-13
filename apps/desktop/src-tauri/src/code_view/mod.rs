@@ -9,7 +9,7 @@ mod file_index;
     dead_code,
     reason = "Also contains file operations for the retired SQL prototype"
 )]
-mod files;
+pub(crate) mod files;
 #[cfg(target_os = "macos")]
 mod finder;
 #[cfg_attr(

@@ -1,8 +1,8 @@
-import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
+import { FileReaderToolbar } from "./FileReaderToolbar";
+import { createContext, useContext, useLayoutEffect, useRef, type ReactNode, type ComponentProps } from "react";
 import { Text } from "@codemirror/state";
 import { useI18n } from "../../i18n";
 import { AgentContentCanvas, parseAgentDocument } from "../agents/renderer";
-import { IconButton } from "../IconButton";
 import { sourceChanges } from "./code-review-source-changes";
 import "./markdown-content.css";
 
@@ -19,6 +19,7 @@ export function MarkdownContent({
   allowRemoteImages = true,
   renderBlockedImage,
   headingPrefix,
+  documentLinks,
 }: {
   text: string;
   onCopy: (text: string) => void;
@@ -26,14 +27,16 @@ export function MarkdownContent({
   allowRemoteImages?: boolean;
   renderBlockedImage?: (image: { src: string; alt: string }) => ReactNode;
   headingPrefix?: string;
+  documentLinks?: Pick<ComponentProps<typeof AgentContentCanvas>, "renderDocumentRef" | "onOpenExternalUrl">;
 }) {
   const allowLinkedImages = useContext(MarkdownImageLoading);
   return (
     <AgentContentCanvas
       text={text}
       onCopy={onCopy}
-      allowLocalImages={allowLinkedImages}
-      allowRemoteImages={allowLinkedImages && allowRemoteImages}
+      {...documentLinks}
+      allowLocalImages={allowLinkedImages && !documentLinks}
+      allowRemoteImages={allowLinkedImages && !documentLinks && allowRemoteImages}
       renderBlockedImage={renderBlockedImage}
       headingPrefix={headingPrefix}
       generateHeadingIds
@@ -42,6 +45,23 @@ export function MarkdownContent({
       useHostExternalUrl={false}
       className={`code-review-markdown-content ${className}`.trim()}
     />
+  );
+}
+
+export function MarkdownFrame({
+  articleRef, frameRef, label, className = "", ...content
+}: Omit<ComponentProps<typeof MarkdownContent>, "className"> & {
+  label: string;
+  articleRef?: React.Ref<HTMLElement>;
+  frameRef?: React.Ref<HTMLDivElement>;
+  className?: string;
+}) {
+  return (
+    <div className={("code-review-markdown-frame " + className).trim()} ref={frameRef} tabIndex={frameRef ? -1 : undefined}>
+      <article ref={articleRef} className="code-review-markdown-article" aria-label={label}>
+        <MarkdownContent {...content} />
+      </article>
+    </div>
   );
 }
 
@@ -67,7 +87,6 @@ export function CodeMarkdownPreview({
   comparison?: string;
 }) {
   const { t } = useI18n();
-  const copyLabel = t("codeReview.copy");
   const article = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => {
@@ -91,21 +110,9 @@ export function CodeMarkdownPreview({
   }, [diskBaseline, text]);
 
   return <>
-    <div className="code-review-reader-toolbar">
-      <div className="code-review-reader-context">
-        {viewSwitcher}
-        {heading}
-      </div>
-      <div className="code-review-reader-actions" role="group" aria-label={t("codeReview.readerActions")}>
-        <IconButton icon="copy" className="code-review-tool" label={copyLabel} onClick={() => onCopy(text)} />
-      </div>
-    </div>
+    <FileReaderToolbar viewSwitcher={viewSwitcher} heading={heading} copy={onCopy} text={text} />
     <div className="code-review-reader-body">
-      <div className="code-review-markdown-frame">
-        <article ref={article} className="code-review-markdown-article" aria-label={t("codeReview.preview")}>
-          <MarkdownContent text={text} onCopy={onCopy} />
-        </article>
-      </div>
+      <MarkdownFrame articleRef={article} label={t("codeReview.preview")} text={text} onCopy={onCopy} />
       {outline}
     </div>
     {dock}

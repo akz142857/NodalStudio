@@ -5,7 +5,7 @@ const translateChinese = createTranslator("zh-CN");
 
 export const settingsFields = {
   general: ["settings.language", "settings.theme", "settings.uIScale", "settings.startPage", "settings.reopenLastWorkspace", "settings.confirmBeforeQuit", "settings.dateAndTimeFormat"],
-  appearance: ["settings.uIFontSize", "settings.informationDensity", "settings.monospaceFontSize", "settings.tableNodeFontSize", "settings.reduceMotion", "settings.highContrastRelations", "settings.colorBlindFriendlyRiskPalette", "settings.leftSidebarDefaultWidth", "settings.rightInspectorDefaultWidth", "settings.restoreSidebarState"],
+  appearance: ["settings.documentLayout", "settings.videoLayout", "settings.readingWidth", "settings.uIFontSize", "settings.informationDensity", "settings.monospaceFontSize", "settings.tableNodeFontSize", "settings.reduceMotion", "settings.highContrastRelations", "settings.colorBlindFriendlyRiskPalette", "settings.leftSidebarDefaultWidth", "settings.rightInspectorDefaultWidth", "settings.restoreSidebarState"],
   canvas: ["settings.showColumnTypes", "settings.indexes", "settings.showNullability", "settings.showDefaultValues", "settings.showKeyBadges", "settings.physicalForeignKeys", "settings.inferredRelationships", "settings.layoutDirection", "settings.edgeStyle", "settings.nodeSpacing"],
   terminal: ["settings.terminal.fontSize", "settings.terminal.scrollback", "settings.terminal.palette", "settings.terminal.fontFamily", "settings.terminal.cursorStyle", "settings.terminal.defaultShell"],
   "data-sources": ["settings.defaultDatabaseEngine", "settings.defaultSSLMode", "settings.connectionTimeout", "settings.customRefreshInterval", "settings.automaticRefresh"],

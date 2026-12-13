@@ -14,7 +14,7 @@ pub(super) const MAX_DIRECTORY_DEPTH: usize = 24;
 const MAX_ENTRIES: usize = 8_000;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
-pub(super) struct RootIdentity(u64, u64);
+pub(crate) struct RootIdentity(u64, u64);
 
 impl RootIdentity {
     pub(super) fn inode(&self) -> u64 {
@@ -31,13 +31,13 @@ fn root_identity(metadata: &Metadata) -> RootIdentity {
     RootIdentity(metadata.dev(), metadata.ino())
 }
 
-pub(super) struct Repository {
-    pub(super) dir: Dir,
+pub(crate) struct Repository {
+    pub(crate) dir: Dir,
     _access: crate::file_access::Access,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
-pub(super) struct GitVersion {
+pub(crate) struct GitVersion {
     pub(super) branch: Option<String>,
     pub(super) commit: Option<String>,
 }
@@ -93,7 +93,7 @@ impl Repository {
         Ok((repository, identity))
     }
 
-    pub(super) fn open_directory(
+    pub(crate) fn open_directory(
         path: &Path,
         expected: Option<&RootIdentity>,
     ) -> Result<(Self, RootIdentity), String> {
@@ -310,7 +310,7 @@ fn commit_value(value: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
-pub(super) fn open_nested_directory(root: &Dir, path: &Path) -> io::Result<Dir> {
+pub(crate) fn open_nested_directory(root: &Dir, path: &Path) -> io::Result<Dir> {
     let mut directory = root.try_clone()?;
     for component in path {
         directory = directory.open_dir_nofollow(component)?;
@@ -466,11 +466,11 @@ pub(super) fn read_nested(root: &Dir, path: &Path, limit: u64) -> io::Result<Str
 }
 
 #[derive(Debug)]
-pub(super) struct ReviewMedia {
-    pub(super) kind: &'static str,
-    pub(super) mime: &'static str,
-    pub(super) size: u64,
-    pub(super) bytes: Vec<u8>,
+pub(crate) struct ReviewMedia {
+    pub(crate) kind: &'static str,
+    pub(crate) mime: &'static str,
+    pub(crate) size: u64,
+    pub(crate) bytes: Vec<u8>,
 }
 
 fn review_media_spec(path: &Path) -> Option<(&'static str, &'static str, u64)> {
@@ -504,6 +504,14 @@ fn review_media_spec(path: &Path) -> Option<(&'static str, &'static str, u64)> {
 }
 
 pub(super) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, String> {
+    read_media(root, path, false)
+}
+
+pub(crate) fn read_document_media(root: &Dir, path: &str) -> Result<ReviewMedia, String> {
+    read_media(root, path, true)
+}
+
+fn read_media(root: &Dir, path: &str, document: bool) -> Result<ReviewMedia, String> {
     const UNAVAILABLE: &str = "codeReviewUnavailable";
     let relative = review_relative_path(path, false).map_err(|_| UNAVAILABLE)?;
     let (kind, mime, max_bytes) =
@@ -511,29 +519,21 @@ pub(super) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, S
     let parent_rel = relative.parent().ok_or(UNAVAILABLE)?;
     let filename = Path::new(relative.file_name().ok_or(UNAVAILABLE)?);
     let directory = open_nested_directory(root, parent_rel).map_err(|_| UNAVAILABLE)?;
-    let before = directory
-        .symlink_metadata(filename)
-        .map_err(|_| UNAVAILABLE)?;
-    if !before.is_file() {
+    if document && (!matches!(kind, "image" | "pdf" | "video") || mime == "image/svg+xml") {
         return Err(UNAVAILABLE.into());
     }
-    if before.len() > max_bytes {
-        return Err("codeReviewMediaTooLarge".into());
-    }
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
-    }
-    let file = directory
-        .open_with(filename, &options)
-        .map_err(|_| UNAVAILABLE)?;
-    if !file.metadata().map_err(|_| UNAVAILABLE)?.is_file() {
+    let (file, meta) =
+        open_regular_file_nofollow(&directory, filename, max_bytes).map_err(|e| {
+            if e.kind() == ErrorKind::FileTooLarge {
+                "codeReviewMediaTooLarge"
+            } else {
+                UNAVAILABLE
+            }
+        })?;
+    if document && cap_fs_ext::MetadataExt::nlink(&meta) != 1 {
         return Err(UNAVAILABLE.into());
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| UNAVAILABLE)?;
@@ -549,11 +549,11 @@ pub(super) fn read_review_media(root: &Dir, path: &str) -> Result<ReviewMedia, S
     })
 }
 
-pub(super) fn open_regular_file_nofollow(
+pub(crate) fn open_regular_file_nofollow(
     directory: &Dir,
     filename: &Path,
     max_size: u64,
-) -> io::Result<(cap_std::fs::File, u64)> {
+) -> io::Result<(cap_std::fs::File, Metadata)> {
     let before = directory.symlink_metadata(filename)?;
     if !before.is_file() {
         return Err(denied());
@@ -576,7 +576,7 @@ pub(super) fn open_regular_file_nofollow(
     if meta.len() > max_size {
         return Err(ErrorKind::FileTooLarge.into());
     }
-    Ok((file, meta.len()))
+    Ok((file, meta))
 }
 
 pub(super) fn read_file(directory: &Dir, filename: &Path, max_size: u64) -> io::Result<String> {
@@ -611,7 +611,7 @@ fn is_sql(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("sql"))
 }
 
-pub(super) fn relative_path(value: &str, allow_empty: bool) -> io::Result<PathBuf> {
+pub(crate) fn relative_path(value: &str, allow_empty: bool) -> io::Result<PathBuf> {
     checked_relative_path(value, allow_empty, false)
 }
 
@@ -756,7 +756,7 @@ fn is_ignored(rules: &[IgnoreRule], path: &Path, directory: bool) -> bool {
     ignored
 }
 
-pub(super) fn open_in_default_editor(path: &Path) -> Result<(), String> {
+pub(crate) fn open_in_default_editor(path: &Path) -> Result<(), String> {
     const ERROR: &str = "Unable to open the SQL file in its default application.";
     #[cfg(target_os = "macos")]
     {

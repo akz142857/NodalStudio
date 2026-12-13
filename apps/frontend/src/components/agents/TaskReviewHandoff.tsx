@@ -5,12 +5,14 @@ import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { computeWorkspaceDiffFingerprint, type WorkspaceFingerprint } from "../../platform/agent-cli-driver";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { acceptanceRows, type FailedCheck } from "./task-acceptance";
 import { buildTaskReviewPrompt } from "./task-evidence";
 
 export type { ReviewEngine };
 
 interface Props {
   task?: AgentTaskRecord;
+  failedCheck?: FailedCheck;
   path: string;
   worktreeName: string;
   sourceSummary: string;
@@ -19,13 +21,16 @@ interface Props {
   onDismiss: () => void;
 }
 
-export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, engines, onReview, onDismiss }: Props) {
+export function TaskReviewHandoff({ task, failedCheck, path, worktreeName, sourceSummary, engines, onReview, onDismiss }: Props) {
   const { t } = useI18n();
   const titleId = useId();
   const [probe, setProbe] = useState<{ path: string; checkout?: WorkspaceFingerprint; error?: string }>();
   const [engine, setEngine] = useState<ReviewEngine>();
-  const [criteria, setCriteria] = useState(task?.acceptanceCriteria ?? "");
-  const [summary, setSummary] = useState("");
+  const [criteria, setCriteria] = useState(() => failedCheck && task
+    ? acceptanceRows(task)[failedCheck.index - 1]?.text ?? ""
+    : task?.acceptanceCriteria ?? "");
+  const [summary, setSummary] = useState(() => failedCheck
+    ? t("taskEvidence.failedRun", { index: failedCheck.index, run: failedCheck.runId }) : "");
   const [includePaths, setIncludePaths] = useState(false);
   const [includeSchema, setIncludeSchema] = useState(false);
   const [submitError, setSubmitError] = useState<{ path: string; message: string }>();
@@ -34,9 +39,11 @@ export function TaskReviewHandoff({ task, path, worktreeName, sourceSummary, eng
   const selectedEngine = engine && engines.includes(engine) ? engine : engines[0];
   const currentProbe = probe?.path === path ? probe : undefined;
   const checkoutUnavailable = currentProbe?.checkout?.fingerprint === "unavailable";
-  const anchor = checkoutUnavailable ? undefined : currentProbe?.checkout;
+  const expired = failedCheck && currentProbe?.checkout && (failedCheck.headCommit !== currentProbe.checkout.headCommit
+    || failedCheck.fingerprint !== currentProbe.checkout.fingerprint);
+  const anchor = checkoutUnavailable || expired ? undefined : currentProbe?.checkout;
   const error = (submitError?.path === path ? submitError.message : undefined)
-    ?? (checkoutUnavailable ? t("taskEvidence.missingTree") : currentProbe?.error);
+    ?? (expired ? t("taskEvidence.expired") : checkoutUnavailable ? t("taskEvidence.missingTree") : currentProbe?.error);
   useEffect(() => {
     let active = true;
     void computeWorkspaceDiffFingerprint(path).then(checkout => {

@@ -513,6 +513,50 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(drawer).not.toBeVisible());
   });
 
+  it("shows worktree details directly and keeps step documents inside the visible pipeline", async () => {
+    await saveAgentTask({
+      id: "report-task", repoKey: "repo", title: "Review totals", goal: "Check the total",
+      acceptanceCriteria: "", stage: "review", revision: 1, deviceWorktreePath: tree,
+      baseCommit: null, targetCommit: null, isWorktreeSnapshot: false, diffFingerprint: null,
+      contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
+    });
+    pipelineFixture = {
+      plans: [{ planId: "plan", planVersion: 1, repoKey: "repo", taskId: "report-task", worktreePath: tree, paused: false }],
+      runs: [{ id: "worker", planId: "plan", planVersion: 1, stepId: "implementation", engine: "codex", writes: true,
+        attempt: 1, state: "completed", decisionId: null, cancelRequested: false, updatedAtMs: 13, recoveredAtMs: null,
+        resultJson: JSON.stringify({ artifactId: "report", context: { sources: [] } }) }],
+      limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 }, events: [],
+    };
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const code = project(tree);
+    const renderMode = (visible: boolean) =>
+      <ActiveTaskProvider repoKey="repo">{workspace(code, query, undefined, false, visible)}</ActiveTaskProvider>;
+    const view = render(renderMode(true));
+    fireEvent.click(await screen.findByRole("button", { name: /Review totals/ }));
+    const heading = await screen.findByRole("heading", { name: "Worktree details" });
+    expect(heading.closest("details")).toBeNull();
+    const details = within(heading.parentElement!);
+    expect(details.getByText(tree)).toBeVisible();
+    expect(details.getByRole("button", { name: "Local Changes" })).toBeVisible();
+    expect(details.getByRole("button", { name: "Committed changes" })).toBeVisible();
+
+    fireEvent.click(await screen.findByRole("button", { name: /Implement task/ }));
+    fireEvent.click(screen.getByRole("button", { name: "View report" }));
+    const drawer = screen.getByRole("dialog", { name: /Report.*Implement task/ });
+    expect(drawer.closest(".agents-pipeline-slot")).toBeInTheDocument();
+    expect(drawer.closest(".agents-pipeline-page")).toBeNull();
+    expect(drawer).not.toHaveAttribute("aria-modal");
+    expect(within(drawer).getByRole("tabpanel")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape", isComposing: true });
+    expect(drawer).toBeVisible();
+    view.rerender(renderMode(false));
+    expect(drawer).not.toBeInTheDocument();
+    view.rerender(renderMode(true));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "View report" })).toBeVisible();
+  });
+
   it("keeps read-only PR tasks out of writable project planning", async () => {
     await saveAgentTask({
       id: "review-only", repoKey: "repo", title: "Audit PR", goal: "Review changes",
@@ -614,6 +658,8 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
     const planningCall = vi.mocked(runAgentCliTurn).mock.calls[0][0];
     expect(planningCall.projectMemoryRepoKey).toBe("repo");
+    expect((await listAgentTasks(task.repoKey)).find(item => item.id === task.id))
+      .toMatchObject({ deviceWorktreePath: tree, revision: task.revision, acceptanceCriteria: task.acceptanceCriteria });
     expect(planningCall.prompt).not.toContain("Local Git setup");
     expect(planningCall.orchestration?.autonomyLevel).toBe("L2");
     expect(planningCall.nativeSession?.localSessionId).toMatch(/.+/);

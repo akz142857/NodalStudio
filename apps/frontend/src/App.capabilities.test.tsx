@@ -1,3 +1,4 @@
+import { docs } from "./platform/docs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,6 +42,26 @@ const folderStatus: ConnectionFolderStatus = {
 describe("App capability integration", () => {
   beforeEach(() => { localStorage.clear(); window.history.replaceState(null, "", "/"); });
   afterEach(() => vi.restoreAllMocks());
+  it("restores Docs without a database and waits for a folder before saving a reply", async () => {
+    localStorage.setItem("nodalstudio:last-workspace-mode", "docs");
+    vi.spyOn(docs, "folders").mockResolvedValue([]);
+    const open = vi.spyOn(docs, "open");
+    await mount("desktop", "community");
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(await screen.findByRole("button", { name: "Open folder…" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Docs" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent(window, new CustomEvent("nodalstudio:save-reply", { detail: "just this reply" }));
+    expect(await screen.findByText("Open a folder to save this reply as a document.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(open).not.toHaveBeenCalled();
+  });
+  it("keeps local Docs unavailable in the web viewer", async () => {
+    localStorage.setItem("nodalstudio:last-workspace-mode", "docs");
+    const folders = vi.spyOn(docs, "folders").mockResolvedValue([]);
+    await mount("web");
+    expect(screen.queryByRole("button", { name: "Docs" })).not.toBeInTheDocument();
+    expect(folders).not.toHaveBeenCalled();
+  });
   it("starts in Model with no Changes segment before a source is selected", async () => {
     await mount("desktop");
     const navigation = within(screen.getByRole("group", { name: "View mode" }));
@@ -105,13 +126,14 @@ describe("App capability integration", () => {
     try {
       await mount("desktop", "community", { terminalAvailable: true });
       const navigation = within(screen.getByRole("group", { name: "View mode" }));
-      expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Code", "Agents", "Terminal", "Model", "Database"]);
+      expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Code", "Agents", "Terminal", "Model", "Database", "Docs"]);
       const code = navigation.getByRole("button", { name: "Code" });
       const agents = navigation.getByRole("button", { name: "Agents" });
       const terminal = navigation.getByRole("button", { name: "Terminal" });
       expect(code).toHaveAttribute("aria-keyshortcuts", "Meta+1");
       expect(agents).toHaveAttribute("aria-keyshortcuts", "Meta+2");
       expect(terminal).toHaveAttribute("aria-keyshortcuts", "Meta+3");
+      expect(navigation.getByRole("button", { name: "Docs" })).toHaveAttribute("aria-keyshortcuts", "Meta+6");
       fireEvent.keyDown(document.body, { key: "P", metaKey: true, shiftKey: true });
       const palette = within(screen.getByRole("dialog", { name: "Command palette" }));
       expect(palette.getByRole("option", { name: "Code Review" })).toHaveTextContent("⌘1");
@@ -124,6 +146,7 @@ describe("App capability integration", () => {
       expect(fireEvent.keyDown(document.body, { key: "1", metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");
       expect(screen.queryByRole("combobox", { name: "Search schema" })).not.toBeInTheDocument();
+      await act(async () => { await vi.dynamicImportSettled(); });
       const review = await screen.findByRole("region", { name: "Code Review" });
       expect(await within(review).findByText("Code Review")).toBeVisible();
       await screen.findByRole("button", { name: "Open Folder…" });
@@ -193,7 +216,7 @@ describe("App capability integration", () => {
       code.focus();
       fireEvent.keyDown(code, { key: "ArrowRight", altKey: true, shiftKey: true });
       fireEvent.keyDown(code, { key: "ArrowRight", altKey: true, shiftKey: true });
-      expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Agents", "Terminal", "Code", "Model", "Database"]);
+      expect(navigation.getAllByRole("button").map((button) => button.textContent)).toEqual(["Agents", "Terminal", "Code", "Model", "Database", "Docs"]);
       expect(code).toHaveFocus();
       expect(code).toHaveAttribute("aria-keyshortcuts", "Meta+3");
       expect(agents).toHaveAttribute("aria-keyshortcuts", "Meta+1");

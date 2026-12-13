@@ -102,6 +102,8 @@ export interface AgentContentCanvasProps {
   onRunInTerminal?: (command: string) => void;
   worktreePath?: string | null;
   allowRemoteImages?: boolean;
+  /** Optional document host resolves relative references within its own folder grant. */
+  renderDocumentRef?: (ref: { href: string; label: string; image: boolean }) => ReactNode;
   renderBlockedImage?: (image: { src: string; alt: string }) => ReactNode;
   headingPrefix?: string;
   generateHeadingIds?: boolean;
@@ -252,6 +254,7 @@ interface InlineHandlers {
   allowLocalImages: boolean;
   worktreePath?: string | null;
   allowRemoteImages: boolean;
+  renderDocumentRef?: AgentContentCanvasProps["renderDocumentRef"];
   renderBlockedImage?: AgentContentCanvasProps["renderBlockedImage"];
   headingPrefix?: string;
   generateHeadingIds: boolean;
@@ -323,6 +326,11 @@ function renderInline(
           const rawUrl = rawDest.startsWith("<") && rawDest.includes(">")
             ? rawDest.slice(1, rawDest.indexOf(">")).trim()
             : rawDest.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+          if (handlers.renderDocumentRef) {
+            nodes.push(<Fragment key={tokenIndex++}>{handlers.renderDocumentRef({ href: rawUrl, label: alt, image: true })}</Fragment>);
+            cursor = closeParen + 1;
+            continue;
+          }
           if (canPreviewImage(rawUrl, handlers.allowLocalImages)) {
             nodes.push(<ImageBlockCard key={`${keyPrefix}-img-${tokenIndex++}`} inline alt={alt}
               src={rawUrl} worktreePath={handlers.worktreePath} onOpenFilePath={onOpenFilePath} />);
@@ -462,6 +470,11 @@ function renderInline(
           const rawUrl = decodeHtmlEntities(rawDest.startsWith("<") && rawDest.includes(">")
             ? rawDest.slice(1, rawDest.indexOf(">"))
             : closeParen < 0 ? rawDest : (rawDest.split(/\s+/u)[0] ?? ""));
+          if (handlers.renderDocumentRef && !/^https?:\/\//i.test(rawUrl)) {
+            nodes.push(<Fragment key={tokenIndex++}>{handlers.renderDocumentRef({ href: rawUrl, label, image: false })}</Fragment>);
+            cursor = end;
+            continue;
+          }
           const target = agentLinkTarget(rawUrl, handlers.headingPrefix);
           if (target) {
             nodes.push(
@@ -813,6 +826,9 @@ function renderBlock(
         />
       );
     case "image":
+      if (handlers.renderDocumentRef) {
+        return <p key={key}>{handlers.renderDocumentRef({ href: block.src, label: block.alt, image: true })}</p>;
+      }
       if (!handlers.allowRemoteImages && /^https?:\/\//i.test(block.src.trim())) {
         const src = safeImageSrc(block.src);
         const replacement = src && handlers.renderBlockedImage?.({ src, alt: block.alt });
@@ -966,6 +982,7 @@ export function AgentContentCanvas({
   onRunInTerminal,
   worktreePath,
   allowRemoteImages = true,
+  renderDocumentRef,
   renderBlockedImage,
   headingPrefix,
   generateHeadingIds = false,
@@ -990,6 +1007,7 @@ export function AgentContentCanvas({
       allowLocalImages: Boolean(resolveLocalImage),
       worktreePath,
       allowRemoteImages,
+      renderDocumentRef,
       renderBlockedImage,
       headingPrefix,
       generateHeadingIds,
@@ -1013,6 +1031,7 @@ export function AgentContentCanvas({
       onLocateTable,
       onOpenFilePath,
       renderIcon,
+      renderDocumentRef,
       renderBlockedImage,
       resolveLocalImage,
       tableLookup,

@@ -8,7 +8,7 @@ import type { CodeReviewDirectory, CodeReviewPlatform } from "../../platform/cod
 import type { TerminalPlatform, TerminalRemotePath, TerminalRemoteTransferPlatform, TerminalRemoteTransferRequest } from "../../platform/terminal";
 import { DirectoryTree } from "../code-view/CodeDirectoryTree";
 import { CodeFileContent, CodeFileViewSwitcher, type CodeFileView } from "../code-view/CodeFileContent";
-import { CodeDocumentBreadcrumb } from "../code-view/CodeFileReview";
+import { CodeDocumentBreadcrumb } from "../code-view/FileReaderToolbar";
 import { MarkdownImageLoadingProvider } from "../code-view/CodeMarkdownPreview";
 import { CodePanelDivider } from "../code-view/CodePanelDivider";
 import { navigateFiles } from "../code-view/code-directory-tree-utils";

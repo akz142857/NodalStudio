@@ -1,3 +1,4 @@
+import { SaveReply } from "../../docs/SaveReply";
 import { useI18n } from "../../../i18n";
 import { ActionIcon } from "../../ActionIcon";
 import type { CodexNativeMessage } from "../../code-view/agents/agent-types";
@@ -73,6 +74,7 @@ export function NativeHistoryTurn({ turn, engineLabel, ...messageProps }: Histor
             <ActionIcon name="copy" />
             <span>{t("agentsWorkspace.sessions.copyReply")}</span>
           </button>
+          <SaveReply text={replyText} />
         </div>}
       </article>;
     })}

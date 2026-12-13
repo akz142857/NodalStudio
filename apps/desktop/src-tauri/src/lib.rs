@@ -89,6 +89,7 @@ mod database_export;
 mod desktop_menu;
 mod diagram_export;
 mod discovery;
+mod docs;
 mod export_file;
 mod git_readiness;
 mod github;
@@ -2520,6 +2521,7 @@ pub fn run() {
         .manage(commands::agent_orchestrator_mcp::AgentOrchestratorState::default())
         .manage(discovery::DiscoveryAiState::default())
         .manage(knowledge::KnowledgeDrafts::default())
+        .manage(docs::Workspace::default())
         .manage(code_view::review::ReviewState::default())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -2545,6 +2547,9 @@ pub fn run() {
             let store =
                 tauri::async_runtime::block_on(LocalSnapshotStore::open_path(database_path))?;
             let initial_settings = tauri::async_runtime::block_on(effective_settings(&store, None));
+            if initial_settings.as_ref().is_ok_and(|settings| settings.app.general.last_view_mode == "docs") {
+                docs::prepare_restart(app.handle());
+            }
             let initial_offline = initial_settings
                 .as_ref()
                 .is_ok_and(|settings| settings.app.privacy.offline_mode);
@@ -2644,6 +2649,12 @@ pub fn run() {
                 return true;
             }
             let handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                docs::docs_open,
+                docs::docs_action,
+                docs::docs_folders,
+                docs::links::docs_links,
+                docs::docs_review,
+                docs::search::docs_search,
                 save_diagram_export,
                 save_diagram_export_binary,
                 save_schema_report,

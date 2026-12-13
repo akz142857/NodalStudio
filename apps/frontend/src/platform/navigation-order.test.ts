@@ -66,12 +66,12 @@ it("keeps a drop made during an older SQLite refresh and accepts a subsequent re
   finishRead([orderRecord(modes)]);
   await refresh;
   expect(normalizeNavigationOrder("modes", readNavigationOrder("modes")))
-    .toEqual(["agents", "terminal", "code", "explore", "database"]);
+    .toEqual(["agents", "terminal", "code", "explore", "database", "docs"]);
   const write = invoke.mock.calls.find(([command]) => command === "upsert_workspace_record");
   expect(write?.[1]).toMatchObject({ input: { scopeKey: NAVIGATION_ORDER_SCOPE, recordKey: "modes" } });
 
   const remoteOrder = ["explore", "code", "agents", "terminal", "database"];
   invoke.mockResolvedValueOnce([orderRecord(remoteOrder)]);
   await rehydrateWorkspaceRecordsFromSqlite();
-  expect(normalizeNavigationOrder("modes", readNavigationOrder("modes"))).toEqual(remoteOrder);
+  expect(normalizeNavigationOrder("modes", readNavigationOrder("modes"))).toEqual([...remoteOrder, "docs"]);
 });

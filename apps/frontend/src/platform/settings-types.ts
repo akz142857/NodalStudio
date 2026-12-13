@@ -62,10 +62,13 @@ export interface AppSettings {
     confirmBeforeQuit: boolean;
     dateTimeFormat: DateTimeFormat;
     lastSourceId: string | null;
-    lastViewMode: "code" | "agents" | "terminal" | "explore" | "database" | "query" | "changes" | "history";
+    lastViewMode: "docs" | "code" | "agents" | "terminal" | "explore" | "database" | "query" | "changes" | "history";
   };
   appearance: {
     density: Density;
+    centerDocuments: boolean;
+    centerVideos: boolean;
+    readingWidth: number;
     uiFontSize: number;
     nodeFontSize: number;
     monospaceFontSize: number;

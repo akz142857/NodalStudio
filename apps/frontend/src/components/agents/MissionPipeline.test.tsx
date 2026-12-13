@@ -1,4 +1,4 @@
-import { useState, type ComponentProps } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import {
 } from "../../platform/agent-pipeline";
 import { listAgentTasks } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { PipelineDocumentHost } from "./pipeline-document-host";
 import { PipelineTokenUsage } from "./PipelineTokenUsage";
 import { matchesPipelineSubmission, orderedPipelineRuns } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
@@ -53,7 +54,10 @@ function submission(step: PipelineRun): ProjectPipeline {
 
 function MissionPipeline(props: Omit<ComponentProps<typeof MissionPipelineView>, "pipeline">) {
   const pipeline = useProjectPipeline(props.projectPath, props.repoKey);
-  return <MissionPipelineView pipeline={pipeline} {...props} />;
+  const host = useRef<HTMLDivElement>(null);
+  return <PipelineDocumentHost.Provider value={host}>
+    <div ref={host}><MissionPipelineView pipeline={pipeline} {...props} /></div>
+  </PipelineDocumentHost.Provider>;
 }
 
 function TestBoard(props: Omit<ComponentProps<typeof ProjectPipelineBoard>, "view" | "onViewChange" | "pipeline">) {
@@ -606,7 +610,10 @@ it("shows the persisted report and flags a changed checkout", async () => {
   renderPipeline();
   fireEvent.click(await screen.findByRole("button", { name: /Implement task/ }));
   fireEvent.click(await screen.findByText("View report"));
-  expect(await within(screen.getByRole("dialog")).findByText("Saved worker report")).toBeVisible();
+  const drawer = within(screen.getByRole("dialog"));
+  expect(await drawer.findByText("Saved worker report")).toBeVisible();
+  expect(drawer.getByRole("region", { name: "Report" })).toHaveFocus();
+  expect(screen.queryByRole("tooltip")).toBeNull();
   expect(await screen.findByText("This report describes an earlier version of the worktree.")).toBeVisible();
   expect(screen.getByText(/failure count refers to individual tool calls/)).toBeVisible();
   expect(screen.getByText("Native CLI turn completed · Exit code 0")).toBeVisible();
@@ -1064,4 +1071,38 @@ it("orders the baseline before writes and never presents an existing failure as 
   renderPipeline();
   expect((await screen.findAllByText("Pre-existing failure")).length).toBeGreaterThan(0);
   expect(screen.queryByRole("button", { name: /pull request/i })).toBeNull();
+});
+
+it("keeps changed requirements local until the user confirms a new revision", async () => {
+  const task: AgentTaskRecord = {
+    id: "task", repoKey: "repo", title: "CSV export", goal: "Export selected rows", acceptanceCriteria: "Headers",
+    stage: "plan", revision: 1, deviceWorktreePath: "/workspace/task", baseCommit: null, targetCommit: null,
+    isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "", updatedAt: "",
+  };
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "failed" }));
+  const handoff = {
+    planId: "plan", planVersion: 1, phase: "needs_changes" as const, branch: null, headSha: null,
+    checkout: { headCommit: "head", fingerprint: "same", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [{ ...completedStep, state: "failed" as const }],
+  };
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue(handoff);
+  const start = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <MissionPipeline taskId="task" task={task} projectPath="/workspace" repoKey="repo" onStart={start} />
+  </QueryClientProvider>);
+  const change = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Revise plan" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByText("Edit requirements"));
+    fireEvent.change(dialog.getByDisplayValue("Headers"), { target: { value: "Headers " } });
+    expect(dialog.queryByRole("button", { name: "Save revision and replan" })).toBeNull();
+    fireEvent.change(dialog.getByDisplayValue("Headers"), { target: { value: "UTF-8 headers" } });
+    return dialog;
+  };
+  fireEvent.click((await change()).getByRole("button", { name: "Cancel" }));
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.click((await change()).getByRole("button", { name: "Save revision and replan" }));
+  await waitFor(() => expect(start).toHaveBeenCalledWith("plan", handoff, undefined, undefined,
+    { goal: task.goal, acceptanceCriteria: "UTF-8 headers" }));
+  expect(task.acceptanceCriteria).toBe("Headers");
 });

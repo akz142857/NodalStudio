@@ -4,6 +4,7 @@ export const WORKSPACE_SHORTCUTS = [
   ["navigation.openTerminal", "Mod+3"],
   ["navigation.openModel", "Mod+4"],
   ["navigation.openDatabase", "Mod+5"],
+  ["docs.title", "Mod+6"],
 ] as const;
 export const GLOBAL_NOTE_SHORTCUT = "Mod+Alt+N";
 export const DESKTOP_SHORTCUTS = [...WORKSPACE_SHORTCUTS, ["globalNote.title", GLOBAL_NOTE_SHORTCUT]] as const;

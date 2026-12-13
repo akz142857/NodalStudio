@@ -360,7 +360,11 @@ impl Execution {
 }
 
 fn has_proof(raw: &str, number: usize) -> bool {
-    let prefix = format!("EVIDENCE {number}");
+    numbered_result(raw, "EVIDENCE", number)
+}
+
+fn numbered_result(raw: &str, label: &str, number: usize) -> bool {
+    let prefix = format!("{label} {number}");
     raw.lines().any(|line| {
         line.trim()
             .trim_start_matches(['*', '`', '-', ' '])
@@ -403,9 +407,15 @@ impl Execution {
                 .enumerate()
                 .filter_map(|(index, _)| has_proof(raw, index + 1).then_some(index + 1))
                 .collect();
-            let missing = !observed || covered.len() != config.criteria.len() || covered.is_empty();
+            let rejected: Vec<_> = (1..=config.criteria.len())
+                .filter(|&index| numbered_result(raw, "FAILED", index))
+                .collect();
+            let missing = !observed
+                || !rejected.is_empty()
+                || covered.len() != config.criteria.len()
+                || covered.is_empty();
             return (
-                json!({"classification":if missing{"missing_evidence"}else{"reviewed"},"covered":covered}),
+                json!({"classification":if missing{"missing_evidence"}else{"reviewed"},"covered":covered,"rejected":rejected,"observed":observed}),
                 missing,
             );
         }
@@ -420,6 +430,12 @@ mod tests {
     fn numbered_proofs_respect_markdown_and_exact_indices() {
         assert!(has_proof("**EVIDENCE 1** — checked 320 px", 1));
         assert!(has_proof("EVIDENCE 2: 0.1 + 0.2 returned 0.3", 2));
+        assert!(numbered_result(
+            "FAILED 2: expected 30, got 15",
+            "FAILED",
+            2
+        ));
+        assert!(!numbered_result("FAILED 20: wrong index", "FAILED", 2));
         assert!(!has_proof("EVIDENCE 10: checked 320 px", 1));
         assert!(!has_proof("EVIDENCE 2: OK", 2));
     }

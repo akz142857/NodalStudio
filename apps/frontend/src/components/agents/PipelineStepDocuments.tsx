@@ -1,16 +1,18 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
-import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { computeWorkspaceDiffFingerprint, getAgentOrchestratorArtifact } from "../../platform/agent-cli-driver";
 import { readPipelineResult, type PipelineRun } from "../../platform/agent-pipeline";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { MarkdownContent, MarkdownImageLoadingProvider } from "../code-view/CodeMarkdownPreview";
+import { PipelineDocumentHost } from "./pipeline-document-host";
 import { finishDrawerClose } from "./drawer-motion";
 import { TurnToolActivityBar } from "./TurnToolActivityBar";
+import "./pipeline-detail.css";
 
 type Page = "report" | "context";
 type Result = NonNullable<ReturnType<typeof readPipelineResult>>;
@@ -19,21 +21,36 @@ interface DocumentProps {
   run: PipelineRun;
   title: string;
   context?: Result["context"];
+  onUpdate?: (related?: boolean) => void;
   report?: { artifactId: string; worktreePath: string };
 }
 
 export function PipelineStepDocuments(props: DocumentProps) {
   const { t } = useI18n();
-  const [page, setPage] = useState<Page>();
+  const host = useContext(PipelineDocumentHost);
+  const [viewer, setViewer] = useState<{ page: Page; trigger: HTMLButtonElement; host: HTMLElement }>();
+  if (!host && viewer) setViewer(undefined);
+  function open(trigger: HTMLButtonElement, page: Page) {
+    if (host?.current) setViewer({ page, trigger, host: host.current });
+  }
+  function dismiss(restoreFocus = true) {
+    setViewer(undefined);
+    const trigger = viewer?.trigger;
+    if (restoreFocus && trigger && !trigger.closest("[hidden], [inert]")) trigger.focus({ preventScroll: true });
+  }
   if (!props.context && !props.report) return null;
   return <div className="pipeline-step-documents">
-    {props.report && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={() => setPage("report")}>
+    {props.report && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={event => open(event.currentTarget, "report")}>
       <ActionIcon name="report" />{t("agentPipeline.report")}
     </Button>}
-    {props.context && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={() => setPage("context")}>
+    {props.context && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={event => open(event.currentTarget, "context")}>
       <ActionIcon name="documents" />{t("agentPipeline.contextSources")}
     </Button>}
-    {page && createPortal(<DocumentDrawer {...props} page={page} select={setPage} dismiss={() => setPage(undefined)} />, document.body)}
+    {props.onUpdate && <Button size="small" variant="ghost" onClick={() => props.onUpdate?.(true)}>
+      <ActionIcon name="search" />{t("docs.findRelated")}
+    </Button>}
+    {viewer && createPortal(<DocumentDrawer {...props} page={viewer.page}
+      select={page => setViewer({ ...viewer, page })} dismiss={dismiss} />, viewer.host)}
   </div>;
 }
 
@@ -42,8 +59,8 @@ function reportMarkdown(text: string) {
   return text.replace(/^[ \t]*::browser-complete\{title="(?:[^"\\\r\n]|\\[^\r\n])*"\}[ \t]*\r?$/gmu, "").trim();
 }
 
-function DocumentDrawer({ run, title, context, report, page, select, dismiss }: DocumentProps & {
-  page: Page; select: (page: Page) => void; dismiss: () => void;
+function DocumentDrawer({ run, title, context, report, page, select, dismiss, onUpdate }: DocumentProps & {
+  page: Page; select: (page: Page) => void; dismiss: (restoreFocus?: boolean) => void;
 }) {
   const { t } = useI18n();
   const id = useId();
@@ -54,6 +71,9 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss }: 
     if (closing) return finishDrawerClose(drawer.current, dismiss);
   }, [closing, dismiss]);
   const reader = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    reader.current?.focus({ preventScroll: true });
+  }, []);
   const offsets = useRef({ report: 0, context: 0 });
   useLayoutEffect(() => {
     if (reader.current) reader.current.scrollTop = offsets.current[page];
@@ -106,14 +126,24 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss }: 
   const text = activeReport ? reportText : contextText;
   const labels = { report: t("agentPipeline.document.report"), context: t("agentPipeline.contextSources") };
   const tabs = report && context;
-  return <ModalSurface label={`${labels[page]} · ${title}`} onDismiss={close}>
+  return (
     <div className="pipeline-document-overlay" data-closing={closing || undefined} onMouseDown={event => {
       if (event.target === event.currentTarget && event.button === 0) close();
     }}>
-      <section ref={drawer} className="ds-surface pipeline-document-drawer" data-closing={closing || undefined} inert={closing}>
+      <section ref={drawer} className="ds-surface pipeline-document-drawer" role="dialog" aria-label={`${labels[page]} · ${title}`}
+        data-closing={closing || undefined} inert={closing} tabIndex={-1}
+        onBlur={event => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) dismiss(false);
+        }}
+        onKeyDown={event => {
+          if (event.key !== "Escape" || event.defaultPrevented || isKeyboardComposing(event.nativeEvent)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        }}>
         <header>
           <h2 title={title}>{title}</h2>
-          <IconButton icon="close" label={t("business.close")} data-modal-focus onClick={close} />
+          <IconButton icon="close" label={t("business.close")} onClick={close} />
         </header>
         <div className="pipeline-tabbar">
           {tabs ? <div role="tablist" aria-label={title}>
@@ -130,6 +160,10 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss }: 
               }}>{labels[item]}</button>)}
           </div> : <strong>{labels[page]}</strong>}
           <span role="status">{notice}</span>
+          {activeReport && onUpdate && reportText && checkout.data && !stale && !checkout.isError &&
+            <Button size="small" variant="ghost" onClick={() => { dismiss(); onUpdate(); }}>
+              <ActionIcon name="edit" />{t("docs.updateExisting")}
+            </Button>}
           <IconButton icon="copy" label={t("codeReview.copy")} disabled={!text} onClick={() => void copy(text)} />
         </div>
         <div ref={reader} key={page} className="pipeline-document-reader" id={id + "-panel"} tabIndex={0}
@@ -156,5 +190,5 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss }: 
         </div>
       </section>
     </div>
-  </ModalSurface>;
+  );
 }

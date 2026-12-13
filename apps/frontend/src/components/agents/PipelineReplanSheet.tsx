@@ -1,3 +1,4 @@
+import type { Requirements } from "./task-acceptance";
 import { useId, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -9,8 +10,10 @@ function commandText(command: PipelineTestCommand) {
   return [command.program, ...command.args].map(part => /^[\w./:@=-]+$/.test(part) ? part : JSON.stringify(part)).join(" ");
 }
 
-export function PipelineReplanSheet({ title, level, project, evidence, previousLevel, changed, disabled, onReviewSettings, onDismiss, onConfirm }: {
+export function PipelineReplanSheet({ editOnly, requirements, title, level, project, evidence, previousLevel, changed, disabled, onReviewSettings, onDismiss, onConfirm }: {
   title?: string;
+  requirements?: Requirements;
+  editOnly?: boolean;
   level?: AutonomyLevel | null;
   project?: Pick<ProjectPipeline, "policy" | "testCommand">;
   evidence?: PipelineHandoff | null;
@@ -19,11 +22,15 @@ export function PipelineReplanSheet({ title, level, project, evidence, previousL
   disabled: boolean;
   onReviewSettings: () => void;
   onDismiss: () => void;
-  onConfirm: (note?: string) => void;
+  onConfirm: (note?: string, revision?: Requirements) => void;
 }) {
   const { t } = useI18n();
   const id = useId();
   const [note, setNote] = useState("");
+  const [goal, editGoal] = useState(requirements?.goal ?? "");
+  const [criteria, editCriteria] = useState(requirements?.acceptanceCriteria ?? "");
+  const revision = requirements && (goal.trim() !== requirements.goal.trim() || criteria.trim() !== (requirements.acceptanceCriteria ?? "").trim())
+    ? { goal: goal.trim(), acceptanceCriteria: criteria.trim() } : undefined;
   const levelName = (value: AutonomyLevel) => `${value} · ${t(`agentPipeline.board.level${value}`)}`;
   const previous = evidence?.autonomy ?? previousLevel;
   const unconfigured = t("agentPipeline.l4.unconfigured");
@@ -70,15 +77,26 @@ export function PipelineReplanSheet({ title, level, project, evidence, previousL
           </div>}
           <p id={`${id}-hint`} className="agents-task-meta">{t("agentPipeline.l4.replanHint")}</p>
         </section>
+        {requirements && <details open={editOnly || undefined}>
+          <summary>{t("taskEvidence.editRequirements")}</summary>
+          <label className="agents-task-field">{t("taskEvidence.goal")}
+            <textarea data-modal-focus={editOnly || undefined} rows={3} value={goal} onChange={event => editGoal(event.target.value)} />
+          </label>
+          <label className="agents-task-field">{t("taskEvidence.criteria")}
+            <textarea rows={4} value={criteria} onChange={event => editCriteria(event.target.value)} />
+          </label>
+        </details>}
+        {revision && <p className="agents-task-meta" role="status">{t("taskEvidence.revisionHint")}</p>}
         <label className="agents-task-field">{t("agentPipeline.l4.note")}
-          <textarea data-modal-focus rows={5} maxLength={4000} placeholder={t("agentPipeline.l4.noteHint")}
+          <textarea data-modal-focus={editOnly ? undefined : true} rows={5} maxLength={4000} placeholder={t("agentPipeline.l4.noteHint")}
             value={note} onChange={event => setNote(event.target.value)} />
         </label>
       </div>
       <footer className="agents-task-actions">
         <Button onClick={onDismiss}>{t("codeReview.cancel")}</Button>
-        <Button variant="primary" disabled={disabled || changed} onClick={() => onConfirm(note.trim() || undefined)}>
-          {t("agentPipeline.l4.confirmReplan")}
+        <Button variant="primary" disabled={disabled || changed || (editOnly && !revision) || Boolean(revision && (!revision.goal || !revision.acceptanceCriteria))}
+          onClick={() => onConfirm(note.trim() || undefined, revision)}>
+          {t(editOnly || revision ? "taskEvidence.saveRevision" : "agentPipeline.l4.confirmReplan")}
         </Button>
       </footer>
     </div>

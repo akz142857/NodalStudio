@@ -34,6 +34,7 @@ export function HandoffReview(props: Props) {
       <div className="agents-handoff-scroll">
         <strong>{t("handoff.reviewTarget")}</strong>
         <p>{props.target}</p>
+        {props.attachments.some(item=>item.kind==="docs") && <p>{t("docs.privacy")}</p>}
         {props.origins.map(({ id, source, originDatabase }) => <p key={id}>
           #{id} · {t(`handoff.source.${source}`)} {originDatabase}
         </p>)}

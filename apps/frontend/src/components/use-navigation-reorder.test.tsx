@@ -70,7 +70,7 @@ describe("navigation reordering", () => {
     expect(select).not.toHaveBeenCalled();
     expect(order()).toEqual(["agents", "terminal", "code", "database"]);
     expect(normalizeNavigationOrder("modes", localStorage.getItem(NAVIGATION_ORDER_KEYS.modes)))
-      .toEqual(["agents", "terminal", "code", "explore", "database"]);
+      .toEqual(["agents", "terminal", "code", "explore", "database", "docs"]);
     expect(normalizeNavigationOrder("agents", readNavigationOrder("agents"))).toEqual(["sessions", "projects"]);
   });
 
