@@ -513,7 +513,7 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(drawer).not.toBeVisible());
   });
 
-  it("shows worktree details directly and keeps step documents inside the visible pipeline", async () => {
+  it("shows worktree details directly and blocks the entire Agents workspace behind step documents", async () => {
     await saveAgentTask({
       id: "report-task", repoKey: "repo", title: "Review totals", goal: "Check the total",
       acceptanceCriteria: "", stage: "review", revision: 1, deviceWorktreePath: tree,
@@ -544,14 +544,31 @@ describe("project-native Codex conversations", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Implement task/ }));
     fireEvent.click(screen.getByRole("button", { name: "View report" }));
     const drawer = screen.getByRole("dialog", { name: /Report.*Implement task/ });
-    expect(drawer.closest(".agents-pipeline-slot")).toBeInTheDocument();
-    expect(drawer.closest(".agents-pipeline-page")).toBeNull();
+    const workspaceRoot = view.container.querySelector(".agents-workspace")!;
+    const sidebar = workspaceRoot.querySelector(".agents-workspace-left")!;
+    const main = workspaceRoot.querySelector(".agents-workspace-main")!;
+    const overlay = drawer.closest(".pipeline-document-overlay")!;
+    expect(overlay.parentElement).toBe(workspaceRoot);
+    expect(drawer.closest("[inert]")).toBeNull();
+    expect(sidebar).toHaveAttribute("inert");
+    expect(main).toHaveAttribute("inert");
+    expect(workspaceRoot.querySelector(".agents-workspace-toolbar")?.closest("[inert]")).toBe(main);
     expect(drawer).not.toHaveAttribute("aria-modal");
     expect(within(drawer).getByRole("tabpanel")).toHaveFocus();
     fireEvent.keyDown(document.activeElement!, { key: "Escape", isComposing: true });
     expect(drawer).toBeVisible();
-    view.rerender(renderMode(false));
+    fireEvent.mouseDown(overlay, { button: 0 });
     expect(drawer).not.toBeInTheDocument();
+    expect(sidebar).not.toHaveAttribute("inert");
+    expect(main).not.toHaveAttribute("inert");
+    expect(screen.getByRole("button", { name: "View report" })).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Context sources" }));
+    expect(sidebar).toHaveAttribute("inert");
+    const context = screen.getByRole("dialog", { name: /Context sources.*Implement task/ });
+    view.rerender(renderMode(false));
+    expect(context).not.toBeInTheDocument();
+    expect(sidebar).not.toHaveAttribute("inert");
+    expect(main).not.toHaveAttribute("inert");
     view.rerender(renderMode(true));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByRole("button", { name: "View report" })).toBeVisible();

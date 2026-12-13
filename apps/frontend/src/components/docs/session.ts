@@ -10,7 +10,7 @@ import {
 } from "../code-view/code-review-tabs";
 import { previewableMediaKind } from "../code-view/code-review-file-types";
 import { DocsProjects } from "./projects";
-import { docs, type Root, type Draft, type DocumentText, type Folder } from "../../platform/docs";
+import { docs, type Root, type Draft, type DocumentText, type Folder, type TaskSource } from "../../platform/docs";
 
 export const leaf = (path: string) => path.split("/").at(-1) ?? path;
 export const parent = (path: string) => path.substring(0, path.lastIndexOf("/"));
@@ -28,7 +28,7 @@ export interface Tab extends Draft {
   conflict?: DocumentText;
   error?: string;
   saving?: boolean;
-  jump?: { line: number; column?: number };
+  jump?: { line: number; column?: number; range?: TaskSource["range"] };
   scroll?: number;
   previewScroll?: number;
   contentWidth?: number;
@@ -181,12 +181,11 @@ export class Session {
             tabGroupByPath: this.tabState.tabGroupByPath,
           },
           tabs: this.tabState.tabs.map((path) => {
-            const { scroll, cursor, preview, previewScroll } = byPath.get(path)!;
+            const { scroll, cursor, previewScroll } = byPath.get(path)!;
             return {
               path,
               scroll,
               cursor,
-              preview,
               previewScroll,
             };
           }),
@@ -242,7 +241,7 @@ export class Session {
       this.refresh++;
       this.folders = [next, ...this.folders.filter((f) => f.key !== next.key && f.path !== next.path)];
       let layout: {
-        tabs: Pick<Tab, "path" | "scroll" | "cursor" | "preview" | "previewScroll">[];
+        tabs: Pick<Tab, "path" | "scroll" | "cursor" | "previewScroll">[];
         active?: string;
         layout?: Partial<CodeTabState>;
       } = {
@@ -264,7 +263,6 @@ export class Session {
         if (tab && tab !== this.active) {
           tab.scroll = hint.scroll;
           tab.cursor = hint.cursor;
-          tab.preview = !!hint.preview;
           tab.previewScroll = hint.previewScroll;
         }
       }
@@ -293,13 +291,21 @@ export class Session {
       this.emit();
     }
   }
-  private add(path: string, data: DocumentText, preview = false) {
-    const tab: Tab = { ...data, path, contentWidth: this.widths.get(path), dirty: false, preview: false, revision: 0 };
+  private add(path: string, data: DocumentText, temporary = false) {
+    // Temporary tabs and the document's reading mode are independent.
+    const tab: Tab = {
+      ...data,
+      path,
+      contentWidth: this.widths.get(path),
+      dirty: false,
+      preview: isText(path) && data.text.length > 0,
+      revision: 0,
+    };
     const previous = this.temporary;
     if (previous && (previous.dirty || previous.saving || previous.error)) {
       this.tabState = promotePreviewTab(this.tabState, previous.path);
     }
-    this.tabState = openTabInState(this.tabState, path, { preview });
+    this.tabState = openTabInState(this.tabState, path, { preview: temporary });
     if (previous && !this.tabState.tabs.includes(previous.path)) {
       this.tabs[this.tabs.indexOf(previous)] = tab;
       this.backups.delete(previous);
@@ -321,7 +327,7 @@ export class Session {
     if (this.root !== root || (previewIntent !== undefined && previewIntent !== this.activation)) return;
     return this.tabs.find((t) => t.path === path) ?? this.add(path, file, previewIntent !== undefined && !this.busy);
   }
-  async open(path: string, line?: number, temporary = false, column?: number) {
+  async open(path: string, line?: number, temporary = false, column?: number, source?: TaskSource) {
     const root = this.root;
     if (!root) return;
     const intent = ++this.activation;
@@ -332,9 +338,13 @@ export class Session {
       return;
     }
     if (tab && this.root === root) {
+      if (source && (tab.version !== source.version || tab.dirty || tab.conflict || tab.error)) {
+        this.emit();
+        throw new Error("sourceUnavailable");
+      }
       if (existing) this.tabState = openTabInState(this.tabState, path, { preview: temporary });
       this.active = tab;
-      tab.jump = line ? { line, column } : undefined;
+      tab.jump = line ? { line, column, range: source?.range } : undefined;
       if (line) {
         tab.preview = false;
       }
@@ -347,6 +357,7 @@ export class Session {
     if (this.busy || !this.tabs.includes(tab) || tab.text === text) return;
     this.tabState = promotePreviewTab(this.tabState, tab.path);
     tab.text = text;
+    tab.jump = undefined;
     tab.dirty = true;
     tab.revision++;
     if (!tab.error) this.schedule(tab);
@@ -520,6 +531,7 @@ export class Session {
         } else {
           tab.version = disk.version;
           tab.text = disk.text;
+          tab.jump = undefined;
           tab.error = undefined;
           tab.revision++;
         }

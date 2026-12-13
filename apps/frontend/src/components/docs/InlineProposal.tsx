@@ -1,0 +1,207 @@
+import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { codeReviewKeys } from "../code-view/code-review-query-keys";
+import { projectMutationScope } from "../code-view/use-startup-project";
+import { Button } from "../../design-system/Button";
+import { useI18n } from "../../i18n";
+import { listLocalAgentSessions } from "../../platform/local-agent-sessions";
+import { listAgentTasks, saveAgentTask } from "../code-view/agents/agent-storage";
+import { pipelineTaskDraft } from "../agents/pipeline-task-draft";
+import { ActionIcon } from "../ActionIcon";
+import { hasActiveKeyboardComposition } from "../keyboard-composition";
+import { checkDocs, DocsContext, snapshotDoc, taskLink, useDocLinks, type DocSource } from "./handoff";
+import type { Proposal } from "./inline-assistant";
+import { errorText } from "./error";
+import type { Session } from "./session";
+
+type Draft = Exclude<Proposal, { kind: "answer" }>;
+
+export function InlineProposal({ value, change, source, session, pending, setPending, complete }: {
+  value: Draft;
+  change: (next: Draft) => void;
+  source: DocSource;
+  session: Session;
+  pending: boolean;
+  setPending: (busy: boolean) => void;
+  complete: (label: string) => void;
+}) {
+  const { t } = useI18n();
+  const bridge = useContext(DocsContext);
+  const repo = bridge?.repo;
+  const links = useDocLinks(value.kind !== "chat");
+  const [editing, edit] = useState(false);
+  const [target, select] = useState("");
+  const [error, fail] = useState("");
+  const [keep, retain] = useState(!source.dirty);
+  const [saved, remember] = useState<ReturnType<typeof pipelineTaskDraft>>();
+  const lock = useRef(false);
+  const live = useRef(bridge);
+  useLayoutEffect(() => {
+    live.current = bridge;
+    return () => { live.current = null; };
+  }, [bridge]);
+
+  const client = useQueryClient();
+  const library = bridge?.library;
+  const catalog = useQuery({
+    queryKey: codeReviewKeys.projects, queryFn: () => library!.list(), enabled: !!library,
+    networkMode: "always", retry: false,
+  });
+  const switchProject = useMutation({
+    networkMode: "always",
+    scope: projectMutationScope,
+    mutationFn: async (id: string) => {
+      if (!library || !live.current || live.current.repo !== repo) throw new Error("changed");
+      const project = await library.open(id);
+      await client.cancelQueries({ queryKey: codeReviewKeys.current, exact: true });
+      client.setQueryData(codeReviewKeys.current, project);
+      void client.invalidateQueries({ queryKey: codeReviewKeys.projects });
+    },
+    onMutate: () => { setPending(true); fail(""); select(""); },
+    onError: err => fail(errorText(t, err)),
+    onSettled: () => setPending(false),
+  });
+  const project = catalog.data?.projects.find(p => p.id === bridge?.savedProjectId);
+  const projectRoot = project?.path ?? bridge?.projectRoot;
+  const conversations = useQuery({
+    queryKey: ["docs-conversations", repo, projectRoot],
+    enabled: value.kind === "chat" && !!repo && !!projectRoot,
+    queryFn: async () => {
+      return (await listLocalAgentSessions(projectRoot!)).filter(row =>
+        row.source === "nodal" && row.worktreePath && row.worktreeId !== null &&
+        row.engine !== "model_api" && !row.compareRunId && !row.pipelineReadOnly);
+    }, retry: false, networkMode: "always",
+  });
+  const tasks = useQuery({
+    queryKey: ["docs-link-tasks", repo], queryFn: () => listAgentTasks(repo!),
+    enabled: value.kind === "link" && !!repo && !!bridge?.canTask,
+    retry: false, networkMode: "always",
+  });
+  const task = tasks.data?.find(item => item.id === target && item.repoKey === repo);
+  const previous = links.data?.sources.find(item => item.task === target && item.repo === repo);
+  const conversation = conversations.data?.find(item => item.localSessionId === target);
+  const valid = value.kind === "task" ? !!(value.title.trim() && value.goal.trim() && value.criteria.some(c => c.trim()))
+    : value.kind === "link" ? !!task && !source.dirty && !!links.data
+    : !!value.message.trim() && (!target || !!conversation);
+
+  async function confirm() {
+    if (!bridge || !repo || (saved && saved.repoKey !== repo) || !valid || pending || lock.current || hasActiveKeyboardComposition(document.activeElement)) return;
+    lock.current = true;
+    setPending(true);
+    fail("");
+    try {
+      const file = source.repo === repo ? source : await snapshotDoc(session, repo, source.path, source);
+      const verify = async () => {
+        await checkDocs(session, repo, [file]);
+        if (live.current?.repo !== repo || live.current.session !== session ||
+            (value.kind !== "chat" && !live.current.canTask)) throw new Error("changed");
+      };
+      if (value.kind === "chat") {
+        if (conversation) {
+          const latest = (await conversations.refetch({ throwOnError: true })).data?.find(row => row.localSessionId === target);
+          if (!latest || latest.engine !== conversation.engine || latest.worktreePath !== conversation.worktreePath ||
+              latest.cwd !== conversation.cwd || latest.providerSessionId !== conversation.providerSessionId)
+            throw new Error("changed");
+        }
+        await verify();
+        if (!live.current?.forward({ source: { ...file, id: crypto.randomUUID() }, kind: "chat", draft: { message: value.message.trim(), conversation } })) {
+          fail(t("handoff.full"));
+        }
+        return;
+      }
+      if (value.kind === "link") {
+        const current = (await listAgentTasks(repo)).find(row => row.id === target && row.repoKey === repo);
+        if (!current || !task || task.revision !== current.revision || current.goal !== task.goal ||
+            current.title !== task.title || current.acceptanceCriteria !== task.acceptanceCriteria) throw new Error("changed");
+        await verify();
+        await links.update(taskLink(file, task, previous));
+        complete(t("docs.inline.linked"));
+        return;
+      }
+      await verify();
+      const draft = saved ?? pipelineTaskDraft({
+        repoKey: repo, title: value.title.trim(), goal: value.goal.trim(),
+        acceptanceCriteria: value.criteria.map(c => c.trim()).filter(Boolean).join("\n"),
+      });
+      if (!saved) await saveAgentTask(draft);
+      if (keep) {
+        remember(draft);
+        try {
+          await links.update(taskLink(file, draft));
+        } catch {
+          fail(t("docs.bindFailed"));
+          return;
+        }
+      }
+      complete(t("docs.inline.saved"));
+    } catch (err) {
+      fail(errorText(t, err));
+    } finally {
+      lock.current = false;
+      setPending(false);
+    }
+  }
+
+  return <div className="docs-inline-proposal">
+    {value.kind === "task" && (editing ? <fieldset disabled={pending || !!saved}>
+      <label>{t("agentPipeline.board.taskTitle")}<input value={value.title} onChange={e => change({ ...value, title: e.target.value })} /></label>
+      <label>{t("taskEvidence.goal")}<textarea rows={2} value={value.goal} onChange={e => change({ ...value, goal: e.target.value })} /></label>
+      <label>{t("taskEvidence.criteria")}<textarea rows={3} value={value.criteria.join("\n")} onChange={e => change({ ...value, criteria: e.target.value.split("\n") })} /></label>
+    </fieldset> : <>
+      <strong>{value.title}</strong>
+      <div>{value.goal}</div>
+      <div className="docs-inline-note"><b>{t("taskEvidence.criteria")}</b> {value.criteria.join("\n")}</div>
+    </>)}
+    {value.kind === "chat" && <textarea disabled={pending} aria-label={t("handoff.body")} rows={3} value={value.message}
+      onChange={e => change({ ...value, message: e.target.value })} />}
+    {value.kind === "link" && <>
+      <strong>{t("docs.linkExisting")}</strong>
+      <select disabled={pending} aria-label={t("docs.pickTask")} value={target} onChange={e => select(e.target.value)}>
+        <option value="">{tasks.data?.length === 0 ? t("codeReview.agents.handoff.noTasks") : t("docs.pickTask")}</option>
+        {tasks.data?.map(item => <option key={item.id} value={item.id}>{item.title} · {t("taskEvidence.revision", { revision: item.revision })}</option>)}
+      </select>
+      {task && <div>{task.goal}{"\n"}{task.acceptanceCriteria}</div>}
+      {previous && <div className="docs-inline-note">{t("docs.inline.replace", { path: previous.path })}</div>}
+      {tasks.isError && <span role="alert">{t("docs.failed")}</span>}
+    </>}
+    <div className="docs-inline-row">
+      {library && catalog.data?.projects.length ? (
+        <select aria-label={t("docs.inline.project")} title={t("docs.inline.project")} disabled={pending || !!saved}
+          value={project?.id ?? ""} onChange={e => {
+            if (e.target.value === "open-code") bridge?.openCode();
+            else switchProject.mutate(e.target.value);
+          }}>
+          {!project && <option value="" disabled>{bridge?.project ?? t("docs.noProject")}</option>}
+          {catalog.data.projects.map(item => <option key={item.id} value={item.id} title={item.path}>
+            {item.name}{catalog.data.projects.some(other => other.id !== item.id && other.name === item.name) ? " · " + item.path : ""}
+          </option>)}
+          <option value="open-code">{t("docs.changeProject")}</option>
+        </select>
+      ) : <Button size="small" variant="ghost" disabled={pending || !!saved || !bridge} onClick={() => bridge?.openCode()} title={t("docs.changeProject")}>
+        <ActionIcon name="folder" />{bridge?.project ?? t("docs.changeProject")}<ActionIcon name="externalLink" />
+      </Button>}
+      {value.kind === "chat" && <select disabled={pending} value={target} aria-label={t("docs.toChat")} onChange={e => select(e.target.value)}>
+        <option value="">{t("agentsWorkspace.sessions.new")}</option>
+        {conversations.data?.map(item => <option key={item.localSessionId} value={item.localSessionId}>
+          {item.title} · {item.engine} · {item.branch ?? item.worktreePath}
+        </option>)}
+      </select>}
+      {value.kind === "task" && !saved && <Button size="small" variant="ghost" disabled={pending} onClick={() => edit(!editing)}>
+        {t(editing ? "docs.back" : "docs.inline.edit")}
+      </Button>}
+      <Button className="docs-inline-primary" variant="primary" size="small" disabled={!valid || !repo || (!!saved && saved.repoKey !== repo) || (value.kind !== "chat" && !bridge?.canTask)}
+        busy={pending} onClick={() => void confirm()}>
+        {t(saved ? "docs.retry" : value.kind === "task" ? "agentPipeline.board.saveDraft" :
+          value.kind === "chat" ? "docs.inline.open" : "docs.confirmLink")}
+      </Button>
+    </div>
+    {value.kind === "task" && !source.dirty && editing && <label>
+      <input type="checkbox" checked={keep} disabled={pending || !!saved} onChange={e => retain(e.target.checked)} /> {t("docs.keepSource")}
+    </label>}
+    <div className="docs-inline-note">{!repo ? t("docs.noProject") : value.kind !== "chat" && !bridge?.canTask ? t("docs.inline.noPipeline") :
+      value.kind === "chat" ? t("docs.inline.unsent") : value.kind === "task" ? t("docs.inline.history") :
+      t(source.dirty ? "docs.saveBeforeLink" : "docs.linkHint")}</div>
+    {saved && saved.repoKey !== repo && <div role="alert">{t("handoff.projectChanged")}</div>}
+    {error && <div role="alert">{error}</div>}
+  </div>;
+}

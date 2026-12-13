@@ -1,3 +1,4 @@
+import { cases, files } from "../../../../../Scripts/docs_qa_probe.mjs";
 import { afterEach, expect, it, vi } from "vitest";
 import { docs, type TaskSource } from "../../platform/docs";
 import { Session } from "./session";
@@ -66,4 +67,42 @@ it("blocks another project's folder and outdated evidence before retrieval", asy
     "changedEvidence",
   );
   expect(lookup).not.toHaveBeenCalled();
+});
+
+it("keeps a linked selection inside its reviewed range, even within one paragraph", async () => {
+  const linked = {
+    ...source,
+    range: { from: 2, to: 5 },
+    excerptDigest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  };
+  vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [linked] });
+  vi.spyOn(docs, "search").mockResolvedValue({ hits: [], partial: false });
+  const read = vi.spyOn(docs, "read").mockResolvedValue({ version: source.version, text: "🍎abc PRIVATE" });
+  expect((await search()).items[0].match.text).toBe("abc");
+  read.mockResolvedValue({ version: source.version, text: "🍎xyz PRIVATE" });
+  expect((await search()).items).toHaveLength(0);
+});
+
+it("ranks related documents on the bilingual QA fixture without leaking adjacent notes", async () => {
+  vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [] });
+  vi.spyOn(docs, "search").mockImplementation((_, _id, term, byName) =>
+    Promise.resolve({
+      hits: Object.entries(files)
+        .filter(([path, text]) => term && (byName ? path : text).toLowerCase().includes(term))
+        .map(([path]) => ({ path })),
+      partial: false,
+    }),
+  );
+  vi.spyOn(docs, "read").mockImplementation((_, path) =>
+    Promise.resolve({ version: "v", text: files[path] }),
+  );
+  const session = Object.assign(new Session(), { root });
+  expect(cases).toHaveLength(50);
+  for (const { question, paths } of cases) {
+    const { items } = await relatedDocuments(session, root, evidence, question, new AbortController().signal);
+    const top = items.slice(0, 5).map((item) => item.match.path);
+    if (!paths.length) expect(top, question).toEqual([]);
+    else expect(top, question).toEqual(expect.arrayContaining(paths));
+    for (const item of items) expect(item.match.text, question).not.toContain("PRIVATE-EXCLUDED");
+  }
 });

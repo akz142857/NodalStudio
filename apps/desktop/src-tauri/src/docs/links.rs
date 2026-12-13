@@ -1,6 +1,7 @@
 //! Local-only navigation metadata. Never serialize excerpts or workspace records here.
 use super::{Repository, Workspace, files, private_write, storage};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -12,7 +13,14 @@ pub(crate) struct Links {
     sources: Vec<Source>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    from: usize,
+    to: usize,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Source {
     repo: String,
@@ -22,15 +30,52 @@ pub(crate) struct Source {
     path: String,
     version: String,
     line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    range: Option<Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    excerpt_digest: Option<String>,
+}
+
+impl Source {
+    // CodeMirror uses UTF-16 offsets in the normalized text, not byte offsets.
+    fn anchor(&mut self, text: &str) -> Result<(), String> {
+        self.excerpt_digest = None;
+        let Some(range) = &self.range else {
+            return Ok(());
+        };
+        let units: Vec<_> = text.encode_utf16().collect();
+        let selected = units.get(range.from..range.to).ok_or("invalid")?;
+        let excerpt = String::from_utf16(selected).map_err(|_| "invalid")?;
+        if excerpt.trim().is_empty() {
+            return Err("invalid".into());
+        }
+        let line = 1 + units[..range.from].iter().filter(|&&c| c == 10).count();
+        self.line = Some(u32::try_from(line).map_err(|_| "invalid")?);
+        self.excerpt_digest = Some(format!("{:x}", Sha256::digest(excerpt.as_bytes())));
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Change {
-    Remember { id: Uuid, repo: String },
-    Unlink { folder: Uuid, repo: String },
-    Bind { id: Uuid, source: Source },
-    Forget { repo: String, task: String },
+    Remember {
+        id: Uuid,
+        repo: String,
+    },
+    Unlink {
+        folder: Uuid,
+        repo: String,
+    },
+    Bind {
+        id: Uuid,
+        source: Source,
+        previous: Option<Box<Source>>,
+    },
+    Forget {
+        repo: String,
+        task: String,
+    },
 }
 
 fn read(path: &Path) -> Result<Links, String> {
@@ -89,6 +134,23 @@ impl Links {
         self.sources
             .retain(|s| s.folder != folder || s.repo != repo);
     }
+    // Do not overwrite a link changed or cleared while the comparison was open.
+    fn bind(&mut self, source: Source, previous: Option<&Source>) -> Result<(), String> {
+        let current = self
+            .sources
+            .iter()
+            .find(|s| s.repo == source.repo && s.task == source.task);
+        if current == Some(&source) {
+            return Ok(());
+        }
+        if current != previous {
+            return Err("changed".into());
+        }
+        self.forget(&source.repo, &source.task);
+        self.sources.push(source);
+        Ok(())
+    }
+
     fn forget(&mut self, repo: &str, task: &str) {
         self.sources.retain(|s| s.repo != repo || s.task != task);
     }
@@ -128,17 +190,20 @@ pub(crate) async fn docs_links(
                             data.projects.push(pair);
                         }
                     }
-                    Change::Bind { id, source }
-                        if session.id == id && source.folder == grant.id =>
-                    {
+                    Change::Bind {
+                        id,
+                        mut source,
+                        previous,
+                    } if session.id == id && source.folder == grant.id => {
                         let (repository, _) =
                             Repository::open_directory(&grant.path, Some(&grant.identity))
                                 .map_err(|_| "access")?;
-                        if files::read(&repository.dir, &source.path)?.version != source.version {
+                        let file = files::read(&repository.dir, &source.path)?;
+                        if file.version != source.version {
                             return Err("changed".into());
                         }
-                        data.forget(&source.repo, &source.task);
-                        data.sources.push(source);
+                        source.anchor(&file.text)?;
+                        data.bind(source, previous.as_deref())?;
                     }
                     _ => return Err("access".into()),
                 }
@@ -170,6 +235,8 @@ mod tests {
                 path: "a.md".into(),
                 version: "v".into(),
                 line: Some(3),
+                range: None,
+                excerpt_digest: None,
             });
         }
         private_write(&path, &data).unwrap();
@@ -189,5 +256,50 @@ mod tests {
         data.schema_version = 2;
         private_write(&path, &data).unwrap();
         assert!(read(&path).is_err());
+    }
+
+    #[test]
+    fn relink_rejects_a_concurrent_edit_or_unlink_and_allows_retries() {
+        let folder = Uuid::new_v4();
+        let source = |version: &str| -> Source {
+            serde_json::from_value(serde_json::json!({
+                "repo":"shop","task":"t","revision":1,"folder":folder,
+                "path":"policy.md","version":version
+            }))
+            .unwrap()
+        };
+        let mut data = Links::default();
+        data.bind(source("old"), None).unwrap();
+        assert!(data.bind(source("new"), None).is_err());
+        data.bind(source("new"), Some(&source("old"))).unwrap();
+        data.bind(source("new"), Some(&source("old"))).unwrap();
+        assert!(data.bind(source("stale"), Some(&source("old"))).is_err());
+        assert_eq!(data.sources.len(), 1);
+        assert_eq!(data.sources[0].version, "new");
+        data.unlink(folder, "shop");
+        assert!(data.bind(source("stale"), Some(&source("new"))).is_err());
+        assert!(data.sources.is_empty());
+    }
+
+    #[test]
+    fn legacy_links_and_exact_utf16_anchors_never_store_the_excerpt() {
+        let mut source: Source = serde_json::from_value(serde_json::json!({
+            "repo":"shop","task":"t","revision":1,"folder":Uuid::new_v4(),
+            "path":"policy.md","version":"v","line":1
+        }))
+        .unwrap();
+        assert!(source.range.is_none());
+        source.range = Some(Selection { from: 3, to: 6 });
+        source.anchor("📄\n退款期\n附录").unwrap();
+        assert_eq!(source.line, Some(2));
+        assert_eq!(
+            source.excerpt_digest,
+            Some(format!("{:x}", Sha256::digest("退款期".as_bytes())))
+        );
+        assert!(!serde_json::to_string(&source).unwrap().contains("退款期"));
+        for (from, to) in [(0, 1), (2, 2), (3, 99), (6, 3)] {
+            source.range = Some(Selection { from, to });
+            assert!(source.anchor("📄\n退款期").is_err());
+        }
     }
 }

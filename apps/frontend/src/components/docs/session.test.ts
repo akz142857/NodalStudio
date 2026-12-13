@@ -40,6 +40,19 @@ afterEach(() => {
   localStorage.clear();
 });
 describe("Docs lifecycle", () => {
+  it("previews saved documents on open and restore, keeping manual edits in the current tab", async () => {
+    const tab = session.active!;
+    expect(tab.preview).toBe(true);
+    session.togglePreview(tab);
+    expect((await session.open("notes.txt", undefined, true))?.preview).toBe(true);
+    expect((await session.open("PRD.md"))?.preview).toBe(false);
+    const next = new Session();
+    await next.init();
+    expect(next.active).toMatchObject({ path: "PRD.md", preview: true });
+    vi.mocked(docs.read).mockResolvedValueOnce({ text: "", version: "new" });
+    expect((await next.open("empty.md"))?.preview).toBe(false);
+  });
+
   it("expands the next tab's collapsed group after closing the active file", async () => {
     const grouped = await session.open("grouped.md");
     session.updateTabs((state) => createTabGroup(state, "资料", "blue", ["grouped.md"]).nextState);
@@ -115,7 +128,7 @@ describe("Docs lifecycle", () => {
     const first = session.active!;
     first.previewScroll = 271;
     session.setContentWidth(first, 900);
-    session.togglePreview(first);
+    expect(first.preview).toBe(true);
     const other = { ...root, id: "other", key: "other", path: "/other" };
     vi.mocked(docs.open).mockResolvedValueOnce(other).mockResolvedValueOnce(root);
     await session.switchRoot(other.key);
@@ -151,8 +164,7 @@ describe("Docs lifecycle", () => {
   });
 
   it("keeps the search selection made while an earlier tab is restoring", async () => {
-    const chosen = (await session.open("chosen.md"))!;
-    session.togglePreview(chosen);
+    await session.open("chosen.md");
     const pending = deferred();
     vi.mocked(docs.read).mockReturnValueOnce(pending.promise);
     const next = new Session();

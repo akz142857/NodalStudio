@@ -1,6 +1,7 @@
 // Opt-in development-only latency probe. Serve this module only in a fixture window.
-// Replace FIXTURE_ROOT with the authorized folder UUID of a generated flat corpus.
-const root = "FIXTURE_ROOT";
+// For a classic script supply data-root and data-query, or replace FIXTURE_ROOT in a module copy.
+const root = document.currentScript?.dataset.root ?? "FIXTURE_ROOT";
+const initialQuery = document.currentScript?.dataset.query ?? "order 97861";
 const scope = ".docs-sidebar";
 const visible = () => document.querySelector(scope)?.dataset.docsRoot === root;
 const output = document.createElement("div");
@@ -28,11 +29,21 @@ document.addEventListener(
     const empty = query.startsWith("e2eabsent");
     const target = query.startsWith("e2eadded") ? "离线新增.md" : query.startsWith("e2eedited") ? "资料-97861.md" : null;
     const label = "E2E " + id + (event.isTrusted ? " native" : " auto") + " at " + Math.round(start - mounted);
-    report(label + " start");
+    report(label + " start " + query);
+    let previousFrame = start;
+    let firstFrame;
+    let longestGap = 0;
+    function frameTiming() {
+      const now = performance.now();
+      firstFrame ??= now - start;
+      longestGap = Math.max(longestGap, now - previousFrame);
+      previousFrame = now;
+    }
     let first;
     function frame() {
       if (id !== run || !visible()) return;
-      const pane = document.querySelector(".docs-matches");
+      frameTiming();
+      const pane = document.querySelector(scope + " .docs-matches");
       const row = pane?.querySelector(".docs-hit");
       const shown = (hit) => hit?.isConnected && hit.getBoundingClientRect().height > 0 && hit.textContent.includes(query);
       const ok = () =>
@@ -66,8 +77,13 @@ document.addEventListener(
       if (query === "退款政策" && first) return;
       if (complete()) {
         requestAnimationFrame(() => {
-          if (id === run && complete()) report(label + " complete " + (performance.now() - start).toFixed(1));
-          else if (id === run) frame();
+          if (id === run && visible() && complete()) {
+            frameTiming();
+            report(label + " complete " + (performance.now() - start).toFixed(1));
+            window.dispatchEvent(new CustomEvent("docs-probe-timing", {
+              detail: { query, firstFrame, longestGap, elapsed: previousFrame - start, trusted: event.isTrusted },
+            }));
+          } else if (id === run) frame();
         });
       } else if (performance.now() - start < 60000) requestAnimationFrame(frame);
       else report(label + " timeout");
@@ -77,13 +93,13 @@ document.addEventListener(
   true,
 );
 function ready() {
-  const input = document.querySelector(".docs-search input");
+  const input = document.querySelector(scope + " .docs-search input");
   if (!visible() || !input) return requestAnimationFrame(ready);
   mounted = performance.now();
   document.body.append(output);
   report("E2E ready at " + Math.round(mounted));
   if (input.value) return;
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "order 97861");
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, initialQuery);
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 requestAnimationFrame(ready);

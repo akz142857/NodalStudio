@@ -28,6 +28,7 @@ interface Props {
   root: Root;
   intent: Intent;
   initial: Source[];
+  initialQuestion?: string;
   target?: Source;
   update?: {
     text: string;
@@ -39,7 +40,7 @@ interface Props {
   close: () => void;
   saveAs: (text: string, sources: Source[]) => void;
 }
-export function Organize({ session, root, intent, initial, target, update, close, saveAs }: Props) {
+export function Organize({ session, root, intent, initial, initialQuestion, target, update, close, saveAs }: Props) {
   const { t } = useI18n();
   const [sources, setSources] = useState(initial);
   const [keywords, setKeywords] = useState<string>();
@@ -51,7 +52,7 @@ export function Organize({ session, root, intent, initial, target, update, close
   const [reading, read] = useState(false);
   const [connections, setConnections] = useState<AgentConnectionRecord[]>([]);
   const [selected, select] = useState("");
-  const [instruction, prompt] = useState("");
+  const [instruction, prompt] = useState(initialQuestion ?? "");
   const [request, setRequest] = useState("");
   const [error, fail] = useState("");
   const [draft, edit] = useState<string>();

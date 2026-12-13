@@ -29,14 +29,27 @@ export function PipelineStepDocuments(props: DocumentProps) {
   const { t } = useI18n();
   const host = useContext(PipelineDocumentHost);
   const [viewer, setViewer] = useState<{ page: Page; trigger: HTMLButtonElement; host: HTMLElement }>();
+  const pendingFocus = useRef<HTMLButtonElement | null>(null);
+  const workspace = viewer?.host;
+  useLayoutEffect(() => {
+    if (!workspace) {
+      const trigger = pendingFocus.current;
+      pendingFocus.current = null;
+      if (trigger?.isConnected && !trigger.closest("[hidden], [inert]")) trigger.focus({ preventScroll: true });
+      return;
+    }
+    // Leave global navigation available while blocking the workspace behind the drawer.
+    const background = workspace.querySelectorAll<HTMLElement>(":scope > :not(.pipeline-document-overlay):not([inert])");
+    background.forEach(element => element.setAttribute("inert", ""));
+    return () => background.forEach(element => element.removeAttribute("inert"));
+  }, [workspace]);
   if (!host && viewer) setViewer(undefined);
   function open(trigger: HTMLButtonElement, page: Page) {
     if (host?.current) setViewer({ page, trigger, host: host.current });
   }
   function dismiss(restoreFocus = true) {
+    pendingFocus.current = restoreFocus ? viewer?.trigger ?? null : null;
     setViewer(undefined);
-    const trigger = viewer?.trigger;
-    if (restoreFocus && trigger && !trigger.closest("[hidden], [inert]")) trigger.focus({ preventScroll: true });
   }
   if (!props.context && !props.report) return null;
   return <div className="pipeline-step-documents">

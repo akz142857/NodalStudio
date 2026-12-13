@@ -259,11 +259,12 @@
   height: 100%;
   background: var(--ds-overlay);
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
 }
 .docs-dialog {
-  width: min(460px, 90vw);
-  max-height: 86vh;
+  width: min(460px, 90%);
+  max-height: 86%;
   background: var(--ds-surface);
   border: 1px solid var(--ds-separator);
   border-radius: var(--ds-radius-dialog);
@@ -274,8 +275,8 @@
   overflow-wrap: anywhere;
 }
 .docs-dialog.docs-organize {
-  width: min(780px, 92vw);
-  height: 82vh;
+  width: min(780px, 92%);
+  height: 82%;
 }
 .docs-dialog h3 svg,
 .docs-location svg,
@@ -340,6 +341,9 @@
   background: var(--ds-field);
   padding: 10px;
   border-radius: var(--ds-radius-control);
+}
+.docs-dialog .docs-scroll pre {
+  margin: 0;
 }
 .docs-dialog details {
   overflow: auto;

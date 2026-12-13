@@ -8,7 +8,7 @@ import { docs } from "../../platform/docs";
 import { NewPipelineTaskSheet } from "../agents/NewPipelineTaskSheet";
 import { useDocSuggestions } from "../agents/use-doc-suggestions";
 import * as storage from "../code-view/agents/agent-storage";
-import { checkDocs, DocsContext, snapshotDoc, useDocLinks } from "./handoff";
+import { checkDocs, matchesTaskSource, DocsContext, snapshotDoc, useDocLinks } from "./handoff";
 import { Session } from "./session";
 
 const repo = "shop";
@@ -45,6 +45,84 @@ async function fixture() {
 }
 afterEach(() => vi.restoreAllMocks());
 describe("Docs handoff", () => {
+  it.each([false, true])(
+    "relinks only the reviewed task and UTF-16 selection (revision changed: %s)",
+    async (changed) => {
+      const { session, wrapper, save, links, bridge } = await fixture();
+      const previous = { repo, folder: "vault", task: "t1", revision: 1, path: "old.md", version: "0" };
+      links.mockResolvedValue({ projects: [], sources: [previous] });
+      const task = {
+        id: "t1",
+        repoKey: repo,
+        title: "Refunds",
+        goal: "Original approved goal",
+        acceptanceCriteria: "Check day 31",
+        stage: "plan" as const,
+        revision: 2,
+        deviceWorktreePath: null,
+        baseCommit: null,
+        targetCommit: null,
+        isWorktreeSnapshot: false,
+        diffFingerprint: null,
+        contextPaths: [],
+        createdAt: "",
+        updatedAt: "",
+      };
+      vi.spyOn(storage, "listAgentTasks")
+        .mockResolvedValueOnce([task])
+        .mockResolvedValue([{ ...task, revision: changed ? 3 : 2 }]);
+      const range = { from: 10, to: 17 };
+      const source = await snapshotDoc(session, repo, "new.md", "30 days", 2, range);
+      const close = vi.fn();
+      render(<DocTransfer source={source} close={close} />, { wrapper });
+      fireEvent.click(screen.getByRole("button", { name: "Link to an existing task…" }));
+      const select = await screen.findByRole("combobox");
+      const confirm = screen.getByRole("button", { name: "Link source" });
+      expect(confirm).toBeDisabled();
+      fireEvent.change(select, { target: { value: "t1" } });
+      expect(screen.getByText("Original approved goal")).toBeVisible();
+      expect(screen.getByText("Check day 31")).toBeVisible();
+      expect(screen.getByText("30 days")).toBeVisible();
+      expect(screen.queryByText(/PRIVATE-APPENDIX/)).toBeNull();
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+      if (changed) {
+        await screen.findByRole("alert");
+        expect(close).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+        expect(links).toHaveBeenCalledWith({
+          kind: "bind",
+          id: "one",
+          previous,
+          source: { ...previous, path: "new.md", version: "1", revision: 2, line: 2, range },
+        });
+      }
+      expect(links.mock.calls.filter(([change]) => change?.kind === "bind")).toHaveLength(changed ? 0 : 1);
+      expect(JSON.stringify(links.mock.calls)).not.toMatch(/30 days|PRIVATE-APPENDIX|Original approved goal/);
+      expect(save).not.toHaveBeenCalled();
+      expect(bridge.forward).not.toHaveBeenCalled();
+    },
+  );
+  it("checks the exact range on return and still opens legacy links", async () => {
+    const { session } = await fixture();
+    const disk = { version: "1", text: "🍎\nabc\nunused" };
+    const old = { repo, folder: "vault", task: "t1", revision: 1, path: "new.md", version: "1", line: 2 };
+    const source = {
+      ...old,
+      range: { from: 3, to: 6 },
+      excerptDigest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    };
+    expect(await matchesTaskSource(old, disk)).toBe(true);
+    expect(await matchesTaskSource(source, disk)).toBe(true);
+    expect(await matchesTaskSource({ ...source, version: "2" }, disk)).toBe(false);
+    expect(await matchesTaskSource({ ...source, range: { from: 3, to: 7 } }, disk)).toBe(false);
+    vi.mocked(docs.read).mockResolvedValue(disk);
+    await session.open(source.path, 2, false, undefined, source);
+    expect(session.active?.jump?.range).toEqual(source.range);
+    session.edit(session.active!, "draft");
+    await expect(session.open(source.path, 2, false, undefined, source)).rejects.toThrow("sourceUnavailable");
+  });
   it("restores only the explicitly linked project without forwarding the excerpt", async () => {
     const { session, links, source, bridge, client } = await fixture();
     const open = vi.fn().mockResolvedValue({ id: "restored", key: repo, name: "Shop", git: "ready" });
@@ -178,15 +256,22 @@ describe("Docs handoff", () => {
 
   it("restricts suggestions to opt-in, cancels prior searches and revokes captured sources on unlink", async () => {
     const { wrapper, source, session } = await fixture();
-    const search = vi.spyOn(docs, "search").mockResolvedValue({ hits: [{ path: source.path }], partial: false });
-    const view = renderHook(({ q }) => ({ suggestions: useDocSuggestions(true, repo, q), links: useDocLinks() }), {
-      initialProps: { q: "" },
-      wrapper,
-    });
+    const search = vi
+      .spyOn(docs, "search")
+      .mockResolvedValue({ hits: [{ path: source.path }], partial: false });
+    const view = renderHook(
+      ({ q }) => ({ suggestions: useDocSuggestions(true, repo, q), links: useDocLinks() }),
+      {
+        initialProps: { q: "" },
+        wrapper,
+      },
+    );
     expect(view.result.current.suggestions.groups).toHaveLength(0);
     expect(search).not.toHaveBeenCalled();
     view.rerender({ q: "docs/Refunds" });
-    await waitFor(() => expect(view.result.current.suggestions.groups[0]?.items[0].docPath).toBe(source.path));
+    await waitFor(() =>
+      expect(view.result.current.suggestions.groups[0]?.items[0].docPath).toBe(source.path),
+    );
     const section = view.result.current.suggestions.groups[0].items[0].section;
     expect(section).toMatchObject({ line: 1, endLine: 2, text: "# Refunds\n30 days" });
     const attached = await snapshotDoc(session, repo, source.path, section);

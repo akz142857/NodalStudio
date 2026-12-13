@@ -63,7 +63,7 @@ struct CriterionReview {
 fn criterion_review(
     proof: &StepResult,
     state: PipelineRunState,
-    approved: bool,
+    current_step: bool,
 ) -> Option<CriterionReview> {
     let v = &proof.verification;
     let indices =
@@ -72,12 +72,30 @@ fn criterion_review(
     let mut failed = Vec::new();
     match (state, proof.specialist_verdict.as_deref()) {
         (PipelineRunState::Completed, Some("APPROVE"))
-            if approved && v["classification"] == "reviewed" && indices("rejected").is_empty() =>
+            if current_step
+                && v["classification"] == "reviewed"
+                && indices("rejected").is_empty() =>
         {
             passed = indices("covered");
         }
-        (PipelineRunState::Failed, Some("REQUEST_CHANGES")) if v["observed"] == true => {
+        // Partial observations affect individual rows only. verify_current still
+        // requires an independent, completed review covering the entire goal.
+        (PipelineRunState::Blocked, Some("APPROVE"))
+            if current_step
+                && v["observed"] == true
+                && v["classification"] == "missing_evidence"
+                && indices("rejected").is_empty() =>
+        {
+            passed = indices("covered");
+        }
+        (PipelineRunState::Failed, Some("REQUEST_CHANGES"))
+            if current_step && v["observed"] == true =>
+        {
             failed = indices("rejected");
+            if !failed.is_empty() {
+                passed = indices("covered");
+                passed.retain(|index| !failed.contains(index));
+            }
         }
         _ => return None,
     }
@@ -574,7 +592,13 @@ async fn handoff_steps(
                         && step.artifact_id == artifact_id
                 })
                 .and_then(|proof| {
-                    criterion_review(proof, run.state, !step.stale && step.state == "completed")
+                    let matches_state = matches!(
+                        (run.state, step.state.as_str()),
+                        (PipelineRunState::Completed, "completed")
+                            | (PipelineRunState::Blocked, "blocked")
+                            | (PipelineRunState::Failed, "failed")
+                    );
+                    criterion_review(proof, run.state, !step.stale && matches_state)
                 }),
             verdict: result.and_then(|result| result.specialist_verdict),
             detail,
@@ -602,10 +626,21 @@ mod tests {
         );
         proof.verification = json!({"classification":"passed"});
         assert!(criterion_review(&proof, PipelineRunState::Completed, true).is_none());
+        proof.verification = json!({"classification":"missing_evidence","observed":true,"rejected":[],"covered":[1]});
+        assert_eq!(
+            criterion_review(&proof, PipelineRunState::Blocked, true)
+                .unwrap()
+                .passed,
+            vec![1]
+        );
+        assert!(criterion_review(&proof, PipelineRunState::Blocked, false).is_none());
+        proof.verification["observed"] = json!(false);
+        assert!(criterion_review(&proof, PipelineRunState::Blocked, true).is_none());
         proof.specialist_verdict = Some("REQUEST_CHANGES".into());
-        proof.verification = json!({"observed":true,"rejected":[2],"covered":[1]});
-        let rejected = criterion_review(&proof, PipelineRunState::Failed, false).unwrap();
-        assert!(rejected.passed.is_empty());
+        proof.verification = json!({"observed":true,"rejected":[2],"covered":[1,2]});
+        assert!(criterion_review(&proof, PipelineRunState::Failed, false).is_none());
+        let rejected = criterion_review(&proof, PipelineRunState::Failed, true).unwrap();
+        assert_eq!(rejected.passed, vec![1]);
         assert_eq!(rejected.failed, vec![2]);
     }
 
