@@ -45,18 +45,18 @@ pub(super) struct Document {
 }
 // Search needs validated bytes, not a save token or a second normalized copy.
 fn read_bytes(dir: &Dir, name: &str) -> Result<(Vec<u8>, cap_std::fs::Metadata), String> {
-    let (file, _) = open_regular_file_nofollow(dir, Path::new(name), MAX_TEXT).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::FileTooLarge {
-            "large"
-        } else {
-            "missing"
-        }
-    })?;
-    let meta = file.metadata().map_err(|_| "missing")?;
+    let (file, meta) =
+        open_regular_file_nofollow(dir, Path::new(name), MAX_TEXT).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::FileTooLarge {
+                "large"
+            } else {
+                "missing"
+            }
+        })?;
     if meta.nlink() != 1 {
         return Err("access".into());
     }
-    let mut raw = Vec::new();
+    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0) + 1);
     file.take(MAX_TEXT + 1)
         .read_to_end(&mut raw)
         .map_err(|_| "missing")?;
@@ -69,9 +69,29 @@ fn read_bytes(dir: &Dir, name: &str) -> Result<(Vec<u8>, cap_std::fs::Metadata),
     Ok((raw, meta))
 }
 pub(super) fn search_text(dir: &Dir, path: &str) -> Result<String, String> {
+    search_document(dir, path).map(|v| v.0)
+}
+pub(super) fn search_metadata(dir: &Dir, path: &str) -> Result<cap_std::fs::Metadata, String> {
+    if !path.contains('/') {
+        return dir
+            .symlink_metadata(valid(path)?)
+            .map_err(|_| "missing".into());
+    }
     let (folder, name) = parent(dir, path)?;
-    let (bytes, _) = read_bytes(&folder, &name)?;
-    String::from_utf8(bytes).map_err(|_| "encoding".into())
+    folder.symlink_metadata(name).map_err(|_| "missing".into())
+}
+pub(super) fn search_document(
+    dir: &Dir,
+    path: &str,
+) -> Result<(String, cap_std::fs::Metadata), String> {
+    let (bytes, meta) = if path.contains('/') {
+        let (folder, name) = parent(dir, path)?;
+        read_bytes(&folder, &name)?
+    } else {
+        valid(path)?;
+        read_bytes(dir, path)?
+    };
+    Ok((String::from_utf8(bytes).map_err(|_| "encoding")?, meta))
 }
 fn load(dir: &Dir, name: &str) -> Result<Document, String> {
     let (raw, meta) = read_bytes(dir, name)?;
@@ -271,8 +291,7 @@ pub(super) fn change(
         let now = if meta.is_dir() {
             open_nested_directory(dir, &valid(path)?).and_then(|d| d.dir_metadata())
         } else {
-            open_regular_file_nofollow(&source, Path::new(&name), u64::MAX)
-                .and_then(|(f, _)| f.metadata())
+            open_regular_file_nofollow(&source, Path::new(&name), u64::MAX).map(|(_, meta)| meta)
         }
         .map_err(|_| "trash")?;
         if (meta.dev(), meta.ino()) != (now.dev(), now.ino()) {

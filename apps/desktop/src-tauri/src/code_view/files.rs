@@ -522,17 +522,18 @@ fn read_media(root: &Dir, path: &str, document: bool) -> Result<ReviewMedia, Str
     if document && (!matches!(kind, "image" | "pdf") || mime == "image/svg+xml") {
         return Err(UNAVAILABLE.into());
     }
-    let (file, len) = open_regular_file_nofollow(&directory, filename, max_bytes).map_err(|e| {
-        if e.kind() == ErrorKind::FileTooLarge {
-            "codeReviewMediaTooLarge"
-        } else {
-            UNAVAILABLE
-        }
-    })?;
-    if document && cap_fs_ext::MetadataExt::nlink(&file.metadata().map_err(|_| UNAVAILABLE)?) != 1 {
+    let (file, meta) =
+        open_regular_file_nofollow(&directory, filename, max_bytes).map_err(|e| {
+            if e.kind() == ErrorKind::FileTooLarge {
+                "codeReviewMediaTooLarge"
+            } else {
+                UNAVAILABLE
+            }
+        })?;
+    if document && cap_fs_ext::MetadataExt::nlink(&meta) != 1 {
         return Err(UNAVAILABLE.into());
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| UNAVAILABLE)?;
@@ -552,7 +553,7 @@ pub(crate) fn open_regular_file_nofollow(
     directory: &Dir,
     filename: &Path,
     max_size: u64,
-) -> io::Result<(cap_std::fs::File, u64)> {
+) -> io::Result<(cap_std::fs::File, Metadata)> {
     let before = directory.symlink_metadata(filename)?;
     if !before.is_file() {
         return Err(denied());
@@ -575,7 +576,7 @@ pub(crate) fn open_regular_file_nofollow(
     if meta.len() > max_size {
         return Err(ErrorKind::FileTooLarge.into());
     }
-    Ok((file, meta.len()))
+    Ok((file, meta))
 }
 
 pub(super) fn read_file(directory: &Dir, filename: &Path, max_size: u64) -> io::Result<String> {

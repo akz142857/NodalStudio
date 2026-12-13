@@ -56,7 +56,7 @@ export class Session {
   private pollBusy = false;
   private watchRevision = -1;
   get searchRevision() {
-    return this.watchRevision;
+    return Math.max(0, this.watchRevision);
   }
   root?: Root;
   folders: Folder[] = [];

@@ -1,4 +1,5 @@
 //! Native document folders. IPC carries opaque grant ids, never a trusted absolute path.
+mod cache;
 mod files;
 pub(crate) mod search;
 mod tree;
@@ -33,6 +34,33 @@ struct Session {
     watcher: Option<notify::RecommendedWatcher>,
     _repository: Repository,
 }
+impl Session {
+    fn new(app: &AppHandle, grant: Grant, repository: Repository) -> Self {
+        let revision = Arc::new(AtomicU64::new(0));
+        let search = Arc::new(search::Index::default());
+        let watcher = watch_folder(&grant.path, search.clone(), revision.clone());
+        if watcher.is_some()
+            && let Ok(dir) = repository.dir.try_clone()
+        {
+            let cache_path = app
+                .path()
+                .app_cache_dir()
+                .ok()
+                .and_then(|root| cache::folder(&root, &grant));
+            search.start(dir, cache_path);
+        }
+        Self {
+            id: Uuid::new_v4(),
+            grant,
+            revision,
+            search,
+            tree: Arc::default(),
+            watcher,
+            _repository: repository,
+        }
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.search.stop();
@@ -206,25 +234,12 @@ pub(crate) async fn docs_open(
         all.insert(0, grant.clone());
 
         private_write(&storage(&app)?.join("folders.json"), &all)?;
-        let revision = Arc::new(AtomicU64::new(0));
-        let event = revision.clone();
-        let search = Arc::new(search::Index::default());
-        let index = search.clone();
-        let watcher = watch_folder(&path, index, event);
-        let id = Uuid::new_v4();
-        let mut result = describe(&grant);
-        result["id"] = json!(id);
+        let session = Session::new(&app, grant, repository);
+        let mut result = describe(&session.grant);
+        result["id"] = json!(session.id);
         result["name"] = json!(name);
-        result["watching"] = json!(watcher.is_some());
-        *slot = Some(Session {
-            id,
-            grant,
-            revision,
-            search,
-            tree: Arc::default(),
-            watcher,
-            _repository: repository,
-        });
+        result["watching"] = json!(session.watcher.is_some());
+        *slot = Some(session);
         Ok(Some(result))
     })
     .await

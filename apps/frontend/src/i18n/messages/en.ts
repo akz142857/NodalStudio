@@ -16,6 +16,7 @@ export const en = {
   "docs.body": "Contents",
   "docs.filename": "File names",
   "docs.results": "Results",
+  "docs.indexing": "Indexing local documents",
   "docs.looking": "Searching…",
   "docs.stopped": "Search stopped",
   "docs.view": "Document view",

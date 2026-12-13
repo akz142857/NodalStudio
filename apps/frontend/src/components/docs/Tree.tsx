@@ -249,45 +249,63 @@ export function Matches({
   useEffect(() => {
     if (cancelled) return;
     let live = true,
+      settled = false,
       started = false;
     const request = crypto.randomUUID();
-    const timeout = window.setTimeout(
-      () => {
-        started = true;
-        void docs.search(root, request, term, byName).then(
-          (data) => {
-            if (live && data) set(data);
-          },
-          (err) => {
-            if (live) fail(errorText(t, err));
-          },
-        );
-      },
-      byName ? 0 : 12,
-    );
+    const timeout = window.setTimeout(() => {
+      started = true;
+      const progress = (data: Results) => {
+        if (live && !settled) set(data);
+      };
+      void docs.search(root, request, term, byName, false, byName ? undefined : progress).then(
+        (data) => {
+          settled = true;
+          if (live && data) set(data);
+        },
+        (err) => {
+          settled = true;
+          if (live) fail(errorText(t, err));
+        },
+      );
+    }, 0);
     return () => {
       live = false;
       window.clearTimeout(timeout);
-      if (started) void docs.search(root, request, null, byName).catch(() => null);
+      if (started && !settled) void docs.search(root, request, null, byName).catch(() => null);
     };
   }, [root, term, byName, cancelled, t]);
   if (error) return <p role="alert">{error}</p>;
-  if (!results)
-    return (
-      <div className="docs-progress" role="status">
-        <span>{t(cancelled ? "docs.stopped" : "docs.looking")}</span>
-        <button type="button" className="docs-link" onClick={() => cancel(!cancelled)}>
-          {t(cancelled ? "docs.retry" : "docs.cancel")}
-        </button>
-      </div>
-    );
+  const progress = results?.indexing;
+  const pending = cancelled || !results || !!progress;
   return (
     <>
-      <div className="docs-results-count" role="status">
-        {results.hits.length ? t("docs.results") + " · " + results.hits.length : t("docs.empty")}
-      </div>
-      {results.partial && <p>{t("docs.partial")}</p>}
-      {results.hits.map((hit) => (
+      {pending ? (
+        <div className="docs-progress" role="status" aria-busy={!cancelled}>
+          <span>
+            {cancelled
+              ? t("docs.stopped")
+              : progress
+                ? t("docs.indexing") + " " + Math.floor((100 * progress[0]) / progress[1]) + "%"
+                : t("docs.looking")}
+          </span>
+          <button
+            type="button"
+            className="docs-link"
+            onClick={() => {
+              set(undefined);
+              cancel(!cancelled);
+            }}
+          >
+            {t(cancelled ? "docs.retry" : "docs.cancel")}
+          </button>
+        </div>
+      ) : (
+        <div className="docs-results-count" role="status">
+          {results.hits.length ? t("docs.results") + " · " + results.hits.length : t("docs.empty")}
+        </div>
+      )}
+      {!pending && results?.partial && <p>{t("docs.partial")}</p>}
+      {results?.hits.map((hit) => (
         <button
           className="docs-hit"
           key={hit.path + ":" + hit.line}

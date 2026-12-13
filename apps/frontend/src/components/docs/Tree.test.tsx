@@ -120,3 +120,24 @@ it("uses the shared image zoom viewer with the current Docs grant", async () => 
   expect(container.querySelector(".code-review-media-zoom")).toBeTruthy();
   expect(docs.media).toHaveBeenCalledWith(root, "a.png");
 });
+
+it("shows verified early hits without claiming completion and ignores progress after the final result", async () => {
+  let emit!: (result: { hits: { path: string }[]; partial: boolean; indexing: [number, number] }) => void;
+  let finish!: (result: { hits: { path: string }[]; partial: boolean }) => void;
+  vi.spyOn(docs, "search").mockImplementation((_, _id, term, _name, _exact, progress) => {
+    if (!term) return Promise.resolve(null);
+    emit = progress!;
+    emit({ hits: [{ path: "first.md" }], partial: true, indexing: [1, 4] });
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  });
+  render(<Matches root={root} term="test" byName={false} open={vi.fn()} />);
+  await screen.findByText("first.md");
+  expect(screen.getByRole("status")).toHaveTextContent("25%");
+  finish({ hits: [{ path: "last.md" }], partial: false });
+  await screen.findByText("last.md");
+  emit({ hits: [{ path: "late.md" }], partial: true, indexing: [2, 4] });
+  expect(screen.queryByText("late.md")).toBeNull();
+  expect(screen.queryByText("first.md")).toBeNull();
+});

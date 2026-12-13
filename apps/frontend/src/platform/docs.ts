@@ -1,4 +1,4 @@
-import { isTauri } from "@tauri-apps/api/core";
+import { Channel, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "./desktop-invoke";
 import type { CodeReviewMedia, CodeReviewProject } from "./code-review";
@@ -32,6 +32,7 @@ export interface Hit {
 export interface Results {
   hits: Hit[];
   partial: boolean;
+  indexing?: [number, number];
 }
 
 function action<T = void>(root: Root, path: string, kind: string, params: Record<string, unknown> = {}) {
@@ -57,8 +58,17 @@ export const docs = {
   mkdir: (root: Root, path: string) => action(root, path, "mkdir"),
   move: (root: Root, path: string, target: string) => action(root, path, "move", { target }),
   trash: (root: Root, path: string) => action(root, path, "trash"),
-  search: (root: Root, request: string, term: string | null, byName: boolean, exact = false) =>
-    invoke<Results | null>("docs_search", { id: root.id, request, term, byName, exact }),
+  search: async (
+    root: Root,
+    request: string,
+    term: string | null,
+    byName: boolean,
+    exact = false,
+    onProgress?: (result: Results) => void,
+  ) => {
+    const progress = new Channel<Results>(onProgress);
+    return invoke<Results | null>("docs_search", { id: root.id, request, term, byName, exact, progress });
+  },
   review: (root: Root) => invoke<CodeReviewProject>("docs_review", { id: root.id }),
 };
 
