@@ -20,7 +20,7 @@
 | `packages/agent-renderer/src/DiagramBlockCard.tsx` | 883 |
 | `packages/agent-renderer/src/ImageBlockCard.tsx` | 160 |
 | `packages/agent-renderer/src/AgentLink.tsx` | 91 |
-| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 1059 |
+| `packages/agent-renderer/src/AgentContentCanvas.tsx` | 1078 |
 | `packages/agent-renderer/src/AgentTurnRenderer.tsx` | 136 |
 | `packages/agent-renderer/src/agent-renderer.css` | 1177 |
 | `packages/agent-renderer/src/tokens-default.css` | 105 |
