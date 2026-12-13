@@ -10,6 +10,22 @@
 4. 可选地打开文档仓库，再切回私人目录。用「另存副本」复核目标和全文，检查本机路径与附件引用。切回仓库后进入「在 Code 中查看变更」，按系统提示授权仓库根目录。核实仅出现所选副本，其他变更保持原状。
 5. 配置可用的模型 API 后，按住 ⌘ 或 Ctrl 选择两份资料，右键选择整理。发送前移除一份，检查预览中的实际消息。保存新稿后保持其标签激活，右键一份新的来源并选择更新，检查差异并先试一次取消。
 
+## Docs 与 Code → Files 一致性检查 · 2026-12-13
+
+以同一个本地项目为样本，从切换项目、定位文件、阅读和编辑到关闭标签逐项对照。两个模式共用[项目管理和切换](../apps/frontend/src/components/code-view/CodeProjectsPanel.tsx)。以下记录本次发现的问题及复验方式。
+
+| 优先级 | 影响与修复 | 复验 |
+| --- | --- | --- |
+| P0 | 批量操作涉及未保存修改。共用[标签操作](../apps/frontend/src/components/code-view/use-file-tabs.ts)后，Docs 仍通过[保存与冲突检查](../apps/frontend/src/components/docs/session.ts)决定能否关闭。 | 让一篇保存冲突，再关闭全部。整组保留并显示冲突。关闭其他或右侧标签时保留置顶项。 |
+| P1 | 标签原先不能一致地分组、置顶、拖放和查看总览。共用[标签栏](../apps/frontend/src/components/code-view/CodeTabBar.tsx)及[状态规则](../apps/frontend/src/components/code-view/code-review-tabs.ts)。 | 单击临时预览，双击保留。尝试跨组拖动、关闭当前标签并切到折叠组，按 Ctrl+Tab 循环。切换项目再回来检查顺序、置顶和组名。 |
+| P1 | 目录菜单、原位编辑和方向键行为不同。共用[目录项和输入框](../apps/frontend/src/components/code-view/FileTreeEntry.tsx)、[操作菜单](../apps/frontend/src/components/code-view/file-menu-actions.ts)和[键盘规则](../apps/frontend/src/components/code-view/code-directory-tree-utils.ts)。[虚拟目录](../apps/desktop/src-tauri/src/docs/tree.rs)支持按文件夹定位。 | 在子目录新建、改名、剪切并粘贴至其他目录。Shift+F10 打开菜单，Esc 返回目录。按右键展开空文件夹不跳到相邻文件。点击面包屑定位父目录。 |
+| P1 | 快速打开的输入、选中和跳转规则不同。共用[弹窗、范围和结果行](../apps/frontend/src/components/code-view/FileSearch.tsx)及[快捷键与行列解析](../apps/frontend/src/components/code-view/file-search-shortcuts.ts)。 | 按 ⌘P 或 Ctrl+P 输入 `合同.md:12:3`。中文组字时回车不提前打开。连续轻按两次右 Shift 搜正文。 |
+| P2 | Docs 的查看方式占用标签空间，正文与 Files 错开一行。共用[阅读工具栏与路径导航](../apps/frontend/src/components/code-view/FileReaderToolbar.tsx)、[查看方式](../apps/frontend/src/components/code-view/CodeFileContent.tsx)和[媒体预览](../apps/frontend/src/components/code-view/CodeMediaPreview.tsx)。 | 对比长文件名、浅色和深色、缩放、图片与文档菜单。编辑时可查找，复制优先使用选区。 |
+
+Chromium 开发页使用合成中文文件与模拟桌面接口。1360 px、100% 深色下，两边首个标签的左上角均为 (329, 5)，高 26 px。1040 px、125% 浅色下均为 (411, 6)，高 33 px。720 px 窄窗保留不同的侧栏策略，Docs 目录浮层可收起，Files 目录与工具轨并排。检查了标签右键菜单、总览和快速打开。自动化见[工作区](../apps/frontend/src/components/docs/DocsWorkspace.test.tsx)、[虚拟目录](../apps/frontend/src/components/docs/Tree.test.tsx)与[会话恢复](../apps/frontend/src/components/docs/session.test.ts)。本轮未重复十万篇原生搜索计时或打包版跨平台验收。
+
+Docs 保留常驻搜索框、按页加载、本地授权、自动保存和资料整理。Files 保留源码审阅、Git 差异及项目文件筛选。两者使用各自的检索数据源，操作系统菜单按实际权限展示。
+
 ## 文件查看与项目切换 · 2026-12-13
 
 在「设置 → 外观 → 文件查看」分别选择文档布局、视频预览。两项默认适应窗口。选「居中显示」时共用最大宽度，默认 880 px，可设为 320–3840 px。Docs 单篇文档在「文档操作 → 文档宽度」设置，留空跟随外观。单篇偏好保存在本机，按项目与相对路径区分，应用内移动或重命名时随文件更新。源码审阅、差异比较和终端阅读器保持原有布局。

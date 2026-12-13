@@ -1,3 +1,4 @@
+import { isKeyboardComposing } from "../keyboard-composition";
 import type { KeyboardEvent } from "react";
 import type { CodeReviewChange, CodeReviewDirectory } from "../../platform/code-review";
 
@@ -44,28 +45,37 @@ export function indexChangedPaths(changes: readonly CodeReviewChange[]): Changed
   return index;
 }
 
+// The DOM tree and paged tree have different row stores but the same keyboard contract.
+export function treeNavigation(key: string, expanded: boolean | undefined) {
+  switch (key) {
+    case "ArrowDown": return "next";
+    case "ArrowUp": return "previous";
+    case "Home": return "first";
+    case "End": return "last";
+    case "ArrowRight": return expanded === undefined ? "stay" : expanded ? "child" : "toggle";
+    case "ArrowLeft": return expanded ? "toggle" : "parent";
+  }
+}
+
 export function navigateFiles(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.defaultPrevented || isKeyboardComposing(event.nativeEvent) || event.altKey || event.metaKey || event.ctrlKey) return;
   if (!(event.target instanceof HTMLButtonElement) || !event.target.hasAttribute("data-code-row")) return;
   const current = event.target;
+  const expanded = current.getAttribute("aria-expanded");
+  const action = treeNavigation(event.key, expanded === null ? undefined : expanded === "true");
+  if (!action) return;
   const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-code-row]")]
     .filter((row) => !row.closest("details:not([open])"));
   const index = rows.indexOf(current);
   let target: HTMLButtonElement | undefined | null;
-  const expanded = current.getAttribute("aria-expanded");
-  switch (event.key) {
-    case "ArrowDown": target = rows[index + 1]; break;
-    case "ArrowUp": target = rows[index - 1]; break;
-    case "Home": target = rows[0]; break;
-    case "End": target = rows.at(-1); break;
-    case "ArrowRight":
-      if (expanded === "false") current.click();
-      if (expanded === "true") target = current.parentElement?.querySelector(":scope > ul > li > button[data-code-row]");
-      break;
-    case "ArrowLeft":
-      if (expanded === "true") current.click();
-      else target = current.parentElement?.parentElement?.closest("li")?.querySelector(":scope > button[data-code-row]");
-      break;
-    default: return;
+  switch (action) {
+    case "next": target = rows[index + 1]; break;
+    case "previous": target = rows[index - 1]; break;
+    case "first": target = rows[0]; break;
+    case "last": target = rows.at(-1); break;
+    case "toggle": current.click(); break;
+    case "child": target = current.parentElement?.querySelector(":scope > ul > li > button[data-code-row]"); break;
+    case "parent": target = current.parentElement?.parentElement?.closest("li")?.querySelector(":scope > button[data-code-row]"); break;
   }
   event.preventDefault();
   target?.focus();

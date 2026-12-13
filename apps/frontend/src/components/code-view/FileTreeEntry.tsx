@@ -1,7 +1,8 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentPropsWithRef, type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import type { CodeNewEntryKind } from "../../platform/code-review";
+import { isCodeContextMenuKey } from "./use-code-context-menu";
 import { ActionIcon } from "../ActionIcon";
 import { CodeFolderIcon } from "./CodeFileIcon";
 import { supportsCodeNavigation } from "./code-review-file-types";
@@ -36,6 +37,64 @@ export function FileTreeName({ filename, folder }: { filename: string; folder: b
       </span>
       {extension && <span className="code-review-tree-extension">{extension}</span>}
     </span>
+  );
+}
+
+export function FileTreeRow({
+  path,
+  folder,
+  open,
+  label,
+  current,
+  children,
+  nameContent,
+  onMenu,
+  onActivate,
+  focusTree,
+  onKeep,
+  ...button
+}: Omit<ComponentPropsWithRef<"button">, "onClick" | "onContextMenu" | "onDoubleClick"> & {
+  path: string;
+  folder: boolean;
+  open: boolean;
+  label: string;
+  current: boolean;
+  nameContent?: ReactNode;
+  onMenu?: (event: React.MouseEvent<HTMLButtonElement> | React.KeyboardEvent<HTMLButtonElement>) => void;
+  onActivate: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  focusTree?: () => void;
+  onKeep?: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      data-code-row=""
+      aria-current={current || undefined}
+      aria-haspopup={onMenu ? "menu" : undefined}
+      aria-keyshortcuts={onMenu ? "Shift+F10" : undefined}
+      aria-label={label}
+      aria-expanded={folder ? open : undefined}
+      title={path}
+      {...button}
+      onContextMenu={onMenu}
+      onKeyDown={
+        onMenu
+          ? (event) => {
+              if (isCodeContextMenuKey(event)) onMenu(event);
+            }
+          : undefined
+      }
+      onClick={(event) => {
+        if (focusTree) focusTree();
+        else event.currentTarget.focus({ preventScroll: true });
+        onActivate(event);
+      }}
+      onDoubleClick={folder ? undefined : onKeep}
+    >
+      <FileTreeIcon folder={folder} open={open} path={path} />
+      {nameContent ?? <FileTreeName filename={label} folder={folder} />}
+      {children}
+    </button>
   );
 }
 

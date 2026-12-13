@@ -1,3 +1,13 @@
+import {
+  closeFileTabs,
+  createInitialTabState,
+  loadPreviewModePreference,
+  openTabInState,
+  promotePreviewTab,
+  renameFileTabs,
+  restoreFileTabLayout,
+  type CodeTabState,
+} from "../code-view/code-review-tabs";
 import { previewableMediaKind } from "../code-view/code-review-file-types";
 import { DocsProjects } from "./projects";
 import { docs, type Root, type Draft, type DocumentText, type Folder } from "../../platform/docs";
@@ -18,7 +28,7 @@ export interface Tab extends Draft {
   conflict?: DocumentText;
   error?: string;
   saving?: boolean;
-  jump?: { line: number };
+  jump?: { line: number; column?: number };
   scroll?: number;
   previewScroll?: number;
   contentWidth?: number;
@@ -61,11 +71,20 @@ export class Session {
     this.emit();
   }
   readonly projects = new DocsProjects();
-  temporary?: Tab;
-  keep(tab: Tab) {
-    if (tab !== this.temporary) return;
-    this.temporary = undefined;
+  tabState = createInitialTabState([], loadPreviewModePreference());
+
+  get temporary() {
+    return this.tabs.find((tab) => tab.path === this.tabState.previewTab);
+  }
+
+  updateTabs(change: (state: CodeTabState) => CodeTabState) {
+    this.tabState = change(this.tabState);
+    this.persist();
     this.emit();
+  }
+
+  keep(tab: Tab) {
+    if (tab === this.temporary) this.updateTabs((state) => promotePreviewTab(state, tab.path));
   }
 
   async removeProject(key: string) {
@@ -79,8 +98,9 @@ export class Session {
     this.busy = true;
     this.emit();
     try {
+      this.persist();
       await docs.close(this.root);
-      this.temporary = undefined;
+      this.tabState = createInitialTabState([], loadPreviewModePreference());
       this.tabs = [];
       this.active = undefined;
       this.root = undefined;
@@ -150,17 +170,26 @@ export class Session {
   persist() {
     if (!this.root) return;
     try {
+      const byPath = new Map(this.tabs.map((tab) => [tab.path, tab]));
       localStorage.setItem(
         this.key,
         JSON.stringify({
           active: this.active?.path,
-          tabs: this.tabs.map(({ path, scroll, cursor, preview, previewScroll }) => ({
-            path,
-            scroll,
-            cursor,
-            preview,
-            previewScroll,
-          })),
+          layout: {
+            pinned: this.tabState.pinned,
+            groups: this.tabState.groups,
+            tabGroupByPath: this.tabState.tabGroupByPath,
+          },
+          tabs: this.tabState.tabs.map((path) => {
+            const { scroll, cursor, preview, previewScroll } = byPath.get(path)!;
+            return {
+              path,
+              scroll,
+              cursor,
+              preview,
+              previewScroll,
+            };
+          }),
         }),
       );
     } catch {
@@ -200,7 +229,7 @@ export class Session {
       } catch {
         /* optional */
       }
-      this.temporary = undefined;
+      this.tabState = createInitialTabState([], loadPreviewModePreference());
       this.tabs = [];
       this.active = undefined;
       this.watchRevision = -1;
@@ -210,6 +239,7 @@ export class Session {
       let layout: {
         tabs: Pick<Tab, "path" | "scroll" | "cursor" | "preview" | "previewScroll">[];
         active?: string;
+        layout?: Partial<CodeTabState>;
       } = {
         tabs: [],
       };
@@ -233,6 +263,7 @@ export class Session {
           tab.previewScroll = hint.previewScroll;
         }
       }
+      this.tabState = restoreFileTabLayout(this.tabState, layout.layout);
       if (restoring === this.activation) {
         this.active = this.tabs.find((tab) => tab.path === layout.active) ?? this.tabs.at(-1);
       }
@@ -257,9 +288,17 @@ export class Session {
       this.emit();
     }
   }
-  private add(path: string, data: DocumentText) {
+  private add(path: string, data: DocumentText, preview = false) {
     const tab: Tab = { ...data, path, contentWidth: this.widths.get(path), dirty: false, preview: false, revision: 0 };
-    this.tabs.push(tab);
+    const previous = this.temporary;
+    if (previous && (previous.dirty || previous.saving || previous.error)) {
+      this.tabState = promotePreviewTab(this.tabState, previous.path);
+    }
+    this.tabState = openTabInState(this.tabState, path, { preview });
+    if (previous && !this.tabState.tabs.includes(previous.path)) {
+      this.tabs[this.tabs.indexOf(previous)] = tab;
+      this.backups.delete(previous);
+    } else this.tabs.push(tab);
     return tab;
   }
   private async loadTab(root: Root, path: string, previewIntent?: number) {
@@ -275,9 +314,9 @@ export class Session {
     }
     const file = await promise;
     if (this.root !== root || (previewIntent !== undefined && previewIntent !== this.activation)) return;
-    return this.tabs.find((t) => t.path === path) ?? this.add(path, file);
+    return this.tabs.find((t) => t.path === path) ?? this.add(path, file, previewIntent !== undefined && !this.busy);
   }
-  async open(path: string, line?: number, temporary = false) {
+  async open(path: string, line?: number, temporary = false, column?: number) {
     const root = this.root;
     if (!root) return;
     const intent = ++this.activation;
@@ -288,20 +327,9 @@ export class Session {
       return;
     }
     if (tab && this.root === root) {
-      if (temporary && !existing && !this.busy && !tab.dirty) {
-        const previous = this.temporary;
-        if (previous && previous !== tab && !previous.dirty && !previous.saving && !previous.error) {
-          const index = this.tabs.indexOf(previous);
-          if (index >= 0) {
-            this.tabs.splice(this.tabs.indexOf(tab), 1);
-            this.tabs[index] = tab;
-            this.backups.delete(previous);
-          }
-        }
-        this.temporary = tab;
-      }
+      if (existing) this.tabState = openTabInState(this.tabState, path, { preview: temporary });
       this.active = tab;
-      tab.jump = line ? { line } : undefined;
+      tab.jump = line ? { line, column } : undefined;
       if (line) {
         tab.preview = false;
       }
@@ -312,7 +340,7 @@ export class Session {
   }
   edit(tab: Tab, text: string) {
     if (this.busy || !this.tabs.includes(tab) || tab.text === text) return;
-    if (this.temporary === tab) this.temporary = undefined;
+    this.tabState = promotePreviewTab(this.tabState, tab.path);
     tab.text = text;
     tab.dirty = true;
     tab.revision++;
@@ -423,17 +451,13 @@ export class Session {
   }
 
   private removeTabs(closing: Set<Tab>) {
-    if (this.temporary && closing.has(this.temporary)) this.temporary = undefined;
-    const active = this.active;
-    if (active && closing.has(active)) {
-      const index = this.tabs.indexOf(active);
-      this.active =
-        this.tabs.slice(index + 1).find((tab) => !closing.has(tab)) ??
-        this.tabs
-          .slice(0, index)
-          .reverse()
-          .find((tab) => !closing.has(tab));
-    }
+    const { finalState, next } = closeFileTabs(
+      this.tabState,
+      this.active?.path,
+      [...closing].map((tab) => tab.path),
+    );
+    this.tabState = finalState;
+    this.active = this.tabs.find((tab) => tab.path === next);
     for (const tab of closing) {
       window.clearTimeout(this.timers.get(tab));
       this.timers.delete(tab);
@@ -513,6 +537,11 @@ export class Session {
         if (target) this.widths.set(target + name.slice(path.length), width);
       }
       this.persistWidths();
+      if (target) {
+        this.tabState = renameFileTabs(this.tabState, (name) =>
+          under(name, path) ? target + name.slice(path.length) : name,
+        );
+      }
       for (const tab of [...this.tabs]) {
         if (!under(tab.path, path)) continue;
         if (target) tab.path = target + tab.path.slice(path.length);

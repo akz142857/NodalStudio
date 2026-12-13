@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { docs, type Root } from "../../platform/docs";
-import { Matches, Tree } from "./Tree";
+import { DocsQuickOpen, Matches, Tree } from "./Tree";
 import { MarkdownContent } from "../code-view/CodeMarkdownPreview";
 import { Media, Preview } from "./Editor";
 
@@ -22,7 +22,7 @@ it("bounds the mounted tree and navigates to the final document by keyboard", as
   );
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <Tree root={root} revision={1} selected={[]} choose={choose} menu={vi.fn()} />
+      <Tree root={root} revision={1} selected={[]} revealParent={vi.fn()} choose={choose} menu={vi.fn()} />
     </QueryClientProvider>,
   );
   await screen.findByRole("treeitem", { name: "0.md" });
@@ -53,9 +53,18 @@ it("reveals a quick-open result and resumes keyboard navigation from that row", 
     });
   });
   const client = new QueryClient();
+  const revealParent = vi.fn();
   const show = (active?: string) => (
     <QueryClientProvider client={client}>
-      <Tree root={root} revision={1} selected={[]} active={active} choose={choose} menu={vi.fn()} />
+      <Tree
+        root={root}
+        revision={1}
+        selected={[]}
+        active={active}
+        revealParent={revealParent}
+        choose={choose}
+        menu={vi.fn()}
+      />
     </QueryClientProvider>
   );
   const { rerender } = render(show());
@@ -68,6 +77,8 @@ it("reveals a quick-open result and resumes keyboard navigation from that row", 
   await screen.findByRole("treeitem", { name: "99999.md" });
   fireEvent.keyDown(tree, { key: "Enter" });
   expect(choose).toHaveBeenCalledWith("notes/99999.md", false);
+  fireEvent.keyDown(tree, { key: "ArrowLeft" });
+  expect(revealParent).toHaveBeenCalledWith("notes");
 });
 
 it("cancels the previous search without displaying late hits", async () => {
@@ -224,4 +235,38 @@ it("returns to the reading position of a long preview after switching tabs", () 
   expect(screen.getByRole("article").parentElement!.scrollTop).toBe(0);
   rerender(preview("a.md", position));
   expect(screen.getByRole("article").parentElement!.scrollTop).toBe(480);
+});
+
+it("does not navigate into a sibling when expanding an empty directory", async () => {
+  vi.spyOn(docs, "list").mockResolvedValue({
+    total: 2,
+    entries: [
+      { path: "empty", folder: true },
+      { path: "other.md", folder: false },
+    ],
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Tree root={root} revision={1} selected={[]} revealParent={vi.fn()} choose={vi.fn()} menu={vi.fn()} />
+    </QueryClientProvider>,
+  );
+  const directory = await screen.findByRole("treeitem", { name: "empty" });
+  const tree = screen.getByRole("tree");
+  fireEvent.keyDown(tree, { key: "ArrowRight" });
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  expect(directory).toHaveAttribute("aria-expanded", "true");
+  fireEvent.keyDown(tree, { key: "ArrowRight" });
+  expect(tree).toHaveAttribute("aria-activedescendant", directory.id);
+});
+
+it("uses Files line and column notation without sending coordinates to the index", async () => {
+  const open = vi.fn();
+  vi.spyOn(docs, "search").mockResolvedValue({ hits: [{ path: "合同.md" }], partial: false });
+  render(<DocsQuickOpen root={root} initialMode="files" opened={[]} open={open} dismiss={vi.fn()} />);
+  const field = screen.getByRole("combobox");
+  fireEvent.change(field, { target: { value: " 合同.md:12:3 " } });
+  await screen.findByRole("option");
+  expect(docs.search).toHaveBeenCalledWith(root, expect.any(String), "合同.md", true, false, expect.any(Function));
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(open).toHaveBeenCalledWith("合同.md", 12, 3);
 });

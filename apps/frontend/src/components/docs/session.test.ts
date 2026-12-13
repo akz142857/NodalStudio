@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { docs, type Root, type DocumentText } from "../../platform/docs";
+import { togglePinTab, createTabGroup, toggleGroupCollapsed, visualTabOrder } from "../code-view/code-review-tabs";
 import { Session } from "./session";
 import { capture, prepareMessages } from "./sources";
 import { citations, localPath, relativeLink, wikiLinks, matchesWiki } from "./links";
@@ -38,6 +39,33 @@ afterEach(() => {
   localStorage.clear();
 });
 describe("Docs lifecycle", () => {
+  it("expands the next tab's collapsed group after closing the active file", async () => {
+    const grouped = await session.open("grouped.md");
+    session.updateTabs((state) => createTabGroup(state, "资料", "blue", ["grouped.md"]).nextState);
+    const active = await session.open("active.md");
+    session.updateTabs((state) => toggleGroupCollapsed(state, state.groups[0].id));
+    expect(session.tabState.groups[0].collapsed).toBe(true);
+    await session.close(active!);
+    expect(session.active).toBe(grouped);
+    expect(session.tabState.groups[0].collapsed).toBe(false);
+  });
+  it("restores pins and groups by path after renaming a directory and prunes closed tabs", async () => {
+    vi.spyOn(docs, "move").mockResolvedValue();
+    await session.open("a/pinned.md", undefined, true);
+    session.updateTabs((state) => togglePinTab(state, "a/pinned.md"));
+    await session.open("a/member.md", undefined, true);
+    session.updateTabs((state) => createTabGroup(state, "资料", "blue", ["a/member.md"]).nextState);
+    await session.manage("a", "b");
+    const other = new Session();
+    await other.init();
+    expect(other.tabState.pinned).toEqual(["b/pinned.md"]);
+    expect(visualTabOrder(other.tabState)[0]).toBe("b/pinned.md");
+    expect(other.tabState.groups[0].name).toBe("资料");
+    expect(other.tabState.tabGroupByPath["b/member.md"]).toBe(other.tabState.groups[0].id);
+    await other.closeTabs([...other.tabs]);
+    expect(other.tabState.groups).toEqual([]);
+    expect(other.tabState.pinned).toEqual([]);
+  });
   it("reuses only a clean temporary tab and keeps it as soon as it is edited", async () => {
     const first = await session.open("first.md", undefined, true);
     const next = await session.open("second.md", undefined, true);

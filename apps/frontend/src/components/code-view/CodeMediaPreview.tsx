@@ -1,3 +1,4 @@
+import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useMediaObjectUrl } from "./use-media-object-url";
 import { useState, type ReactNode } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
@@ -29,6 +30,7 @@ export function CodeMediaPreview({
   inlineSvg,
   viewSwitcher,
   heading,
+  actions,
   outline,
   dock,
   footer,
@@ -40,6 +42,7 @@ export function CodeMediaPreview({
   kind: CodeReviewMediaKind;
   viewSwitcher?: ReactNode;
   heading: ReactNode;
+  actions?: ReactNode;
   outline?: ReactNode;
   dock?: ReactNode;
   footer?: ReactNode;
@@ -77,12 +80,7 @@ export function CodeMediaPreview({
   const sizeBytes = media?.size ?? (inlineSvg !== undefined ? new TextEncoder().encode(inlineSvg).length : undefined);
 
   return <>
-    <div className="code-review-reader-toolbar">
-      <div className="code-review-reader-context">
-        {viewSwitcher}
-        {heading}
-      </div>
-      <div className="code-review-reader-actions" role="group" aria-label={t("codeReview.readerActions")}>
+    <FileReaderToolbar viewSwitcher={viewSwitcher} heading={heading}>
         {effectiveKind === "image" && objectUrl && <div className="code-review-media-zoom">
           <IconButton icon="remove" className="code-review-tool" label={t("codeReview.media.zoomOut")}
             disabled={zoom !== "fit" && zoom <= ZOOM_STEPS[0]} onClick={() => stepZoom(-1)} />
@@ -96,8 +94,8 @@ export function CodeMediaPreview({
           <IconButton icon="fit" className="code-review-tool" label={t("codeReview.media.zoomFit")}
             disabled={zoom === "fit"} onClick={() => setZoom("fit")} />
         </div>}
-      </div>
-    </div>
+        {actions}
+    </FileReaderToolbar>
     <div className="code-review-reader-body">
       <div className="code-review-media-frame" data-media-kind={effectiveKind}>
         {mediaQuery.isPending && inlineSvg === undefined ? (

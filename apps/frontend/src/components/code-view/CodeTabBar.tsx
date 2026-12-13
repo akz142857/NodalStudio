@@ -14,6 +14,7 @@ import { createPortal } from "react-dom";
 import { Button } from "../../design-system/Button";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { appUiScale } from "../popup-layout";
@@ -42,6 +43,7 @@ interface CodeTabBarProps {
   active: string | undefined;
   displayPathFor: (key: string) => string;
   statusFor: (key: string) => TabReviewStatusInfo | undefined;
+  statusLabelFor?: (key: string) => string | undefined;
   onSelectTab: (key: string) => void;
   onPromoteTab: (key: string) => void;
   onCloseTabs: (keys: readonly string[], options?: { includePinned?: boolean }) => void;
@@ -99,6 +101,7 @@ export function CodeTabBar({
   active,
   displayPathFor,
   statusFor,
+  statusLabelFor,
   onSelectTab,
   onPromoteTab,
   onCloseTabs,
@@ -279,8 +282,8 @@ export function CodeTabBar({
     const left = node.getBoundingClientRect().left + node.clientLeft * scale;
     const right = left + node.clientWidth * scale;
     const bounds = target.getBoundingClientRect();
-    if (bounds.left < left || bounds.width > right - left) node.scrollBy?.({ left: (bounds.left - left) / scale, behavior: "smooth" });
-    else if (bounds.right > right) node.scrollBy?.({ left: (bounds.right - right) / scale, behavior: "smooth" });
+    if (bounds.left < left || bounds.width > right - left) node.scrollBy?.({ left: (bounds.left - left) / scale, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    else if (bounds.right > right) node.scrollBy?.({ left: (bounds.right - right) / scale, behavior: prefersReducedMotion() ? "auto" : "smooth" });
   }, [active]);
 
   // Dismiss popovers on outside pointer-down or Escape.
@@ -296,13 +299,14 @@ export function CodeTabBar({
       }
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || isKeyboardComposing(event)) return;
       if (groupEditor) {
         event.stopPropagation();
         onCloseGroupEditor();
       } else if (overviewOpen) {
         event.stopPropagation();
         setOverviewOpen(false);
+        overviewWrapRef.current?.querySelector("button")?.focus();
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
@@ -318,7 +322,7 @@ export function CodeTabBar({
     if (!node) return;
     const step = Math.max(160, Math.round(node.clientWidth * 0.65));
     if (typeof node.scrollBy === "function") {
-      node.scrollBy({ left: direction * step, behavior: "smooth" });
+      node.scrollBy({ left: direction * step, behavior: prefersReducedMotion() ? "auto" : "smooth" });
     } else {
       node.scrollLeft += direction * step;
     }
@@ -640,6 +644,7 @@ export function CodeTabBar({
           title={tooltip}
           active={isActive}
           tone={tone}
+          status={statusLabelFor?.(key)}
           onClick={() => {
             if (suppressClickRef.current) return;
             onSelectTab(key);

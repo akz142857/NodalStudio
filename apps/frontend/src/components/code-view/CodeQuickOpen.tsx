@@ -1,8 +1,9 @@
+import { navigateFileResults, parseFileTarget } from "./file-search-shortcuts";
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useAdaptation, type AdaptationScope } from "../../platform/local-adaptation";
 import { Button } from "../../design-system/Button";
-import { ModalSurface } from "../../design-system/ModalSurface";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { useI18n } from "../../i18n";
 import type {
   CodeContentSearchOptions,
@@ -12,7 +13,7 @@ import type {
 } from "../../platform/code-review";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
-import { Segmented } from "../Segmented";
+import { QuickOpenDialog, FileSearchScope, FileSearchField, QuickFileOption } from "./FileSearch";
 import { CodeFileIcon } from "./CodeFileIcon";
 import { appUiScale, revealListItem } from "../popup-layout";
 import { usePopupPointerFocus } from "../use-popup-pointer-focus";
@@ -469,7 +470,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   };
 
   function navigate(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing) return;
+    if (isKeyboardComposing(event.nativeEvent)) return;
     if (event.key === "Enter" && query.trim() && (currentKey !== submitted.key || Boolean(searchError))) {
       event.preventDefault();
       refreshContent();
@@ -481,19 +482,10 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
       contextMenu.showFinder(event, path, () => onRevealInFinder(path));
       return;
     }
-    switch (event.key) {
-      case "ArrowDown":
-        navScrollRef.current = true;
-        setSelectedHit((activeHit + 1) % hits.length);
-        break;
-      case "ArrowUp":
-        navScrollRef.current = true;
-        setSelectedHit((activeHit + hits.length - 1) % hits.length);
-        break;
-      case "Enter": openHit(activeHit); break;
-      default: return;
-    }
-    event.preventDefault();
+    navigateFileResults(event, hits.length, activeHit, (next) => {
+      navScrollRef.current = true;
+      setSelectedHit(next);
+    }, () => openHit(activeHit));
   }
 
   const errorMessage = searchError === "codeReviewInvalidRegex" ? t("codeReview.search.invalidRegex")
@@ -543,17 +535,15 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
   </div>;
 
   const body = <>
-    <div className="code-quick-open-field">
-      <ActionIcon name="search" />
-      <input ref={input} data-modal-focus={autoFocus || undefined} data-code-content-field role="combobox"
+    <FileSearchField ref={input} data-modal-focus={autoFocus || undefined} data-code-content-field role="combobox"
         aria-expanded={hits.length > 0} aria-autocomplete="list" aria-controls={listId}
         aria-activedescendant={activeHit < 0 ? undefined : `${listId}-${activeHit}`}
         aria-invalid={searchError === "codeReviewInvalidRegex" || undefined}
         maxLength={256} aria-label={t("codeReview.projectContent")} placeholder={t("codeReview.contentPlaceholder")} value={query}
-        onChange={(event) => { onQuery(event.target.value); setSelectedHit(0); }} onKeyDown={navigate} />
+        onChange={(event) => { onQuery(event.target.value); setSelectedHit(0); }} onKeyDown={navigate}>
       {inPopup && optionToggles}
       {inPopup ? refresh : <div role="group" aria-label={t("codeReview.panelActions", { name: t("codeReview.searchResults") })}>{refresh}</div>}
-    </div>
+    </FileSearchField>
     {!inPopup && <div className="code-search-toolbar">
       {optionToggles}
       <div className="code-search-toolbar-actions">
@@ -568,11 +558,11 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
     {!inPopup && filtersVisible && <div id={filtersId} className="code-search-filters">
       <input type="text" value={include} aria-invalid={searchError === "codeReviewInvalidGlob" || undefined}
         onChange={(event) => { setInclude(event.target.value); setSelectedHit(0); }}
-        onKeyDown={(event) => { if (!event.nativeEvent.isComposing && event.key === "Enter") refreshContent(); }}
+        onKeyDown={(event) => { if (!isKeyboardComposing(event.nativeEvent) && event.key === "Enter") refreshContent(); }}
         placeholder={t("codeReview.search.includePlaceholder")} aria-label={t("codeReview.search.includePlaceholder")} />
       <input type="text" value={exclude} aria-invalid={searchError === "codeReviewInvalidGlob" || undefined}
         onChange={(event) => { setExclude(event.target.value); setSelectedHit(0); }}
-        onKeyDown={(event) => { if (!event.nativeEvent.isComposing && event.key === "Enter") refreshContent(); }}
+        onKeyDown={(event) => { if (!isKeyboardComposing(event.nativeEvent) && event.key === "Enter") refreshContent(); }}
         placeholder={t("codeReview.search.excludePlaceholder")} aria-label={t("codeReview.search.excludePlaceholder")} />
     </div>}
     <div ref={results} id={listId} className="code-content-results" role="listbox" aria-label={t("codeReview.projectContent")}>
@@ -705,8 +695,8 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, initialMode = 
   });
 
   const input = fileQuery.trim();
-  const target = /^(.*?):([1-9]\d{0,8})(?::([1-9]\d{0,8}))?$/.exec(input);
-  const needle = (target?.[1] ?? input).toLowerCase();
+  const target = parseFileTarget(input);
+  const needle = target.name.toLowerCase();
 
   const indexedPaths = index.data?.paths;
   const candidates = useMemo<IndexedCandidate[]>(() => {
@@ -758,7 +748,7 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, initialMode = 
   };
 
   const open = (path: string) => {
-    onOpen(path, target ? { line: Number(target[2]) - 1, character: Number(target[3] ?? 1) - 1 } : undefined);
+    onOpen(path, target.line ? { line: target.line - 1, character: target.column - 1 } : undefined);
     closePopup();
   };
 
@@ -770,51 +760,34 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, initialMode = 
   };
 
   function navigateFiles(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.nativeEvent.isComposing || totalRows === 0) return;
+    if (isKeyboardComposing(event.nativeEvent) || totalRows === 0) return;
     if (onRevealInFinder && isCodeContextMenuKey(event)) {
       if (activeFile < 0) return;
       const { path } = matches[activeFile];
       contextMenu.showFinder(event, path, () => onRevealInFinder(path));
       return;
     }
-    switch (event.key) {
-      case "ArrowDown": setSelectedFile((activeRow + 1) % totalRows); break;
-      case "ArrowUp": setSelectedFile((activeRow + totalRows - 1) % totalRows); break;
-      case "Enter":
-        if (githubUrl && activeRow === 0) {
-          openGitHub();
-        } else if (activeFile >= 0 && matches[activeFile]) {
-          open(matches[activeFile].path);
-        }
-        break;
-      default: return;
-    }
-    event.preventDefault();
+    navigateFileResults(event, totalRows, activeRow, setSelectedFile, () => {
+      if (githubUrl && activeRow === 0) openGitHub();
+      else if (activeFile >= 0 && matches[activeFile]) open(matches[activeFile].path);
+    });
   }
 
   if (!visible) return null;
-  return <ModalSurface label={t("codeReview.quickOpen")} onDismiss={closePopup}>
-    <div className="code-quick-open-overlay" onClick={(event) => { if (event.target === event.currentTarget) closePopup(); }}>
-      <div ref={popup} className="code-quick-open ds-surface" data-code-quick-open-modal="true">
+  return <QuickOpenDialog panel={popup} onDismiss={closePopup} menu={contextMenu.surface}>
         {searchingContent ? <>
-          {(api.searchContent || api.streamSearchContent) && <Segmented className="code-quick-open-scope" label={t("codeReview.searchScope")} value={mode}
-            options={[{ value: "files", label: t("codeReview.searchFilesScope") }, { value: "content", label: t("codeReview.projectContent") }]}
-            onChange={setMode} />}
+          {(api.searchContent || api.streamSearchContent) && <FileSearchScope value={mode} onChange={setMode} />}
           <CodeContentSearch api={api} projectId={projectId} query={contentQuery} onQuery={onContentQuery}
             searchVersion={searchVersion}
             inPopup autoFocus fieldRef={field} onRevealInFinder={onRevealInFinder} onHit={(path, match) => { onHit(path, match); closePopup(); }} />
         </> : <>
-          <div className="code-quick-open-field">
-            <ActionIcon name="search" />
-            <input ref={field} data-modal-focus role="combobox" aria-expanded={totalRows > 0} aria-autocomplete="list" aria-controls={fileListId}
+          <FileSearchField ref={field} data-modal-focus role="combobox" aria-expanded={totalRows > 0} aria-autocomplete="list" aria-controls={fileListId}
               aria-activedescendant={activeRow < 0 ? undefined : (githubUrl && activeRow === 0 ? `${fileListId}-github` : `${fileListId}-${activeRow}`)}
               aria-label={t("codeReview.quickOpen")} placeholder={t("codeReview.quickOpenPlaceholder")} value={fileQuery}
-              onChange={(event) => { setFileQuery(event.target.value); setSelectedFile(0); }} onKeyDown={navigateFiles} />
+              onChange={(event) => { setFileQuery(event.target.value); setSelectedFile(0); }} onKeyDown={navigateFiles}>
             {onFind && <Button size="small" onClick={() => { closePopup(); onFind(); }}>{t("codeReview.menu.findInFile")}</Button>}
-          </div>
-          {(api.searchContent || api.streamSearchContent) && <Segmented className="code-quick-open-scope" label={t("codeReview.searchScope")} value={mode}
-            options={[{ value: "files", label: t("codeReview.searchFilesScope") }, { value: "content", label: t("codeReview.projectContent") }]}
-            onChange={setMode} />}
+          </FileSearchField>
+          {(api.searchContent || api.streamSearchContent) && <FileSearchScope value={mode} onChange={setMode} />}
           <ul ref={fileResults} id={fileListId} role="listbox" aria-label={t("codeReview.searchFilesScope")}>
             {githubUrl && onOpenGitHubUrl ? (
               <li
@@ -842,14 +815,12 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, initialMode = 
               const slash = path.lastIndexOf("/");
               const nameStart = slash >= 0 ? slash + 1 : 0;
               const name = path.slice(nameStart);
-              return <li key={path} id={`${fileListId}-${rowIndex}`} role="option" aria-selected={rowIndex === activeRow}
+              return <QuickFileOption path={path} key={path} id={`${fileListId}-${rowIndex}`} role="option" aria-selected={rowIndex === activeRow}
                 tabIndex={onRevealInFinder ? -1 : undefined}
                 onContextMenu={onRevealInFinder ? (event) => contextMenu.showFinder(event, path, () => onRevealInFinder(path)) : undefined}
-                onMouseDown={(event) => event.preventDefault()} onClick={() => open(path)}>
-                <CodeFileIcon path={path} />
-                <strong><HighlightedCharacters text={name} offset={nameStart} positions={positions} /></strong>
-                <span><HighlightedCharacters text={path} offset={0} positions={positions} /></span>
-              </li>;
+                onClick={() => open(path)}
+                name={<HighlightedCharacters text={name} offset={nameStart} positions={positions} />}
+                detail={<HighlightedCharacters text={path} offset={0} positions={positions} />} />;
             })}
           </ul>
           <div className="code-quick-open-status" role="status">
@@ -859,8 +830,5 @@ export function CodeQuickOpen({ api, projectId, repoKey, visible, initialMode = 
               : index.data.limited ? t("codeReview.limited") : t("codeReview.quickOpenHint")}
           </div>
         </>}
-      </div>
-    </div>
-    {contextMenu.surface}
-  </ModalSurface>;
+  </QuickOpenDialog>;
 }

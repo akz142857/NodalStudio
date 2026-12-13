@@ -91,41 +91,45 @@ impl Tree {
         if window.total + entries.len() > files::MAX_ENTRIES {
             return Err("large".into());
         }
+        // Folder breadcrumbs and file selections both use the same sorted snapshot.
+        // Resolve the local index once, then count only expanded siblings before it.
+        let locate = |name: &str, file: bool| {
+            let key = name.to_lowercase();
+            entries
+                .binary_search_by(|entry| {
+                    (!entry.folder)
+                        .cmp(&file)
+                        .then_with(|| entry.path.to_lowercase().cmp(&key))
+                        .then_with(|| entry.path.as_str().cmp(name))
+                })
+                .ok()
+        };
+        let focus = window.focus;
+        let local = if !focus.is_empty() && focus.rsplit_once('/').map_or("", |pair| pair.0) == path
+        {
+            locate(focus, true).or_else(|| locate(focus, false))
+        } else {
+            None
+        };
         let mut start = 0;
         if let Some(children) = window.children.remove(path) {
-            let mut positions = vec![];
-            for child in children {
-                let key = child.to_lowercase();
-                if let Ok(index) = entries.binary_search_by(|e| {
-                    (!e.folder)
-                        .cmp(&false)
-                        .then_with(|| e.path.to_lowercase().cmp(&key))
-                        .then_with(|| e.path.as_str().cmp(child))
-                }) {
-                    positions.push(index);
-                }
-            }
+            let mut positions: Vec<_> = children
+                .into_iter()
+                .filter_map(|child| locate(child, false))
+                .collect();
             positions.sort_unstable();
             positions.dedup();
             for i in positions {
+                if let Some(index) = local.filter(|index| (start..=i).contains(index)) {
+                    window.position = Some(window.total + index - start);
+                }
                 window.append(&entries[start..=i]);
                 self.walk(dir, &entries[i].path, window)?;
                 start = i + 1;
             }
         }
-        // Files follow every directory in the sorted list, hence all expanded
-        // subtrees already contribute to the absolute row count at this point.
-        let focus = window.focus;
-        if !focus.is_empty() && focus.rsplit_once('/').map_or("", |pair| pair.0) == path {
-            let folded = focus.to_lowercase();
-            if let Ok(i) = entries[start..].binary_search_by(|entry| {
-                (!entry.folder)
-                    .cmp(&true)
-                    .then_with(|| entry.path.to_lowercase().cmp(&folded))
-                    .then_with(|| entry.path.as_str().cmp(focus))
-            }) {
-                window.position = Some(window.total + i);
-            }
+        if let Some(index) = local.filter(|index| *index >= start) {
+            window.position = Some(window.total + index - start);
         }
         window.append(&entries[start..]);
         if window.total > files::MAX_ENTRIES {
@@ -154,6 +158,10 @@ mod tests {
         expected.push("last.md".to_string());
         let mut tree = Tree::default();
         let expanded = ["A/inner".into(), "A".into(), "A".into()];
+        for (index, name) in expected.iter().enumerate() {
+            let value = tree.page(&dir, 1, 0, &expanded, name).unwrap();
+            assert_eq!(value["position"], index);
+        }
         for offset in 0..=expected.len() {
             let value = tree
                 .page(&dir, 1, offset, &expanded, "A/inner/139.md")

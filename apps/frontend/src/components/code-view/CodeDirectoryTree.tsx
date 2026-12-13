@@ -4,12 +4,11 @@ import { useI18n } from "../../i18n";
 import type { CodeReviewChange, CodeReviewCompactFolders, CodeReviewPlatform } from "../../platform/code-review";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
-import { FileTreeIcon, FileTreeName, InlineEntryField, type InlineEntryEdit } from "./FileTreeEntry";
+import { FileTreeRow, InlineEntryField, type InlineEntryEdit } from "./FileTreeEntry";
 export type { InlineEntryEdit } from "./FileTreeEntry";
 import type { ReadingMode } from "./code-review-checks";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { treeEntryKey, type ChangedPaths, type TreeEntry } from "./code-directory-tree-utils";
-import { isCodeContextMenuKey } from "./use-code-context-menu";
 
 const fileStatusMarker: Record<CodeReviewChange["kind"], string> = {
   added: "A", modified: "M", deleted: "D", renamed: "R", conflict: "!",
@@ -166,22 +165,16 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
       return <li key={key} role="treeitem" aria-label={rename ? undefined : label} aria-expanded={entry.directory ? isOpen : undefined}
         className={rename ? "code-review-tree-inline-edit" : undefined}
         aria-selected={entry.directory && !isCurrent ? undefined : isCurrent}>
-        {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <button type="button" data-code-row="" tabIndex={tabbable ? 0 : -1}
+        {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <FileTreeRow path={entry.path} folder={entry.directory} open={isOpen} label={label} current={isCurrent} tabIndex={tabbable ? 0 : -1}
           data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
           data-code-drop-folder={dropFolders && entry.directory && onDisk ? tail : undefined}
-          aria-current={isCurrent || undefined}
           data-folder-change={entry.directory ? kind : undefined}
           data-has-status={status ? "true" : undefined}
           ref={reveal && paths.includes(reveal.path) ? revealRow : undefined}
-          aria-haspopup={menu ? "menu" : undefined} aria-keyshortcuts={menu ? "Shift+F10" : undefined}
           onFocus={() => onFocusRow?.(key)}
-          onContextMenu={menu || undefined}
-          onKeyDown={menu ? (event) => { if (isCodeContextMenuKey(event)) menu(event); } : undefined}
-          aria-label={label}
+          onMenu={menu || undefined}
           title={status ? `${tail} · ${status}` : tail} aria-description={status}
-          aria-expanded={entry.directory ? isOpen : undefined}
-          onClick={(event) => {
-            event.currentTarget.focus({ preventScroll: true });
+          onActivate={(event) => {
             if (!entry.directory) {
               onOpen(entry.path, onDisk ? "source" : "diff", { preview: true });
               return;
@@ -192,18 +185,17 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
             }
             onToggle(paths);
           }}
-          onDoubleClick={entry.directory ? undefined : () => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}>
-          <FileTreeIcon folder={entry.directory} path={entry.path} open={isOpen} />
-          {compacted ? <span className="code-review-compact-name" aria-hidden="true">
+          onKeep={() => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}
+          nameContent={compacted ? <span className="code-review-compact-name" aria-hidden="true">
             <span className="code-review-filename code-review-compact-prefix">{names.slice(0, -1).map((name, index) => <Fragment key={paths[index]}>
               {index ? " / " : ""}<span data-code-folder-path={paths[index]}>{name}</span>
             </Fragment>)}</span>
             <span className="code-review-compact-separator">/</span>
             <span className="code-review-filename code-review-compact-tail" data-code-folder-path={tail}>{names.at(-1)}</span>
-          </span> : <FileTreeName filename={entry.name} folder={entry.directory} />}
+          </span> : undefined}>
           {kind && (entry.directory ? <span className="code-review-tree-folder-status" aria-hidden="true">{folderStatusMarker[kind]}</span>
             : <span className="code-review-kind code-review-tree-file-status" data-kind={kind} aria-hidden="true">{fileStatusMarker[kind]}</span>)}
-        </button>}
+        </FileTreeRow>}
         {entry.directory && isOpen && <DirectoryTree api={api} projectId={projectId} path={tail} depth={depth + 1} active={active}
           focusedKey={focusedKey} onFocusRow={onFocusRow} onPickPasteFolder={onPickPasteFolder} onOpen={onOpen}
           onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}

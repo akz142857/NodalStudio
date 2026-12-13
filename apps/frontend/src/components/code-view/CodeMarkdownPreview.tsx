@@ -1,8 +1,8 @@
+import { FileReaderToolbar } from "./FileReaderToolbar";
 import { createContext, useContext, useLayoutEffect, useRef, type ReactNode, type ComponentProps } from "react";
 import { Text } from "@codemirror/state";
 import { useI18n } from "../../i18n";
 import { AgentContentCanvas, parseAgentDocument } from "../agents/renderer";
-import { IconButton } from "../IconButton";
 import { sourceChanges } from "./code-review-source-changes";
 import "./markdown-content.css";
 
@@ -87,7 +87,6 @@ export function CodeMarkdownPreview({
   comparison?: string;
 }) {
   const { t } = useI18n();
-  const copyLabel = t("codeReview.copy");
   const article = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => {
@@ -111,15 +110,7 @@ export function CodeMarkdownPreview({
   }, [diskBaseline, text]);
 
   return <>
-    <div className="code-review-reader-toolbar">
-      <div className="code-review-reader-context">
-        {viewSwitcher}
-        {heading}
-      </div>
-      <div className="code-review-reader-actions" role="group" aria-label={t("codeReview.readerActions")}>
-        <IconButton icon="copy" className="code-review-tool" label={copyLabel} onClick={() => onCopy(text)} />
-      </div>
-    </div>
+    <FileReaderToolbar viewSwitcher={viewSwitcher} heading={heading} copy={onCopy} text={text} />
     <div className="code-review-reader-body">
       <MarkdownFrame articleRef={article} label={t("codeReview.preview")} text={text} onCopy={onCopy} />
       {outline}

@@ -40,7 +40,7 @@ interface Props {
   label: string;
   source?: boolean;
   position?: Position;
-  jump?: { line: number };
+  jump?: { line: number; column?: number };
   onReady?: (editor?: EditorView) => void;
 }
 export function Editor({ value, original, onChange, disabled = false, label, source, position, onReady, jump }: Props) {
@@ -118,27 +118,44 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
   useLayoutEffect(() => {
     const view = editor.current;
     if (!view || !jump) return;
-    const pos = view.state.doc.line(Math.min(jump.line, view.state.doc.lines)).from;
+    const line = view.state.doc.line(Math.min(jump.line, view.state.doc.lines));
+    const pos = Math.min(line.to, line.from + (jump.column ?? 1) - 1);
     view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "center" }) });
   }, [jump]);
   return <div ref={host} className={"docs-editor" + (source ? " is-source" : "")} />;
 }
 
-export function Media({ root, path, fail }: { root: Root; path: string; fail: (err: unknown) => void }) {
+export function Media({
+  root,
+  path,
+  fail,
+  heading,
+  actions,
+}: {
+  actions?: React.ReactNode;
+  heading?: React.ReactNode;
+  root: Root;
+  path: string;
+  fail: (err: unknown) => void;
+}) {
   const { t } = useI18n();
   const kind = documentMediaKind(path);
   if (!kind) return null;
   return (
     <CodeMediaPreview
+      actions={actions}
       source={{ projectId: root.id, path, readMedia: () => docs.media(root, path), ephemeral: true }}
       kind={kind}
       filename={leaf(path)}
       heading={
-        kind === "pdf" && (
-          <button className="docs-link" type="button" onClick={() => void docs.pdf(root, path).catch(fail)}>
-            {t("docs.reader")}
-          </button>
-        )
+        <>
+          {heading}
+          {kind === "pdf" && (
+            <button className="docs-link" type="button" onClick={() => void docs.pdf(root, path).catch(fail)}>
+              {t("docs.reader")}
+            </button>
+          )}
+        </>
       }
       footer={<span>{path}</span>}
     />

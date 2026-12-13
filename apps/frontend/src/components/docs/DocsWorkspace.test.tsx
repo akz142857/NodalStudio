@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import DocsWorkspace from "./DocsWorkspace";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { docs, type Root } from "../../platform/docs";
@@ -176,7 +176,7 @@ it("creates a Markdown document in the chosen subfolder without submitting an IM
   expect(copy).not.toHaveBeenCalled();
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(copy).toHaveBeenCalledWith(root, root, "合同/需求.md", ""));
-  expect(await screen.findByRole("button", { name: "需求.md" })).toHaveAttribute("aria-current", "true");
+  expect((await screen.findAllByRole("button", { name: "需求.md" }))[0]).toHaveAttribute("aria-current", "true");
 });
 
 it("preserves the folder and extension when renaming and clears stale errors", async () => {
@@ -240,14 +240,15 @@ it("moves focus within the shortcut event, respects composition and returns to t
   fireEvent.keyDown(tree, { ...keys, key: "p", isComposing: true });
   expect(tree).toHaveFocus();
   fireEvent.keyDown(tree, { ...keys, key: "p" });
-  const input = screen.getByRole("searchbox");
-  expect(input).toHaveFocus();
+  const popup = screen.getByRole("combobox", { name: "Open File Quickly" });
+  expect(popup).toHaveFocus();
   expect(docs.search).not.toHaveBeenCalled();
-  fireEvent.keyDown(input, { key: "Escape", isComposing: true });
-  expect(input).toHaveFocus();
-  fireEvent.keyDown(input, { key: "Escape" });
+  fireEvent.keyDown(popup, { key: "Escape", isComposing: true });
+  expect(popup).toHaveFocus();
+  fireEvent.keyDown(popup, { key: "Escape" });
   expect(tree).toHaveFocus();
   fireEvent.keyDown(tree, { ...keys, shiftKey: true, key: "F" });
+  const input = screen.getByRole("searchbox");
   expect(input).toHaveFocus();
   fireEvent.change(input, { target: { value: "测试" } });
   expect(await screen.findByText("No matches")).toBeInTheDocument();
@@ -283,7 +284,8 @@ it("opens and renames inline with the Files controls, and keeps native writes in
 
 it("uses the clicked tab as the close boundary and disables impossible actions", async () => {
   await openWorkspace(["one.md", "two.md", "three.md"]);
-  const tab = (name: string) => screen.getByRole("button", { name });
+  const tab = (name: string) =>
+    within(document.querySelector<HTMLElement>(".code-review-editor-bar")!).getByRole("button", { name });
   const item = (name: string) => screen.getByRole("menuitem", { name });
   fireEvent.contextMenu(tab("two.md"));
   expect(screen.queryByRole("menuitem", { name: "Move to Trash" })).toBeNull();
@@ -297,7 +299,7 @@ it("uses the clicked tab as the close boundary and disables impossible actions",
   fireEvent.contextMenu(tab("two.md"));
   expect(item("Close Other Tabs")).toBeDisabled();
   fireEvent.click(item("Close All Tabs"));
-  expect(document.querySelector(".docs-tab")).toBeNull();
+  expect(document.querySelector(".code-review-tab")).toBeNull();
   expect(screen.getByRole("tree")).toBeInTheDocument();
 });
 
@@ -308,10 +310,10 @@ it("reuses the Files project menu and restores the active document on return", a
   const switcher = () => screen.getByRole("button", { name: "Switch project · private" });
   fireEvent.click(switcher());
   fireEvent.click(screen.getByRole("menuitem", { name: "Add Project…" }));
-  await waitFor(() => expect(document.querySelector(".docs-tab")).toBeNull());
+  await waitFor(() => expect(document.querySelector(".code-review-tab")).toBeNull());
   fireEvent.click(switcher());
   fireEvent.click(screen.getByRole("menuitemradio", { name: "private" }));
-  await screen.findByRole("button", { name: "one.md" });
+  await screen.findAllByRole("button", { name: "one.md" });
   fireEvent.click(screen.getByRole("button", { name: "All Projects" }));
   expect(screen.getByRole("searchbox", { name: /filter|search/i })).toBeInTheDocument();
 });
@@ -335,4 +337,105 @@ it("uses the shared full-width Markdown frame and supports resetting the documen
   fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "" } });
   fireEvent.keyDown(screen.getByRole("spinbutton"), { key: "Enter" });
   expect(main.style.getPropertyValue("--file-content-width")).toBe("");
+});
+
+it("shares Files pin protection, keyboard tab navigation, grouping and overview", async () => {
+  await openWorkspace(["one.md", "two.md", "three.md"]);
+  const tab = (name: string) =>
+    within(document.querySelector<HTMLElement>(".code-review-editor-bar")!).getByRole("button", { name });
+  const action = (name: string) => fireEvent.click(screen.getByRole("menuitem", { name }));
+  tab("one.md").focus();
+  fireEvent.keyDown(tab("one.md"), { key: "End", keyCode: 229 });
+  expect(tab("one.md")).toHaveFocus();
+  fireEvent.keyDown(tab("one.md"), { key: "End" });
+  expect(tab("three.md")).toHaveFocus();
+  fireEvent.contextMenu(tab("one.md"));
+  action("Pin Tab");
+  expect(tab("one.md").closest("[data-pinned]")).toBeTruthy();
+  fireEvent.contextMenu(tab("two.md"));
+  action("Close Other Tabs");
+  await waitFor(() => expect(screen.queryByTitle("three.md")).toBeNull());
+  expect(tab("one.md")).toBeVisible();
+  fireEvent.contextMenu(tab("two.md"));
+  expect(screen.getByRole("menuitem", { name: "Close Other Tabs" })).toBeDisabled();
+  action("Add to New Group…");
+  fireEvent.change(screen.getByRole("textbox", { name: /Group name/ }), { target: { value: "资料" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create group" }));
+  expect(screen.getByText("资料")).toBeVisible();
+  fireEvent.click(tab("Open files (2)"));
+  const preview = screen.getByRole("checkbox", { name: "Preview tab on single click" });
+  fireEvent.click(preview);
+  expect(preview).not.toBeChecked();
+  fireEvent.keyDown(preview, { key: "Escape" });
+  expect(tab("Open files (2)")).toHaveFocus();
+});
+
+it("uses the shared quick opener without opening a result during Chinese composition", async () => {
+  await openWorkspace(["one.md", "two.md"]);
+  const keys = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
+  fireEvent.keyDown(screen.getByRole("tree"), { ...keys, key: "p" });
+  const field = screen.getByRole("combobox", { name: "Open File Quickly" });
+  expect(field).toHaveFocus();
+  expect(screen.getAllByRole("option")).toHaveLength(2);
+  fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
+  expect(field).toHaveFocus();
+  fireEvent.keyDown(field, { key: "ArrowUp" });
+  expect(screen.getAllByRole("option")[1]).toHaveAttribute("aria-selected", "true");
+  fireEvent.keyDown(field, { key: "ArrowDown" });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() =>
+    expect(
+      within(document.querySelector<HTMLElement>(".code-review-editor-bar")!).getByRole("button", { name: "one.md" }),
+    ).toHaveAttribute("aria-current", "true"),
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(docs.search).not.toHaveBeenCalled();
+});
+
+it("opens the Files context menu from the virtual tree and dismisses without typing a name", async () => {
+  await openWorkspace();
+  const tree = screen.getByRole("tree");
+  tree.focus();
+  fireEvent.keyDown(tree, { key: "F10", shiftKey: true, isComposing: true });
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.keyDown(tree, { key: "F10", shiftKey: true });
+  fireEvent.keyDown(screen.getByRole("menuitem", { name: "Rename…" }), { key: "Escape" });
+  expect(tree).toHaveFocus();
+  fireEvent.keyDown(tree, { key: "F10", shiftKey: true });
+  const item = screen.getByRole("menuitem", { name: "Rename…" });
+  fireEvent.click(item);
+  const field = screen.getByRole("textbox", { name: "Rename" });
+  fireEvent.keyDown(field, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "Rename" })).toBeNull();
+  expect(tree).toHaveFocus();
+});
+
+it("reveals a breadcrumb folder in the virtual tree and returns focus to it", async () => {
+  await openWorkspace(["合同/需求.md"], true);
+  fireEvent.click(await screen.findByTitle("Open 合同 in Files"));
+  await waitFor(() => expect(docs.list).toHaveBeenCalledWith(root, 0, expect.any(Array), "合同"));
+  expect(screen.getByRole("tree")).toHaveFocus();
+});
+
+it("cycles visible tabs and ignores modified Ctrl+Tab and repeated close", async () => {
+  await openWorkspace(["one.md", "two.md"]);
+  const current = () => document.querySelector(".code-review-tabs [aria-current]");
+  expect(current()).toHaveAccessibleName("two.md");
+  fireEvent.keyDown(window, { ctrlKey: true, altKey: true, key: "Tab" });
+  fireEvent.keyDown(window, {
+    key: "w",
+    repeat: true,
+    ...(usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true }),
+  });
+  expect(current()).toHaveAccessibleName("two.md");
+  fireEvent.keyDown(window, { ctrlKey: true, key: "Tab" });
+  await waitFor(() => expect(current()).toHaveAccessibleName("one.md"));
+  await waitFor(() => expect(current()).toHaveFocus());
+});
+
+it("retains document actions when a media preview cannot load", async () => {
+  vi.spyOn(docs, "media").mockRejectedValue(new Error("offline"));
+  await openWorkspace(["image.png"]);
+  fireEvent.click(await screen.findByRole("button", { name: "Document actions" }));
+  expect(screen.getByRole("menuitem", { name: "Copy Relative Path" })).toBeVisible();
 });

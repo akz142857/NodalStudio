@@ -1,3 +1,6 @@
+import { useContentSearchShortcut } from "./file-search-shortcuts";
+import { createFileActions, fileEditActions, filePathActions } from "./file-menu-actions";
+import { FileToolbarActions } from "./FileActions";
 import { LocalAdaptationEnabled, recordAdaptation } from "../../platform/local-adaptation";
 import type { CodeTableLink } from "../../platform/code-table-links";
 import { recordWorkingFile, useWorkingSetFiles } from "../../platform/working-set";
@@ -25,8 +28,7 @@ import { SidebarRail } from "../SidebarRail";
 import { Segmented } from "../Segmented";
 import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { useNavigationReorder } from "../use-navigation-reorder";
-import { CODE_SHORTCUTS, codeShortcutEvent, DOUBLE_TAP_MAX_HOLD_MS, DOUBLE_TAP_MAX_INTERVAL_MS, formatCommandShortcut, isRightShiftKeyEvent, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
-import { isKeyboardComposing } from "../keyboard-composition";
+import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
 import { CodeFileIcon, CodeReviewDraft, CodeReviewReader, type CodeReaderHandle, type DefinitionArrival, type ReadingPosition } from "./CodeReviewReader";
 import { readCodePreviewPreference, saveCodePreviewPreference } from "./code-preview-preferences";
 import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "./CodeProjectsPanel";
@@ -53,7 +55,8 @@ import {
 import { DirectoryTree, FileViewOptions, type InlineEntryEdit } from "./CodeDirectoryTree";
 import { CodeFinderPasteDialog } from "./CodeFinderPasteDialog";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
-import { CodeDocumentBreadcrumb, FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
+import { CodeDocumentBreadcrumb } from "./FileReaderToolbar";
+import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
 import { normalizeReviewText, type CheckFinding, type EslintAvailability, type ReadingMode } from "./code-review-checks";
 import { useCodeReviewChecks, type CheckedFile } from "./use-code-review-checks";
 import { CodeContentSearch, CodeQuickOpen } from "./CodeQuickOpen";
@@ -66,26 +69,17 @@ import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./cod
 import { codeReviewKeys } from "./code-review-query-keys";
 import { codeReviewSidebarMaxWidth, codeReviewSidebarMinWidth, createCodeReviewStore, useCodeReviewLayout, type CodeReviewStore, type ReviewDock } from "./code-review-store";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
-import { CodeTabBar, type GroupEditorTarget } from "./CodeTabBar";
+import { CodeTabBar } from "./CodeTabBar";
+import { useFileTabs } from "./use-file-tabs";
 import {
-  assignTabToGroup,
-  autoGroupTabsByFolder,
-  autoGroupTabsByRole,
+  closeFileTabs,
   closeTabsInState,
   createInitialTabState,
-  createTabGroup,
+  controlTabDirection,
   loadPreviewModePreference,
-  moveTabInState,
   openTabInState,
   promotePreviewTab,
-  savePreviewModePreference,
-  toggleGroupCollapsed,
-  togglePinTab,
-  ungroupAllTabs,
-  ungroupTabGroup,
-  updateTabGroup,
   visualTabOrder,
-  type CodeTabGroup,
   type CodeTabState,
   type TabReviewStatusInfo,
 } from "./code-review-tabs";
@@ -847,7 +841,6 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   const [selected, setSelected] = useState<string | undefined>(remembered?.selected);
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
   const draftCount = useRef(remembered?.draftCount ?? 0);
-  const [groupEditor, setGroupEditor] = useState<GroupEditorTarget>();
   const [discardTabs, setDiscardTabs] = useState<readonly string[]>();
   const [wordWrap, setWordWrap] = useState(false);
   const contextMenu = useCodeContextMenu();
@@ -899,7 +892,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   };
 
   const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean }) => {
-    const { nextState, closedPaths } = closeTabsInState(tabState, paths, options);
+    const { closedPaths, next, finalState } = closeFileTabs(tabState, active, paths, options);
     if (!closedPaths.length) return;
     if (!discard && closedPaths.some((path) => drafts.get(path)?.text)) {
       setDiscardTabs(closedPaths);
@@ -908,10 +901,6 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     if (closedPaths.some((path) => drafts.has(path))) {
       setDrafts(new Map(Array.from(drafts).filter(([path]) => !closedPaths.includes(path))));
     }
-    const closingActive = active !== undefined && closedPaths.includes(active);
-    const remaining = visualTabOrder(nextState);
-    const next = closingActive && active !== undefined ? remaining[Math.min(openTabs.indexOf(active), remaining.length - 1)] : active;
-    const finalState = closingActive && next ? openTabInState(nextState, next) : nextState;
     pendingFocus.current = next ? "tab" : undefined;
     if (!next) toolbar.current?.focus();
     setTabState(finalState);
@@ -929,11 +918,12 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   useEffect(() => {
     if (!visible) return;
     const cycle = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || isKeyboardComposing(event) || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
+      const direction = controlTabDirection(event, openTabs.length);
+      if (!direction) return;
       if (document.querySelector("dialog[open], [aria-modal=true]")) return;
       event.preventDefault();
       const current = active ? openTabs.indexOf(active) : 0;
-      const path = openTabs[(current + (event.shiftKey ? -1 : 1) + openTabs.length) % openTabs.length];
+      const path = openTabs[(current + direction + openTabs.length) % openTabs.length];
       pendingFocus.current = "tab";
       setTabState((prev) => openTabInState(prev, path));
       setSelected(path);
@@ -1012,65 +1002,11 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     return draft ? t("codeReview.draftTitle", { number: draft.number }) : key;
   };
 
-  const groupMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, group: CodeTabGroup) => {
-    const memberPaths = tabState.tabs.filter((p) => tabState.tabGroupByPath[p] === group.id);
-    contextMenu.show(event, group.name, [
-      { label: t("codeReview.tabs.editGroup"), run: () => setGroupEditor({ mode: "edit", group }) },
-      {
-        label: t(group.collapsed ? "codeReview.tabs.expandGroup" : "codeReview.tabs.collapseGroup", { name: group.name }),
-        run: () => setTabState((prev) => toggleGroupCollapsed(prev, group.id)),
-      },
-      {
-        label: t("codeReview.tabs.ungroup"),
-        separatorBefore: true,
-        run: () => setTabState((prev) => ungroupTabGroup(prev, group.id)),
-      },
-      {
-        label: t("codeReview.tabs.closeGroup"),
-        disabled: memberPaths.length === 0,
-        run: () => closeTabs(memberPaths, false, { includePinned: false }),
-      },
-    ]);
-  };
-
+  const fileTabs = useFileTabs(tabState, setTabState, (keys, options) => closeTabs(keys, false, options), contextMenu);
   const tabMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, key: string) => {
     const path = displayPathFor(key);
-    const right = openTabs.slice(openTabs.indexOf(key) + 1);
-    const isPinned = tabState.pinned.includes(key);
-    const isPreview = !isPinned && tabState.previewTab === key;
-    const assignedGroupId = tabState.tabGroupByPath[key];
     const trigger = event.currentTarget.querySelector("button") ?? event.currentTarget;
-    contextMenu.show(event, path, [
-      {
-        label: t(isPinned ? "codeReview.tabs.unpin" : "codeReview.tabs.pin"),
-        run: () => setTabState((prev) => togglePinTab(prev, key)),
-      },
-      ...(isPreview ? [{
-        label: t("codeReview.tabs.keepOpen"),
-        run: () => setTabState((prev) => promotePreviewTab(prev, key)),
-      }] : []),
-      ...(!isPinned ? [
-        {
-          label: t("codeReview.tabs.addToNewGroup"),
-          run: () => setGroupEditor({ mode: "create", targetPath: key }),
-        },
-        ...tabState.groups
-          .filter((group) => group.id !== assignedGroupId)
-          .slice(0, 6)
-          .map((group) => ({
-            label: t("codeReview.tabs.moveToGroup", { name: group.name }),
-            run: () => setTabState((prev) => assignTabToGroup(prev, key, group.id)),
-          })),
-        ...(assignedGroupId ? [{
-          label: t("codeReview.tabs.removeFromGroup"),
-          run: () => setTabState((prev) => assignTabToGroup(prev, key, undefined)),
-        }] : []),
-      ] : []),
-      { label: t("codeReview.menu.close"), separatorBefore: true, run: () => closeTabs([key], false, { includePinned: true }) },
-      { label: t("codeReview.menu.closeOthers"), disabled: openTabs.length < 2, run: () => closeTabs(openTabs.filter((item) => item !== key), false, { includePinned: false }) },
-      { label: t("codeReview.menu.closeRight"), disabled: right.length === 0, run: () => closeTabs(right, false, { includePinned: false }) },
-      { label: t("codeReview.menu.closeAll"), run: () => closeTabs(openTabs, false, { includePinned: true }) },
-    ], trigger);
+    contextMenu.show(event, path, fileTabs.actions(key), trigger);
   };
 
   const detailContent = <div className="code-review-detail" ref={detail}>
@@ -1081,43 +1017,8 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
         displayPathFor={displayPathFor}
         statusFor={() => undefined}
         onSelectTab={(key) => open(key)}
-        onPromoteTab={(key) => setTabState((prev) => promotePreviewTab(prev, key))}
-        onCloseTabs={(keys, options) => closeTabs(keys, false, options)}
-        onTogglePin={(key) => setTabState((prev) => togglePinTab(prev, key))}
-        onMoveTab={(draggedKey, target) => setTabState((prev) => moveTabInState(prev, draggedKey, target))}
-        onTogglePreviewMode={(enabled) => {
-          savePreviewModePreference(enabled);
-          setTabState((prev) => ({
-            ...prev,
-            previewMode: enabled,
-            previewTab: enabled ? prev.previewTab : undefined,
-          }));
-        }}
-        onToggleGroupCollapsed={(groupId) => setTabState((prev) => toggleGroupCollapsed(prev, groupId))}
-        onGroupContextMenu={groupMenu}
+        {...fileTabs.bar}
         onTabContextMenu={tabMenu}
-        onNavigateTabBar={navigateTabBar}
-        onAutoGroupByFolder={() => setTabState((prev) => autoGroupTabsByFolder(prev, t("codeReview.tabs.rootFolder")))}
-        onAutoGroupByRole={() => setTabState((prev) => autoGroupTabsByRole(prev, {
-          source: t("codeReview.tabs.role.source"),
-          tests: t("codeReview.tabs.role.tests"),
-          styles: t("codeReview.tabs.role.styles"),
-          docs: t("codeReview.tabs.role.docs"),
-        }))}
-        onUngroupAll={() => setTabState((prev) => ungroupAllTabs(prev))}
-        onCloseReviewedAndStaged={() => {}}
-        hasReviewedOrStagedTabs={false}
-        groupEditor={groupEditor}
-        onCloseGroupEditor={() => setGroupEditor(undefined)}
-        onSubmitGroupEditor={(name, color) => {
-          if (!groupEditor) return;
-          if (groupEditor.mode === "create") {
-            setTabState((prev) => createTabGroup(prev, name, color, [groupEditor.targetPath]).nextState);
-          } else {
-            setTabState((prev) => updateTabGroup(prev, groupEditor.group.id, { name, color }));
-          }
-          setGroupEditor(undefined);
-        }}
       />
       <IconButton icon="add" className="code-review-tool" label={t("codeReview.newDraft")}
         description={formatCommandShortcut(CODE_SHORTCUTS["new-draft"])}
@@ -1337,7 +1238,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (remembered?.tabs) return createInitialTabState(remembered.tabs, loadPreviewModePreference());
     return undefined;
   });
-  const [groupEditor, setGroupEditor] = useState<GroupEditorTarget>();
   const closedTabs = useRef<string[]>([]);
   const [wordWrap, setWordWrap] = useState(false);
   const [markdownPreviewEnabled, setMarkdownPreviewEnabled] = useState(() => readCodePreviewPreference("markdown"));
@@ -1594,7 +1494,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     return new Map(current).set(path, mode);
   });
 
-  const openContentQuickOpen = useEffectEvent(() => {
+  const openContentQuickOpen = () => {
     if (!api.paths && !canSearchContent) return;
     const modals = document.querySelectorAll("dialog[open], [aria-modal='true']");
     if (modals.length > 0) {
@@ -1608,54 +1508,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       mode: canSearchContent ? "content" : "files",
       requestId: nextRequestId,
     });
-  });
+  };
 
-  useEffect(() => {
-    if (!visible) return;
-    let pressedAt: number | undefined;
-    let lastTapAt: number | undefined;
-    const reset = () => { pressedAt = undefined; lastTapAt = undefined; };
-    const handleRightShiftTap = (event: globalThis.KeyboardEvent) => {
-      if (
-        !isRightShiftKeyEvent(event)
-        || event.defaultPrevented
-        || event.metaKey
-        || event.ctrlKey
-        || event.altKey
-        || isKeyboardComposing(event)
-      ) {
-        reset();
-        return;
-      }
-      if (event.type === "keydown") {
-        if (!event.repeat && event.shiftKey) pressedAt = event.timeStamp;
-        return;
-      }
-      if (pressedAt === undefined || event.shiftKey || event.timeStamp - pressedAt > DOUBLE_TAP_MAX_HOLD_MS) {
-        reset();
-        return;
-      }
-      pressedAt = undefined;
-      if (lastTapAt !== undefined && event.timeStamp - lastTapAt <= DOUBLE_TAP_MAX_INTERVAL_MS) {
-        reset();
-        openContentQuickOpen();
-      } else {
-        lastTapAt = event.timeStamp;
-      }
-    };
-    window.addEventListener("keydown", handleRightShiftTap, true);
-    window.addEventListener("keyup", handleRightShiftTap, true);
-    window.addEventListener("pointerdown", reset, true);
-    window.addEventListener("blur", reset);
-    document.addEventListener("visibilitychange", reset);
-    return () => {
-      window.removeEventListener("keydown", handleRightShiftTap, true);
-      window.removeEventListener("keyup", handleRightShiftTap, true);
-      window.removeEventListener("pointerdown", reset, true);
-      window.removeEventListener("blur", reset);
-      document.removeEventListener("visibilitychange", reset);
-    };
-  }, [visible]);
+  useContentSearchShortcut(visible, openContentQuickOpen);
 
   useEffect(() => {
     if (!visible) return;
@@ -1676,11 +1531,12 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       }
     };
     const cycle = (event: globalThis.KeyboardEvent) => {
-      if (quickOpen || event.defaultPrevented || isKeyboardComposing(event) || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey || openTabs.length < 2) return;
+      const direction = controlTabDirection(event, openTabs.length);
+      if (quickOpen || !direction) return;
       if (document.querySelector("dialog[open], [aria-modal=true]")) return;
       event.preventDefault();
       const current = active ? openTabs.indexOf(active) : 0;
-      const path = openTabs[(current + (event.shiftKey ? -1 : 1) + openTabs.length) % openTabs.length];
+      const path = openTabs[(current + direction + openTabs.length) % openTabs.length];
       definitionVersion.current += 1;
       setDefinitionDialog(undefined);
       pendingFocus.current = "tab";
@@ -2718,7 +2574,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     }
   };
   const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean; focus?: boolean }) => {
-    const { nextState, closedPaths } = closeTabsInState(currentTabState, paths, options);
+    const { closedPaths, closingActive, next, finalState } = closeFileTabs(currentTabState, active, paths, options);
     if (!closedPaths.length) return;
     if (!discard && closedPaths.some((path) => drafts.get(path)?.text)) {
       setDiscardTabs(closedPaths);
@@ -2727,7 +2583,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     if (closedPaths.some((path) => drafts.has(path))) {
       setDrafts(new Map(Array.from(drafts).filter(([path]) => !closedPaths.includes(path))));
     }
-    const closingActive = active !== undefined && closedPaths.includes(active);
     const closingFiles = closedPaths.filter((path) => !path.startsWith("\0"));
     closedTabs.current = [...closingFiles, ...closedTabs.current.filter((path) => !closedPaths.includes(path))].slice(0, 40);
     if (closingActive) {
@@ -2735,9 +2590,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       setDefinitionDialog(undefined);
       setEditorNotice("");
     }
-    const remaining = visualTabOrder(nextState);
-    const next = closingActive && active !== undefined ? remaining[Math.min(openTabs.indexOf(active), remaining.length - 1)] : active;
-    const finalState = closingActive && next ? openTabInState(nextState, next) : nextState;
     if (options?.focus !== false) {
       pendingFocus.current = next ? "tab" : sidebarOpen ? "list" : undefined;
       if (!next && !sidebarOpen) toolbar.current?.focus();
@@ -3012,36 +2864,22 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       });
   };
   const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean, treeTrigger?: HTMLElement): SchemaObjectMenuAction[] => {
-    const canCut = Boolean(api.moveEntry && targetPath);
-    const canPasteCut = Boolean(cutEntry && api.moveEntry && cutEntry !== targetPath && !pasteDirectory.startsWith(`${cutEntry}/`));
-    const canRename = Boolean(api.renameEntry && targetPath);
-    const canDelete = Boolean(api.deleteEntry && targetPath);
-    const pathActions: SchemaObjectMenuAction[] = [
-      ...(api.entryAbsolutePath ? [{ label: t("codeReview.menu.copyPath"), separatorBefore: true, run: () => copyAbsolutePath(targetPath) }] : []),
-      ...(targetPath ? [{ label: t("codeReview.menu.copyRelativePath"), separatorBefore: !api.entryAbsolutePath, run: () => copy(targetPath) }] : []),
-    ];
-    const cutPasteActions: SchemaObjectMenuAction[] = [
-      ...(canCut ? [{
-        label: t("codeReview.files.cutItem"),
-        separatorBefore: true,
-        run: () => {
+    return [
+      ...filePathActions(t, targetPath, copy, api.entryAbsolutePath ? () => copyAbsolutePath(targetPath) : undefined),
+      ...fileEditActions(t, targetPath, isFolder, {
+        source: cutEntry,
+        cut: api.moveEntry ? () => {
           setCutEntry(targetPath);
           setEditorNotice(t("codeReview.files.cutNotice", { name: basename(targetPath) }), "success");
-        },
-      }] : []),
-      ...(canPasteCut ? [{
-        label: t(isFolder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
-        run: () => pasteCutEntry(pasteDirectory),
-      }] : []),
+        } : undefined,
+        paste: api.moveEntry ? () => pasteCutEntry(pasteDirectory) : undefined,
+        rename: api.renameEntry ? () => {
+          if (treeTrigger) startInlineEntry(folderName(targetPath), isFolder ? "folder" : "file", treeTrigger, targetPath);
+          else setRenameEntry(targetPath);
+        } : undefined,
+        remove: api.deleteEntry ? { label: t("codeReview.files.deleteItem"), run: () => { setDeleteError(false); setDeleteEntry(targetPath); } } : undefined,
+      }),
     ];
-    const renameDeleteActions: SchemaObjectMenuAction[] = [
-      ...(canRename ? [{ label: t("codeReview.files.renameItem"), separatorBefore: true, run: () => {
-        if (treeTrigger) startInlineEntry(folderName(targetPath), isFolder ? "folder" : "file", treeTrigger, targetPath);
-        else setRenameEntry(targetPath);
-      } }] : []),
-      ...(canDelete ? [{ label: t("codeReview.files.deleteItem"), separatorBefore: !canRename, run: () => { setDeleteError(false); setDeleteEntry(targetPath); } }] : []),
-    ];
-    return [...pathActions, ...cutPasteActions, ...renameDeleteActions];
   };
   const startInlineEntry = (directory: string, kind: CodeNewEntryKind, trigger?: HTMLElement | null, renamePath?: string) => {
     const fallbackActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -3076,10 +2914,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       ?? list.current?.querySelector<HTMLElement>("[data-code-row]");
     fallbackRow?.focus({ preventScroll: true });
   };
-  const createActions = (directory: string, trigger?: HTMLElement | null): SchemaObjectMenuAction[] => api.createEntry ? [
-    { label: t("codeReview.files.newFile"), run: () => startInlineEntry(directory, "file", trigger) },
-    { label: t("codeReview.files.newFolder"), run: () => startInlineEntry(directory, "folder", trigger) },
-  ] : [];
+  const createActions = (directory: string, trigger?: HTMLElement | null, separate = false) => api.createEntry
+    ? createFileActions(t, (kind) => startInlineEntry(directory, kind, trigger), separate) : [];
   const finishRename = (oldPath: string, nextPath: string, reveal = true) => {
     refreshAfterLocalMutation([folderName(oldPath), folderName(nextPath)], [oldPath, nextPath], [oldPath, nextPath]);
     if (workspaceDisposedRef.current) return;
@@ -3178,26 +3014,9 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
     [currentTabState.pinned, openTabs, tabStatusByPath],
   );
 
-  const groupMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, group: CodeTabGroup) => {
-    const memberPaths = currentTabState.tabs.filter((p) => currentTabState.tabGroupByPath[p] === group.id);
-    contextMenu.show(event, group.name, [
-      { label: t("codeReview.tabs.editGroup"), run: () => setGroupEditor({ mode: "edit", group }) },
-      {
-        label: t(group.collapsed ? "codeReview.tabs.expandGroup" : "codeReview.tabs.collapseGroup", { name: group.name }),
-        run: () => setTabState((prev) => toggleGroupCollapsed(prev ?? currentTabState, group.id)),
-      },
-      {
-        label: t("codeReview.tabs.ungroup"),
-        separatorBefore: true,
-        run: () => setTabState((prev) => ungroupTabGroup(prev ?? currentTabState, group.id)),
-      },
-      {
-        label: t("codeReview.tabs.closeGroup"),
-        disabled: memberPaths.length === 0,
-        run: () => closeTabs(memberPaths, false, { includePinned: false }),
-      },
-    ]);
-  };
+  const fileTabs = useFileTabs(currentTabState,
+    (change) => setTabState((prev) => change(prev ?? currentTabState)),
+    (keys, options) => closeTabs(keys, false, options), contextMenu, reviewedOrStagedOpenTabs);
 
   const fileMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, key: string, source: "tree" | "changes" | "tab", comparison?: CodeChangeComparison) => {
     const draft = drafts.get(key);
@@ -3210,10 +3029,6 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       : [];
     const removeNew = restoreEntries.some(({ kind }) => kind === "added");
     const tab = source === "tab";
-    const right = tab ? openTabs.slice(openTabs.indexOf(key) + 1) : [];
-    const isPinned = tab && currentTabState.pinned.includes(key);
-    const isPreview = tab && !isPinned && currentTabState.previewTab === key;
-    const assignedGroupId = tab ? currentTabState.tabGroupByPath[key] : undefined;
     const trigger = source === "tree" ? event.currentTarget
       : event.currentTarget.querySelector("button") ?? event.currentTarget;
     const reveal = !draft ? revealFileInFinder(key, external) : undefined;
@@ -3228,9 +3043,7 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       } }] : []),
       ...(edited ? [{ label: t("codeReview.menu.openDiff"), run: () => open(key, "diff", edited.comparison) }] : []),
       ...(edited?.evidence ? [{ label: t("codeReview.menu.openNote"), run: () => { open(key, "diff", edited.comparison); setDock("note"); } }] : []),
-      ...(source === "tree" && !draft && !external ? createActions(folderName(key), trigger instanceof HTMLElement ? trigger : null).map((action, index) => ({
-        ...action, separatorBefore: index === 0,
-      })) : []),
+      ...(source === "tree" && !draft && !external ? createActions(folderName(key), trigger, true) : []),
       ...(edited?.comparison && api.changeIndex && !historical && !branchView ? [{
         label: t(edited.comparison === "staged" ? "codeReview.gitReview.unstage" : "codeReview.gitReview.stage"),
         disabled: !indexAllowed(edited), run: () => updateIndex(edited),
@@ -3249,47 +3062,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
       ...(useEntryEditActions
         ? entryEditActions(key, folderName(key), false, source === "tree" ? event.currentTarget : undefined)
         : !draft && !external
-          ? [
-              ...(api.entryAbsolutePath ? [{ label: t("codeReview.menu.copyPath"), separatorBefore: true, run: () => copyAbsolutePath(key) }] : []),
-              { label: t("codeReview.menu.copyRelativePath"), separatorBefore: !api.entryAbsolutePath, run: () => copy(key) },
-            ]
-          : []),
-      ...(tab ? [
-        {
-          label: t(isPinned ? "codeReview.tabs.unpin" : "codeReview.tabs.pin"),
-          separatorBefore: !draft,
-          run: () => setTabState((prev) => togglePinTab(prev ?? currentTabState, key)),
-        },
-        ...(isPreview ? [{
-          label: t("codeReview.tabs.keepOpen"),
-          run: () => setTabState((prev) => promotePreviewTab(prev ?? currentTabState, key)),
-        }] : []),
-        ...(!isPinned ? [
-          {
-            label: t("codeReview.tabs.addToNewGroup"),
-            run: () => setGroupEditor({ mode: "create", targetPath: key }),
-          },
-          ...currentTabState.groups
-            .filter((group) => group.id !== assignedGroupId)
-            .slice(0, 6)
-            .map((group) => ({
-              label: t("codeReview.tabs.moveToGroup", { name: group.name }),
-              run: () => setTabState((prev) => assignTabToGroup(prev ?? currentTabState, key, group.id)),
-            })),
-          ...(assignedGroupId ? [{
-            label: t("codeReview.tabs.removeFromGroup"),
-            run: () => setTabState((prev) => assignTabToGroup(prev ?? currentTabState, key, undefined)),
-          }] : []),
-        ] : []),
-        { label: t("codeReview.menu.close"), separatorBefore: true, run: () => closeTabs([key], false, { includePinned: true }) },
-        { label: t("codeReview.menu.closeOthers"), disabled: openTabs.length < 2, run: () => closeTabs(openTabs.filter((item) => item !== key), false, { includePinned: false }) },
-        { label: t("codeReview.menu.closeRight"), disabled: right.length === 0, run: () => closeTabs(right, false, { includePinned: false }) },
-        ...(reviewedOrStagedOpenTabs.length > 0 ? [{
-          label: t("codeReview.tabs.closeReviewedAndStaged"),
-          run: () => closeTabs(reviewedOrStagedOpenTabs, false, { includePinned: false }),
-        }] : []),
-        { label: t("codeReview.menu.closeAll"), run: () => closeTabs(openTabs, false, { includePinned: true }) },
-      ] : []),
+          ? filePathActions(t, key, copy, api.entryAbsolutePath ? () => copyAbsolutePath(key) : undefined) : []),
+      ...(tab ? fileTabs.actions(key, !draft) : []),
     ], trigger);
   };
 
@@ -4625,14 +4399,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
             )}
             <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: viewLabels[view] })}>
               {view === "files" ? <>
-                <IconButton icon="refresh" className="code-review-tool" label={t("codeReview.refreshFiles")}
-                  disabled={filesRefreshing || (canCompare && changesBusy)} onClick={refreshFiles} />
-                {api.createEntry && <>
-                  <IconButton icon="documentAdd" className="code-review-tool" label={t("codeReview.files.newFile")}
-                    onClick={(event) => startInlineEntry("", "file", event.currentTarget)} />
-                  <IconButton icon="folderAdd" className="code-review-tool" label={t("codeReview.files.newFolder")}
-                    onClick={(event) => startInlineEntry("", "folder", event.currentTarget)} />
-                </>}
+                <FileToolbarActions refreshing={filesRefreshing || (canCompare && changesBusy)} onRefresh={refreshFiles}
+                  onCreate={api.createEntry ? (kind, trigger) => startInlineEntry("", kind, trigger) : undefined} />
                 {sidebarOpen && <FileViewOptions compactFolders={compactFolders} showHidden={showHidden}
                   toggleCompactFolders={toggleCompactFolders} toggleHidden={() => setShowHidden((visible) => !visible)} confirmPaste={finderPastePreference} />}
               </> : <>
@@ -5013,43 +4781,8 @@ function ProjectReview({ api, project, choose, layoutStore, refreshRef, quickOpe
               }}
               statusFor={(key) => tabStatusByPath.get(key)}
               onSelectTab={(key) => open(key)}
-              onPromoteTab={(key) => setTabState((prev) => promotePreviewTab(prev ?? currentTabState, key))}
-              onCloseTabs={(keys, options) => closeTabs(keys, false, options)}
-              onTogglePin={(key) => setTabState((prev) => togglePinTab(prev ?? currentTabState, key))}
-              onMoveTab={(draggedKey, target) => setTabState((prev) => moveTabInState(prev ?? currentTabState, draggedKey, target))}
-              onTogglePreviewMode={(enabled) => {
-                savePreviewModePreference(enabled);
-                setTabState((prev) => ({
-                  ...(prev ?? currentTabState),
-                  previewMode: enabled,
-                  previewTab: enabled ? (prev ?? currentTabState).previewTab : undefined,
-                }));
-              }}
-              onToggleGroupCollapsed={(groupId) => setTabState((prev) => toggleGroupCollapsed(prev ?? currentTabState, groupId))}
-              onGroupContextMenu={groupMenu}
+              {...fileTabs.bar}
               onTabContextMenu={(event, key) => fileMenu(event, key, "tab")}
-              onNavigateTabBar={navigateTabBar}
-              onAutoGroupByFolder={() => setTabState((prev) => autoGroupTabsByFolder(prev ?? currentTabState, t("codeReview.tabs.rootFolder")))}
-              onAutoGroupByRole={() => setTabState((prev) => autoGroupTabsByRole(prev ?? currentTabState, {
-                source: t("codeReview.tabs.role.source"),
-                tests: t("codeReview.tabs.role.tests"),
-                styles: t("codeReview.tabs.role.styles"),
-                docs: t("codeReview.tabs.role.docs"),
-              }))}
-              onUngroupAll={() => setTabState((prev) => ungroupAllTabs(prev ?? currentTabState))}
-              onCloseReviewedAndStaged={() => closeTabs(reviewedOrStagedOpenTabs, false, { includePinned: false })}
-              hasReviewedOrStagedTabs={reviewedOrStagedOpenTabs.length > 0}
-              groupEditor={groupEditor}
-              onCloseGroupEditor={() => setGroupEditor(undefined)}
-              onSubmitGroupEditor={(name, color) => {
-                if (!groupEditor) return;
-                if (groupEditor.mode === "create") {
-                  setTabState((prev) => createTabGroup(prev ?? currentTabState, name, color, [groupEditor.targetPath]).nextState);
-                } else {
-                  setTabState((prev) => updateTabGroup(prev ?? currentTabState, groupEditor.group.id, { name, color }));
-                }
-                setGroupEditor(undefined);
-              }}
             />
             {pythonApi && <IconButton icon="play" className="code-review-tool" label={t("codeReview.debug.title")}
               description={formatCommandShortcut(CODE_SHORTCUTS["debug-panel"])}
@@ -5396,18 +5129,6 @@ function navigateActivityBar(event: KeyboardEvent<HTMLElement>) {
   if (index < 0) return;
   const next = key === "Home" ? 0 : key === "End" ? buttons.length - 1
     : (index + (key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
-  event.preventDefault();
-  buttons[next].focus();
-}
-
-function navigateTabBar(event: KeyboardEvent<HTMLElement>) {
-  const { key } = event;
-  if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
-  const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".code-review-tab > button:first-child, .code-review-tab-group-pill")];
-  const index = buttons.findIndex((button) => button === event.target);
-  if (index < 0 || buttons.length < 2) return;
-  const next = key === "Home" ? 0 : key === "End" ? buttons.length - 1
-    : (index + (key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
   event.preventDefault();
   buttons[next].focus();
 }

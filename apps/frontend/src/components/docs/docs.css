@@ -29,6 +29,9 @@
   min-height: 0;
   min-width: 0;
 }
+.docs-main.code-review {
+  width: auto;
+}
 .docs-sidebar {
   width: var(--docs-width);
   flex: none;
@@ -70,15 +73,6 @@
   gap: 6px;
   min-width: 0;
 }
-.docs-tabs {
-  box-sizing: border-box;
-  height: var(--ds-workspace-toolbar-height);
-  gap: 3px;
-  flex: none;
-  padding-inline: var(--ds-workspace-toolbar-padding);
-  border-bottom: 1px solid var(--ds-separator);
-  background: var(--ds-sidebar);
-}
 .docs-search input,
 .docs-dialog :is(input, select, textarea) {
   background: var(--ds-field);
@@ -98,7 +92,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.docs-search {
+.docs-sidebar .docs-search {
   padding: 0 4px 0 8px;
   border: 1px solid var(--ds-separator);
   background: var(--ds-field);
@@ -154,24 +148,16 @@
 .docs-dialog p,
 .docs-empty p,
 .docs-empty small,
-.docs-status,
 .docs-scroll > p {
   color: var(--ds-secondary);
 }
 .docs-hit span,
-.docs-status,
 .docs-dialog p {
   font-size: var(--ds-text-control);
 }
 .docs-hit:hover,
 .docs-git:hover {
   background: var(--ds-focus-tint);
-}
-.docs-status {
-  justify-content: space-between;
-  gap: 12px;
-  padding: 5px 14px;
-  border-top: 1px solid var(--ds-separator);
 }
 .docs-status span:last-child {
   max-width: 70%;
@@ -411,7 +397,7 @@
 .docs-sidebar header .icon-action {
   flex: none;
 }
-.docs-workspace .icon-button:not(.code-review-tool, .code-review-tab-close) {
+.docs-workspace .icon-button:not(.code-review-tool, .code-review-tab-close, .code-review-tabs .icon-button) {
   flex: none;
   padding: 0;
   border: 0;
@@ -497,6 +483,7 @@
   white-space: nowrap;
 }
 .docs-sidebar .docs-scope {
+  margin: 0;
   display: flex;
   flex: none;
   width: 100%;
@@ -504,24 +491,6 @@
 }
 .docs-scope button {
   flex: 1;
-}
-.docs-tabs .docs-view {
-  flex: none;
-  padding: 2px;
-}
-.docs-tabs .docs-view button,
-.docs-sidebar .docs-scope button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  font-size: var(--ds-text-control);
-  min-height: 24px;
-  padding: 2px 8px;
-}
-.docs-tabs .docs-view svg {
-  width: 14px;
-  height: 14px;
 }
 .docs-progress,
 .docs-status span:last-child,
@@ -577,17 +546,9 @@
   outline-offset: -2px;
   background: var(--ds-focus-tint);
 }
-.docs-main > .code-review-reader-toolbar {
-  flex: none;
-}
-@media (max-width: 880px) {
-  .docs-tabs .docs-view button svg {
-    display: none;
-  }
-}
 @media (forced-colors: active) {
   .docs-tree-item[aria-selected="true"],
-  .docs-tab[data-active="true"] {
+  .code-review-tab[data-active="true"] {
     outline: 1px solid Highlight;
     outline-offset: -1px;
   }

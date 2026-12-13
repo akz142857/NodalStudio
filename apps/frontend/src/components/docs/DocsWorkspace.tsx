@@ -1,3 +1,7 @@
+import { CodeDocumentBreadcrumb, FileReaderToolbar } from "../code-view/FileReaderToolbar";
+import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
+import { createFileActions, fileEditActions, filePathActions } from "../code-view/file-menu-actions";
+import { FileToolbarActions } from "../code-view/FileActions";
 import {
   useContext,
   useEffect,
@@ -22,14 +26,16 @@ import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
-import { Segmented } from "../Segmented";
+import { CodeFileViewSwitcher } from "../code-view/CodeFileContent";
+import { FileSearchField, FileSearchScope, type FileSearchMode } from "../code-view/FileSearch";
 import { SidebarRail } from "../SidebarRail";
 import { tabIndexShortcutDigit, tabCycleBracketDirection, usesAppleKeyboard } from "../command-shortcuts";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { CodeProjectSwitcher, CodeProjectsPanel, type ProjectAction } from "../code-view/CodeProjectsPanel";
-import { disambiguateTabLabels, scrollFileTabs } from "../code-view/code-review-tabs";
-import { FileTabButton } from "../code-view/FileTabButton";
-import { isCodeContextMenuKey } from "../code-view/use-code-context-menu";
+import { controlTabDirection, visualTabOrder } from "../code-view/code-review-tabs";
+import { CodeTabBar } from "../code-view/CodeTabBar";
+import { useCodeContextMenu } from "../code-view/use-code-context-menu";
+import { useFileTabs } from "../code-view/use-file-tabs";
 import type { InlineEntryEdit } from "../code-view/FileTreeEntry";
 import { folderName } from "./projects";
 import "../code-view/code-review.css";
@@ -37,7 +43,7 @@ import { codeReviewSidebarMaxWidth as max, codeReviewSidebarMinWidth as min } fr
 import { Editor, Media, Preview } from "./Editor";
 import { Session, leaf, parent, isText, type Tab } from "./session";
 import { FileDialog, type Task } from "./FileDialog";
-import { Tree, Matches } from "./Tree";
+import { Tree, Matches, DocsQuickOpen } from "./Tree";
 import { Organize } from "./Organize";
 import { capture, type Intent, type Source } from "./sources";
 import { localPath, matchesWiki, relativeLink } from "./links";
@@ -46,6 +52,9 @@ import "./docs.css";
 
 class EditorHost {
   view?: EditorView;
+  get current() {
+    return this.view;
+  }
   attach(view?: EditorView) {
     this.view = view;
   }
@@ -64,10 +73,7 @@ interface Props {
 interface Menu {
   origin: HTMLElement;
   entry?: Entry;
-  tab?: Tab;
   row?: number;
-  x?: number;
-  y?: number;
   agent?: boolean;
 }
 function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
@@ -108,12 +114,13 @@ export default function DocsWorkspace({
   const [width, resize] = useState(() => readPanelWidth(widthKey, WORKSPACE_LEFT_WIDTH, min, max));
   const [selected, select] = useState<string[]>([]);
   const [search, query] = useState("");
+  const [quickOpen, setQuickOpen] = useState<FileSearchMode>();
   const [quick, byName] = useState(false);
   const [source, toggleSource] = useState(false);
   const [managing, manage] = useState(false);
   const [filter, setFilter] = useState("");
   const projectScroll = useRef(0);
-  const [reveal, setReveal] = useState(0);
+  const [reveal, setReveal] = useState<{ path: string; active?: string }>();
   const [cut, setCut] = useState<string>();
   const [inline, editInline] = useState<InlineEntryEdit & { row: number }>();
   const [menu, popup] = useState<Menu>();
@@ -138,7 +145,7 @@ export default function DocsWorkspace({
     else {
       const target =
         main.current.querySelector<HTMLElement>(".docs-preview") ??
-        main.current.querySelector<HTMLElement>('.docs-tab[data-active="true"] > button') ??
+        main.current.querySelector<HTMLElement>('.code-review-tab[data-active="true"] > button') ??
         document.getElementById(sidebarId)?.querySelector<HTMLElement>(".docs-tree");
       target?.focus({ preventScroll: true });
     }
@@ -151,13 +158,6 @@ export default function DocsWorkspace({
     byName(false);
     compose(false);
   };
-  const tabStrip = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (visible)
-      tabStrip.current
-        ?.querySelector('[data-active="true"]')
-        ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [visible, tab?.path]);
   const blocked = s.pending || !!task || !!agent || !!inline;
   useUpdateBlocker(t("docs.pending"), blocked);
   const closing = useEffectEvent(() => {
@@ -224,6 +224,7 @@ export default function DocsWorkspace({
     const opened = await s.switchRoot(key, create);
     if (!opened) return;
     s.nextEntry();
+    setReveal(undefined);
     editInline(undefined);
     setCut(undefined);
     manage(false);
@@ -302,7 +303,7 @@ export default function DocsWorkspace({
         if (!s.currentEntry(id) || s.root !== root) return;
         finish();
         select([]);
-        if (!folder && !rename) choose(path, false, undefined, true);
+        if (!folder && !rename) choose(path, { focusAfter: true });
         else document.getElementById(sidebarId)?.querySelector<HTMLElement>(".docs-tree")?.focus();
       },
       onDismiss: finish,
@@ -312,15 +313,31 @@ export default function DocsWorkspace({
     if (current.dirty && current.error) show({ kind: "discard", tab: current, path: current.path });
     else run(s.close(current));
   };
-  const choose = (path: string, multi = false, line?: number, focusAfter = false, temporary = false) => {
+  const choose = (
+    path: string,
+    {
+      multi,
+      line,
+      column,
+      focusAfter,
+      temporary,
+    }: {
+      multi?: boolean;
+      line?: number;
+      column?: number;
+      focusAfter?: boolean;
+      temporary?: boolean;
+    } = {},
+  ) => {
     if (multi) {
       if (!isText(path)) return;
       select((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev.filter(isText), path]));
       return;
     }
+    setReveal(undefined);
     select([path]);
     run(
-      s.open(path, line, temporary).then((opened) => {
+      s.open(path, line, temporary, column).then((opened) => {
         if (opened && focusAfter) returnToDocument();
       }),
     );
@@ -338,10 +355,13 @@ export default function DocsWorkspace({
     input.current?.focus();
     input.current?.select();
   };
+  useContentSearchShortcut(visible && !!root, () => {
+    if (!document.querySelector("dialog[open],[aria-modal=true]")) setQuickOpen("content");
+  });
   const hotkeys = useEffectEvent((e?: KeyboardEvent, native?: string) => {
     if (
       !visible ||
-      document.querySelector("dialog[open],[aria-modal=true]") ||
+      document.querySelector("dialog[open],[aria-modal=true],.code-tab-group-editor,.code-tab-overview-popover") ||
       document.activeElement?.closest(".global-note-panel") ||
       e?.defaultPrevented ||
       (e && isKeyboardComposing(e))
@@ -352,7 +372,9 @@ export default function DocsWorkspace({
       const key = e.key.toLowerCase();
       if ((!e.shiftKey && key === "p") || (e.shiftKey && key === "f")) {
         e.preventDefault();
-        focus(key === "p");
+        if (e.repeat) return;
+        if (key === "p") flushSync(() => setQuickOpen("files"));
+        else focus(false);
         return;
       }
     }
@@ -365,21 +387,30 @@ export default function DocsWorkspace({
       return;
     }
     const digit = tabIndexShortcutDigit(e);
-    const step = tabCycleBracketDirection(e) ?? (e.ctrlKey && e.key === "Tab" ? (e.shiftKey ? -1 : 1) : 0);
+    const cycle = controlTabDirection(e, s.tabs.length);
+    const step = tabCycleBracketDirection(e) ?? cycle;
     if ((digit || step) && s.tabs.length) {
+      if (e.repeat && !cycle) return;
+      const order = visualTabOrder(s.tabState);
       e.preventDefault();
       const index = digit
-        ? (digit === 9 ? s.tabs.length : digit) - 1
-        : (s.tabs.indexOf(tab!) + step + s.tabs.length) % s.tabs.length;
-      if (s.tabs[index]) choose(s.tabs[index].path);
+        ? (digit === 9 ? order.length : digit) - 1
+        : (order.indexOf(tab?.path ?? "") + step + order.length) % order.length;
+      if (order[index]) {
+        choose(order[index]);
+        requestAnimationFrame(() =>
+          main.current?.querySelector<HTMLElement>(".code-review-tabs [aria-current]")?.focus({ preventScroll: true }),
+        );
+      }
       return;
     }
     if (!(usesAppleKeyboard() ? e.metaKey : e.ctrlKey) || e.altKey) return;
     const key = e.key.toLowerCase();
     if (e.shiftKey) return;
     if (key === "s" && tab) run(s.save(tab));
-    else if (key === "w" && tab) closeTab(tab);
-    else if (key === "n" || key === "t") startEntry();
+    else if (key === "w" && tab) {
+      if (!e.repeat) closeTab(tab);
+    } else if (key === "n" || key === "t") startEntry();
     else return;
     e.preventDefault();
   });
@@ -451,47 +482,26 @@ export default function DocsWorkspace({
     const base = root!.path;
     const separator = base.includes("\\") ? "\\" : "/";
     const full = path ? base.replace(/[\\/]$/, "") + separator + path.replaceAll("/", separator) : base;
-    return [
-      {
-        label: t("codeReview.menu.copyPath"),
-        separatorBefore: true,
-        run: () => run(navigator.clipboard.writeText(full)),
+    const copy = (value: string) => run(navigator.clipboard.writeText(value));
+    return filePathActions(t, path, copy, () => copy(full));
+  }
+  function openSourceAction(path: string): SchemaObjectMenuAction {
+    return {
+      label: t("codeReview.menu.openSource"),
+      run: () => {
+        select([path]);
+        run(
+          s.open(path).then((opened) => {
+            if (!opened) return;
+            s.keep(opened);
+            if (opened.preview) s.togglePreview(opened);
+            returnToDocument();
+          }),
+        );
       },
-      ...(path
-        ? [{ label: t("codeReview.menu.copyRelativePath"), run: () => run(navigator.clipboard.writeText(path)) }]
-        : []),
-    ];
+    };
   }
   function actions(m: Menu): SchemaObjectMenuAction[] {
-    if (m.tab) {
-      const target = m.tab;
-      const index = s.tabs.indexOf(target);
-      if (index < 0) return [];
-      const right = s.tabs.slice(index + 1);
-      const closeGroup = (tabs: Tab[]) => run(s.closeTabs(tabs).then(returnToDocument));
-      return [
-        ...(s.temporary === target ? [{ label: t("codeReview.tabs.keepOpen"), run: () => s.keep(target) }] : []),
-        {
-          label: t("codeReview.menu.reveal"),
-          run: () => {
-            manage(false);
-            resetSearch();
-            setSidebar(true);
-            choose(target.path);
-            setReveal((value) => value + 1);
-          },
-        },
-        ...pathActions(target.path),
-        { label: t("codeReview.menu.close"), separatorBefore: true, run: () => closeTab(target) },
-        {
-          label: t("codeReview.menu.closeOthers"),
-          disabled: s.tabs.length < 2,
-          run: () => closeGroup(s.tabs.filter((item) => item !== target)),
-        },
-        { label: t("codeReview.menu.closeRight"), disabled: !right.length, run: () => closeGroup(right) },
-        { label: t("codeReview.menu.closeAll"), run: () => closeGroup([...s.tabs]) },
-      ];
-    }
     const entry = m.entry;
     const path = entry?.path ?? tab?.path ?? "";
     const folder = entry?.folder ? path : parent(path);
@@ -523,11 +533,7 @@ export default function DocsWorkspace({
             leading: <ActionIcon name="save" />,
             run: () => show({ kind: "saveAs", path, text: tab.text }),
           },
-          {
-            label: t("docs.copy"),
-            leading: <ActionIcon name="copy" />,
-            run: () => run(navigator.clipboard.writeText(tab.text)),
-          },
+
           {
             label: t("docs.contentWidth"),
             leading: <ActionIcon name="sliders" />,
@@ -547,74 +553,94 @@ export default function DocsWorkspace({
           );
       }
     }
-    if (entry && !entry.folder && isText(path)) {
-      items.push({
-        label: t("codeReview.menu.openSource"),
-        run: () => {
-          select([path]);
-          run(
-            s.open(path).then((opened) => {
-              if (!opened) return;
-              s.keep(opened);
-              if (opened.preview) s.togglePreview(opened);
-              returnToDocument();
-            }),
-          );
-        },
-      });
-    }
+    if (entry && !entry.folder && isText(path)) items.push(openSourceAction(path));
     const row = entry ? (m.row ?? 0) + (entry.folder && path ? 1 : 0) : 0;
-    if (entry) {
-      items.push(
-        {
-          label: t("codeReview.files.newFile"),
-          separatorBefore: !!items.length,
-          run: () => startEntry(folder, false, row),
-        },
-        { label: t("codeReview.files.newFolder"), run: () => startEntry(folder, true, row) },
-      );
-    }
+    if (entry)
+      items.push(...createFileActions(t, (kind) => startEntry(folder, kind === "folder", row), !!items.length));
     items.push(...pathActions(path));
-    if (entry && path)
-      items.push({ label: t("codeReview.files.cutItem"), separatorBefore: true, run: () => setCut(path) });
-    if (entry && cut && cut !== path && !folder.startsWith(cut + "/") && folder !== parent(cut)) {
-      items.push({
-        label: t(entry.folder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
-        run: () =>
-          run(
-            s.manage(cut, folder ? folder + "/" + leaf(cut) : leaf(cut)).then(() => {
-              setCut(undefined);
-              select([]);
-            }),
-          ),
-      });
-    }
-    if (path)
+    const trash: SchemaObjectMenuAction = {
+      label: t("docs.trash"),
+      leading: <ActionIcon name="trash" />,
+      separatorBefore: true,
+      danger: true,
+      run: () => show({ kind: "trash", path }),
+    };
+    if (entry)
       items.push(
-        entry
-          ? {
-              label: t("codeReview.files.renameItem"),
-              separatorBefore: true,
-              run: () => startEntry(parent(path), entry.folder, m.row, path),
-            }
-          : { label: t("docs.move"), leading: <ActionIcon name="edit" />, run: () => show({ kind: "move", path }) },
+        ...fileEditActions(t, path, entry.folder, {
+          source: cut,
+          cut: () => setCut(path),
+          paste: cut
+            ? () =>
+                run(
+                  s.manage(cut, folder ? folder + "/" + leaf(cut) : leaf(cut)).then(() => {
+                    setCut(undefined);
+                    select([]);
+                  }),
+                )
+            : undefined,
+          rename: () => startEntry(parent(path), entry.folder, m.row, path),
+          remove: trash,
+        }),
       );
+    else if (path)
+      items.push({
+        label: t("docs.move"),
+        leading: <ActionIcon name="edit" />,
+        run: () => show({ kind: "move", path }),
+      });
     if (assistant.length) {
       assistant[0].separatorBefore = true;
       items.push(...assistant);
     }
-    if (path)
-      items.push({
-        label: t("docs.trash"),
-        leading: <ActionIcon name="trash" />,
-        separatorBefore: true,
-        danger: true,
-        run: () => show({ kind: "trash", path }),
-      });
+    if (path && !entry) items.push(trash);
     return items;
   }
+  const revealInTree = (path: string, active = tab?.path) => {
+    if (!active) return;
+    manage(false);
+    resetSearch();
+    setSidebar(true);
+    setReveal({ path, active });
+  };
+  const documentActions = (
+    <IconButton
+      icon="more"
+      className="code-review-tool"
+      aria-haspopup="menu"
+      aria-expanded={!!menu && !menu.agent && !menu.entry}
+      label={t("docs.actions")}
+      onClick={(e) => popup({ origin: e.currentTarget })}
+    />
+  );
+  const heading = tab && (
+    <div className="code-review-document-heading">
+      <CodeDocumentBreadcrumb
+        displayPath={tab.path}
+        onRevealFolderInTree={revealInTree}
+        onRevealFileInTree={revealInTree}
+      />
+    </div>
+  );
   const projects = s.projects.list(s.folders);
-  const labels = disambiguateTabLabels(s.tabs.map((item) => ({ key: item.path, displayPath: item.path })));
+  const byPath = new Map(s.tabs.map((item) => [item.path, item]));
+  const tabMenu = useCodeContextMenu();
+  const fileTabs = useFileTabs(
+    s.tabState,
+    (update) => {
+      if (s.root === root) s.updateTabs(update);
+    },
+    (keys, options) => {
+      if (s.root !== root) return;
+      const targets = keys.flatMap((key) => {
+        const item = byPath.get(key);
+        return item && (options?.includePinned || !s.tabState.pinned.includes(key)) ? [item] : [];
+      });
+      if (targets.length === 1 && options?.includePinned && keys.length === 1) closeTab(targets[0]);
+      else run(s.closeTabs(targets).then(returnToDocument));
+    },
+    tabMenu,
+  );
   const empty = (
     <section className="docs-empty">
       <ActionIcon name={root ? "folderOpen" : "documents"} />
@@ -628,7 +654,7 @@ export default function DocsWorkspace({
         {reply && !root ? (
           <Button onClick={consumeReply}>{t("docs.cancel")}</Button>
         ) : (
-          <Button onClick={() => (root ? focus(true) : startEntry())}>
+          <Button onClick={() => (root ? setQuickOpen("files") : startEntry())}>
             <ActionIcon name={root ? "search" : "documentAdd"} />
             {t(root ? "docs.quick" : "docs.new")}
             {root && <kbd>{modifier}P</kbd>}
@@ -714,45 +740,28 @@ export default function DocsWorkspace({
                     }}
                   />
                   <div className="code-review-header-actions" role="group" aria-label={t("docs.files")}>
-                    <IconButton
-                      icon="refresh"
-                      className="code-review-tool"
+                    <FileToolbarActions
                       disabled={s.busy}
-                      label={t("codeReview.refreshFiles")}
-                      onClick={() => run(s.poll(true))}
-                    />
-                    <IconButton
-                      icon="documentAdd"
-                      className="code-review-tool"
-                      disabled={s.busy}
-                      label={t("codeReview.files.newFile")}
-                      description={modifier + "N"}
-                      onClick={() => startEntry()}
-                    />
-                    <IconButton
-                      icon="folderAdd"
-                      className="code-review-tool"
-                      disabled={s.busy}
-                      label={t("codeReview.files.newFolder")}
-                      onClick={() => startEntry("", true)}
+                      onRefresh={() => run(s.poll(true))}
+                      shortcut={modifier + "N"}
+                      onCreate={(kind) => startEntry("", kind === "folder")}
                     />
                   </div>
                 </header>
               </div>
-              <div className="docs-row docs-search">
-                <ActionIcon name="search" />
-                <input
-                  ref={input}
-                  type="search"
-                  placeholder={t(quick ? "docs.findFile" : "docs.search")}
-                  spellCheck={false}
-                  autoComplete="off"
-                  aria-label={t(quick ? "docs.quick" : "docs.search")}
-                  value={search}
-                  onChange={(e) => query(e.target.value)}
-                  onCompositionStart={() => compose(true)}
-                  onCompositionEnd={() => compose(false)}
-                />
+              <FileSearchField
+                className="docs-search"
+                ref={input}
+                type="search"
+                placeholder={t(quick ? "docs.findFile" : "docs.search")}
+                spellCheck={false}
+                autoComplete="off"
+                aria-label={t(quick ? "docs.quick" : "docs.search")}
+                value={search}
+                onChange={(e) => query(e.target.value)}
+                onCompositionStart={() => compose(true)}
+                onCompositionEnd={() => compose(false)}
+              >
                 {quick || search ? (
                   <IconButton
                     label={t("docs.closeSearch")}
@@ -766,27 +775,24 @@ export default function DocsWorkspace({
                 ) : (
                   <kbd aria-hidden="true">{findKeys}</kbd>
                 )}
-              </div>
+              </FileSearchField>
               {searching && (
-                <Segmented
+                <FileSearchScope
                   className="docs-scope"
-                  label={t("docs.scopeSearch")}
-                  value={quick ? "name" : "text"}
-                  options={[
-                    { value: "text", label: t("docs.body"), title: findKeys },
-                    { value: "name", label: t("docs.filename"), title: modifier + "P" },
-                  ]}
-                  onChange={(v) => focus(v === "name")}
+                  value={quick ? "files" : "content"}
+                  onChange={(v) => focus(v === "files")}
                 />
               )}
               <div
                 className="docs-tree-container code-review-file-list"
                 hidden={searching}
                 onContextMenu={(e) => {
-                  if (!e.defaultPrevented) {
-                    e.preventDefault();
-                    popup({ origin: e.currentTarget, entry: { path: "", folder: true }, x: e.clientX, y: e.clientY });
-                  }
+                  if (!e.defaultPrevented)
+                    tabMenu.show(
+                      e,
+                      folderName(root.path),
+                      actions({ origin: e.currentTarget, entry: { path: "", folder: true } }),
+                    );
                 }}
                 title={t("docs.select")}
               >
@@ -797,6 +803,7 @@ export default function DocsWorkspace({
                   hidden={managing || searching || !visible}
                   edit={inline}
                   reveal={reveal}
+                  revealParent={(path) => setReveal({ path, active: tab?.path })}
                   keep={(path) => {
                     const item = s.tabs.find((t) => t.path === path);
                     if (item) s.keep(item);
@@ -804,10 +811,17 @@ export default function DocsWorkspace({
                   }}
                   active={tab?.path}
                   selected={selected}
-                  choose={(path, multi) => choose(path, multi, undefined, false, true)}
+                  choose={(path, multi) => choose(path, { multi, temporary: true })}
                   menu={(e, entry, row) => {
-                    e.preventDefault();
-                    popup({ origin: e.currentTarget, entry, row, x: e.clientX, y: e.clientY });
+                    const origin = e.currentTarget;
+                    const trigger = origin.querySelector<HTMLElement>('[data-cursor="true"]') ?? origin;
+                    tabMenu.show(
+                      e,
+                      entry.path,
+                      actions({ origin, entry, row }),
+                      trigger,
+                      origin.closest<HTMLElement>(".docs-tree") ?? origin,
+                    );
                   }}
                 />
               </div>
@@ -820,7 +834,7 @@ export default function DocsWorkspace({
                     term={search}
                     opened={s.tabs}
                     open={(path, line) => {
-                      choose(path, false, line, true);
+                      choose(path, { line, focusAfter: true });
                       if (quick) resetSearch();
                     }}
                   />
@@ -874,7 +888,7 @@ export default function DocsWorkspace({
       )}
       <main
         ref={main}
-        className="docs-main"
+        className="docs-main code-review ds-surface"
         style={tab?.contentWidth ? ({ "--file-content-width": tab.contentWidth + "px" } as CSSProperties) : undefined}
       >
         {s.error && (
@@ -892,86 +906,84 @@ export default function DocsWorkspace({
         {s.busy && <div role="status">{t("docs.loading")}</div>}
         {root && tab ? (
           <>
-            <header className="docs-row docs-tabs">
-              <div className="docs-tablist code-review-tabs-scroll ds-surface" ref={tabStrip} onWheel={scrollFileTabs}>
-                {s.tabs.map((item) => (
-                  <div
-                    key={item.path}
-                    data-active={tab === item}
-                    className="docs-tab code-review-tab"
-                    data-preview={s.temporary === item || undefined}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      popup({
-                        origin: e.currentTarget.querySelector("button")!,
-                        tab: item,
-                        x: e.clientX,
-                        y: e.clientY,
-                      });
-                    }}
-                    onKeyDown={(e) => {
-                      if (isKeyboardComposing(e.nativeEvent) || !isCodeContextMenuKey(e)) return;
-                      e.preventDefault();
-                      popup({ origin: e.currentTarget.querySelector("button")!, tab: item });
-                    }}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        closeTab(item);
-                      }
-                    }}
-                  >
-                    <FileTabButton
-                      path={item.path}
-                      title={s.temporary === item ? item.path + " · " + t("codeReview.tabs.previewHint") : item.path}
-                      active={tab === item}
-                      label={labels.get(item.path)!}
-                      tone={item.error ? "danger" : item.dirty ? "accent" : undefined}
-                      status={item.error ? errorText(t, item.error) : item.dirty ? t("docs.unsaved") : undefined}
-                      onClick={() => choose(item.path)}
-                      onDoubleClick={() => s.keep(item)}
-                    />
-                    <IconButton
-                      icon="close"
-                      className="code-review-tab-close"
-                      label={t("codeReview.close", { path: item.path })}
-                      description={tab === item ? modifier + "W" : undefined}
-                      onClick={() => closeTab(item)}
-                    />
-                  </div>
-                ))}
-              </div>
-              {isText(tab.path) && (
-                <>
-                  <Segmented
-                    label={t("docs.view")}
-                    className="docs-view"
-                    value={tab.preview ? "preview" : "edit"}
-                    options={[
-                      { value: "edit", label: t("docs.edit"), icon: "edit" },
-                      { value: "preview", label: t("docs.preview"), icon: "eye" },
-                    ]}
-                    onChange={(v) => {
-                      if ((v === "preview") !== tab.preview) s.togglePreview(tab);
-                    }}
-                  />
-                  <IconButton
-                    icon="agent"
-                    aria-haspopup="menu"
-                    aria-expanded={!!menu?.agent}
-                    label={t("docs.ask")}
-                    onClick={(e) => popup({ origin: e.currentTarget, agent: true })}
-                  />
-                </>
-              )}
+            <header className="code-review-editor-bar docs-tabs">
+              <CodeTabBar
+                key={root.id}
+                tabState={s.tabState}
+                active={tab.path}
+                displayPathFor={(path) => path}
+                statusFor={(path) => {
+                  const item = byPath.get(path);
+                  return { hasErrors: !!item?.error, hasNote: item?.dirty };
+                }}
+                statusLabelFor={(path) => {
+                  const item = byPath.get(path);
+                  return item?.error ? errorText(t, item.error) : item?.dirty ? t("docs.unsaved") : undefined;
+                }}
+                onSelectTab={(path) => choose(path)}
+                {...fileTabs.bar}
+                onTabContextMenu={(event, path) => {
+                  const item = byPath.get(path);
+                  if (!item) return;
+                  tabMenu.show(
+                    event,
+                    path,
+                    [
+                      ...(isText(path) ? [openSourceAction(path)] : []),
+                      {
+                        label: t("codeReview.menu.reveal"),
+                        run: () => {
+                          run(
+                            s.open(path).then((opened) => {
+                              if (opened) revealInTree(path, path);
+                            }),
+                          );
+                        },
+                      },
+                      ...pathActions(path),
+                      ...fileTabs.actions(path, true),
+                    ],
+                    event.currentTarget.querySelector("button") ?? event.currentTarget,
+                  );
+                }}
+              />
               <IconButton
-                icon="more"
-                aria-haspopup="menu"
-                aria-expanded={!!menu && !menu.agent && !menu.entry && !menu.tab}
-                label={t("docs.actions")}
-                onClick={(e) => popup({ origin: e.currentTarget })}
+                className="code-review-tool"
+                icon="add"
+                label={t("docs.new")}
+                description={modifier + "N"}
+                disabled={s.busy}
+                onClick={() => startEntry()}
               />
             </header>
+            {isText(tab.path) && (
+              <FileReaderToolbar
+                heading={heading}
+                viewSwitcher={
+                  <CodeFileViewSwitcher
+                    editable
+                    canPreview
+                    value={tab.preview ? "preview" : "source"}
+                    onChange={(value) => {
+                      if ((value === "preview") !== tab.preview) s.togglePreview(tab);
+                    }}
+                  />
+                }
+                editor={tab.preview ? undefined : editorHost}
+                text={tab.text}
+                copy={(text) => run(navigator.clipboard.writeText(text))}
+              >
+                <IconButton
+                  icon="agent"
+                  className="code-review-tool"
+                  aria-haspopup="menu"
+                  aria-expanded={!!menu?.agent}
+                  label={t("docs.ask")}
+                  onClick={(e) => popup({ origin: e.currentTarget, agent: true })}
+                />
+                {documentActions}
+              </FileReaderToolbar>
+            )}
             {tab.error && (
               <div role="alert" className="docs-row docs-alert ds-surface">
                 <ActionIcon name="warning" />
@@ -990,7 +1002,14 @@ export default function DocsWorkspace({
               </div>
             )}
             {!isText(tab.path) ? (
-              <Media key={root.id + tab.path} root={root} path={tab.path} fail={s.fail} />
+              <Media
+                heading={heading}
+                actions={documentActions}
+                key={root.id + tab.path}
+                root={root}
+                path={tab.path}
+                fail={s.fail}
+              />
             ) : tab.preview ? (
               <Preview
                 key={root.id + tab.path}
@@ -1017,8 +1036,8 @@ export default function DocsWorkspace({
               />
             )}
             {isText(tab.path) && (
-              <footer className="docs-row docs-status">
-                <span title={tab.path}>{tab.path.split("/").join("  ›  ")}</span>
+              <footer className="code-review-reading-status docs-status">
+                <span className="code-review-status-context">{/\.txt$/i.test(tab.path) ? "TXT" : "Markdown"}</span>
                 <span role="status">
                   {!tab.dirty && !tab.saving && !tab.error && <ActionIcon name="check" />}
                   {tab.error && !tab.dirty
@@ -1032,9 +1051,20 @@ export default function DocsWorkspace({
           !s.busy && empty
         )}
       </main>
+      {root && quickOpen && (
+        <DocsQuickOpen
+          key={root.id}
+          root={root}
+          initialMode={quickOpen}
+          opened={s.tabs}
+          open={(path, line, column) => choose(path, { line, column, focusAfter: true })}
+          dismiss={() => setQuickOpen(undefined)}
+        />
+      )}
+      {visible && tabMenu.surface}
       {visible && menu && (
         <SchemaObjectMenu
-          {...(menu.x === undefined ? { anchor: menu.origin } : { x: menu.x, y: menu.y!, origin: menu.origin })}
+          anchor={menu.origin}
           showName={false}
           name={t("docs.actions")}
           actions={actions(menu)}

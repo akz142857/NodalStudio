@@ -9,7 +9,8 @@ import type { CodeTextPreview } from "./code-review-file-types";
 
 export type CodeFileView = "diff" | "preview" | "source";
 
-export function CodeFileViewSwitcher({ value, onChange, canDiff = false, canPreview = false }: {
+export function CodeFileViewSwitcher({ value, onChange, canDiff = false, canPreview = false, editable = false }: {
+  editable?: boolean;
   value: CodeFileView;
   onChange: (value: CodeFileView) => void;
   canDiff?: boolean;
@@ -20,8 +21,9 @@ export function CodeFileViewSwitcher({ value, onChange, canDiff = false, canPrev
   const options: SegmentedOption<CodeFileView>[] = [];
   if (canDiff) options.push({ value: "diff", label: t("codeReview.diff"), icon: "diff" });
   if (canPreview) options.push({ value: "preview", label: t("codeReview.preview"), icon: "report" });
-  options.push({ value: "source", label: t("codeReview.source"), icon: "codeDocument" });
-  return <Segmented label={t("codeReview.readerMode")} value={value} options={options}
+  if (editable) options.push({ value: "source", label: t("docs.edit"), icon: "edit" });
+  else options.push({ value: "source", label: t("codeReview.source"), icon: "codeDocument" });
+  return <Segmented label={t(editable ? "docs.view" : "codeReview.readerMode")} value={value} options={options}
     className="code-review-view-mode" onChange={onChange} />;
 }
 

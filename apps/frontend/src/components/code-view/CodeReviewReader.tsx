@@ -1,3 +1,4 @@
+import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { sql } from "@codemirror/lang-sql";
 import { defaultKeymap, history, historyKeymap, standardKeymap } from "@codemirror/commands";
@@ -633,12 +634,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   }
 
   return <>
-    <div className="code-review-reader-toolbar">
-      <div className="code-review-reader-context">
-        {viewSwitcher}
-        {heading}
-      </div>
-      <div className="code-review-reader-actions" role="group" aria-label={t("codeReview.readerActions")}>
+    <FileReaderToolbar viewSwitcher={viewSwitcher} heading={heading} editor={editor} copy={onCopy} text={fallbackCopy ?? text}>
         {(changes.length > 0 || (original !== undefined && original !== text)) && <div className="code-review-change-actions">
           <IconButton icon="chevronUp" className="code-review-tool" label={t("codeReview.previous")}
             onClick={() => goToChange("previous")} />
@@ -648,15 +644,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
         {debugSource && <IconButton icon="breakpoint" className="code-review-tool" data-code-breakpoint="" aria-pressed={debugSource.lines.includes(cursor.line)}
           description={formatCommandShortcut(CODE_SHORTCUTS["debug-breakpoint"])}
           label={t("codeReview.debug.breakpoint", { line: cursor.line })} onClick={() => debugSource.toggle(cursor.line)} />}
-        <IconButton icon="search" className="code-review-tool" data-code-find="" label={t("codeReview.find")}
-          onClick={() => { if (editor.current) openSearchPanel(editor.current); }} />
-        <IconButton icon="copy" className="code-review-tool" label={t("codeReview.copy")} onClick={() => {
-          const state = editor.current?.state;
-          const selection = state && state.sliceDoc(state.selection.main.from, state.selection.main.to);
-          onCopy(selection || (fallbackCopy ?? text));
-        }} />
-      </div>
-    </div>
+    </FileReaderToolbar>
     <div className="code-review-reader-body">
       <div className="code-review-reader-frame">
         <div className="code-review-reader-host ds-editor-frame" ref={host}

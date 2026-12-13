@@ -1,11 +1,22 @@
+import { treeNavigation } from "../code-view/code-directory-tree-utils";
+import { navigateFileResults, parseFileTarget } from "../code-view/file-search-shortcuts";
+import {
+  FileSearchField,
+  FileSearchScope,
+  QuickOpenDialog,
+  QuickFileOption,
+  type FileSearchMode,
+} from "../code-view/FileSearch";
+import { usePopupPointerFocus } from "../use-popup-pointer-focus";
+import { revealListItem } from "../popup-layout";
 import { useLayoutEffect, useId, useRef, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import { docs, type Entry, type Root, type Results } from "../../platform/docs";
-import { FileTreeIcon, FileTreeName, InlineEntryField, type InlineEntryEdit } from "../code-view/FileTreeEntry";
+import { FileTreeRow, InlineEntryField, type InlineEntryEdit } from "../code-view/FileTreeEntry";
 import { CodeFileIcon } from "../code-view/CodeFileIcon";
 import { isKeyboardComposing } from "../keyboard-composition";
-import { leaf, under } from "./session";
+import { leaf, parent, under } from "./session";
 import { errorText } from "./error";
 
 interface TreeProps {
@@ -15,10 +26,11 @@ interface TreeProps {
   selected: string[];
   active?: string;
   choose: (path: string, multi: boolean) => void;
-  menu: (event: React.MouseEvent<HTMLElement>, entry: Entry, index: number) => void;
+  menu: (event: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>, entry: Entry, index: number) => void;
   edit?: InlineEntryEdit & { row: number };
   keep?: (path: string) => void;
-  reveal?: number;
+  reveal?: { path: string; active?: string };
+  revealParent: (path: string) => void;
 }
 
 const rowHeight = 28;
@@ -26,17 +38,32 @@ function pageAt(top: number) {
   // Native pages hold 128 rows. Recenter in 32-row steps, with overlap in both directions.
   return Math.max(0, Math.floor(top / rowHeight / 32) * 32 - 32);
 }
-export function Tree({ root, revision, active, selected, choose, menu, hidden, edit, keep, reveal }: TreeProps) {
+export function Tree({
+  root,
+  revision,
+  active,
+  selected,
+  choose,
+  menu,
+  hidden,
+  edit,
+  keep,
+  reveal,
+  revealParent,
+}: TreeProps) {
   const { t } = useI18n();
   const id = useId();
   const [expanded, toggle] = useState<string[]>([]);
   const [prior, remember] = useState<string>();
   const [cursor, move] = useState<number>();
-  if (active !== prior) {
+  const focus = reveal && reveal.active === active ? reveal.path : active;
+  const [request, requested] = useState(reveal);
+  if (focus !== prior || request !== reveal) {
+    requested(reveal);
     move(undefined);
-    remember(active);
-    if (active?.includes("/")) {
-      const parts = active.split("/");
+    remember(focus);
+    if (focus?.includes("/")) {
+      const parts = focus.split("/");
       const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
       const next = [...new Set([...parents, ...expanded])];
       if (next.length > expanded.length && next.length <= 256) toggle(next);
@@ -46,8 +73,8 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden, e
   const pane = useRef<HTMLDivElement>(null);
   const { data, error, isFetching, isPlaceholderData, refetch } = useQuery({
     enabled: !hidden,
-    queryKey: ["docs-tree", root.id, revision, expanded, offset, active],
-    queryFn: async () => ({ ...(await docs.list(root, offset, expanded, active)), offset }),
+    queryKey: ["docs-tree", root.id, revision, expanded, offset, focus],
+    queryFn: async () => ({ ...(await docs.list(root, offset, expanded, focus)), offset }),
     placeholderData: keepPreviousData,
     networkMode: "always",
     retry: false,
@@ -62,20 +89,21 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden, e
   }
   useLayoutEffect(() => {
     revealed.current = undefined;
+    if (reveal) pane.current?.focus({ preventScroll: true });
   }, [reveal]);
   useLayoutEffect(() => {
     const host = pane.current;
-    if (!active) {
+    if (!focus) {
       revealed.current = undefined;
       return;
     }
-    if (edit || !host || hidden || isPlaceholderData || data?.position == null || revealed.current === active) return;
-    revealed.current = active;
+    if (edit || !host || hidden || isPlaceholderData || data?.position == null || revealed.current === focus) return;
+    revealed.current = focus;
     const top = data.position * rowHeight;
     if (top < host.scrollTop || top + rowHeight > host.scrollTop + host.clientHeight) {
       host.scrollTop = Math.max(0, top - Math.floor(host.clientHeight / 2));
     }
-  }, [active, hidden, data?.position, isPlaceholderData, reveal, edit]);
+  }, [focus, hidden, data?.position, isPlaceholderData, reveal, edit]);
   const total = data?.total ?? 0;
   const inserting = edit && !edit.rename;
   const editRow = Math.min(edit?.row ?? 0, total);
@@ -134,6 +162,7 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden, e
         onScroll={(e) => shift(pageAt(e.currentTarget.scrollTop))}
         onKeyDown={(e) => {
           if (
+            e.defaultPrevented ||
             e.target instanceof HTMLInputElement ||
             !data ||
             isKeyboardComposing(e.nativeEvent) ||
@@ -143,33 +172,44 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden, e
           )
             return;
           const step = Math.max(1, Math.floor(e.currentTarget.clientHeight / rowHeight) - 1);
-          switch (e.key) {
-            case "ArrowDown":
+          const action = treeNavigation(e.key, current?.folder ? expanded.includes(current.path) : undefined);
+          switch (action ?? e.key) {
+            case "next":
               jump(position + 1);
               break;
-            case "ArrowUp":
+            case "previous":
               jump(position - 1);
               break;
-            case "Home":
+            case "first":
               jump(0);
               break;
-            case "End":
+            case "last":
               jump(total - 1);
               break;
+            case "stay":
+              break;
+            case "toggle":
+              if (current) activate(current);
+              break;
+            case "child": {
+              const child = data.entries[position + 1 - data.offset];
+              if (current && child && parent(child.path) === current.path) jump(position + 1);
+              break;
+            }
+            case "parent": {
+              if (!current || isPlaceholderData) break;
+              const folder = parent(current.path);
+              if (!folder) break;
+              const local = data.entries.findIndex((entry) => entry.path === folder);
+              if (local < 0) revealParent(folder);
+              else jump(data.offset + local);
+              break;
+            }
             case "PageDown":
               jump(position + step);
               break;
             case "PageUp":
               jump(position - step);
-              break;
-            case "ArrowRight":
-              if (current?.folder) {
-                if (expanded.includes(current.path)) jump(position + 1);
-                else activate(current);
-              }
-              break;
-            case "ArrowLeft":
-              if (current?.folder && expanded.includes(current.path)) activate(current);
               break;
             case "Enter":
             case " ":
@@ -180,15 +220,7 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden, e
               if (e.key === "F10" && !e.shiftKey) return;
               const item = document.getElementById(id + "-" + position);
               if (item) {
-                const rect = item.getBoundingClientRect();
-                item.dispatchEvent(
-                  new MouseEvent("contextmenu", {
-                    bubbles: true,
-                    cancelable: true,
-                    clientX: rect.left + 18,
-                    clientY: rect.bottom,
-                  }),
-                );
+                if (current) menu(e, current, position);
               }
               break;
             }
@@ -221,43 +253,37 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden, e
             if (edit?.rename?.path === entry.path) return null;
             const open = expanded.includes(entry.path);
             return (
-              <button
-                type="button"
+              <FileTreeRow
                 key={entry.path}
+                path={entry.path}
+                folder={entry.folder}
+                label={leaf(entry.path)}
+                open={open}
+                current={active === entry.path}
                 id={id + "-" + index}
                 role="treeitem"
                 tabIndex={-1}
                 className="docs-tree-item"
-                data-code-row=""
-                aria-label={leaf(entry.path)}
-                aria-haspopup="menu"
-                aria-keyshortcuts="Shift+F10"
                 aria-level={level}
-                aria-expanded={entry.folder ? open : undefined}
                 aria-selected={selected.length > 1 ? selected.includes(entry.path) : active === entry.path}
-                aria-current={active === entry.path || undefined}
                 data-cursor={index === position}
-                title={entry.path}
                 style={
                   {
                     top: (index + (inserting && index >= editRow ? 1 : 0)) * rowHeight,
                     "--code-tree-depth": level - 1,
                   } as React.CSSProperties
                 }
-                onDoubleClick={entry.folder ? undefined : () => keep?.(entry.path)}
-                onContextMenu={(e) => {
+                onKeep={() => keep?.(entry.path)}
+                onMenu={(e) => {
                   move(index);
                   menu(e, entry, index);
                 }}
-                onClick={(e) => {
+                focusTree={() => pane.current?.focus({ preventScroll: true })}
+                onActivate={(e) => {
                   move(index);
-                  pane.current?.focus({ preventScroll: true });
                   activate(entry, e.metaKey || e.ctrlKey);
                 }}
-              >
-                <FileTreeIcon folder={entry.folder} open={open} path={entry.path} />
-                <FileTreeName filename={leaf(entry.path)} folder={entry.folder} />
-              </button>
+              />
             );
           })}
         </div>
@@ -295,37 +321,7 @@ export function Matches({
   open: (path: string, line?: number) => void;
 }) {
   const { t } = useI18n();
-  const [results, set] = useState<Results>();
-  const [error, fail] = useState("");
-  const [cancelled, cancel] = useState(false);
-  useLayoutEffect(() => {
-    if (cancelled || !term.trim()) return;
-    let live = true,
-      settled = false,
-      started = false;
-    const request = crypto.randomUUID();
-    queueMicrotask(() => {
-      if (!live) return;
-      started = true;
-      const progress = (data: Results) => {
-        if (live && !settled) set(data);
-      };
-      void docs.search(root, request, term, byName, false, progress).then(
-        (data) => {
-          settled = true;
-          if (live && data) set(data);
-        },
-        (err) => {
-          settled = true;
-          if (live) fail(errorText(t, err));
-        },
-      );
-    });
-    return () => {
-      live = false;
-      if (started && !settled) void docs.search(root, request, null, byName).catch(() => null);
-    };
-  }, [root, term, byName, cancelled, t]);
+  const { results, error, cancelled, retry } = useMatches(root, term, byName);
   if (error) return <p role="alert">{error}</p>;
   const idle = !term.trim();
   const hits: Results["hits"] = idle ? opened : (results?.hits ?? []);
@@ -350,8 +346,7 @@ export function Matches({
             type="button"
             className="docs-link"
             onClick={() => {
-              set(undefined);
-              cancel(!cancelled);
+              retry();
             }}
           >
             {t(cancelled ? "docs.retry" : "docs.cancel")}
@@ -383,5 +378,171 @@ export function Matches({
         </button>
       ))}
     </>
+  );
+}
+
+function useMatches(root: Root, term: string, byName: boolean) {
+  const { t } = useI18n();
+  const [results, set] = useState<Results>();
+  const [error, fail] = useState("");
+  const [cancelled, cancel] = useState(false);
+  const [last, remember] = useState({ root, term, byName });
+  if (root !== last.root || term !== last.term || byName !== last.byName) {
+    remember({ root, term, byName });
+    set(undefined);
+    fail("");
+    cancel(false);
+  }
+  useLayoutEffect(() => {
+    if (cancelled || !term.trim()) return;
+    let live = true,
+      settled = false,
+      started = false;
+    const request = crypto.randomUUID();
+    queueMicrotask(() => {
+      if (!live) return;
+      started = true;
+      const progress = (data: Results) => {
+        if (live && !settled) set(data);
+      };
+      void docs.search(root, request, term, byName, false, progress).then(
+        (data) => {
+          settled = true;
+          if (live && data) set(data);
+        },
+        (err) => {
+          settled = true;
+          if (live) fail(errorText(t, err));
+        },
+      );
+    });
+    return () => {
+      live = false;
+      if (started && !settled) void docs.search(root, request, null, byName).catch(() => null);
+    };
+  }, [root, term, byName, cancelled, t]);
+  return {
+    results,
+    error,
+    cancelled,
+    retry: () => {
+      set(undefined);
+      cancel(!cancelled);
+    },
+  };
+}
+
+export function DocsQuickOpen({
+  root,
+  initialMode,
+  opened,
+  open,
+  dismiss,
+}: {
+  root: Root;
+  initialMode: FileSearchMode;
+  opened: { path: string }[];
+  open: (path: string, line?: number, column?: number) => void;
+  dismiss: () => void;
+}) {
+  const { t } = useI18n();
+  const [mode, setMode] = useState(initialMode);
+  const [query, setQuery] = useState("");
+  const [composing, compose] = useState(false);
+  const [selected, select] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const id = useId();
+  const files = mode === "files";
+  const target = files ? parseFileTarget(query) : undefined;
+  const term = target?.name ?? query;
+  const { results, error } = useMatches(root, composing ? "" : term, files);
+  const hits: Results["hits"] = composing ? [] : term.trim() ? (results?.hits ?? []) : files ? opened : [];
+  const active = Math.min(hits.length - 1, selected);
+  const choose = (index: number) => {
+    const hit = hits[index];
+    if (!hit) return;
+    dismiss();
+    open(hit.path, target?.line ?? hit.line, target?.column);
+  };
+  usePopupPointerFocus(true, input, list);
+  useLayoutEffect(() => {
+    input.current?.focus();
+  }, [mode]);
+  useLayoutEffect(() => {
+    if (active >= 0) revealListItem(list.current, list.current?.children[active]);
+  }, [active]);
+  const scope = (
+    <FileSearchScope
+      value={mode}
+      onChange={(value) => {
+        setMode(value);
+        select(0);
+      }}
+    />
+  );
+  return (
+    <QuickOpenDialog onDismiss={dismiss}>
+      {!files && scope}
+      <FileSearchField
+        ref={input}
+        data-modal-focus
+        role="combobox"
+        aria-expanded={!!hits.length}
+        aria-autocomplete="list"
+        aria-controls={id}
+        aria-activedescendant={active < 0 ? undefined : id + "-" + active}
+        aria-label={t(files ? "codeReview.quickOpen" : "codeReview.projectContent")}
+        placeholder={t(files ? "codeReview.quickOpenPlaceholder" : "docs.search")}
+        value={query}
+        onChange={(event) => {
+          setQuery(event.target.value);
+          select(0);
+        }}
+        onCompositionStart={() => compose(true)}
+        onCompositionEnd={() => compose(false)}
+        onKeyDown={(event) => navigateFileResults(event, hits.length, active, select, () => choose(active))}
+      />
+      {files && scope}
+      <ul
+        ref={list}
+        role="listbox"
+        id={id}
+        aria-label={t(files ? "codeReview.searchFilesScope" : "codeReview.projectContent")}
+      >
+        {hits.map((hit, index) => (
+          <QuickFileOption
+            key={hit.path + ":" + hit.line}
+            id={id + "-" + index}
+            aria-selected={index === active}
+            path={hit.path}
+            title={hit.path}
+            name={highlight(leaf(hit.path), term)}
+            detail={
+              hit.snippet ? (
+                <>
+                  {hit.line} · {highlight(hit.snippet, term)}
+                </>
+              ) : (
+                highlight(hit.path, term)
+              )
+            }
+            onClick={() => choose(index)}
+          />
+        ))}
+      </ul>
+      <div className="code-quick-open-status" role={error ? "alert" : "status"}>
+        {error ||
+          (composing
+            ? ""
+            : term.trim() && (!results || results.indexing || results.restoring)
+              ? t("docs.looking")
+              : results?.partial
+                ? t("docs.partial")
+                : !hits.length
+                  ? t(term.trim() ? "docs.empty" : "docs.findHint")
+                  : t("codeReview.quickOpenHint"))}
+      </div>
+    </QuickOpenDialog>
   );
 }
