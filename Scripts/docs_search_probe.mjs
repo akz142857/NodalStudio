@@ -21,30 +21,49 @@ document.addEventListener(
     const id = ++run;
     const query = event.target.value;
     if (!query) return;
-    if (!/^order \d{5}$|^资料-\d{5}$|^工作记录 \d{5}$|^\d{5}$|^e2edelta$|^退款政策$/.test(query)) return;
+    const fixtureQuery = /^(?:(?:order |资料-|工作记录 )?\d{5}|e2e(?:delta|added|edited|absent|both)[a-z]*|退款政策)$/;
+    if (!fixtureQuery.test(query)) return;
     const expected = query.match(/\d{5}$/)?.[0];
+    const empty = query.startsWith("e2eabsent");
+    const target = query.startsWith("e2eadded") ? "离线新增.md" : query.startsWith("e2eedited") ? "资料-97861.md" : null;
     const label = "E2E " + id + (event.isTrusted ? " native" : " auto") + " at " + Math.round(start - mounted);
     report(label + " start");
     let first;
     function frame() {
       if (id !== run || !visible()) return;
-      const row = document.querySelector(".docs-matches .docs-hit");
-      const ok =
-        row &&
-        row.getBoundingClientRect().height > 0 &&
-        row.textContent.includes(query) &&
+      const pane = document.querySelector(".docs-matches");
+      const row = pane?.querySelector(".docs-hit");
+      const shown = (hit) => hit?.isConnected && hit.getBoundingClientRect().height > 0 && hit.textContent.includes(query);
+      const ok = () =>
+        shown(row) &&
+        (!target || row.title === target) &&
         (!expected || row.textContent.includes("资料-" + expected + ".md"));
-      const done = ok && !document.querySelector(".docs-matches [aria-busy=true], .docs-matches .docs-progress");
-      if (ok && first === undefined) {
+      function complete() {
+        const status = pane?.querySelector(".docs-results-count");
+        if (!status?.getBoundingClientRect().height || pane.querySelector("[aria-busy=true], .docs-progress")) return false;
+        if (pane.querySelector("p")) return false;
+        const rows = pane.querySelectorAll(".docs-hit");
+        if (empty) return rows.length === 0 && /No matches|没有匹配|未找到|无匹配/.test(status.textContent);
+        if (query.startsWith("e2eboth")) {
+          return rows.length === 2 && ["资料-97861.md", "离线新增.md"].every((name) =>
+            Array.from(rows).some((hit) => hit.title === name && shown(hit)),
+          );
+        }
+        return ok() && rows.length === 1;
+      }
+      if (ok() && first === undefined) {
         first = true;
         requestAnimationFrame(() => {
-          if (id === run && row.isConnected) report(label + " first " + (performance.now() - start).toFixed(1));
+          if (id === run && ok()) report(label + " first " + (performance.now() - start).toFixed(1));
           else first = undefined;
         });
       }
-      if (done) {
+      // The common term intentionally exceeds the product limit. Its partial
+      // list is useful for first-paint diagnostics only.
+      if (query === "退款政策" && first) return;
+      if (complete()) {
         requestAnimationFrame(() => {
-          if (id === run && row.isConnected) report(label + " complete " + (performance.now() - start).toFixed(1));
+          if (id === run && complete()) report(label + " complete " + (performance.now() - start).toFixed(1));
           else if (id === run) frame();
         });
       } else if (performance.now() - start < 60000) requestAnimationFrame(frame);
@@ -59,7 +78,7 @@ function ready() {
   if (!visible() || !input) return requestAnimationFrame(ready);
   mounted = performance.now();
   document.body.append(output);
-  report("E2E ready");
+  report("E2E ready at " + Math.round(mounted));
   if (input.value) return;
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "order 97861");
   input.dispatchEvent(new Event("input", { bubbles: true }));

@@ -76,6 +76,69 @@ impl Drop for Session {
 #[derive(Default)]
 pub(crate) struct Workspace {
     current: Mutex<Option<Session>>,
+    pending: Mutex<Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    opened: bool,
+    prepared: Option<Session>,
+}
+impl Pending {
+    fn take(&mut self, grant: &Grant) -> Option<Session> {
+        self.opened = true;
+        self.prepared.take().filter(|s| {
+            s.grant.id == grant.id
+                && s.grant.path == grant.path
+                && s.grant.identity == grant.identity
+                && s.watcher.is_some()
+        })
+    }
+}
+
+// Start the same watcher and verified scan while the webview is loading. A
+// saved folder alone is not an opt-in: closing Docs clears the restart hint.
+// No handles or paths are exposed until docs_open revalidates the grant.
+pub(crate) fn prepare_restart(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(grant) = restart_grant(&app) else {
+            return;
+        };
+        let Ok((repo, _)) = Repository::open_directory(&grant.path, Some(&grant.identity)) else {
+            return;
+        };
+        let state = app.state::<Workspace>();
+        let Ok(mut pending) = state.pending.lock() else {
+            return;
+        };
+        if pending.opened {
+            return;
+        }
+        pending.prepared = Some(Session::new(&app, grant, repo));
+        drop(pending);
+        // A deep link or a different renderer preference can supersede restoration.
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            if let Ok(mut pending) = app.state::<Workspace>().pending.lock() {
+                pending.prepared = None;
+            }
+        });
+    });
+}
+
+fn restart_grant(app: &AppHandle) -> Option<Grant> {
+    let dir = cap_std::fs::Dir::open_ambient_dir(storage(app).ok()?, cap_std::ambient_authority())
+        .ok()?;
+    let id: Uuid = serde_json::from_slice(&snapshot::read_file(&dir, "resume.json", 64)?).ok()?;
+    catalog(app).ok()?.into_iter().next().filter(|grant| {
+        grant.id == id
+            && !grant
+                .path
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    })
 }
 
 fn storage(app: &AppHandle) -> Result<PathBuf, String> {
@@ -241,7 +304,9 @@ pub(crate) async fn docs_open(
         all.insert(0, grant.clone());
 
         private_write(&storage(&app)?.join("folders.json"), &all)?;
-        let session = Session::new(&app, grant, repository);
+        let _ = private_write(&storage(&app)?.join("resume.json"), &grant.id);
+        let prepared = state.pending.lock().map_err(|_| "access")?.take(&grant);
+        let session = prepared.unwrap_or_else(|| Session::new(&app, grant, repository));
         let mut result = describe(&session.grant);
         result["id"] = json!(session.id);
         result["name"] = json!(name);
@@ -322,6 +387,7 @@ pub(crate) async fn docs_action(
         let mut slot = state.current.lock().map_err(|_| "access")?;
         let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
         if matches!(action, Action::Close) {
+            private_write(&storage(&app)?.join("resume.json"), &Value::Null)?;
             *slot = None;
             return Ok(Value::Null);
         }
@@ -514,5 +580,46 @@ mod tests {
         std::fs::rename(&folder, root.join("old")).unwrap();
         std::fs::create_dir(&folder).unwrap();
         assert!(Repository::open_directory(&folder, Some(&identity)).is_err());
+    }
+    #[test]
+    #[cfg(not(feature = "mac-app-store"))]
+    fn prepared_session_is_single_use_and_bound_to_the_restored_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let (_, identity) = Repository::open_directory(&path, None).unwrap();
+        let grant = Grant {
+            id: Uuid::new_v4(),
+            path,
+            identity,
+        };
+        let make = || Pending {
+            opened: false,
+            prepared: Some(Session {
+                id: Uuid::new_v4(),
+                grant: grant.clone(),
+                revision: Arc::default(),
+                search: Arc::default(),
+                tree: Arc::default(),
+                watcher: Some(notify::recommended_watcher(|_| {}).unwrap()),
+                _repository: Repository::open_directory(&grant.path, Some(&grant.identity))
+                    .unwrap()
+                    .0,
+            }),
+        };
+        let mut pending = make();
+        assert!(pending.take(&grant).is_some());
+        assert!(pending.opened);
+        assert!(pending.take(&grant).is_none());
+        let mut another = grant.clone();
+        another.id = Uuid::new_v4();
+        let mut pending = make();
+        assert!(pending.take(&another).is_none());
+        assert!(pending.take(&grant).is_none());
+        another = grant.clone();
+        another.path.push("other");
+        assert!(make().take(&another).is_none());
+        let mut pending = make();
+        pending.prepared.as_mut().unwrap().watcher = None;
+        assert!(pending.take(&grant).is_none());
     }
 }

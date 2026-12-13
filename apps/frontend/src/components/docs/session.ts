@@ -139,18 +139,24 @@ export class Session {
       } catch {
         /* Ignore broken view state. */
       }
+      // Make search available immediately. Restoring each tab via open()
+      // would repeatedly mount editors and steal focus from the search box.
+      const restoring = ++this.activation;
+      this.emit();
       const drafts = await docs.drafts(next);
       for (const hint of layout.tabs) {
-        const tab = await this.open(hint.path).catch(() => undefined);
+        const tab = await this.loadTab(next, hint.path).catch(() => undefined);
         if (tab) {
           tab.scroll = hint.scroll;
           tab.cursor = hint.cursor;
           tab.preview = !!hint.preview;
         }
       }
-      this.active = this.tabs.find((tab) => tab.path === layout.active) ?? this.active;
+      if (restoring === this.activation) {
+        this.active = this.tabs.find((tab) => tab.path === layout.active) ?? this.tabs.at(-1);
+      }
       for (const draft of drafts) {
-        const disk = await this.open(draft.path).catch(() => undefined);
+        const disk = await this.loadTab(next, draft.path).catch(() => undefined);
         if (disk?.text === draft.text) {
           await docs.backup(next, draft.path, null, "");
           continue;
@@ -175,11 +181,8 @@ export class Session {
     this.tabs.push(tab);
     return tab;
   }
-  async open(path: string, line?: number) {
-    const root = this.root;
-    if (!root) return;
+  private async loadTab(root: Root, path: string) {
     if (!isText(path) && !isMedia(path)) throw new Error("invalid");
-    const intent = ++this.activation;
     let tab = this.tabs.find((t) => t.path === path);
     if (!tab) {
       const key = root.id + ":" + path;
@@ -194,6 +197,13 @@ export class Session {
       }
       tab = await promise;
     }
+    return tab;
+  }
+  async open(path: string, line?: number) {
+    const root = this.root;
+    if (!root) return;
+    const intent = ++this.activation;
+    const tab = await this.loadTab(root, path);
     if (intent !== this.activation) {
       this.emit();
       return;

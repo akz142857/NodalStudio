@@ -30,7 +30,7 @@ pub(super) struct Snapshot {
     key: aead::LessSafeKey,
 }
 
-fn read_file(dir: &Dir, name: &str, limit: usize) -> Option<Vec<u8>> {
+pub(super) fn read_file(dir: &Dir, name: &str, limit: usize) -> Option<Vec<u8>> {
     let (file, meta) =
         crate::code_view::files::open_regular_file_nofollow(dir, Path::new(name), limit as u64)
             .ok()?;

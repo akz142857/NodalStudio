@@ -354,6 +354,7 @@ fn read_ordered<T: Send>(
 #[derive(Default)]
 pub(super) struct Index {
     catalog: Mutex<Option<Catalog>>,
+    completed: std::sync::Condvar,
     pub(super) pages: OnceLock<Snapshot>,
     ready: AtomicBool,
     stopped: AtomicBool,
@@ -463,6 +464,86 @@ impl Index {
         Some(result)
     }
 
+    // Build disjoint, 64-aligned ranges without serializing per-file
+    // allocations or holding the catalog lock across metadata reads.
+    fn restore(&self, dir: &Dir, cache: &Cache) {
+        if cache.empty() {
+            return;
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let Some(paths) = self.catalog.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|c| c.indexed == 0 && !c.partial && c.paths.len() >= PAGE)
+                .map(|c| c.paths.clone())
+        }) else {
+            return;
+        };
+        let stale =
+            || self.stopped.load(Ordering::Acquire) || self.epoch.load(Ordering::Acquire) != epoch;
+        let lanes = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        let size = paths.len().div_ceil(lanes).next_multiple_of(64);
+        let ranges = std::thread::scope(|scope| {
+            let jobs: Vec<_> = paths
+                .chunks(size)
+                .enumerate()
+                .map(|(i, chunk)| {
+                    scope.spawn(move || {
+                        let mut filter = Filter::<8192>::default();
+                        let mut changed = Vec::new();
+                        for (j, path) in chunk.iter().enumerate() {
+                            if stale() {
+                                return None;
+                            }
+                            if !files::is_text(path) {
+                                continue;
+                            }
+                            if let Some(sig) = cache.verified(dir, path) {
+                                filter.replace(doc_id(j), false, Some(sig));
+                            } else {
+                                changed.push(doc_id(i * size + j));
+                                if changed.len() > MAX_CHANGES {
+                                    return None;
+                                }
+                            }
+                        }
+                        filter
+                            .blocks
+                            .resize_with(chunk.len().div_ceil(64), || vec![0; 8192]);
+                        Some((filter.blocks, changed))
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().expect("docs restart worker"))
+                .collect::<Option<Vec<_>>>()
+        });
+        let Some(ranges) = ranges else { return };
+        let mut blocks = Vec::new();
+        let mut missing = HashSet::new();
+        for (batch, delta) in ranges {
+            blocks.extend(batch);
+            missing.extend(delta);
+        }
+        let Ok(mut slot) = self.catalog.lock() else {
+            return;
+        };
+        let Some(c) = slot.as_mut() else { return };
+        if stale()
+            || !Arc::ptr_eq(&c.paths, &paths)
+            || c.indexed != 0
+            || c.changed.len() + missing.len() > MAX_CHANGES
+        {
+            return;
+        }
+        // Every unverified ID bypasses the filter until re-indexed. Queries
+        // check these files directly, including new names absent from disk cache.
+        c.contents.blocks = blocks;
+        c.changed.extend(missing);
+        c.indexed = paths.len();
+        self.ready.store(true, Ordering::Release);
+        self.completed.notify_all();
+    }
+
     fn build(&self, dir: &Dir, cache_path: Option<std::path::PathBuf>) {
         let stopped = || self.stopped.load(Ordering::Acquire);
         let mut cache = std::thread::scope(|scope| {
@@ -472,6 +553,7 @@ impl Index {
             }
             loading.join().expect("docs cache reader")
         });
+        self.restore(dir, &cache);
         let mut last_flush = std::time::Instant::now();
         let mut prior = std::sync::Weak::new();
         let mut dirty = HashSet::new();
@@ -549,6 +631,9 @@ impl Index {
                     }
                 }
                 c.indexed = end;
+                if end == c.paths.len() {
+                    self.completed.notify_all();
+                }
             }
             // Checkpoint large folders even if the app closes before the first pass ends.
             if last_flush.elapsed().as_secs() >= 10 {
@@ -576,6 +661,7 @@ impl Index {
     }
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.completed.notify_all();
         if let Some(worker) = self.worker.get() {
             worker.unpark();
         }
@@ -608,6 +694,16 @@ impl Index {
             *catalog = Catalog::collect(dir, cancelled);
         }
         Ok(())
+    }
+    // Progress is throttled. The final response must not wait for the next tick.
+    fn wait_for_progress(&self, cancelled: impl Fn() -> bool) {
+        if let Ok(slot) = self.catalog.lock() {
+            let _wait = self.completed.wait_timeout_while(
+                slot,
+                std::time::Duration::from_millis(96),
+                |state| !cancelled() && state.as_ref().is_some_and(|c| c.indexed < c.paths.len()),
+            );
+        }
     }
     fn run(
         &self,
@@ -714,7 +810,7 @@ pub(crate) async fn docs_search(
                     progress.send(result).map_err(|_| "cancel")?;
                     previewed = false;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(96));
+                index.wait_for_progress(cancelled);
             }
         })();
         index
@@ -1110,5 +1206,82 @@ mod tests {
         let catalog = Catalog::collect(&dir, &|| false).unwrap();
         eprintln!("Discover names {:?}", start.elapsed());
         assert_eq!(catalog.paths.len(), 100_000);
+    }
+    #[test]
+    fn verified_restart_covers_offline_deltas_before_reindex_and_preserves_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("docs");
+        std::fs::create_dir(&folder).unwrap();
+        let dir = open(&folder);
+        let root = tmp.path().join("index");
+        let mut cache = Cache::open(Some(root.clone()));
+        for n in 0..=PAGE {
+            let path = format!("note-{n:04}.md");
+            dir.write(&path, format!("original-{n:04}")).unwrap();
+            cache.record(cache.lookup(&dir, &path, false).unwrap());
+        }
+        cache.flush(|| false);
+        drop(cache);
+        dir.remove_file("note-0001.md").unwrap();
+        dir.write("新增.md", "new offline").unwrap();
+        dir.write("note-2048.md", "new offline").unwrap();
+        dir.create_dir("sub").unwrap();
+        dir.write("sub/inside.md", "new offline").unwrap();
+        let cache = Cache::open(Some(root));
+        let index = Index::default();
+        index.running.store(true, Ordering::Release);
+        let prepare = || {
+            index.invalidate(None);
+            index
+                .prepare(&dir, &mut index.catalog.lock().unwrap(), &|| false)
+                .unwrap();
+        };
+        prepare();
+        index.restore(&dir, &cache);
+        {
+            let guard = index.catalog.lock().unwrap();
+            let c = guard.as_ref().unwrap();
+            assert_eq!(c.paths.len(), PAGE + 2);
+            assert_eq!(c.indexed, c.paths.len());
+            assert_eq!(c.changed.len(), 3);
+        }
+        // No worker is running: the first foreground answer itself must
+        // include the three uncached files and reject the stale text.
+        let literal = |term: &str| {
+            let result = query(&index, &dir, term, false);
+            assert!(result.get("indexing").is_none());
+            assert_eq!(result["partial"], false);
+            result["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["path"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            literal("new offline"),
+            ["note-2048.md", "新增.md", "sub/inside.md"]
+        );
+        for word in ["original-2048", "original-0001", "absent"] {
+            assert!(literal(word).is_empty());
+        }
+        for n in [0, 63, 64, 65, 256, 512, 1024, 2047] {
+            assert_eq!(
+                literal(&format!("original-{n:04}")),
+                [format!("note-{n:04}.md")]
+            );
+        }
+        // Large deltas must leave the ordinary background scan in charge.
+        for n in 2..=MAX_CHANGES + 2 {
+            dir.write(format!("note-{n:04}.md"), "changed").unwrap();
+        }
+        prepare();
+        index.restore(&dir, &cache);
+        assert!(!index.ready.load(Ordering::Acquire));
+        assert!(
+            query(&index, &dir, "absent", false)
+                .get("indexing")
+                .is_some()
+        );
     }
 }

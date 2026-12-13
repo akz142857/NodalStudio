@@ -80,7 +80,7 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
     editor.current = view;
     ready(view);
     view.scrollDOM.scrollTop = start.position?.scroll ?? 0;
-    if (!host.current?.closest("[hidden]")) view.focus();
+    if (!host.current?.closest("[hidden]") && !document.activeElement?.closest(".docs-search")) view.focus();
     return () => {
       if (start.position) {
         start.position.scroll = view.scrollDOM.scrollTop;

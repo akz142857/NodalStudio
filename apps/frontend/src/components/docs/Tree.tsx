@@ -42,6 +42,7 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden }:
   const [offset, shift] = useState(0);
   const pane = useRef<HTMLDivElement>(null);
   const { data, error, isFetching, isPlaceholderData, refetch } = useQuery({
+    enabled: !hidden,
     queryKey: ["docs-tree", root.id, revision, expanded, offset, active],
     queryFn: async () => ({ ...(await docs.list(root, offset, expanded, active)), offset }),
     placeholderData: keepPreviousData,

@@ -38,6 +38,31 @@ afterEach(() => {
   localStorage.clear();
 });
 describe("Docs lifecycle", () => {
+  it("makes the folder available without activating each restored tab", async () => {
+    await session.open("second.md");
+    await session.open("PRD.md");
+    const next = new Session();
+    const states: (string | undefined)[] = [];
+    next.subscribe(() => {
+      if (next.root) states.push(next.active?.path);
+    });
+    await next.init();
+    expect(states).toEqual([undefined, "PRD.md"]);
+    expect(next.tabs.map((t) => t.path)).toEqual(["PRD.md", "second.md"]);
+  });
+
+  it("keeps the search selection made while an earlier tab is restoring", async () => {
+    const pending = deferred();
+    vi.mocked(docs.read).mockReturnValueOnce(pending.promise);
+    const next = new Session();
+    const restoring = next.init();
+    await vi.waitFor(() => expect(docs.read).toHaveBeenCalledTimes(2));
+    await next.open("chosen.md", 7);
+    pending.resolve(disk);
+    await restoring;
+    expect(next.active).toMatchObject({ path: "chosen.md", line: 7 });
+  });
+
   it("keeps newer input dirty across a slow save, then writes against the new version", async () => {
     const tab = session.active!;
     const first = deferred();

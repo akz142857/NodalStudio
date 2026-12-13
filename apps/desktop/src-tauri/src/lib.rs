@@ -2547,6 +2547,9 @@ pub fn run() {
             let store =
                 tauri::async_runtime::block_on(LocalSnapshotStore::open_path(database_path))?;
             let initial_settings = tauri::async_runtime::block_on(effective_settings(&store, None));
+            if initial_settings.as_ref().is_ok_and(|settings| settings.app.general.last_view_mode == "docs") {
+                docs::prepare_restart(app.handle());
+            }
             let initial_offline = initial_settings
                 .as_ref()
                 .is_ok_and(|settings| settings.app.privacy.offline_mode);

@@ -342,17 +342,22 @@ pub(super) fn list_cancellable(
         };
         if kind.is_dir() || kind.is_file() {
             bytes += child.len();
-            entries.push(Entry {
-                path: child,
-                folder: kind.is_dir(),
-            });
+            entries.push((!kind.is_dir(), child.to_lowercase(), child));
         }
         if entries.len() > MAX_ENTRIES || bytes > MAX_PATH_BYTES {
             return Err("large".into());
         }
     }
-    entries.sort_by_cached_key(|e| (!e.folder, e.path.to_lowercase(), e.path.clone()));
-    Ok(entries)
+    // Preserve folder-first, case-folded order and its original-name tie
+    // breaker without cloning every path a second time for the sort key.
+    entries.sort_unstable();
+    Ok(entries
+        .into_iter()
+        .map(|(file, _, path)| Entry {
+            path,
+            folder: !file,
+        })
+        .collect())
 }
 
 #[cfg(test)]

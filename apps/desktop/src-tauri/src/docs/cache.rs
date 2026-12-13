@@ -55,26 +55,32 @@ fn stamp(m: &Metadata) -> Option<Id> {
         .into_std()
         .duration_since(UNIX_EPOCH)
         .ok()?;
-    let mut fields = [0u8; 56];
-    for (i, value) in [
+    #[cfg(unix)]
+    let change = {
+        use cap_std::fs::MetadataExt as UnixMetadataExt;
+        [
+            UnixMetadataExt::ctime(m).cast_unsigned(),
+            UnixMetadataExt::ctime_nsec(m).cast_unsigned(),
+        ]
+    };
+    #[cfg(not(unix))]
+    let change = [0, 0];
+    Some(fingerprint([
         m.dev(),
         m.ino(),
         m.len(),
         time.as_secs(),
         u64::from(time.subsec_nanos()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        fields[i * 8..i * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        change[0],
+        change[1],
+    ]))
+}
+fn fingerprint(values: [u64; 7]) -> Id {
+    let mut fields = [0; 56];
+    for (field, value) in fields.chunks_exact_mut(8).zip(values) {
+        field.copy_from_slice(&value.to_le_bytes());
     }
-    #[cfg(unix)]
-    {
-        use cap_std::fs::MetadataExt as UnixMetadataExt;
-        fields[40..48].copy_from_slice(&UnixMetadataExt::ctime(m).to_le_bytes());
-        fields[48..56].copy_from_slice(&UnixMetadataExt::ctime_nsec(m).to_le_bytes());
-    }
-    Some(hash(&fields))
+    hash(&fields)
 }
 
 #[derive(Clone)]
@@ -189,37 +195,72 @@ pub(super) struct Item {
 }
 impl Cache {
     pub(super) fn open(root: Option<PathBuf>) -> Self {
-        let shards = std::array::from_fn(|i| {
-            let read = || {
-                let path = root.as_ref()?.join(format!("{i}.bin"));
-                if !path.symlink_metadata().ok()?.is_file() {
-                    return None;
+        let mut shards = std::array::from_fn(|_| Shard::default());
+        if let Some(folder) = &root {
+            std::thread::scope(|scope| {
+                for (group, batch) in shards.chunks_mut(16).enumerate() {
+                    scope.spawn(move || {
+                        for (i, shard) in batch.iter_mut().enumerate() {
+                            let path = folder.join(format!("{}.bin", group * 16 + i));
+                            *shard = Self::load_shard(&path).unwrap_or_default();
+                        }
+                    });
                 }
-                let file = std::fs::File::open(path).ok()?;
-                let meta = file.metadata().ok()?;
-                if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-                    return None;
-                }
-                let mut bytes = Vec::new();
-                file.take(MAX_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                Shard::load(&bytes)
-            };
-            read().unwrap_or_default()
-        });
+            });
+        }
         Self { root, shards }
+    }
+    fn load_shard(path: &std::path::Path) -> Option<Shard> {
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()? + 1);
+        file.take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Shard::load(&bytes)
+    }
+
+    pub(super) fn verified(&self, dir: &Dir, path: &str) -> Option<&Signature> {
+        self.verified_key(dir, path, hash(path.as_bytes()))
+    }
+    fn verified_key(&self, dir: &Dir, path: &str, key: Id) -> Option<&Signature> {
+        let sig = self.shards[usize::from(key[0]) % SHARDS].rows.get(&key)?;
+        // The inventory already validated these basenames. Never skip the
+        // no-follow walk of parent components for a nested path.
+        #[cfg(target_os = "macos")]
+        if !path.contains('/') {
+            use rustix::fs::{AtFlags, FileType, statat};
+            let m = statat(dir, path, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            if FileType::from_raw_mode(m.st_mode) != FileType::RegularFile || m.st_nlink != 1 {
+                return None;
+            }
+            let current = fingerprint([
+                u64::try_from(m.st_dev).ok()?,
+                m.st_ino,
+                u64::try_from(m.st_size).ok()?,
+                u64::try_from(m.st_mtime).ok()?,
+                u64::try_from(m.st_mtime_nsec).ok()?,
+                m.st_ctime.cast_unsigned(),
+                m.st_ctime_nsec.cast_unsigned(),
+            ]);
+            return (current == sig.modified).then_some(sig);
+        }
+        let meta = if path.contains('/') {
+            files::search_metadata(dir, path).ok()?
+        } else {
+            dir.symlink_metadata(path).ok()?
+        };
+        (stamp(&meta)? == sig.modified).then_some(sig)
     }
     pub(super) fn lookup(&self, dir: &Dir, path: &str, force: bool) -> Result<Item, String> {
         let key = hash(path.as_bytes());
-        let shard = &self.shards[usize::from(key[0]) % SHARDS];
-        if !force
-            && let Some(old) = shard.rows.get(&key)
-            && let Some(current) = files::search_metadata(dir, path)
-                .ok()
-                .and_then(|m| stamp(&m))
-            && current == old.modified
-        {
+        if !force && let Some(old) = self.verified_key(dir, path, key) {
             return Ok(Item {
                 key,
                 signature: Some(old.clone()),
