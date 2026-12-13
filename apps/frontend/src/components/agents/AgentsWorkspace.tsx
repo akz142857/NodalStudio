@@ -1,6 +1,10 @@
 import { defaultAgentTool, isNativeTool, requiresReadOnlyHandoff, supportsPipelineLead } from "../../platform/agent-engine-registry";
 export type { AgentPromptRequest } from "./agent-handoff";
 import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRequest, type DraftOrigin, type Receipt } from "./agent-handoff";
+import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
+import { DOCS_CONTEXT_LIMIT } from "../docs/sources";
+import { useDocSuggestions } from "./use-doc-suggestions";
+import { checkDocs, snapshotDoc, type DocSource, DocsContext } from "../docs/handoff";
 import { HandoffReview } from "./HandoffReview";
 import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,7 +14,7 @@ import { Button } from "../../design-system/Button";
 import { useResolvedTheme } from "../../design-system/theme";
 import { PipelineDocumentHost } from "./pipeline-document-host";
 import { finishDrawerClose } from "./drawer-motion";
-import { reviewFinding } from "./pipeline-progress";
+import { currentPipelineRuns, matchesPipelineSubmission, reviewFinding } from "./pipeline-progress";
 import { taskAutonomy } from "./task-autonomy";
 import { useI18n } from "../../i18n";
 import type { Translate } from "../../i18n/messages";
@@ -63,7 +67,7 @@ import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
 import { isDesktopRecordStoreAvailable } from "../../platform/workspace-records";
 import { codeReviewCreateManagedWorktree } from "../../platform/github";
-import { getAgentPipeline, updateAgentPipeline, type PipelineCiFailure, type PipelineHandoff } from "../../platform/agent-pipeline";
+import { getAgentPipeline, getAgentPipelineHandoff, updateAgentPipeline, type PipelineCiFailure, type PipelineHandoff } from "../../platform/agent-pipeline";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { SearchChoice } from "../SearchSelect";
 import { isKeyboardComposing } from "../keyboard-composition";
@@ -191,6 +195,8 @@ import {
   filterPreviewPortsForWorktree,
   useLocalPreviewPorts,
 } from "../terminal/terminal-preview-ports";
+import { acceptanceRows, inCheckout, type FailedCheck, type Requirements } from "./task-acceptance";
+import { ModalSurface } from "../../design-system/ModalSurface";
 import { TaskReviewHandoff, type ReviewEngine } from "./TaskReviewHandoff";
 import { TaskHandoffDialog } from "./TaskHandoffDialog";
 import { ProjectMemoryDialog } from "./ProjectMemoryDialog";
@@ -512,6 +518,7 @@ export function AgentsWorkspace({
   workflowDrawerId,
   workflowDrawerOpen = false,
   managedWorktrees,
+  failedCheck, onDismissCheck,
   worktreeInspectRequest,
   onConsumeWorktreeInspect,
   onOpenWorktreeChanges,
@@ -560,6 +567,8 @@ export function AgentsWorkspace({
   workflowDrawerId?: string;
   workflowDrawerOpen?: boolean;
   managedWorktrees?: readonly ManagedWorktreeItem[];
+  failedCheck?: FailedCheck;
+  onDismissCheck?: () => void;
   worktreeInspectRequest?: WorktreeInspectRequest | null;
   onConsumeWorktreeInspect?: (nonce: number) => void;
   onOpenWorktreeChanges?: (path: string, view: "local" | "branch" | "auto") => void;
@@ -643,7 +652,7 @@ export function AgentsWorkspace({
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
   const [handoffBySession, setHandoffBySession] = useState<Record<string, DraftOrigin[]>>({});
-  const [sendReview, setSendReview] = useState<{ key: string; mode: "queue" | "interrupt" | "send" }>();
+  const [sendReview, setSendReview] = useState<{ target?: string; key: string; mode: "queue" | "interrupt" | "send" }>();
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
   const [mentionsBySession, setMentionsBySession] = useState<Record<string, { text: string; mentions: readonly ComposerMention[] }>>({});
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>(
@@ -812,6 +821,9 @@ export function AgentsWorkspace({
   const [enableBrowserMcp, setEnableBrowserMcp] = useState(false);
   const [browserMcpModeOverride, setBrowserMcpModeOverride] = useState<BrowserBridgeMcpMode | null>(null);
   const browserMcpMode: BrowserBridgeMcpMode = browserMcpModeOverride ?? browserBridgeSettings?.defaultMcpMode ?? "observe_only";
+  const docsBridge = useContext(DocsContext);
+  const docOffer = docsBridge?.offer;
+  const [pendingDocs, setPendingDocs] = useState<string>();
   const [attachmentsBySession, setAttachmentsBySession] = useState<Record<string, AgentDraftAttachment[]>>({});
   const [expandedAttachmentId, setExpandedAttachmentId] = useState<string | null>(null);
   const detectedPreviewPorts = useLocalPreviewPorts();
@@ -2269,20 +2281,21 @@ export function AgentsWorkspace({
   const suggestionKey = suggestionToken && `${activeSessionKey}\0${activeDraft}\0${suggestionToken.start}\0${suggestionToken.query}`;
   const suggestionsOpen = Boolean(suggestionKey && suggestionKey !== dismissedToken);
   const referencePickerOpen = suggestionsOpen && suggestionToken?.kind === "mention";
+  const referenceQuery = suggestionToken?.query.toLowerCase() ?? "";
+  const docSuggestions = useDocSuggestions(referencePickerOpen, repoKey, referenceQuery);
   const referenceWorktree = displayedWorktreePath;
   const referenceFileQuery = useQuery({
     queryKey: ["agent-reference-paths", referenceWorktree, sessionWorktreeHead],
     queryFn: codeReview?.agentReferencePaths && referenceWorktree
       ? () => codeReview.agentReferencePaths!(referenceWorktree)
       : inspectingActiveWorktree && codeReview?.paths && activeProject ? () => codeReview.paths!(activeProject.id) : skipToken,
-    enabled: Boolean(referencePickerOpen && referenceWorktree),
+    enabled: Boolean(referencePickerOpen && !docSuggestions.explicit && referenceWorktree),
     staleTime: 10_000,
     retry: false,
   });
   const suggestionKind = suggestionToken?.kind;
-  const referenceQuery = suggestionToken?.query.toLowerCase() ?? "";
-  const suggestionGroups = useMemo<ComposerSuggestionGroup[]>(() => {
-    if (!suggestionsOpen) return [];
+  const builtInGroups = useMemo<ComposerSuggestionGroup[]>(() => {
+    if (!suggestionsOpen || docSuggestions.explicit) return [];
     if (suggestionKind === "command") return [{
       kind: "command", label: t("agentsWorkspace.references.commands"),
       items: [{ id: "compare", command: "compare", label: "/compare", detail: t("agentsWorkspace.compare.launchButton") }],
@@ -2326,16 +2339,18 @@ export function AgentsWorkspace({
         label: role.label, roleId: role.id }, NATIVE_TOOL_SHORT_LABELS[role.nativeTool ?? defaultNativeTool]));
     return [...files, ...objects, agents].filter(({ items }) => items.length > 0).sort((a, b) => b.rank - a.rank);
   }, [allTables, availableTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, referenceFileQuery.data?.paths,
-    referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, t]);
+    referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, docSuggestions.explicit, t]);
+  const suggestionGroups = docSuggestions.explicit ? docSuggestions.groups : [...builtInGroups, ...docSuggestions.groups];
   const composerSuggestions = suggestionGroups.flatMap((group) => group.items);
   const activeSuggestion = (highlightedSuggestion?.token === suggestionKey
     ? composerSuggestions.find(item => item.id === highlightedSuggestion?.id) : undefined) ?? composerSuggestions[0];
   const suggestionStatus = referencePickerOpen ? [
-    referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
+    docSuggestions.explicit ? docSuggestions.status
+      : referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
       : referenceFileQuery.isError ? t("agentsWorkspace.references.fileSearchUnavailable")
       : referenceFileQuery.data?.limited ? t("agentsWorkspace.references.fileSearchLimited") : undefined,
     !referenceQuery && !snapshotSourceId && databaseChoices ? t("agentsWorkspace.references.chooseDatabase") : undefined,
-    !referenceFileQuery.isFetching && !composerSuggestions.length ? t("agentsWorkspace.references.empty") : undefined,
+    !(docSuggestions.explicit ? docSuggestions.status : referenceFileQuery.isFetching) && !composerSuggestions.length ? t("agentsWorkspace.references.empty") : undefined,
   ].filter((status): status is string => Boolean(status)) : [];
 
   function updateComposerSelection(input: HTMLTextAreaElement) {
@@ -2367,10 +2382,54 @@ export function AgentsWorkspace({
     composerRef.current?.focus();
   }
 
+  const docTargetFor = (key: string) => JSON.stringify([repoKey, key, activeSessionWorktreePath, activeTool, activeRuntime.model]);
+  const docTarget = docTargetFor(activeSessionKey);
+  const latestDocTarget = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    latestDocTarget.current = visible ? docTarget : undefined;
+    return () => { latestDocTarget.current = undefined; };
+  }, [visible, docTarget]);
+  function attachDoc(source: DocSource) {
+    const current = attachmentsBySession[activeSessionKey] ?? [];
+    if (latestDocTarget.current !== docTarget || docsBridge?.session?.root?.id !== source.rootId || source.repo !== repoKey) {
+      showToast(t("handoff.projectChanged"),"error");
+      return false;
+    }
+    const others = current.filter(item => item.kind !== "docs" || item.meta.folder !== source.folder ||
+      item.meta.path !== source.path || item.meta.text !== source.text);
+    const merged = mergeAttachments(others, [{
+      kind: "docs", id: source.id, title: source.path + " · " + (source.range
+        ? "L" + source.line + "–" + source.endLine : t(source.selection ? "docs.selection" : "docs.full")),
+      excerpt: source.text, redactedCount: 0, truncated: false,
+      meta: { ...source, sessionKey: activeSessionKey, worktree: activeSessionWorktreePath, engine: activeTool },
+    }]);
+    if (!merged) {
+      showToast(t("handoff.attachmentsFull"), "error");
+      return false;
+    }
+    setAttachmentsBySession(old => ({ ...old, [activeSessionKey]: merged }));
+    setComposerFocusTick(value => value + 1);
+    return true;
+  }
+  const pickingDoc = useRef(false);
   function selectComposerSuggestion(suggestion: ComposerSuggestion) {
     if (!suggestionToken) return;
     const reference = suggestion.reference;
     setDismissedToken(suggestionKey);
+    if (suggestion.command === "docs") {
+      if (!suggestion.docPath) { docsBridge?.openDocs(); return; }
+      const session = docsBridge?.session;
+      if (pickingDoc.current || !session || session.root?.id !== suggestion.rootId) return;
+      pickingDoc.current = true;
+      void snapshotDoc(session, repoKey, suggestion.docPath, suggestion.section).then(source => {
+        if (composerRef.current?.value !== activeDraft || !attachDoc(source)) return;
+        applyComposerEdit(removeComposerToken(activeDraft, activeMentions, suggestionToken));
+        composerRef.current?.focus();
+      }).catch((error: unknown) => {
+        showToast(t(error instanceof Error && error.message === "limit" ? "docs.limit" : "docs.changed"), "error");
+      }).finally(() => { pickingDoc.current = false; });
+      return;
+    }
     if (reference) {
       applyComposerEdit(insertComposerMention(activeDraft, activeMentions, suggestionToken, reference));
       composerRef.current?.focus();
@@ -2479,6 +2538,26 @@ export function AgentsWorkspace({
     };
     if (promptRequest.originRepoKey && promptRequest.originRepoKey !== repoKey) {
       reject(t("handoff.projectChanged"));
+      return;
+    }
+    if (promptRequest.source === "docs") {
+      if (!docOffer || docOffer.kind !== "chat" || docOffer.source.id !== promptRequest.docsId ||
+          docOffer.source.repo !== repoKey || promptRequest.deliveryMode !== "attach" || promptRequest.autoStart || promptRequest.background) {
+        reject(t("handoff.projectChanged"));
+        return;
+      }
+      if (!installedTools.length) {
+        docsBridge?.clear(docOffer.source.id);
+        reject(t("agentsWorkspace.noInstalledCli"));
+        docsBridge?.openDocs();
+        return;
+      }
+      setPendingDocs(docOffer.source.id);
+      onPromptReceipt?.({ id: promptRequest.id, state: "draft", detail: t("docs.attachHint") });
+      setActiveCompareRunId(null);
+      showConversationCanvas(repoKey);
+      setViewMode("chat");
+      onConsumePromptRequest?.(promptRequest.id);
       return;
     }
     const context = promptRequest.tableContext;
@@ -2737,7 +2816,7 @@ export function AgentsWorkspace({
     messageQueueStore,
     onConsumePromptRequest,
     onPromptReceipt,
-    attachmentsBySession,
+    attachmentsBySession, docOffer, docsBridge, setActiveCompareRunId,
     workspaceSnapshot,
     promptRequest,
     remoteAiBlocked,
@@ -3109,7 +3188,7 @@ export function AgentsWorkspace({
     return createConversation(leadRole, task.deviceWorktreePath, task, reveal);
   }
 
-  async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string) {
+  async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) {
     if (task.interactionMode === "review" || !leadSession || !activeProject || task.repoKey !== repoKey) {
       throw new Error(t("agentsWorkspace.sessions.leadUnavailable"));
     }
@@ -3117,7 +3196,8 @@ export function AgentsWorkspace({
     if (!supportsPipelineLead(leadTool)) {
       throw new Error(t("agentsWorkspace.orchestrator.requiresReadOnlyEngine"));
     }
-    const previousSubmission = (await getAgentPipeline(sessionProjectRoot, repoKey, 0)).plans.find(plan => plan.taskId === task.id);
+    const queue = await getAgentPipeline(sessionProjectRoot, repoKey, 0);
+    const previousSubmission = queue.plans.find(plan => plan.taskId === task.id);
     if (handoff && (previousSubmission?.planId !== handoff.planId || previousSubmission.planVersion !== handoff.planVersion)) {
       throw new Error(t("agentPipeline.publishStale"));
     }
@@ -3133,6 +3213,22 @@ export function AgentsWorkspace({
       if (current.dirtyFiles.length) throw new Error(t("agentPipeline.primaryDirty"));
       baseRef = task.targetCommit ?? current.headCommit;
     }
+    if (revision) {
+      const latest = (await listAgentTasks(repoKey)).find(item => item.id === task.id);
+      const attempts = currentPipelineRuns(queue.runs.filter(run =>
+        run.planId === previousPlan && run.planVersion === previousSubmission?.planVersion));
+      if (!latest || !task.deviceWorktreePath || latest.repoKey !== repoKey || repoKeyRef.current !== repoKey || latest.revision !== task.revision
+        || latest.stage === "done" || latest.deviceWorktreePath !== task.deviceWorktreePath
+        || latest.goal !== task.goal || latest.acceptanceCriteria !== task.acceptanceCriteria
+        || !previousSubmission || previousPlan !== previousSubmission.planId || !handoff
+        || !inCheckout(latest, repoKey, previousSubmission.worktreePath)
+        || !matchesPipelineSubmission(previousSubmission, attempts, handoff)
+        || attempts.some(run => !["completed", "failed", "blocked", "cancelled"].includes(run.state))) {
+        throw new Error(t("agentPipeline.publishStale"));
+      }
+      boundTask = { ...latest, ...revision, revision: latest.revision + 1, stage: "plan" };
+      await saveAgentTask(boundTask);
+    }
     if (!boundTask.deviceWorktreePath || primary) {
       const name = `task-${task.id.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(-48)}`;
       const worktree = await codeReviewCreateManagedWorktree(activeProject.id, {
@@ -3141,7 +3237,12 @@ export function AgentsWorkspace({
         baseRef,
         detached: false,
       }, true);
-      boundTask = { ...task, deviceWorktreePath: worktree.path, baseCommit: worktree.head ?? task.baseCommit, revision: task.revision + 1 };
+      // The first checkout belongs to the approved draft. Rebinding an existing
+      // checkout still invalidates its prior evidence.
+      boundTask = {
+        ...task, deviceWorktreePath: worktree.path, baseCommit: worktree.head ?? task.baseCommit,
+        revision: task.deviceWorktreePath ? task.revision + 1 : task.revision,
+      };
       await saveAgentTask(boundTask);
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
     }
@@ -3220,7 +3321,7 @@ export function AgentsWorkspace({
     setLocatedConversation({ repoKey, session });
   }
 
-  async function startPipelineTask(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string) {
+  async function startPipelineTask(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) {
     const scope = `${repoKey}:${task.id}`;
     setPipelineStartErrors(current => {
       const next = { ...current };
@@ -3232,10 +3333,10 @@ export function AgentsWorkspace({
       if (previousPlan && navigator.locks) {
         await navigator.locks.request("nodal-pipeline:" + scope, { ifAvailable: true }, async lock => {
           if (!lock) throw new Error(t("agentPipeline.publishStale"));
-          await handleStartTaskPipeline(task, previousPlan, handoff, ci, note);
+          await handleStartTaskPipeline(task, previousPlan, handoff, ci, note, revision);
         });
       } else {
-        await handleStartTaskPipeline(task, previousPlan, handoff, ci, note);
+        await handleStartTaskPipeline(task, previousPlan, handoff, ci, note, revision);
       }
     } catch (error) {
       setPipelineStartErrors(current => ({ ...current, [scope]: parseAgentError(error).message }));
@@ -3249,6 +3350,14 @@ export function AgentsWorkspace({
     && supportsPipelineLead(pipelineLeadTool) && !legacyEngines.data?.includes(pipelineLeadTool));
   const pipelineStartBlockedReason = remoteAiBlocked ? remoteAiBlockMessage
     : !pipelineLeadAvailable ? t("agentPipeline.startUnavailable") : undefined;
+
+  useEffect(() => {
+    if (!visible || !docOffer || waitingForProjectScope) return;
+    if (docOffer.source.repo !== repoKey || (docOffer.kind === "task" && !pipelineAvailable && !pipelineRuntime.isLoading)) {
+      docsBridge?.clear(docOffer.source.id);
+      showToast(t("handoff.projectChanged"), "error");
+    }
+  }, [visible, docOffer, docsBridge, waitingForProjectScope, repoKey, pipelineAvailable, pipelineRuntime.isLoading, showToast, t]);
 
   function renderPipelineDecisions(taskId: string) {
     const decisions = pipelineDecisions.get(taskId);
@@ -3310,7 +3419,7 @@ export function AgentsWorkspace({
           if (start && !pipelineStartBlockedReason) void startPipelineTask(created);
         } : undefined,
         onStart: task.interactionMode !== "review" && task.stage !== "done" && !task.isWorktreeSnapshot && !pipelineStartBlockedReason
-          ? (previousPlan, handoff, ci, note) => startPipelineTask(task, previousPlan, handoff, ci, note) : undefined,
+          ? (previousPlan, handoff, ci, note, revision) => startPipelineTask(task, previousPlan, handoff, ci, note, revision) : undefined,
       } : undefined} />;
   }
 
@@ -3495,6 +3604,7 @@ export function AgentsWorkspace({
     compareBaseCommit?: string;
     compareRunId?: string;
     queued?: QueuedTurnContext;
+    docsReviewed?: boolean;
     composerDraft?: QueuedMessageDraft;
   }): Promise<QueuedTurnResult | undefined> {
     const queued = params.queued;
@@ -3585,6 +3695,12 @@ Task: `
     const submittedAttachments = queued?.attachments ?? (params.consumeComposerDraft && !params.compareBaseCommit
       ? params.composerDraft?.attachments ?? attachmentsBySession[submittedDraftKey] ?? []
       : []);
+    const docAttachments = submittedAttachments.filter(item=>item.kind==="docs");
+    if (docAttachments.length && (queued || !params.docsReviewed || docAttachments.some(item =>
+      item.meta.sessionKey !== submittedDraftKey || item.meta.worktree !== effectiveWorktreePath ||
+      item.meta.engine !== turnRuntime.tool || item.excerpt !== item.meta.text))) {
+      showToast(t("docs.changed"),"error"); return;
+    }
     const attachmentsSuffix = formatAttachmentsForPrompt(submittedAttachments);
     const rawTurnGitHubMeta = queued ? params.taskMeta : params.taskMeta ?? githubTaskMetaBySession[scopedSessionKey]
       ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
@@ -3647,7 +3763,7 @@ Task: `
       targetCommit: queued ? queued.checkout.headCommit : sameCheckout ? targetCommit : activeScopedKey === activeSessionKey ? sessionWorktreeHead : null,
       worktreePath: conversation?.worktreePath ?? effectiveWorktreePath,
       attachedEvidenceSummaries: submittedAttachments.length + submittedReferences.length > 0
-        ? [...submittedAttachments.map(item => ({ kind: item.kind, title: item.title })),
+        ? [...submittedAttachments.map(item => ({ kind: item.kind, title: item.kind === "docs" ? "Docs" : item.title })),
           ...submittedReferences.map(item => ({ kind: `reference_${item.kind}`, title: item.label }))]
         : undefined,
       prompt: cleanPrompt,
@@ -3936,6 +4052,15 @@ Task: `
       const preChangeFingerprint = preChanges ? fingerprintChanges(preChanges.files) : null;
       preflightFailure = stopRequested.current.has(requestId) ? "stopped" : queued?.canStart();
       if (preflightFailure) throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
+      if (docAttachments.length) {
+        await checkDocs(docsBridge?.session,repoKey,docAttachments.map(item=>item.meta));
+        const persisted = newDraftKey && runBindings.current.get(runId)?.input.localSessionId;
+        const target = latestDocTarget.current;
+        if (repoKeyRef.current !== repoKey || stopRequested.current.has(requestId) ||
+          (target !== docTarget && (!persisted || target !== docTargetFor(repoKey + ":session:" + persisted)))) {
+          throw new Error(t("docs.changed"));
+        }
+      }
       waitingForCliResult = true;
       for (const origin of submittedOrigins ?? []) onPromptReceipt?.({ id: origin.id, state: "started", detail: params.session.label });
       const result = await runAgentCliTurn({
@@ -5175,13 +5300,41 @@ Task: `
   const altEnterShortcut = formatCommandShortcut("Alt+Enter", appleComposer);
 
   const origins = handoffBySession[activeSessionKey] ?? [];
+  const currentDocs = attachmentsBySession[activeSessionKey]?.filter(item=>item.kind==="docs") ?? [];
+  const checkingDocs = useRef(false);
+  const [validatingDocs, setValidatingDocs] = useState(false);
+  const reviewKey = currentDocs.length && sendReview ? JSON.stringify([
+    docTarget, attachmentsBySession[activeSessionKey]?.map(item => [item.id, item.excerpt]),
+    activeDraft, activeReferences, forwardedQuoteBySession[activeSessionKey], compiledContextPayload,
+  ]) : undefined;
+  const latestReview = useRef<string | undefined>(undefined);
+  useLayoutEffect(()=>{
+    latestReview.current = visible && sendReview && !composerQueues ? reviewKey : undefined;
+    return ()=>{latestReview.current=undefined;};
+  },[sendReview,visible,reviewKey,composerQueues]);
+  async function confirmDocs(){
+    if (checkingDocs.current || composerQueues) return;
+    checkingDocs.current=true;
+    setValidatingDocs(true);
+    try {
+      if (sendReview?.target!==docTarget || currentDocs.reduce((size,item)=>size+item.excerpt.length, 0) > DOCS_CONTEXT_LIMIT) {
+        showToast(t(sendReview?.target!==docTarget?"docs.changed":"docs.limit"),"error");
+        return;
+      }
+      await checkDocs(docsBridge?.session,repoKey,currentDocs.map(item=>item.meta));
+      if (!reviewKey || latestReview.current !== reviewKey) return;
+      submitComposer(undefined,true);
+    } catch { showToast(t("docs.changed"),"error"); }
+    finally {checkingDocs.current=false;setValidatingDocs(false);}
+  }
   const pinned = databaseBinding?.handoffSnapshot;
   const staleSnapshot = Boolean(pinned && (pinned.id !== snapshot?.id || pinned.fingerprint !== snapshot?.fingerprint));
   function submitComposer(mode?: "interrupt" | "queue", reviewed = false) {
     if (!canSubmitComposer || suggestionsOpen || composerComposing) return;
+    if (composerQueues && currentDocs.length) { showToast(t("docs.waitIdle"),"error"); return; }
     setSubmitMenuAnchor(null);
     if (!reviewed && (origins.length || attachmentsBySession[activeSessionKey]?.length || (includeDatabaseContext && pinned))) {
-      setSendReview({ key: activeSessionKey, mode: composerQueues ? mode ?? (prefersInterruptOnEnter ? "interrupt" : "queue") : "send" });
+      setSendReview({ target:docTarget, key: activeSessionKey, mode: composerQueues ? mode ?? (prefersInterruptOnEnter ? "interrupt" : "queue") : "send" });
       return;
     }
     if (reviewed && (attachmentsBySession[activeSessionKey]?.length ?? 0) > 8) return;
@@ -5193,7 +5346,7 @@ Task: `
     composerRef.current?.focus();
     if (!composerQueues) {
       void executeStreamingTurn({
-        session: activeSession, consumeComposerDraft: true, composerDraft: draft,
+        session: activeSession, consumeComposerDraft: true, composerDraft: draft, docsReviewed: reviewed && currentDocs.length>0,
         userMessage: composerMessage(draft, t),
       });
       return;
@@ -5278,6 +5431,11 @@ Task: `
     t("agentsWorkspace.starter.review"),
     t("agentsWorkspace.starter.schema"),
   ];
+  const failureTask = failedCheck && failedCheck.repoKey === repoKey ? activeRepoTasks.find(task =>
+    task.id === failedCheck.taskId && task.revision === failedCheck.revision && inCheckout(task, repoKey, failedCheck.path)) : undefined;
+  const reviewTools = (task?: AgentTaskRecord) => installedTools.filter((engine): engine is ReviewEngine =>
+    supportsEnforcedReadOnly(engine) && (!task || !legacyEngines.data?.includes(engine)));
+
   function openWorktreeReview() {
     if (remoteAiBlocked) { showToast(remoteAiBlockMessage, "error"); return; }
     const path = selectedLocalSession ? selectedLocalSession.worktreePath : displayedWorktreePath;
@@ -5288,8 +5446,7 @@ Task: `
       return;
     }
     const currentEngine = selectedLocalSession?.engine ?? activeTool;
-    const engines = installedTools.filter((engine): engine is ReviewEngine =>
-      supportsEnforcedReadOnly(engine) && (!selectedTask || !legacyEngines.data?.includes(engine)))
+    const engines = reviewTools(selectedTask ?? undefined)
       .sort((a, b) => Number(b === currentEngine) - Number(a === currentEngine));
     if (!engines.length) { showToast(t("taskEvidence.reviewUnavailable"), "error"); return; }
     setReview({
@@ -5569,6 +5726,16 @@ Task: `
       {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
       <PipelineDocumentHost.Provider value={visible ? pipelineSlot : null}>
       <div className="agents-workspace-main">
+        {visible && docOffer?.kind === "task" && pipelineAvailable && docOffer.source.repo === repoKey && docsBridge &&
+          <NewPipelineTaskSheet key={docOffer.source.id} repoKey={repoKey} documentSource={docOffer.source}
+            canPlan={!pipelineStartBlockedReason} ceiling={projectLevel} autoRework={policy?.rollout === "auto"}
+            onDismiss={() => { docsBridge.clear(docOffer.source.id); docsBridge.openDocs(); }}
+            onCreate={(task, start) => {
+              docsBridge.clear(docOffer.source.id);
+              showConversationCanvas(null);
+              openPipelineTask(task);
+              if (start && !pipelineStartBlockedReason) void startPipelineTask(task);
+            }} />}
         {showPipeline && <header className="agents-workspace-toolbar" tabIndex={-1}>
           <div className="agents-workspace-toolbar-source"><strong>{projectName}</strong></div>
           {pipelineAvailable && <div className="agents-pipeline-controls">
@@ -6232,10 +6399,20 @@ Task: `
                             selection: dbSelection, included: false } }))}
                         onRefresh={() => snapshot && updateAgentDatabase((current) => ({ ...current,
                           handoffSnapshot: { id: snapshot.id, fingerprint: snapshot.fingerprint } }))}
-                        disabled={!canSubmitComposer || composerQueues !== (sendReview.mode !== "send")}
+                        disabled={validatingDocs || !canSubmitComposer || composerQueues !== (sendReview.mode !== "send")}
                         onDismiss={() => setSendReview(undefined)}
-                        onConfirm={() => submitComposer(sendReview.mode === "send" ? undefined : sendReview.mode, true)}
+                        onConfirm={() => currentDocs.length ? void confirmDocs() : submitComposer(sendReview.mode === "send" ? undefined : sendReview.mode, true)}
                       />}
+                      {docOffer?.kind === "chat" && pendingDocs === docOffer.source.id && docsBridge && docOffer.source.repo === repoKey &&
+                        <div className="agents-composer-attachment-card">
+                          <div className="agents-composer-attachment-bar">
+                            <span className="agents-composer-attachment-title" title={t("docs.attachHint")}>{docOffer.source.path}</span>
+                            <Button size="small" onClick={()=>docsBridge.clear(pendingDocs)}>{t("docs.cancel")}</Button>
+                            <Button size="small" variant="primary" onClick={()=>{
+                              if(attachDoc(docOffer.source)) docsBridge.clear(pendingDocs);
+                            }}>{t("docs.attachHere")}</Button>
+                          </div>
+                        </div>}
                       <div className="agents-chat-composer-card">
                       {suggestionsOpen && (
                         <ComposerSuggestions listId={suggestionListId} label={t(suggestionKind === "command"
@@ -6263,7 +6440,7 @@ Task: `
                                       ) : (
                                         <ActionIcon
                                           name={
-                                            item.kind === "code_review_batch"
+                                            item.kind === "docs" ? "documents" : item.kind === "code_review_batch"
                                               ? "comment"
                                               : item.kind === "browser_evidence"
                                                 ? "globe"
@@ -6316,6 +6493,7 @@ Task: `
                                         className="agents-composer-attachment-editor"
                                         rows={6}
                                         value={item.excerpt}
+                                        readOnly={item.kind === "docs"}
                                         onChange={(event) => {
                                           const nextExcerpt = event.currentTarget.value;
                                           setAttachmentsBySession((prev) => ({
@@ -6804,7 +6982,37 @@ Task: `
       <aside id={workflowDrawerId} className="agents-workflow-drawer" aria-label={t("agentsWorkspace.workflowDrawer")}
         hidden={!workflowDrawerOpen} />
 
-      {visible && review?.repoKey === repoKey && (
+      {visible && failedCheck && nativeToolsLoaded && !legacyEngines.isPending && (
+        !failureTask || remoteAiBlocked || !reviewTools(failureTask).length
+          ? <ModalSurface label={t("taskEvidence.crossReview")} onDismiss={() => onDismissCheck?.()}>
+            <div className="ds-surface agents-task-dialog">
+              <p role="alert">{t(failureTask ? "taskEvidence.reviewUnavailable" : "taskEvidence.expired")}</p>
+              <Button onClick={onDismissCheck}>{t("codeReview.cancel")}</Button>
+            </div>
+          </ModalSurface>
+          : <TaskReviewHandoff key={failedCheck.runId + ":" + failedCheck.index} path={failedCheck.path}
+              worktreeName={failedCheck.path} task={failureTask} failedCheck={failedCheck}
+              engines={reviewTools(failureTask)} sourceSummary="" onDismiss={() => onDismissCheck?.()}
+              onReview={async (engine, prompt) => {
+                const [latest, proof, board] = await Promise.all([listAgentTasks(repoKey),
+                  getAgentPipelineHandoff(sessionProjectRoot, repoKey, failureTask.id),
+                  getAgentPipeline(sessionProjectRoot, repoKey, 0)]);
+                const fresh = latest.find(item => item.id === failureTask.id && item.revision === failedCheck.revision
+                  && item.goal === failureTask.goal && item.acceptanceCriteria === failureTask.acceptanceCriteria
+                  && item.stage !== "done" && inCheckout(item, repoKey, failedCheck.path));
+                const plan = board.plans.find(item => item.taskId === failureTask.id && item.repoKey === repoKey);
+                const attempts = currentPipelineRuns(board.runs.filter(run =>
+                  run.planId === plan?.planId && run.planVersion === plan.planVersion));
+                const row = fresh && proof && matchesPipelineSubmission(plan, attempts, proof)
+                  ? acceptanceRows(fresh, proof, attempts)[failedCheck.index - 1] : undefined;
+                if (!fresh || repoKeyRef.current !== repoKey || row?.state !== "fail" || row.run?.id !== failedCheck.runId
+                  || proof?.checkout.headCommit !== failedCheck.headCommit || proof.checkout.fingerprint !== failedCheck.fingerprint)
+                  throw new Error(t("taskEvidence.expired"));
+                await runWorktreeReview({ repoKey, path: failedCheck.path, task: fresh,
+                  worktreeName: failedCheck.path, engines: [engine], sourceSummary: "" }, engine, prompt);
+              }} />
+      )}
+      {visible && !failedCheck && review?.repoKey === repoKey && (
         <TaskReviewHandoff path={review.path} worktreeName={review.worktreeName} task={review.task}
           engines={review.engines} sourceSummary={review.sourceSummary}
           onReview={(engine, prompt) => runWorktreeReview(review, engine, prompt)}

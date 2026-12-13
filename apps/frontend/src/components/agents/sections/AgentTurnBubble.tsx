@@ -1,3 +1,4 @@
+import { SaveReply } from "../../docs/SaveReply";
 import { memo, useState, type ReactNode } from "react";
 import { useI18n } from "../../../i18n";
 import { ActionIcon } from "../../ActionIcon";
@@ -280,6 +281,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
                     <ActionIcon name="copy" />
                     <span>{t("agentsWorkspace.sessions.copyReply")}</span>
                   </button>
+                  <SaveReply text={replyText} />
                   <button
                     type="button"
                     className="agents-chat-reply-action"

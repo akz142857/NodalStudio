@@ -643,6 +643,19 @@ function SettingsContent({
               <RangeRow searchKey="settings.tableNodeFontSize" label={t("settings.tableNodeFontSize")} value={app.appearance.nodeFontSize} min={9} max={18} unit=" px" onChange={(nodeFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, nodeFontSize } })} />
               <RangeRow searchKey="settings.monospaceFontSize" label={t("settings.monospaceFontSize")} value={app.appearance.monospaceFontSize} min={9} max={18} unit=" px" onChange={(monospaceFontSize) => void saveApp({ ...app, appearance: { ...app.appearance, monospaceFontSize } })} />
               </SettingsGroup>
+              <SettingsGroup title={t("settings.fileViewing")}>
+                <SelectRow searchKey="settings.documentLayout" label={t("settings.documentLayout")}
+                  description={t("settings.documentLayoutHint")} value={app.appearance.centerDocuments ? "center" : "fit"}
+                  options={[["fit", t("settings.fitPane")], ["center", t("settings.centered")]]}
+                  onChange={(mode) => void saveApp((current) => ({ ...current, appearance: { ...current.appearance, centerDocuments: mode === "center" } }))} />
+                <SelectRow searchKey="settings.videoLayout" label={t("settings.videoLayout")}
+                  description={t("settings.videoLayoutHint")} value={app.appearance.centerVideos ? "center" : "fit"}
+                  options={[["fit", t("settings.fitPane")], ["center", t("settings.centered")]]}
+                  onChange={(mode) => void saveApp((current) => ({ ...current, appearance: { ...current.appearance, centerVideos: mode === "center" } }))} />
+                <NumberRow searchKey="settings.readingWidth" label={t("settings.readingWidth")} unit="320–3840 px"
+                  min={320} max={3840} value={app.appearance.readingWidth ?? defaultAppSettings().appearance.readingWidth}
+                  onChange={(readingWidth) => void saveApp((current) => ({ ...current, appearance: { ...current.appearance, readingWidth } }))} />
+              </SettingsGroup>
               <SettingsGroup title={t("settings.accessibility")}>
               <ToggleRow searchKey="settings.reduceMotion" label={t("settings.reduceMotion")} checked={app.appearance.reduceMotion} onChange={(reduceMotion) => void saveApp({ ...app, appearance: { ...app.appearance, reduceMotion } })} />
               <ToggleRow searchKey="settings.highContrastRelations" label={t("settings.highContrastRelations")} checked={app.appearance.highContrastRelations} onChange={(highContrastRelations) => void saveApp({ ...app, appearance: { ...app.appearance, highContrastRelations } })} />

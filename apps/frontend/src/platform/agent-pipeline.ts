@@ -121,6 +121,11 @@ export interface PipelinePackagingConfig {
 }
 
 export interface PipelineHandoff {
+  taskRevision?: number;
+  taskId?: string;
+  repoKey?: string;
+  taskGoal?: string | null;
+  worktreePath?: string;
   policy?: PipelinePolicy | null;
   testCommand?: PipelineTestCommand | null;
   autonomy?: PipelinePolicy["autonomy"];
@@ -146,6 +151,7 @@ export interface PipelineHandoff {
     exitCode: number | null;
     verdict: string | null;
     detail: string | null;
+    review?: { headCommit: string | null; fingerprint: string | null; passed: number[]; failed: number[] };
   }[];
 }
 

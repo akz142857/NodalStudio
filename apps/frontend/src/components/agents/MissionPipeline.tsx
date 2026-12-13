@@ -19,6 +19,8 @@ import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { PipelineConversationButton } from "./PipelineConversationButton";
 import { PipelinePullRequest } from "./PipelinePullRequest";
 import { checkoutIssue, matchesPipelineSubmission, currentPipelineRuns, orderedPipelineRuns, pipelineProgress, reviewChangesRequested, reviewFinding } from "./pipeline-progress";
+import type { Requirements } from "./task-acceptance";
+import { TaskAcceptance } from "./TaskAcceptance";
 import { PipelineStepDocuments } from "./PipelineStepDocuments";
 import { pipelineLoadFailed, type useProjectPipeline } from "./use-project-pipeline";
 import { PipelineRecoveryReview } from "./PipelineRecoveryReview";
@@ -34,7 +36,7 @@ export interface MissionPipelineProps {
   repoKey: string;
   taskId: string;
   activePlan?: OrchestratorPlan | null;
-  onStart?: (previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string) => Promise<void>;
+  onStart?: (previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) => Promise<void>;
   onOpenDraftPr?: (proof: PipelineDraftPrProof) => void;
   onOpenConversation?: (session: LocalAgentSession) => void;
   planApprovalPending?: boolean;
@@ -106,17 +108,18 @@ export function MissionPipeline({
   const matchesSubmission = (value: PipelineHandoff) => matchesPipelineSubmission(submission, current, value);
   const issue = !handoffFailed && handoff.data && handoff.data.planId === submission?.planId
     && handoff.data.planVersion === submission.planVersion ? checkoutIssue(handoff.data) : null;
-  const settings = JSON.stringify([taskLevel, pipeline.data?.policy, pipeline.data?.testCommand]);
+  const settings = JSON.stringify([task?.revision, taskLevel, pipeline.data?.policy, pipeline.data?.testCommand]);
   const scope = JSON.stringify([repoKey, taskId, submission?.planId, submission?.planVersion]);
   const start = useMutation({
-    mutationFn: async ({ previousPlan, ci, note }: { previousPlan?: string; ci?: PipelineCiFailure; note?: string }) => {
+    mutationFn: async ({ previousPlan, ci, note, revision }: { previousPlan?: string; ci?: PipelineCiFailure; note?: string; revision?: Requirements }) => {
       const evidence = previousPlan && previousPlan === submission?.planId
         ? (await handoff.refetch({ throwOnError: true })).data : null;
       if (previousPlan && previousPlan === submission?.planId && (!evidence || checkoutIssue(evidence) || !matchesSubmission(evidence))) throw new Error(t("agentPipeline.publishStale"));
       if (ci && (evidence?.headSha !== ci.headSha || evidence.phase !== "ready_for_pr")) {
         throw new Error(t("agentPipeline.publishStale"));
       }
-      await onStart?.(previousPlan, evidence, ci, note);
+      if (revision) await onStart?.(previousPlan, evidence, ci, note, revision);
+      else await onStart?.(previousPlan, evidence, ci, note);
     },
     networkMode: "always",
   });
@@ -137,8 +140,9 @@ export function MissionPipeline({
     networkMode: "always",
   });
   const packaging = pipeline.data?.packaging;
-  const evidence = !handoffFailed && !pipelineFailed && handoff.data && matchesSubmission(handoff.data)
-    ? handoff.data : null;
+  const matched = !handoffFailed && !pipelineFailed && handoff.data && matchesSubmission(handoff.data) ? handoff.data : null;
+  const evidence = matched && task && matched.taskRevision != null && task.revision !== matched.taskRevision
+    ? { ...matched, phase: "stale" as const, goalVerified: false, projectStatus: "unknown" as const } : matched;
   const plan = activePlan && activePlan.id === submission?.planId && activePlan.version === submission.planVersion ? activePlan : null;
   const latestRuns = orderedPipelineRuns(current, plan?.steps ?? [], evidence?.steps);
   const taskPlans = new Set(pipeline.data?.plans.filter(item => item.taskId === taskId).map(item => item.planId));
@@ -192,6 +196,10 @@ export function MissionPipeline({
     : t(`agentPipeline.next.${progress.status}`);
   const startAvailable = !issue && !planApprovalPending && !humanQuestion && !planning && (!submission || canRevise) && !(submission?.paused && canPause)
     && !pipeline.isPending && !pipelineFailed && task?.stage !== "done";
+
+  const editable = Boolean(task && onStart && submission && evidence && !issue && !humanQuestion
+    && !planning && !planApprovalPending && task.stage !== "done" && !start.isPending
+    && latestRuns.every(run => ["completed", "failed", "blocked", "cancelled"].includes(run.state)));
 
   const currentRunIds = new Set(latestRuns.map(run => run.id));
 
@@ -335,7 +343,7 @@ export function MissionPipeline({
     </header>
     {evidence && evidence.goalVerified != null && <section className="pipeline-outcomes" aria-label={t("agentPipeline.settings.verification")}>
       <div><small>{t("taskEvidence.goal")}</small><strong>{t(evidence.goalVerified ? "agentPipeline.l4.reviewed" : "agentPipeline.l4.pending")}</strong></div>
-      <div><small>{t("agentPipeline.l4.health")}</small><strong>{t(`agentPipeline.l4.${diagnosis?.classification ?? evidence.projectStatus ?? "unknown"}`)}</strong></div>
+      <div><small>{t("agentPipeline.l4.health")}</small><strong>{t(`agentPipeline.l4.${evidence.phase === "stale" ? "unknown" : diagnosis?.classification ?? evidence.projectStatus ?? "unknown"}`)}</strong></div>
       <div><small>{t("agentPipeline.l4.delivery")}</small><strong>{verified ? status : t("agentPipeline.l4.locked")}</strong></div>
       {onRelatedTask && projectCheck && diagnosis?.classification === "existing" && !stopped && <>
         <Button size="small" variant="secondary" onClick={() => setRepairRun(projectCheck.id)}>
@@ -353,13 +361,13 @@ export function MissionPipeline({
       </details>
     </section>}
     {submission && confirmation?.scope === scope && confirmation.action === "replan" &&
-      <PipelineReplanSheet key={scope} title={task?.title} level={taskLevel ?? pipeline.data?.policy?.autonomy} project={pipeline.data} evidence={evidence}
+      <PipelineReplanSheet editOnly={!startAvailable} key={scope + ":" + task?.revision} requirements={editable ? task : undefined} title={task?.title} level={taskLevel ?? pipeline.data?.policy?.autonomy} project={pipeline.data} evidence={evidence}
         previousLevel={plan?.autonomyLevel} changed={confirmation.settings !== settings}
         onReviewSettings={() => setConfirmation({ ...confirmation, settings })}
-        disabled={!startAvailable || start.isPending} onDismiss={() => setConfirmation(undefined)}
-        onConfirm={note => {
+        disabled={(!startAvailable && !editable) || start.isPending} onDismiss={() => setConfirmation(undefined)}
+        onConfirm={(note, revision) => {
           setConfirmation(undefined);
-          start.mutate({ previousPlan: blockedPlan?.id ?? submission.planId, note });
+          start.mutate({ previousPlan: blockedPlan?.id ?? submission.planId, note, revision });
         }} />}
     {submission && confirmation?.scope === scope && confirmation.action === "stop" && <ModalSurface
       label={t("agentPipeline.l4.stop")} onDismiss={() => setConfirmation(undefined)}>
@@ -413,11 +421,13 @@ export function MissionPipeline({
     {actions.isError && actions.variables?.kind !== "recover" && <p role="alert">{String(actions.error)}</p>}
     {openDraft.isError && <p role="alert">{String(openDraft.error)}</p>}
     {decisionPanel}
+    {!onBack && task && <TaskAcceptance projectPath={projectPath} task={task} showGoal={false} evidence={evidence} runs={latestRuns} />}
     <div className="pipeline-detail-layout">
       <PipelineDetail key={scope} scope={scope}
         runs={latestRuns} allRuns={runs} evidence={evidence} history={history} verification={verification}
         savedView={savedView} onViewChange={onViewChange} renderRun={renderRun} titleOf={titleOf} />
-      {onBack && task && <PipelineRequirements task={task} path={path} evidence={evidence} onOpenCodeDiff={onOpenCodeDiff} />}
+      {onBack && task && <PipelineRequirements projectPath={projectPath} task={task} runs={latestRuns} path={path} evidence={evidence} onOpenCodeDiff={onOpenCodeDiff}
+        onRevise={!startAvailable && editable ? () => setConfirmation({scope, settings, action: "replan"}) : undefined} />}
     </div>
     {task?.externalRef?.linkedPrNumber &&
       <PipelinePullRequest task={task} offline={offline} packaging={packaging}

@@ -88,7 +88,7 @@ pub(crate) fn valid_global_note_alias(alias: &str) -> bool {
 // preferences during compaction. The reserved scope never belongs to a project review.
 fn navigation_order_items(entity_id: &str) -> Option<&'static [&'static str]> {
     match entity_id.strip_prefix("code_review_note|personal|nodalstudio:navigation-order|")? {
-        "modes" => Some(&["code", "agents", "terminal", "explore", "database"]),
+        "modes" => Some(&["code", "agents", "terminal", "explore", "database", "docs"]),
         "code" => Some(&[
             "projects",
             "files",

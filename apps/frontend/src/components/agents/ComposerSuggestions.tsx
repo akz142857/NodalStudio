@@ -12,7 +12,7 @@ export interface ComposerSuggestionGroup {
 }
 
 const referenceIcons = {
-  compare: "git", table: "table", view: "eye", savedView: "save", agent: "agent",
+  docs: "documents", compare: "git", table: "table", view: "eye", savedView: "save", agent: "agent",
 } satisfies Record<Exclude<ComposerReference["kind"], "file"> | ComposerCommand, ActionIconName>;
 
 function ReferenceIcon({ reference }: { reference: ComposerReference }) {

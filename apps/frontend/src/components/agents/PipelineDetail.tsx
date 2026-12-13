@@ -1,3 +1,4 @@
+import { TaskAcceptance } from "./TaskAcceptance";
 import { useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -16,25 +17,21 @@ export interface DetailView {
   expanded: Record<string, boolean>;
 }
 
-export function PipelineRequirements({ task, path, evidence, onOpenCodeDiff }: {
+export function PipelineRequirements({ projectPath, task, path, evidence, runs, onRevise, onOpenCodeDiff }: {
+  projectPath: string;
   task: AgentTaskRecord;
+  onRevise?: () => void;
+  runs: readonly PipelineRun[];
   path?: string | null;
   evidence: PipelineHandoff | null;
   onOpenCodeDiff?: (path: string, view: "local" | "branch") => void;
 }) {
   const { t } = useI18n();
-  const criteria = task.acceptanceCriteria?.split(/\r?\n|(?<=。)(?=\S)/u).filter(line => line.trim());
   return <aside className="pipeline-requirements">
     <h3><ActionIcon name="report" />{t("agentPipeline.detail.requirements")}</h3>
     <div className="pipeline-detail-box">
-      {task.goal.trim() !== task.title.trim() && <div>
-        <h4>{t("taskEvidence.goal")}</h4><p>{task.goal}</p>
-      </div>}
-      {criteria?.length ? <div>
-        <h4>{t("taskEvidence.criteria")}</h4>
-        {criteria.length === 1 ? <p>{criteria[0]}</p>
-          : <ul>{criteria.map((line, index) => <li key={index}>{line}</li>)}</ul>}
-      </div> : null}
+      <TaskAcceptance projectPath={projectPath} task={task} evidence={evidence} runs={runs} showGoal={task.goal.trim() !== task.title.trim()} />
+      {onRevise && <Button size="small" variant="ghost" onClick={onRevise}>{t("taskEvidence.editRequirements")}</Button>}
       <div className="pipeline-worktree">
         <h4>{t("agentPipeline.detail.worktree")}</h4>
         {evidence?.branch && <strong>{evidence.branch}</strong>}
@@ -182,6 +179,8 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
         {evidence && <details>
           <summary>{t("agentPipeline.detail.version")}</summary>
           <div className="pipeline-worktree">
+            {evidence.taskRevision != null && <strong>{t("taskEvidence.revision", { revision: evidence.taskRevision })}</strong>}
+            {evidence.taskGoal && <p>{evidence.taskGoal}</p>}
             <code>{evidence.checkout.headCommit} · {evidence.checkout.fingerprint}</code>
             {evidence.criteria.length > 0 && <ul>{evidence.criteria.map((text, index) => <li key={index}>{text}</li>)}</ul>}
           </div>

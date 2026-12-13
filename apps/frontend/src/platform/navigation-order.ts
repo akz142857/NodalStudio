@@ -1,7 +1,7 @@
 import { NAVIGATION_ORDER_CHANGED, NAVIGATION_ORDER_KEYS, upsertNavigationOrder, type NavigationOrderGroup } from "./workspace-records";
 
 const defaults: Record<NavigationOrderGroup, readonly string[]> = {
-  modes: ["code", "agents", "terminal", "explore", "database"],
+  modes: ["code", "agents", "terminal", "explore", "database", "docs"],
   code: ["projects", "files", "search", "changes", "tasks", "comments", "extensions"],
   agents: ["projects", "sessions"],
 };

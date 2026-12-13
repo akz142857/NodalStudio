@@ -12,6 +12,7 @@ import { MarkdownContent, MarkdownImageLoadingProvider } from "../code-view/Code
 import { PipelineDocumentHost } from "./pipeline-document-host";
 import { finishDrawerClose } from "./drawer-motion";
 import { TurnToolActivityBar } from "./TurnToolActivityBar";
+import "./pipeline-detail.css";
 
 type Page = "report" | "context";
 type Result = NonNullable<ReturnType<typeof readPipelineResult>>;
@@ -20,6 +21,7 @@ interface DocumentProps {
   run: PipelineRun;
   title: string;
   context?: Result["context"];
+  onUpdate?: (related?: boolean) => void;
   report?: { artifactId: string; worktreePath: string };
 }
 
@@ -44,6 +46,9 @@ export function PipelineStepDocuments(props: DocumentProps) {
     {props.context && <Button size="small" variant="ghost" aria-haspopup="dialog" onClick={event => open(event.currentTarget, "context")}>
       <ActionIcon name="documents" />{t("agentPipeline.contextSources")}
     </Button>}
+    {props.onUpdate && <Button size="small" variant="ghost" onClick={() => props.onUpdate?.(true)}>
+      <ActionIcon name="search" />{t("docs.findRelated")}
+    </Button>}
     {viewer && createPortal(<DocumentDrawer {...props} page={viewer.page}
       select={page => setViewer({ ...viewer, page })} dismiss={dismiss} />, viewer.host)}
   </div>;
@@ -54,7 +59,7 @@ function reportMarkdown(text: string) {
   return text.replace(/^[ \t]*::browser-complete\{title="(?:[^"\\\r\n]|\\[^\r\n])*"\}[ \t]*\r?$/gmu, "").trim();
 }
 
-function DocumentDrawer({ run, title, context, report, page, select, dismiss }: DocumentProps & {
+function DocumentDrawer({ run, title, context, report, page, select, dismiss, onUpdate }: DocumentProps & {
   page: Page; select: (page: Page) => void; dismiss: (restoreFocus?: boolean) => void;
 }) {
   const { t } = useI18n();
@@ -155,6 +160,10 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss }: 
               }}>{labels[item]}</button>)}
           </div> : <strong>{labels[page]}</strong>}
           <span role="status">{notice}</span>
+          {activeReport && onUpdate && reportText && checkout.data && !stale && !checkout.isError &&
+            <Button size="small" variant="ghost" onClick={() => { dismiss(); onUpdate(); }}>
+              <ActionIcon name="edit" />{t("docs.updateExisting")}
+            </Button>}
           <IconButton icon="copy" label={t("codeReview.copy")} disabled={!text} onClick={() => void copy(text)} />
         </div>
         <div ref={reader} key={page} className="pipeline-document-reader" id={id + "-panel"} tabIndex={0}

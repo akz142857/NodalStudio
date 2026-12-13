@@ -7,7 +7,7 @@ export type ComposerReference =
   | { kind: "agent"; id: string; label: string; roleId: string };
 
 export type DatabaseReference = Extract<ComposerReference, { sourceId: string }>;
-export type ComposerCommand = "compare";
+export type ComposerCommand = "compare" | "docs";
 
 export interface ComposerMention {
   start: number;
@@ -26,6 +26,9 @@ export type ComposerSuggestion = {
   id: string;
   label: string;
   detail?: string;
+  docPath?: string;
+  section?: import("../docs/sources").Source;
+  rootId?: string;
 } & ({ reference: ComposerReference; command?: never } | { command: ComposerCommand; reference?: never });
 
 export function composerOptionId(listId: string, itemId: string) {

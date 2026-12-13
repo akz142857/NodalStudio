@@ -1,0 +1,41 @@
+.task-acceptance {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--ds-text-control);
+  line-height: 1.5;
+}
+.task-acceptance > button { justify-self: start; }
+.task-acceptance :is(p, ol) { margin: 4px 0 0; }
+.task-acceptance p { white-space: pre-wrap; }
+.task-acceptance ol { padding-inline-start: 1.5em; }
+.task-acceptance ol > li { padding-block: 6px; }
+.task-acceptance li::marker { color: var(--ds-secondary); }
+.task-acceptance [data-result], .task-acceptance code {
+  display: block;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+.task-acceptance details > summary[data-result] { display: list-item; cursor: pointer; padding: 2px 0; }
+.task-acceptance [data-result="fail"] { color: var(--ds-danger); }
+.task-acceptance [data-result="pass"] { color: var(--ds-positive); }
+
+.code-task-acceptance {
+  flex: none;
+  overflow: auto;
+  max-height: min(44vh, 28rem);
+  min-width: 0;
+  padding-inline: 12px;
+  font-size: var(--ds-text-control);
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--ds-separator);
+}
+.code-task-acceptance > summary {
+  padding-block: 9px;
+  cursor: pointer;
+  font-weight: var(--ds-weight-emphasis);
+}
+.code-task-acceptance[open] { padding-bottom: 12px; }
+.code-task-acceptance > select { width: 100%; }
+.code-task-acceptance .task-acceptance { margin-top: 8px; }

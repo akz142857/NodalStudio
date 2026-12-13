@@ -1,0 +1,108 @@
+import { Channel, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { invoke } from "./desktop-invoke";
+import type { CodeReviewMedia, CodeReviewProject } from "./code-review";
+
+export interface Folder {
+  key: string;
+  path: string;
+  git: { root: string; relative: string; branch: string | null } | null;
+}
+export interface Root extends Folder {
+  id: string;
+  name: string | null;
+  watching: boolean;
+}
+export interface Entry {
+  path: string;
+  folder: boolean;
+}
+export interface DocumentText {
+  text: string;
+  version: string;
+}
+export interface Draft extends DocumentText {
+  path: string;
+}
+export interface Hit {
+  path: string;
+  line?: number;
+  snippet?: string;
+}
+export interface Results {
+  hits: Hit[];
+  partial: boolean;
+  indexing?: [number, number];
+  restoring?: boolean;
+}
+
+function action<T = void>(root: Root, path: string, kind: string, params: Record<string, unknown> = {}) {
+  return invoke<T>("docs_action", { id: root.id, path, action: { kind, ...params } });
+}
+export interface TaskSource {
+  repo: string;
+  folder: string;
+  task: string;
+  revision: number;
+  path: string;
+  version: string;
+  line?: number;
+}
+export interface DocLinks {
+  projects: [string, string][];
+  sources: TaskSource[];
+}
+export type LinkChange =
+  | { kind: "remember"; id: string; repo: string }
+  | { kind: "unlink"; folder: string; repo: string }
+  | { kind: "forget"; task: string; repo: string }
+  | { kind: "bind"; id: string; source: TaskSource };
+
+export const docs = {
+  links: (change?: LinkChange) => invoke<DocLinks>("docs_links", { change: change ?? null }),
+  folders: () => invoke<Folder[]>("docs_folders"),
+  open: (key?: string, newDocument = false) => invoke<Root | null>("docs_open", { key: key ?? null, newDocument }),
+  close: (root: Root) => action(root, "", "close"),
+  revision: (root: Root) => action<number>(root, "", "revision"),
+  list: (root: Root, offset: number, expanded: string[], focus = "") =>
+    action<{ total: number; entries: Entry[]; position?: number | null }>(root, focus, "list", { offset, expanded }),
+  read: (root: Root, path: string) => action<DocumentText>(root, path, "read"),
+  media: (root: Root, path: string) => action<CodeReviewMedia>(root, path, "media"),
+  pdf: (root: Root, path: string) => action(root, path, "openPdf"),
+  drafts: (root: Root) => action<Draft[]>(root, "", "drafts"),
+  backup: (root: Root, path: string, text: string | null, version: string) =>
+    action(root, path, "draft", { text, version }),
+  save: (root: Root, path: string, text: string, version: string | null) =>
+    action<DocumentText>(root, path, "save", { text, version }),
+  copy: (root: Root, to: Folder, path: string, text: string) =>
+    action(root, path, "copyTo", { key: to.key, text, repository: to.git?.root ?? null }),
+  mkdir: (root: Root, path: string) => action(root, path, "mkdir"),
+  move: (root: Root, path: string, target: string) => action(root, path, "move", { target }),
+  trash: (root: Root, path: string) => action(root, path, "trash"),
+  search: async (
+    root: Root,
+    request: string,
+    term: string | null,
+    byName: boolean,
+    exact = false,
+    onProgress?: (result: Results) => void,
+  ) => {
+    const progress = new Channel<Results>(onProgress);
+    return invoke<Results | null>("docs_search", { id: root.id, request, term, byName, exact, progress });
+  },
+  review: (root: Root) => invoke<CodeReviewProject>("docs_review", { id: root.id }),
+};
+
+// While a draft is pending, a native titlebar close must not bypass the editor.
+export function protectClose(block: () => void) {
+  if (!isTauri()) return;
+  let disposed = false;
+  const listener = getCurrentWindow().onCloseRequested((event) => {
+    event.preventDefault();
+    if (!disposed) block();
+  });
+  return () => {
+    disposed = true;
+    void listener.then((unlisten) => unlisten()).catch(() => {});
+  };
+}

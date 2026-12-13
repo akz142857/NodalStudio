@@ -224,6 +224,12 @@ impl Default for GeneralSettings {
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
     pub density: Density,
+    #[serde(default)]
+    pub center_documents: bool,
+    #[serde(default)]
+    pub center_videos: bool,
+    #[serde(default = "default_reading_width")]
+    pub reading_width: u16,
     pub ui_font_size: u16,
     pub node_font_size: u16,
     pub monospace_font_size: u16,
@@ -237,10 +243,17 @@ pub struct AppearanceSettings {
     pub restore_sidebar_state: bool,
 }
 
+const fn default_reading_width() -> u16 {
+    880
+}
+
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             density: Density::Comfortable,
+            center_documents: false,
+            center_videos: false,
+            reading_width: default_reading_width(),
             ui_font_size: 13,
             node_font_size: 12,
             monospace_font_size: 11,
@@ -996,6 +1009,8 @@ pub enum SettingsValidationError {
     InvalidUiScale,
     #[error("sidebar width is outside the supported range")]
     InvalidSidebarWidth,
+    #[error("reading width must be between 320 and 3840 pixels")]
+    InvalidReadingWidth,
     #[error("terminal cursor width must be between 1 and 5 pixels")]
     InvalidTerminalCursorWidth,
     #[error("terminal cursor color must be empty or a 6-digit hex color")]
@@ -1028,6 +1043,9 @@ impl AppSettings {
         }
         if !(90..=125).contains(&self.general.ui_scale_percent) {
             return Err(SettingsValidationError::InvalidUiScale);
+        }
+        if !(320..=3840).contains(&self.appearance.reading_width) {
+            return Err(SettingsValidationError::InvalidReadingWidth);
         }
         if !(220..=480).contains(&self.appearance.left_sidebar_width)
             || !(240..=520).contains(&self.appearance.right_sidebar_width)
@@ -1195,6 +1213,31 @@ string_enum!(DefaultSslMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_viewing_defaults_for_legacy_settings_and_round_trips() {
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        let appearance = legacy["appearance"].as_object_mut().unwrap();
+        for field in ["centerDocuments", "centerVideos", "readingWidth"] {
+            appearance.remove(field);
+        }
+        let mut app: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(app.appearance, AppearanceSettings::default());
+        app.appearance.center_documents = true;
+        app.appearance.center_videos = true;
+        app.appearance.reading_width = 720;
+        app.validate().unwrap();
+        let saved = serde_json::to_value(&app).unwrap();
+        assert_eq!(saved["appearance"]["readingWidth"], 720);
+        assert_eq!(serde_json::from_value::<AppSettings>(saved).unwrap(), app);
+        for width in [319, 3841] {
+            app.appearance.reading_width = width;
+            assert!(matches!(
+                app.validate(),
+                Err(SettingsValidationError::InvalidReadingWidth)
+            ));
+        }
+    }
 
     #[test]
     fn terminal_appearance_defaults_for_legacy_settings_and_survives_round_trip() {

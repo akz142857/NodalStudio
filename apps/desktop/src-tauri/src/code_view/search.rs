@@ -378,6 +378,7 @@ pub(super) fn open_search_file(
         return Err(std::io::ErrorKind::NotFound.into());
     };
     open_regular_file_nofollow(folder, Path::new(file_name), MAX_FILE_BYTES)
+        .map(|(file, meta)| (file, meta.len()))
 }
 
 fn run_search_worker(ctx: &WorkerContext<'_>, tx: &std::sync::mpsc::Sender<MatchingFile>) {

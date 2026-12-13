@@ -1,3 +1,4 @@
+import { docs } from "../../../platform/docs";
 import {
   deleteWorkspaceRecord,
   isDesktopRecordStoreAvailable,
@@ -422,6 +423,7 @@ export async function deleteAgentTask(repoKey: string, taskId: string): Promise<
     return;
   }
   await deleteWorkspaceRecord("agent_task", repoKey, taskId);
+  await docs.links({ kind: "forget", repo: repoKey, task: taskId }).catch(() => undefined);
   notifyAgentRecordsChanged();
 }
 

@@ -1,3 +1,4 @@
+import { isKeyboardComposing } from "../keyboard-composition";
 import type { NoteStatus } from "./CodeFileReview";
 import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 
@@ -52,6 +53,12 @@ export type TabDropTarget =
   | { kind: "rail-end" };
 
 export const PREVIEW_MODE_STORAGE_KEY = "nodalstudio:code-review:preview-tab";
+
+export function controlTabDirection(event: KeyboardEvent, count: number) {
+  if (count < 2 || event.key !== "Tab" || !event.ctrlKey || event.altKey || event.metaKey ||
+    event.defaultPrevented || isKeyboardComposing(event)) return 0;
+  return event.shiftKey ? -1 : 1;
+}
 
 export function loadPreviewModePreference(): boolean {
   try {
@@ -186,6 +193,30 @@ function pruneGroups(state: CodeTabState): CodeTabState {
   };
 }
 
+// Only restore layout metadata for files the current workspace actually opened.
+export function restoreFileTabLayout(state: CodeTabState, saved?: Partial<CodeTabState>): CodeTabState {
+  if (!saved) return state;
+  const groups = Array.isArray(saved.groups) ? saved.groups.filter((group) =>
+    group && typeof group.id === "string" && typeof group.name === "string"
+    && TAB_GROUP_COLORS.includes(group.color) && typeof group.collapsed === "boolean") : [];
+  const pinned = Array.isArray(saved.pinned) ? [...new Set(saved.pinned)] : [];
+  return pruneGroups({ ...state, pinned, groups,
+    tabGroupByPath: pathGroups(saved.tabGroupByPath ?? {}),
+  });
+}
+
+export function renameFileTabs(state: CodeTabState, rename: (key: string) => string): CodeTabState {
+  return {
+    ...state,
+    tabs: state.tabs.map(rename),
+    pinned: state.pinned.map(rename),
+    previewTab: state.previewTab ? rename(state.previewTab) : undefined,
+    tabGroupByPath: pathGroups(Object.fromEntries(
+      Object.entries(state.tabGroupByPath).map(([path, id]) => [rename(path), id]),
+    )),
+  };
+}
+
 export function openTabInState(
   state: CodeTabState,
   path: string,
@@ -253,6 +284,20 @@ export function closeTabsInState(
     nextState: pruneGroups({ ...state, tabs }),
     closedPaths,
   };
+}
+
+export function closeFileTabs(
+  state: CodeTabState,
+  active: string | undefined,
+  paths: readonly string[],
+  options?: { includePinned?: boolean },
+) {
+  const { nextState, closedPaths } = closeTabsInState(state, paths, options);
+  const closingActive = active !== undefined && closedPaths.includes(active);
+  if (!closingActive) return { closedPaths, closingActive, next: active, finalState: nextState };
+  const remaining = visualTabOrder(nextState);
+  const next = remaining[Math.min(visualTabOrder(state).indexOf(active), remaining.length - 1)];
+  return { closedPaths, closingActive, next, finalState: next ? openTabInState(nextState, next) : nextState };
 }
 
 export function createTabGroup(
@@ -603,4 +648,11 @@ export function moveTabInState(
     && Object.entries(candidate.tabGroupByPath).every(([key, value]) => state.tabGroupByPath[key] === value);
 
   return unchanged ? state : candidate;
+}
+
+export function scrollFileTabs(event: React.WheelEvent<HTMLDivElement>) {
+  const node = event.currentTarget;
+  if (node.scrollWidth > node.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+    node.scrollLeft += event.deltaY;
+  }
 }
