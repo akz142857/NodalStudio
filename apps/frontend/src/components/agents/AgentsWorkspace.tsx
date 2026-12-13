@@ -2338,12 +2338,12 @@ export function AgentsWorkspace({
   const activeSuggestion = (highlightedSuggestion?.token === suggestionKey
     ? composerSuggestions.find(item => item.id === highlightedSuggestion?.id) : undefined) ?? composerSuggestions[0];
   const suggestionStatus = referencePickerOpen ? [
-    docSuggestions.explicit ? (docSuggestions.searching ? t("agentsWorkspace.references.loadingFiles") : undefined)
+    docSuggestions.explicit ? docSuggestions.status
       : referenceFileQuery.isFetching ? t("agentsWorkspace.references.loadingFiles")
       : referenceFileQuery.isError ? t("agentsWorkspace.references.fileSearchUnavailable")
       : referenceFileQuery.data?.limited ? t("agentsWorkspace.references.fileSearchLimited") : undefined,
     !referenceQuery && !snapshotSourceId && databaseChoices ? t("agentsWorkspace.references.chooseDatabase") : undefined,
-    !(docSuggestions.explicit ? docSuggestions.searching : referenceFileQuery.isFetching) && !composerSuggestions.length ? t("agentsWorkspace.references.empty") : undefined,
+    !(docSuggestions.explicit ? docSuggestions.status : referenceFileQuery.isFetching) && !composerSuggestions.length ? t("agentsWorkspace.references.empty") : undefined,
   ].filter((status): status is string => Boolean(status)) : [];
 
   function updateComposerSelection(input: HTMLTextAreaElement) {
@@ -2391,7 +2391,8 @@ export function AgentsWorkspace({
     const others = current.filter(item => item.kind !== "docs" || item.meta.folder !== source.folder ||
       item.meta.path !== source.path || item.meta.text !== source.text);
     const merged = mergeAttachments(others, [{
-      kind: "docs", id: source.id, title: source.path + " · " + t(source.selection ? "docs.selection" : "docs.full"),
+      kind: "docs", id: source.id, title: source.path + " · " + (source.range
+        ? "L" + source.line + "–" + source.endLine : t(source.selection ? "docs.selection" : "docs.full")),
       excerpt: source.text, redactedCount: 0, truncated: false,
       meta: { ...source, sessionKey: activeSessionKey, worktree: activeSessionWorktreePath, engine: activeTool },
     }]);
@@ -2413,7 +2414,7 @@ export function AgentsWorkspace({
       const session = docsBridge?.session;
       if (pickingDoc.current || !session || session.root?.id !== suggestion.rootId) return;
       pickingDoc.current = true;
-      void snapshotDoc(session, repoKey, suggestion.docPath).then(source => {
+      void snapshotDoc(session, repoKey, suggestion.docPath, suggestion.section).then(source => {
         if (composerRef.current?.value !== activeDraft || !attachDoc(source)) return;
         applyComposerEdit(removeComposerToken(activeDraft, activeMentions, suggestionToken));
         composerRef.current?.focus();

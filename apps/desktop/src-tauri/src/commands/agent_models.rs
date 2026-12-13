@@ -159,6 +159,23 @@ fn keyring_account(connection_id: &str) -> String {
     format!("nodalstudio.agent.connection.{connection_id}")
 }
 
+fn local_provider(url: &Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+fn model_client(base: &Url, timeout: u64) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout));
+    if local_provider(base) {
+        // Local excerpts and credentials must stay off the system HTTP proxy.
+        builder = builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+    }
+    builder
+        .build()
+        .map_err(|_| "network_error::Could not initialize HTTP client.".to_owned())
+}
+
 fn validate_endpoint_url(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -166,9 +183,7 @@ fn validate_endpoint_url(raw: &str) -> Result<Url, String> {
     }
     let url = Url::parse(trimmed)
         .map_err(|_| "invalid_input::Model connection endpoint must be a valid URL.".to_owned())?;
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
-    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
+    if url.scheme() != "https" && !(url.scheme() == "http" && local_provider(&url)) {
         return Err(
             "invalid_input::Remote model endpoints must use HTTPS (HTTP is only allowed for localhost)."
                 .into(),
@@ -603,10 +618,7 @@ pub(crate) async fn list_agent_connection_models(
     let api_key = load_agent_secret(&connection_id, None).await?;
     let models_url = build_models_url(&base_url, input.provider)?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|_| "network_error::Could not initialize HTTP client.".to_owned())?;
+    let client = model_client(&base_url, 20)?;
     let mut req = client.get(models_url);
     req = match input.provider {
         AgentProviderKind::Anthropic => req
@@ -673,10 +685,7 @@ pub(crate) async fn test_agent_connection(
     let timeout_secs = input.timeout_seconds.unwrap_or(30).clamp(5, 120);
     let started = Instant::now();
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|_| "network_error::Could not initialize HTTP client.".to_owned())?;
+    let client = model_client(&base_url, timeout_secs)?;
 
     let model = input
         .model
@@ -808,10 +817,7 @@ pub(crate) async fn send_agent_chat_completion(
         ),
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|_| "network_error::Could not initialize HTTP client.".to_owned())?;
+    let client = model_client(&base_url, timeout_secs)?;
     let mut req = client.post(chat_url).json(&payload);
     req = match input.provider {
         AgentProviderKind::Anthropic => req
@@ -891,6 +897,12 @@ mod tests {
 
     #[test]
     fn validates_endpoint_https_and_loopback_rules() {
+        assert!(local_provider(
+            &validate_endpoint_url("http://[::1]:1234/v1").unwrap()
+        ));
+        assert!(!local_provider(
+            &validate_endpoint_url("https://localhost.example/v1").unwrap()
+        ));
         assert!(validate_endpoint_url("https://api.openai.com/v1").is_ok());
         assert!(validate_endpoint_url("http://localhost:11434/v1").is_ok());
         assert!(validate_endpoint_url("http://127.0.0.1:8080/v1").is_ok());

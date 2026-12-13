@@ -77,7 +77,7 @@ interface Menu {
   entry?: Entry;
   row?: number;
   agent?: boolean;
-  selection?: { text: string; line?: number };
+  selection?: { text: string; line?: number; endLine?: number; range?: { from: number; to: number } };
 }
 function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
   const { key, currentTarget: panel, target } = event;
@@ -479,6 +479,12 @@ export default function DocsWorkspace({
     };
   }, []);
   async function follow(path: string, heading?: string) {
+    const line = heading && /^L([1-9]\d*)(?:-L\d+)?$/.exec(heading);
+    if (line) {
+      await s.open(path, Number(line[1]));
+      select([path]);
+      return;
+    }
     const opened = await s.open(path);
     if (heading && opened) {
       const normalize = (str: string) => str.toLowerCase().trim().replace(/\s+/g, "-");
@@ -514,19 +520,24 @@ export default function DocsWorkspace({
       editor.state.replaceSelection("[" + leaf(path).replace(/[[\]]/g, "") + "](" + relativeLink(tab.path, path) + ")"),
     );
   }
-  async function prepare(intent: Intent, paths: string[]) {
-    const selection = editorHost.view?.state.selection.main;
-    const excerpt =
-      paths.length === 1 && tab?.path === paths[0] && selection && !selection.empty
-        ? editorHost.view?.state.sliceDoc(selection.from, selection.to)
-        : undefined;
+  async function prepare(intent: Intent, paths: string[], selectedText?: Menu["selection"]) {
+    const selection = paths.length === 1 && tab?.path === paths[0] ? selectedText : undefined;
+    if (selection && !selection.text.trim()) throw new Error("invalid");
     if (intent === "update" && (!tab || !(await s.flush()))) throw new Error("pending");
+    if (s.root !== root) return;
     const target = intent === "update" ? (await capture(s, [tab!.path]))[0] : undefined;
     const sources = await capture(
       s,
       paths.filter((p) => p !== target?.path),
-      excerpt,
+      selection?.text,
     );
+    if (selection) {
+      const file = target ?? sources[0];
+      if (selection.range && file && tab?.text.slice(selection.range.from, selection.range.to) !== selection.text)
+        throw new Error("changed");
+      if (target && !selection.range) throw new Error("invalid");
+      Object.assign(file, selection, { selection: true });
+    }
     if (root === s.root) organize({ intent, sources, target });
   }
   function pathActions(path: string): SchemaObjectMenuAction[] {
@@ -556,7 +567,12 @@ export default function DocsWorkspace({
     const view = editorHost.view;
     const range = view?.state.selection.main;
     if (view && range && !range.empty)
-      return { text: view.state.sliceDoc(range.from, range.to), line: view.state.doc.lineAt(range.from).number };
+      return {
+        text: view.state.sliceDoc(range.from, range.to),
+        line: view.state.doc.lineAt(range.from).number,
+        endLine: view.state.doc.lineAt(range.to - 1).number,
+        range: { from: range.from, to: range.to },
+      };
     const selected = window.getSelection();
     if (selected && !selected.isCollapsed) {
       const preview = main.current?.querySelector(".docs-preview");
@@ -578,24 +594,28 @@ export default function DocsWorkspace({
     const entry = m.entry;
     const path = entry?.path ?? tab?.path ?? "";
     const folder = entry?.folder ? path : parent(path);
-    const paths = selected.includes(path) && selected.length > 1 ? selected : [path];
+    const paths = !m.selection && selected.includes(path) && selected.length > 1 ? selected : [path];
     const items: SchemaObjectMenuAction[] = [];
     const assistant: SchemaObjectMenuAction[] = [];
     if (!entry?.folder && isText(path)) {
       if (entry || m.agent) {
         assistant.push(
-          { label: t("docs.ask"), leading: <ActionIcon name="comment" />, run: () => run(prepare("ask", paths)) },
+          {
+            label: t("docs.ask"),
+            leading: <ActionIcon name="comment" />,
+            run: () => run(prepare("ask", paths, m.selection)),
+          },
           {
             label: t("docs.compose"),
             leading: <ActionIcon name="documents" />,
-            run: () => run(prepare("compose", paths)),
+            run: () => run(prepare("compose", paths, m.selection)),
           },
         );
-        if (tab && isText(tab.path) && paths.some((p) => p !== tab.path))
+        if (tab && isText(tab.path) && (m.selection?.range || paths.some((p) => p !== tab.path)))
           assistant.push({
-            label: t("docs.update"),
+            label: t(m.selection?.range ? "docs.rewrite" : "docs.update"),
             leading: <ActionIcon name="edit" />,
-            run: () => run(prepare("update", paths)),
+            run: () => run(prepare("update", paths, m.selection)),
           });
         if (m.agent && bridge) assistant.unshift(transferAction(m.selection));
         if (m.agent) return assistant;
@@ -759,6 +779,7 @@ export default function DocsWorkspace({
           <aside
             id={sidebarId}
             className="docs-sidebar"
+            data-docs-root={root.key}
             onKeyDown={(e) => {
               if (managing || e.defaultPrevented || isKeyboardComposing(e.nativeEvent)) return;
               if (e.key !== "Escape") return navigateMatches(e);
@@ -1006,6 +1027,10 @@ export default function DocsWorkspace({
                   },
                 ]
               : []),
+            { label: t("docs.ask"), run: () => run(prepare("ask", [tab.path], selection)) },
+            ...(selection.range
+              ? [{ label: t("docs.rewrite"), run: () => run(prepare("update", [tab.path], selection)) }]
+              : []),
             transferAction(selection),
           ]);
         }}
@@ -1215,6 +1240,7 @@ export default function DocsWorkspace({
       )}
       {root && agent && (
         <Organize
+          key={root.id}
           root={root}
           intent={agent.intent}
           initial={agent.sources}

@@ -26,7 +26,7 @@ function base() {
   vi.spyOn(docs, "read").mockImplementation((_, path) => Promise.resolve({ text: "from " + path, version: "1" }));
   return s;
 }
-async function setup() {
+async function setup(mode: "ask" | "rewrite" | "update" = "update") {
   const s = base();
   vi.spyOn(storage, "listAgentConnections").mockResolvedValue([
     {
@@ -46,7 +46,7 @@ async function setup() {
     requestId: "1",
     provider: "openai",
     model: "model",
-    content: "New suggestion [S1]",
+    content: mode === "rewrite" ? "revised" : mode === "ask" ? "会员冻结时长为30天[S1]。" : "New suggestion [S1]",
     inputTokens: null,
     outputTokens: null,
     latencyMs: 1,
@@ -55,14 +55,15 @@ async function setup() {
   });
   await s.open("target.md");
   const [target] = await capture(s, ["target.md"]);
-  const sources = await capture(s, ["source.md", "secret.md"]);
+  if (mode === "rewrite") Object.assign(target, { text: "target", range: { from: 5, to: 11 }, selection: true });
+  const sources = mode === "update" ? await capture(s, ["source.md", "secret.md"]) : [];
   render(
     <Organize
       session={s}
       root={root}
-      intent="update"
+      intent={mode === "ask" ? "ask" : "update"}
       initial={sources}
-      target={target}
+      target={mode === "ask" ? undefined : target}
       close={vi.fn()}
       saveAs={vi.fn()}
     />,
@@ -71,6 +72,84 @@ async function setup() {
   return send;
 }
 describe("Docs review", () => {
+  it("reviews a rewrite and saves only the captured range after approval", async () => {
+    const send = await setup("rewrite");
+    fireEvent.change(screen.getByPlaceholderText("What would you like to know or write?"), {
+      target: { value: "Shorten" },
+    });
+    expect(screen.queryByText("Find in this folder")).toBeNull();
+    fireEvent.click(screen.getByText("Send"));
+    const apply = await screen.findByText("Apply changes");
+    const payload: unknown = JSON.parse(send.mock.calls[0][0].messages[1].content);
+    expect(payload).toMatchObject({ target: { text: "target" }, sources: [] });
+    expect(docs.save).not.toHaveBeenCalled();
+    fireEvent.click(apply);
+    await waitFor(() => expect(docs.save).toHaveBeenCalledWith(root, "target.md", "from revised.md", "1"));
+  });
+  it("blocks source filenames in cross-folder answer exports", async () => {
+    const s = base();
+    s.folders.push({ key: "other", path: "/shared", git: null });
+    vi.spyOn(docs, "copy").mockResolvedValue();
+    const sources = await capture(s, ["private.md"]);
+    render(
+      <FileDialog
+        task={{ kind: "saveAs", path: "reply.md", text: "private.md [S1]", sources }}
+        session={s}
+        close={vi.fn()}
+        review={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "other" } });
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByText("Save").closest("button")).toBeDisabled();
+    expect(docs.copy).not.toHaveBeenCalled();
+  });
+  it("requires explicit folder lookup and limits the reviewed payload to the selected sections", async () => {
+    const send = await setup("ask");
+    const search = vi
+      .spyOn(docs, "search")
+      .mockResolvedValue({ hits: [{ path: "policy.md", line: 2 }], partial: true });
+    vi.mocked(docs.read).mockResolvedValue({ text: "## Returns\n30 days\n## Private\nexcluded", version: "a" });
+    fireEvent.change(screen.getByPlaceholderText("What would you like to know or write?"), {
+      target: { value: "Returns" },
+    });
+    expect(search).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Find in this folder"));
+    await screen.findByText(/S1 · policy.md/);
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Send with partial results"));
+    await screen.findByText("Save as document…");
+    expect(send.mock.calls[0][0].messages[1].content).not.toContain("excluded");
+    expect(screen.getByText(/Based on partial results/)).toBeVisible();
+    const citation = document.querySelector<HTMLElement>(".docs-citation")!;
+    expect(citation).toHaveTextContent("[S1]");
+    fireEvent.click(citation);
+    fireEvent.click(await screen.findByText("Back to answer"));
+    fireEvent.click(screen.getByText("Open source document"));
+    fireEvent.click(await screen.findByText("Back to answer"));
+    expect(screen.getByText("Save as document…")).toBeVisible();
+  });
+  it("cancels stale queries and never sends on empty evidence", async () => {
+    const send = await setup("ask");
+    const search = vi
+      .spyOn(docs, "search")
+      .mockImplementation((_root, _id, term) =>
+        term === "old" ? new Promise(() => {}) : Promise.resolve({ hits: [], partial: false }),
+      );
+    fireEvent.change(screen.getByPlaceholderText("What would you like to know or write?"), {
+      target: { value: "old" },
+    });
+    fireEvent.click(screen.getByText("Find in this folder"));
+    const input = await screen.findByPlaceholderText("Keywords or quoted phrases");
+    fireEvent.change(input, { target: { value: "none" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true, keyCode: 229 });
+    expect(search.mock.calls.some((call) => call[2] === "none")).toBe(false);
+    fireEvent.click(screen.getByText("Find in this folder"));
+    await screen.findByText(/No supporting material/);
+    expect(screen.getByText("Send").closest("button")).toBeDisabled();
+    expect(search.mock.calls.some((call) => call[2] === null)).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
   it("allows removing sources, previews one change and writes only on approval", async () => {
     const send = await setup();
     expect(send).not.toHaveBeenCalled();

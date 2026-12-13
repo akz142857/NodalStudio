@@ -3,15 +3,17 @@ import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { cancelAgentChatRequest, parseAgentError, sendAgentChatCompletion } from "../../platform/agent-models";
-import { type Root } from "../../platform/docs";
+import type { Root } from "../../platform/docs";
 import { listAgentConnections } from "../code-view/agents/agent-storage";
 import type { AgentConnectionRecord } from "../code-view/agents/agent-types";
 import { ActionIcon } from "../ActionIcon";
 import { Editor } from "./Editor";
+import { hasActiveKeyboardComposition } from "../keyboard-composition";
+import { retrieve, fitSources, type SearchProgress, type Findings } from "./retrieve";
 import { citations } from "./links";
 import { errorText } from "./error";
 import type { Session } from "./session";
-import { DOCS_CONTEXT_LIMIT, checkSources, prepareMessages, type Source, type Intent } from "./sources";
+import { DOCS_CONTEXT_LIMIT, checkSources, prepareMessages, replaceTarget, type Source, type Intent } from "./sources";
 
 interface Props {
   session: Session;
@@ -25,6 +27,13 @@ interface Props {
 export function Organize({ session, root, intent, initial, target, close, saveAs }: Props) {
   const { t } = useI18n();
   const [sources, setSources] = useState(initial);
+  const [keywords, setKeywords] = useState<string>();
+  const [searching, progress] = useState<SearchProgress>();
+  const [found, showFound] = useState<
+    Pick<Findings, "partial" | "missing"> & { matched: boolean; skipped: string[] }
+  >();
+  const lookup = useRef<AbortController | undefined>(undefined);
+  const [reading, read] = useState(false);
   const [connections, setConnections] = useState<AgentConnectionRecord[]>([]);
   const [selected, select] = useState("");
   const [instruction, prompt] = useState("");
@@ -50,12 +59,78 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
     );
     return () => {
       lifecycle.active = false;
+      lookup.current?.abort();
       if (lifecycle.id) void cancelAgentChatRequest(lifecycle.id).catch(() => false);
     };
   }, [guard]);
   const check = () => checkSources(session, root, target ? [...sources, target] : sources);
+  function resetLookup(term?: string) {
+    lookup.current?.abort();
+    lookup.current = undefined;
+    setKeywords(term);
+    showFound(undefined);
+    progress(undefined);
+    fail("");
+    setSources((current) => current.filter((file) => initial.includes(file)));
+  }
+  async function search(term: string) {
+    if (running || hasActiveKeyboardComposition(document.activeElement)) return;
+    resetLookup(term);
+    if (!term.trim()) return;
+    const manual = sources.filter((file) => initial.includes(file));
+    const controller = new AbortController();
+    lookup.current = controller;
+    progress("looking");
+    try {
+      const results = await retrieve(session, root, term, controller.signal, progress);
+      if (controller.signal.aborted || root !== session.root) return;
+      const candidates = results.matches.filter((hit) => !manual.some((item) => item.path === hit.path));
+      const { included, skipped } = fitSources(intent, instruction, manual, candidates);
+      setSources(included);
+      showFound({
+        partial: results.partial || !!skipped.length,
+        matched: results.matches.length > 0,
+        missing: results.missing,
+        skipped: skipped.map((file) => file.path + " · L" + file.line),
+      });
+    } catch (err) {
+      if (!controller.signal.aborted) fail(errorText(t, err));
+    } finally {
+      if (lookup.current === controller) {
+        progress(undefined);
+        lookup.current = undefined;
+      }
+    }
+  }
+  const partial = !!found?.partial;
+  const limited = partial ? "\n\n> " + t("docs.limitedAnswer") : "";
+  async function jump(source: Source) {
+    if (running) return;
+    fail("");
+    busy(true);
+    try {
+      await checkSources(session, root, [source]);
+      if (!guard.current.active) return;
+      const tab = await session.open(source.path, source.line);
+      if (!tab || tab.version !== source.version || tab.revision !== source.revision) throw new Error("changed");
+      read(true);
+    } catch {
+      fail(t("docs.changed"));
+    } finally {
+      busy(false);
+    }
+  }
   async function send() {
-    if (!connection || !model || overLimit || running) return;
+    if (
+      !connection ||
+      !model ||
+      overLimit ||
+      running ||
+      searching ||
+      guard.current.id ||
+      hasActiveKeyboardComposition(document.activeElement)
+    )
+      return;
     busy(true);
     fail("");
     const requestId = crypto.randomUUID();
@@ -77,15 +152,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
         fail(t("docs.incomplete"));
         return;
       }
-      edit(
-        target
-          ? citations(
-              reply.content,
-              sources.map((s) => s.path),
-              target.path,
-            )
-          : reply.content,
-      );
+      edit(reply.content);
       await check();
     } catch (err) {
       if (guard.current.active && guard.current.id === requestId)
@@ -106,13 +173,21 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
       await check();
       if (!guard.current.active) return;
       if (!target) {
-        saveAs(draft, sources);
+        saveAs(draft + limited, sources);
         return;
       }
       const tab = session.tabs.find((tab) => tab.path === target.path);
       if (!tab || tab.dirty || tab.saving || tab.version !== target.version || tab.revision !== target.revision)
         throw new Error("changed");
-      session.edit(tab, draft);
+      const replacement = target.range
+        ? draft
+        : citations(
+            draft,
+            sources.map((file) => file.path),
+            target.path,
+            sources.map((file) => file.line),
+          );
+      session.edit(tab, replaceTarget(tab.text, target, replacement));
       await session.save(tab);
       if (tab.dirty) throw new Error(tab.error ?? "write");
       close();
@@ -122,15 +197,36 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
       busy(false);
     }
   }
-  const title = t(intent === "ask" ? "docs.ask" : intent === "compose" ? "docs.compose" : "docs.update");
+  const title = t(
+    target?.range
+      ? "docs.rewrite"
+      : intent === "ask"
+        ? "docs.ask"
+        : intent === "compose"
+          ? "docs.compose"
+          : "docs.update",
+  );
   const cancel = () => {
     if (running && !request) return;
+    lookup.current?.abort();
     if (request) {
       guard.current.id = "";
       void cancelAgentChatRequest(request).catch(() => false);
     }
     close();
   };
+  const markers = Array.from((draft ?? "").matchAll(/\[S(\d+)\](\()?/g));
+  const unknown =
+    !!draft && !target?.range && (!markers.length || markers.some((m) => m[2] || !sources[Number(m[1]) - 1]));
+  const describe = (file: Source) =>
+    file.path +
+    (file.line ? " · L" + file.line + (file.endLine && file.endLine !== file.line ? "–" + file.endLine : "") : "");
+  if (reading)
+    return (
+      <Button className="docs-return-answer" onClick={() => read(false)}>
+        {t("docs.returnAnswer")}
+      </Button>
+    );
   return (
     <ModalSurface label={title} onDismiss={cancel}>
       <div className="docs-shade">
@@ -161,6 +257,68 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   value={instruction}
                   onChange={(e) => prompt(e.target.value)}
                 />
+                {intent !== "update" && (
+                  <div className="docs-recall">
+                    {keywords === undefined ? (
+                      <Button size="small" disabled={running} onClick={() => void search(instruction)}>
+                        <ActionIcon name="search" />
+                        {t("docs.lookup")}
+                      </Button>
+                    ) : (
+                      <>
+                        <div className="docs-row">
+                          <input
+                            aria-label={t("docs.keywords")}
+                            placeholder={t("docs.keywords")}
+                            value={keywords}
+                            disabled={running}
+                            onChange={(e) => resetLookup(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                                e.preventDefault();
+                                void search(keywords);
+                              }
+                            }}
+                          />
+                          <Button
+                            size="small"
+                            disabled={running || !keywords.trim()}
+                            onClick={() => void search(keywords)}
+                          >
+                            {t("docs.lookup")}
+                          </Button>
+                          <Button size="small" variant="ghost" disabled={running} onClick={() => resetLookup()}>
+                            {t(searching ? "docs.cancel" : "docs.resetScope")}
+                          </Button>
+                        </div>
+                        <div role="status" aria-busy={!!searching}>
+                          {searching
+                            ? t(
+                                searching === "indexing"
+                                  ? "docs.indexing"
+                                  : searching === "verifying"
+                                    ? "docs.verifying"
+                                    : "docs.looking",
+                              )
+                            : found && !found.matched && !found.partial
+                              ? t("docs.unsupported")
+                              : null}
+                          {partial && <p>{t("docs.partial")}</p>}
+                          {!!found?.missing.length && (
+                            <p>
+                              {t("docs.unavailableSources")} {found.missing.join(", ")}
+                            </p>
+                          )}
+                          {!!found?.skipped.length && (
+                            <p>
+                              {t("docs.skippedSources")} {found.skipped.join(", ")}
+                            </p>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
                 <p className="docs-location">
                   <ActionIcon name="info" />
                   {t("docs.scope")}
@@ -169,17 +327,18 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   {t("docs.references")} · {sources.length}
                 </strong>
                 {sources.map((s, index) => (
-                  <div className="docs-row" key={s.path}>
+                  <div className="docs-row docs-source-row" key={s.path + ":" + s.line}>
                     <details>
                       <summary>
-                        S{index + 1} · {s.path} {s.selection && t("docs.selection")} {s.dirty && t("docs.draft")}
+                        S{index + 1} · {describe(s)} {s.selection && !s.range && t("docs.selection")}{" "}
+                        {s.dirty && t("docs.draft")}
                       </summary>
                       <pre>{s.text}</pre>
                     </details>
                     <Button
                       size="small"
-                      aria-label={t("docs.remove") + " " + s.path}
-                      disabled={running}
+                      aria-label={t("docs.remove") + " " + describe(s)}
+                      disabled={running || !!searching}
                       onClick={() => setSources(sources.filter((x) => x !== s))}
                     >
                       {t("docs.remove")}
@@ -188,7 +347,7 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                 ))}
                 {target && (
                   <strong>
-                    {t("docs.target")} · {target.path}
+                    {t("docs.target")} · {describe(target)}
                   </strong>
                 )}
                 <details>
@@ -205,22 +364,40 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   {target.path} · {t("docs.diff")}
                 </p>
               )}
-              <details>
-                <summary>{t("docs.references")}</summary>
-                {sources.map((file, index) => (
-                  <p key={file.path}>
-                    S{index + 1} · {file.path}
-                  </p>
-                ))}
-              </details>
-              <Editor label={title} value={draft} onChange={edit} original={target?.text} disabled={running} />
-              {/\[S(\d+)\](?!\()/g.test(
-                citations(
-                  draft,
-                  sources.map((s) => s.path),
-                  "out.md",
-                ),
-              ) && <p role="alert">{t("docs.unknown")}</p>}
+              {!!sources.length && (
+                <div className="docs-cited">
+                  {sources.map((file, index) => (
+                    <details key={file.path + ":" + file.line}>
+                      <summary>
+                        {markers.some((m) => !m[2] && Number(m[1]) === index + 1)
+                          ? "[S" + (index + 1) + "]"
+                          : "S" + (index + 1)}{" "}
+                        · {describe(file)}
+                      </summary>
+                      <div className="docs-row">
+                        <small>
+                          {t("docs.version")} {file.version.slice(-10)} {file.dirty && t("docs.draft")}
+                        </small>
+                        <Button size="small" disabled={running} onClick={() => void jump(file)}>
+                          {t("docs.openSource")}
+                        </Button>
+                      </div>
+                      <pre>{file.text}</pre>
+                    </details>
+                  ))}
+                </div>
+              )}
+              {partial && <p role="status">{t("docs.limitedAnswer")}</p>}
+              <Editor
+                label={title}
+                value={draft}
+                onChange={edit}
+                original={target?.text}
+                disabled={running}
+                citationCount={sources.length}
+                onCitation={(index) => void jump(sources[index])}
+              />
+              {unknown && <p role="alert">{t("docs.unverified")}</p>}
             </>
           )}
           {error && <p role="alert">{error}</p>}
@@ -231,13 +408,19 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
             {draft === undefined ? (
               <Button
                 busy={running}
-                disabled={!model || overLimit || !sources.length || (!instruction.trim() && intent === "ask")}
+                disabled={
+                  !model ||
+                  overLimit ||
+                  !!searching ||
+                  (!target?.range && !sources.length) ||
+                  (!instruction.trim() && (intent === "ask" || !!target?.range))
+                }
                 variant="primary"
                 onClick={() => {
                   void send();
                 }}
               >
-                {t(running ? "docs.loading" : "docs.send")}
+                {t(running ? "docs.loading" : partial ? "docs.sendPartial" : "docs.send")}
               </Button>
             ) : (
               <>

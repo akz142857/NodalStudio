@@ -1,8 +1,8 @@
 // Opt-in development-only latency probe. Serve this module only in a fixture window.
-// Replace FIXTURE_ROOT with the exact absolute path of a generated flat corpus.
+// Replace FIXTURE_ROOT with the authorized folder UUID of a generated flat corpus.
 const root = "FIXTURE_ROOT";
 const scope = ".docs-sidebar";
-const visible = () => document.querySelector(scope + " select")?.title === root;
+const visible = () => document.querySelector(scope)?.dataset.docsRoot === root;
 const output = document.createElement("div");
 output.style.cssText =
   "position:fixed;bottom:32px;right:12px;background:#141414;color:white;font:14px monospace;z-index:99999;white-space:pre;pointer-events:none";
@@ -11,6 +11,7 @@ let run = 0;
 let mounted;
 function report(message) {
   history.push(message);
+  window.dispatchEvent(new CustomEvent("docs-probe", { detail: message }));
   output.innerText = history.slice(-14).join("\n");
 }
 document.addEventListener(
@@ -37,16 +38,18 @@ document.addEventListener(
       const ok = () =>
         shown(row) &&
         (!target || row.title === target) &&
+        (!target || row.querySelector("small")?.textContent === (target === "离线新增.md" ? "3" : "7")) &&
+        (!query.startsWith("order ") || row.querySelector("small")?.textContent === "3") &&
         (!expected || row.textContent.includes("资料-" + expected + ".md"));
       function complete() {
         const status = pane?.querySelector(".docs-results-count");
         if (!status?.getBoundingClientRect().height || pane.querySelector("[aria-busy=true], .docs-progress")) return false;
-        if (pane.querySelector("p")) return false;
+        if (pane.querySelector(".docs-partial") || (!empty && pane.querySelector("p"))) return false;
         const rows = pane.querySelectorAll(".docs-hit");
         if (empty) return rows.length === 0 && /No matches|没有匹配|未找到|无匹配/.test(status.textContent);
         if (query.startsWith("e2eboth")) {
           return rows.length === 2 && ["资料-97861.md", "离线新增.md"].every((name) =>
-            Array.from(rows).some((hit) => hit.title === name && shown(hit)),
+            Array.from(rows).some((hit) => hit.title === name && shown(hit) && hit.querySelector("small")?.textContent === (name === "离线新增.md" ? "3" : "7")),
           );
         }
         return ok() && rows.length === 1;

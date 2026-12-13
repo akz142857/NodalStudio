@@ -27,6 +27,7 @@ export type ComposerSuggestion = {
   label: string;
   detail?: string;
   docPath?: string;
+  section?: import("../docs/sources").Source;
   rootId?: string;
 } & ({ reference: ComposerReference; command?: never } | { command: ComposerCommand; reference?: never });
 

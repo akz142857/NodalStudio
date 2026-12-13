@@ -8,7 +8,7 @@ import { isKeyboardComposing } from "../keyboard-composition";
 import { Editor } from "./Editor";
 import { isMedia, isText, leaf, type Session, type Tab } from "./session";
 import { citations } from "./links";
-import type { Source } from "./sources";
+import { checkSources, type Source } from "./sources";
 
 export type Operation = "width" | "move" | "trash" | "saveAs" | "discard" | "compare" | "review";
 export interface Task {
@@ -97,23 +97,27 @@ export function FileDialog({
     kind === "width"
       ? !!width && (!Number.isSafeInteger(Number(width)) || Number(width) <= 0)
       : hasName && (!leaf(name).trim() || (kind === "move" && name === path));
-  const content = !task.sources
-    ? text
-    : target.key === root.key
-      ? citations(
+  const content =
+    !task.sources || target.key !== root.key
+      ? text
+      : citations(
           text,
           task.sources.map((s) => s.path),
           filename,
-        )
-      : text.replace(/\[S(\d+)\](?!\()/g, (original: string, index: string) => {
-          const ref = task.sources?.[Number(index) - 1];
-          return ref ? leaf(ref.path) : original;
-        });
+          task.sources.map((s) => s.line),
+        );
   const refs =
     kind === "saveAs" &&
     content.match(/!?\[[^\]\n]*\]\([^)\n]*\)|\[\[.*?\]\]|(?:file:\/\/|\/Users\/|\/home\/|[A-Z]:\\)\S+/g);
+  const privateReference =
+    task.sources &&
+    target.key !== root.key &&
+    (/(?:file:\/\/|\/Users\/|\/home\/|[A-Z]:\\)/i.test(content) ||
+      task.sources.some(
+        (file) => content.includes(leaf(file.path)) || content.includes(encodeURIComponent(leaf(file.path))),
+      ));
   async function submit() {
-    if (running || invalid) return;
+    if (running || invalid || privateReference) return;
     if (kind === "width") {
       session.setContentWidth(tab!, width ? Number(width) : undefined);
       close();
@@ -142,14 +146,7 @@ export function FileDialog({
           if (tab.dirty) throw new Error(tab.error ?? "write");
           break;
         default:
-          for (const source of task.sources ?? []) {
-            const current = session.tabs.find((t) => t.path === source.path);
-            if (
-              source.version !== (await docs.read(root, source.path)).version ||
-              (current?.revision ?? 0) !== source.revision
-            )
-              throw new Error("changed");
-          }
+          if (task.sources) await checkSources(session, root, task.sources);
           await docs.copy(root, target, filename, content);
           if (target.key === root.key) await session.open(filename);
           break;
@@ -249,6 +246,7 @@ export function FileDialog({
           {kind === "saveAs" && (
             <>
               <p>{t("docs.export")}</p>
+              {privateReference && <p role="alert">{t("docs.privateReference")}</p>}
               <Editor label={title} value={text} onChange={edit} disabled={running} />
               {content !== text && (
                 <details>
@@ -280,7 +278,7 @@ export function FileDialog({
             <Button
               variant={kind === "trash" || kind === "discard" ? "danger" : "primary"}
               busy={running}
-              disabled={invalid}
+              disabled={invalid || !!privateReference}
               onClick={() => {
                 void submit();
               }}

@@ -570,3 +570,40 @@
   overflow: auto;
   white-space: pre-wrap;
 }
+
+.docs-recall .docs-row input {
+  flex: 1;
+}
+.docs-recall .ds-button svg {
+  width: 14px;
+  height: 14px;
+}
+.docs-cited {
+  max-height: 30vh;
+  overflow: auto;
+}
+.docs-cited summary,
+.docs-source-row summary {
+  cursor: pointer;
+  line-height: 1.6;
+}
+.docs-cited small {
+  color: var(--ds-secondary);
+}
+.docs-return-answer {
+  position: absolute;
+  z-index: 3;
+  right: 24px;
+  bottom: 36px;
+  box-shadow: var(--ds-shadow-dialog);
+}
+@media (max-width: 540px) {
+  .docs-recall .docs-row { flex-wrap: wrap; }
+  .docs-recall .docs-row input { flex-basis: 100%; }
+}
+
+.docs-citation {
+  cursor: pointer;
+  color: var(--ds-accent);
+  text-decoration: underline;
+}

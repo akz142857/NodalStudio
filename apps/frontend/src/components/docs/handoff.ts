@@ -9,7 +9,6 @@ export interface DocSource extends Source {
   rootId: string;
   folder: string;
   repo: string;
-  line?: number;
   epoch: number;
 }
 export interface DocOffer {
@@ -66,16 +65,21 @@ export async function snapshotDoc(
   session: Session,
   repo: string,
   path: string,
-  selection?: string,
+  selection?: string | Source,
   line?: number,
 ): Promise<DocSource> {
   const root = session.root;
   if (!root || session.busy) throw new Error("changed");
   const epoch = epochs.get(pair(root.key, repo)) ?? 0;
-  const [file] = await capture(session, [path], selection);
+  const section = typeof selection === "object" ? selection : undefined;
+  const file = section ?? (await capture(session, [path], typeof selection === "string" ? selection : undefined))[0];
+  if (section) {
+    if (section.path !== path) throw new Error("changed");
+    await checkSources(session, root, [file]);
+  }
   if (root !== session.root || !file.text.trim()) throw new Error("changed");
   if (file.text.length > DOCS_CONTEXT_LIMIT) throw new Error("limit");
-  return { ...file, id: crypto.randomUUID(), repo, folder: root.key, rootId: root.id, epoch, line };
+  return { ...file, id: crypto.randomUUID(), repo, folder: root.key, rootId: root.id, epoch, line: file.line ?? line };
 }
 
 export async function checkDocs(session: Session | undefined, repo: string, files: DocSource[]) {

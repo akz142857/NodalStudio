@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useEffectEvent, useRef, useState } from "react";
 import { EditorState, Compartment, Annotation, Transaction } from "@codemirror/state";
-import { EditorView, keymap, drawSelection } from "@codemirror/view";
+import { Decoration, EditorView, keymap, drawSelection } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { tags } from "@lezer/highlight";
@@ -42,11 +42,26 @@ interface Props {
   position?: Position;
   jump?: { line: number; column?: number };
   onReady?: (editor?: EditorView) => void;
+  onCitation?: (index: number) => void;
+  citationCount?: number;
 }
-export function Editor({ value, original, onChange, disabled = false, label, source, position, onReady, jump }: Props) {
+export function Editor({
+  value,
+  original,
+  onChange,
+  disabled = false,
+  label,
+  source,
+  position,
+  onReady,
+  jump,
+  onCitation,
+  citationCount = 0,
+}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [lock] = useState(() => new Compartment());
   const editor = useRef<EditorView | null>(null);
+  const cite = useEffectEvent((index: number) => onCitation?.(index));
   const change = useEffectEvent(onChange);
   const ready = useEffectEvent((view?: EditorView) => onReady?.(view));
   const initial = useEffectEvent(() => ({ value, position }));
@@ -60,6 +75,31 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
         extensions: [
           lock.of(EditorState.readOnly.of(false)),
           EditorView.lineWrapping,
+          ...(citationCount
+            ? [
+                EditorView.decorations.compute(["doc"], (state) => {
+                  const marks = [];
+                  for (const match of state.doc.toString().matchAll(/\[S([1-9]\d*)\](?!\()/g)) {
+                    if (Number(match[1]) > citationCount) continue;
+                    marks.push(
+                      Decoration.mark({ class: "docs-citation", attributes: { "data-source": match[1] } }).range(
+                        match.index,
+                        match.index + match[0].length,
+                      ),
+                    );
+                  }
+                  return Decoration.set(marks);
+                }),
+                EditorView.domEventHandlers({
+                  click(event) {
+                    const id = (event.target as Element).closest<HTMLElement>(".docs-citation")?.dataset.source;
+                    if (!id) return false;
+                    cite(Number(id) - 1);
+                    return true;
+                  },
+                }),
+              ]
+            : []),
           history(),
           drawSelection(),
           search({ top: true }),
@@ -97,7 +137,7 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
       view.destroy();
       editor.current = null;
     };
-  }, [label, original, lock]);
+  }, [label, original, lock, citationCount]);
   useLayoutEffect(() => {
     const view = editor.current;
     if (!view) return;

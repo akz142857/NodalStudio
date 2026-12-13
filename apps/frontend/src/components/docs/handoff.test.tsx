@@ -106,9 +106,19 @@ describe("Docs handoff", () => {
     });
     expect(view.result.current.suggestions.groups).toHaveLength(0);
     expect(search).not.toHaveBeenCalled();
-    view.rerender({ q: "docs/会员" });
+    view.rerender({ q: "docs/Refunds" });
     await waitFor(() => expect(view.result.current.suggestions.groups[0]?.items[0].docPath).toBe(source.path));
-    const request = search.mock.calls[0][1];
+    const section = view.result.current.suggestions.groups[0].items[0].section;
+    expect(section).toMatchObject({ line: 1, endLine: 2, text: "# Refunds\n30 days" });
+    const attached = await snapshotDoc(session, repo, source.path, section);
+    expect(attached.text).not.toContain("PRIVATE-APPENDIX");
+    await expect(checkDocs(session, repo, [attached])).resolves.toBeUndefined();
+    search.mockImplementation((_root, _request, term) =>
+      term === null ? Promise.resolve(null) : new Promise(() => {}),
+    );
+    view.rerender({ q: "docs/退款" });
+    await waitFor(() => expect(search.mock.calls.some((call) => call[2] === "退款")).toBe(true));
+    const request = search.mock.calls.find((call) => call[2] === "退款" && call[3])![1];
     view.rerender({ q: "" });
     expect(search).toHaveBeenCalledWith(session.root, request, null, true);
     await act(() => view.result.current.links.update({ kind: "unlink", folder: source.folder, repo }));

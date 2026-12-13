@@ -357,7 +357,7 @@ export function Matches({
           {results.hits.length ? t("docs.results") + " · " + results.hits.length : t("docs.empty")}
         </div>
       )}
-      {!pending && results?.partial && <p>{t("docs.partial")}</p>}
+      {!pending && results?.partial && <p className="docs-partial">{t("docs.partial")}</p>}
       {!pending && !results?.partial && !hits.length && <p>{t("docs.searchHint")}</p>}
       {hits.map((hit) => (
         <button
