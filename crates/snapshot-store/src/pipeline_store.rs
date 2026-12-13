@@ -2648,8 +2648,7 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
-        for (index, fp) in fingerprints.iter().enumerate() {
-            let attempt = index as i64 + 1;
+        for (attempt, fp) in (1_i64..).zip(fingerprints) {
             for engine in ["claude_code", "local_test", "codex"] {
                 if engine != "codex" {
                     assert!(claim(&store, "codex").await.is_none());
@@ -2691,30 +2690,21 @@ mod tests {
                         .await
                         .unwrap()
                 );
-                assert!(
-                    store
+                let result = serde_json::json!({"afterFingerprint": fp}).to_string();
+                // Replaying the same failed review must not schedule a second fix.
+                for accepted in [true, false] {
+                    let finished = store
                         .finish_pipeline_run_with_rework(
                             &run.id,
                             lease,
                             PipelineOutcome::Failed,
-                            &serde_json::json!({"afterFingerprint": fp}).to_string(),
-                            Some(&fix)
+                            &result,
+                            Some(&fix),
                         )
                         .await
-                        .unwrap()
-                );
-                assert!(
-                    !store
-                        .finish_pipeline_run_with_rework(
-                            &run.id,
-                            lease,
-                            PipelineOutcome::Failed,
-                            &serde_json::json!({"afterFingerprint": fp}).to_string(),
-                            Some(&fix)
-                        )
-                        .await
-                        .unwrap()
-                );
+                        .unwrap();
+                    assert_eq!(finished, accepted);
+                }
                 assert!(claim(&store, "claude_code").await.is_none());
                 assert!(
                     store
@@ -2729,25 +2719,12 @@ mod tests {
             store.list_pipeline_runs("repo").await.unwrap().len(),
             fingerprints.len() * 3
         );
+        let events = store.list_pipeline_events("repo", 0).await.unwrap();
         assert_eq!(
-            store
-                .list_pipeline_events("repo", 0)
-                .await
-                .unwrap()
-                .iter()
-                .filter(|e| e.kind == "rework")
-                .count(),
+            events.iter().filter(|e| e.kind == "rework").count(),
             fingerprints.len() - 1
         );
-        assert_eq!(
-            store
-                .list_pipeline_events("repo", 0)
-                .await
-                .unwrap()
-                .iter()
-                .any(|e| e.kind == "rework_stalled"),
-            stalled
-        );
+        assert_eq!(events.iter().any(|e| e.kind == "rework_stalled"), stalled);
     }
 
     #[tokio::test]
