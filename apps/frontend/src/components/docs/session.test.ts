@@ -52,15 +52,22 @@ describe("Docs lifecycle", () => {
   });
 
   it("keeps the search selection made while an earlier tab is restoring", async () => {
+    const chosen = (await session.open("chosen.md"))!;
+    session.togglePreview(chosen);
     const pending = deferred();
     vi.mocked(docs.read).mockReturnValueOnce(pending.promise);
     const next = new Session();
     const restoring = next.init();
-    await vi.waitFor(() => expect(docs.read).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(docs.read).toHaveBeenCalledTimes(3));
     await next.open("chosen.md", 7);
     pending.resolve(disk);
     await restoring;
-    expect(next.active).toMatchObject({ path: "chosen.md", line: 7 });
+    expect(next.active).toMatchObject({ path: "chosen.md", jump: { line: 7 }, preview: false });
+    const firstJump = next.active?.jump;
+    await next.open("chosen.md", 7);
+    expect(next.active?.jump).not.toBe(firstJump);
+    next.togglePreview(next.active!);
+    expect(next.active?.jump).toBeUndefined();
   });
 
   it("keeps newer input dirty across a slow save, then writes against the new version", async () => {

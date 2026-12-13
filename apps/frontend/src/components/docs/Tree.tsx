@@ -232,15 +232,32 @@ export function Tree({ root, revision, active, selected, choose, menu, hidden }:
   );
 }
 
+function highlight(text: string, term: string) {
+  if (!term) return text;
+  const start = text.toLowerCase().indexOf(term.toLowerCase());
+  if (start < 0) return text;
+  const end = start + term.length;
+  if (text.slice(start, end).toLowerCase() !== term.toLowerCase()) return text;
+  return (
+    <>
+      {text.slice(0, start)}
+      <mark>{text.slice(start, end)}</mark>
+      {text.slice(end)}
+    </>
+  );
+}
+
 export function Matches({
   root,
   term,
   byName,
+  opened = [],
   open,
 }: {
   root: Root;
   term: string;
   byName: boolean;
+  opened?: { path: string }[];
   open: (path: string, line?: number) => void;
 }) {
   const { t } = useI18n();
@@ -248,7 +265,7 @@ export function Matches({
   const [error, fail] = useState("");
   const [cancelled, cancel] = useState(false);
   useLayoutEffect(() => {
-    if (cancelled) return;
+    if (cancelled || !term.trim()) return;
     let live = true,
       settled = false,
       started = false;
@@ -276,11 +293,15 @@ export function Matches({
     };
   }, [root, term, byName, cancelled, t]);
   if (error) return <p role="alert">{error}</p>;
+  const idle = !term.trim();
+  const hits: Results["hits"] = idle ? opened : (results?.hits ?? []);
   const progress = results?.indexing;
   const pending = cancelled || !results || !!progress || !!results.restoring;
   return (
     <>
-      {pending ? (
+      {idle ? (
+        <p className="docs-results-count">{t(hits.length ? "docs.opened" : "docs.findHint")}</p>
+      ) : pending ? (
         <div className="docs-progress" role="status" aria-busy={!cancelled}>
           <span>
             {cancelled
@@ -308,7 +329,8 @@ export function Matches({
         </div>
       )}
       {!pending && results?.partial && <p>{t("docs.partial")}</p>}
-      {results?.hits.map((hit) => (
+      {!pending && !results?.partial && !hits.length && <p>{t("docs.searchHint")}</p>}
+      {hits.map((hit) => (
         <button
           className="docs-hit"
           key={hit.path + ":" + hit.line}
@@ -317,11 +339,13 @@ export function Matches({
         >
           <strong>
             <CodeFileIcon path={hit.path} />
-            {leaf(hit.path)}
-            {hit.line ? " · " + hit.line : ""}
+            <bdi>{highlight(leaf(hit.path), term)}</bdi>
+            {hit.line && <small>{hit.line}</small>}
           </strong>
-          {hit.path.includes("/") && <span dir="auto">{hit.path.slice(0, hit.path.lastIndexOf("/"))}</span>}
-          {hit.snippet && <span>{hit.snippet}</span>}
+          {hit.path.includes("/") && (
+            <span dir="auto">{highlight(hit.path.slice(0, hit.path.lastIndexOf("/")), term)}</span>
+          )}
+          {hit.snippet && <span>{highlight(hit.snippet, term)}</span>}
         </button>
       ))}
     </>

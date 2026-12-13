@@ -2,12 +2,14 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
   type RefObject,
   type CSSProperties,
 } from "react";
+import { flushSync } from "react-dom";
 import type { EditorView } from "@codemirror/view";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -60,6 +62,35 @@ interface Menu {
   y?: number;
   agent?: boolean;
 }
+function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
+  const { key, currentTarget: panel, target } = event;
+  if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Enter") return;
+  if (target instanceof HTMLInputElement) {
+    if (key === "ArrowUp") return;
+    const first = panel.querySelector<HTMLButtonElement>(".docs-hit");
+    if (!first && key === "Enter") return;
+    event.preventDefault();
+    if (key === "Enter") first?.click();
+    else (first ?? panel.querySelector<HTMLElement>(".docs-tree"))?.focus();
+  } else if (target instanceof HTMLButtonElement && target.matches(".docs-hit") && key !== "Enter") {
+    const rows = Array.from(panel.querySelectorAll<HTMLButtonElement>(".docs-hit"));
+    const index = rows.indexOf(target);
+    event.preventDefault();
+    if (key === "ArrowUp" && index === 0) panel.querySelector("input")?.focus();
+    else rows[index + (key === "ArrowDown" ? 1 : -1)]?.focus();
+  }
+}
+
+const folderName = (path: string) => path.split(/[\\/]/).at(-1) || path;
+function duplicates(paths: string[]) {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const path of paths) {
+    if (seen.has(path)) repeated.add(path);
+    seen.add(path);
+  }
+  return repeated;
+}
 const widthKey = "nodalstudio:docs-width";
 export default function DocsWorkspace({
   sidebarId,
@@ -91,7 +122,31 @@ export default function DocsWorkspace({
   const [editorHost] = useState(() => new EditorHost());
   const root = s.root,
     tab = s.active;
-  const searching = !!search || quick;
+  const searching = !!search.trim() || quick;
+  const modifier = usesAppleKeyboard() ? "⌘" : "Ctrl+";
+  const findKeys = usesAppleKeyboard() ? "⇧⌘F" : "Ctrl+Shift+F";
+  const main = useRef<HTMLElement>(null);
+  const [focusRequest, requestFocus] = useState(0);
+  const returnToDocument = () => requestFocus((request) => request + 1);
+  const focusDocument = useEffectEvent(() => {
+    if (!visible || !main.current || document.querySelector("dialog[open]")) return;
+    if (editorHost.view) editorHost.view.focus();
+    else {
+      const target =
+        main.current.querySelector<HTMLElement>(".docs-preview") ??
+        main.current.querySelector<HTMLElement>('.docs-tab[data-active="true"] > button') ??
+        document.getElementById(sidebarId)?.querySelector<HTMLElement>(".docs-tree");
+      target?.focus({ preventScroll: true });
+    }
+  });
+  useLayoutEffect(() => {
+    if (focusRequest) focusDocument();
+  }, [focusRequest]);
+  const resetSearch = () => {
+    query("");
+    byName(false);
+    compose(false);
+  };
   const tabStrip = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (visible)
@@ -159,8 +214,7 @@ export default function DocsWorkspace({
     const opened = await s.switchRoot(key, create);
     if (!opened) return;
     select([]);
-    query("");
-    byName(false);
+    resetSearch();
     setSidebar(true);
     if (opened.name && !reply) show({ kind: "new", path: opened.name });
   };
@@ -175,33 +229,46 @@ export default function DocsWorkspace({
     if (current.dirty && current.error) show({ kind: "discard", tab: current, path: current.path });
     else run(s.close(current));
   };
-  const choose = (path: string, multi = false, line?: number) => {
+  const choose = (path: string, multi = false, line?: number, focusAfter = false) => {
     if (multi) {
-      select((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]));
+      if (!isText(path)) return;
+      select((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev.filter(isText), path]));
       return;
     }
     select([path]);
-    run(s.open(path, line));
+    run(
+      s.open(path, line).then((opened) => {
+        if (opened && focusAfter) returnToDocument();
+      }),
+    );
     if (window.matchMedia?.("(max-width: 760px)").matches) setSidebar(false);
   };
   const focus = (name: boolean) => {
+    if (!root) return;
     byName(name);
-    setSidebar(true);
-    requestAnimationFrame(() => {
-      input.current?.focus();
-      input.current?.select();
-    });
+    // A paste can arrive before the next frame. Transfer focus within the shortcut event.
+    if (!input.current) flushSync(() => setSidebar(true));
+    input.current?.focus();
+    input.current?.select();
   };
   const hotkeys = useEffectEvent((e?: KeyboardEvent, native?: string) => {
     if (
       !visible ||
-      s.busy ||
       document.querySelector("dialog[open],[aria-modal=true]") ||
       document.activeElement?.closest(".global-note-panel") ||
       e?.defaultPrevented ||
       (e && isKeyboardComposing(e))
     )
       return;
+    if (root && e && (usesAppleKeyboard() ? e.metaKey : e.ctrlKey) && !e.altKey) {
+      const key = e.key.toLowerCase();
+      if ((!e.shiftKey && key === "p") || (e.shiftKey && key === "f")) {
+        e.preventDefault();
+        focus(key === "p");
+        return;
+      }
+    }
+    if (s.busy) return;
     if (native === "new") return create();
     if (native === "close" && tab) return closeTab(tab);
     if (!e) return;
@@ -217,11 +284,9 @@ export default function DocsWorkspace({
     }
     if (!(usesAppleKeyboard() ? e.metaKey : e.ctrlKey) || e.altKey) return;
     const key = e.key.toLowerCase();
-    if (e.shiftKey && key !== "f") return;
+    if (e.shiftKey) return;
     if (key === "s" && tab) run(s.save(tab));
     else if (key === "w" && tab) closeTab(tab);
-    else if (key === "p") focus(true);
-    else if (key === "f" && e.shiftKey) focus(false);
     else if (key === "n" || key === "t") create();
     else return;
     e.preventDefault();
@@ -274,7 +339,6 @@ export default function DocsWorkspace({
     editor.dispatch(
       editor.state.replaceSelection("[" + leaf(path).replace(/[[\]]/g, "") + "](" + relativeLink(tab.path, path) + ")"),
     );
-    editor.focus();
   }
   async function prepare(intent: Intent, paths: string[]) {
     const selection = editorHost.view?.state.selection.main;
@@ -297,57 +361,112 @@ export default function DocsWorkspace({
     const folder = entry?.folder ? path : parent(path);
     const paths = selected.includes(path) && selected.length > 1 ? selected : [path];
     const items: SchemaObjectMenuAction[] = [];
+    const assistant: SchemaObjectMenuAction[] = [];
     if (!entry?.folder && isText(path)) {
-      items.push(
-        { label: t("docs.ask"), run: () => run(prepare("ask", paths)) },
-        { label: t("docs.compose"), run: () => run(prepare("compose", paths)) },
-      );
-      if (tab && isText(tab.path) && paths.some((p) => p !== tab.path))
-        items.push({ label: t("docs.update"), run: () => run(prepare("update", paths)) });
-      if (m.agent) return items;
+      if (entry || m.agent) {
+        assistant.push(
+          { label: t("docs.ask"), leading: <ActionIcon name="comment" />, run: () => run(prepare("ask", paths)) },
+          {
+            label: t("docs.compose"),
+            leading: <ActionIcon name="documents" />,
+            run: () => run(prepare("compose", paths)),
+          },
+        );
+        if (tab && isText(tab.path) && paths.some((p) => p !== tab.path))
+          assistant.push({
+            label: t("docs.update"),
+            leading: <ActionIcon name="edit" />,
+            run: () => run(prepare("update", paths)),
+          });
+        if (m.agent) return assistant;
+      }
       if (path === tab?.path) {
         items.push(
-          { label: t("docs.saveAs"), separatorBefore: true, run: () => show({ kind: "saveAs", path, text: tab.text }) },
-          { label: t("docs.copy"), run: () => run(navigator.clipboard.writeText(tab.text)) },
+          {
+            label: t("docs.saveAs"),
+            leading: <ActionIcon name="save" />,
+            run: () => show({ kind: "saveAs", path, text: tab.text }),
+          },
+          {
+            label: t("docs.copy"),
+            leading: <ActionIcon name="copy" />,
+            run: () => run(navigator.clipboard.writeText(tab.text)),
+          },
         );
         if (!tab.preview)
           items.push(
-            { label: t("docs.source"), checkbox: true, checked: source, run: () => toggleSource(!source) },
-            { label: t("docs.link"), run: () => linkTo({ term: "" }) },
+            {
+              label: t("docs.source"),
+              leading: <ActionIcon name="code" />,
+              checkbox: true,
+              checked: source,
+              run: () => toggleSource(!source),
+            },
+            { label: t("docs.link"), leading: <ActionIcon name="relationships" />, run: () => linkTo({ term: "" }) },
           );
       }
     }
     items.push(
-      { label: t("docs.new"), separatorBefore: !!items.length, run: () => create(folder) },
-      { label: t("docs.folder"), run: () => create(folder, true) },
+      {
+        label: t("docs.new"),
+        leading: <ActionIcon name="documentAdd" />,
+        separatorBefore: !!items.length,
+        run: () => create(folder),
+      },
+      { label: t("docs.folder"), leading: <ActionIcon name="folderAdd" />, run: () => create(folder, true) },
     );
     if (path)
-      items.push(
-        { label: t("docs.move"), run: () => show({ kind: "move", path }) },
-        { label: t("docs.trash"), danger: true, run: () => show({ kind: "trash", path }) },
-      );
+      items.push({
+        label: t("docs.move"),
+        leading: <ActionIcon name="edit" />,
+        run: () => show({ kind: "move", path }),
+      });
+    if (assistant.length) {
+      assistant[0].separatorBefore = true;
+      items.push(...assistant);
+    }
+    if (path)
+      items.push({
+        label: t("docs.trash"),
+        leading: <ActionIcon name="trash" />,
+        separatorBefore: true,
+        danger: true,
+        run: () => show({ kind: "trash", path }),
+      });
     return items;
   }
+  const repeatedFolders = duplicates(s.folders.map((item) => folderName(item.path)));
+  const repeatedFiles = duplicates(s.tabs.map((item) => leaf(item.path)));
   const empty = (
     <section className="docs-empty">
-      <ActionIcon name="documents" />
-      <h2>{t("docs.title")}</h2>
-      <p>{root ? root.path : t(reply ? "docs.replyFolder" : "docs.intro")}</p>
-      <div>
+      <ActionIcon name={root ? "folderOpen" : "documents"} />
+      <h2 title={root?.path}>{root ? folderName(root.path) : t("docs.title")}</h2>
+      <p>{t(root ? "docs.start" : reply ? "docs.replyFolder" : "docs.intro")}</p>
+      <div className="ds-surface">
         <Button variant="primary" onClick={() => (root ? create() : run(toggleFolder()))}>
+          <ActionIcon name={root ? "documentAdd" : "folderOpen"} />
           {t(root ? "docs.new" : "docs.open")}
         </Button>
         {reply && !root ? (
           <Button onClick={consumeReply}>{t("docs.cancel")}</Button>
         ) : (
-          <Button onClick={() => (root ? run(toggleFolder()) : create())}>{t(root ? "docs.open" : "docs.new")}</Button>
+          <Button onClick={() => (root ? focus(true) : create())}>
+            <ActionIcon name={root ? "search" : "documentAdd"} />
+            {t(root ? "docs.quick" : "docs.new")}
+            {root && <kbd>{modifier}P</kbd>}
+          </Button>
         )}
       </div>
       {!root && s.folders.length > 0 && (
         <div className="docs-recent">
+          <small>{t("docs.recent")}</small>
           {s.folders.slice(0, 5).map((f) => (
             <button type="button" className="docs-hit" key={f.key} onClick={() => run(toggleFolder(f.key))}>
-              {f.path}
+              <strong>
+                <ActionIcon name="folder" />
+                {folderName(f.path)}
+              </strong>
+              <span title={f.path}>{f.path}</span>
             </button>
           ))}
         </div>
@@ -359,7 +478,22 @@ export default function DocsWorkspace({
     <div className="docs-workspace" style={{ "--docs-width": width + "px" } as CSSProperties}>
       {root && sidebar && (
         <>
-          <aside id={sidebarId} className="docs-sidebar">
+          <aside
+            id={sidebarId}
+            className="docs-sidebar"
+            onKeyDown={(e) => {
+              if (e.defaultPrevented || isKeyboardComposing(e.nativeEvent)) return;
+              if (e.key !== "Escape") return navigateMatches(e);
+              if (searching || e.target === input.current) {
+                e.preventDefault();
+                resetSearch();
+                returnToDocument();
+              } else if (selected.length > 1) {
+                e.preventDefault();
+                select([]);
+              }
+            }}
+          >
             <header className="docs-row">
               <ActionIcon name="folderOpen" />
               <select
@@ -372,13 +506,18 @@ export default function DocsWorkspace({
               >
                 {s.folders.map((f) => (
                   <option key={f.key} value={f.key}>
-                    {f.path.split(/[\\/]/).at(-1)}
+                    {repeatedFolders.has(folderName(f.path)) ? f.path : folderName(f.path)}
                   </option>
                 ))}
                 <option value="">{t("docs.open")}</option>
                 <option value="close">{t("docs.closeFolder")}</option>
               </select>
-              <IconButton label={t("docs.new")} icon="documentAdd" onClick={() => create()} />
+              <IconButton
+                label={t("docs.new")}
+                description={modifier + "N"}
+                icon="documentAdd"
+                onClick={() => create()}
+              />
               <IconButton label={t("docs.folder")} icon="folderAdd" onClick={() => create("", true)} />
               {!root.watching && (
                 <IconButton label={t("docs.refresh")} icon="refresh" onClick={() => run(s.poll(true))} />
@@ -389,35 +528,27 @@ export default function DocsWorkspace({
               <input
                 ref={input}
                 type="search"
-                placeholder={t(quick ? "docs.quick" : "docs.search")}
+                placeholder={t(quick ? "docs.findFile" : "docs.search")}
+                spellCheck={false}
+                autoComplete="off"
                 aria-label={t(quick ? "docs.quick" : "docs.search")}
                 value={search}
                 onChange={(e) => query(e.target.value)}
                 onCompositionStart={() => compose(true)}
                 onCompositionEnd={() => compose(false)}
-                onKeyDown={(e) => {
-                  if (isKeyboardComposing(e.nativeEvent)) return;
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    query("");
-                    byName(false);
-                    e.currentTarget.blur();
-                  }
-                  if (e.key === "ArrowDown" || e.key === "Enter") {
-                    const first = e.currentTarget.closest("aside")?.querySelector<HTMLButtonElement>(".docs-hit");
-                    if (first) {
-                      e.preventDefault();
-                      if (e.key === "Enter") first.click();
-                      else first.focus();
-                    }
-                  }
-                }}
               />
-              {!search && (
-                <kbd>
-                  {usesAppleKeyboard() ? "⌘" : "Ctrl+"}
-                  {quick ? "P" : usesAppleKeyboard() ? "⇧F" : "Shift+F"}
-                </kbd>
+              {quick || search ? (
+                <IconButton
+                  label={t("docs.closeSearch")}
+                  icon="close"
+                  description="Esc"
+                  onClick={() => {
+                    resetSearch();
+                    input.current?.focus();
+                  }}
+                />
+              ) : (
+                <kbd aria-hidden="true">{findKeys}</kbd>
               )}
             </div>
             {searching && (
@@ -426,8 +557,8 @@ export default function DocsWorkspace({
                 label={t("docs.scopeSearch")}
                 value={quick ? "name" : "text"}
                 options={[
-                  { value: "text", label: t("docs.body") },
-                  { value: "name", label: t("docs.filename") },
+                  { value: "text", label: t("docs.body"), title: findKeys },
+                  { value: "name", label: t("docs.filename"), title: modifier + "P" },
                 ]}
                 onChange={(v) => focus(v === "name")}
               />
@@ -448,44 +579,28 @@ export default function DocsWorkspace({
               />
             </div>
             {searching && !composing && (
-              <div
-                className="docs-scroll docs-matches"
-                onKeyDown={(e) => {
-                  if (isKeyboardComposing(e.nativeEvent)) return;
-                  if (e.key === "Escape") {
-                    query("");
-                    byName(false);
-                    input.current?.focus();
-                    return;
-                  }
-                  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-                  const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(".docs-hit"));
-                  const index = rows.indexOf(e.target as HTMLButtonElement);
-                  if (index < 0) return;
-                  e.preventDefault();
-                  if (e.key === "ArrowUp" && index === 0) input.current?.focus();
-                  else rows[index + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
-                }}
-              >
+              <div className="docs-scroll docs-matches">
                 <Matches
                   key={JSON.stringify([root.id, s.searchRevision, search, quick])}
                   root={root}
                   byName={quick}
                   term={search}
+                  opened={s.tabs}
                   open={(path, line) => {
-                    choose(path, false, line);
-                    if (quick) {
-                      byName(false);
-                      query("");
-                    }
+                    choose(path, false, line, true);
+                    if (quick) resetSearch();
                   }}
                 />
               </div>
             )}
             {selected.length > 1 && (
-              <Button onClick={() => run(prepare("compose", selected))}>
-                {t("docs.compose")} · {selected.length}
-              </Button>
+              <div className="docs-row docs-selection ds-surface">
+                <Button onClick={() => run(prepare("compose", selected))}>
+                  <ActionIcon name="agent" />
+                  {t("docs.compose")} · {selected.length}
+                </Button>
+                <IconButton icon="close" label={t("docs.clearSelection")} onClick={() => select([])} />
+              </div>
             )}
             {root.git && (
               <button
@@ -515,9 +630,9 @@ export default function DocsWorkspace({
       {root && sidebar && (
         <button className="docs-scrim" aria-label={t("docs.close")} onClick={() => setSidebar(false)} />
       )}
-      <main className="docs-main">
+      <main ref={main} className="docs-main">
         {s.error && (
-          <div role="alert" className="docs-row docs-alert">
+          <div role="alert" className="docs-row docs-alert ds-surface">
             {errorText(t, s.error)}
             <IconButton
               icon="close"
@@ -555,11 +670,17 @@ export default function DocsWorkspace({
                           ●
                         </span>
                       )}
-                      <span>{leaf(item.path)}</span>
+                      <span>
+                        {leaf(item.path)}
+                        {repeatedFiles.has(leaf(item.path)) && (
+                          <small> · {parent(item.path) || folderName(root.path)}</small>
+                        )}
+                      </span>
                     </button>
                     <IconButton
                       icon="close"
-                      label={t("docs.close") + " " + leaf(item.path)}
+                      label={t("docs.close") + " " + item.path}
+                      description={tab === item ? modifier + "W" : undefined}
                       onClick={() => closeTab(item)}
                     />
                   </div>
@@ -581,15 +702,24 @@ export default function DocsWorkspace({
                   />
                   <IconButton
                     icon="agent"
+                    aria-haspopup="menu"
+                    aria-expanded={!!menu?.agent}
                     label={t("docs.ask")}
                     onClick={(e) => popup({ origin: e.currentTarget, agent: true })}
                   />
                 </>
               )}
-              <IconButton icon="more" label={t("docs.actions")} onClick={(e) => popup({ origin: e.currentTarget })} />
+              <IconButton
+                icon="more"
+                aria-haspopup="menu"
+                aria-expanded={!!menu && !menu.agent && !menu.entry}
+                label={t("docs.actions")}
+                onClick={(e) => popup({ origin: e.currentTarget })}
+              />
             </header>
             {tab.error && (
-              <div role="alert" className="docs-row docs-alert">
+              <div role="alert" className="docs-row docs-alert ds-surface">
+                <ActionIcon name="warning" />
                 {errorText(t, tab.error)}
                 {tab.conflict ? (
                   <>
@@ -611,6 +741,7 @@ export default function DocsWorkspace({
                 key={root.id + tab.path}
                 root={root}
                 text={tab.text}
+                position={tab}
                 path={tab.path}
                 navigate={(href) => run(navigate(href))}
                 external={openExternal}
@@ -626,7 +757,7 @@ export default function DocsWorkspace({
                 onReady={(editor) => {
                   editorHost.attach(editor);
                 }}
-                line={tab.line}
+                jump={tab.jump}
                 position={tab}
               />
             )}
@@ -634,8 +765,10 @@ export default function DocsWorkspace({
               <footer className="docs-row docs-status">
                 <span title={tab.path}>{tab.path.split("/").join("  ›  ")}</span>
                 <span role="status">
-                  {!tab.dirty && !tab.saving && <ActionIcon name="check" />}
-                  {t(tab.saving ? "docs.saving" : tab.dirty ? "docs.unsaved" : "docs.saved")}
+                  {!tab.dirty && !tab.saving && !tab.error && <ActionIcon name="check" />}
+                  {tab.error && !tab.dirty
+                    ? errorText(t, tab.error)
+                    : t(tab.saving ? "docs.saving" : tab.dirty ? "docs.unsaved" : "docs.saved")}
                 </span>
               </footer>
             )}
@@ -660,6 +793,10 @@ export default function DocsWorkspace({
         <FileDialog
           task={task}
           session={s}
+          onCreated={() => {
+            resetSearch();
+            returnToDocument();
+          }}
           close={() => {
             show(undefined);
             select([]);
@@ -690,8 +827,16 @@ export default function DocsWorkspace({
       {root && link && (
         <ModalSurface label={t("docs.choose")} onDismiss={() => linkTo(undefined)}>
           <div className="docs-shade">
-            <section className="docs-dialog ds-surface">
-              <h3>{t("docs.choose")}</h3>
+            <section
+              className="docs-dialog ds-surface"
+              onKeyDown={(e) => {
+                if (!e.defaultPrevented && !isKeyboardComposing(e.nativeEvent)) navigateMatches(e);
+              }}
+            >
+              <h3 className="docs-row">
+                <ActionIcon name="relationships" />
+                {t("docs.choose")}
+              </h3>
               {link.choices ? (
                 link.choices.map((path) => (
                   <Button
@@ -708,9 +853,15 @@ export default function DocsWorkspace({
                 <>
                   <input
                     data-modal-focus
-                    placeholder={t("docs.quick")}
-                    value={link.term}
-                    onChange={(e) => linkTo({ term: e.target.value })}
+                    aria-label={t("docs.quick")}
+                    placeholder={t("docs.findFile")}
+                    autoComplete="off"
+                    spellCheck={false}
+                    defaultValue={link.term}
+                    onCompositionEnd={(e) => linkTo({ term: e.currentTarget.value })}
+                    onChange={(e) => {
+                      if (!(e.nativeEvent as InputEvent).isComposing) linkTo({ term: e.target.value });
+                    }}
                   />
                   <div className="docs-scroll">
                     <Matches
@@ -718,9 +869,11 @@ export default function DocsWorkspace({
                       root={root}
                       byName
                       term={link.term}
+                      opened={s.tabs.filter((item) => item !== tab)}
                       open={(path) => {
                         linkTo(undefined);
                         insert(path);
+                        returnToDocument();
                       }}
                     />
                   </div>

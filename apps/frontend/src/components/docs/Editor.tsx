@@ -40,10 +40,10 @@ interface Props {
   label: string;
   source?: boolean;
   position?: Position;
-  line?: number;
+  jump?: { line: number };
   onReady?: (editor?: EditorView) => void;
 }
-export function Editor({ value, original, onChange, disabled = false, label, source, position, onReady, line }: Props) {
+export function Editor({ value, original, onChange, disabled = false, label, source, position, onReady, jump }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [lock] = useState(() => new Compartment());
   const editor = useRef<EditorView | null>(null);
@@ -110,10 +110,10 @@ export function Editor({ value, original, onChange, disabled = false, label, sou
   }, [value]);
   useLayoutEffect(() => {
     const view = editor.current;
-    if (!view || !line) return;
-    const pos = view.state.doc.line(Math.min(line, view.state.doc.lines)).from;
+    if (!view || !jump) return;
+    const pos = view.state.doc.line(Math.min(jump.line, view.state.doc.lines)).from;
     view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "center" }) });
-  }, [line, position]);
+  }, [jump]);
   return <div ref={host} className={"docs-editor" + (source ? " is-source" : "")} />;
 }
 
@@ -178,16 +178,27 @@ export function Preview({
   path,
   root,
   navigate,
+  position,
   external,
 }: {
   text: string;
   path: string;
   root: Root;
+  position?: { previewScroll?: number };
   navigate: (url: string) => void;
   external: (url: string) => void;
 }) {
+  const article = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const node = article.current;
+    if (!node || !position) return;
+    node.scrollTop = position.previewScroll ?? 0;
+    return () => {
+      position.previewScroll = node.scrollTop;
+    };
+  }, [position]);
   return (
-    <article className="docs-preview code-review-markdown-article">
+    <article ref={article} tabIndex={-1} aria-label={path} className="docs-preview code-review-markdown-article">
       <MarkdownContent
         text={wikiLinks(text)}
         onCopy={(value) => {

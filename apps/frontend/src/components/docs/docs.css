@@ -141,6 +141,7 @@
 }
 .docs-hit {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 3px;
   overflow-wrap: anywhere;
 }
@@ -179,19 +180,21 @@
 .docs-tablist {
   align-self: stretch;
   overflow: auto;
-  gap: 0;
+  gap: 4px;
   flex: 1;
   scrollbar-width: none;
 }
 .docs-tab {
+  gap: 2px;
   height: 30px;
   flex: none;
   max-width: 220px;
-  padding-inline: 6px;
+  padding-inline: 6px 2px;
   border-radius: var(--ds-radius-control);
   font-size: var(--ds-text-control);
 }
 .docs-tab[data-active="true"] {
+  box-shadow: 0 1px 3px var(--ds-separator);
   background: var(--ds-surface);
   font-weight: 600;
 }
@@ -201,10 +204,12 @@
 .docs-status {
   justify-content: space-between;
   gap: 12px;
-  padding: 4px 12px;
+  padding: 5px 14px;
   border-top: 1px solid var(--ds-separator);
 }
 .docs-status span:last-child {
+  max-width: 70%;
+  overflow-wrap: anywhere;
   flex: none;
 }
 .docs-alert {
@@ -226,7 +231,7 @@
 .docs-empty > svg {
   width: 46px;
   height: 46px;
-  color: var(--ds-secondary);
+  color: var(--ds-accent);
 }
 .docs-empty h2,
 .docs-empty p,
@@ -327,6 +332,32 @@
   width: min(780px, 92vw);
   height: 82vh;
 }
+.docs-dialog h3 svg,
+.docs-location svg,
+.docs-empty button svg,
+.docs-alert > svg,
+.docs-selection button svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.docs-location {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 1.4;
+}
+.docs-location svg,
+.docs-dialog h3 svg {
+  color: var(--ds-accent);
+}
+.docs-selection .ds-button {
+  flex: 1;
+}
+.docs-empty kbd {
+  font: inherit;
+  color: var(--ds-secondary);
+}
 .docs-dialog label,
 .docs-dialog .docs-scroll {
   display: flex;
@@ -336,8 +367,16 @@
 .docs-dialog .docs-scroll > * {
   flex: none;
 }
-.docs-dialog .docs-row {
+.docs-dialog div.docs-row {
   justify-content: space-between;
+  align-items: flex-start;
+}
+.docs-dialog .docs-row > details {
+  min-width: 0;
+  flex: 1;
+}
+.docs-dialog .docs-row > .ds-button {
+  flex: none;
 }
 .docs-dialog textarea {
   resize: vertical;
@@ -386,23 +425,31 @@
 .docs-scrim {
   display: none;
 }
-.docs-recent {
-  flex-direction: column;
+.docs-empty .docs-recent {
+  flex-flow: column nowrap;
+  gap: 2px;
+  width: 100%;
+  border-top: 1px solid var(--ds-separator);
+  padding-top: 12px;
+  text-align: start;
   align-items: stretch;
   max-width: 100%;
 }
-.docs-recent .docs-hit {
-  color: var(--ds-secondary);
-  overflow-wrap: anywhere;
+.docs-recent small {
+  padding-inline: 8px;
+}
+.docs-recent svg {
+  color: var(--ds-accent);
 }
 .docs-search .icon-action,
 .docs-tabs > .icon-action,
 .docs-sidebar header .icon-action {
   flex: none;
 }
-.docs-sidebar .docs-search .icon-button,
-.docs-sidebar header .icon-button,
-.docs-tabs .icon-button {
+.docs-workspace .icon-button {
+  flex: none;
+  padding: 0;
+  border: 0;
   width: var(--ds-control-height);
   height: var(--ds-control-height);
 }
@@ -467,6 +514,10 @@
 .docs-search:focus-within {
   box-shadow: 0 0 0 2px var(--ds-accent);
 }
+.docs-search input::-webkit-search-cancel-button,
+.docs-search input::-webkit-search-decoration {
+  appearance: none;
+}
 .docs-search input:focus-visible {
   outline: none;
   box-shadow: none;
@@ -494,13 +545,16 @@
 }
 .docs-scope button {
   flex: 1;
-  justify-content: center;
 }
 .docs-tabs .docs-view {
   flex: none;
 }
 .docs-tabs .docs-view button,
 .docs-sidebar .docs-scope button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   font-size: var(--ds-text-control);
   min-height: 24px;
   padding: 2px 8px;
@@ -509,11 +563,19 @@
   width: 14px;
   height: 14px;
 }
-.docs-tabs .docs-tablist {
-  gap: 4px;
+@media (hover: hover) and (pointer: fine) {
+  .docs-tab[data-active="false"]:not(:hover, :focus-within) .icon-button {
+    opacity: 0;
+  }
 }
-.docs-tab[data-active="true"] {
-  box-shadow: 0 1px 3px var(--ds-separator);
+.docs-tab small {
+  font-size: inherit;
+  color: var(--ds-secondary);
+  font-weight: 400;
+}
+.docs-tab .icon-button svg {
+  width: 13px;
+  height: 13px;
 }
 .docs-tab > button:first-child > span:last-child {
   overflow: hidden;
@@ -539,9 +601,7 @@
   height: 14px;
   flex: none;
 }
-.docs-status {
-  padding: 5px 14px;
-}
+
 .docs-matches .docs-hit {
   padding: 8px;
 }
@@ -550,10 +610,29 @@
   font-weight: 600;
 }
 .docs-hit span {
+  padding-inline-start: 19px;
+}
+.docs-hit span,
+.docs-hit bdi {
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
   display: block;
+}
+.docs-hit small {
+  margin-inline-start: auto;
+  font: var(--ds-text-caption) var(--ds-font-mono);
+  color: var(--ds-secondary);
+}
+.docs-hit mark {
+  background: var(--ds-selection-strong);
+  color: var(--ds-selection-strong-text);
+  border-radius: var(--ds-radius-small);
+}
+.docs-matches > p {
+  margin: 0;
+  padding: 4px 8px 8px;
+  font-size: var(--ds-text-control);
 }
 .docs-hit:focus-visible {
   outline: 2px solid var(--ds-accent);
@@ -564,7 +643,7 @@
   flex: none;
 }
 @media (max-width: 880px) {
-  .docs-view button svg {
+  .docs-tabs .docs-view button svg {
     display: none;
   }
 }

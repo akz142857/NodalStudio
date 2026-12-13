@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { usesAppleKeyboard } from "../command-shortcuts";
+import DocsWorkspace from "./DocsWorkspace";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -71,7 +74,12 @@ describe("Docs review", () => {
   it("allows removing sources, previews one change and writes only on approval", async () => {
     const send = await setup();
     expect(send).not.toHaveBeenCalled();
-    fireEvent.click(screen.getAllByText("Remove")[1]);
+    const preview = screen.getByText("Review the exact messages").closest("details")!;
+    expect(preview).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByText("Review the exact messages"));
+    expect(preview).toHaveTextContent("secret.md");
+    fireEvent.click(screen.getByRole("button", { name: "Remove secret.md" }));
+    expect(preview).not.toHaveTextContent("secret.md");
     fireEvent.click(screen.getByText("Send"));
     const apply = await screen.findByText("Apply changes");
     expect(send.mock.calls[0][0].messages[1].content).not.toContain("secret");
@@ -146,4 +154,100 @@ describe("Docs review", () => {
     expect(media).not.toHaveBeenCalled();
     expect(document.querySelector("img")).toBeNull();
   });
+});
+
+it("creates a Markdown document in the chosen subfolder without submitting an IME composition", async () => {
+  const session = base();
+  const copy = vi.spyOn(docs, "copy").mockResolvedValue();
+  const onCreated = vi.fn();
+  render(
+    <FileDialog
+      task={{ kind: "new", path: "合同/" }}
+      session={session}
+      close={vi.fn()}
+      review={vi.fn()}
+      onCreated={onCreated}
+    />,
+  );
+  const input = screen.getByRole("textbox", { name: "Document name" });
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.change(input, { target: { value: " 需求 " } });
+  expect(screen.getByText(/合同\/需求\.md/)).toBeInTheDocument();
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(copy).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+  expect(copy).toHaveBeenCalledWith(root, root, "合同/需求.md", "");
+  expect(session.active?.path).toBe("合同/需求.md");
+});
+
+it("preserves the folder and extension when renaming and clears stale errors", async () => {
+  const session = base();
+  vi.spyOn(docs, "search").mockResolvedValue(null);
+  vi.spyOn(session, "manage").mockRejectedValue(new Error("exists"));
+  render(
+    <FileDialog task={{ kind: "move", path: "资料/项目.v1.md" }} session={session} close={vi.fn()} review={vi.fn()} />,
+  );
+  const input = screen.getByRole<HTMLInputElement>("textbox");
+  expect(input.value.slice(input.selectionStart!, input.selectionEnd!)).toBe("项目.v1");
+  fireEvent.change(input, { target: { value: "资料/项目.v2.md" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await screen.findByRole("alert");
+  fireEvent.change(input, { target: { value: "资料/项目.v3.md" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("moves focus within the shortcut event, respects composition and returns to the tree on Escape", async () => {
+  localStorage.setItem("nodalstudio:docs-last", root.key);
+  vi.spyOn(docs, "folders").mockResolvedValue([root]);
+  vi.spyOn(docs, "open").mockResolvedValue(root);
+  vi.spyOn(docs, "drafts").mockResolvedValue([]);
+  vi.spyOn(docs, "revision").mockResolvedValue(1);
+  vi.spyOn(docs, "list").mockResolvedValue({ total: 1, entries: [{ path: "目录.md", folder: false }] });
+  vi.spyOn(docs, "search").mockResolvedValue({ hits: [], partial: false });
+  function Workspace() {
+    const [sidebar, setSidebar] = useState(true);
+    return (
+      <DocsWorkspace
+        sidebarId="sidebar"
+        sidebar={sidebar}
+        setSidebar={setSidebar}
+        quitRef={{ current: vi.fn() }}
+        consumeReply={vi.fn()}
+        openExternal={vi.fn()}
+        onReview={vi.fn()}
+        showDocs={vi.fn()}
+      />
+    );
+  }
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Workspace />
+    </QueryClientProvider>,
+  );
+  await screen.findByText("目录.md");
+  const tree = screen.getByRole("tree");
+  tree.focus();
+  const keys = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
+  fireEvent.keyDown(tree, { ...keys, key: "p", isComposing: true });
+  expect(tree).toHaveFocus();
+  fireEvent.keyDown(tree, { ...keys, key: "p" });
+  const input = screen.getByRole("searchbox");
+  expect(input).toHaveFocus();
+  expect(docs.search).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+  expect(input).toHaveFocus();
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(tree).toHaveFocus();
+  fireEvent.keyDown(tree, { ...keys, shiftKey: true, key: "F" });
+  expect(input).toHaveFocus();
+  fireEvent.change(input, { target: { value: "测试" } });
+  expect(await screen.findByText("No matches")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Close search" }));
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("");
+  expect(tree).toBeVisible();
 });

@@ -11,8 +11,9 @@ export interface Tab extends Draft {
   conflict?: DocumentText;
   error?: string;
   saving?: boolean;
-  line?: number;
+  jump?: { line: number };
   scroll?: number;
+  previewScroll?: number;
   cursor?: number;
   revision: number;
 }
@@ -38,6 +39,7 @@ export class Session {
     this.emit();
   }
   togglePreview(tab: Tab) {
+    tab.jump = undefined;
     tab.preview = !tab.preview;
     this.persist();
     this.emit();
@@ -146,7 +148,7 @@ export class Session {
       const drafts = await docs.drafts(next);
       for (const hint of layout.tabs) {
         const tab = await this.loadTab(next, hint.path).catch(() => undefined);
-        if (tab) {
+        if (tab && tab !== this.active) {
           tab.scroll = hint.scroll;
           tab.cursor = hint.cursor;
           tab.preview = !!hint.preview;
@@ -210,7 +212,7 @@ export class Session {
     }
     if (tab && this.root === root) {
       this.active = tab;
-      tab.line = line;
+      tab.jump = line ? { line } : undefined;
       if (line) {
         tab.preview = false;
       }

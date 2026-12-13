@@ -4,8 +4,10 @@ import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { docs, type Root } from "../../platform/docs";
 import { errorText } from "./error";
+import { ActionIcon } from "../ActionIcon";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { Editor } from "./Editor";
-import { isText, leaf, type Session, type Tab } from "./session";
+import { isMedia, isText, leaf, type Session, type Tab } from "./session";
 import { citations } from "./links";
 import type { Source } from "./sources";
 
@@ -60,7 +62,9 @@ export function FileDialog({
   session,
   close,
   review,
+  onCreated,
 }: {
+  onCreated?: () => void;
   task: Task;
   session: Session;
   close: () => void;
@@ -70,7 +74,9 @@ export function FileDialog({
   const root = session.root!;
   const { kind, path, tab } = task;
   const [compared] = useState(tab?.conflict);
-  const [name, rename] = useState(path);
+  const creating = kind === "new" || kind === "folder";
+  const prefix = creating && path.endsWith("/") ? path : "";
+  const [name, rename] = useState(prefix ? "" : path);
   const [destination, choose] = useState(root.key);
   const [text, edit] = useState(task.text ?? tab?.text ?? "");
   const [error, fail] = useState("");
@@ -91,7 +97,9 @@ export function FileDialog({
       } as const
     )[kind],
   );
-  const filename = (kind === "new" || kind === "saveAs") && !isText(name) ? name + ".md" : name;
+  const relative = prefix + (creating ? name.trim() : name);
+  const filename = (kind === "new" || kind === "saveAs") && !isText(relative) ? relative + ".md" : relative;
+  const invalid = hasName && (!leaf(relative).trim() || (kind === "move" && relative === path));
   const content = !task.sources
     ? text
     : target.key === root.key
@@ -106,7 +114,7 @@ export function FileDialog({
         });
   const refs = content.match(/!?\[[^\]\n]*\]\([^)\n]*\)|\[\[.*?\]\]|(?:file:\/\/|\/Users\/|\/home\/|[A-Z]:\\)\S+/g);
   async function submit() {
-    if (running) return;
+    if (running || invalid) return;
     busy(true);
     fail("");
     try {
@@ -133,7 +141,6 @@ export function FileDialog({
           await docs.mkdir(root, filename);
           break;
         default:
-          if (!name.trim()) throw new Error("invalid");
           for (const source of task.sources ?? []) {
             const current = session.tabs.find((t) => t.path === source.path);
             if (
@@ -148,6 +155,7 @@ export function FileDialog({
       }
       session.reload();
       close();
+      if (kind === "new") onCreated?.();
     } catch (err) {
       if (String(err) === "cancel") close();
       else fail(errorText(t, err));
@@ -164,11 +172,21 @@ export function FileDialog({
         <section
           className={"ds-surface docs-dialog" + (kind === "saveAs" || kind === "compare" ? " docs-organize" : "")}
         >
-          <h3>{title}</h3>
+          <h3 className="docs-row">
+            {creating && <ActionIcon name={kind === "folder" ? "folderAdd" : "documentAdd"} />}
+            {title}
+          </h3>
           {kind === "saveAs" && (
             <label>
               {t("docs.target")}
-              <select value={destination} onChange={(e) => choose(e.target.value)}>
+              <select
+                disabled={running}
+                value={destination}
+                onChange={(e) => {
+                  fail("");
+                  choose(e.target.value);
+                }}
+              >
                 {session.folders.map((f) => (
                   <option key={f.key} value={f.key}>
                     {f.path}
@@ -179,21 +197,26 @@ export function FileDialog({
           )}
           {hasName ? (
             <label>
-              {t("docs.name")}
+              {t(kind === "new" ? "docs.documentName" : kind === "folder" ? "docs.folderName" : "docs.name")}
               <input
                 data-modal-focus
+                disabled={running}
+                spellCheck={false}
+                autoComplete="off"
+                placeholder={kind === "new" ? t("docs.untitled") : undefined}
                 value={name}
                 onFocus={(e) => {
-                  if (kind === "move" || kind === "saveAs") e.target.select();
+                  if (kind === "folder" || !name) return;
+                  const start = name.lastIndexOf("/") + 1;
+                  const dot = name.lastIndexOf(".");
+                  e.target.setSelectionRange(start, dot > start && (isText(name) || isMedia(name)) ? dot : name.length);
                 }}
-                onChange={(e) => rename(e.target.value)}
+                onChange={(e) => {
+                  fail("");
+                  rename(e.target.value);
+                }}
                 onKeyDown={(e) => {
-                  if (
-                    !e.nativeEvent.isComposing &&
-                    e.nativeEvent.keyCode !== 229 &&
-                    e.key === "Enter" &&
-                    kind !== "saveAs"
-                  ) {
+                  if (!isKeyboardComposing(e.nativeEvent) && e.key === "Enter" && kind !== "saveAs") {
                     e.preventDefault();
                     void submit();
                   }
@@ -202,6 +225,14 @@ export function FileDialog({
             </label>
           ) : (
             <strong>{path}</strong>
+          )}
+          {creating && (
+            <p className="docs-location">
+              <ActionIcon name="folder" />
+              <span>
+                {t("docs.location")} · {root.path.replace(/[\\/]$/, "")}/{invalid ? prefix : filename}
+              </span>
+            </p>
           )}
           {kind === "review" && <p>{t("docs.grant")}</p>}
           {kind === "trash" && <p>{t("docs.trashWarning")}</p>}
@@ -243,13 +274,20 @@ export function FileDialog({
               {t("docs.cancel")}
             </Button>
             <Button
-              variant="primary"
-              disabled={running || (hasName && !name.trim())}
+              variant={kind === "trash" || kind === "discard" ? "danger" : "primary"}
+              busy={running}
+              disabled={invalid}
               onClick={() => {
                 void submit();
               }}
             >
-              {kind === "compare" ? t("docs.overwrite") : kind === "saveAs" ? t("docs.save") : title}
+              {creating
+                ? t("docs.create")
+                : kind === "compare"
+                  ? t("docs.overwrite")
+                  : kind === "saveAs"
+                    ? t("docs.save")
+                    : title}
             </Button>
           </footer>
         </section>

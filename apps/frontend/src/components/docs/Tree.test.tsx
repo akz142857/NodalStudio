@@ -84,11 +84,11 @@ it("cancels the previous search without displaying late hits", async () => {
   const { rerender } = render(show("first"));
   await waitFor(() => expect(call).toHaveBeenCalledTimes(1));
   rerender(show("second"));
-  await screen.findByText("second.md");
+  await screen.findByTitle("second.md");
   expect(call).toHaveBeenCalledWith(root, call.mock.calls[0][1], null, true);
   finish({ hits: [{ path: "stale.md" }], partial: false });
   await Promise.resolve();
-  expect(screen.queryByText("stale.md")).toBeNull();
+  expect(screen.queryByTitle("stale.md")).toBeNull();
 });
 
 it("uses identical Markdown markup to Code Files for ordinary documents", () => {
@@ -153,10 +153,60 @@ it("shows a verified filename during restore and replaces it on completion", asy
     });
   });
   render(<Matches root={root} term="md" byName open={vi.fn()} />);
-  await screen.findByText("early.md");
+  await screen.findByTitle("early.md");
   expect(screen.getByRole("status")).toHaveTextContent("Checking for changes");
   finish({ hits: [{ path: "current.md" }], partial: false });
-  await screen.findByText("current.md");
-  expect(screen.queryByText("early.md")).toBeNull();
+  await screen.findByTitle("current.md");
+  expect(screen.queryByTitle("early.md")).toBeNull();
   expect(screen.queryByText("Checking for changes…")).toBeNull();
+});
+
+it("uses open tabs without an empty native search and keeps their full paths", async () => {
+  const search = vi.spyOn(docs, "search").mockResolvedValue(null);
+  const open = vi.fn();
+  render(
+    <Matches root={root} byName term="" opened={[{ path: "产品/计划.md" }, { path: "运营/计划.md" }]} open={open} />,
+  );
+  await Promise.resolve();
+  expect(search).not.toHaveBeenCalled();
+  expect(screen.queryByText(/skipped/)).toBeNull();
+  fireEvent.click(screen.getByTitle("运营/计划.md"));
+  expect(open).toHaveBeenCalledWith("运营/计划.md", undefined);
+});
+
+it("highlights literal text without interpreting markup or regex syntax", async () => {
+  vi.spyOn(docs, "search").mockResolvedValue({
+    hits: [{ path: "a[b].md", line: 2, snippet: "<img> A[B]" }],
+    partial: false,
+  });
+  render(<Matches root={root} byName={false} term="a[b]" open={vi.fn()} />);
+  const row = await screen.findByTitle("a[b].md");
+  expect(row.querySelectorAll("mark")).toHaveLength(2);
+  expect(row.querySelector("img")).toBeNull();
+  expect(row).toHaveTextContent("<img> A[B]");
+});
+
+it("returns to the reading position of a long preview after switching tabs", () => {
+  const position = { previewScroll: 160 };
+  const client = new QueryClient();
+  const preview = (path: string, hint: typeof position) => (
+    <QueryClientProvider client={client}>
+      <Preview
+        key={path}
+        text="# Example"
+        path={path}
+        position={hint}
+        root={root}
+        navigate={vi.fn()}
+        external={vi.fn()}
+      />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(preview("a.md", position));
+  expect(screen.getByRole("article").scrollTop).toBe(160);
+  screen.getByRole("article").scrollTop = 480;
+  rerender(preview("b.md", { previewScroll: 0 }));
+  expect(screen.getByRole("article").scrollTop).toBe(0);
+  rerender(preview("a.md", position));
+  expect(screen.getByRole("article").scrollTop).toBe(480);
 });

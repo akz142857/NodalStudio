@@ -6,6 +6,7 @@ import { cancelAgentChatRequest, parseAgentError, sendAgentChatCompletion } from
 import { docs, type Root } from "../../platform/docs";
 import { listAgentConnections } from "../code-view/agents/agent-storage";
 import type { AgentConnectionRecord } from "../code-view/agents/agent-types";
+import { ActionIcon } from "../ActionIcon";
 import { Editor } from "./Editor";
 import { citations } from "./links";
 import { errorText } from "./error";
@@ -147,7 +148,10 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
     <ModalSurface label={title} onDismiss={cancel}>
       <div className="docs-shade">
         <section className="ds-surface docs-dialog docs-organize">
-          <h3>{draft === undefined ? title : t(intent === "ask" ? "docs.answer" : "docs.result")}</h3>
+          <h3 className="docs-row">
+            <ActionIcon name="agent" />
+            {draft === undefined ? title : t(intent === "ask" ? "docs.answer" : "docs.result")}
+          </h3>
           {draft === undefined ? (
             <>
               <div className="docs-scroll">
@@ -170,13 +174,27 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                   value={instruction}
                   onChange={(e) => prompt(e.target.value)}
                 />
-                <p>{t("docs.scope")}</p>
+                <p className="docs-location">
+                  <ActionIcon name="info" />
+                  {t("docs.scope")}
+                </p>
+                <strong>
+                  {t("docs.references")} · {sources.length}
+                </strong>
                 {sources.map((s, index) => (
                   <div className="docs-row" key={s.path}>
-                    <span>
-                      S{index + 1} · {s.path} {s.selection && t("docs.selection")} {s.dirty && t("docs.draft")}
-                    </span>
-                    <Button disabled={running} onClick={() => setSources(sources.filter((x) => x !== s))}>
+                    <details>
+                      <summary>
+                        S{index + 1} · {s.path} {s.selection && t("docs.selection")} {s.dirty && t("docs.draft")}
+                      </summary>
+                      <pre>{s.text}</pre>
+                    </details>
+                    <Button
+                      size="small"
+                      aria-label={t("docs.remove") + " " + s.path}
+                      disabled={running}
+                      onClick={() => setSources(sources.filter((x) => x !== s))}
+                    >
                       {t("docs.remove")}
                     </Button>
                   </div>
@@ -186,7 +204,10 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
                     {t("docs.target")} · {target.path}
                   </strong>
                 )}
-                <pre>{messages.map((m) => m.content).join("\n\n")}</pre>
+                <details>
+                  <summary>{t("docs.requestPreview")}</summary>
+                  <pre>{messages.map((m) => m.content).join("\n\n")}</pre>
+                </details>
               </div>
               {overLimit && <p role="alert">{t("docs.limit")}</p>}
             </>
@@ -222,9 +243,8 @@ export function Organize({ session, root, intent, initial, target, close, saveAs
             </Button>
             {draft === undefined ? (
               <Button
-                disabled={
-                  running || !model || overLimit || !sources.length || (!instruction.trim() && intent === "ask")
-                }
+                busy={running}
+                disabled={!model || overLimit || !sources.length || (!instruction.trim() && intent === "ask")}
                 variant="primary"
                 onClick={() => {
                   void send();
