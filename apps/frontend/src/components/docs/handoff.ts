@@ -15,6 +15,7 @@ export interface DocSource extends Source {
 export interface DocOffer {
   source: DocSource;
   kind: "task" | "chat";
+  draft?: { message: string; conversation?: import("../../platform/local-agent-sessions").LocalAgentSession };
 }
 export interface DocUpdate {
   text: string;
@@ -32,6 +33,8 @@ export interface DocUpdate {
 export const DocsContext = createContext<{
   repo?: string;
   project?: string;
+  projectRoot?: string;
+  savedProjectId?: string | null;
   library?: Pick<CodeProjectLibrary, "list" | "open">;
   canTask: boolean;
   session?: Session;
@@ -83,19 +86,64 @@ export async function snapshotDoc(
   path: string,
   selection?: string | Source,
   line?: number,
+  range?: Source["range"],
 ): Promise<DocSource> {
   const root = session.root;
   if (!root || session.busy) throw new Error("changed");
   const epoch = epochs.get(pair(root.key, repo)) ?? 0;
   const section = typeof selection === "object" ? selection : undefined;
-  const file = section ?? (await capture(session, [path], typeof selection === "string" ? selection : undefined))[0];
+  const file =
+    section ?? (await capture(session, [path], typeof selection === "string" ? selection : undefined))[0];
   if (section) {
     if (section.path !== path) throw new Error("changed");
     await checkSources(session, root, [file]);
   }
   if (root !== session.root || !file.text.trim()) throw new Error("changed");
   if (file.text.length > DOCS_CONTEXT_LIMIT) throw new Error("limit");
-  return { ...file, id: crypto.randomUUID(), repo, folder: root.key, rootId: root.id, epoch, line: file.line ?? line };
+  const startLine = file.line ?? line;
+  return {
+    ...file,
+    id: crypto.randomUUID(),
+    repo,
+    folder: root.key,
+    rootId: root.id,
+    epoch,
+    line: startLine,
+    endLine: file.endLine ?? (startLine ? startLine + file.text.replace(/\n$/, "").split("\n").length - 1 : undefined),
+    range: file.range ?? range,
+  };
+}
+
+export function taskLink(
+  file: DocSource,
+  task: { id: string; revision: number },
+  previous?: TaskSource,
+): LinkChange {
+  const { repo, folder, path, version, line, range, rootId } = file;
+  return {
+    kind: "bind",
+    id: rootId,
+    previous,
+    source: { repo, folder, path, version, line, range, task: task.id, revision: task.revision },
+  };
+}
+
+export async function matchesTaskSource(source: TaskSource, disk: { text: string; version: string }) {
+  if (source.version !== disk.version) return false;
+  if (!source.range) return !source.excerptDigest;
+  const { from, to } = source.range;
+  if (
+    !Number.isSafeInteger(from) ||
+    !Number.isSafeInteger(to) ||
+    from < 0 ||
+    to <= from ||
+    to > disk.text.length
+  )
+    return false;
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(disk.text.slice(from, to)));
+  return (
+    Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, "0")).join("") === source.excerptDigest
+  );
 }
 
 export async function checkDocs(session: Session | undefined, repo: string, files: DocSource[]) {

@@ -2761,6 +2761,7 @@ export function App() {
     <SearchAliasesContext.Provider value={aliasContext}>
     <DocsContext.Provider value={desktopShortcuts ? {
       repo: managedRepoKey ?? undefined, project: activeCodeProject.data?.name, library: platform.codeReview?.projects,
+      projectRoot: managedWorktreePath ?? undefined, savedProjectId: activeCodeProject.data?.savedProjectId,
       canTask: runtime.data?.distribution === "community" && activeCodeProject.data?.git !== "folder",
       session: docsSession, register: registerDocs, offer: docOffer, locate: locateDoc,
       located: () => setLocateDoc(undefined),

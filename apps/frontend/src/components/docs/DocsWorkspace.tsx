@@ -1,5 +1,5 @@
 import { UpdateDocument } from "./UpdateDocument";
-import { type DocUpdate, DocsContext, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
+import { type DocUpdate, DocsContext, matchesTaskSource, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
 import { DocTransfer } from "./DocTransfer";
 import { CodeDocumentBreadcrumb, FileReaderToolbar } from "../code-view/FileReaderToolbar";
 import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
@@ -47,6 +47,8 @@ import { Editor, Media, Preview } from "./Editor";
 import { Session, leaf, parent, isText, type Tab } from "./session";
 import { FileDialog, type Task } from "./FileDialog";
 import { Tree, Matches, DocsQuickOpen } from "./Tree";
+import { SelectionAgent, type DocumentSelection } from "./SelectionAgent";
+import { InlineAgent, type InlineRequest } from "./InlineAgent";
 import { Organize } from "./Organize";
 import { capture, type Intent, type Source } from "./sources";
 import { localPath, matchesWiki, relativeLink } from "./links";
@@ -77,8 +79,7 @@ interface Menu {
   origin: HTMLElement;
   entry?: Entry;
   row?: number;
-  agent?: boolean;
-  selection?: { text: string; line?: number; endLine?: number; range?: { from: number; to: number } };
+  selection?: DocumentSelection;
 }
 function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
   const { key, currentTarget: panel, target } = event;
@@ -137,7 +138,8 @@ export default function DocsWorkspace({
   const [inline, editInline] = useState<InlineEntryEdit & { row: number }>();
   const [menu, popup] = useState<Menu>();
   const [task, show] = useState<Task>();
-  const [agent, organize] = useState<{ intent: Intent; sources: Source[]; target?: Source }>();
+  const [assistant, setAssistant] = useState<InlineRequest>();
+  const [agent, organize] = useState<{ initialQuestion?: string; intent: Intent; sources: Source[]; target?: Source }>();
   const [link, linkTo] = useState<{ term: string; choices?: string[]; heading?: string }>();
   const [composing, compose] = useState(false);
 
@@ -145,6 +147,9 @@ export default function DocsWorkspace({
   const [editorHost] = useState(() => new EditorHost());
   const root = s.root,
     tab = s.active;
+  const currentAssistant = assistant && root?.id === assistant.source.rootId && tab?.path === assistant.source.path
+    ? assistant : undefined;
+  const opened = currentAssistant?.collapsed ? undefined : currentAssistant;
   const searching = !!search.trim() || quick;
   const modifier = usesAppleKeyboard() ? "⌘" : "Ctrl+";
   const findKeys = usesAppleKeyboard() ? "⇧⌘F" : "Ctrl+Shift+F";
@@ -235,6 +240,7 @@ export default function DocsWorkspace({
     }
     const opened = await s.switchRoot(key, create);
     if (!opened) return;
+    setAssistant(undefined);
     s.nextEntry();
     setReveal(undefined);
     editInline(undefined);
@@ -333,20 +339,23 @@ export default function DocsWorkspace({
         item.repo === requested.repo &&
         item.folder === requested.folder &&
         item.revision === requested.revision &&
-        item.version === requested.version,
+        item.version === requested.version &&
+        item.excerptDigest === requested.excerptDigest &&
+        item.range?.from === requested.range?.from &&
+        item.range?.to === requested.range?.to,
     );
-    if (!source) throw new Error("changed");
+    if (!source) throw new Error("sourceUnavailable");
     if (source.folder !== s.root?.key) await toggleFolder(source.folder);
     const folder = s.root;
     if (!folder || folder.key !== source.folder) throw new Error("access");
-    const disk = await docs.read(folder, source.path);
+    const disk = await docs.read(folder, source.path).catch(() => null);
     if (
+      !disk || !(await matchesTaskSource(source, disk)) ||
       folder !== s.root ||
-      source.version !== disk.version ||
       s.tabs.some((item) => item.path === source.path && (item.dirty || item.version !== source.version))
     )
-      throw new Error("changed");
-    await s.open(source.path, source.line);
+      throw new Error("sourceUnavailable");
+    await s.open(source.path, source.line, false, undefined, source);
   });
   useEffect(() => {
     if (!bridge?.locate || !visible || s.busy) return;
@@ -578,18 +587,45 @@ export default function DocsWorkspace({
     if (selected && !selected.isCollapsed) {
       const preview = main.current?.querySelector(".docs-preview");
       if (!preview?.contains(selected.focusNode) || !preview.contains(selected.anchorNode)) return { text: "" };
+      if (opened && selected.getRangeAt(0).intersectsNode(opened.host)) return { text: "" };
       return { text: selected.toString() };
     }
   }
-  function transferAction(selection?: Menu["selection"]): SchemaObjectMenuAction {
-    return {
-      label: t("docs.transfer"),
-      leading: <ActionIcon name="agent" />,
-      run: () => {
-        if (!tab || !bridge) return;
-        run(snapshotDoc(s, bridge.repo ?? "", tab.path, selection?.text, selection?.line).then(setTransfer));
-      },
-    };
+  function previewAnchor() {
+    const selection = window.getSelection();
+    if (selection?.rangeCount && !selection.isCollapsed && main.current?.querySelector(".docs-preview")?.contains(selection.anchorNode))
+      return selection.getRangeAt(0).cloneRange();
+  }
+  function collapseAssistant() {
+    setAssistant(current => current && { ...current, collapsed: true });
+    returnToDocument();
+  }
+  async function askHere(selection?: Menu["selection"], anchor?: Range, path = tab?.path, fresh = false) {
+    if (!path || !root || !isText(path)) return;
+    const target = path === tab?.path ? tab : await s.open(path);
+    if (!target || target !== s.active || root !== s.root) return;
+    if (!fresh && path === tab?.path && currentAssistant && currentAssistant.source.revision === target.revision &&
+        currentAssistant.source.version === target.version &&
+        (!selection || (selection.text === currentAssistant.source.text && (anchor
+          ? anchor.startContainer === currentAssistant.anchor?.startContainer && anchor.startOffset === currentAssistant.anchor.startOffset
+          : selection.range?.from === currentAssistant.source.range?.from)))) {
+      if (currentAssistant.collapsed) setAssistant({ ...currentAssistant, collapsed: false });
+      else currentAssistant.host.querySelector<HTMLTextAreaElement>(".docs-inline-input textarea")?.focus();
+      return;
+    }
+    // Rendered Markdown can differ from the source. Only anchor a unique, exact excerpt.
+    if (anchor && selection?.text && !selection.range) {
+      const from = target.text.indexOf(selection.text);
+      if (from >= 0 && from === target.text.lastIndexOf(selection.text)) {
+        selection = { ...selection, line: target.text.slice(0, from).split("\n").length,
+          range: { from, to: from + selection.text.length } };
+      }
+    }
+    const file = await snapshotDoc(s, bridge?.repo ?? "", path, selection?.text, selection?.line, selection?.range);
+    if (s.active !== target || s.root !== root) return;
+    const host = document.createElement("div");
+    host.className = "docs-inline-host";
+    setAssistant({ host, anchor, source: file, collapsed: false });
   }
   function actions(m: Menu): SchemaObjectMenuAction[] {
     const entry = m.entry;
@@ -599,12 +635,12 @@ export default function DocsWorkspace({
     const items: SchemaObjectMenuAction[] = [];
     const assistant: SchemaObjectMenuAction[] = [];
     if (!entry?.folder && isText(path)) {
-      if (entry || m.agent) {
+      if (entry || path === tab?.path) {
         assistant.push(
           {
-            label: t("docs.ask"),
+            label: t(entry ? "docs.ask" : "docs.lookup"),
             leading: <ActionIcon name="comment" />,
-            run: () => run(prepare("ask", paths, m.selection)),
+            run: () => run(entry && paths.length === 1 ? askHere(undefined, undefined, path, true) : prepare("ask", paths, m.selection)),
           },
           {
             label: t("docs.compose"),
@@ -618,8 +654,7 @@ export default function DocsWorkspace({
             leading: <ActionIcon name="edit" />,
             run: () => run(prepare("update", paths, m.selection)),
           });
-        if (m.agent && bridge) assistant.unshift(transferAction(m.selection));
-        if (m.agent) return assistant;
+
       }
       if (!entry && path === tab?.path) {
         items.push(
@@ -703,9 +738,10 @@ export default function DocsWorkspace({
       icon="more"
       className="code-review-tool"
       aria-haspopup="menu"
-      aria-expanded={!!menu && !menu.agent && !menu.entry}
+      aria-expanded={!!menu && !menu.entry}
       label={t("docs.actions")}
-      onClick={(e) => popup({ origin: e.currentTarget })}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={(e) => popup({ origin: e.currentTarget, selection: selectionSnapshot() })}
     />
   );
   const heading = tab && (
@@ -999,10 +1035,11 @@ export default function DocsWorkspace({
         ref={main}
         className="docs-main code-review ds-surface"
         onContextMenu={(event) => {
-          if (!bridge || !tab || !isText(tab.path) || !(event.target as Element).closest(".docs-preview,.cm-content"))
+          if (!tab || !isText(tab.path) || (event.target as Element).closest(".docs-inline-host") || !(event.target as Element).closest(".docs-preview,.cm-content"))
             return;
           const selection = selectionSnapshot();
           if (!selection?.text) return;
+          const anchor = previewAnchor();
           const view = editorHost.view;
           const replace = (text: string) => {
             if (view && view === editorHost.view && tab === s.active && selectionSnapshot()?.text === selection.text) {
@@ -1028,11 +1065,10 @@ export default function DocsWorkspace({
                   },
                 ]
               : []),
-            { label: t("docs.ask"), run: () => run(prepare("ask", [tab.path], selection)) },
+            { label: t("docs.ask"), run: () => run(askHere(selection, anchor)) },
             ...(selection.range
               ? [{ label: t("docs.rewrite"), run: () => run(prepare("update", [tab.path], selection)) }]
               : []),
-            transferAction(selection),
           ]);
         }}
         style={tab?.contentWidth ? ({ "--file-content-width": tab.contentWidth + "px" } as CSSProperties) : undefined}
@@ -1121,13 +1157,16 @@ export default function DocsWorkspace({
               >
                 <IconButton
                   icon="agent"
-                  className="code-review-tool"
-                  aria-haspopup="menu"
-                  aria-expanded={!!menu?.agent}
+                  className="code-review-tool docs-inline-trigger"
+                  aria-expanded={!!opened}
                   label={t("docs.ask")}
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => popup({ origin: e.currentTarget, agent: true, selection: selectionSnapshot() })}
-                />
+                  onClick={() => {
+                    const selection = selectionSnapshot();
+                    if (opened && !selection) collapseAssistant();
+                    else run(askHere(selection, previewAnchor()));
+                  }}
+                >Agent</IconButton>
                 {documentActions}
               </FileReaderToolbar>
             )}
@@ -1159,6 +1198,7 @@ export default function DocsWorkspace({
               />
             ) : tab.preview ? (
               <Preview
+                assistant={opened}
                 key={root.id + tab.path}
                 root={root}
                 text={tab.text}
@@ -1169,6 +1209,7 @@ export default function DocsWorkspace({
               />
             ) : (
               <Editor
+                assistant={opened}
                 key={root.id + tab.path}
                 value={tab.text}
                 label={tab.path}
@@ -1197,7 +1238,20 @@ export default function DocsWorkspace({
         ) : (
           !s.busy && empty
         )}
+        {visible && tab && isText(tab.path) && !blocked && !s.busy && !quickOpen && (
+          <SelectionAgent key={JSON.stringify([root?.id, tab.path, tab.preview])}
+            main={main} editor={editorHost} read={selectionSnapshot}
+            ask={(selection, anchor) => run(askHere(selection, anchor))} />
+        )}
       </main>
+      {root && assistant && assistant.source.rootId === root.id && (
+        <InlineAgent key={assistant.source.id} request={assistant} session={s} root={root}
+          active={visible && !!opened} collapse={collapseAssistant}
+          manual={bridge ? () => setTransfer(assistant.source) : undefined}
+          useFull={() => run(askHere(undefined, undefined, tab?.path, true))}
+          advanced={initialQuestion => organize({ intent: "ask", sources: [assistant.source], initialQuestion })}
+          saveAs={text => show({ kind: "saveAs", path: "", text, sources: [assistant.source] })} />
+      )}
       {root && transfer && visible && bridge && <DocTransfer source={transfer} close={() => setTransfer(undefined)} />}
       {root && quickOpen && (
         <DocsQuickOpen
@@ -1249,6 +1303,7 @@ export default function DocsWorkspace({
           root={root}
           intent={agent.intent}
           initial={agent.sources}
+          initialQuestion={agent.initialQuestion}
           target={agent.target}
           session={s}
           close={() => organize(undefined)}

@@ -1,4 +1,5 @@
 import { docs, type Root, type Results, type TaskSource } from "../../platform/docs";
+import { matchesTaskSource } from "./handoff";
 import { isText, type Session } from "./session";
 import { DOCS_CONTEXT_LIMIT, prepareMessages, type Source, type Intent } from "./sources";
 
@@ -153,9 +154,27 @@ export async function retrieve(
           revision: tab?.revision ?? 0,
         };
         if (linked?.path === path && linked.version === disk.version && !tab?.dirty) {
+          if (linked.range) {
+            if (!(await matchesTaskSource(linked, disk))) throw new Error("changed");
+            const { from, to } = linked.range;
+            const text = disk.text.slice(from, to);
+            const line = disk.text.slice(0, from).split("\n").length;
+            return [
+              {
+                ...source,
+                text,
+                range: linked.range,
+                selection: true,
+                line,
+                endLine: line + text.replace(/\n$/, "").split("\n").length - 1,
+                score: 1,
+              },
+            ];
+          }
           const location = linked.line;
           const anchor =
-            location && sections(source, []).find((part) => part.line <= location && part.endLine >= location);
+            location &&
+            sections(source, []).find((part) => part.line <= location && part.endLine >= location);
           if (anchor) return [anchor];
           const best = sections(source, terms)[0] ?? sections(source, [])[0];
           return best ? [best] : [];

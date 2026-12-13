@@ -47,6 +47,8 @@ export interface TaskSource {
   path: string;
   version: string;
   line?: number;
+  range?: { from: number; to: number };
+  excerptDigest?: string;
 }
 export interface DocLinks {
   projects: [string, string][];
@@ -56,7 +58,7 @@ export type LinkChange =
   | { kind: "remember"; id: string; repo: string }
   | { kind: "unlink"; folder: string; repo: string }
   | { kind: "forget"; task: string; repo: string }
-  | { kind: "bind"; id: string; source: TaskSource };
+  | { kind: "bind"; id: string; source: TaskSource; previous?: TaskSource };
 
 export const docs = {
   links: (change?: LinkChange) => invoke<DocLinks>("docs_links", { change: change ?? null }),

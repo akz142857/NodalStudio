@@ -34,7 +34,9 @@ export function acceptanceRows(
     !task.deviceWorktreePath ||
     worktreePathKey(task.deviceWorktreePath) !== worktreePathKey(worktreePath) ||
     (evidence.taskGoal != null && evidence.taskGoal !== task.goal) ||
-    (evidence.steps.some(step => step.review) && criteria.some((text, i) => text !== evidence.criteria[i]));
+    (evidence.steps.some((step) => step.review) &&
+      (criteria.length !== evidence.criteria.length ||
+        criteria.some((text, i) => text !== evidence.criteria[i])));
   const blocked =
     !!checkout.issue ||
     !checkout.headCommit ||
@@ -59,16 +61,25 @@ export function acceptanceRows(
     );
     if (!run) continue;
     const current = checkout.headCommit === review.headCommit && checkout.fingerprint === review.fingerprint;
-    const failure = step.state === "failed" && step.verdict === "REQUEST_CHANGES";
-    const success =
-      step.state === "completed" && step.verdict === "APPROVE" && (!current || evidence.goalVerified === true);
-    if (!failure && !success) continue;
-    const indices = failure ? review.failed : review.passed;
-    if (!indices.every((i) => Number.isSafeInteger(i) && i > 0 && i <= evidence.criteria.length)) continue;
-    if (success && new Set(indices).size !== evidence.criteria.length) continue;
+    const rejected =
+      step.state === "failed" && step.verdict === "REQUEST_CHANGES" && review.failed.length > 0;
+    const partial = review.passed.length < criteria.length;
+    const approved =
+      step.verdict === "APPROVE" &&
+      !review.failed.length &&
+      ((step.state === "completed" && (!current || evidence.goalVerified || partial)) ||
+        (step.state === "blocked" && partial));
+    if (!rejected && !approved) continue;
+    const indices = [...review.failed, ...review.passed];
+    if (
+      new Set(indices).size !== indices.length ||
+      !indices.every((i) => Number.isSafeInteger(i) && i > 0 && i <= criteria.length)
+    )
+      continue;
+    const failures = new Set(review.failed);
     for (const index of indices) {
       const row = rows[index - 1];
-      const state = !current ? "expired" : failure ? "fail" : "pass";
+      const state = !current ? "expired" : failures.has(index) ? "fail" : "pass";
       if (row && priority[state] > priority[row.state]) Object.assign(row, { state, step, run });
     }
   }

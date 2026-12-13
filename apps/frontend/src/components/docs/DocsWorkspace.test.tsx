@@ -311,6 +311,16 @@ async function openWorkspace(tabs: string[] = [], withFolder = false) {
   );
   await screen.findByRole("treeitem", { name: "目录.md" });
 }
+it("opens a document from the tree in rendered preview and allows switching to edit", async () => {
+  await openWorkspace();
+  fireEvent.click(screen.getByRole("treeitem", { name: "目录.md" }));
+  expect(await screen.findByRole("button", { name: "Preview", pressed: true })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: "test" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.getByRole("button", { name: "Edit", pressed: true })).toBeVisible();
+  expect(document.querySelector(".cm-content")).toHaveTextContent("# test");
+});
+
 it("moves focus within the shortcut event, respects composition and returns to the tree on Escape", async () => {
   await openWorkspace();
   const tree = screen.getByRole("tree");

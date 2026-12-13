@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useEffectEvent, useRef, useState } from "react";
 import { EditorState, Compartment, Annotation, Transaction } from "@codemirror/state";
-import { Decoration, EditorView, keymap, drawSelection } from "@codemirror/view";
+import type { InlineRequest } from "./InlineAgent";
+import { Decoration, WidgetType, EditorView, keymap, drawSelection } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { tags } from "@lezer/highlight";
@@ -15,7 +16,7 @@ import { MarkdownFrame } from "../code-view/CodeMarkdownPreview";
 import { CodeMediaPreview } from "../code-view/CodeMediaPreview";
 import "../code-view/code-review.css";
 import { localPath, wikiLinks } from "./links";
-import { documentMediaKind, leaf } from "./session";
+import { documentMediaKind, leaf, type Tab } from "./session";
 
 const externalChange = Annotation.define<boolean>();
 const documentStyle = HighlightStyle.define([
@@ -32,7 +33,13 @@ interface Position {
   scroll?: number;
   cursor?: number;
 }
+class AssistantWidget extends WidgetType {
+  constructor(readonly host: HTMLElement) { super(); }
+  toDOM() { return this.host; }
+}
+
 interface Props {
+  assistant?: InlineRequest;
   value: string;
   original?: string;
   onChange: (value: string) => void;
@@ -40,12 +47,13 @@ interface Props {
   label: string;
   source?: boolean;
   position?: Position;
-  jump?: { line: number; column?: number };
+  jump?: Tab["jump"];
   onReady?: (editor?: EditorView) => void;
   onCitation?: (index: number) => void;
   citationCount?: number;
 }
 export function Editor({
+  assistant,
   value,
   original,
   onChange,
@@ -59,6 +67,7 @@ export function Editor({
   citationCount = 0,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
+  const [slot] = useState(() => new Compartment());
   const [lock] = useState(() => new Compartment());
   const editor = useRef<EditorView | null>(null);
   const cite = useEffectEvent((index: number) => onCitation?.(index));
@@ -73,6 +82,7 @@ export function Editor({
         doc: start.value,
         selection: { anchor: Math.min(start.position?.cursor ?? 0, start.value.length) },
         extensions: [
+          slot.of([]),
           lock.of(EditorState.readOnly.of(false)),
           EditorView.lineWrapping,
           ...(citationCount
@@ -137,7 +147,25 @@ export function Editor({
       view.destroy();
       editor.current = null;
     };
-  }, [label, original, lock, citationCount]);
+  }, [label, original, lock, citationCount, slot]);
+  useLayoutEffect(() => {
+    const view = editor.current;
+    if (!view || !assistant) return;
+    const { host, source } = assistant;
+    const pos = source.range?.to ?? view.state.selection.main.head;
+    const widget = Decoration.widget({ widget: new AssistantWidget(host), block: true, side: 1 });
+    const decoration = EditorView.decorations.compute(["doc"], ({ doc }) => {
+      const end = doc.lineAt(Math.min(pos, doc.length)).to;
+      return Decoration.set([widget.range(end)]);
+    });
+    view.dispatch({ effects: slot.reconfigure(decoration) });
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => view.requestMeasure()) : null;
+    observer?.observe(host);
+    return () => {
+      observer?.disconnect();
+      if (editor.current === view) view.dispatch({ effects: slot.reconfigure([]) });
+    };
+  }, [assistant, slot, label, original, citationCount]);
   useLayoutEffect(() => {
     const view = editor.current;
     if (!view) return;
@@ -160,7 +188,10 @@ export function Editor({
     if (!view || !jump) return;
     const line = view.state.doc.line(Math.min(jump.line, view.state.doc.lines));
     const pos = Math.min(line.to, line.from + (jump.column ?? 1) - 1);
-    view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "center" }) });
+    const range = jump.range;
+    const selection = range && range.to <= view.state.doc.length
+      ? { anchor: range.from, head: range.to } : { anchor: pos };
+    view.dispatch({ selection, effects: EditorView.scrollIntoView(selection.anchor, { y: "center" }) });
   }, [jump]);
   return <div ref={host} className={"docs-editor" + (source ? " is-source" : "")} />;
 }
@@ -239,6 +270,7 @@ function InlineImage({ root, path, alt }: { root: Root; path: string; alt: strin
 }
 
 export function Preview({
+  assistant,
   text,
   path,
   root,
@@ -249,11 +281,31 @@ export function Preview({
   text: string;
   path: string;
   root: Root;
+  assistant?: InlineRequest;
   position?: { previewScroll?: number };
   navigate: (url: string) => void;
   external: (url: string) => void;
 }) {
   const article = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const frame = article.current;
+    const canvas = frame?.querySelector(".code-review-markdown-content");
+    if (!assistant || !frame || !canvas) return;
+    const { host, anchor } = assistant;
+    // Keep the panel outside the rendered block, so it never changes the Markdown.
+    let block = anchor?.endContainer;
+    while (block && block.parentNode !== canvas) block = block.parentNode ?? undefined;
+    const top = frame.getBoundingClientRect().top;
+    const next = block?.nextSibling ?? (block ? null :
+      Array.from(canvas.children).find(child => child.getBoundingClientRect().bottom > top) ?? null);
+    canvas.insertBefore(host, next);
+    if (anchor && block && typeof Highlight !== "undefined" && CSS.highlights)
+      CSS.highlights.set("docs-source", new Highlight(anchor));
+    return () => {
+      host.remove();
+      if (typeof CSS !== "undefined") CSS.highlights?.delete("docs-source");
+    };
+  }, [assistant, text]);
   useLayoutEffect(() => {
     const node = article.current;
     if (!node || !position) return;

@@ -1,5 +1,6 @@
+import { pipelineTaskDraft } from "./pipeline-task-draft";
 import { useContext, useLayoutEffect, useId, useRef, useState } from "react";
-import { DocsContext, checkDocs, taskFields, useDocLinks, type DocSource } from "../docs/handoff";
+import { DocsContext, checkDocs, taskFields, taskLink, useDocLinks, type DocSource } from "../docs/handoff";
 import { useMutation } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -57,9 +58,7 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
       if (!savedTask) await saveAgentTask(task);
       if (documentSource && keepSource) {
         setSavedTask(task);
-        const {folder, path, version, rootId, line} = documentSource;
-        await links.update({ kind: "bind", id: rootId,
-          source: { repo: repoKey, folder, path, version, line, task: task.id, revision: task.revision } });
+        await links.update(taskLink(documentSource, task));
       }
     },
     onSettled: () => { submitting.current = false; },
@@ -83,19 +82,15 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
       if (first instanceof HTMLElement) first.focus();
       return;
     }
-    const timestamp = new Date().toISOString();
-    const task: AgentTaskRecord = {
-      id: taskId ?? generateAgentRecordId("task"), repoKey,
+    const task = pipelineTaskDraft({
+      repoKey,
       title: readTaskField(data, "title"), goal: readTaskField(data, "goal"), acceptanceCriteria: readTaskField(data, "criteria"),
       ...(related ? { relatedFailure: { taskId: related.taskId, runId: related.runId } } : {}),
       options: {
         priority: Number(data.get("priority")),
         autonomy: level, confirmEach: level === "L1",
       },
-      stage: "plan", revision: 1, deviceWorktreePath: null, baseCommit: null, targetCommit: null,
-      isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [],
-      createdAt: timestamp, updatedAt: timestamp,
-    };
+    }, taskId);
     submitting.current = true;
     create.mutate({ task: savedTask ?? task, start: !savedTask && start }, { onSuccess: (_, saved) => onCreate(saved.task, saved.start) });
   }

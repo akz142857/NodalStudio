@@ -9,6 +9,7 @@ interface Props {
   origins: DraftOrigin[];
   action: "queue" | "interrupt" | "send";
   message: string;
+  finalPrompt?: string;
   attachments: readonly AgentDraftAttachment[];
   context: string;
   changes: boolean;
@@ -39,14 +40,14 @@ export function HandoffReview(props: Props) {
           #{id} · {t(`handoff.source.${source}`)} {originDatabase}
         </p>)}
         {props.attachments.length > 8 && <p role="alert">{t("handoff.attachmentsFull")}</p>}
-        <strong>{t("handoff.body")}</strong>
-        <pre>{props.message}</pre>
+        <strong>{t(props.finalPrompt ? "docs.finalPrompt" : "handoff.body")}</strong>
+        <pre>{props.finalPrompt ?? props.message}</pre>
         {props.attachments.map((item) => <section key={item.id}>
           <strong>{item.title}</strong>
           <Button size="small" onClick={() => props.onRemove(item.id)}>{t("handoff.remove")}</Button>
           {item.kind === "code_review_batch" && <p>{item.meta.worktreePath} · {item.meta.headSha}</p>}
           {(item.kind === "terminal_command" || item.kind === "terminal_selection") && <p>{item.meta.isRemote ? "SSH" : t("terminal.detailsLocalShell")} · {item.meta.paneId}</p>}
-          <pre>{formatAttachmentsForPrompt([item])}</pre>
+          {!props.finalPrompt && <pre>{formatAttachmentsForPrompt([item])}</pre>}
         </section>)}
         {database && <section>
           <strong>{database.name}</strong>
@@ -58,7 +59,7 @@ export function HandoffReview(props: Props) {
           {database.tables.map((id) => <Button key={id} size="small" onClick={() => props.onRemoveTable(id)}>{t("handoff.remove")} · {id}</Button>)}
         </section>}
         {props.changes && <Button size="small" onClick={props.onExcludeChanges}>{t("handoff.omitChanges")}</Button>}
-        {props.context && <pre>{props.context}</pre>}
+        {!props.finalPrompt && props.context && <pre>{props.context}</pre>}
       </div>
       <footer>
         <Button data-modal-focus onClick={props.onDismiss}>{t("handoff.edit")}</Button>

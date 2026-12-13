@@ -223,6 +223,10 @@ details > .pipeline-worktree { padding: 0 20px 18px; }
 }
 .pipeline-step-documents .ds-button { color: var(--ds-accent); }
 
+.agents-workspace > .pipeline-document-overlay {
+  /* Above the workspace toolbar and sidebar resize handle, below global menus. */
+  z-index: var(--ds-layer-settings);
+}
 .pipeline-document-overlay {
   position: absolute;
   inset: 0;

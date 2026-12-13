@@ -65,6 +65,31 @@ it("never splits a paragraph or turns an aggregate check into coverage", () => {
     "unverified",
   ]);
 });
+it("keeps independent partial evidence without authorizing delivery or document updates", () => {
+  for (const state of ["blocked", "completed", "failed"] as const) {
+    const failed = state === "failed";
+    const evidence: PipelineHandoff = {
+      ...handoff,
+      phase: failed ? "needs_changes" : "blocked",
+      goalVerified: false,
+      steps: [
+        {
+          ...handoff.steps[0],
+          state,
+          verdict: failed ? "REQUEST_CHANGES" : "APPROVE",
+          review: { ...proof, passed: [1], failed: failed ? [2] : [] },
+        },
+      ],
+    };
+    const runs = [{ ...run, state }];
+    const rows = acceptanceRows(task, evidence, runs);
+    expect(rows.map((row) => row.state)).toEqual(["pass", failed ? "fail" : "unverified"]);
+    expect(documentEvidence("/tmp/one", task, evidence, rows[0])).toBeUndefined();
+    const changed = { ...evidence, checkout: { ...evidence.checkout, fingerprint: "changed" } };
+    expect(acceptanceRows(task, changed, runs)[0].state).toBe("expired");
+  }
+  expect(states({ criteria: [...handoff.criteria, "extra"] })).toEqual(["expired", "expired"]);
+});
 it.each([
   { taskRevision: 2 },
   { worktreePath: "/tmp/two" },

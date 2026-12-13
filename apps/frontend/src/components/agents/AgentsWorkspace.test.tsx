@@ -589,9 +589,9 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(composer).toHaveValue("Check the checkout");
   });
 
-  function reviewProject(): CodeReviewPlatform {
+  function reviewProject(git: "ready" | "noBaseline" = "ready"): CodeReviewPlatform {
     return {
-      current: () => Promise.resolve({ id: "review", key: "repo-review", name: "Review", git: "ready", baseline: "base" }),
+      current: () => Promise.resolve({ id: "review", key: "repo-review", name: "Review", git, baseline: "base" }),
       choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false, git: {
         branch: "main", head: "head", baseline: "base", baselineChanged: false, indexRevision: "review",
         worktrees: [{ name: "review", path: "/tmp/review", current: true, branch: "main", head: "head", primary: true }],
@@ -615,7 +615,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
   });
 
-  it("Docs handoff requires review, blocks changed files and sends only the selected excerpt", async () => {
+  it.each([false, true])("Docs handoff requires review, blocks changed files and sends only the selected excerpt (inline %s)", async (inline) => {
     const session = new Session();
     session.root = { id: "docs1", key: "folder", path: "/private", git: null, watching: true, name: null };
     const disk = { version: "1", text: "Share only this\nPRIVATE-APPENDIX" };
@@ -626,19 +626,26 @@ describe("AgentsWorkspace Agent Roster", () => {
       const clear = vi.fn();
       driverMocks.runAgentCliTurn.mockResolvedValue({ content: "done", exitCode: 0 });
       renderWorkspace({
-        codeReview: reviewProject(),
+        codeReview: reviewProject("noBaseline"),
         docsBridge: { repo: source.repo, session, canTask: true, register: vi.fn(), openCode: vi.fn(),
-          openDocs: vi.fn(), located: vi.fn(), clear, forward: vi.fn(), offer: { kind: "chat", source } },
+          openDocs: vi.fn(), located: vi.fn(), clear, forward: vi.fn(), offer: { kind: "chat", source, draft: inline ? { message: "Check policy" } : undefined } },
         promptRequest: { id: 10, source: "docs", docsId: source.id, prompt: "", deliveryMode: "attach", originRepoKey: source.repo },
       });
-      const attach = await screen.findByRole("button", { name: "Attach here" });
       const input = await screen.findByRole("textbox", { name: "Message" });
-      fireEvent.change(input, { target: { value: "Check policy" } });
-      fireEvent.click(attach);
+      if (inline) {
+        await waitFor(() => expect(input).toHaveValue("Check policy"));
+        expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+      } else {
+        const attach = await screen.findByRole("button", { name: "Attach here" });
+        fireEvent.change(input, { target: { value: "Check policy" } });
+        fireEvent.click(attach);
+      }
       expect(clear).toHaveBeenCalledWith(source.id);
       expect(input).toHaveValue("Check policy");
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       const review = await screen.findByRole("dialog", { name: "Review before sending" });
+      expect(review).toHaveTextContent("Full prompt to send");
+      const reviewed = review.querySelector("pre")?.textContent;
       expect(review).toHaveTextContent("Share only this");
       expect(review).not.toHaveTextContent("PRIVATE-APPENDIX");
       const confirm = within(review).getByRole("button", { name: "Confirm and send" });
@@ -650,8 +657,14 @@ describe("AgentsWorkspace Agent Roster", () => {
       fireEvent.click(confirm);
       await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1));
       const sent = driverMocks.runAgentCliTurn.mock.calls[0][0] as RunAgentCliTurnInput;
+      expect(reviewed).toContain("### Local Git setup");
+      expect(sent.prompt).toBe(reviewed);
       expect(sent.prompt.split("Share only this")).toHaveLength(2);
       expect(sent.prompt).not.toMatch(/PRIVATE-APPENDIX|private-name|\/private/);
+      const runs = await listAgentRuns(source.repo);
+      const record = runs.find(run => run.prompt === "Check policy");
+      expect(record?.attachedEvidenceSummaries).toEqual([{ kind: "docs", title: "Docs" }]);
+      expect(JSON.stringify(record)).not.toMatch(/PRIVATE-APPENDIX|Share only this|private-name|\/private/);
     } finally {
       read.mockRestore();
       links.mockRestore();

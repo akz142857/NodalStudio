@@ -1,0 +1,244 @@
+::highlight(docs-source) {
+  color: var(--ds-text);
+  background: var(--ds-selection-strong);
+}
+.code-review .code-review-tool.docs-inline-trigger {
+  display: inline-flex;
+  inline-size: auto;
+  gap: 5px;
+  padding-inline: 8px;
+  font-weight: 500;
+}
+.code-review .docs-inline-trigger[aria-expanded=true] {
+  background: var(--ds-selection);
+  color: var(--ds-accent);
+}
+.docs-inline-host {
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  scroll-margin-block: 18px;
+  padding-block: 12px;
+}
+.docs-inline-agent {
+  box-sizing: border-box;
+  max-width: min(100%, 760px);
+  margin-inline: 0 auto;
+  overflow-wrap: anywhere;
+  font: var(--ds-text-body)/1.6 var(--ds-font-ui);
+  color: var(--ds-text);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  box-shadow: 0 5px 18px color-mix(in srgb, var(--ds-text) 9%, transparent);
+}
+.docs-inline-agent:focus-within {
+  border-color: color-mix(in srgb, var(--ds-accent) 62%, var(--ds-border));
+}
+.docs-inline-agent svg {
+  width: 1.2em;
+  height: 1.2em;
+  flex: none;
+  vertical-align: middle;
+}
+.docs-inline-row,
+.docs-inline-bottom,
+.docs-inline-agent summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.docs-inline-row {
+  flex-wrap: wrap;
+}
+.docs-inline-agent .docs-inline-input {
+  flex-wrap: nowrap;
+  padding: 11px 14px 6px;
+  gap: 12px;
+}
+.docs-inline-input > svg {
+  color: var(--ds-accent);
+  width: 20px;
+  height: 20px;
+}
+.docs-inline-agent .docs-inline-input textarea {
+  flex: 1;
+  display: block;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  min-height: 32px;
+  min-height: max(32px, 1lh + 10px);
+  max-height: 144px;
+  box-sizing: border-box;
+  padding: 5px 0;
+  font: var(--ds-text-heading)/1.5 var(--ds-font-ui);
+  color: var(--ds-text);
+  outline: none;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+}
+/* WebKit applies the app zoom twice to the empty textarea's placeholder width. */
+.docs-inline-agent textarea::placeholder {
+  max-width: calc(100% / max(1, var(--ui-scale, 1)));
+}
+.docs-inline-agent .docs-inline-send,
+.docs-inline-bottom > button {
+  width: 31px;
+  height: 31px;
+  display: grid;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  background: var(--ds-accent);
+  color: var(--ds-on-accent);
+  cursor: pointer;
+  border: 0;
+  border-radius: 50%;
+}
+.docs-inline-send:disabled {
+  cursor: default;
+  background: var(--ds-hover);
+  color: var(--ds-tertiary);
+}
+.docs-inline-send:not(:disabled):hover {
+  filter: brightness(.92);
+}
+.docs-inline-bottom {
+  align-items: start;
+  padding: 0 13px 8px 16px;
+}
+.docs-inline-agent .docs-inline-bottom,
+.docs-inline-note,
+.docs-inline-proposal select {
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+}
+.docs-inline-bottom > button {
+  background: transparent;
+  color: inherit;
+  width: 24px;
+  height: 24px;
+}
+.docs-inline-bottom > button:hover {
+  background: var(--ds-hover);
+}
+.docs-inline-bottom details {
+  flex: 1;
+  min-width: 0;
+}
+.docs-inline-agent summary {
+  gap: 5px;
+  min-height: 24px;
+  list-style: none;
+  width: fit-content;
+  cursor: pointer;
+}
+.docs-inline-agent summary:hover {
+  color: var(--ds-accent);
+}
+.docs-inline-agent summary::-webkit-details-marker {
+  display: none;
+}
+.docs-inline-agent details[open] > summary svg:last-child {
+  transform: rotate(180deg);
+}
+.docs-inline-scope,
+.docs-inline-output,
+.docs-inline-proposal,
+.docs-inline-proposal fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.docs-inline-agent .docs-inline-output {
+  max-height: min(52vh, 520px);
+  overflow: auto;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--ds-separator);
+}
+.docs-inline-scope {
+  margin-top: 8px;
+}
+.docs-inline-scope pre {
+  max-height: 30vh;
+  white-space: pre-wrap;
+  overflow: auto;
+  margin: 0;
+  background: var(--ds-sidebar);
+  padding: 10px;
+}
+.docs-inline-row > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.docs-inline-proposal > strong {
+  font-size: var(--ds-text-subheading);
+}
+.docs-inline-proposal > div:not(.docs-inline-row) {
+  white-space: pre-wrap;
+}
+.docs-inline-agent .docs-inline-primary {
+  margin-inline-start: auto;
+}
+.docs-inline-agent .docs-inline-proposal fieldset {
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.docs-inline-proposal :is(input:not([type=checkbox]), textarea),
+.docs-inline-agent select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--ds-field);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-control);
+  padding: 6px;
+  font: inherit;
+  color: inherit;
+}
+.docs-inline-row select {
+  width: auto;
+  flex: 0 1 auto;
+  max-width: min(100%, 18rem);
+  text-overflow: ellipsis;
+}
+.docs-inline-agent [role=alert] {
+  color: var(--ds-danger);
+}
+.docs-inline-error {
+  padding: 0 16px 12px;
+}
+
+.docs-main .ds-button.docs-selection-agent {
+  position: absolute;
+  z-index: var(--ds-layer-popover);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-control);
+  box-shadow: var(--ds-shadow-floating);
+  user-select: none;
+  white-space: nowrap;
+}
+.docs-main .ds-button.docs-selection-agent:hover {
+  background: var(--ds-hover);
+}
+.docs-selection-agent svg {
+  width: 16px;
+  height: 16px;
+  color: var(--ds-accent);
+}
