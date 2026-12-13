@@ -49,6 +49,46 @@ struct LocalProof {
     passed: bool,
 }
 
+// Only the independent reviewer's numbered observations map to task
+// criteria. Project-wide tests and human approvals cannot establish coverage.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CriterionReview {
+    head_commit: Option<String>,
+    fingerprint: Option<String>,
+    passed: Vec<usize>,
+    failed: Vec<usize>,
+}
+
+fn criterion_review(
+    proof: &StepResult,
+    state: PipelineRunState,
+    approved: bool,
+) -> Option<CriterionReview> {
+    let v = &proof.verification;
+    let indices =
+        |key: &str| serde_json::from_value::<Vec<usize>>(v[key].clone()).unwrap_or_default();
+    let mut passed = Vec::new();
+    let mut failed = Vec::new();
+    match (state, proof.specialist_verdict.as_deref()) {
+        (PipelineRunState::Completed, Some("APPROVE"))
+            if approved && v["classification"] == "reviewed" && indices("rejected").is_empty() =>
+        {
+            passed = indices("covered");
+        }
+        (PipelineRunState::Failed, Some("REQUEST_CHANGES")) if v["observed"] == true => {
+            failed = indices("rejected");
+        }
+        _ => return None,
+    }
+    (!passed.is_empty() || !failed.is_empty()).then(|| CriterionReview {
+        head_commit: proof.head_commit.clone(),
+        fingerprint: proof.after_fingerprint.clone(),
+        passed,
+        failed,
+    })
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HandoffStep {
@@ -60,13 +100,18 @@ struct HandoffStep {
     exit_code: Option<i32>,
     verdict: Option<String>,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<CriterionReview>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PipelineHandoff {
-    #[serde(skip)]
     task_revision: u64,
+    task_id: String,
+    repo_key: String,
+    worktree_path: String,
+    task_goal: Option<String>,
     plan_id: String,
     plan_version: i64,
     phase: Phase,
@@ -332,6 +377,10 @@ pub(crate) async fn get_agent_pipeline_handoff(
         branch_head.map_or((None, None), |(branch, sha)| (Some(branch), Some(sha)));
     Ok(Some(PipelineHandoff {
         task_revision: config.task_revision,
+        repo_key: submission.repo_key.clone(),
+        task_id: submission.task_id.clone(),
+        worktree_path: submission.worktree_path.clone(),
+        task_goal: config.task_goal.clone(),
         plan_id: submission.plan_id,
         plan_version: submission.plan_version,
         phase,
@@ -465,6 +514,7 @@ async fn handoff_steps(
                 exit_code: None,
                 verdict: None,
                 detail: None,
+                review: None,
             },
         );
     }
@@ -498,11 +548,27 @@ async fn handoff_steps(
             step_id: step.id.clone(),
             title: step.title.clone(),
             state: run.state,
-            artifact_id,
+            artifact_id: artifact_id.clone(),
             exit_code: result
                 .as_ref()
                 .and_then(|result| result.local_test)
                 .and_then(|proof| proof.exit_code),
+            review: result
+                .as_ref()
+                .filter(|_| {
+                    step.mode == StepExecutionMode::ReadOnly
+                        && !step.contract_violation
+                        && is_independent_verifier(
+                            &step.assignee_role_id,
+                            &plan.steps,
+                            &plan.workspace_writer_role_ids,
+                        )
+                        && artifact_id.is_some()
+                        && step.artifact_id == artifact_id
+                })
+                .and_then(|proof| {
+                    criterion_review(proof, run.state, !step.stale && step.state == "completed")
+                }),
             verdict: result.and_then(|result| result.specialist_verdict),
             detail,
         });
@@ -514,6 +580,27 @@ async fn handoff_steps(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn criterion_proofs_require_numbered_observations_and_matching_verdicts() {
+        let mut proof: StepResult = serde_json::from_value(json!({
+            "specialistVerdict":"APPROVE","verification":{"classification":"reviewed","covered":[1,2]}
+        })).unwrap();
+        assert!(criterion_review(&proof, PipelineRunState::Completed, false).is_none());
+        assert_eq!(
+            criterion_review(&proof, PipelineRunState::Completed, true)
+                .unwrap()
+                .passed,
+            vec![1, 2]
+        );
+        proof.verification = json!({"classification":"passed"});
+        assert!(criterion_review(&proof, PipelineRunState::Completed, true).is_none());
+        proof.specialist_verdict = Some("REQUEST_CHANGES".into());
+        proof.verification = json!({"observed":true,"rejected":[2],"covered":[1]});
+        let rejected = criterion_review(&proof, PipelineRunState::Failed, false).unwrap();
+        assert!(rejected.passed.is_empty());
+        assert_eq!(rejected.failed, vec![2]);
+    }
 
     #[test]
     fn diagnostics_are_redacted_before_truncation() {

@@ -6,6 +6,7 @@ import { getPlatform, type DatabaseSnapshot, type SchemaChangeSet } from "../../
 import { computeWorkspaceDiffFingerprint } from "../../platform/agent-cli-driver";
 import { listAgentRuns } from "../code-view/agents/agent-storage";
 import type { AgentRunRecord, AgentTaskRecord, TaskSchemaComparison } from "../code-view/agents/agent-types";
+import { TaskAcceptance } from "./TaskAcceptance";
 import { worktreePathKey } from "./managed-worktree-items";
 import { MissionPipeline, type MissionPipelineProps } from "./MissionPipeline";
 import { matchesSchemaEvidence, schemaEvidenceStatus } from "./task-evidence";
@@ -38,7 +39,7 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
     enabled: task.repoKey !== repoKey, networkMode: "always", retry: false,
   });
   const taskRuns = [...new Map([...(sourceRuns.data ?? []), ...runs].map(run => [run.id, run])).values()]
-    .filter(run => run.taskId === task.id).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    .filter(run => run.repoKey === task.repoKey && run.taskId === task.id).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   const testRun = taskRuns.find(run => run.testEvidence);
   const test = testRun?.testEvidence;
   const checkout = useQuery({
@@ -69,7 +70,9 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
   });
   const verifying = Boolean(path && (comparison || test) && checkout.isPending) || Boolean(comparison && snapshots.isPending);
   const status = schemaEvidenceStatus(comparison, checkout.data, snapshots.data?.[0], snapshots.data?.[1]);
-  const testStale = !verifying && Boolean(testRun && (!checkout.data || !testRun.diffFingerprint || testRun.diffFingerprint !== checkout.data.fingerprint
+  const testStale = !verifying && Boolean(testRun && (!checkout.data || checkout.isError || testRun.taskRevision !== task.revision
+    || !path || !testRun.worktreePath || worktreePathKey(testRun.worktreePath) !== worktreePathKey(path)
+    || !testRun.diffFingerprint || testRun.diffFingerprint !== checkout.data.fingerprint
     || testRun.targetCommit !== checkout.data.headCommit));
   const summaryTag = test
     ? `${t(test.passed ? "taskEvidence.pass" : "taskEvidence.fail")}${testStale ? ` · ${t("taskEvidence.stale")}` : ""}`
@@ -94,6 +97,7 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
         }}>{t("taskEvidence.refreshEvidence")}</Button>}
       </details>;
 
+  const pipelineEnabled = pipeline && runtime.data?.distribution === "community";
   const brief = <section className="agents-mission-group">
     <h3 className="agents-mission-group-title">{t("taskEvidence.title")}</h3>
     <div className="agents-mission-group-card task-mission-evidence">
@@ -105,9 +109,7 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
       {task.goal.trim() !== task.title.trim() && <div className="agents-task-field">
         <strong>{t("taskEvidence.goal")}</strong><p>{task.goal}</p>
       </div>}
-      {task.acceptanceCriteria && <div className="agents-task-field">
-        <strong>{t("taskEvidence.criteria")}</strong><p>{task.acceptanceCriteria}</p>
-      </div>}
+      {!pipelineEnabled && <TaskAcceptance task={task} showGoal={false} />}
       {path && onOpenCodeDiff && <div className="agents-task-actions">
         <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "local")}>{t("codeReview.worktrees.local")}</Button>
         <Button size="small" variant="ghost" onClick={() => onOpenCodeDiff(path, "branch")}>{t("codeReview.worktrees.committed")}</Button>
@@ -115,7 +117,6 @@ export function TaskMission({ task, repoKey, worktreeName, runs, pipeline, fullP
       {verification}
     </div>
   </section>;
-  const pipelineEnabled = pipeline && runtime.data?.distribution === "community";
   if (fullPage && pipelineEnabled) {
     return <MissionPipeline {...pipeline} repoKey={task.repoKey} taskId={task.id} verification={verification} onOpenCodeDiff={onOpenCodeDiff} />;
   }

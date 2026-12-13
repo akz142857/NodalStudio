@@ -194,6 +194,7 @@ import {
   filterPreviewPortsForWorktree,
   useLocalPreviewPorts,
 } from "../terminal/terminal-preview-ports";
+import type { Requirements } from "./task-acceptance";
 import { TaskReviewHandoff, type ReviewEngine } from "./TaskReviewHandoff";
 import { TaskHandoffDialog } from "./TaskHandoffDialog";
 import { ProjectMemoryDialog } from "./ProjectMemoryDialog";
@@ -3181,7 +3182,7 @@ export function AgentsWorkspace({
     return createConversation(leadRole, task.deviceWorktreePath, task, reveal);
   }
 
-  async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string) {
+  async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) {
     if (task.interactionMode === "review" || !leadSession || !activeProject || task.repoKey !== repoKey) {
       throw new Error(t("agentsWorkspace.sessions.leadUnavailable"));
     }
@@ -3189,11 +3190,25 @@ export function AgentsWorkspace({
     if (!supportsPipelineLead(leadTool)) {
       throw new Error(t("agentsWorkspace.orchestrator.requiresReadOnlyEngine"));
     }
-    const previousSubmission = (await getAgentPipeline(sessionProjectRoot, repoKey, 0)).plans.find(plan => plan.taskId === task.id);
+    const queue = await getAgentPipeline(sessionProjectRoot, repoKey, 0);
+    const previousSubmission = queue.plans.find(plan => plan.taskId === task.id);
     if (handoff && (previousSubmission?.planId !== handoff.planId || previousSubmission.planVersion !== handoff.planVersion)) {
       throw new Error(t("agentPipeline.publishStale"));
     }
     let boundTask = task;
+    if (revision) {
+      const latest = (await listAgentTasks(repoKey)).find(item => item.id === task.id);
+      if (!latest || !task.deviceWorktreePath || latest.repoKey !== repoKey || repoKeyRef.current !== repoKey || latest.revision !== task.revision
+        || latest.stage === "done" || latest.deviceWorktreePath !== task.deviceWorktreePath
+        || latest.goal !== task.goal || latest.acceptanceCriteria !== task.acceptanceCriteria
+        || !previousSubmission || previousPlan !== previousSubmission.planId || !handoff
+        || queue.runs.some(run => run.planId === previousPlan && run.planVersion === previousSubmission.planVersion
+          && !["completed", "failed", "blocked", "cancelled"].includes(run.state))) {
+        throw new Error(t("agentPipeline.publishStale"));
+      }
+      boundTask = { ...latest, ...revision, revision: latest.revision + 1, stage: "plan" };
+      await saveAgentTask(boundTask);
+    }
     // Code handoffs may already point at the primary checkout. It is never a queue worktree.
     const primary = changesQuery.data?.git?.worktrees?.find(tree => tree.primary
       && worktreePathKey(tree.path) === worktreePathKey(task.deviceWorktreePath ?? ""));
@@ -3292,7 +3307,7 @@ export function AgentsWorkspace({
     setLocatedConversation({ repoKey, session });
   }
 
-  async function startPipelineTask(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string) {
+  async function startPipelineTask(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) {
     const scope = `${repoKey}:${task.id}`;
     setPipelineStartErrors(current => {
       const next = { ...current };
@@ -3304,10 +3319,10 @@ export function AgentsWorkspace({
       if (previousPlan && navigator.locks) {
         await navigator.locks.request("nodal-pipeline:" + scope, { ifAvailable: true }, async lock => {
           if (!lock) throw new Error(t("agentPipeline.publishStale"));
-          await handleStartTaskPipeline(task, previousPlan, handoff, ci, note);
+          await handleStartTaskPipeline(task, previousPlan, handoff, ci, note, revision);
         });
       } else {
-        await handleStartTaskPipeline(task, previousPlan, handoff, ci, note);
+        await handleStartTaskPipeline(task, previousPlan, handoff, ci, note, revision);
       }
     } catch (error) {
       setPipelineStartErrors(current => ({ ...current, [scope]: parseAgentError(error).message }));
@@ -3390,7 +3405,7 @@ export function AgentsWorkspace({
           if (start && !pipelineStartBlockedReason) void startPipelineTask(created);
         } : undefined,
         onStart: task.interactionMode !== "review" && task.stage !== "done" && !task.isWorktreeSnapshot && !pipelineStartBlockedReason
-          ? (previousPlan, handoff, ci, note) => startPipelineTask(task, previousPlan, handoff, ci, note) : undefined,
+          ? (previousPlan, handoff, ci, note, revision) => startPipelineTask(task, previousPlan, handoff, ci, note, revision) : undefined,
       } : undefined} />;
   }
 

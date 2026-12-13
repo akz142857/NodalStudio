@@ -1,0 +1,22 @@
+.task-acceptance {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--ds-text-control);
+  line-height: 1.5;
+}
+.task-acceptance > button { justify-self: start; }
+.task-acceptance :is(p, ol) { margin: 4px 0 0; }
+.task-acceptance p { white-space: pre-wrap; }
+.task-acceptance ol { padding-inline-start: 1.5em; }
+.task-acceptance ol > li { padding-block: 6px; }
+.task-acceptance li::marker { color: var(--ds-secondary); }
+.task-acceptance [data-result], .task-acceptance code {
+  display: block;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+.task-acceptance details > summary[data-result] { display: list-item; cursor: pointer; padding: 2px 0; }
+.task-acceptance [data-result="fail"] { color: var(--ds-danger); }
+.task-acceptance [data-result="pass"] { color: var(--ds-success); }

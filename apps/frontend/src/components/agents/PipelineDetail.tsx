@@ -1,5 +1,5 @@
-import { DocsContext, useDocLinks } from "../docs/handoff";
-import { useContext, useId, useRef, useState, type ReactNode } from "react";
+import { TaskAcceptance } from "./TaskAcceptance";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { unsupportedCodexChatGPTModel } from "../../platform/agent-models";
@@ -17,31 +17,20 @@ export interface DetailView {
   expanded: Record<string, boolean>;
 }
 
-export function PipelineRequirements({ task, path, evidence, onOpenCodeDiff }: {
+export function PipelineRequirements({ task, path, evidence, runs, onRevise, onOpenCodeDiff }: {
   task: AgentTaskRecord;
+  onRevise?: () => void;
+  runs: readonly PipelineRun[];
   path?: string | null;
   evidence: PipelineHandoff | null;
   onOpenCodeDiff?: (path: string, view: "local" | "branch") => void;
 }) {
   const { t } = useI18n();
-  const bridge = useContext(DocsContext);
-  const links = useDocLinks();
-  const source = links.data?.sources.find(item => item.repo === task.repoKey && item.task === task.id && item.revision === task.revision);
-  const criteria = task.acceptanceCriteria?.split(/\r?\n|(?<=。)(?=\S)/u).filter(line => line.trim());
   return <aside className="pipeline-requirements">
     <h3><ActionIcon name="report" />{t("agentPipeline.detail.requirements")}</h3>
     <div className="pipeline-detail-box">
-      {source && bridge?.repo === task.repoKey && <Button size="small" variant="ghost" onClick={() => bridge.openDocs(source)}>
-        <ActionIcon name="documents" />{t("docs.openSource")}
-      </Button>}
-      {task.goal.trim() !== task.title.trim() && <div>
-        <h4>{t("taskEvidence.goal")}</h4><p>{task.goal}</p>
-      </div>}
-      {criteria?.length ? <div>
-        <h4>{t("taskEvidence.criteria")}</h4>
-        {criteria.length === 1 ? <p>{criteria[0]}</p>
-          : <ul>{criteria.map((line, index) => <li key={index}>{line}</li>)}</ul>}
-      </div> : null}
+      <TaskAcceptance task={task} evidence={evidence} runs={runs} showGoal={task.goal.trim() !== task.title.trim()} />
+      {onRevise && <Button size="small" variant="ghost" onClick={onRevise}>{t("taskEvidence.editRequirements")}</Button>}
       <details>
         <summary>{t("agentPipeline.detail.worktree")}</summary>
         <div className="pipeline-worktree">
