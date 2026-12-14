@@ -1,3 +1,4 @@
+import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
 import { readPipelineResult, isPipelineImplementation, type PipelineHandoff, type PipelinePlan, type PipelineRun } from "../../platform/agent-pipeline";
 
 export function reviewChangesRequested(run: PipelineRun, verdict?: string | null) {
@@ -23,6 +24,27 @@ export function currentPipelineRuns(runs: readonly PipelineRun[]) {
     if (!previous || run.attempt > previous.attempt) attempts.set(key, run);
   }
   return [...attempts.values()];
+}
+
+// A rejected implementation may leave its dependent checks queued indefinitely.
+// Only allow edits if every waiting step is provably blocked on that terminal failure.
+export function canEditPipelineRevision(
+  runs: readonly PipelineRun[],
+  plan?: { id: string; version?: number; steps: readonly { id: string; dependsOn: readonly string[] }[] } | null,
+) {
+  const blocked = new Set(runs.filter(run => ["failed", "blocked", "cancelled"].includes(run.state)).map(run => run.stepId));
+  const pending = runs.filter(run => run.state !== "completed" && !blocked.has(run.stepId));
+  if (!pending.length) return true;
+  if (plan?.version == null || !blocked.size || runs.some(run => run.planId !== plan.id || run.planVersion !== plan.version)
+    || pending.some(run => run.state !== "queued")) return false;
+  const dependencies = new Map(plan.steps.map(step => [step.id, step.dependsOn]));
+  for (let size = 0; size !== blocked.size;) {
+    size = blocked.size;
+    for (const { stepId } of pending) {
+      if (dependencies.get(stepId)?.some(id => blocked.has(id))) blocked.add(stepId);
+    }
+  }
+  return pending.every(run => blocked.has(run.stepId));
 }
 
 export function checkoutIssue(value: PipelineHandoff) {
@@ -118,7 +140,22 @@ export function orderedPipelineRuns(
     .sort((a, b) => a.startedAtMs! - b.startedAtMs!);
   const order = new Set(["project-baseline", ...plan.map(step => step.id), ...started.map(run => run.stepId),
     ...evidence.map(step => step.stepId), ...pending.keys()]);
-  const ordered: PipelineRun[] = [];
+  return orderByDependencies(pending, dependencies, order);
+}
+
+// The scheduler binds project tests to the reviewer for dependency tracking.
+// Expose the actual executor and order without changing the approved snapshot.
+export function orderedPlanSteps(plan: OrchestratorPlan) {
+  const steps = plan.steps.map(step => {
+    const localTest = !!plan.background && step.id === "project-tests" && step.mode === "verify";
+    return { ...step, localTest, crossEngine: !localTest && step.crossEngine };
+  });
+  return orderByDependencies(new Map(steps.map(step => [step.id, step])),
+    new Map(steps.map(step => [step.id, step.dependsOn])), new Set(steps.map(step => step.id)));
+}
+
+function orderByDependencies<T>(pending: Map<string, T>, dependencies: ReadonlyMap<string, readonly string[]>, order: Set<string>) {
+  const ordered: T[] = [];
   while (pending.size) {
     const id = [...order].find(id => pending.has(id) && !dependencies.get(id)?.some(dep => pending.has(dep)));
     if (!id) break;

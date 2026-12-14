@@ -37,6 +37,8 @@ use crate::{
     terminal::TerminalState,
 };
 
+mod collaboration;
+pub(crate) use collaboration::Collaboration;
 pub(crate) mod continuity;
 pub(crate) mod delivery;
 mod projection;
@@ -49,6 +51,8 @@ pub(super) const BASELINE_ID: &str = "project-baseline";
 #[serde(default, rename_all = "camelCase")]
 struct Options {
     priority: i8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collaboration: Option<Collaboration>,
     // Only older tasks have an explicit correction limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     budget: Option<u8>,
@@ -128,7 +132,40 @@ struct ExecutionConfig {
     selected_db_table_keys: Vec<String>,
 }
 
+impl Options {
+    fn validate_team(
+        &self,
+        turn: &OrchestratorTurnConfig,
+        plan: &OrchestratorPlan,
+    ) -> Result<(), String> {
+        if self.collaboration != turn.collaboration {
+            return Err(
+                "task_changed::The task's model assignments changed. Replan this task.".into(),
+            );
+        }
+        if let Some(team) = &self.collaboration {
+            team.validate(turn, &plan.steps)?;
+        }
+        Ok(())
+    }
+}
+
 impl ExecutionConfig {
+    fn validate_plan(&self, plan: &OrchestratorPlan) -> Result<(), String> {
+        if plan.approved_snapshot.as_ref()
+            != Some(&build_plan_snapshot(
+                &plan.repo_key,
+                &plan.worktree_path,
+                &plan.acceptance_criteria,
+                &plan.constraints,
+                &plan.steps,
+            ))
+        {
+            return Err("plan_changed::The approved plan no longer matches.".into());
+        }
+        self.options.validate_team(&self.turn, plan)
+    }
+
     fn strict(&self) -> bool {
         self.policy
             .as_ref()
@@ -142,6 +179,7 @@ pub(crate) struct Execution {
     submission: PipelinePlan,
     project_path: String,
     task_revision: u64,
+    collaboration: Option<Collaboration>,
     pub(super) run_id: String,
     lease: String,
     pub(crate) cancel: CancellationToken,
@@ -156,6 +194,35 @@ pub(crate) struct ProcessLaunch<'a> {
 }
 
 impl Execution {
+    fn checked_step<'a>(
+        &self,
+        plan: &'a OrchestratorPlan,
+        run: &PipelineRun,
+    ) -> Result<&'a super::OrchestratorPlanStep, String> {
+        let step = plan
+            .steps
+            .iter()
+            .find(|step| step.id == run.step_id)
+            .ok_or("plan_changed::The approved step could not be found.")?;
+        let test_command = &self.test_command;
+        if (run.engine == LOCAL_TEST_ENGINE) != test_command.is_some()
+            || (test_command.is_some() && step.mode != StepExecutionMode::Verify)
+        {
+            return Err(
+                "plan_changed::The configured test is not bound to this approved step.".into(),
+            );
+        }
+        Ok(step)
+    }
+
+    async fn check_task(&self) -> Result<(), String> {
+        let task = task_binding(&self.store, &self.submission, false).await?;
+        if task.revision != self.task_revision || task.options.collaboration != self.collaboration {
+            return Err("task_changed::This task was edited after approval.".into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn begin_result(&self) -> Option<bool> {
         self.store
             .begin_pipeline_result(&self.run_id, &self.lease, LEASE_MS)
@@ -226,10 +293,7 @@ impl ProcessLaunch<'_> {
                 Some(true) => return Err("cancelled::The pipeline step was cancelled.".into()),
                 None => return Err("claim_changed::The run claim is no longer active.".into()),
             }
-            let task = task_binding(&execution.store, &execution.submission, false).await?;
-            if task.revision != execution.task_revision {
-                return Err("task_changed::This task was edited after approval.".into());
-            }
+            execution.check_task().await?;
             let identity = checkout_identity(
                 app,
                 &execution.project_path,
@@ -262,10 +326,7 @@ impl ProcessLaunch<'_> {
         if execution.cancel.is_cancelled() {
             return Err("cancelled::The pipeline step was cancelled.".into());
         }
-        let task = task_binding(&execution.store, &execution.submission, false).await?;
-        if task.revision != execution.task_revision {
-            return Err("task_changed::This task was edited after approval.".into());
-        }
+        execution.check_task().await?;
         let identity = checkout_identity(
             app,
             &execution.project_path,
@@ -418,6 +479,7 @@ pub(super) fn prepare_delivery_steps(
             assignee_role_id: reviewer.assignee_role_id.clone(),
             assignee_label: reviewer.assignee_label.clone(),
             assignee_tool: reviewer.assignee_tool,
+            assignee_model: None,
             mode: StepExecutionMode::Verify,
             depends_on: writes,
             goal: format!(
@@ -554,6 +616,7 @@ pub(super) async fn queue_approved_plan(
     if ctx.config.background_task_revision != Some(task.revision) {
         return Err("task_changed::This task was edited while its plan was being approved.".into());
     }
+    task.options.validate_team(&ctx.config, plan)?;
     let mut turn = ctx.config.clone();
     for member in &mut turn.roster {
         // This submission opens new specialist sessions. A later handoff must verify a native binding.
@@ -929,6 +992,7 @@ fn worker_goal(
     run: &PipelineRun,
     strict: bool,
     criteria: &[String],
+    paired: bool,
 ) -> String {
     let mut goal = if step.goal.is_empty() {
         plan.user_request.clone()
@@ -944,6 +1008,9 @@ fn worker_goal(
     }
     if run.attempt > 1 && step.mode == StepExecutionMode::Write {
         goal.push_str("\nReproduce the specific failure first. Inspect prior attempts and explain what failed. Try a different approach and verify it. If blocked, describe the missing information instead of repeating the same change. Preserve all test assertions, unrelated behavior and the original scope.");
+    }
+    if paired && step.mode == StepExecutionMode::Write {
+        goal.push_str("\nEnd your report with one HANDOFF: line for the next specialist. Give changed paths, observable behavior, checks and remaining uncertainty. Use plain text without commands, secrets, source code or user data.");
     }
     goal
 }
@@ -996,23 +1063,14 @@ async fn run_step(
         .map_err(|_| "The saved execution configuration is invalid.")?;
     wait_for_planning_turn(state, &config.planning_context_id, &cancel).await?;
     let plan = load_queued_plan(state, store, submission).await?;
-    if plan.approved_snapshot.as_ref()
-        != Some(&build_plan_snapshot(
-            &plan.repo_key,
-            &plan.worktree_path,
-            &plan.acceptance_criteria,
-            &plan.constraints,
-            &plan.steps,
-        ))
-    {
-        return Err("plan_changed::The approved plan no longer matches.".into());
-    }
+    config.validate_plan(&plan)?;
     validate_launch(store, submission, &config, run).await?;
     let execution = Execution {
         store: store.clone(),
         submission: submission.clone(),
         project_path: config.project_path.clone(),
         task_revision: config.task_revision,
+        collaboration: config.options.collaboration.clone(),
         run_id: run.id.clone(),
         lease: lease.to_owned(),
         cancel: cancel.clone(),
@@ -1024,17 +1082,8 @@ async fn run_step(
     if run.step_id == BASELINE_ID {
         return run_baseline(app, &plan, &config, &execution, run).await;
     }
-    let step = plan
-        .steps
-        .iter()
-        .find(|step| step.id == run.step_id)
-        .ok_or("plan_changed::The approved step could not be found.")?;
+    let step = execution.checked_step(&plan, run)?;
     let test_command = &execution.test_command;
-    if (run.engine == LOCAL_TEST_ENGINE) != test_command.is_some()
-        || (test_command.is_some() && step.mode != StepExecutionMode::Verify)
-    {
-        return Err("plan_changed::The configured test is not bound to this approved step.".into());
-    }
     if test_command.is_none() {
         prepare_remote_context(app, store, &config).await?;
     }
@@ -1054,11 +1103,25 @@ async fn run_step(
     };
     ctx.config.autonomy_level = plan.autonomy_level;
     let (mut member, target_tool) = checked_worker(&ctx, step, run, test_command.is_some())?;
-    let mut goal = worker_goal(&plan, step, run, strict, &config.criteria);
+    let mut goal = worker_goal(
+        &plan,
+        step,
+        run,
+        strict,
+        &config.criteria,
+        config.options.collaboration.is_some(),
+    );
     let context = if test_command.is_none() {
         Some(
-            continuity::attach_prior_execution(store, submission, run, &mut member, &mut goal)
-                .await?,
+            continuity::attach_prior_execution(
+                store,
+                submission,
+                run,
+                &mut member,
+                &mut goal,
+                config.options.collaboration.as_ref().map(|_| &plan),
+            )
+            .await?,
         )
     } else {
         None
@@ -1118,7 +1181,14 @@ fn checked_worker(
             "approval_required::The role or step approval cannot authorize this run.".into(),
         );
     }
-    member.cli_sandbox = Some("workspace_write".into());
+    member.cli_sandbox = Some(
+        if step.mode == StepExecutionMode::Write {
+            "workspace_write"
+        } else {
+            "plan_readonly"
+        }
+        .into(),
+    );
     Ok((member, target_tool))
 }
 

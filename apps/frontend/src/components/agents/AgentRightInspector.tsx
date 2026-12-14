@@ -1,3 +1,4 @@
+import { orderedPlanSteps } from "./pipeline-progress";
 import { useId, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -550,8 +551,8 @@ export function AgentRightInspector({
 
                 {stepsExpanded && (
                   <ul className="agents-mission-group-card agents-mission-grouped-list">
-                    {activePlan.steps.map((step) => {
-                      const role = sessions.find((s) => s.id === step.assigneeRoleId);
+                    {orderedPlanSteps(activePlan).map((step) => {
+                      const role = !step.localTest && sessions.find((s) => s.id === step.assigneeRoleId);
                       const identity = role ? resolveAgentIdentity(role) : null;
                       const tone = step.contractViolation || step.state === "failed"
                         ? "danger"
@@ -568,7 +569,8 @@ export function AgentRightInspector({
                           <button
                             type="button"
                             className="agents-mission-list-row"
-                            title={t("agentsWorkspace.orchestrator.jumpToAgent")}
+                            title={step.localTest ? t("agentPipeline.testConfiguration") : t("agentsWorkspace.orchestrator.jumpToAgent")}
+                            disabled={step.localTest}
                             onClick={() => onJumpToSession?.(step.assigneeRoleId)}
                           >
                             {identity ? (
@@ -583,10 +585,10 @@ export function AgentRightInspector({
                               </span>
                             )}
                             <span className="agents-mission-row-copy">
-                              <span className="agents-mission-row-title">{step.title}</span>
+                              <span className="agents-mission-row-title">{step.localTest ? t("agentPipeline.detail.test") : step.title}</span>
                               <span className="agents-mission-row-sub">
-                                {step.assigneeLabel}
-                                {step.assigneeTool ? ` · ${toolLabels[step.assigneeTool]}` : ""}
+                                {step.localTest ? t("agentPipeline.engine.local_test") : step.assigneeLabel}
+                                {!step.localTest && step.assigneeTool ? ` · ${toolLabels[step.assigneeTool]}` : ""}{!step.localTest && step.assigneeModel && " · " + step.assigneeModel}
                                 {" · "}
                                 {stepModeLabel(step.mode, t)}
                                 {step.crossEngine ? ` · ${t("agentsWorkspace.orchestrator.crossEngineBadge")}` : ""}

@@ -58,6 +58,13 @@ const activity = {
   output: "\x1b[31mfixture stdout\x1b[0m\n<img src=x onerror=alert(1)>",
 } as const;
 
+it("keeps the interruption visible even when a crashed step produced no output", () => {
+  const view = render(<AgentTurnBubble run={{ ...run, status: "interrupted" }} repoKey="repo" sessionId="session"
+    turnsStore={createAgentTurnsStore()} knownTables={[]} activeWorktreePath="" forwardMenuReplyText={null}
+    onCopy={vi.fn()} onToggleForwardMenu={vi.fn()} />);
+  expect(view.getByText("Interrupted")).toBeVisible();
+});
+
 function renderLiveTurn() {
   const store = createAgentTurnsStore();
   const requestId = "request";

@@ -1,4 +1,4 @@
-import { defaultAgentTool, isNativeTool, requiresReadOnlyHandoff, supportsPipelineLead } from "../../platform/agent-engine-registry";
+import { defaultAgentTool, isNativeTool, requiresReadOnlyHandoff, supportsPipeline, supportsPipelineLead } from "../../platform/agent-engine-registry";
 export type { AgentPromptRequest } from "./agent-handoff";
 import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRequest, type DraftOrigin, type Receipt } from "./agent-handoff";
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
@@ -14,7 +14,7 @@ import { Button } from "../../design-system/Button";
 import { useResolvedTheme } from "../../design-system/theme";
 import { PipelineDocumentHost } from "./pipeline-document-host";
 import { finishDrawerClose } from "./drawer-motion";
-import { currentPipelineRuns, matchesPipelineSubmission, reviewFinding } from "./pipeline-progress";
+import { canEditPipelineRevision, currentPipelineRuns, matchesPipelineSubmission, reviewFinding } from "./pipeline-progress";
 import { taskAutonomy } from "./task-autonomy";
 import { useI18n } from "../../i18n";
 import type { Translate } from "../../i18n/messages";
@@ -195,7 +195,7 @@ import {
   filterPreviewPortsForWorktree,
   useLocalPreviewPorts,
 } from "../terminal/terminal-preview-ports";
-import { acceptanceRows, inCheckout, type FailedCheck, type Requirements } from "./task-acceptance";
+import { acceptanceRows, inCheckout, type FailedCheck, type PipelineRevision } from "./task-acceptance";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { TaskReviewHandoff, type ReviewEngine } from "./TaskReviewHandoff";
 import { TaskHandoffDialog } from "./TaskHandoffDialog";
@@ -205,7 +205,7 @@ import { listProjectMemory, memoryApplies } from "../../platform/project-memory"
 import { TaskMission } from "./TaskMission";
 import { PipelineAutonomyMenu, PipelineSettings } from "./PipelineSettings";
 import { ProjectPipelineBoard, type PipelineView } from "./ProjectPipelineBoard";
-import { missingPipelineRoles } from "./pipeline-team";
+import { assignedWorkers, isTaskWorker, missingPipelineRoles, validCollaboration } from "./pipeline-team";
 import { findSessionTask } from "./task-session";
 import { taskGoalPrompt } from "./task-evidence";
 import { AgentDatabaseContext, type AgentDatabaseContextProps } from "./AgentDatabaseContext";
@@ -1261,6 +1261,10 @@ export function AgentsWorkspace({
     };
   }, []);
 
+  // A worker crash or renderer reload can lose delegation_completed. Refresh
+  // the durable receipt after the queue commits a terminal state.
+  const lastFinishedStep = projectPipeline.data?.events.filter(event =>
+    ["completed", "failed", "blocked", "cancelled", "interrupted"].includes(event.kind)).at(-1)?.sequence;
   useEffect(() => {
     let active = true;
     const load = async () => {
@@ -1319,7 +1323,7 @@ export function AgentsWorkspace({
       active = false;
       window.removeEventListener(AGENT_RECORDS_CHANGED_EVENT, onChange);
     };
-  }, [repoKey, turnsStore]);
+  }, [repoKey, turnsStore, lastFinishedStep]);
 
   const repoKeyRef = useRef(repoKey);
   const bindProvider = useCallback(async (runId: string, providerSessionId: string) => {
@@ -1456,20 +1460,21 @@ export function AgentsWorkspace({
           if (ev.worktreePath !== undefined && leadMeta.worktreePath !== ev.worktreePath) continue;
           originatingLeadMeta = leadMeta;
         }
+        const localTest = ev.background && ev.mode === "verify" && ev.stepId === "project-tests";
         const initialRun: GitHubLinkedAgentRunRecord = {
           id: runId,
           repoKey: ev.repoKey,
           taskId: ev.taskId ?? originatingLeadMeta?.taskId ?? null,
-          taskRevision: originatingLeadMeta?.taskRevision ?? null,
+          taskRevision: ev.taskRevision ?? originatingLeadMeta?.taskRevision ?? null,
           ...(originatingLeadMeta?.externalRef ? { externalRef: originatingLeadMeta.externalRef } : {}),
           roleId,
-          roleLabel: ev.targetRoleLabel ?? roleId,
+          roleLabel: localTest ? translate("agentPipeline.engine.local_test") : ev.targetRoleLabel ?? roleId,
           mode: "native_agent",
-          nativeTool: tool,
+          nativeTool: localTest ? null : tool,
           cliSandbox: ev.mode === "read_only" || ev.mode === "verify" ? "plan_readonly" : undefined,
           isOverride: false,
           connectionId: null,
-          connectionName: NATIVE_TOOL_LABELS[tool],
+          connectionName: localTest ? translate("agentPipeline.engine.local_test") : NATIVE_TOOL_LABELS[tool],
           provider: null,
           model: null,
           endpointHost: null,
@@ -1599,6 +1604,18 @@ export function AgentsWorkspace({
     () => buildDefaultWorkspaceConfig(defaultNativeTool, workspaceDefaultsRaw),
     [defaultNativeTool, workspaceDefaultsRaw],
   );
+  const pipelineSubmissions = useMemo(() => currentPipelineTasks(projectPipeline.data), [projectPipeline.data]);
+  const taskWorkers = useMemo(() => {
+    const visible = new Set(sessionRows.map(row => row.roleId));
+    if (sidebarTarget?.roleId) visible.add(sidebarTarget.roleId);
+    if (selectedLocalSession?.roleId) visible.add(selectedLocalSession.roleId);
+    const tasks = new Set<string>();
+    for (const [id, { runs }] of pipelineSubmissions) {
+      if (runs.some(run => !["completed", "failed", "cancelled"].includes(run.state))) tasks.add(id);
+    }
+    return activeRepoTasks.filter(task => task.repoKey === repoKey && task.options?.collaboration)
+      .flatMap(task => assignedWorkers(task, t).filter(worker => tasks.has(task.id) || visible.has(worker.id)));
+  }, [activeRepoTasks, repoKey, pipelineSubmissions, selectedLocalSession?.roleId, sessionRows, sidebarTarget?.roleId, t]);
   const allSessions = useMemo<AgentRoleRecord[]>(() => {
     const repoSessions = sessions.filter((session) => session.repoKey === repoKey);
     const savedLead = repoSessions.find((r) => r.id === LEAD_AGENT_ID || r.isLead);
@@ -1623,8 +1640,8 @@ export function AgentsWorkspace({
         ...r,
         nativeTool: normalizeNativeTool(r.nativeTool, defaultNativeTool),
       }));
-    return [lead, ...extras];
-  }, [defaultNativeTool, repoKey, sessions, t]);
+    return [lead, ...extras, ...taskWorkers.filter(worker => !extras.some(role => role.id === worker.id))];
+  }, [defaultNativeTool, repoKey, sessions, t, taskWorkers]);
 
   const effectiveSessions = useMemo(() => allSessions.filter((session) => {
     const runtime = resolveEffectiveAgentRuntime(session, workspaceDefaults, defaultNativeTool);
@@ -1637,12 +1654,13 @@ export function AgentsWorkspace({
     return allSessions.filter(role => role.isLead || (!role.externalRef && !candidates.has(role.id)));
   }, [allSessions, repoCompareRuns]);
   const availableTeam = useMemo(() => teamRoles.filter(role => effectiveSessions.includes(role)), [teamRoles, effectiveSessions]);
+  const projectTeam = useMemo(() => availableTeam.filter(role => !isTaskWorker(role.id)), [availableTeam]);
   const availableSpecialists = useMemo(
-    () => availableTeam.filter((agent) => !agent.isLead && agent.id !== LEAD_AGENT_ID),
-    [availableTeam],
+    () => projectTeam.filter((agent) => !agent.isLead && agent.id !== LEAD_AGENT_ID),
+    [projectTeam],
   );
   const conversationOwner = selectedLocalSession ? allSessions.find(role => role.id === selectedLocalSession.roleId) : undefined;
-  const canEditConversationRuntime = !selectedLocalSession || (conversationOwner &&
+  const canEditConversationRuntime = !selectedLocalSession || (conversationOwner && !isTaskWorker(conversationOwner.id) &&
     resolveEffectiveAgentRuntime(conversationOwner, workspaceDefaults, defaultNativeTool).tool === selectedLocalSession.engine);
   const activeSession = useMemo<AgentRoleRecord>(
     () => {
@@ -2115,7 +2133,6 @@ export function AgentsWorkspace({
   const pipelineTasksById = useMemo(() => new Map(activeRepoTasks.filter(task =>
     task.repoKey === repoKey && task.stage !== "done" && !task.isWorktreeSnapshot).map(task => [task.id, task])),
   [activeRepoTasks, repoKey]);
-  const pipelineSubmissions = useMemo(() => currentPipelineTasks(projectPipeline.data), [projectPipeline.data]);
   const activityByRole = useMemo(() => pipelineAvailable ? pipelineRoleActivity(
     pipelineTasksById, pipelineSubmissions, projectPlansById,
     projectLiveTurns.flatMap(turn => turn.pipelinePlanningTaskId ? [{
@@ -2333,11 +2350,11 @@ export function AgentsWorkspace({
         view => [view.name], view => suggest({ kind: "savedView", id: JSON.stringify(["savedView", sourceId, view.id]), label: view.name,
           sourceId, objectId: view.id, database }, database)),
     ] : [];
-    const agents = group("agent", t("agentsWorkspace.references.agents"), availableTeam, 6,
+    const agents = group("agent", t("agentsWorkspace.references.agents"), projectTeam, 6,
       role => [role.label, role.presetKey ?? ""], role => suggest({ kind: "agent", id: JSON.stringify(["agent", role.id]),
         label: role.label, roleId: role.id }, NATIVE_TOOL_SHORT_LABELS[role.nativeTool ?? defaultNativeTool]));
     return [...files, ...objects, agents].filter(({ items }) => items.length > 0).sort((a, b) => b.rank - a.rank);
-  }, [allTables, availableTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, referenceFileQuery.data?.paths,
+  }, [allTables, projectTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, referenceFileQuery.data?.paths,
     referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, docSuggestions.explicit, t]);
   const suggestionGroups = docSuggestions.explicit ? docSuggestions.groups : [...builtInGroups, ...docSuggestions.groups];
   const composerSuggestions = suggestionGroups.flatMap((group) => group.items);
@@ -3097,6 +3114,10 @@ export function AgentsWorkspace({
       showTaskConversation(roleId, selected);
       return;
     }
+    if (isTaskWorker(roleId)) {
+      const activity = activityByRole.get(roleId)?.[0];
+      if (activity) return openPipelineTask(activity.task);
+    }
     handleSelectSession(roleId);
     showConversationCanvas(repoKey);
     setLocatedConversation(null);
@@ -3230,13 +3251,24 @@ export function AgentsWorkspace({
     return createConversation(leadRole, task.deviceWorktreePath, task, reveal);
   }
 
-  async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) {
+  const teamChoices = {
+    lead: leadSession ? resolveEffectiveAgentRuntime(leadSession, workspaceDefaults, defaultNativeTool) : undefined,
+    engines: workspaceDefaults.cliSandbox === "plan_readonly" ? []
+      : installedTools.filter(supportsPipeline).filter(tool => !legacyEngines.data?.includes(tool)),
+    catalogs: modelCatalogs, load: loadModelCatalog,
+  };
+
+  async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: PipelineRevision) {
     if (task.interactionMode === "review" || !leadSession || !activeProject || task.repoKey !== repoKey) {
       throw new Error(t("agentsWorkspace.sessions.leadUnavailable"));
     }
     const leadTool = resolveEffectiveAgentRuntime(leadSession, workspaceDefaults, defaultNativeTool).tool;
     if (!supportsPipelineLead(leadTool)) {
       throw new Error(t("agentsWorkspace.orchestrator.requiresReadOnlyEngine"));
+    }
+    const intended = revision?.collaboration === undefined ? task.options?.collaboration : revision.collaboration;
+    if (intended && !validCollaboration(intended, teamChoices.engines)) {
+      throw new Error(t("agentPipeline.pair.unavailable"));
     }
     const queue = await getAgentPipeline(sessionProjectRoot, repoKey, 0);
     const previousSubmission = queue.plans.find(plan => plan.taskId === task.id);
@@ -3259,17 +3291,24 @@ export function AgentsWorkspace({
       const latest = (await listAgentTasks(repoKey)).find(item => item.id === task.id);
       const attempts = currentPipelineRuns(queue.runs.filter(run =>
         run.planId === previousPlan && run.planVersion === previousSubmission?.planVersion));
-      if (!latest || !task.deviceWorktreePath || latest.repoKey !== repoKey || repoKeyRef.current !== repoKey || latest.revision !== task.revision
-        || latest.stage === "done" || latest.deviceWorktreePath !== task.deviceWorktreePath
+      const safeToEdit = previousSubmission
+        ? previousPlan === previousSubmission.planId && handoff && !!latest && !!task.deviceWorktreePath
+          && inCheckout(latest, repoKey, previousSubmission.worktreePath)
+          && matchesPipelineSubmission(previousSubmission, attempts, handoff)
+          && canEditPipelineRevision(attempts, orchestrationStore.getState().byRepo[repoKey]?.plansById[previousPlan])
+        : !handoff;
+      if (!safeToEdit || !latest || latest.repoKey !== repoKey || repoKeyRef.current !== repoKey || latest.revision !== task.revision
+        || latest.stage === "done" || latest.stage !== task.stage || latest.deviceWorktreePath !== task.deviceWorktreePath
         || latest.goal !== task.goal || latest.acceptanceCriteria !== task.acceptanceCriteria
-        || !previousSubmission || previousPlan !== previousSubmission.planId || !handoff
-        || !inCheckout(latest, repoKey, previousSubmission.worktreePath)
-        || !matchesPipelineSubmission(previousSubmission, attempts, handoff)
-        || attempts.some(run => !["completed", "failed", "blocked", "cancelled"].includes(run.state))) {
+        || JSON.stringify(latest.options) !== JSON.stringify(task.options)) {
         throw new Error(t("agentPipeline.publishStale"));
       }
-      boundTask = { ...latest, ...revision, revision: latest.revision + 1, stage: "plan" };
-      await saveAgentTask(boundTask);
+      const { collaboration, ...requirements } = revision;
+      boundTask = { ...latest, ...requirements, revision: latest.revision + 1, stage: "plan" };
+      if (collaboration !== undefined) {
+        boundTask.options = { priority: 0, confirmEach: false, ...latest.options, collaboration: collaboration ?? undefined };
+      }
+      if (boundTask.deviceWorktreePath && !primary) await saveAgentTask(boundTask);
     }
     if (!boundTask.deviceWorktreePath || primary) {
       const name = `task-${task.id.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(-48)}`;
@@ -3282,8 +3321,8 @@ export function AgentsWorkspace({
       // The first checkout belongs to the approved draft. Rebinding an existing
       // checkout still invalidates its prior evidence.
       boundTask = {
-        ...task, deviceWorktreePath: worktree.path, baseCommit: worktree.head ?? task.baseCommit,
-        revision: task.deviceWorktreePath ? task.revision + 1 : task.revision,
+        ...boundTask, deviceWorktreePath: worktree.path, baseCommit: worktree.head ?? boundTask.baseCommit,
+        revision: primary ? task.revision + 1 : boundTask.revision,
       };
       await saveAgentTask(boundTask);
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
@@ -3319,7 +3358,7 @@ export function AgentsWorkspace({
       boundTask,
       userMessage: previousPlan
         ? `Revise the project queue plan using planId "${previousPlan}". Review the saved step results and current checkout before proposing new work.\n\n${taskGoalPrompt(boundTask)}${checks}${guidance}${evidence}`
-        : taskGoalPrompt(boundTask) + checks,
+        : taskGoalPrompt(boundTask) + checks + guidance,
       forceReadOnlySandbox: true,
       orchestratorModeOverride: "orchestrate",
       backgroundProjectPath: sessionProjectRoot,
@@ -3363,7 +3402,7 @@ export function AgentsWorkspace({
     setLocatedConversation({ repoKey, session });
   }
 
-  async function startPipelineTask(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) {
+  async function startPipelineTask(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: PipelineRevision) {
     const scope = `${repoKey}:${task.id}`;
     setPipelineStartErrors(current => {
       const next = { ...current };
@@ -3430,6 +3469,7 @@ export function AgentsWorkspace({
       onOpenModelComparison={onOpenModelComparison}
       pipeline={pipelineAvailable && inProject ? {
         pipeline: projectPipeline,
+        teamChoices,
         taskLevel: pipelineTaskLevel(task.options),
         projectPath: sessionProjectRoot,
         activePlan: pipelinePlansByTask.get(task.id),
@@ -3643,7 +3683,7 @@ export function AgentsWorkspace({
   }) {
     const selectedRoleIds = new Set(references.flatMap(reference => reference.kind === "agent" ? [reference.roleId] : []));
     const mentionedSpecialists = isLeadOrchestrated ? Array.from(new Map([
-      ...extractMentionedSpecialists(cleanPrompt, availableTeam),
+      ...extractMentionedSpecialists(cleanPrompt, projectTeam),
       ...availableSpecialists.filter(role => selectedRoleIds.has(role.id)),
     ].map(role => [role.id, role])).values()) : [];
     const mentionHint = mentionedSpecialists.length > 0
@@ -4061,13 +4101,17 @@ Task: `
         };
       }
       await saveAgentRun(initialRun);
-      let orchestrationTeam = availableTeam;
-      if (params.backgroundProjectPath && supportsEnforcedReadOnly(effectiveTurnTool)) {
+      let orchestrationTeam = projectTeam;
+      const collaboration = params.backgroundProjectPath ? turnTask?.options?.collaboration : undefined;
+      if (collaboration && turnTask) {
+        if (!validCollaboration(collaboration, teamChoices.engines)) throw new Error(t("agentPipeline.pair.unavailable"));
+        orchestrationTeam = [activeRole, ...assignedWorkers(turnTask, t)];
+      } else if (params.backgroundProjectPath && supportsEnforcedReadOnly(effectiveTurnTool)) {
         const stored = await listAgentRoles(repoKey);
         const freshWorkers = stored.filter(role => role.createdBy === "system" && role.id.startsWith("nodal-pipeline-")
           && !availableTeam.some(member => member.id === role.id)
           && installedTools.includes(resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool));
-        orchestrationTeam = [...availableTeam, ...freshWorkers];
+        orchestrationTeam = [...orchestrationTeam, ...freshWorkers];
         const missing = missingPipelineRoles(orchestrationTeam, stored, repoKey, effectiveTurnTool, workspaceDefaults, t);
         await Promise.all(missing.map(role => saveAgentRole(role)));
         orchestrationTeam = [...orchestrationTeam, ...missing];
@@ -4093,6 +4137,7 @@ Task: `
         })
         : null;
       if (orchestrationConfig && params.backgroundProjectPath) {
+        if (collaboration) orchestrationConfig.collaboration = collaboration;
         orchestrationConfig.backgroundTaskRevision = turnTask?.revision;
         orchestrationConfig.backgroundPolicyRevision = policy?.revision;
       }
@@ -5088,6 +5133,7 @@ Task: `
         data-menu-open={isMenuOpen ? "true" : "false"}
         onContextMenu={(event) => {
           event.preventDefault();
+          if (isTaskWorker(session.id)) return;
           setRosterMenu({ role: session, x: event.clientX, y: event.clientY });
         }}
       >
@@ -5757,6 +5803,7 @@ Task: `
                     renderRole={renderRoleCard}
                     onOpenRole={role => openRoleConversation(role.id)}
                     canCreate={role => {
+                      if (isTaskWorker(role.id)) return false;
                       const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
                       return Boolean(activeWorktreePath && installedTools.includes(tool) && !legacyEngines.data?.includes(tool));
                     }}
@@ -5823,7 +5870,7 @@ Task: `
       <PipelineDocumentHost.Provider value={visible ? workspaceRef : null}>
       <div className="agents-workspace-main">
         {visible && docOffer?.kind === "task" && pipelineAvailable && docOffer.source.repo === repoKey && docsBridge &&
-          <NewPipelineTaskSheet key={docOffer.source.id} repoKey={repoKey} documentSource={docOffer.source}
+          <NewPipelineTaskSheet teamChoices={teamChoices} key={docOffer.source.id} repoKey={repoKey} documentSource={docOffer.source}
             canPlan={!pipelineStartBlockedReason} ceiling={projectLevel} autoRework={policy?.rollout === "auto"}
             onDismiss={() => { docsBridge.clear(docOffer.source.id); docsBridge.openDocs(); }}
             onCreate={(task, start) => {
@@ -5848,7 +5895,7 @@ Task: `
           <div className="agents-pipeline-content agents-pipeline-detail">
             {renderTaskMission(pipelineTask, true)}
           </div>
-        </div> : pipelineAvailable ? <ProjectPipelineBoard projectLevel={projectLevel} pipeline={projectPipeline} pageRef={pipelinePageRef} key={repoKey} projectPath={sessionProjectRoot}
+        </div> : pipelineAvailable ? <ProjectPipelineBoard teamChoices={teamChoices} projectLevel={projectLevel} pipeline={projectPipeline} pageRef={pipelinePageRef} key={repoKey} projectPath={sessionProjectRoot}
           repoKey={repoKey} tasks={activeRepoTasks} decisionsByTask={pipelineDecisions}
           planningTasks={planningTasks} planningErrors={pipelineStartErrors} plansByTask={pipelinePlansByTask}
           view={pipelineView} onViewChange={view => setPipelineView({ ...view, repoKey })}
@@ -5911,7 +5958,7 @@ Task: `
           aria-label={t(taskConversation ? "agentPipeline.drawer.taskTitle" : "agentPipeline.drawer.chatTitle")}
           hidden={showPipeline && !drawerOpen}
           onKeyDown={event => {
-            if (!showPipeline || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
+            if (!showPipeline || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
               || editingRole || capabilityPickerOpen || compareModalOpen || submitMenuAnchor || suggestionsOpen) return;
             event.stopPropagation();
             closeConversationDrawer();

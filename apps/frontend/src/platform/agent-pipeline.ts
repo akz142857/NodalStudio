@@ -41,13 +41,15 @@ export function isPipelineImplementation(run: Pick<PipelineRun, "engine" | "writ
   return run.writes && run.engine !== "local_test";
 }
 
-export function pipelineRunDisplayState(run: PipelineRun): PipelineRunState | "checking" | "cancelling" {
+export function pipelineRunDisplayState(run: PipelineRun): PipelineRunState | "checking" | "cancelling" | "recovered" {
+  if (run.state === "interrupted" && run.recoveredAtMs != null) return "recovered";
   if (run.state !== "running") return run.state;
   if (run.cancelRequested) return "cancelling";
   return isPipelineImplementation(run) ? "running" : "checking";
 }
 
 interface PipelineContextSource {
+  brief?: "handoff" | "rework" | null;
   stepId: string;
   engine: PipelineRun["engine"];
   planVersion: number;

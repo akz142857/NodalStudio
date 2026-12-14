@@ -11,7 +11,7 @@ import { listAgentTasks } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { PipelineDocumentHost } from "./pipeline-document-host";
 import { PipelineTokenUsage } from "./PipelineTokenUsage";
-import { matchesPipelineSubmission, orderedPipelineRuns } from "./pipeline-progress";
+import { canEditPipelineRevision, matchesPipelineSubmission, orderedPipelineRuns } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
 import { MissionPipeline as MissionPipelineView } from "./MissionPipeline";
 import { ProjectPipelineBoard } from "./ProjectPipelineBoard";
@@ -157,6 +157,37 @@ it("keeps the task sheet open for invalid fields and saves a draft without start
   expect(draft.options).toEqual({ autonomy: "L1", confirmEach: true, priority: 1 });
 });
 
+it("restricts paired reviews to read-only engines and saves explicit same-engine model choices", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
+  const start = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TestBoard projectPath="/workspace" repoKey="paired-task" tasks={[]} onOpenTask={vi.fn()} onStartTask={start}
+      teamChoices={{ engines: ["codex", "claude_code", "antigravity"], catalogs: {}, load: vi.fn() }} />
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "New Task" }));
+  fireEvent.change(screen.getByLabelText("Task name"), { target: { value: "Export" } });
+  fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Add CSV download" } });
+  fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Keeps headers" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Assign models for implementation and review" }));
+  const developer = screen.getByRole("combobox", { name: "Pipeline implementer" });
+  const reviewer = screen.getByRole("combobox", { name: "Pipeline reviewer" });
+  expect(within(developer).getByRole("group", { name: "Google Antigravity" })).toBeVisible();
+  expect(within(reviewer).queryByRole("group", { name: "Google Antigravity" })).toBeNull();
+  expect(reviewer).toHaveValue(JSON.stringify(["claude_code", null]));
+  const submit = screen.getByRole("button", { name: "Create and Plan" });
+  fireEvent.change(reviewer, { target: { value: JSON.stringify(["codex", "gpt-5.4"]) } });
+  expect(submit).toBeDisabled();
+  fireEvent.change(developer, { target: { value: JSON.stringify(["codex", "gpt-5.4"]) } });
+  expect(submit).toBeDisabled();
+  fireEvent.change(developer, { target: { value: JSON.stringify(["codex", "gpt-5.4-mini"]) } });
+  fireEvent.click(submit);
+  await waitFor(() => expect(start).toHaveBeenCalledOnce());
+  const [task] = await listAgentTasks("paired-task");
+  expect(task.options?.collaboration).toEqual({
+    developer: { engine: "codex", model: "gpt-5.4-mini" }, reviewer: { engine: "codex", model: "gpt-5.4" },
+  });
+});
+
 it("limits new tasks to the project level", () => {
   vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
   render(<QueryClientProvider client={new QueryClient()}>
@@ -184,6 +215,33 @@ it("leaves Escape to an active IME and returns focus on dismissal", () => {
   fireEvent.keyDown(title, { key: "Escape" });
   expect(screen.queryByRole("dialog", { name: "New Task" })).not.toBeInTheDocument();
   expect(trigger).toHaveFocus();
+});
+
+it("filters paired tasks by engine or model and restores all cards", async () => {
+  const task: AgentTaskRecord = {
+    id: "task", repoKey: "repo", title: "CSV export", goal: "Export selected rows", acceptanceCriteria: "Headers",
+    stage: "plan", revision: 1, deviceWorktreePath: null, baseCommit: null, targetCommit: null,
+    isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "", updatedAt: "",
+  };
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TestBoard projectPath="/workspace" repoKey="repo" tasks={[task, { ...task, id: "other", title: "JSON export",
+      options: { priority: 0, confirmEach: false, collaboration: {
+        developer: { engine: "antigravity", model: "gemini-4-neon" }, reviewer: { engine: "codex", model: null },
+      } } }]} onOpenTask={vi.fn()} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: /Multi-model.*1/ }));
+  expect(screen.queryByText("CSV export")).toBeNull();
+  const search = screen.getByRole("searchbox");
+  for (const keyword of ["NeON", "Antigravity", "Codex"]) {
+    fireEvent.change(search, { target: { value: keyword } });
+    expect(screen.getByText("JSON export")).toBeVisible();
+  }
+  fireEvent.change(search, { target: { value: "missing" } });
+  expect(screen.queryByText("JSON export")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+  expect(screen.getByText("CSV export")).toBeVisible();
+  expect(screen.getByText("JSON export")).toBeVisible();
 });
 
 it("moves a task through implementation, local tests and delivery based on actual step states", async () => {
@@ -419,6 +477,17 @@ it("identifies an automatic corrective attempt without hiding history", async ()
   expect(screen.getByText(/Earlier attempts/)).toBeVisible();
 });
 
+it("keeps a reviewed interruption in history without asking for another checkout review", async () => {
+  const data = submission({ ...run, state: "interrupted", recoveredAtMs: 1200 });
+  data.runs.push({ ...run, id: "retry", attempt: 2, state: "completed" });
+  vi.mocked(getAgentPipeline).mockResolvedValue(data);
+  renderPipeline();
+  fireEvent.click(await screen.findByText(/Earlier attempts/));
+  expect(screen.getByRole("button", { name: /Attempt 1.*Interrupted · checkout reviewed/ })).toBeVisible();
+  expect(screen.queryByText("Interrupted · review checkout")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Review interrupted run" })).toBeNull();
+});
+
 it("requires the reviewed fingerprint before an interrupted step is released", async () => {
   vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "interrupted" }));
   vi.mocked(inspectAgentPipelineRecovery).mockResolvedValue({
@@ -492,6 +561,7 @@ it("shows requested changes once, renders the report and asks before revising an
     ...run, writes: false, state: "failed", decisionId: null,
     resultJson: JSON.stringify({
       context: { resumed: null, sources: [] }, artifactId: "review", executionStatus: "completed", exitCode: 0,
+      verification: { classification: "missing_evidence" },
       specialistVerdict: "REQUEST_CHANGES", headCommit: "head", afterFingerprint: "fp",
     }),
   });
@@ -516,6 +586,7 @@ it("shows requested changes once, renders the report and asks before revising an
   const start = vi.fn();
   renderPipeline(start);
   expect(await screen.findByText("Preserve quoted commas.")).toBeVisible();
+  expect(screen.queryByText("Missing acceptance evidence")).toBeNull();
   expect(screen.getByRole("button", { name: /Final review.*Needs rework/ })).toBeVisible();
   expect(screen.getByText(/Automatic fixes are off for this plan/)).toBeVisible();
   expect(screen.queryByText(/Review findings|REQUEST_CHANGES|browser-complete/)).toBeNull();
@@ -709,7 +780,7 @@ it("shows stalled rework and sends new information with the reviewed plan", asyn
   const start = vi.fn();
   renderPipeline(start);
   expect(await screen.findByText(/No new code changes/)).toBeVisible();
-  expect(await screen.findByText(/12 of 16 starts · 4 corrections/)).toBeVisible();
+  expect(await screen.findByText("Starts 12/16 · Corrections 4 · View settings")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Revise plan" }));
   const dialog = within(screen.getByRole("dialog"));
   fireEvent.change(dialog.getByLabelText(/Additional requirements/), { target: { value: " Try a different parser " } });
@@ -1071,6 +1142,58 @@ it("orders the baseline before writes and never presents an existing failure as 
   renderPipeline();
   expect((await screen.findAllByText("Pre-existing failure")).length).toBeGreaterThan(0);
   expect(screen.queryByRole("button", { name: /pull request/i })).toBeNull();
+});
+
+it("allows a new assignment only when every queued step is downstream of terminal failures", () => {
+  const plan = { id: "plan", version: 1, steps: [
+    { id: "test", dependsOn: [run.stepId] }, { id: "review", dependsOn: ["test"] },
+  ] };
+  const steps: PipelineRun[] = [{ ...run, state: "failed" }, { ...run, stepId: "review", state: "queued" },
+    { ...run, stepId: "test", state: "queued" }];
+  expect(canEditPipelineRevision(steps, plan)).toBe(true);
+  expect(canEditPipelineRevision(steps, { ...plan, version: 2 })).toBe(false);
+  expect(canEditPipelineRevision(steps, null)).toBe(false);
+  expect(canEditPipelineRevision(steps, { ...plan, version: undefined })).toBe(false);
+  for (const state of ["queued", "awaiting_approval", "running", "claimed", "interrupted"] as const) {
+    expect(canEditPipelineRevision([...steps, { ...run, stepId: "unrelated", state }], plan)).toBe(false);
+  }
+});
+
+it("opens the actual failing role and changes models on the next revision only", async () => {
+  const collaboration = { developer: { engine: "antigravity" as const, model: "gemini-4-neon" },
+    reviewer: { engine: "codex" as const, model: "gpt-5.4" } };
+  const task: AgentTaskRecord = {
+    id: "task", repoKey: "repo", title: "CSV export", goal: "Export selected rows", acceptanceCriteria: "Headers",
+    stage: "plan", revision: 1, deviceWorktreePath: "/workspace/task", baseCommit: null, targetCommit: null,
+    isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "", updatedAt: "",
+    options: { collaboration, priority: 0, confirmEach: false },
+  };
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "failed", engine: "codex", writes: false, model: "gpt-5.4" }));
+  const handoff = {
+    planId: "plan", planVersion: 1, phase: "needs_changes" as const, branch: null, headSha: null,
+    checkout: { headCommit: "head", fingerprint: "same", dirtyFiles: [] },
+    criteria: [], localTestRequired: false, steps: [{ ...completedStep, state: "failed" as const, verdict: "REQUEST_CHANGES" }],
+  };
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue(handoff);
+  const start = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <MissionPipeline taskId="task" task={task} projectPath="/workspace" repoKey="repo" onStart={start}
+      teamChoices={{ engines: ["codex", "antigravity"], catalogs: {}, load: vi.fn() }} />
+  </QueryClientProvider>);
+  const teamReview = await screen.findByRole("button", { name: /Read-only review.*gpt-5.4/ });
+  expect(screen.getByRole("group", { name: "Assigned models" })).toContainElement(teamReview);
+  fireEvent.click(teamReview);
+  await waitFor(() => expect(document.activeElement).toHaveClass("pipeline-step-toggle"));
+  fireEvent.click(screen.getByRole("button", { name: "Rework from review" }));
+  const dialog = within(screen.getByRole("dialog"));
+  fireEvent.change(dialog.getByRole("combobox", { name: "Pipeline reviewer" }), { target: { value: JSON.stringify(["codex", "gpt-5.4-mini"]) } });
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.click(dialog.getByRole("button", { name: "Save revision and replan" }));
+  await waitFor(() => expect(start).toHaveBeenCalledWith("plan", handoff, undefined, undefined, {
+    goal: task.goal, acceptanceCriteria: task.acceptanceCriteria,
+    collaboration: { ...collaboration, reviewer: { engine: "codex", model: "gpt-5.4-mini" } },
+  }));
+  expect(task.options?.collaboration?.reviewer.model).toBe("gpt-5.4");
 });
 
 it("keeps changed requirements local until the user confirms a new revision", async () => {

@@ -589,10 +589,10 @@ describe("project-native Codex conversations", () => {
     expect(screen.queryByRole("button", { name: "Ask Lead to plan" })).not.toBeInTheDocument();
   });
 
-  async function planCheckoutTask(path: string) {
+  async function planCheckoutTask(path: string, collaboration?: import("../code-view/agents/agent-types").PipelineCollaboration, configure = false) {
     discoverable = [];
     await saveAgentTask({
-      options: { autonomy: "L2", confirmEach: false, budget: 2, priority: 0, verification: "Check embedded commas" },
+      options: { collaboration, autonomy: "L2", confirmEach: false, budget: 2, priority: 0, verification: "Check embedded commas" },
       id: "checkout-task", repoKey: "repo", title: "Plan checkout", goal: "Export selected rows",
       acceptanceCriteria: "Include the headers", stage: "plan", revision: 1, deviceWorktreePath: path,
       baseCommit: "base", targetCommit: "b-base", isWorktreeSnapshot: false, diffFingerprint: null,
@@ -602,8 +602,52 @@ describe("project-native Codex conversations", () => {
     query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
     render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
     fireEvent.click(await screen.findByRole("button", { name: /Plan checkout.*Ready to plan/ }));
+    if (configure) {
+      fireEvent.click(await screen.findByRole("button", { name: "Choose models" }));
+      const sheet = within(screen.getByRole("dialog", { name: "Choose models" }));
+      fireEvent.click(sheet.getByRole("checkbox", { name: "Assign models for implementation and review" }));
+      expect(sheet.getByRole("combobox", { name: "Pipeline implementer" })).toHaveValue(JSON.stringify(["antigravity", null]));
+      expect(sheet.getByRole("combobox", { name: "Pipeline reviewer" })).toHaveValue(JSON.stringify(["codex", null]));
+      fireEvent.click(sheet.getByRole("button", { name: "Ask Lead to plan" }));
+      return;
+    }
     fireEvent.click(await screen.findByRole("button", { name: "Ask Lead to plan" }));
   }
+
+  it("assigns an Antigravity writer to an existing primary checkout draft before planning on a new tree", async () => {
+    const installed = await detectNativeAgentTools();
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([...installed, {
+      ...installed[0], id: "antigravity", displayName: "Google Antigravity", binaryName: "agy",
+    }]);
+    await saveAgentRole(createLeadAgent("repo", "Lead", "Plan", "codex"));
+    await planCheckoutTask(main, undefined, true);
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledOnce());
+    const collaboration = { developer: { engine: "antigravity", model: null }, reviewer: { engine: "codex", model: null } };
+    expect(vi.mocked(runAgentCliTurn).mock.calls[0][0].orchestration?.collaboration).toEqual(collaboration);
+    expect((await listAgentTasks("repo"))[0]).toMatchObject({
+      deviceWorktreePath: tree, revision: 2, options: { collaboration, budget: 2, verification: "Check embedded commas", autonomy: "L2" },
+    });
+  });
+
+  it("sends only the selected implementation and review models to the read-only planner", async () => {
+    const installed = await detectNativeAgentTools();
+    vi.mocked(detectNativeAgentTools).mockResolvedValueOnce([...installed, {
+      ...installed[0], id: "claude_code", displayName: "Claude Code", binaryName: "claude",
+    }]);
+    const pair = {
+      developer: { engine: "claude_code" as const, model: "sonnet" },
+      reviewer: { engine: "codex" as const, model: "gpt-5.4" },
+    };
+    await saveAgentRole(createLeadAgent("repo", "Lead", "Plan", "codex"));
+    await planCheckoutTask(tree, pair);
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledOnce());
+    const config = vi.mocked(runAgentCliTurn).mock.calls[0][0].orchestration;
+    expect(config?.collaboration).toEqual(pair);
+    expect(config?.roster.filter(role => !role.isLead)).toMatchObject([
+      { presetKey: "developer", nativeTool: "claude_code", model: "sonnet", canEditWorkspace: true, cliSandbox: "workspace_write" },
+      { presetKey: "reviewer", nativeTool: "codex", model: "gpt-5.4", canEditWorkspace: false, cliSandbox: "plan_readonly" },
+    ]);
+  });
 
   it("moves a primary checkout task to its own tree and reports a failed plan tool even after exit 0", async () => {
     vi.mocked(runAgentCliTurn).mockResolvedValueOnce({

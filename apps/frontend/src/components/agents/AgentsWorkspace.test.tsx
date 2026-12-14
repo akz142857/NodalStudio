@@ -1052,12 +1052,31 @@ describe("AgentsWorkspace Agent Roster", () => {
     }
   });
 
+  it("records project checks as local tests even when the reviewer owns the dependency", async () => {
+    renderWorkspace();
+    await waitFor(() => expect(driverMocks.orchestratorListeners.length).toBeGreaterThan(0));
+    const event = {
+      contextId: "ctx", repoKey: "repo", worktreePath: "/tmp/task", leadSessionId: "lead",
+      background: true, taskId: "task", taskRevision: 3, requestId: "local", delegationId: "test",
+      targetRoleId: "reviewer", targetTool: "codex", stepId: "project-tests", mode: "verify",
+    } as const;
+    act(() => {
+      for (const listener of driverMocks.orchestratorListeners) {
+        listener({ ...event, kind: "delegation_started" });
+        listener({ ...event, kind: "delegation_completed", status: "cancelled" });
+      }
+    });
+    await waitFor(async () => expect(await listAgentRuns("repo")).toContainEqual(expect.objectContaining({
+      id: "local", roleLabel: "Local tests", connectionName: "Local tests", nativeTool: null, status: "cancelled",
+    })));
+  });
+
   it.each(["cancelled", "blocked"] as const)("persists a %s pipeline review without reporting success", async status => {
     renderWorkspace();
     await waitFor(() => expect(driverMocks.orchestratorListeners.length).toBeGreaterThan(0));
     const event = {
       contextId: "ctx", repoKey: "repo", worktreePath: "/tmp/task", leadSessionId: "lead",
-      background: true, requestId: "run", delegationId: "delegation", targetRoleId: "role",
+      background: true, taskId: "task", taskRevision: 7, requestId: "run", delegationId: "delegation", targetRoleId: "role",
       targetTool: "codex", mode: "read_only", title: "Review",
     } as const;
     act(() => {
@@ -1067,7 +1086,7 @@ describe("AgentsWorkspace Agent Roster", () => {
       }
     });
     await waitFor(async () => expect(await listAgentRuns("repo")).toContainEqual(expect.objectContaining({
-      id: "run", cliSandbox: "plan_readonly", status: status === "blocked" ? "failed" : "cancelled",
+      id: "run", taskId: "task", taskRevision: 7, cliSandbox: "plan_readonly", status: status === "blocked" ? "failed" : "cancelled",
     })));
   });
 

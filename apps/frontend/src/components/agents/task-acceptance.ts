@@ -1,8 +1,9 @@
 import type { PipelineHandoff, PipelineRun } from "../../platform/agent-pipeline";
-import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
 import { worktreePathKey } from "./worktree-path-key";
 
 export type Requirements = Pick<AgentTaskRecord, "goal" | "acceptanceCriteria">;
+export type PipelineRevision = Requirements & { collaboration?: PipelineCollaboration | null };
 type Step = PipelineHandoff["steps"][number];
 type State = "unverified" | "expired" | "unavailable" | "fail" | "pass";
 export interface Criterion {

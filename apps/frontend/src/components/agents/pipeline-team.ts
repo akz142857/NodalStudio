@@ -1,7 +1,7 @@
-import { supportsPipeline, type ReviewEngine } from "../../platform/agent-engine-registry";
+import { supportsPipeline, type PipelineEngine, type ReviewEngine } from "../../platform/agent-engine-registry";
 import type { Translate } from "../../i18n/messages";
 import { createSpecialistAgent } from "../code-view/agents/agent-storage";
-import type { AgentRoleRecord, AgentWorkspaceDefaults } from "../code-view/agents/agent-types";
+import type { AgentRoleRecord, AgentWorkspaceDefaults, AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
 import { deriveRoleCapabilities } from "./agent-orchestration";
 import { resolveEffectiveAgentRuntime, supportsEnforcedReadOnly } from "./model-picker/engine-capabilities";
 
@@ -36,6 +36,34 @@ export function missingPipelineRoles(
       label: t(`agentPipeline.team.${presetKey}`),
       mandate: t(`agentsWorkspace.presetMandate.${presetKey}`),
       runtime: { useWorkspaceDefault: false, cliSandbox: presetKey === "reviewer" ? "plan_readonly" : "workspace_write" },
+    });
+  });
+}
+
+export function validCollaboration(pair: PipelineCollaboration, engines: readonly PipelineEngine[]) {
+  const { developer, reviewer } = pair;
+  return engines.includes(developer.engine) && engines.includes(reviewer.engine)
+    && supportsEnforcedReadOnly(reviewer.engine)
+    && (developer.engine !== reviewer.engine || (!!developer.model && !!reviewer.model && developer.model.toLowerCase() !== reviewer.model.toLowerCase()));
+}
+
+const TASK_WORKER_PREFIX = "nodal-pair-";
+
+export function isTaskWorker(roleId: string) {
+  return roleId.startsWith(TASK_WORKER_PREFIX);
+}
+
+// Task-local workers never become default specialists for unrelated projects or turns.
+export function assignedWorkers(task: AgentTaskRecord, t: Translate): AgentRoleRecord[] {
+  const pair = task.options?.collaboration;
+  if (!pair) return [];
+  return (["developer", "reviewer"] as const).map(presetKey => {
+    const { engine, model } = pair[presetKey];
+    return createSpecialistAgent({
+      id: `${TASK_WORKER_PREFIX}${task.id}-${presetKey}`, repoKey: task.repoKey, createdBy: "system",
+      nativeTool: engine, presetKey, label: t(`agentPipeline.team.${presetKey}`),
+      mandate: t(`agentsWorkspace.presetMandate.${presetKey}`),
+      runtime: { useWorkspaceDefault: false, model, cliSandbox: presetKey === "reviewer" ? "plan_readonly" : "workspace_write" },
     });
   });
 }

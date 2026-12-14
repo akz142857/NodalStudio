@@ -17,7 +17,7 @@ const activityLabels = {
   completed: "agentPipeline.state.completed",
   failed: "agentPipeline.state.failed",
   blocked: "agentPipeline.state.blocked",
-  interrupted: "agentPipeline.state.interrupted",
+  interrupted: "agentPipeline.event.interrupted",
   cancel_requested: "agentPipeline.state.cancelling",
   cancelled: "agentPipeline.state.cancelled",
   approved: "agentPipeline.event.approved",

@@ -1,3 +1,5 @@
+import { PipelineAssignments, type PipelineTeamChoices } from "./PipelineAssignments";
+import { validCollaboration } from "./pipeline-team";
 import { pipelineTaskDraft } from "./pipeline-task-draft";
 import { useContext, useLayoutEffect, useId, useRef, useState } from "react";
 import { DocsContext, checkDocs, taskFields, taskLink, useDocLinks, type DocSource } from "../docs/handoff";
@@ -9,7 +11,7 @@ import type { AutonomyLevel } from "../../platform/agent-cli-driver";
 import { AUTONOMY_LEVELS, DEFAULT_AUTONOMY, limitAutonomy } from "./task-autonomy";
 import { parseAgentError } from "../../platform/agent-models";
 import { generateAgentRecordId, saveAgentTask } from "../code-view/agents/agent-storage";
-import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
 import { hasActiveKeyboardComposition } from "../keyboard-composition";
 
 const fields = [
@@ -24,7 +26,8 @@ function readTaskField(form: FormData, name: TaskField) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, related, documentSource, onDismiss, onCreate }: {
+export function NewPipelineTaskSheet({ teamChoices, repoKey, canPlan, ceiling, autoRework, related, documentSource, onDismiss, onCreate }: {
+  teamChoices?: PipelineTeamChoices;
   repoKey: string;
   canPlan: boolean;
   ceiling?: AutonomyLevel | null;
@@ -46,6 +49,8 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
   const initial = documentSource && taskFields(documentSource);
   const live = useRef(true);
   useLayoutEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  const [collaboration, setCollaboration] = useState<PipelineCollaboration>();
+  const invalidPair = !!collaboration && !validCollaboration(collaboration, teamChoices?.engines ?? []);
   const [selectedLevel, setSelectedLevel] = useState<AutonomyLevel>(() => limitAutonomy(DEFAULT_AUTONOMY, ceiling));
   const level = limitAutonomy(selectedLevel, ceiling);
   const [missing, setMissing] = useState<readonly TaskField[]>([]);
@@ -73,7 +78,7 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
   }
 
   function submit(form: HTMLFormElement, start: boolean) {
-    if (submitting.current || create.isPending || hasActiveKeyboardComposition(document.activeElement)) return;
+    if ((invalidPair && !savedTask) || submitting.current || create.isPending || hasActiveKeyboardComposition(document.activeElement)) return;
     const data = new FormData(form);
     const invalid = savedTask ? [] : fields.filter(field => !readTaskField(data, field.name)).map(field => field.name);
     setMissing(invalid);
@@ -87,6 +92,7 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
       title: readTaskField(data, "title"), goal: readTaskField(data, "goal"), acceptanceCriteria: readTaskField(data, "criteria"),
       ...(related ? { relatedFailure: { taskId: related.taskId, runId: related.runId } } : {}),
       options: {
+        ...(collaboration ? { collaboration } : {}),
         priority: Number(data.get("priority")),
         autonomy: level, confirmEach: level === "L1",
       },
@@ -132,6 +138,7 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
             {invalid && <p id={`${fieldId}-error`} className="agents-task-error" role="alert">{t(field.required)}</p>}
           </div>;
         })}
+        {teamChoices && <PipelineAssignments choices={teamChoices} pair={collaboration} onChange={setCollaboration} />}
         <div className="pipeline-task-plan">
           <div className="pipeline-task-plan-heading">
             <strong id={`${id}-level`}>{t("agentPipeline.board.planLevel")}</strong>
@@ -167,14 +174,14 @@ export function NewPipelineTaskSheet({ repoKey, canPlan, ceiling, autoRework, re
       </fieldset>
       <footer className="agents-task-actions">
         {create.isError && <p className="agents-task-error" role="alert">{savedTask ? t("docs.bindFailed") : documentSource && String(create.error).includes("changed") ? t("docs.changed") : parseAgentError(create.error).message}</p>}
-        {documentSource && canPlan && !savedTask && <Button variant="ghost" disabled={create.isPending}
+        {documentSource && canPlan && !savedTask && <Button variant="ghost" disabled={create.isPending || invalidPair}
           onClick={() => { if (formRef.current) submit(formRef.current, true); }}>{t("agentPipeline.board.createAndPlan")}</Button>}
-        {!documentSource && canPlan && <Button variant="ghost" className="pipeline-save-draft" disabled={create.isPending} busy={create.isPending && !create.variables?.start}
+        {!documentSource && canPlan && <Button variant="ghost" className="pipeline-save-draft" disabled={create.isPending || invalidPair} busy={create.isPending && !create.variables?.start}
           onClick={() => { if (formRef.current) submit(formRef.current, false); }}>
           {t("agentPipeline.board.saveDraft")}
         </Button>}
         <Button variant="secondary" disabled={create.isPending} onClick={dismiss}>{t(savedTask ? "docs.close" : "codeReview.cancel")}</Button>
-        <Button type="submit" variant="primary" disabled={create.isPending} busy={create.isPending && (!canPlan || create.variables?.start)}>
+        <Button type="submit" variant="primary" disabled={create.isPending || (invalidPair && !savedTask)} busy={create.isPending && (!canPlan || create.variables?.start)}>
           {t(savedTask ? "docs.retry" : documentSource ? "agentPipeline.board.saveDraft" : canPlan ? "agentPipeline.board.createAndPlan" : "agentPipeline.board.createTask")}
         </Button>
       </footer>

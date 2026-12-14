@@ -270,7 +270,41 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
     )
     .execute(&mut *tx)
     .await?;
+    // Repair history left behind by an older desktop that missed the terminal event.
+    reconcile_run_receipts(&mut tx, None).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+// A crash or renderer reload can lose delegation_completed. Reconcile only
+// matching running receipts. Never synthesize test evidence or replace a report.
+async fn reconcile_run_receipts(
+    tx: &mut Transaction<'_, Sqlite>,
+    run_id: Option<&str>,
+) -> Result<(), SnapshotStoreError> {
+    let mut query =
+        sqlx::QueryBuilder::<Sqlite>::new("UPDATE workspace_records AS w SET updated_at=");
+    query.push_bind(Utc::now().to_rfc3339()).push(
+        ", version=w.version+1,
+            status=CASE WHEN r.state='completed' THEN 'resolved' ELSE 'open' END,
+            payload_json=json_set(w.payload_json, '$.status',
+                CASE WHEN r.state='blocked' THEN 'failed' ELSE r.state END,
+                '$.completedAt', strftime('%Y-%m-%dT%H:%M:%fZ', r.updated_at_ms/1000.0, 'unixepoch'))
+         FROM local_pipeline_runs r JOIN local_pipeline_plans p USING(plan_id, plan_version)
+         WHERE r.state IN ('interrupted','completed','failed','blocked','cancelled')
+           AND w.entity_type='agent_run' AND w.workspace_id='personal'
+           AND w.record_key=r.id AND w.scope_key=p.repo_key AND w.deleted_at IS NULL
+           AND CASE WHEN json_valid(w.payload_json) THEN
+               json_extract(w.payload_json,'$.status')='running'
+               AND json_extract(w.payload_json,'$.id')=r.id
+               AND json_extract(w.payload_json,'$.taskId')=p.task_id
+               AND json_extract(w.payload_json,'$.repoKey')=p.repo_key
+           END",
+    );
+    if let Some(id) = run_id {
+        query.push(" AND r.id=").push_bind(id);
+    }
+    query.build().execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -1062,6 +1096,7 @@ impl LocalSnapshotStore {
         if let Some(ref run) = run {
             let kind = if run.state == PipelineRunState::Cancelled { "cancelled" } else { outcome.state() };
             record_run_event(&mut tx, run, kind, None, now).await?;
+            reconcile_run_receipts(&mut tx, Some(&run.id)).await?;
             if run.state==PipelineRunState::Blocked {retry_environment(&mut tx,run,now).await?;}
             if run.state == PipelineRunState::Failed && let Some(fix) = rework {
                 queue_rework(&mut tx, run, fix, now).await?;
@@ -1099,6 +1134,7 @@ impl LocalSnapshotStore {
         .await?;
         for run in &runs {
             record_run_event(&mut tx, run, "interrupted", None, now).await?;
+            reconcile_run_receipts(&mut tx, Some(&run.id)).await?;
         }
         tx.commit().await?;
         Ok(u64::try_from(runs.len()).unwrap_or(u64::MAX))
@@ -2837,6 +2873,134 @@ mod tests {
             store.pipeline_project_limits("repo").await.unwrap().project,
             2
         );
+    }
+
+    fn running_receipt(run: &PipelineRun, plan: &PipelinePlan) -> crate::UpsertWorkspaceRecord {
+        crate::UpsertWorkspaceRecord {
+            id: None,
+            entity_type: "agent_run".into(),
+            scope_key: "repo".into(),
+            record_key: run.id.clone(),
+            workspace_id: None,
+            owner_id: None,
+            visibility: None,
+            status: None,
+            payload_json: serde_json::json!({
+                "id": run.id, "repoKey":"repo", "taskId":plan.task_id, "status":"running",
+                "prompt":"keep this"
+            })
+            .to_string(),
+            external_ref_json: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn renderer_reload_does_not_leave_finished_runs_active() {
+        for (outcome, expected) in [
+            (PipelineOutcome::Completed, "completed"),
+            (PipelineOutcome::Failed, "failed"),
+            (PipelineOutcome::Blocked, "failed"),
+            (PipelineOutcome::Cancelled, "cancelled"),
+            (PipelineOutcome::Interrupted, "interrupted"),
+        ] {
+            let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+            let plan = approve_plan(&store, "plan", "/tree", 1).await;
+            store
+                .enqueue_pipeline(&plan, &[implementation(PipelineRunState::Queued)])
+                .await
+                .unwrap();
+            let run = claim(&store, "claude_code").await.unwrap();
+            let lease = run.lease_token.as_deref().unwrap();
+            assert!(
+                store
+                    .start_pipeline_run(&run.id, lease, "{}", 16)
+                    .await
+                    .unwrap()
+            );
+            let receipt = running_receipt(&run, &plan);
+            store.upsert_workspace_record(&receipt).await.unwrap();
+            assert!(
+                store
+                    .finish_pipeline_run(&run.id, lease, outcome, "{}")
+                    .await
+                    .unwrap()
+            );
+            for startup in [false, true] {
+                if startup {
+                    store.upsert_workspace_record(&receipt).await.unwrap();
+                    ensure_tables(&store.pool).await.unwrap();
+                }
+                let rows = store
+                    .list_workspace_records(None, None, false)
+                    .await
+                    .unwrap();
+                let data: serde_json::Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+                assert_eq!(data["status"], expected);
+                assert_eq!(
+                    rows[0].status,
+                    if expected == "completed" {
+                        "resolved"
+                    } else {
+                        "open"
+                    }
+                );
+                assert!(data["completedAt"].is_string());
+                assert!(data["testEvidence"].is_null());
+                assert_eq!(data["prompt"], "keep this");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interruption_closes_only_the_matching_running_receipt_and_repairs_old_history() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let plan = approve_plan(&store, "plan", "/tree", 1).await;
+        store
+            .enqueue_pipeline(&plan, &[implementation(PipelineRunState::Queued)])
+            .await
+            .unwrap();
+        let run = claim(&store, "claude_code").await.unwrap();
+        let receipt = running_receipt(&run, &plan);
+        store.upsert_workspace_record(&receipt).await.unwrap();
+        sqlx::query("UPDATE local_pipeline_runs SET lease_until_ms=0 WHERE id=?")
+            .bind(&run.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(store.interrupt_expired_pipeline_runs().await.unwrap(), 1);
+        for startup in [false, true] {
+            if startup {
+                store.upsert_workspace_record(&receipt).await.unwrap();
+                ensure_tables(&store.pool).await.unwrap();
+            }
+            let records = store
+                .list_workspace_records(None, None, false)
+                .await
+                .unwrap();
+            let data: serde_json::Value = serde_json::from_str(&records[0].payload_json).unwrap();
+            assert_eq!(data["status"], "interrupted");
+            assert!(data["completedAt"].is_string());
+            assert_eq!(data["prompt"], "keep this");
+            ensure_tables(&store.pool).await.unwrap();
+            let again = store
+                .list_workspace_records(None, None, false)
+                .await
+                .unwrap();
+            assert_eq!(records[0].version, again[0].version);
+        }
+        for (field, value) in [("taskId", "different"), ("status", "completed")] {
+            let mut other = receipt.clone();
+            let mut data: serde_json::Value = serde_json::from_str(&other.payload_json).unwrap();
+            data[field] = value.into();
+            other.payload_json = data.to_string();
+            store.upsert_workspace_record(&other).await.unwrap();
+            ensure_tables(&store.pool).await.unwrap();
+            let rows = store
+                .list_workspace_records(None, None, false)
+                .await
+                .unwrap();
+            assert_eq!(rows[0].payload_json, other.payload_json);
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import type { AgentNativeTool } from "../../../platform/agent-engine-registry";
+import type { AgentNativeTool, PipelineEngine } from "../../../platform/agent-engine-registry";
 import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import type { AutonomyLevel } from "../../../platform/agent-cli-driver";
 import type { AgentErrorCode, AgentProviderKind } from "../../../platform/agent-models";
@@ -141,7 +141,7 @@ export interface AgentSpawnProposal {
   reason?: string;
 }
 
-export type AgentRunStatus = "running" | "opened" | "completed" | "cancelled" | "failed";
+export type AgentRunStatus = "running" | "interrupted" | "opened" | "completed" | "cancelled" | "failed";
 export type AgentTaskStage = "plan" | "develop" | "review" | "test" | "done";
 export type AgentTaskInteractionMode = "develop" | "review";
 
@@ -183,9 +183,19 @@ export interface AgentTaskEvidenceBundle {
   unverifiedItems?: string[];
 }
 
+export interface PipelineAssignment {
+  engine: PipelineEngine;
+  model: string | null;
+}
+
+export interface PipelineCollaboration {
+  developer: PipelineAssignment;
+  reviewer: PipelineAssignment;
+}
+
 export interface AgentTaskRecord {
   relatedFailure?: { taskId: string; runId: string };
-  options?: { priority: number; budget?: number; verification?: string; confirmEach: boolean; autonomy?: AutonomyLevel };
+  options?: { collaboration?: PipelineCollaboration; priority: number; budget?: number; verification?: string; confirmEach: boolean; autonomy?: AutonomyLevel };
   id: string;
   repoKey: string;
   title: string;

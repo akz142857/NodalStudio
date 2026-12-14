@@ -12,7 +12,7 @@ import { PipelineTokenUsage } from "./PipelineTokenUsage";
 import type { currentPipelineTasks } from "./pipeline-presence";
 
 const filters: ReturnType<typeof pipelineRunDisplayState>[] = [
-  "running", "checking", "cancelling", "claimed", "queued", "awaiting_approval", "blocked", "failed", "interrupted", "completed", "cancelled",
+  "running", "checking", "cancelling", "claimed", "queued", "awaiting_approval", "blocked", "failed", "interrupted", "recovered", "completed", "cancelled",
 ];
 
 export interface PipelineMonitorProps {
@@ -92,7 +92,8 @@ export function ProjectPipelineOverview({
           const title = !task ? step?.title ?? run.stepId
             : run.engine === "local_test" ? t("agentPipeline.detail.test")
             : step?.title || t(run.writes ? "agentPipeline.detail.implement" : "agentPipeline.detail.review");
-          const engineName = t(`agentPipeline.engine.${run.engine}`);
+          const model = run.model ?? step?.assigneeModel;
+          const engineName = [t(`agentPipeline.engine.${run.engine}`), model].filter(Boolean).join(" · ");
           return <li key={run.id}>
             <div className="pipeline-worker-identity">
               <span className="pipeline-worker-icon" data-brand={run.engine}>

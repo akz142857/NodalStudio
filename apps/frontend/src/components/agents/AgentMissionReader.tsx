@@ -1,3 +1,4 @@
+import { orderedPlanSteps } from "./pipeline-progress";
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -242,8 +243,8 @@ export function AgentMissionReader({
                 <section className="agents-mission-reader-section">
                   <h4>{t("agentsWorkspace.mission.stepsTitle")}</h4>
                   <ul className="agents-mission-reader-steps">
-                    {plan.steps.map((step, idx) => {
-                      const role = sessions.find((s) => s.id === step.assigneeRoleId);
+                    {orderedPlanSteps(plan).map((step, idx) => {
+                      const role = !step.localTest && sessions.find((s) => s.id === step.assigneeRoleId);
                       const identity = role ? resolveAgentIdentity(role) : null;
                       const artifactId = step.artifactId && delegations
                         .find((entry) => entry.artifact?.id === step.artifactId)?.artifact?.id;
@@ -267,10 +268,10 @@ export function AgentMissionReader({
                             />
                           )}
                           <div className="agents-mission-reader-step-copy">
-                            <strong>{step.title}</strong>
+                            <strong>{step.localTest ? t("agentPipeline.detail.test") : step.title}</strong>
                             <span>
-                              {step.assigneeLabel}
-                              {step.assigneeTool ? ` · ${toolLabels[step.assigneeTool]}` : ""}
+                              {step.localTest ? t("agentPipeline.engine.local_test") : step.assigneeLabel}
+                              {!step.localTest && step.assigneeTool ? ` · ${toolLabels[step.assigneeTool]}` : ""}{!step.localTest && step.assigneeModel && " · " + step.assigneeModel}
                               {" · "}
                               {stepModeLabel(step.mode, t)}
                               {step.crossEngine ? ` · ${t("agentsWorkspace.orchestrator.crossEngineBadge")}` : ""}

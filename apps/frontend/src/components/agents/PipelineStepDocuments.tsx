@@ -134,7 +134,7 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss, on
   const contextText = context ? [
     context.resumed ? t("agentPipeline.resumed", { source: sourceLabel(context.resumed) }) : t("agentPipeline.fresh"),
     ...(context.sources.length ? ["", "### " + t("agentPipeline.summaries"), "",
-      ...context.sources.map(source => "- " + sourceLabel(source))] : []),
+      ...context.sources.map(source => "- " + sourceLabel(source) + (source.brief ? " · " + t(`agentPipeline.pair.${source.brief}`) : ""))] : []),
   ].join("\n") : "";
   const text = activeReport ? reportText : contextText;
   const labels = { report: t("agentPipeline.document.report"), context: t("agentPipeline.contextSources") };

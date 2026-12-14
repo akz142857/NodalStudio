@@ -4,6 +4,7 @@ import type {
   AgentCliSandboxMode,
   AgentNativeTool,
   AgentReasoningEffort,
+  PipelineCollaboration,
   CodexNativeApproval,
   CodexNativeMessage,
 } from "../components/code-view/agents/agent-types";
@@ -38,6 +39,7 @@ export interface OrchestratorTurnConfig {
   backgroundProjectPath?: string;
   backgroundTaskRevision?: number;
   backgroundPolicyRevision?: number;
+  collaboration?: PipelineCollaboration;
   leadSessionId: string;
   leadRoleId: string;
   leadLabel: string;
@@ -61,6 +63,7 @@ export interface OrchestratorPlanStep {
   assigneeRoleId: string;
   assigneeLabel: string;
   assigneeTool: AgentNativeTool | null;
+  assigneeModel?: string | null;
   mode: StepExecutionMode;
   dependsOn: string[];
   goal: string;
@@ -76,6 +79,7 @@ export interface OrchestratorPlanStep {
 }
 
 export interface OrchestratorPlan {
+  background?: boolean;
   taskId?: string | null;
   leadRunId?: string;
   preflightIssues?: Array<{
@@ -145,6 +149,7 @@ export interface VerifiedCriterion {
 }
 
 export interface AgentOrchestratorEvent {
+  taskRevision?: number | null;
   taskId?: string | null;
   leadRunId?: string;
   contextId: string;
