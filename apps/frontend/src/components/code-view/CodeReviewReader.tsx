@@ -1,6 +1,6 @@
 import type { CodeEditStore } from "./code-edit-store";
 import { FileReaderToolbar } from "./FileReaderToolbar";
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { sql } from "@codemirror/lang-sql";
 import { defaultKeymap, history, historyKeymap, indentWithTab, standardKeymap } from "@codemirror/commands";
 import { Compartment, EditorState, StateEffect, Text, type Extension } from "@codemirror/state";
@@ -250,6 +250,46 @@ function expandCheckLine(view: EditorView, lineNumber: number) {
   }
 }
 
+// A caret move should only repaint the position and (when present) the
+// breakpoint button, not the editor, diff overview or sticky scope list.
+function createCaret() {
+  let position = { line: 1, column: 1 };
+  const listeners = new Set<() => void>();
+  return {
+    read: () => position,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    update(state: EditorState) {
+      const head = state.selection.main.head;
+      const line = state.doc.lineAt(head);
+      const column = head - line.from + 1;
+      if (position.line === line.number && position.column === column) return;
+      position = { line: line.number, column };
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+type Caret = ReturnType<typeof createCaret>;
+
+function ReaderPosition({ caret, onClick }: { caret: Caret; onClick: () => void }) {
+  const { t } = useI18n();
+  const cursor = useSyncExternalStore(caret.subscribe, caret.read);
+  return <button type="button" className="code-review-position" data-code-go-to-line="" aria-keyshortcuts="Control+G"
+    title={`${t("codeReview.goToLine")} (${formatCommandShortcut(CODE_SHORTCUTS["go-to-line"])})`} aria-label={t("codeReview.goToLine")}
+    onClick={onClick}>{t("codeReview.caret", cursor)}</button>;
+}
+
+function ReaderBreakpoint({ caret, source }: { caret: Caret; source: PythonDebugSource }) {
+  const { t } = useI18n();
+  const line = useSyncExternalStore(caret.subscribe, () => caret.read().line);
+  return <IconButton icon="breakpoint" className="code-review-tool" data-code-breakpoint="" aria-pressed={source.lines.includes(line)}
+    description={formatCommandShortcut(CODE_SHORTCUTS["debug-breakpoint"])}
+    label={t("codeReview.debug.breakpoint", { line })} onClick={() => source.toggle(line)} />;
+}
+
 export function CodeReviewReader({ path, text, edit, original, sourceBaseline, sourceFileChange, diskBaseline, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
   onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false, lineCommentsEnabled = true }: {
   path: string;
@@ -301,7 +341,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
   const translator = useRef(t);
   const location = useRef({ readPosition, onPosition, onDefinition, onReferences, onBack });
   const contextMenu = useCodeContextMenu();
-  const [cursor, setCursor] = useState({ line: 1, column: 1 });
+  const [caret] = useState(createCaret);
   const [scopes, setScopes] = useState<ReaderScope[]>([]);
   const commentScope = reviewKey || projectId || "default";
   const [commentState, setCommentState] = useState<{ key: string; items: LineComment[] }>(() => ({
@@ -384,12 +424,6 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
       anchor: Math.min(saved.anchor, initialDoc.length),
       head: Math.min(saved.head, initialDoc.length),
     } : autoFirstChange !== undefined ? { anchor: autoFirstChange, head: autoFirstChange } : undefined;
-    const updateCursor = (state: EditorState) => {
-      const head = state.selection.main.head;
-      const line = state.doc.lineAt(head);
-      setCursor((prev) => prev.line === line.number && prev.column === head - line.from + 1
-        ? prev : { line: line.number, column: head - line.from + 1 });
-    };
     let active = true;
     const stickyScroll = trackReaderScopes((next) => {
       if (!active) return;
@@ -418,7 +452,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
       stickyScroll,
       EditorView.scrollMargins.of(() => ({ top: sticky.current?.offsetHeight ?? 0 })),
       EditorView.updateListener.of((update) => {
-        if (update.selectionSet || update.docChanged) updateCursor(update.state);
+        if (update.selectionSet || update.docChanged) caret.update(update.state);
         const editing = editRef.current;
         if (!update.docChanged || !editing) return;
         const first = !editing.store.snapshot().has(path);
@@ -461,7 +495,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
         : selection ? EditorView.scrollIntoView(state.selection.main.head, { y: "center" }) : undefined,
     });
     editor.current = view;
-    updateCursor(view.state);
+    caret.update(view.state);
     return () => {
       active = false;
       setScopes([]);
@@ -474,7 +508,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
       editor.current = null;
       view.destroy();
     };
-  }, [canNavigate, definitionAt, editable, highlightsAvailable, initialDoc, language, normalizedOriginal, path]);
+  }, [canNavigate, caret, definitionAt, editable, highlightsAvailable, initialDoc, language, normalizedOriginal, path]);
 
   useLayoutEffect(() => {
     editor.current?.dispatch({ effects: phrases.current.reconfigure(readerPhrases(t)) });
@@ -532,7 +566,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
           onCloseComposer: () => setComposerState({ key: currentCommentKey, line: null }),
           onSubmitComment: (line, body) => {
             const scope = normalizedOriginal !== undefined ? "worktree" : "file_bookmark";
-            const lineText = normalizedText.split("\n")[line - 1];
+            const lineText = line <= view.state.doc.lines ? view.state.doc.line(line).text : undefined;
             const next = addLineComment(commentScope, path, line, body, scope, { lineText });
             setCommentState({ key: currentCommentKey, items: next });
             setComposerState({ key: currentCommentKey, line: null });
@@ -664,9 +698,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
           <IconButton icon="chevronDown" className="code-review-tool" label={t("codeReview.next")}
             onClick={() => goToChange("next")} />
         </div>}
-        {debugSource && <IconButton icon="breakpoint" className="code-review-tool" data-code-breakpoint="" aria-pressed={debugSource.lines.includes(cursor.line)}
-          description={formatCommandShortcut(CODE_SHORTCUTS["debug-breakpoint"])}
-          label={t("codeReview.debug.breakpoint", { line: cursor.line })} onClick={() => debugSource.toggle(cursor.line)} />}
+        {debugSource && <ReaderBreakpoint caret={caret} source={debugSource} />}
     </FileReaderToolbar>
     <div className="code-review-reader-body">
       <div className="code-review-reader-frame">
@@ -690,9 +722,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     <div className="code-review-reading-status">
       {footer}
       <span className="code-review-status-context">{comparison}</span>
-      <button type="button" className="code-review-position" data-code-go-to-line="" aria-keyshortcuts="Control+G"
-        title={`${t("codeReview.goToLine")} (${formatCommandShortcut(CODE_SHORTCUTS["go-to-line"])})`} aria-label={t("codeReview.goToLine")}
-        onClick={() => { if (editor.current) openLinePrompt(editor.current); }}>{t("codeReview.caret", cursor)}</button>
+      <ReaderPosition caret={caret} onClick={() => { if (editor.current) openLinePrompt(editor.current); }} />
       <span title={syntax?.extension}>{syntax?.name ?? codeFileType(path) ?? t("codeReview.plainText")}</span>
     </div>
   </>;

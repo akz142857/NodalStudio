@@ -1,0 +1,143 @@
+import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from "react";
+
+export function canMoveInto(source: string, folder: string) {
+  const parent = source.slice(0, Math.max(0, source.lastIndexOf("/")));
+  return folder !== parent && folder !== source && !folder.startsWith(source + "/");
+}
+
+function destination(list: HTMLElement, source: string, hit: Element | null) {
+  if (!hit || !list.contains(hit)) return;
+  const row = hit.closest<HTMLElement>("[data-code-drop-folder]");
+  const segment = row && hit.closest<HTMLElement>("[data-code-folder-path]");
+  const root = hit === list || hit.closest("[data-tree-root-drop]");
+  const folder = root ? "" : segment?.dataset.codeFolderPath ?? row?.dataset.codeDropFolder;
+  if (folder === undefined || !canMoveInto(source, folder)) return;
+  return { folder, row, highlight: segment ?? row ?? list };
+}
+
+// Use pointer events like the tab bar. Only a press inside this tree can
+// initiate a move; there is no external drag payload to trust.
+export function useTreeMove(enabled: boolean, expand: (folder: string) => void, move: (source: string, folder: string) => void) {
+  const cancel = useRef<(() => void) | undefined>(undefined);
+  const dragged = useRef(false);
+  useEffect(() => () => cancel.current?.(), [enabled]);
+
+  function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || event.ctrlKey || event.pointerType === "touch") return;
+    cancel.current?.();
+    dragged.current = false;
+    const hit = event.target instanceof Element && event.target.closest<HTMLElement>("[data-code-move-path]");
+    if (!hit || !hit.dataset.codeMovePath) return;
+    const item = hit;
+    const source = hit.dataset.codeMovePath;
+    const list = event.currentTarget;
+    const { pointerId, clientX, clientY } = event;
+    let highlight: HTMLElement | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let frame: number | undefined;
+    let lastScroll = 0;
+    let ghost: HTMLElement | undefined;
+    let x = clientX;
+    let y = clientY;
+
+    function clearTarget() {
+      clearTimeout(timer);
+      highlight?.removeAttribute("data-tree-drop-active");
+      highlight = undefined;
+    }
+    function updateTarget() {
+      const hit = document.elementFromPoint(x, y);
+      const target = destination(list, source, hit);
+      if (highlight === target?.highlight) return;
+      clearTarget();
+      if (!target) return;
+      highlight = target.highlight;
+      highlight.dataset.treeDropActive = "";
+      if (target.row?.getAttribute("aria-expanded") === "false") {
+        timer = setTimeout(() => {
+          if (target.row?.isConnected) expand(target.row.dataset.codeDropFolder!);
+        }, 550);
+      }
+    }
+    // High-rate mice can send several events per display frame. Hit-test
+    // just the latest point before painting. A drop always checks its own point.
+    function paint(now: number) {
+      frame = undefined;
+      if (!ghost) return;
+      const rect = list.getBoundingClientRect();
+      const inside = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+      const edge = inside ? Math.max(0, y - rect.bottom + 24) - Math.max(0, rect.top + 24 - y) : 0;
+      const before = list.scrollTop;
+      if (edge) {
+        const elapsed = lastScroll ? Math.min(now - lastScroll, 32) : 16;
+        list.scrollTop += Math.sign(edge) * Math.max(1, Math.round(Math.abs(edge) * elapsed / 32));
+      }
+      const scrolling = list.scrollTop !== before;
+      lastScroll = scrolling ? now : 0;
+      updateTarget();
+      ghost.style.transform = `translate3d(${x + 12}px, ${y + 12}px, 0)`;
+      if (scrolling) frame = requestAnimationFrame(paint);
+    }
+    function onMove(e: PointerEvent) {
+      if (e.pointerId !== pointerId) return;
+      x = e.clientX;
+      y = e.clientY;
+      if (!ghost) {
+        if (Math.hypot(x - clientX, y - clientY) < 5) return;
+        dragged.current = true;
+        list.setPointerCapture?.(pointerId);
+        item.dataset.treeDragging = "";
+        if (canMoveInto(source, "")) list.dataset.treeCanRoot = "";
+        ghost = document.createElement("div");
+        ghost.className = "code-tree-move-ghost";
+        ghost.style.transform = "translateX(-100%)";
+        ghost.textContent = source.slice(source.lastIndexOf("/") + 1);
+        ghost.setAttribute("aria-hidden", "true");
+        document.body.append(ghost);
+      }
+      if (frame === undefined) frame = requestAnimationFrame(paint);
+    }
+    function reset() {
+      clearTarget();
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      ghost?.remove();
+      item.removeAttribute("data-tree-dragging");
+      list.removeAttribute("data-tree-can-root");
+      if (list.hasPointerCapture?.(pointerId)) list.releasePointerCapture(pointerId);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", reset);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("blur", reset);
+      cancel.current = undefined;
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        if (ghost) e.stopPropagation();
+        reset();
+      }
+    }
+    function onUp(e: PointerEvent) {
+      if (e.pointerId !== pointerId) return;
+      const target = ghost && destination(list, source, document.elementFromPoint(e.clientX, e.clientY));
+      reset();
+      if (target) move(source, target.folder);
+    }
+    cancel.current = reset;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", reset);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", reset);
+  }
+
+  return enabled ? {
+    onPointerDown,
+    onClickCapture(event: React.MouseEvent) {
+      if (dragged.current && event.detail > 0) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+  } : {};
+}

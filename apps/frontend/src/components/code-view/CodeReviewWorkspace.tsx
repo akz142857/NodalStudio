@@ -1,11 +1,12 @@
 import { useContentSearchShortcut } from "./file-search-shortcuts";
+import { canMoveInto, useTreeMove } from "./use-tree-move";
 import { createFileActions, fileEditActions, filePathActions } from "./file-menu-actions";
 import { FileToolbarActions } from "./FileActions";
 import { LocalAdaptationEnabled, recordAdaptation } from "../../platform/local-adaptation";
 import type { CodeTableLink } from "../../platform/code-table-links";
 import { recordWorkingFile, useWorkingSetFiles } from "../../platform/working-set";
 import { useCallback, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
-import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isCancelledError, useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -15,7 +16,7 @@ import {
   resolveCodeProjectRepoKey,
   type CodeChangeComparison, type CodeDefinitionRequest, type CodeDefinitionTarget, type CodeExtension, type CodeExtensionPlatform, type CodeIndexChange,
   type CodeFileOpenRequest, type CodeFinderAction, type CodeFinderTarget, type CodeLanguageStatus, type CodeNewEntryKind, type CodePasteResult, type CodeReviewChange, type CodeReviewChanges,
-  type CodeRestoreChanges, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
+  type CodeRestoreChanges, type CodeReviewDocument, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
 } from "../../platform/code-review";
 import type { RuntimeInfo } from "../../platform/types";
 import { protectClose } from "../../platform/docs";
@@ -80,6 +81,7 @@ import {
   loadPreviewModePreference,
   openTabInState,
   promotePreviewTab,
+  renameFileTabs,
   visualTabOrder,
   type CodeTabState,
   type TabReviewStatusInfo,
@@ -1349,7 +1351,6 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   );
   const [recentFiles, setRecentFiles] = useState(remembered?.recent ?? []);
   const [reveal, setReveal] = useState<{ path: string }>();
-  const [focusedTreeKey, setFocusedTreeKey] = useState<string>();
   const contextMenu = useCodeContextMenu();
   const [modes, setModes] = useState<ReadonlyMap<string, ReadingMode>>(() => remembered?.modes ?? new Map());
   const [markdownViews, setMarkdownViews] = useState<ReadonlyMap<string, "preview" | "source">>(() => remembered?.markdownViews ?? new Map());
@@ -1369,7 +1370,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const savePosition = useCallback((key: string, position: ReadingPosition) => { positions.current.set(key, position); }, []);
   const [showHidden, setShowHidden] = useState(remembered?.showHidden ?? false);
   const [compactFolders, toggleCompactFolders] = useFileViewPreference(compactFoldersKey, true);
-  const [autoSave, toggleAutoSave] = useFileViewPreference("nodalstudio:code-review:auto-save", false);
+  const [autoSave, toggleAutoSave] = useFileViewPreference("nodalstudio:code-review:auto-save", true);
   const [hideGitIgnored, toggleHideGitIgnored] = useFileViewPreference(hideGitIgnoredKey, false);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => remembered?.expanded ?? new Set());
   const [noteRevision, setNoteRevision] = useState(0);
@@ -2162,9 +2163,6 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const activeRef = useRef(active);
   useLayoutEffect(() => { activeRef.current = active; }, [active]);
   const handleWorkspaceChangeEvent = useEffectEvent((event: CodeWorkspaceChangeEvent) => {
-    for (const path of edits.keys()) {
-      if (event.overflow || event.dirtyFiles.includes(path)) void editStore.checkDisk(api, projectId, path);
-    }
     const activePath = activeRef.current;
     const isRealActive = Boolean(activePath && !activePath.startsWith("\0"));
     const activeTouched = Boolean(activePath && isRealActive && (
@@ -2176,9 +2174,28 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     // In Git repos, keep compare=true Diff tabs synced through `changes` refetch (new evidence) to avoid stale flicker.
     const workingTreeOnly = canCompare;
 
+    // Invalidation starts the visible editor's fetch synchronously. Share it
+    // with the version check instead of reading the same file twice over IPC.
+    const checkBuffers = () => {
+      const touched = event.overflow ? edits.keys() : event.dirtyFiles;
+      for (const path of touched) {
+        if (!edits.has(path)) continue;
+        void editStore.checkDisk(path, () => {
+          const queryKey = codeReviewKeys.file(projectId, path, false);
+          const query = client.getQueryCache().find<CodeReviewDocument>({ queryKey, exact: true });
+          const read = () => api.file(projectId, path, false);
+          if ((editingNote && path === activePath) || !query?.isActive() || query.state.fetchStatus !== "fetching" || !query.promise) return read();
+          return query.promise.catch((error: unknown) => {
+            if (isCancelledError(error)) return read();
+            throw error;
+          });
+        });
+      }
+    };
     if (event.overflow) {
       invalidateDirectories([], { all: true });
       invalidateFiles([], { all: true, workingTreeOnly, excludePath: editingNote && activePath ? activePath : undefined });
+      checkBuffers();
       if (editingNote && activePath) {
         deferredChangesRefreshRef.current = true;
         setEditorNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
@@ -2195,6 +2212,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         excludePath: editingNote && activePath ? activePath : undefined,
         dirPrefixes: event.dirtyDirs,
       });
+      checkBuffers();
       if (editingNote && activePath) {
         deferredChangesRefreshRef.current = true;
         setEditorNotice(t("codeReview.externalFilePendingReload", { name: basename(activePath) }));
@@ -2906,9 +2924,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const next = scope !== "all" && active ? byScope[scope].get(active) : undefined;
     if (next?.comparison) selectComparison(next.path, next.comparison);
   }
-  const copy = (text: string, noticeText?: string) => {
+  const copy = useCallback((text: string, noticeText?: string) => {
     void Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => setEditorNotice(noticeText ?? t("codeReview.copied"), "success")).catch(() => setEditorNotice(t("codeReview.copyFailed"), "error"));
-  };
+  }, [setEditorNotice, t]);
   const revealFile = (path: string) => {
     const segments = path.replaceAll("\\", "/").split("/").filter(Boolean);
     if (segments.length === 0) return;
@@ -2936,23 +2954,49 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
       .then((absolute) => copy(absolute))
       .catch(() => setEditorNotice(t("codeReview.files.actionFailed"), "error"));
   };
-  const pasteCutEntry = (targetDirectory: string) => {
-    if (!cutEntry || !api.moveEntry) return;
-    const sourcePath = cutEntry;
-    if (editStore.protects(sourcePath)) return setEditorNotice(t("codeReview.edit.pending"));
-    void api.moveEntry(project.id, sourcePath, targetDirectory)
-      .then((nextPath) => {
-        setCutEntry(undefined);
-        refreshAfterLocalMutation([folderName(sourcePath), targetDirectory], [sourcePath, nextPath], [sourcePath]);
-        if (nextPath !== sourcePath) {
-          closeTabs(openTabs.filter((tabPath) => tabPath === sourcePath || tabPath.startsWith(`${sourcePath}/`)), false);
-        }
-        revealFile(nextPath);
-      })
-      .catch((error: unknown) => {
-        setEditorNotice(t(String(error) === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"), "error");
-      });
+  const movingEntry = useRef(false);
+  const moveEntry = async (source: string, folder: string) => {
+    if (!api.moveEntry || movingEntry.current || !canMoveInto(source, folder)) return;
+    const destination = folder ? folder + "/" + basename(source) : basename(source);
+    const inside = (path: string, parent: string) => path === parent || path.startsWith(parent + "/");
+    const protectedPath = (path: string) => editStore.protects(path) ||
+      [...drafts].some(([key, draft]) => draft.text && inside(key, path));
+    if (protectedPath(source) || protectedPath(destination)) return setEditorNotice(t("codeReview.edit.pending"));
+    movingEntry.current = true;
+    try {
+      const next = await api.moveEntry(project.id, source, folder);
+      refreshAfterLocalMutation([folderName(source), folder], [source, next], [source, next]);
+      if (workspaceDisposedRef.current || next === source) return;
+      const remap = (path: string) => inside(path, source) ? next + path.slice(source.length) : path;
+      setCutEntry((cut) => cut && inside(cut, source) ? undefined : cut);
+      setExpanded((folders) => new Set(Array.from(folders, remap)));
+      // A folder move also changes all descendant tab keys, including pins.
+      if (!editStore.protects(source) && !editStore.protects(next)) {
+        editStore.close([...editStore.snapshot().keys()].filter(path => inside(path, source) || inside(path, next)));
+        setTabState((prev) => {
+          const state = prev ?? currentTabState;
+          const duplicates = state.tabs.filter(path => inside(path, source) && state.tabs.includes(remap(path)));
+          return renameFileTabs(closeTabsInState(state, duplicates).nextState, remap);
+        });
+        setSelected((path) => path && remap(path));
+        setModes((previous) => new Map([...previous].map(([path, mode]) => [remap(path), mode])));
+        setComparisonChoices((previous) => new Map([...previous].filter(([path]) => !inside(path, source) && !inside(path, next))));
+        setRecentFiles((files) => [...new Set(files.map(remap))]);
+        closedTabs.current = closedTabs.current.map(remap);
+      }
+      revealFile(next);
+    } catch (error) {
+      if (!workspaceDisposedRef.current) setEditorNotice(t(String(error) === "codeReviewEntryExists"
+        ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"), "error");
+    } finally {
+      movingEntry.current = false;
+    }
   };
+  const movable = Boolean(api.moveEntry && visible && sidebarOpen && view === "files" && !inlineEntry);
+  const treeMove = useTreeMove(movable, (folder) => {
+    const parts = folder.split("/");
+    setExpanded((current) => new Set([...current, ...parts.map((_, i) => parts.slice(0, i + 1).join("/"))]));
+  }, (source, folder) => void moveEntry(source, folder));
   const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean, treeTrigger?: HTMLElement): SchemaObjectMenuAction[] => {
     return [
       ...filePathActions(t, targetPath, copy, api.entryAbsolutePath ? () => copyAbsolutePath(targetPath) : undefined),
@@ -2962,7 +3006,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           setCutEntry(targetPath);
           setEditorNotice(t("codeReview.files.cutNotice", { name: basename(targetPath) }), "success");
         } : undefined,
-        paste: api.moveEntry ? () => pasteCutEntry(pasteDirectory) : undefined,
+        paste: api.moveEntry && cutEntry ? () => void moveEntry(cutEntry, pasteDirectory) : undefined,
         rename: api.renameEntry ? () => {
           if (editStore.protects(targetPath)) return setEditorNotice(t("codeReview.edit.pending"));
           if (treeTrigger) startInlineEntry(folderName(targetPath), isFolder ? "folder" : "file", treeTrigger, targetPath);
@@ -4508,7 +4552,6 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
                   wordWrap={wordWrap} toggleWordWrap={toggleWordWrap}
                   autoSave={autoSave} toggleAutoSave={api.saveEdit ? toggleAutoSave : undefined}
                   hideGitIgnored={hideGitIgnored} toggleHideGitIgnored={() => {
-                    setFocusedTreeKey(undefined);
                     setReveal(undefined);
                     toggleHideGitIgnored();
                   }}
@@ -4623,8 +4666,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               }} placeholder={t("codeReview.filter")} aria-label={t("codeReview.filter")} />
             </div>
           </div>}
-          <div className="code-review-file-list" ref={list} aria-busy={view === "changes" && changesBusy || undefined}
+          <div className="code-review-file-list" ref={list} {...treeMove} aria-busy={view === "changes" && changesBusy || undefined}
             tabIndex={view === "files" && pasteFinderFiles ? -1 : undefined}
+            onFocusCapture={() => { selectedPasteFolder.current = null; }}
             onClick={(event) => {
               if (view !== "files" || !pasteFinderFiles || !(event.target instanceof Element) || event.target.closest("button, input")) return;
               event.currentTarget.focus({ preventScroll: true });
@@ -4633,8 +4677,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
             onKeyDown={navigateFiles}>
             {view === "files" ? <>
               {changes.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
-              <DirectoryTree api={api} projectId={project.id} path="" active={active}
-                focusedKey={focusedTreeKey} onFocusRow={(key) => { selectedPasteFolder.current = null; setFocusedTreeKey(key); }}
+              <DirectoryTree api={api} projectId={project.id} path="" active={active} movable={movable}
                 onPickPasteFolder={pasteFinderFiles ? (row, path) => { selectedPasteFolder.current = { row, path }; } : undefined}
                 onOpen={(path, mode, options) => { learnFileAccess(path); open(path, mode, undefined, options); }} onFileMenu={fileMenu}
                 onFolderMenu={finderMenu || api.createEntry || api.entryAbsolutePath || api.renameEntry || api.deleteEntry || api.moveEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
@@ -4645,6 +4688,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
                   else paths.forEach((path) => next.add(path));
                   return next;
                 })} inlineEdit={inlineEdit} />
+              {movable && <div data-tree-root-drop="" aria-hidden="true">
+                <ActionIcon name="folder" />{t("codeReview.tabs.rootFolder")} · {project.name}
+              </div>}
             </>
               : activePrDiff ? (
                 prDiffFilesQuery.isPending ? <p role="status">{t("codeReview.loadingChanges")}</p>

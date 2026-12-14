@@ -136,11 +136,14 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   });
   const localSource = mode === "source" && !dependency && !branchReviewKey && !previousReview;
   const buffer = localSource ? editStore?.snapshot().get(path) : undefined;
-  const base = buffer?.base;
-  const retained = useMemo<CodeReviewDocument | undefined>(() => base ? {
-    before: null, after: { state: "text", text: base.toString() }, evidence: null, indexOnly: false,
-  } : undefined, [base]);
   const raw = readWorkingTree ? workingTree.data : file.isPlaceholderData ? undefined : file.data;
+  // Reuse the loaded text on first edit. Only flatten the retained base
+  // when the cached disk document is missing or has a different version.
+  const retainedBase = buffer && raw?.editVersion !== buffer.version ? buffer.base : undefined;
+  const fallback = useMemo<CodeReviewDocument | undefined>(() => retainedBase ? {
+    before: null, after: { state: "text", text: retainedBase.toString() }, evidence: null, indexOnly: false,
+  } : undefined, [retainedBase]);
+  const retained = buffer ? fallback ?? raw : undefined;
   const version = buffer?.version ?? raw?.editVersion;
   const diskVersion = !dependency && !branchReviewKey && !previousReview
     ? readWorkingTree ? workingTree.data?.after

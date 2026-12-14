@@ -161,9 +161,19 @@ export async function runProposalStage(plan: Proposal, root: string, turns: Disc
     if (!plan.candidate || plan.digest !== await proposalDigest(plan)) throw new Error("invalid");
   }
   if (!active()) throw new Error("interrupted");
+  const isolated = turns.find(turn => turn.id === plan.sources.at(-1) && turn.topic === plan.topic)?.standalone;
+  const scope = isolated
+    ? [
+      "The user selected a standalone site. Host lifecycle: NO execution worktree exists for this proposal yet.",
+      "You are reading the original project. Its null HEAD is expected. Every currently listed linked worktree belongs to another task. Do not inspect those worktrees or infer this task's contents from them.",
+      "Only AFTER approval will the host allocate a fresh, empty worktree at a synthetic empty commit. Record that worktree's own baseline on arrival. On unexpected contents, stop without moving or deleting anything.",
+      "Original files and other projects stay in place and must not be copied or changed. No additional permissions are granted.",
+      "",
+    ].join("\n")
+    : "";
   const result = await runAgentCliTurn({
     discussionOnly: true, discussionRepo, proposalStage: true, tool, model, worktreePath: root, requestId, sandboxMode: "read_only", cliSandbox: "plan_readonly",
-    prompt: review ? reviewerPrompt(plan, executionRequested) : authorPrompt(plan, turns, previous, executionRequested),
+    prompt: scope + (review ? reviewerPrompt(plan, executionRequested) : authorPrompt(plan, turns, previous, executionRequested)),
   });
   if (result.requestId !== requestId || result.exitCode !== 0) throw new Error("engine");
   checkBaseline({ ...plan, baseline: before }, await readBaseline(root));

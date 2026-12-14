@@ -110,9 +110,8 @@ const RemoteFileTree = memo(function RemoteFileTree({ api, projectId, active, re
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
-  const [focusedKey, setFocusedKey] = useState<string>();
   return <DirectoryTree api={api} projectId={projectId} path="" active={active}
-    focusedKey={focusedKey} onFocusRow={setFocusedKey} onOpen={onOpen} reveal={reveal} showHidden expanded={expanded}
+    onOpen={onOpen} reveal={reveal} showHidden expanded={expanded}
     emptyMessage={t("terminal.remoteFiles.emptyDirectory")} showLoading={false} onRefreshError={onRefreshError}
     onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} dropFolders={Boolean(onFolderMenu)}
     onToggle={([path]) => {

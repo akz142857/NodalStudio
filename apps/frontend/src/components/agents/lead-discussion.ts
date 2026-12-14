@@ -28,6 +28,7 @@ export type DiscussionTurn = {
   answer: string;
   notice?: string;
   reuses?: string;
+  standalone?: boolean;
   tool: ReviewEngine;
   model: string | null;
   status: "queued" | "running" | "done" | "stopped" | "interrupted" | "failed";
@@ -299,7 +300,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     publish({ drafts: { ...state.drafts, [state.view]: text } });
     void save("navigation");
   }
-  function send(tool: ReviewEngine, model: string | null) {
+  function send(tool: ReviewEngine, model: string | null, standalone = false) {
     const prompt = state.drafts[state.view]?.trim();
     if (!prompt) return;
     const topic = routeDiscussion(state, prompt);
@@ -308,6 +309,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     if (latestProposal(state.proposals, topic.id)?.status !== "passed") invalidate(topic.id);
     const turn: DiscussionTurn = {
       id: crypto.randomUUID(), topic: topic.id, originalTopic: topic.id, prompt, answer: "", tool, model,
+      ...(standalone ? { standalone: true } : {}),
       status: "queued", created: Date.now(),
     };
     publish({

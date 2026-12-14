@@ -113,6 +113,8 @@ pub(crate) enum Action {
     Review {
         display: Option<String>,
         chat: Option<String>,
+        #[serde(default)]
+        standalone: bool,
         digest: String,
         document: Option<String>,
         ticket: Option<String>,
@@ -244,13 +246,13 @@ fn plan_file(path: &str) -> bool {
             .is_some_and(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-// The root and its index are never modified. In a project with no commits
-// the isolated task may start empty if there is no user content to carry.
-fn isolated_input(root: &Path, path: &str, unborn: bool) -> bool {
+// Only a one-turn opt-in can leave nonempty untracked files in an unborn
+// repo. The index and references are still checked by empty_base.
+fn isolated_input(root: &Path, path: &str, unborn: bool, standalone: bool) -> bool {
     let Ok(meta) = root.join(path).symlink_metadata() else {
         return false;
     };
-    meta.is_file() && (plan_file(path) || (unborn && meta.len() == 0))
+    meta.is_file() && (plan_file(path) || (unborn && (standalone || meta.len() == 0)))
 }
 
 fn checked_files(
@@ -259,6 +261,7 @@ fn checked_files(
     p: &Value,
     path: Option<&str>,
     prior: Option<&str>,
+    standalone: bool,
 ) -> Result<(Value, Option<String>), String> {
     let base = if let Some(path) = path {
         let d = &p["document"];
@@ -272,6 +275,7 @@ fn checked_files(
         super::super::fingerprint::compute_workspace_fingerprint_sync(root)
     };
     if base.issue.is_some()
+        || (standalone && base.head_commit.is_some())
         || (base.head_commit.is_none() && prior.is_some())
         || base.fingerprint == "unavailable"
         || p["baseline"]["head"] != json!(base.head_commit)
@@ -283,7 +287,7 @@ fn checked_files(
     if base
         .dirty_files
         .iter()
-        .any(|f| !isolated_input(Path::new(root), f, base.head_commit.is_none()))
+        .any(|f| !isolated_input(Path::new(root), f, base.head_commit.is_none(), standalone))
     {
         return Err("dirty".into());
     }
@@ -359,6 +363,7 @@ pub(crate) async fn lead_execution(
         Action::Review {
             display,
             chat,
+            standalone,
             digest,
             document,
             ticket,
@@ -397,7 +402,7 @@ pub(crate) async fn lead_execution(
                 {
                     ()
                 }
-                (None, Some(_)) => (),
+                (None, Some(_)) if !standalone => (),
                 _ => return Err(STALE.into()),
             }
             if !app
@@ -413,6 +418,9 @@ pub(crate) async fn lead_execution(
                 .map_err(safe_store_error)?
                 .into_iter()
                 .find(|r| r.topic == p["topic"]);
+            if standalone && prior.is_some() {
+                return Err(STALE.into());
+            }
             let tree = prior
                 .as_ref()
                 .and_then(|old| serde_json::from_str::<Value>(&old.task).ok())
@@ -423,13 +431,20 @@ pub(crate) async fn lead_execution(
             let root = project_path.clone();
             let handle = app.clone();
             let (checkout, empty_base) = tokio::task::spawn_blocking(move || {
-                checked_files(&handle, &root, &p, path.as_deref(), tree.as_deref())
+                checked_files(
+                    &handle,
+                    &root,
+                    &p,
+                    path.as_deref(),
+                    tree.as_deref(),
+                    standalone,
+                )
             })
             .await
             .map_err(|_| STALE)??;
             let proof=json!({"root":project_path,"window":window.label(),"display":display,"digest":digest,
                 "document":document,"level":level,"policy":policy,"cross":cross,"online":online,"previous":previous,
-                "snapshot":sha(&row.payload_json),"checkout":checkout,"chat":chat,"emptyBase":empty_base}).to_string();
+                "snapshot":sha(&row.payload_json),"checkout":checkout,"chat":chat,"standalone":standalone,"emptyBase":empty_base}).to_string();
             if !app
                 .state::<ReviewState>()
                 .is_active_lead_project(&app, &active_root, repo)
@@ -633,16 +648,24 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::write(root.join("placeholder"), "").unwrap();
-        assert!(isolated_input(root, "placeholder", true));
-        assert!(!isolated_input(root, "placeholder", false));
+        assert!(isolated_input(root, "placeholder", true, false));
+        assert!(!isolated_input(root, "placeholder", false, false));
         std::fs::write(root.join("placeholder"), "edited").unwrap();
-        assert!(!isolated_input(root, "placeholder", true));
+        assert!(!isolated_input(root, "placeholder", true, false));
+        assert!(isolated_input(root, "placeholder", true, true));
+        assert!(!isolated_input(root, "placeholder", false, true));
+        assert!(!isolated_input(root, ".", true, true));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("placeholder", root.join("link")).unwrap();
+            assert!(!isolated_input(root, "link", true, true));
+        }
         assert!(plan_file(&format!(
             "docs/Nodal-Plans/{}/draft-v001.md",
             Uuid::new_v4()
         )));
         assert!(!plan_file("docs/Nodal-Plans/user/notes.md"));
-        assert!(!isolated_input(root, "missing", true));
+        assert!(!isolated_input(root, "missing", true, true));
     }
 
     #[test]

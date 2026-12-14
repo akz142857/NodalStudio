@@ -7078,6 +7078,8 @@ export const zhCN = {
   "lead.offline": "当前无法访问模型，可以继续编辑草稿。",
   "lead.noLead": "请将主智能体设置为 Codex 或 Claude Code，以开启只读讨论。",
   "lead.emptyBase": "新仓库 · 执行时使用独立空基线",
+  "lead.standalone": "独立建站 · 不带入原目录文件",
+  "lead.standaloneHelp": "仅本次发送生效。在空白工作树中创建站点，原目录文件保留在原处。",
   "lead.options": "方案与评审选项",
   "lead.taskChanged": "任务状态已变化，未执行此操作。请查看最新进度。",
   "lead.reviewQueued": "已重新安排只读复核，保留现有实现和之前的评审记录。",

@@ -115,6 +115,7 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const titles = new Map(topics.map(topic => [topic.id, topic.title]));
   const follow = useRef(true);
   const input = useRef<HTMLTextAreaElement>(null);
+  const standalone = useRef<HTMLInputElement>(null);
   // Older WebKit versions lack field-sizing. Refit restored drafts and
   // wrapped lines when the sidebar changes the available width.
   useLayoutEffect(() => {
@@ -152,7 +153,9 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   function submit() {
     if (!tool || disabled || !draft.trim()) return;
     follow.current = true;
-    store.send(tool, lead?.model ?? null);
+    const emptySite = standalone.current?.checked === true;
+    if (standalone.current) standalone.current.checked = false;
+    store.send(tool, lead?.model ?? null, emptySite);
     input.current?.focus();
   }
   if (!open) return null;
@@ -198,6 +201,7 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
               <Button size="small" variant="ghost" onClick={() => setMoving(turn.id)}>{t("lead.move")}</Button>)}
           </header>
           <div className="lead-question">{turn.prompt}</div>
+          {turn.standalone && <small>{t("lead.standalone")}</small>}
           <div className="lead-reply">
             <strong>{name}</strong> <small>{turn.model || NATIVE_TOOL_LABELS[turn.tool]}</small>
             {turn.answer && <AgentContentCanvas text={turn.answer} isStreaming={running} onCopy={onCopy} allowRemoteImages={false} />}
@@ -261,6 +265,11 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
           <span>{root.split(/[\\/]/).filter(Boolean).at(-1) || root}</span>
         </span>
         {gitStatus && <span title={gitStatus}><ActionIcon name="git" /><span>{gitStatus}</span></span>}
+        {!git && pipeline && !baseline.data?.headCommit && !pipeline.leadRequests?.some(row => row.topic === current?.id) &&
+          <label key={view} className="lead-standalone" title={t("lead.standaloneHelp")}>
+            <input type="checkbox" ref={standalone} disabled={disabled} />
+            {t("lead.standalone")}
+          </label>}
       </small>
     </footer>
   </section>;

@@ -107,6 +107,13 @@ fn task_for(repo: &str, plan: &Value, proof: &Value, old: Option<&LeadRequest>) 
         body["delivery"],
         body["decisions"]
     );
+    let goal = if proof["standalone"] == true {
+        format!(
+            "Standalone site. Only create files in this new empty task worktree. Preserve the original directory and do not import its files.\n\n{goal}"
+        )
+    } else {
+        goal
+    };
     let level = &proof["level"];
     let base = plan["baseline"]["head"]
         .as_str()
@@ -201,6 +208,29 @@ impl LocalSnapshotStore {
             .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(rev).bind(repo).bind(terms["policy"].as_i64()).bind(terms["chat"].as_str())
             .fetch_one(&mut *tx).await?;
         require(valid && p["id"] == proposal && p["status"] == "passed")?;
+        if terms["standalone"] == true {
+            let chat = terms["chat"].as_str().ok_or_else(changed)?;
+            require(
+                p["baseline"]["head"].is_null()
+                    && terms["emptyBase"].is_string()
+                    && p["sources"]
+                        .as_array()
+                        .and_then(|s| s.last())
+                        .and_then(Value::as_str)
+                        == Some(chat)
+                    && terms["previous"].is_null()
+                    && terms["online"] == false
+                    && terms["cross"] == false,
+            )?;
+            let selected: bool = sqlx::query_scalar("SELECT EXISTS(
+                SELECT 1 FROM workspace_records WHERE scope_key=?1 AND record_key=?2
+                AND entity_type='agent_discussion' AND workspace_id='personal' AND visibility='personal'
+                AND deleted_at IS NULL AND json_extract(payload_json,'$.topic')=?3
+                AND json_extract(payload_json,'$.originalTopic')=?3 AND json_extract(payload_json,'$.status')='done'
+                AND json_type(payload_json,'$.standalone')='true')")
+                .bind(scope).bind(chat).bind(topic).fetch_one(&mut *tx).await?;
+            require(selected)?;
+        }
         let old = sqlx::query_as::<_, LeadRequest>(
             "SELECT * FROM local_lead_requests WHERE repo=? AND topic=? AND state!='replaced'",
         )
@@ -509,6 +539,50 @@ mod tests {
         assert!(
             store
                 .authorize_lead(input("p", &p, &proof, Some(&ticket)))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_needs_an_explicit_selection_on_the_exact_last_turn() {
+        let (store, _, _) = fixture().await;
+        let mut p: Value = serde_json::from_str(&draft("site", 2)).unwrap();
+        p["baseline"]["head"] = Value::Null;
+        let p = p.to_string();
+        record(&store, "agent_proposal", "site", &p).await;
+        let proof = FIRST.replace(
+            '{',
+            r#"{"chat":"turn","standalone":true,"emptyBase":"abc1234","#,
+        );
+        assert!(
+            store
+                .authorize_lead(input("site", &p, &proof, None))
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE workspace_records SET payload_json=json_set(payload_json,'$.standalone',json('true'),'$.originalTopic','home') WHERE record_key='turn'")
+            .execute(&store.pool).await.unwrap();
+        let ticket = store
+            .authorize_lead(input("site", &p, &proof, None))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .authorize_lead(input(
+                    "site",
+                    &p,
+                    &proof.replace("turn", "other"),
+                    Some(&ticket)
+                ))
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE workspace_records SET payload_json=json_remove(payload_json,'$.standalone') WHERE record_key='turn'")
+            .execute(&store.pool).await.unwrap();
+        assert!(
+            store
+                .authorize_lead(input("site", &p, &proof, Some(&ticket)))
                 .await
                 .is_err()
         );

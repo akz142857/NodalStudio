@@ -67,11 +67,11 @@ export class CodeEditStore {
   releaseClean() {
     this.close(Array.from(this.buffers).filter(([, file]) => !file.dirty).map(([path]) => path));
   }
-  async checkDisk(api: CodeReviewPlatform, projectId: string, path: string) {
+  async checkDisk(path: string, read: () => ReturnType<CodeReviewPlatform["file"]>) {
     const file = this.buffers.get(path);
     if (!file || file.saving || file.error === "conflict") return;
     const version = file.version;
-    const current = await api.file(projectId, path, false).catch(() => undefined);
+    const current = await read().catch(() => undefined);
     if (file !== this.buffers.get(path) || file.saving || file.version !== version || current?.editVersion === version) return;
     if (!file.dirty) return this.close([path]);
     clearTimeout(file.timer);

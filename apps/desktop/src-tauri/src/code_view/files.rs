@@ -447,15 +447,13 @@ pub(super) fn move_review_entry(
     let src_parent =
         open_nested_directory(root, source.parent().ok_or(FAILED)?).map_err(|_| FAILED)?;
     let dst_dir = open_nested_directory(root, &target_dir_rel).map_err(|_| FAILED)?;
-    if dst_dir.symlink_metadata(name).is_ok() {
-        return Err("codeReviewEntryExists".into());
-    }
-    src_parent
-        .rename(name, &dst_dir, name)
-        .map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => "codeReviewEntryExists".to_owned(),
+    // Never replace a destination created between the drag and the drop.
+    crate::text_file::publish_new(&src_parent, name, &dst_dir, name).map_err(
+        |error| match error.as_str() {
+            "exists" => "codeReviewEntryExists".to_owned(),
             _ => FAILED.to_owned(),
-        })?;
+        },
+    )?;
     Ok(next_relative)
 }
 
@@ -917,6 +915,36 @@ mod creation_tests {
         assert!(!root.path().join("dest/renamed.ts").exists());
         delete_review_entry(&dir, "dest").unwrap();
         assert!(!root.path().join("dest").exists());
+    }
+
+    #[test]
+    fn moves_subtrees_to_nested_directories_and_root_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        dir.create_dir_all("src/nested").unwrap();
+        dir.create_dir_all("docs/archive/src").unwrap();
+        dir.write("src/nested/a.js", "source").unwrap();
+        dir.write("docs/archive/a.js", "existing").unwrap();
+        for source in ["src/nested/a.js", "src"] {
+            assert_eq!(
+                move_review_entry(&dir, source, "docs/archive").unwrap_err(),
+                "codeReviewEntryExists"
+            );
+        }
+        assert_eq!(dir.read_to_string("docs/archive/a.js").unwrap(), "existing");
+        dir.remove_dir("docs/archive/src").unwrap();
+        assert_eq!(
+            move_review_entry(&dir, "src", "docs/archive").unwrap(),
+            "docs/archive/src"
+        );
+        assert!(!dir.exists("src"));
+        assert_eq!(
+            move_review_entry(&dir, "docs/archive/src/nested/a.js", "").unwrap(),
+            "a.js"
+        );
+        assert_eq!(dir.read_to_string("a.js").unwrap(), "source");
+        assert!(move_review_entry(&dir, "a.js", "../outside").is_err());
+        assert!(move_review_entry(&dir, "a.js", ".git").is_err());
     }
 
     #[test]

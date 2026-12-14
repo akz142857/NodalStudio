@@ -14,6 +14,7 @@ import { currentPipelineRuns } from "./pipeline-progress";
 type Intent = {
   id: string; topic: string; plan: string; project: Project; author: ProposalAgent;
   policy: number; submitting: boolean;
+  standalone: boolean;
 };
 
 async function confirmChat(store: Discussion, plan: Proposal, intent: Intent,
@@ -28,7 +29,7 @@ async function confirmChat(store: Discussion, plan: Proposal, intent: Intent,
   if (!plan.digest || !await verifiedProposal(plan)) throw new Error("invalid");
   const terms = {
     chat: id, digest: plan.digest, document: plan.document?.digest ?? null, level: project.level,
-    policy: intent.policy, previous: null, online: false, cross: false,
+    policy: intent.policy, previous: null, online: false, cross: false, standalone: intent.standalone,
   } as const;
   const api = execution(project.root, project.repo, plan.id);
   async function verify() {
@@ -73,7 +74,7 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
     const task = prior && project?.tasks.get(prior.taskId);
     const state = store.snapshot();
     const last = latestProposal(state.proposals, topic);
-    const reviewedRevision = last?.status === "passed" && last.author.tool === turn.tool && last.author.model === turn.model
+    const reviewedRevision = !turn.standalone && last?.status === "passed" && last.author.tool === turn.tool && last.author.model === turn.model
       && currentProposal(last, state.proposals, state.turns.filter(item => item.id !== id)) ? last.revision : undefined;
     const policy = project?.pipeline.policy?.revision;
     const steps = prior?.plan && project ? currentPipelineRuns(project.pipeline.runs.filter(
@@ -148,7 +149,8 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
     }
     const plan = call.tool === "execute_reviewed" ? last : draft();
     if (!plan) return answer(t("proposal.agentChanged"));
-    active.current.set(topic, { id, topic, plan: plan.id, author: current.author, project: target, policy, submitting: false });
+    active.current.set(topic, { id, topic, plan: plan.id, author: current.author, project: target, policy, submitting: false,
+      standalone: turn.standalone === true });
     answer(t("lead.preparing"));
   }
 

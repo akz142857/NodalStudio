@@ -24,6 +24,7 @@ export interface Terms {
 }
 type ChatTerms = Omit<Terms, "display" | "document" | "previous" | "online" | "cross"> & {
   chat: string; document: string | null; previous: null; online: false; cross: false;
+  standalone?: boolean;
 };
 export interface Ticket { ticket: string; files: string[] | null }
 

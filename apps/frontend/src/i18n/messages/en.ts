@@ -7079,6 +7079,8 @@ export const en = {
   "lead.options": "Proposal and review options",
   "lead.taskChanged": "This action is unavailable for the current task state. Check its progress.",
   "lead.reviewQueued": "Queued a new read-only review. The implementation and earlier review are preserved.",
+  "lead.standalone": "Standalone site · Leave original files in place",
+  "lead.standaloneHelp": "For this message only, build the site in an empty worktree without copying any original files.",
   "lead.topicChanged": "The topic or proposal changed. The previous request was cancelled.",
   "lead.policyChanged": "The project’s execution settings changed. Check them before starting again.",
   "lead.startUnavailable": "Execution is unavailable. Check the project status and model access.",

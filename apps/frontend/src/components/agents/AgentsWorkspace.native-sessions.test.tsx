@@ -462,7 +462,7 @@ describe("project-native Codex conversations", () => {
     expect(reviewer()).toHaveValue("codex");
   });
 
-  it.each(["manual", "conflict", "chat", "reuse", "decision", "changed", "empty", "baseline", "switch-view", "review-only", "discuss"])("requires a verified execution ticket via %s", async mode => {
+  it.each(["manual", "conflict", "chat", "reuse", "decision", "changed", "empty", "standalone", "baseline", "switch-view", "review-only", "discuss"])("requires a verified execution ticket via %s", async mode => {
     pipelineFixture = { policy: { revision: 4, autonomy: "L4", rollout: "auto" }, leadRequests: [],
       plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
     const pipeline = pipelineFixture;
@@ -541,12 +541,12 @@ describe("project-native Codex conversations", () => {
           ? held.then(() => response) : Promise.resolve(response);
       });
       const code = project();
-      if (mode === "empty") {
+      if (mode === "empty" || mode === "standalone") {
         const ready = await code.current();
         if (!ready) throw new Error("Missing fixture");
         code.current = () => Promise.resolve({ ...ready, git: "noBaseline", baseline: null });
         vi.mocked(computeWorkspaceDiffFingerprint).mockImplementation(path => Promise.resolve(path === main
-          ? { headCommit: null, fingerprint: "empty", dirtyFiles: ["docs/Nodal-Plans/home/draft-v001.md"] }
+          ? { headCommit: null, fingerprint: "empty", dirtyFiles: [mode === "standalone" ? "existing.js" : "docs/Nodal-Plans/home/draft-v001.md"] }
           : { headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }));
       }
       render(<DocsContext.Provider value={{ session, repo: "repo", canTask: true, register: vi.fn(), forward: vi.fn(),
@@ -596,7 +596,13 @@ describe("project-native Codex conversations", () => {
           fireEvent.change(input, { target: { value: mode === "discuss" ? "开始执行" : "就照咱们商量的办，辛苦你了" } });
           fireEvent.keyDown(input, { key: "Enter" });
         };
-        start();
+        if (mode === "standalone") {
+          const option = await screen.findByRole("checkbox", { name: /Standalone site/ });
+          expect(option).not.toBeChecked();
+          fireEvent.click(option);
+          start();
+          expect(option).not.toBeChecked();
+        } else start();
         if (mode === "discuss" || mode === "review-only") {
           await screen.findByText(mode === "discuss" ? "Discussing the words only." : "Review passed");
           expect(invoke).not.toHaveBeenCalledWith("lead_execution", expect.anything());
@@ -636,7 +642,13 @@ describe("project-native Codex conversations", () => {
         await waitFor(() => {
           const calls = vi.mocked(invoke).mock.calls.filter(([name]) => name === "lead_execution");
           const confirmation = calls[mode === "baseline" ? 2 : 1]?.[1];
-          expect(confirmation).toMatchObject({ action: { kind: "review", ticket: "native", document: null } });
+          expect(confirmation).toMatchObject({ action: { kind: "review", ticket: "native", document: null, standalone: mode === "standalone" } });
+          if (mode === "standalone") {
+            for (const [request] of vi.mocked(runAgentCliTurn).mock.calls.slice(1, 4)) {
+              expect(request.prompt).toContain("selected a standalone site");
+              if (request.proposalStage) expect(request.prompt).toContain("Only AFTER approval");
+            }
+          }
           const action = (confirmation as { action: { chat: string } }).action;
           expect(action.chat).toMatch(/^[a-f0-9-]{36}$/);
         });

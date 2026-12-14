@@ -205,9 +205,16 @@
   opacity: 1;
 }
 .lead-context {
+  flex-wrap: wrap;
   margin: 9px 4px 0;
   gap: 16px;
   font-size: var(--ds-text-caption);
+}
+.lead-standalone {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
 }
 .lead-context > span { min-width: 0; gap: 5px; }
 .lead-context > span:first-child:not(:only-child) { max-width: 40%; }
