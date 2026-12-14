@@ -10,6 +10,9 @@ export type WorkspaceEntityType =
   | "agent_connection"
   | "agent_role"
   | "agent_task"
+  | "agent_task_archive"
+  | "agent_discussion"
+  | "agent_proposal"
   | "agent_run"
   | "agent_compare_run";
 
@@ -200,6 +203,9 @@ const PREF_KEYS = [
   "nodalstudio.code.yamlPreview",
   NAVIGATION_STASH_KEY,
   "nodalstudio:code-review:compact-folders",
+  "nodalstudio:code-review:hide-git-ignored",
+  "nodalstudio:code-review:auto-save",
+  "nodalstudio:code-review:word-wrap",
   "nodalstudio:code-review:last-project-id",
   "nodalstudio:code-review:preview-tab",
   "nodalstudio:table-data:row-panel-width",
@@ -210,6 +216,9 @@ const GLOBAL_NOTE_SCOPE = "nodalstudio:personal-note";
 const NON_NOTE_CODE_REVIEW_KEYS = new Set<string>([
   LINE_COMMENTS_STORAGE_KEY,
   "nodalstudio:code-review:compact-folders",
+  "nodalstudio:code-review:hide-git-ignored",
+  "nodalstudio:code-review:auto-save",
+  "nodalstudio:code-review:word-wrap",
   "nodalstudio:code-review:last-project-id",
   "nodalstudio:code-review:preview-tab",
 ]);

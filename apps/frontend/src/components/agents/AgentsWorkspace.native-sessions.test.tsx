@@ -1,10 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { DocsContext } from "../docs/handoff";
+import { Session } from "../docs/session";
+import { docs } from "../../platform/docs";
 import { detectNativeAgentTools } from "../../platform/agent-tools";
 import { invoke } from "../../platform/desktop-invoke";
 import {
-  computeWorkspaceDiffFingerprint, listenAgentCliTurnEvents, listenAgentOrchestratorEvents, listenCodexAppServerTurnEvents,
+  cancelAgentCliTurn, computeWorkspaceDiffFingerprint, listenAgentCliTurnEvents, listenAgentOrchestratorEvents, listenCodexAppServerTurnEvents,
   respondAgentOrchestratorDecision, respondCodexNativeApproval, runAgentCliTurn,
   type AgentCliTurnEvent, type AgentCliTurnResult, type AgentOrchestratorEvent, type CodexAppServerTurnEvent, type OrchestratorPlan,
 } from "../../platform/agent-cli-driver";
@@ -16,6 +19,7 @@ import type { AgentRunRecord } from "../code-view/agents/agent-types";
 import { createLeadAgent, createSpecialistAgent, listAgentRoles, listAgentTasks, resetInMemoryAgentStoreForTests, saveAgentRole, saveAgentTask } from "../code-view/agents/agent-storage";
 import { ActiveTaskProvider } from "../github/ActiveTaskContext";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
+import { loadDiscussion } from "./lead-discussion";
 import { AgentsWorkspace } from "./AgentsWorkspace";
 import type { CompareRunRecord } from "./compare/compare-run";
 import { AgentSessionTerminal } from "./AgentSessionTerminal";
@@ -119,6 +123,7 @@ function transport() {
       case "get_agent_pipeline": return pipelineFixture ?? {
         plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
       };
+      case "set_lead_demand": return;
       case "update_agent_pipeline": return true;
       case "get_agent_pipeline_handoff": return null;
       case "read_agent_handoff": return null;
@@ -271,9 +276,460 @@ describe("project-native Codex conversations", () => {
     });
   });
 
-  it("asks a write specialist to initialize Git for a plain project and refreshes the queue after setup", async () => {
+  it("keeps Lead chat independent of the selected task tree, restores drafts and routes late replies", async () => {
     const query = client();
     query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const code = project(tree);
+    const view = render(workspace(code, query));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    const message = () => screen.getByRole("textbox", { name: "Message the Lead" });
+    const send = () => screen.getByRole("button", { name: "Send" });
+    const first = await screen.findByRole("textbox", { name: "Message the Lead" });
+    expect(first).toHaveAttribute("wrap", "soft");
+    expect(screen.getByRole("heading", { name: "What would you like to explore?" })).toBeVisible();
+    expect(screen.getByTitle("Reading " + main)).toHaveTextContent("repo");
+    expect(send()).toBeDisabled();
+    fireEvent.change(first, { target: { value: "Home page" } });
+    await waitFor(() => expect(send()).toBeEnabled());
+    let complete: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(input => new Promise(resolve => {
+      complete = () => resolve({ requestId: input.requestId, content: "Home answer", exitCode: 0,
+        completedAt: new Date().toISOString(), providerSessionId: "private" });
+    }));
+    fireEvent.keyDown(first, { key: "Enter", isComposing: true, keyCode: 229 });
+    expect(fireEvent.keyDown(first, { key: "Enter", shiftKey: true })).toBe(true);
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(send());
+    expect(screen.queryByRole("heading", { name: "What would you like to explore?" })).toBeNull();
+    expect(message()).toHaveFocus();
+    expect(message()).toHaveValue("");
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const submitted = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(submitted).toMatchObject({ discussionOnly: true, tool: "codex", worktreePath: main, sandboxMode: "read_only", cliSandbox: "plan_readonly" });
+    expect(submitted.orchestration).toBeUndefined();
+    expect(submitted.providerSessionId).toBeUndefined();
+    act(() => emitCli?.({ requestId: submitted.requestId, kind: "delta", text: "Looking at the home page" }));
+    expect(await screen.findByText("Looking at the home page")).toBeVisible();
+    fireEvent.change(message(), { target: { value: "另外，支付回调" } });
+    fireEvent.click(send());
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(runAgentCliTurn).mock.calls[1][0].prompt).not.toContain("Home page");
+    const topics = within(screen.getByRole("navigation", { name: "Topics" }));
+    fireEvent.click(topics.getByRole("button", { name: /支付回调/ }));
+    fireEvent.change(message(), { target: { value: "What if the event repeats?" } });
+    act(() => { complete?.(); });
+    await waitFor(() => expect(topics.getByLabelText("Unread")).toBeVisible());
+    expect(screen.queryByText("Home answer")).toBeNull();
+    fireEvent.click(topics.getByRole("button", { name: /Home page/ }));
+    expect(screen.getByText("Home answer")).toBeVisible();
+    expect(message()).toHaveValue("");
+    fireEvent.click(topics.getByRole("button", { name: /支付回调/ }));
+    expect(message()).toHaveValue("What if the event repeats?");
+    fireEvent.click(screen.getByRole("button", { name: "Task board" }));
+    expect(await screen.findByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+    view.unmount();
+    render(workspace(code, query));
+    expect(await screen.findByRole("textbox", { name: "Message the Lead" })).toHaveValue("What if the event repeats?");
+    expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
+    expect(await listAgentTasks("repo")).toHaveLength(0);
+  });
+
+  function singleWriter() {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    pipelineFixture = { plans: [], events: [], limits: { project: 1, codex: 1, claude_code: 1, antigravity: 1 },
+      runs: [{ id: "writer", planId: "plan", planVersion: 1, stepId: "write", engine: "codex", writes: true,
+        attempt: 1, state: "running", decisionId: null, cancelRequested: false, startedAtMs: 12, updatedAtMs: 13,
+        recoveredAtMs: null, resultJson: null }] };
+    return query;
+  }
+
+  it("signals foreground priority on a single seat and releases only the withdrawn question", async () => {
+    const query = singleWriter();
+    render(workspace(project(main), query));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    const input = await screen.findByRole("textbox", { name: "Message the Lead" });
+    fireEvent.change(input, { target: { value: "Payment question" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_lead_demand",
+      expect.objectContaining({ waiting: true, repo: "repo", tool: "codex" })));
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /withdraw/i }));
+    expect(invoke).toHaveBeenCalledWith("set_lead_demand", expect.objectContaining({ waiting: false }));
+    expect(cancelAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "Next question" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    pipelineFixture = { ...pipelineFixture!, runs: [] };
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledOnce());
+    expect(vi.mocked(runAgentCliTurn).mock.calls[0][0].prompt).toContain("Next question");
+  });
+
+  it.skipIf(!process.env.NODAL_LEAD_PERF)("measures Lead echo and switching with 10,000 cached messages", async () => {
+    const query = singleWriter();
+    const store = await loadDiscussion("repo", main);
+    const state = store.snapshot();
+    for (let i = 0; i < 100; i++) {
+      const topic = crypto.randomUUID();
+      state.topics.push({ id: topic, title: "Topic " + i });
+      for (let j = 0; j < 100; j++) state.turns.push({ id: crypto.randomUUID(), topic, originalTopic: topic,
+        created: i * 100 + j, status: "done", prompt: "Prompt " + j, answer: "Test reply **" + j + "**",
+        tool: "codex", model: null });
+    }
+    state.view = state.current = state.topics[0].id;
+    query.setQueryData(["agent-discussion", "repo", main], store);
+    render(workspace(project(main), query));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    const input = await screen.findByRole("textbox", { name: "Message the Lead" });
+    const switches: number[] = [], echoes: number[] = [];
+    const topics = document.querySelectorAll<HTMLButtonElement>(".lead-topics button[title]");
+    for (let i = 1; i <= 40; i++) {
+      const start = performance.now();
+      fireEvent.click(topics[i + 1]);
+      switches.push(performance.now() - start);
+      expect(store.snapshot().view).toBe(state.topics[i].id);
+      fireEvent.change(input, { target: { value: "Message " + i } });
+      const sent = performance.now();
+      fireEvent.keyDown(input, { key: "Enter" });
+      const last = document.querySelector(".lead-exchange:last-child .lead-question");
+      echoes.push(performance.now() - sent);
+      expect(last?.textContent).toBe("Message " + i);
+      await act(() => store.save());
+    }
+    const p95 = (values: number[]) => values.sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
+    process.stdout.write(JSON.stringify({ echoP95: p95(echoes), switchP95: p95(switches) }) + "\n");
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    expect(p95(echoes)).toBeLessThan(200);
+    expect(p95(switches)).toBeLessThan(300);
+  }, 60000);
+
+  it("keeps focus and dispatches a Lead question when a live writer also appears in the queue", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    pipelineFixture = { plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
+    render(workspace(project(main), query));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    const input = await screen.findByRole("textbox", { name: "Message the Lead" });
+    input.focus();
+    fireEvent.change(input, { target: { value: "How does payment deduplication work?" } });
+    act(() => emitOrchestrator?.({
+      kind: "delegation_started", background: true, contextId: "queue", repoKey: "repo", leadSessionId: "lead",
+      taskId: "home", requestId: "writer", targetRoleId: "builder", targetTool: "codex", worktreePath: tree, mode: "write",
+    }));
+    pipelineFixture = { ...pipelineFixture, runs: [{
+      id: "writer", planId: "home-plan", planVersion: 1, stepId: "implement", engine: "codex", writes: true,
+      attempt: 1, state: "running", decisionId: null, cancelRequested: false, startedAtMs: 12, updatedAtMs: 13,
+      recoveredAtMs: null, resultJson: null,
+    }] };
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    act(() => emitCli?.({ requestId: "writer", kind: "delta", text: "Editing homepage" }));
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("How does payment deduplication work?");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledOnce());
+    expect(vi.mocked(runAgentCliTurn).mock.calls[0][0]).toMatchObject({
+      discussionOnly: true, tool: "codex", worktreePath: main, sandboxMode: "read_only",
+    });
+  });
+
+  it("keeps the chosen reviewer across Lead replies without changing other topics", async () => {
+    const installed = await detectNativeAgentTools();
+    vi.mocked(detectNativeAgentTools).mockResolvedValue([...installed, {
+      ...installed[0], id: "claude_code", displayName: "Claude Code", binaryName: "claude",
+    }]);
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    render(workspace(project(), query));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    const send = async (value: string, count: number) => {
+      fireEvent.change(await screen.findByRole("textbox", { name: "Message the Lead" }), { target: { value } });
+      const button = screen.getByRole("button", { name: "Send" });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      await waitFor(() => expect(screen.getAllByText("Answer 2")).toHaveLength(count));
+    };
+    const reviewer = () => {
+      fireEvent.click(screen.getByText("Proposal and review options"));
+      return screen.getByRole("combobox", { name: "Independent reviewer" });
+    };
+    await send("Home page", 1);
+    fireEvent.change(reviewer(), { target: { value: "claude_code" } });
+    await send("Keep the login link", 2);
+    expect(reviewer()).toHaveValue("claude_code");
+    fireEvent.click(screen.getByRole("button", { name: "New topic" }));
+    await send("Payments", 1);
+    expect(reviewer()).toHaveValue("codex");
+  });
+
+  it.each(["manual", "conflict", "chat", "reuse", "decision", "changed", "empty", "standalone", "baseline", "switch-view", "review-only", "discuss"])("requires a verified execution ticket via %s", async mode => {
+    pipelineFixture = { policy: { revision: 4, autonomy: "L4", rollout: "auto" }, leadRequests: [],
+      plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
+    const pipeline = pipelineFixture;
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    let stale = mode === "baseline";
+    const task = {
+      id: "lead-fixture", repoKey: "repo", title: "Home refresh", goal: "Keep login\nDraft only until confirmed. No publishing.",
+      acceptanceCriteria: "[AC-01] Login remains visible — Keyboard navigation", stage: "plan" as const,
+      revision: 1, deviceWorktreePath: tree, baseCommit: "b-base", targetCommit: null, isWorktreeSnapshot: false,
+      options: { autonomy: "L4" as const, priority: 0, confirmEach: false }, diffFingerprint: null, contextPaths: [],
+      createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z",
+    };
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command !== "lead_execution") return original(command, args);
+      const { action, proposal } = args as { action: { kind: string; ticket?: string }; proposal: string };
+      if (action.kind === "review" && !action.ticket) {
+        if (stale) throw new Error("baseline");
+        if (mode === "changed") {
+          const input = screen.getByRole("textbox", { name: "Message the Lead" });
+          fireEvent.change(input, { target: { value: "Hold on" } });
+          fireEvent.keyDown(input, { key: "Enter" });
+        }
+        return { ticket: "native", files: null };
+      }
+      if (action.kind === "review") {
+        expect(action).toMatchObject({ ticket: "native", policy: 4, level: "L4", online: false, cross: false });
+        await saveAgentTask(task);
+        const topic = query.getQueryData<Awaited<ReturnType<typeof loadDiscussion>>>(["agent-discussion", "repo", main])!.snapshot().current;
+        pipelineFixture = { ...pipeline, leadRequests: [{ proposal, topic,
+          taskId: task.id, taskRevision: 1, revision: 1, plan: null, version: null, state: "pending" }] };
+        return { taskId: task.id };
+      }
+      if (action.kind === "start") {
+        pipelineFixture = { ...pipeline, leadRequests: pipelineFixture!.leadRequests!.map(row => ({ ...row, state: "planning" })) };
+        return { task, run: "native-plan" };
+      }
+      return null;
+    });
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const session = new Session();
+    session.root = { id: "docs", key: "folder", path: "/notes", git: null, name: null, watching: true };
+    const openDocs = vi.fn();
+    let needsDecision = mode === "decision" || mode === "empty";
+    let finishReview: () => void = () => {};
+    const held = new Promise<void>(resolve => { finishReview = resolve; });
+    let document = "";
+    const file = () => Promise.resolve({ text: document, version: "version" });
+    const spies = [
+      vi.spyOn(session, "init").mockResolvedValue(),
+      vi.spyOn(docs, "mkdir").mockResolvedValue(),
+      vi.spyOn(docs, "save").mockImplementation((_folder, _path, content) => {
+        document = content;
+        return file();
+      }),
+      vi.spyOn(docs, "read").mockImplementation(file),
+      vi.spyOn(docs, "proposalBaseline").mockResolvedValue({ headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }),
+    ];
+    try {
+      vi.mocked(runAgentCliTurn).mockImplementation(input => {
+        const message = mode === "discuss" ? "开始执行" : "就照咱们商量的办，辛苦你了";
+        const select = input.prompt.endsWith(JSON.stringify(message));
+        const content = select ? mode === "discuss" ? "Discussing the words only." : JSON.stringify({
+          request: input.requestId, evidence: message, reply: "Understood.",
+          tool: mode === "reuse" ? "execute_reviewed" : mode === "review-only" ? "review_plan" : "implement",
+        }) : input.prompt.includes("Draft a concrete") ? JSON.stringify({
+          title: "Home refresh", goal: "Keep login", scope: "Home only", approach: "Layout change",
+          evidence: "index.html", risk: "Rollback layout", decisions: "Keep header", delivery: "No new packages",
+          focus: "Accessibility", checks: [{ id: "AC-01", condition: "Login remains visible", method: "Keyboard navigation" }],
+        }) : input.prompt.includes("independent reviewer")
+          ? JSON.stringify(needsDecision ? { verdict: "decision", evidence: "Missing scope", issues: [
+            { severity: "choice", problem: "Choose site", evidence: "No files", recommendation: "Clarify" },
+          ] } : { verdict: "pass", evidence: "Login anchor exists", issues: [] }) : "Keep the login link";
+        const response = { requestId: input.requestId, content, exitCode: 0, providerSessionId: null, completedAt: "now" };
+        return mode === "switch-view" && input.prompt.includes("independent reviewer")
+          ? held.then(() => response) : Promise.resolve(response);
+      });
+      const code = project();
+      if (mode === "empty" || mode === "standalone") {
+        const ready = await code.current();
+        if (!ready) throw new Error("Missing fixture");
+        code.current = () => Promise.resolve({ ...ready, git: "noBaseline", baseline: null });
+        vi.mocked(computeWorkspaceDiffFingerprint).mockImplementation(path => Promise.resolve(path === main
+          ? { headCommit: null, fingerprint: "empty", dirtyFiles: [mode === "standalone" ? "existing.js" : "docs/Nodal-Plans/home/draft-v001.md"] }
+          : { headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }));
+      }
+      render(<DocsContext.Provider value={{ session, repo: "repo", canTask: true, register: vi.fn(), forward: vi.fn(),
+        clear: vi.fn(), openCode: vi.fn(), openDocs, located: vi.fn() }}>{workspace(code, query)}</DocsContext.Provider>);
+      fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+      const input = await screen.findByRole("textbox", { name: "Message the Lead" });
+      fireEvent.change(input, { target: { value: "Discuss homepage" } });
+      const send = screen.getByRole("button", { name: "Send" });
+      await waitFor(() => expect(send).toBeEnabled());
+      fireEvent.click(send);
+      const options = await screen.findByText("Proposal and review options");
+      if (mode === "manual" || mode === "conflict" || mode === "reuse") {
+        fireEvent.click(options);
+        fireEvent.click(await screen.findByRole("button", { name: "Draft & review" }));
+        expect(await screen.findByText("Review passed")).toBeVisible();
+      }
+      if (mode === "manual" || mode === "conflict") {
+        expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
+        expect(docs.save).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByText("Proposal and review options"));
+        fireEvent.click(screen.getByRole("button", { name: "Save to Docs" }));
+        const open = await screen.findByRole("button", { name: "Open in Docs" });
+        await waitFor(() => expect(open).toBeEnabled());
+        fireEvent.click(open);
+        await waitFor(() => expect(openDocs).toHaveBeenCalledOnce());
+        expect(session.active?.path).toMatch(/^Nodal-Plans\/[^/]+\/v001\.md$/);
+        expect(document).toContain("AC-01");
+        expect(document).not.toContain("Discuss homepage");
+        expect(await listAgentTasks("repo")).toHaveLength(0);
+        expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
+        fireEvent.click(screen.getByText(/Read proposal/));
+        fireEvent.click(await screen.findByRole("button", { name: "Check execution settings" }));
+        const launch = await screen.findByRole("button", { name: "Confirm and execute" });
+        expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
+        expect(await listAgentTasks("repo")).toHaveLength(0);
+        if (mode === "conflict") {
+          document += "External edit";
+          fireEvent.click(launch);
+          await screen.findByRole("alert");
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
+          return;
+        }
+        fireEvent.click(launch);
+      } else {
+        const start = () => {
+          fireEvent.change(input, { target: { value: mode === "discuss" ? "开始执行" : "就照咱们商量的办，辛苦你了" } });
+          fireEvent.keyDown(input, { key: "Enter" });
+        };
+        if (mode === "standalone") {
+          const option = await screen.findByRole("checkbox", { name: /Standalone site/ });
+          expect(option).not.toBeChecked();
+          fireEvent.click(option);
+          start();
+          expect(option).not.toBeChecked();
+        } else start();
+        if (mode === "discuss" || mode === "review-only") {
+          await screen.findByText(mode === "discuss" ? "Discussing the words only." : "Review passed");
+          expect(invoke).not.toHaveBeenCalledWith("lead_execution", expect.anything());
+          return;
+        }
+        if (mode === "chat") start();
+        if (mode === "switch-view") {
+          await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(4));
+          for (const [request] of vi.mocked(runAgentCliTurn).mock.calls.slice(2)) {
+            expect(request.prompt).toContain("The user requested execution");
+            expect(request.prompt).toContain("does not grant new permissions");
+          }
+          fireEvent.click(screen.getByRole("button", { name: "Task board" }));
+          fireEvent.click(screen.getByRole("button", { name: /^Lead chat/ }));
+          await act(async () => { finishReview(); await held; });
+          expect(screen.queryByText(/project, version or authorization changed/i)).toBeNull();
+        }
+        if (stale) {
+          await screen.findByText("Project files changed or could not be verified. Create a new version.");
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          stale = false;
+          start();
+        }
+        if (needsDecision) {
+          expect(await screen.findByText(/The review needs your input/)).toHaveTextContent("Choose site");
+          expect(invoke).not.toHaveBeenCalledWith("lead_execution", expect.anything());
+          if (mode === "decision") return;
+          needsDecision = false;
+          start();
+          await waitFor(() => expect(vi.mocked(runAgentCliTurn).mock.calls[5][0].prompt).toContain("Choose site"));
+        }
+        if (mode === "changed") {
+          await screen.findByText("Hold on");
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          return;
+        }
+        await waitFor(() => {
+          const calls = vi.mocked(invoke).mock.calls.filter(([name]) => name === "lead_execution");
+          const confirmation = calls[mode === "baseline" ? 2 : 1]?.[1];
+          expect(confirmation).toMatchObject({ action: { kind: "review", ticket: "native", document: null, standalone: mode === "standalone" } });
+          if (mode === "standalone") {
+            for (const [request] of vi.mocked(runAgentCliTurn).mock.calls.slice(1, 4)) {
+              expect(request.prompt).toContain("selected a standalone site");
+              if (request.proposalStage) expect(request.prompt).toContain("Only AFTER approval");
+            }
+          }
+          const action = (confirmation as { action: { chat: string } }).action;
+          expect(action.chat).toMatch(/^[a-f0-9-]{36}$/);
+        });
+        expect(docs.save).not.toHaveBeenCalled();
+      }
+      const count = mode === "manual" || mode === "conflict" ? 4
+        : mode === "empty" || mode === "baseline" ? 8 : mode === "chat" ? 6 : 5;
+      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(count));
+      expect(screen.queryByText(/Run v1 · L4/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Check execution settings" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Confirmed · Waiting to start" })).toBeNull();
+      const planning = vi.mocked(runAgentCliTurn).mock.calls[count - 1][0];
+      expect(planning.orchestration).toMatchObject({ leadRunId: "native-plan", taskId: task.id,
+        backgroundTaskRevision: 1, autonomyLevel: "L4", backgroundProjectPath: main });
+      expect(planning.prompt).toContain("AC-01");
+      expect(planning.prompt).toContain("Drafting and proposal review have ended");
+      expect(planning.prompt).toContain("No publishing.");
+      expect(planning.prompt).toContain("Submit the execution plan now with nodal_plan_upsert");
+      expect(planning.prompt.match(/AC-01/g)).toHaveLength(1);
+      expect(screen.getByRole("textbox", { name: "Message the Lead" })).toBeVisible();
+    } finally {
+      spies.forEach(spy => spy.mockRestore());
+    }
+  });
+
+  it("discusses an empty folder without requesting Git setup or a task", async () => {
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const code = project();
+    const ready = await code.current();
+    if (!ready) throw new Error("Missing fixture");
+    code.current = () => Promise.resolve({ ...ready, git: "folder", baseline: null });
+    code.changes = () => Promise.resolve({ files: [], limited: false, git: null });
+    render(workspace(code, query));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    const input = await screen.findByRole("textbox", { name: "Message the Lead" });
+    fireEvent.change(input, { target: { value: "How should we build this?" } });
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => expect(send).toBeEnabled());
+    fireEvent.click(send);
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const wire = vi.mocked(runAgentCliTurn).mock.calls[0][0];
+    expect(wire.worktreePath).toBe(main);
+    expect(wire.prompt).not.toContain("git init");
+    expect(wire.cliSandbox).toBe("plan_readonly");
+    expect(wire.orchestration).toBeUndefined();
+    expect(await listAgentTasks("repo")).toHaveLength(0);
+  });
+
+  it("opens Lead chat without creating work and remembers a deliberate switch to the board", async () => {
+    const code = project(tree);
+    const mount = () => {
+      const query = client();
+      query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+      return render(workspace(code, query));
+    };
+    const initial = mount();
+    expect(screen.queryByRole("heading", { name: "Task pipeline" })).toBeNull();
+    expect(await screen.findByRole("textbox", { name: "Message the Lead" })).toBeVisible();
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+    expect(await listAgentTasks("repo")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Task board" }));
+    initial.unmount();
+    const reopened = mount();
+    expect(await screen.findByRole("button", { name: "Task board", pressed: true })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+    reopened.unmount();
+    mount();
+    expect(await screen.findByRole("textbox", { name: "Message the Lead" })).toBeVisible();
+  });
+
+  function boardClient() {
+    localStorage.setItem(JSON.stringify(["nodalstudio:lead", "repo", main]), "0");
+    const query = client();
+    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    return query;
+  }
+
+  it("asks a write specialist to initialize Git for a plain project and refreshes the queue after setup", async () => {
+    const query = boardClient();
     const code = project();
     const ready = await code.current();
     if (!ready) throw new Error("Missing fixture");
@@ -303,9 +759,8 @@ describe("project-native Codex conversations", () => {
     expect(await screen.findByRole("button", { name: "New Task" })).toBeVisible();
   });
 
-  it("starts in the pipeline and opens chat only after selecting a sidebar conversation control", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+  it("respects a saved pipeline preference and opens temporary chat only after selecting a sidebar conversation control", async () => {
+    const query = boardClient();
     const code = project(tree);
     const view = render(workspace(code, query));
     const role = await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ });
@@ -334,8 +789,7 @@ describe("project-native Codex conversations", () => {
   });
 
   it("saves the verification rollout against the displayed revision without executing commands", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     const policy = { revision: 7, autonomy: "L4", rollout: "observe" } as const;
     pipelineFixture = { policy, plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
     render(workspace(project(tree), query));
@@ -353,8 +807,7 @@ describe("project-native Codex conversations", () => {
   });
 
   it("shows detected engines and preserves undetected queue limits when stepping the project limit", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     const limits = { project: 2, codex: 1, claude_code: 3, antigravity: 4 };
     pipelineFixture = { limits, policy: { revision: 5, autonomy: null, rollout: "observe" }, plans: [], runs: [], events: [] };
     render(workspace(project(tree), query));
@@ -374,8 +827,7 @@ describe("project-native Codex conversations", () => {
   });
 
   it("edits project settings before the first task and preserves drafts across refreshes", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     render(workspace(project(tree), query));
     const settings = await screen.findByRole("button", { name: "Project settings" });
     await waitFor(() => expect(settings).toBeEnabled());
@@ -410,8 +862,7 @@ describe("project-native Codex conversations", () => {
   });
 
   it("requires an explicit save to remove a project test and blocks overwriting newer settings", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     pipelineFixture = { limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 },
       plans: [], runs: [], events: [], testCommand: { program: "python3", args: ["-B"] } };
     render(workspace(project(tree), query));
@@ -439,8 +890,7 @@ describe("project-native Codex conversations", () => {
   });
 
   it("keeps the project policy separate from the global default and other projects", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     const key = "nodalstudio.agents.leadPrefs.v1";
     localStorage.setItem(key, JSON.stringify({ autonomy: "L2", pipelineByRepo: { other: "L1" } }));
     const first = render(workspace(project(tree), query));
@@ -466,16 +916,15 @@ describe("project-native Codex conversations", () => {
   });
 
   it("dismisses the drawer outside without consuming the workflow click or stealing its focus", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     const view = render(workspace(project(tree), query));
-    await screen.findByRole("radio", { name: "Workers and activity" });
+    await screen.findByRole("radio", { name: "Workers and usage" });
     const chat = await screen.findByRole("button", { name: "Chat with Taoist Brows" });
     fireEvent.click(chat);
     const drawer = screen.getByRole("region", { name: "Temporary conversation" });
     fireEvent.click(within(drawer).getByRole("tab", { name: "Context" }));
     expect(drawer).toBeVisible();
-    const workers = screen.getByRole("radio", { name: "Workers and activity" });
+    const workers = screen.getByRole("radio", { name: "Workers and usage" });
     workers.focus();
     fireEvent.click(workers);
     expect(workers).toBeChecked();
@@ -491,10 +940,9 @@ describe("project-native Codex conversations", () => {
   });
 
   it("keeps exiting content inert and ignores a superseded exit when the agent reopens", async () => {
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     render(workspace(project(tree), query));
-    await screen.findByRole("radio", { name: "Workers and activity" });
+    await screen.findByRole("radio", { name: "Workers and usage" });
     const chat = await screen.findByRole("button", { name: "Chat with Taoist Brows" });
     fireEvent.click(chat);
     const drawer = screen.getByRole("region", { name: "Temporary conversation" });
@@ -513,6 +961,42 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(drawer).not.toBeVisible());
   });
 
+  it("keeps recent project activity in the right sidebar across board, workers and task views", async () => {
+    await saveAgentTask({
+      id: "activity-task", repoKey: "repo", title: "Audit totals", goal: "Check totals",
+      acceptanceCriteria: "", stage: "review", revision: 1, deviceWorktreePath: tree,
+      baseCommit: null, targetCommit: null, isWorktreeSnapshot: false, diffFingerprint: null,
+      contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
+    });
+    pipelineFixture = {
+      plans: [{ planId: "plan", planVersion: 1, repoKey: "repo", taskId: "activity-task", worktreePath: tree, paused: false }],
+      runs: [], limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 },
+      events: [{ planId: "plan", planVersion: 1, sequence: 1, atMs: 1000, kind: "submitted", runId: null }],
+    };
+    const query = boardClient();
+    const code = project(tree);
+    const workspaceWithSidebar = (open: boolean) => <ActiveTaskProvider repoKey="repo">
+      <QueryClientProvider client={query}>
+        <AgentsWorkspace nativeSessionsEnabled codeReview={code} managedWorktrees={[]} workflowDrawerOpen={open} />
+      </QueryClientProvider>
+    </ActiveTaskProvider>;
+    const view = render(workspaceWithSidebar(false));
+    await screen.findByRole("button", { name: /Audit totals/ });
+    expect(screen.queryByRole("log")).toBeNull();
+    view.rerender(workspaceWithSidebar(true));
+    const sidebar = screen.getByRole("complementary", { name: "Recent project activity" });
+    const log = within(sidebar).getByRole("log");
+    expect(screen.getAllByRole("log")).toEqual([log]);
+    fireEvent.click(screen.getByRole("radio", { name: "Workers and usage" }));
+    expect(screen.getAllByRole("log")).toEqual([log]);
+    fireEvent.click(within(log).getByRole("button", { name: "Audit totals" }));
+    expect(await screen.findByRole("heading", { name: "Audit totals" })).toBeVisible();
+    expect(log).toBeVisible();
+    view.rerender(workspaceWithSidebar(false));
+    expect(screen.queryByRole("log")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Audit totals" })).toBeVisible();
+  });
+
   it("shows worktree details directly and blocks the entire Agents workspace behind step documents", async () => {
     await saveAgentTask({
       id: "report-task", repoKey: "repo", title: "Review totals", goal: "Check the total",
@@ -527,8 +1011,7 @@ describe("project-native Codex conversations", () => {
         resultJson: JSON.stringify({ artifactId: "report", context: { sources: [] } }) }],
       limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 }, events: [],
     };
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     const code = project(tree);
     const renderMode = (visible: boolean) =>
       <ActiveTaskProvider repoKey="repo">{workspace(code, query, undefined, false, visible)}</ActiveTaskProvider>;
@@ -581,8 +1064,7 @@ describe("project-native Codex conversations", () => {
       deviceWorktreePath: tree, baseCommit: null, targetCommit: "b-base", isWorktreeSnapshot: false,
       diffFingerprint: null, contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
     });
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
     fireEvent.click(await screen.findByRole("button", { name: /Audit PR/ }));
     expect(await screen.findByRole("heading", { name: "Audit PR" })).toBeVisible();
@@ -598,8 +1080,7 @@ describe("project-native Codex conversations", () => {
       baseCommit: "base", targetCommit: "b-base", isWorktreeSnapshot: false, diffFingerprint: null,
       contextPaths: [], createdAt: "2026-12-11", updatedAt: "2026-12-11",
     });
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
     fireEvent.click(await screen.findByRole("button", { name: /Plan checkout.*Ready to plan/ }));
     if (configure) {
@@ -690,7 +1171,7 @@ describe("project-native Codex conversations", () => {
     expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
   });
 
-  it("plans a task and accepts approval on the pipeline while keeping chat closed", async () => {
+  it("keeps planning and its approval live when an independent Lead chat is stopped", async () => {
     discoverable = [];
     const task = {
       id: "pipeline-fixture", repoKey: "repo", title: "Export selected rows", goal: "Export selected rows to CSV",
@@ -703,8 +1184,7 @@ describe("project-native Codex conversations", () => {
     vi.mocked(runAgentCliTurn).mockImplementationOnce(({ requestId }) => new Promise(resolve => {
       finish = () => resolve({ requestId, providerSessionId: null, content: "Queued", exitCode: 0, completedAt: new Date().toISOString() });
     }));
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     const view = render(<ActiveTaskProvider repoKey="repo">{workspace(project(tree), query)}</ActiveTaskProvider>);
     fireEvent.click(await screen.findByRole("button", { name: /Export selected rows.*Ready to plan/ }));
     fireEvent.click(screen.getByRole("button", { name: "Project autonomy" }));
@@ -736,6 +1216,28 @@ describe("project-native Codex conversations", () => {
     expect(view.container.querySelector(".agents-workspace-session-canvas")).not.toBeVisible();
     expect(screen.getByRole("heading", { name: "Lead is preparing the plan" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Chat with Taoist Brows" }));
+    const chat = screen.getByRole("region", { name: "Temporary conversation" });
+    const message = within(chat).getByRole("textbox", { name: "Message" });
+    fireEvent.change(message, { target: { value: "Which field deduplicates payments?" } });
+    let stopForeground: (() => void) | undefined;
+    vi.mocked(runAgentCliTurn).mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      stopForeground = () => reject(new Error("cancelled::Stopped"));
+    }));
+    fireEvent.click(within(chat).getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
+    const foreground = vi.mocked(runAgentCliTurn).mock.calls[1][0];
+    expect(foreground.requestId).not.toBe(planningCall.requestId);
+    expect(foreground.localSessionId).toBeTruthy();
+    expect(foreground.localSessionId).not.toBe(planningCall.localSessionId);
+    expect(foreground.nativeSession).toBeUndefined();
+    expect(foreground.prompt).not.toContain(task.goal);
+    expect(foreground.orchestration?.backgroundProjectPath).toBeFalsy();
+    fireEvent.click(within(chat).getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(cancelAgentCliTurn).toHaveBeenCalledExactlyOnceWith(foreground.requestId));
+    await act(() => { stopForeground?.(); return Promise.resolve(); });
+    fireEvent.click(within(chat).getByRole("button", { name: "Close conversation" }));
+    const roster = within(screen.getByRole("list", { name: "Project Agent Roster" }));
+    fireEvent.click(roster.getByRole("button", { name: "View live output" }));
     const liveDrawer = screen.getByRole("region", { name: "Task conversation" });
     expect(within(liveDrawer).getByRole("heading", { name: task.title })).toBeVisible();
     expect(taskPage).toBeVisible();
@@ -766,6 +1268,112 @@ describe("project-native Codex conversations", () => {
     await act(() => { finish?.(); return Promise.resolve(); });
   });
 
+  it("archives stopped tasks, keeps unresolved failures visible and restores without restarting", async () => {
+    const task = {
+      id: "blocked", repoKey: "repo", title: "Build website", goal: "Site", acceptanceCriteria: "Working links",
+      stage: "develop" as const, revision: 1, deviceWorktreePath: tree, baseCommit: null, targetCommit: null,
+      isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [],
+      createdAt: "2026-12-14T00:00:00Z", updatedAt: "2026-12-14T00:00:00Z",
+    };
+    await saveAgentTask(task);
+    await saveAgentTask({ ...task, id: "stopped" });
+    const plans = ["blocked", "stopped"].map(id => ({
+      planId: id, planVersion: 1, repoKey: "repo", taskId: id, worktreePath: tree,
+      paused: id === "stopped", taskCancelled: id === "stopped",
+    }));
+    pipelineFixture = {
+      plans, events: [], limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 },
+      runs: plans.map(({ planId }) => ({
+        id: planId, planId, planVersion: 1, stepId: "implement", engine: "codex", writes: true,
+        attempt: 1, state: "blocked", decisionId: null, cancelRequested: false, updatedAtMs: 10, recoveredAtMs: null, resultJson: null,
+      })),
+    };
+    const query = boardClient();
+    render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
+    await screen.findByRole("radio", { name: "Archived (1)" });
+    expect(screen.getByRole("button", { name: /Need attention\s*1/ })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Archive “Build website”" }));
+    fireEvent.click(await screen.findByRole("radio", { name: "Archived (2)" }));
+    expect(screen.getByText(/Manually archived/)).toBeVisible();
+    const stopped = screen.getByText(/Task cancelled · Auto-archived/).closest("li")!;
+    fireEvent.click(within(stopped).getByRole("button", { name: "Restore to board" }));
+    await screen.findByRole("radio", { name: "Archived (1)" });
+    fireEvent.click(screen.getByRole("radio", { name: "Task board" }));
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    expect(screen.getByRole("button", { name: /Need attention\s*1/ })).toBeVisible();
+    expect(document.querySelector("[data-pipeline-task=stopped]")).toBeVisible();
+    expect(document.querySelector("[data-pipeline-task=blocked]")).toBeNull();
+  });
+
+  it("follows temporary workers, engine fallback, local commands and replanning without creating chat roles", async () => {
+    const task = {
+      id: "site", repoKey: "repo", title: "Nodal Studio website", goal: "Build a website", acceptanceCriteria: "Working links",
+      stage: "develop" as const, revision: 1, deviceWorktreePath: tree, baseCommit: null, targetCommit: null,
+      isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [],
+      createdAt: "2026-12-14T00:00:00Z", updatedAt: "2026-12-14T00:00:00Z",
+    };
+    await saveAgentTask(task);
+    const step = {
+      id: "implement", title: "Build site", goal: "Write HTML", assigneeRoleId: "writer",
+      assigneeLabel: "Developer", assigneeTool: "codex" as const, dependsOn: [], mode: "write" as const, state: "running",
+      attempt: 1, stale: false, contractViolation: false, crossEngine: false,
+    };
+    const plan: OrchestratorPlan = {
+      id: "site-plan", repoKey: "repo", taskId: task.id, version: 1, title: task.title, userRequest: task.goal,
+      acceptanceCriteria: [task.acceptanceCriteria], constraints: [], autonomyLevel: "L4", approved: true, status: "in_progress",
+      steps: [step, { ...step, id: "review", title: "Check links", assigneeRoleId: "reader", assigneeLabel: "Auditor", mode: "read_only" }],
+      createdAt: task.createdAt, updatedAt: task.updatedAt,
+    };
+    const first = { id: "rejected", planId: plan.id, planVersion: 1, stepId: "implement", engine: "codex", writes: true,
+      attempt: 1, state: "blocked", decisionId: null, cancelRequested: false, updatedAtMs: 10, recoveredAtMs: null, resultJson: null } as const;
+    const fallback = { ...first, id: "agy", state: "running", attempt: 2, engine: "antigravity" } as const;
+    const audit = { ...first, id: "check", stepId: "review", writes: false, state: "queued" } as const;
+    const fixture = {
+      plans: [{ planId: plan.id, planVersion: 1, repoKey: "repo", taskId: task.id, worktreePath: tree, paused: false }],
+      runs: [first, fallback, audit], limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 }, events: [],
+    };
+    pipelineFixture = fixture;
+    const query = boardClient();
+    const refresh = async (runs: ProjectPipeline["runs"]) => {
+      pipelineFixture = { ...fixture, runs };
+      await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    };
+    render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
+    const roster = within(await screen.findByRole("list", { name: "Project Agent Roster" }));
+    await roster.findByText("Coordinating · Nodal Studio website");
+    act(() => emitOrchestrator?.({ kind: "plan_updated", repoKey: "repo", contextId: "queue", leadSessionId: "lead", plan }));
+    expect(await roster.findByRole("button", { name: /Auditor.*Codex.*Queued/ })).toBeVisible();
+    fireEvent.click(roster.getByRole("button", { name: /Developer.*Antigravity.*Implementing/ }));
+    const drawer = within(screen.getByRole("region", { name: "Task conversation" }));
+    expect(drawer.getByText(/Developer · .*Antigravity/)).toBeVisible();
+    act(() => emitCli?.({ requestId: "agy", kind: "delta", text: "Writing landing page." }));
+    expect(await drawer.findByText("Writing landing page.")).toBeVisible();
+    fireEvent.click(drawer.getByRole("button", { name: "Close conversation" }));
+    const built = { ...fallback, state: "completed" } as const;
+    const local = { ...first, id: "local", engine: "local_test", stepId: "project-tests", state: "running", writes: false } as const;
+    await refresh([first, built, local, audit]);
+    await waitFor(() => expect(roster.queryByText("Developer")).toBeNull());
+    fireEvent.click(await roster.findByRole("button", { name: /Local runner.*Running tests/ }));
+    expect(screen.getByRole("heading", { name: task.title })).toBeVisible();
+    expect(screen.getByRole("button", { name: /Project test/i, expanded: true })).toHaveFocus();
+    await refresh([{ ...first, id: "replan", writes: false, stepId: "nodal-replan", state: "running" }, audit]);
+    expect(await roster.findByText("Replanning · Nodal Studio website")).toBeVisible();
+    expect(roster.queryByText("Local runner")).toBeNull();
+    await refresh([built, { ...audit, id: "claude", attempt: 2, engine: "claude_code", state: "running" }]);
+    expect(await roster.findByRole("button", { name: /Auditor.*Claude Code.*Reviewing/ })).toBeVisible();
+    fireEvent.click(roster.getByRole("button", { name: /Coordinating/ }));
+    const leadChat = screen.getByRole("region", { name: "Temporary conversation" });
+    expect(within(leadChat).getByRole("textbox", { name: "Message" })).toBeEnabled();
+    fireEvent.click(within(leadChat).getByRole("button", { name: "Close conversation" }));
+    fireEvent.click(roster.getAllByRole("button", { name: "Open task · Nodal Studio website" })[0]);
+    expect(screen.getByRole("heading", { name: task.title })).toBeVisible();
+    await refresh([built, { ...audit, state: "completed" }]);
+    await waitFor(() => expect(roster.queryByText("Auditor")).toBeNull());
+    expect(roster.queryByText(/Coordinating/)).toBeNull();
+    expect((await listAgentRoles("repo")).some(role => ["writer", "reader"].includes(role.id))).toBe(false);
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
   it("opens an active worker run across worktrees and shows only its own streaming output", async () => {
     const builder = createSpecialistAgent({ id: "live-builder", repoKey: "repo", label: "Live builder", nativeTool: "codex" });
     await saveAgentRole(builder);
@@ -793,12 +1401,17 @@ describe("project-native Codex conversations", () => {
         recoveredAtMs: null, resultJson: null }],
       limits: { project: 2, codex: 2, antigravity: 2, claude_code: 2 }, events: [],
     };
-    const query = client();
-    query.setQueryData(["agent-pipeline-runtime"], { distribution: "community" });
+    const query = boardClient();
     render(<ActiveTaskProvider repoKey="repo">{workspace(project(main), query)}</ActiveTaskProvider>);
     await screen.findByRole("heading", { name: "Task pipeline" });
     act(() => emitOrchestrator?.({ kind: "plan_updated", repoKey: "repo", contextId: "queue", leadSessionId: "lead", plan }));
     await screen.findByText("Implementing · Fix totals");
+    const roles = within(screen.getByRole("list", { name: "Project Agent Roster" }));
+    expect(roles.getAllByText("Live builder")).toHaveLength(1);
+    pipelineFixture = { ...pipelineFixture, runs: [{ ...pipelineFixture.runs[0], engine: "antigravity", attempt: 2 }] };
+    await act(() => query.invalidateQueries({ queryKey: ["agent-pipeline"] }));
+    expect(await roles.findByRole("button", { name: /Live builder.*Antigravity.*Implementing/ })).toBeVisible();
+    expect(roles.getAllByText("Live builder")).toHaveLength(1);
     fireEvent.click(await screen.findByRole("button", { name: "Chat with Live builder" }));
     const drawer = screen.getByRole("region", { name: "Task conversation" });
     expect(within(drawer).getByText("Implement the sum")).toBeVisible();

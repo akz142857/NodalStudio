@@ -1,7 +1,8 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { Fragment, memo, useCallback, useMemo, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import type { CodeReviewChange, CodeReviewCompactFolders, CodeReviewPlatform } from "../../platform/code-review";
+import { CODE_SHORTCUTS, formatCommandShortcut } from "../command-shortcuts";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { FileTreeRow, InlineEntryField, type InlineEntryEdit } from "./FileTreeEntry";
@@ -43,11 +44,17 @@ function folderRow(entry: TreeEntry, changedPaths: ChangedPaths, showHidden: boo
   return { names, paths, tail: path };
 }
 
-export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolders, toggleHidden, confirmPaste }: {
+export function FileViewOptions({ compactFolders, showHidden, hideGitIgnored, toggleCompactFolders, toggleHidden, toggleHideGitIgnored, wordWrap, toggleWordWrap, autoSave, toggleAutoSave, confirmPaste }: {
   compactFolders: boolean;
   showHidden: boolean;
+  hideGitIgnored: boolean;
   toggleCompactFolders: () => void;
   toggleHidden: () => void;
+  toggleHideGitIgnored: () => void;
+  wordWrap: boolean;
+  toggleWordWrap: () => void;
+  autoSave: boolean;
+  toggleAutoSave?: () => void;
   confirmPaste?: { checked: boolean; toggle: () => void };
 }) {
   const { t } = useI18n();
@@ -65,6 +72,10 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
       actions={[
         { label: t("codeReview.compactFolders"), checked: compactFolders, checkbox: true, run: toggleCompactFolders },
         { label: t("codeReview.showHidden"), checked: showHidden, checkbox: true, run: toggleHidden },
+        { label: t("codeReview.hideGitIgnored"), checked: hideGitIgnored, checkbox: true, run: toggleHideGitIgnored },
+        { label: t("codeReview.wordWrap"), checked: wordWrap, checkbox: true, separatorBefore: true, run: toggleWordWrap,
+          trailing: <kbd className="schema-menu-shortcut" aria-hidden="true">{formatCommandShortcut(CODE_SHORTCUTS["word-wrap"])}</kbd> },
+        ...(toggleAutoSave ? [{ label: t("codeReview.edit.autoSave"), checked: autoSave, checkbox: true, run: toggleAutoSave }] : []),
         ...(confirmPaste ? [{ label: t("codeReview.files.confirmFinderPaste"), checked: confirmPaste.checked, checkbox: true, run: confirmPaste.toggle }] : []),
       ]} onClose={(restoreFocus) => {
         setAnchor(undefined);
@@ -75,20 +86,19 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
 
 const noChangedPaths: ChangedPaths = new Map();
 
-export function DirectoryTree({ api, projectId, path, depth = 0, active, focusedKey, onFocusRow, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths = noChangedPaths, expanded, onToggle, inlineEdit, emptyMessage, showLoading = true, onRefreshError, readDirectory = true, dropFolders }: {
+interface DirectoryProps {
   api: Pick<CodeReviewPlatform, "directory">;
   projectId: string;
   path: string;
   depth?: number;
   active?: string;
-  focusedKey?: string;
-  onFocusRow?: (key: string) => void;
   onPickPasteFolder?: (row: HTMLButtonElement, path: string) => void;
   onOpen: (path: string, mode: ReadingMode, options?: { preview?: boolean }) => void;
   onFileMenu?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string, source: "tree") => void;
   onFolderMenu?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => void;
   reveal?: { path: string };
   showHidden: boolean;
+  hideGitIgnored?: boolean;
   compact?: CodeReviewCompactFolders;
   changedPaths?: ChangedPaths;
   expanded: ReadonlySet<string>;
@@ -99,7 +109,33 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
   onRefreshError?: () => void;
   readDirectory?: boolean;
   dropFolders?: boolean;
-}) {
+  movable?: boolean;
+}
+
+// The workspace recreates menu and editor callbacks on status changes. Keep
+// the tree stable while calling the latest committed handlers on interaction.
+function useTreeAction<Args extends unknown[]>(action: (...args: Args) => void) {
+  const latest = useRef(action);
+  useLayoutEffect(() => { latest.current = action; }, [action]);
+  return useCallback((...args: Args) => latest.current(...args), []);
+}
+
+export function DirectoryTree(props: DirectoryProps) {
+  const open = useTreeAction(props.onOpen);
+  const toggle = useTreeAction(props.onToggle);
+  const pick = useTreeAction((row: HTMLButtonElement, path: string) => props.onPickPasteFolder?.(row, path));
+  const fileMenu = useTreeAction((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => props.onFileMenu?.(event, path, "tree"));
+  const folderMenu = useTreeAction((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => props.onFolderMenu?.(event, path));
+  return <DirectoryBranch {...props} onOpen={open} onToggle={toggle}
+    onPickPasteFolder={props.onPickPasteFolder && pick} onFileMenu={props.onFileMenu && fileMenu}
+    onFolderMenu={props.onFolderMenu && folderMenu} />;
+}
+
+const DirectoryBranch = memo(function DirectoryBranch({
+  api, projectId, path, depth = 0, active, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal,
+  showHidden, hideGitIgnored = false, compact, changedPaths = noChangedPaths, expanded, onToggle, inlineEdit,
+  emptyMessage, showLoading = true, onRefreshError, readDirectory = true, dropFolders, movable,
+}: DirectoryProps) {
   const { t } = useI18n();
   const directory = useQuery({
     queryKey: codeReviewKeys.directory(projectId, path, compact),
@@ -122,102 +158,168 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
     row.scrollIntoView?.({ block: "nearest" });
     row.focus({ preventScroll: true });
   }, [reveal, directory.data, changedPaths]);
-  if (readDirectory && directory.isPending) return showLoading ? <p role="status">{t("navigation.loadingWorkspace")}</p> : null;
   const showDirectoryError = readDirectory && directory.isError && !(failedRefresh && onRefreshError);
   const changed = changedPaths.get(path);
   const newEntry = inlineEdit?.directory === path && !inlineEdit.rename ? inlineEdit : undefined;
   const isCreatingHere = Boolean(newEntry);
+  const { present, visible } = useMemo(() => {
+    const workingEntries = readDirectory ? directory.data?.entries ?? [] : [];
+    const present = new Set(workingEntries.map(treeEntryKey));
+    const missing = [...(changed?.values() ?? [])].filter((entry) => !present.has(treeEntryKey(entry)));
+    // Changes can contain files absent from the working tree, including a deleted directory's last file.
+    const entries = missing.length === 0 ? workingEntries : [...workingEntries, ...missing].sort((a, b) =>
+      Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name));
+    const visible = entries.filter((entry) =>
+      (showHidden || !entry.name.startsWith(".")) &&
+      (!hideGitIgnored || !entry.ignored || changed?.has(treeEntryKey(entry))));
+    return { present, visible };
+  }, [readDirectory, directory.data, changed, showHidden, hideGitIgnored]);
+  // Cache the common (closed, unselected) case. Expanding one folder
+  // should not allocate a new React element for every sibling in the project.
+  const live = !directory.isPlaceholderData && !directory.isError;
+  const rows = useMemo(() => visible.map(entry => {
+    const key = treeEntryKey(entry);
+    const onDisk = present.has(key);
+    const folder = entry.directory
+      ? folderRow(entry, changedPaths, showHidden, Boolean(compact && onDisk && live), inlineEdit)
+      : undefined;
+    const props = {
+      entry, kind: changed?.get(key)?.kind, onDisk, folder, canDrag: movable && onDisk && live,
+      rename: inlineEdit?.rename?.path === entry.path && onDisk ? inlineEdit : undefined,
+      onOpen, onFileMenu, onFolderMenu, onToggle, onPickPasteFolder, dropFolders,
+    };
+    return { key, props, idle: <EntryRow key={key} {...props} isOpen={false} isCurrent={false} /> };
+  }), [visible, present, changed, changedPaths, showHidden, compact, live, inlineEdit, movable,
+    onOpen, onFileMenu, onFolderMenu, onToggle, onPickPasteFolder, dropFolders]);
+  const root = useRef<HTMLUListElement>(null);
+  const tabStop = useRef<HTMLButtonElement | null>(null);
+  // Roving focus changes only two buttons. Keep the last focused row as
+  // the keyboard entry point until it is removed or hidden.
+  useLayoutEffect(() => {
+    const tree = root.current;
+    if (!tree || tabStop.current && tree.contains(tabStop.current)) return;
+    const row = tree.querySelector<HTMLButtonElement>('button[data-code-row][aria-current="true"]')
+      ?? tree.querySelector<HTMLButtonElement>("button[data-code-row]");
+    if (row) row.tabIndex = 0;
+    tabStop.current = row;
+  });
+  if (readDirectory && directory.isPending) return showLoading ? <p role="status">{t("navigation.loadingWorkspace")}</p> : null;
   if (showDirectoryError && !changed && !isCreatingHere) return <p role="alert">{t("codeReview.folderFailed")}</p>;
-  const workingEntries = readDirectory ? directory.data?.entries ?? [] : [];
-  const present = new Set(workingEntries.map(treeEntryKey));
-  const missing = [...(changed?.values() ?? [])].filter((entry) => !present.has(treeEntryKey(entry)));
-  // Changes can contain files absent from the working tree, including a deleted directory's last file.
-  const entries = missing.length === 0 ? workingEntries : [...workingEntries, ...missing].sort((a, b) =>
-    Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name));
-  const visible = entries.filter((entry) => showHidden || !entry.name.startsWith("."));
   const isRoot = path === "";
-  const firstFileIndex = visible.findIndex((entry) => !entry.directory);
+  const firstFileIndex = !newEntry ? -1 : visible.findIndex((entry) => !entry.directory);
   const inlineInsertIndex = !newEntry ? -1
     : newEntry.kind === "folder" ? 0
     : firstFileIndex === -1 ? visible.length : firstFileIndex;
-  const hasVisibleFocused = focusedKey !== undefined && visible.some((entry) => treeEntryKey(entry) === focusedKey);
-  const renderEntry = (entry: TreeEntry, index: number) => {
-      const key = treeEntryKey(entry);
-      const kind = changed?.get(key)?.kind;
-      const status = kind ? t(entry.directory ? folderStatusMessage[kind] : `codeReview.kind.${kind}`) : undefined;
-      const onDisk = present.has(key);
-      const isOpen = expanded.has(entry.path);
-      const isCurrent = entry.path === active;
-      const rename = inlineEdit?.rename?.path === entry.path && onDisk ? inlineEdit : undefined;
-      const { names, paths, tail } = folderRow(entry, changedPaths, showHidden,
-        Boolean(compact && onDisk && !directory.isPlaceholderData && !directory.isError), inlineEdit);
-      const compacted = names.length > 1;
-      const label = compacted ? names.join(" / ") : entry.name;
-      const menu = entry.directory
-        ? onDisk && onFolderMenu && ((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => {
-          const folder = event.type === "contextmenu" && event.target instanceof Element
-            ? event.target.closest<HTMLElement>("[data-code-folder-path]")?.dataset.codeFolderPath : undefined;
-          onFolderMenu(event, folder ?? tail);
-        })
-        : onFileMenu && ((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => onFileMenu(event, entry.path, "tree"));
-      const tabbable = focusedKey ? key === focusedKey : isRoot && !hasVisibleFocused && (active ? entry.path === active : index === 0)
-        ? true : isRoot && index === 0 && !visible.some((item) => !item.directory && item.path === active);
-      return <li key={key} role="treeitem" aria-label={rename ? undefined : label} aria-expanded={entry.directory ? isOpen : undefined}
-        className={rename ? "code-review-tree-inline-edit" : undefined}
-        aria-selected={entry.directory && !isCurrent ? undefined : isCurrent}>
-        {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <FileTreeRow path={entry.path} folder={entry.directory} open={isOpen} label={label} current={isCurrent} tabIndex={tabbable ? 0 : -1}
-          data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
-          data-code-drop-folder={dropFolders && entry.directory && onDisk ? tail : undefined}
-          data-folder-change={entry.directory ? kind : undefined}
-          data-has-status={status ? "true" : undefined}
-          ref={reveal && paths.includes(reveal.path) ? revealRow : undefined}
-          onFocus={() => onFocusRow?.(key)}
-          onMenu={menu || undefined}
-          title={status ? `${tail} · ${status}` : tail} aria-description={status}
-          onActivate={(event) => {
-            if (!entry.directory) {
-              onOpen(entry.path, onDisk ? "source" : "diff", { preview: true });
-              return;
-            }
-            if (onDisk && onPickPasteFolder) {
-              const segment = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-code-folder-path]") : null;
-              onPickPasteFolder(event.currentTarget, segment?.dataset.codeFolderPath ?? tail);
-            }
-            onToggle(paths);
-          }}
-          onKeep={() => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}
-          nameContent={compacted ? <span className="code-review-compact-name" aria-hidden="true">
-            <span className="code-review-filename code-review-compact-prefix">{names.slice(0, -1).map((name, index) => <Fragment key={paths[index]}>
-              {index ? " / " : ""}<span data-code-folder-path={paths[index]}>{name}</span>
-            </Fragment>)}</span>
-            <span className="code-review-compact-separator">/</span>
-            <span className="code-review-filename code-review-compact-tail" data-code-folder-path={tail}>{names.at(-1)}</span>
-          </span> : undefined}>
-          {kind && (entry.directory ? <span className="code-review-tree-folder-status" aria-hidden="true">{folderStatusMarker[kind]}</span>
-            : <span className="code-review-kind code-review-tree-file-status" data-kind={kind} aria-hidden="true">{fileStatusMarker[kind]}</span>)}
-        </FileTreeRow>}
-        {entry.directory && isOpen && <DirectoryTree api={api} projectId={projectId} path={tail} depth={depth + 1} active={active}
-          focusedKey={focusedKey} onFocusRow={onFocusRow} onPickPasteFolder={onPickPasteFolder} onOpen={onOpen}
-          onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}
-          showHidden={showHidden} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
-          inlineEdit={inlineEdit} emptyMessage={emptyMessage} showLoading={showLoading} onRefreshError={onRefreshError}
-          readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} dropFolders={dropFolders} />}
-      </li>;
+  const renderEntry = ({ key, props, idle }: typeof rows[number]) => {
+    const { entry, folder, onDisk } = props;
+    const isOpen = entry.directory && expanded.has(entry.path);
+    const isCurrent = entry.path === active;
+    const revealThis = reveal && (folder ? folder.paths.includes(reveal.path) : entry.path === reveal.path);
+    if (!isOpen && !isCurrent && !revealThis) return idle;
+    const tail = folder?.tail ?? entry.path;
+    return <EntryRow key={key} {...props} isOpen={isOpen} isCurrent={isCurrent} revealRow={revealThis ? revealRow : undefined}>
+      {entry.directory && isOpen && <DirectoryBranch api={api} projectId={projectId} path={tail} depth={depth + 1} active={active}
+        onPickPasteFolder={onPickPasteFolder} onOpen={onOpen}
+        onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}
+        showHidden={showHidden} hideGitIgnored={hideGitIgnored} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
+        inlineEdit={inlineEdit} emptyMessage={emptyMessage} showLoading={showLoading} onRefreshError={onRefreshError}
+        readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} dropFolders={dropFolders} movable={movable} />}
+    </EntryRow>;
   };
   return <>
     {showDirectoryError && <p role="alert">{t("codeReview.folderFailed")}</p>}
     {readDirectory && directory.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
     {readDirectory && directory.isSuccess && visible.length === 0 && !isCreatingHere && emptyMessage && <p>{emptyMessage}</p>}
     {(visible.length > 0 || isCreatingHere) && <ul className="code-review-tree" role={isRoot ? "tree" : "group"}
+      ref={isRoot ? root : undefined}
+      onFocusCapture={isRoot ? (event) => {
+        const row = event.target;
+        if (!(row instanceof HTMLButtonElement) || !row.hasAttribute("data-code-row")) return;
+        if (tabStop.current === row) return;
+        if (tabStop.current) tabStop.current.tabIndex = -1;
+        row.tabIndex = 0;
+        tabStop.current = row;
+      } : undefined}
       aria-label={isRoot ? t("codeReview.files") : undefined}
       style={{ "--code-tree-depth": depth } as CSSProperties}>
       {newEntry ? <>
-        {visible.slice(0, inlineInsertIndex).map((entry, index) => renderEntry(entry, index))}
+        {rows.slice(0, inlineInsertIndex).map(renderEntry)}
         <li key={`edit:${newEntry.id}`} className="code-review-tree-inline-edit" role="treeitem">
           <InlineEntryField entry={newEntry} />
         </li>
-        {visible.slice(inlineInsertIndex).map((entry, index) => renderEntry(entry, index + inlineInsertIndex))}
-      </> : visible.map((entry, index) => renderEntry(entry, index))}
+        {rows.slice(inlineInsertIndex).map(renderEntry)}
+      </> : rows.map(renderEntry)}
     </ul>}
   </>;
-}
+});
+
+type EntryRowProps = Pick<DirectoryProps, "onOpen" | "onFileMenu" | "onFolderMenu" | "onToggle" | "onPickPasteFolder" | "dropFolders"> & {
+  entry: TreeEntry;
+  kind?: TreeEntry["kind"];
+  onDisk: boolean;
+  canDrag?: boolean;
+  isOpen: boolean;
+  isCurrent: boolean;
+  rename?: InlineEntryEdit;
+  folder?: ReturnType<typeof folderRow>;
+  revealRow?: React.Ref<HTMLButtonElement>;
+  children?: ReactNode;
+};
+
+// Only the selected, expanded or changed rows need to rebuild their icons,
+// labels and handlers. React Query shares unchanged entries across refreshes.
+const EntryRow = memo(function EntryRow({ entry, kind, onDisk, canDrag, isOpen, isCurrent, rename, folder,
+  revealRow, onOpen, onFileMenu, onFolderMenu, onToggle, onPickPasteFolder, dropFolders, children }: EntryRowProps) {
+  const { t } = useI18n();
+  const { names, paths, tail } = folder ?? { names: [entry.name], paths: [entry.path], tail: entry.path };
+  const ignored = !kind && entry.ignored;
+  const status = kind ? t(entry.directory ? folderStatusMessage[kind] : `codeReview.kind.${kind}`)
+    : ignored ? t("codeReview.gitIgnored") : undefined;
+  const compacted = names.length > 1;
+  const label = compacted ? names.join(" / ") : entry.name;
+  const menu = entry.directory
+    ? onDisk && onFolderMenu && ((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => {
+      const folder = event.type === "contextmenu" && event.target instanceof Element
+        ? event.target.closest<HTMLElement>("[data-code-folder-path]")?.dataset.codeFolderPath : undefined;
+      onFolderMenu(event, folder ?? tail);
+    })
+    : onFileMenu && ((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => onFileMenu(event, entry.path, "tree"));
+  return <li role="treeitem" aria-label={rename ? undefined : label} aria-expanded={entry.directory ? isOpen : undefined}
+    className={rename ? "code-review-tree-inline-edit" : undefined}
+    aria-selected={entry.directory && !isCurrent ? undefined : isCurrent}>
+    {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <FileTreeRow path={entry.path} folder={entry.directory} open={isOpen} label={label} current={isCurrent} tabIndex={-1}
+      data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
+      data-code-move-path={canDrag ? tail : undefined}
+      data-code-drop-folder={(canDrag || dropFolders) && entry.directory && onDisk ? tail : undefined}
+      data-folder-change={entry.directory ? kind : undefined}
+      data-ignored={ignored || undefined}
+      data-has-status={kind ? "true" : undefined}
+      ref={revealRow}
+      onMenu={menu || undefined}
+      title={status ? `${tail} · ${status}` : tail} aria-description={status}
+      onActivate={(event) => {
+        if (!entry.directory) {
+          onOpen(entry.path, onDisk ? "source" : "diff", { preview: true });
+          return;
+        }
+        if (onDisk && onPickPasteFolder) {
+          const segment = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-code-folder-path]") : null;
+          onPickPasteFolder(event.currentTarget, segment?.dataset.codeFolderPath ?? tail);
+        }
+        onToggle(paths);
+      }}
+      onKeep={() => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}
+      nameContent={compacted ? <span className="code-review-compact-name" aria-hidden="true">
+        <span className="code-review-filename code-review-compact-prefix">{names.slice(0, -1).map((name, index) => <Fragment key={paths[index]}>
+          {index ? " / " : ""}<span data-code-move-path={canDrag ? paths[index] : undefined}
+            data-code-folder-path={paths[index]}>{name}</span>
+        </Fragment>)}</span>
+        <span className="code-review-compact-separator">/</span>
+        <span className="code-review-filename code-review-compact-tail" data-code-folder-path={tail}>{names.at(-1)}</span>
+      </span> : undefined}>
+      {kind && (entry.directory ? <span className="code-review-tree-folder-status" aria-hidden="true">{folderStatusMarker[kind]}</span>
+        : <span className="code-review-kind code-review-tree-file-status" data-kind={kind} aria-hidden="true">{fileStatusMarker[kind]}</span>)}
+    </FileTreeRow>}
+    {children}
+  </li>;
+});

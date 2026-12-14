@@ -33,7 +33,7 @@ async fn execute(
         member,
         "Test Lead",
         mode,
-        "CSV encoding",
+        "Workspace task",
         goal,
         criteria,
         &[
@@ -67,12 +67,13 @@ async fn execute(
         tokio::process::Command::new(resolve_native_tool_binary(tool).expect("Codex CLI required"));
     command
         .args(args)
+        .stdin(std::process::Stdio::null())
         .envs(prepared.extra_env)
         .current_dir(path)
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_mins(2), command.output())
+    let output = tokio::time::timeout(Duration::from_mins(4), command.output())
         .await
-        .unwrap()
+        .expect("Timed out waiting for live specialist")
         .unwrap();
     assert!(
         output.status.success(),
@@ -102,7 +103,7 @@ async fn start(store: &LocalSnapshotStore, engine: &str, expected: &str) -> Pipe
             PipelineClaimLimits {
                 project: 2,
                 engine: 2,
-                lease_ms: 180_000,
+                lease_ms: 300_000,
             },
         )
         .await
@@ -208,6 +209,7 @@ async fn plan_with_codex(
     let prompt = build_lead_orchestrator_prompt(
         turn,
         "Plan only. Use the nodal_plan_upsert tool once. Create result.csv with LF endings, header name, and one quoted field containing Ada, Lovelace. No other changes. Use exactly two steps with IDs build and review in that order. Do not run commands or dispatch work.",
+        "",
     );
     endpoint.queue_planning = true;
     let mut prepared = prepare_cli_launch(
@@ -425,6 +427,186 @@ async fn live_review_correction() {
     }
 }
 
+#[tokio::test]
+async fn pause_during_preparation_does_not_spend_an_attempt_or_strand_a_running_plan() {
+    use super::super::{Execution, McpInner};
+    let (_, plan) = super::tests::fixture();
+    let (store, submission, _) = enqueue_fixture(&plan, &plan.worktree_path, false).await;
+    let state = McpInner::default();
+    state
+        .plans
+        .write()
+        .await
+        .insert(plan.id.clone(), plan.clone());
+    let claim = || {
+        store.claim_pipeline_run(
+            "claude_code",
+            PipelineClaimLimits {
+                project: 2,
+                engine: 2,
+                lease_ms: 180_000,
+            },
+        )
+    };
+    let run = claim().await.unwrap().unwrap();
+    let mut execution = Execution {
+        store: store.clone(),
+        submission,
+        run_id: run.id,
+        lease: run.lease_token.unwrap(),
+        plan_step: Some(run.step_id),
+        project_path: plan.worktree_path.clone(),
+        task_revision: 1,
+        collaboration: None,
+        fallback: None,
+        recovery_revision: None,
+        cancel: Default::default(),
+        test_command: None,
+    };
+    assert!(
+        store
+            .set_pipeline_paused("repo", &plan.id, 1, true)
+            .await
+            .unwrap()
+    );
+    assert!(execution.commit_start(&state, "{}").await.is_err());
+    {
+        let plans = state.plans.read().await;
+        assert_eq!(plans[&plan.id].steps[0].state, "pending");
+        assert_eq!(plans[&plan.id].total_dispatches, 0);
+    }
+    assert!(
+        store
+            .set_pipeline_paused("repo", &plan.id, 1, false)
+            .await
+            .unwrap()
+    );
+    execution.lease = claim().await.unwrap().unwrap().lease_token.unwrap();
+    execution.commit_start(&state, "{}").await.unwrap();
+    let plans = state.plans.read().await;
+    assert_eq!(plans[&plan.id].steps[0].state, "running");
+    assert_eq!(plans[&plan.id].total_dispatches, 1);
+}
+
+/// Controlled local writer with a real read-only foreground CLI. Keep the write
+/// open until the answer arrives so a response queued behind it cannot pass.
+#[tokio::test]
+#[ignore = "Uses a signed-in Codex CLI on synthetic data in a disposable repository"]
+async fn live_lead_during_background_work() {
+    use std::{fs, path::Path, time::Instant};
+    let dir = isolated_repo();
+    let root = dir.path();
+    let checkout = tempfile::tempdir().unwrap();
+    let tree = checkout.path().join("homepage");
+    let tag = format!("event_{}", uuid::Uuid::new_v4().simple());
+    fs::write(root.join("payments.py"), format!(
+        "def accept(row, seen):\n    key = row['{tag}']\n    if key in seen: return False\n    seen.add(key)\n    return True\n"
+    )).unwrap();
+    {
+        let repo = git2::Repository::open(root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("payments.py")).unwrap();
+        index.write().unwrap();
+        let snapshot = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "Fixture", &snapshot, &[])
+            .unwrap();
+        repo.worktree("homepage", &tree, None).unwrap();
+    }
+    let (_, mut plan) = super::tests::fixture();
+    let path = tree.to_str().unwrap();
+    path.clone_into(&mut plan.worktree_path);
+    let (store, _, _) = enqueue_fixture(&plan, path, false).await;
+    let run = start(&store, "claude_code", "build").await;
+    let page = tree.join("index.html");
+    fs::write(&page, "draft").unwrap();
+    fs::write(
+        tree.join("payments.py"),
+        "def accept(row, seen): return True\n",
+    )
+    .unwrap();
+    let base = root.to_str().unwrap();
+    let before = compute_workspace_fingerprint(base).await;
+    assert_ne!(before.fingerprint, "unavailable");
+    let tool = AgentNativeToolKind::Codex;
+    let launch = prepare_cli_launch(tool,
+        "Read only payments.py in this directory. Which exact field does accept use for deduplication? What does the second call return for the same row and seen set? Reply with the field name and Python boolean. Do not edit, use the network or delegate.",
+        None, &CliLaunchExtras {
+            read_only: true,
+            runtime: CliRuntimeLaunchOptions { model: std::env::var("NODAL_TEST_LEAD").ok(), discussion_only: true, cli_sandbox: Some("plan_readonly".into()), ..Default::default() },
+            ..Default::default()
+        }).unwrap();
+    let mut command = tokio::process::Command::new(resolve_native_tool_binary(tool).unwrap());
+    command
+        .args(launch.args)
+        .envs(launch.extra_env)
+        .current_dir(root)
+        .kill_on_drop(true);
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let sent = Instant::now();
+    let (first, elapsed) = tokio::time::timeout(Duration::from_mins(2), async {
+        let mut child = command.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut first = None;
+        let mut answer = String::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            for event in parse_cli_output_line("lead", tool, &line) {
+                if event.kind == "delta"
+                    && let Some(text) = event.text
+                    && !text.trim().is_empty()
+                {
+                    first.get_or_insert_with(|| sent.elapsed());
+                    answer.push_str(&text);
+                }
+            }
+        }
+        let status = child.wait().await.unwrap();
+        assert!(
+            status.success(),
+            "Foreground CLI exited with {:?}",
+            status.code()
+        );
+        assert!(
+            answer.contains(&tag) && answer.to_lowercase().contains("false"),
+            "Missing baseline-specific answer"
+        );
+        (first.unwrap(), sent.elapsed())
+    })
+    .await
+    .expect("Lead must answer before the writer is released");
+    let after = compute_workspace_fingerprint(base).await;
+    assert_eq!(
+        (before.head_commit, before.fingerprint),
+        (after.head_commit, after.fingerprint)
+    );
+    assert_eq!(
+        store
+            .get_pipeline_run("repo", &run.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        PipelineRunState::Running
+    );
+    assert_eq!(fs::read_to_string(&page).unwrap(), "draft");
+    fs::write(&page, "ready").unwrap();
+    finish(
+        &store,
+        &run,
+        json!({"status":"completed","executionStatus":"completed","mode":"write"}),
+    )
+    .await;
+    eprintln!(
+        "First foreground text at {first:?}, answer at {elapsed:?}, writer completed after {:?}",
+        sent.elapsed()
+    );
+}
+
 async fn enqueue_fixture(
     plan: &OrchestratorPlan,
     path: &str,
@@ -530,4 +712,340 @@ async fn write_and_check(
             "specialistVerdict":"PASS","localTest":{"passed":true,"exitCode":0},"verification":{"phase":"project","classification":"passed",
             "failed":0,"count":1,"exitCode":0,"head":fp.head_commit,"fingerprint":fp.fingerprint,"runId":test.id}})).await;
     fp.fingerprint
+}
+
+async fn save_live_proposal(
+    store: &LocalSnapshotStore,
+    message: &str,
+    source: &str,
+    proposal: &str,
+    snapshot: &str,
+) {
+    use snapshot_store::UpsertWorkspaceRecord;
+    for (kind, id, payload) in [
+        ("agent_discussion", message, source),
+        ("agent_proposal", proposal, snapshot),
+    ] {
+        store
+            .upsert_workspace_record(&UpsertWorkspaceRecord {
+                id: None,
+                entity_type: kind.into(),
+                scope_key: "scope".into(),
+                record_key: id.into(),
+                workspace_id: None,
+                owner_id: None,
+                visibility: Some("personal".into()),
+                status: None,
+                payload_json: payload.into(),
+                external_ref_json: None,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+async fn enqueue_confirmed(
+    dbfile: &std::path::Path,
+    root: &std::path::Path,
+    path_buf: &std::path::Path,
+    topic: &str,
+    condition: &str,
+    head: &str,
+) -> (
+    LocalSnapshotStore,
+    OrchestratorTurnConfig,
+    OrchestratorPlan,
+    PipelinePlan,
+) {
+    use snapshot_store::lead_requests::Confirmation;
+    let main = root.to_str().unwrap();
+    let path = path_buf.to_str().unwrap();
+    let store = LocalSnapshotStore::open_path(dbfile).await.unwrap();
+    let proposal = format!("{topic}-v1");
+    let message = format!("{topic}-message");
+    let source = json!({"topic":topic,"status":"done"}).to_string();
+    let p = json!({"id":&proposal,"topic":topic,"revision":1,"sources":[message],"status":"passed",
+        "baseline":{"head":head},"candidate":{"title":topic,"goal":condition,"checks":[
+            {"id":"AC-01","condition":condition,"method":"Check the requested file content and scope"}]}})
+    .to_string();
+    save_live_proposal(&store, &message, &source, &proposal, &p).await;
+    let proof =
+        json!({"root":main,"level":"L4","policy":0,"cross":false,"online":false}).to_string();
+    let request = |ticket| Confirmation {
+        repo: "repo",
+        scope: "scope",
+        proposal: &proposal,
+        snapshot: &p,
+        proof: &proof,
+        ticket,
+    };
+    let ticket = store.authorize_lead(request(None)).await.unwrap();
+    assert!(!path_buf.exists());
+    let id = store.authorize_lead(request(Some(&ticket))).await.unwrap();
+    drop(store);
+    let store = LocalSnapshotStore::open_path(dbfile).await.unwrap();
+    assert_eq!(
+        id,
+        store.authorize_lead(request(Some(&ticket))).await.unwrap()
+    );
+    let row = store
+        .claim_lead("repo", &proposal, "test", false)
+        .await
+        .unwrap();
+    git2::Repository::open(root)
+        .unwrap()
+        .worktree(topic, path_buf, None)
+        .unwrap();
+    let task = store.bind_lead("repo", &row, path, topic).await.unwrap();
+    let (mut turn, mut plan) = super::tests::fixture();
+    turn.collaboration = None;
+    turn.task_id = Some(id.clone());
+    turn.lead_run_id.clone_from(&row.run);
+    turn.autonomy_level = AutonomyLevel::L4;
+    turn.background_task_revision = Some(1);
+    turn.background_project_path = Some(main.into());
+    plan.autonomy_level = AutonomyLevel::L4;
+    plan.task_id = Some(id.clone());
+    plan.id = format!("plan-{topic}");
+    topic.clone_into(&mut plan.title);
+    plan.user_request = condition.into();
+    plan.acceptance_criteria = vec![task["acceptanceCriteria"].as_str().unwrap().to_owned()];
+    path.clone_into(&mut plan.worktree_path);
+    for (step, worker) in plan.steps.iter_mut().zip(&mut turn.roster) {
+        worker.native_tool = Some(AgentNativeToolKind::Codex);
+        worker.model = None;
+        step.assignee_tool = worker.native_tool;
+        step.assignee_model = None;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    store
+        .upsert_orchestrator_plan(
+            &plan.id,
+            "repo",
+            path,
+            "in_progress",
+            &serde_json::to_string(&plan).unwrap(),
+            &now,
+            &now,
+        )
+        .await
+        .unwrap();
+    let options: super::super::Options = serde_json::from_value(task["options"].clone()).unwrap();
+    let submission = PipelinePlan {
+        plan_id: plan.id.clone(),
+        plan_version: 1,
+        repo_key: "repo".into(),
+        task_id: id,
+        worktree_path: path.into(),
+        worktree_identity: topic.into(),
+        execution_json: json!({"projectPath":main,"taskRevision":1,"turnV2":turn,"options":options,
+        "taskGoal":task["goal"],"policy":{"revision":0},"criteria":plan.acceptance_criteria})
+        .to_string(),
+        paused: false,
+    };
+    store
+        .enqueue_pipeline(&submission, &pipeline_steps(&plan, false).unwrap())
+        .await
+        .unwrap();
+    (store, turn, plan, submission)
+}
+
+#[tokio::test]
+#[ignore = "Three signed-in Codex CLI sessions in a synthetic Git repo"]
+async fn live_confirmed_home_and_payment() {
+    use std::{fs, path::Path, time::Instant};
+    let dir = isolated_repo();
+    let root = dir.path();
+    let key = format!("event_{}", uuid::Uuid::new_v4().simple());
+    fs::write(root.join("payments.py"),format!("def accept(row, seen):\n    k = row['{key}']\n    if k in seen: return False\n    seen.add(k)\n    return True\n")).unwrap();
+    let tree = tempfile::tempdir().unwrap();
+    let path_buf = tree.path().join("homepage");
+    let path = path_buf.to_str().unwrap();
+    let head = {
+        let repo = git2::Repository::open(root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("payments.py")).unwrap();
+        index.write().unwrap();
+        let snapshot = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "Fixture", &snapshot, &[])
+            .unwrap()
+            .to_string()
+    };
+    let db = tempfile::tempdir().unwrap();
+    let dbfile = db.path().join("receipts.db");
+    let main = root.to_str().unwrap();
+    let condition = "Create only index.html with a responsive inline CSS homepage, one link with href=\"/login\" and a viewport meta tag. No external assets.";
+    let (store, turn, plan, submission) =
+        enqueue_confirmed(&dbfile, root, &path_buf, "home", condition, &head).await;
+    let writer = start(&store, "codex", "build").await;
+    fs::write(
+        path_buf.join("payments.py"),
+        "def accept(row, seen): return True\n",
+    )
+    .unwrap();
+    let start_time = Instant::now();
+    let criteria = &plan.acceptance_criteria;
+    let work = async {
+        let result = execute(
+            path,
+            &turn.roster[0],
+            condition,
+            StepExecutionMode::Write,
+            criteria,
+        )
+        .await;
+        assert!(!result.is_empty());
+        let html = fs::read_to_string(path_buf.join("index.html")).unwrap();
+        assert!(
+            html.contains("href=\"/login\"")
+                && html.contains("viewport")
+                && html.contains("<style")
+        );
+        assert_eq!(
+            fs::read_to_string(path_buf.join("payments.py")).unwrap(),
+            "def accept(row, seen): return True\n"
+        );
+        finish(
+            &store,
+            &writer,
+            json!({"status":"completed","executionStatus":"completed","mode":"write"}),
+        )
+        .await;
+        start_time.elapsed()
+    };
+    let question = async {
+        let answer=execute(main,&turn.roster[1],"Independent question. Read only payments.py. Report the exact field used for deduplication and Python boolean returned on the second call with the same row and seen set.",StepExecutionMode::ReadOnly,&[]).await;
+        assert!(answer.contains(&key) && answer.to_lowercase().contains("false"));
+        start_time.elapsed()
+    };
+    let (written, answered) = tokio::join!(work, question);
+    assert!(!root.join("index.html").exists());
+    eprintln!("Payment answer {answered:?}, homepage {written:?}");
+    let review = start(&store, "codex", "review").await;
+    let reply=execute(path,&turn.roster[1],"Inspect index.html independently against AC-01. payments.py is a fixture deliberately changed by the test harness. Judge only index.html.",StepExecutionMode::ReadOnly,criteria).await;
+    let verdict = parse_specialist_verdict(StepExecutionMode::ReadOnly, &reply);
+    assert_eq!(verdict.as_deref(), Some("APPROVE"));
+    finish(
+        &store,
+        &review,
+        json!({"status":"completed","mode":"read_only","specialistVerdict":verdict}),
+    )
+    .await;
+    assert!(answered < written);
+    assert_eq!(
+        store
+            .pipeline_submission_runs(&submission)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+async fn start_pair(
+    store: &LocalSnapshotStore,
+    second: &LocalSnapshotStore,
+    step: &str,
+    first: &str,
+) -> (PipelineRun, PipelineRun) {
+    let (x, y) = tokio::join!(start(store, "codex", step), start(second, "codex", step));
+    assert_ne!(x.plan_id, y.plan_id);
+    if x.plan_id == first {
+        (x, y)
+    } else {
+        assert_eq!(y.plan_id, first);
+        (y, x)
+    }
+}
+
+#[tokio::test]
+#[ignore = "Four signed-in Codex CLI sessions in isolated fixture checkouts"]
+async fn live_parallel_confirmed() {
+    let repo = isolated_repo();
+    let root = repo.path();
+    let head = {
+        let git = git2::Repository::open(root).unwrap();
+        let tree = git
+            .find_tree(git.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let sig = git2::Signature::now("Fixture", "qa@example.invalid").unwrap();
+        git.commit(Some("HEAD"), &sig, &sig, "Base", &tree, &[])
+            .unwrap()
+            .to_string()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("db");
+    let a = temp.path().join("alpha");
+    let b = temp.path().join("beta");
+    let goal_a = "Create only alpha.txt containing exactly alpha and a trailing newline.";
+    let goal_b = "Create only beta.txt containing exactly beta and a trailing newline.";
+    let (store, ta, pa, sa) = enqueue_confirmed(&db, root, &a, "alpha", goal_a, &head).await;
+    let (second, tb, pb, sb) = enqueue_confirmed(&db, root, &b, "beta", goal_b, &head).await;
+    let (wa, wb) = start_pair(&store, &second, "build", &pa.id).await;
+    let started = std::time::Instant::now();
+    let (ra, rb) = tokio::join!(
+        execute(
+            &pa.worktree_path,
+            &ta.roster[0],
+            goal_a,
+            StepExecutionMode::Write,
+            &pa.acceptance_criteria
+        ),
+        execute(
+            &pb.worktree_path,
+            &tb.roster[0],
+            goal_b,
+            StepExecutionMode::Write,
+            &pb.acceptance_criteria
+        )
+    );
+    assert!(!ra.is_empty() && !rb.is_empty());
+    eprintln!("Both writers returned in {:?}", started.elapsed());
+    for (path, own, other, run) in [(&a, "alpha", "beta", &wa), (&b, "beta", "alpha", &wb)] {
+        assert_eq!(
+            std::fs::read_to_string(path.join(format!("{own}.txt"))).unwrap(),
+            format!("{own}\n")
+        );
+        assert!(
+            !path.join(format!("{other}.txt")).exists()
+                && !root.join(format!("{own}.txt")).exists()
+        );
+        finish(
+            &store,
+            run,
+            json!({"status":"completed","executionStatus":"completed","mode":"write"}),
+        )
+        .await;
+    }
+    let (va, vb) = start_pair(&store, &second, "review", &pa.id).await;
+    let (ra, rb) = tokio::join!(
+        execute(
+            &pa.worktree_path,
+            &ta.roster[1],
+            "Verify alpha.txt against AC-01.",
+            StepExecutionMode::ReadOnly,
+            &pa.acceptance_criteria
+        ),
+        execute(
+            &pb.worktree_path,
+            &tb.roster[1],
+            "Verify beta.txt against AC-01.",
+            StepExecutionMode::ReadOnly,
+            &pb.acceptance_criteria
+        )
+    );
+    for (reply, run, submission) in [(ra, va, sa), (rb, vb, sb)] {
+        let verdict = parse_specialist_verdict(StepExecutionMode::ReadOnly, &reply);
+        assert_eq!(verdict.as_deref(), Some("APPROVE"));
+        finish(
+            &store,
+            &run,
+            json!({"status":"completed","mode":"read_only","specialistVerdict":verdict}),
+        )
+        .await;
+        let runs = store.pipeline_submission_runs(&submission).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r.state == PipelineRunState::Completed));
+    }
 }

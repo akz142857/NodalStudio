@@ -16,6 +16,10 @@ export function reviewFinding(detail?: string | null) {
 export const pipelineStages = ["plan", "build", "check", "deliver"] as const;
 export type PipelineStage = typeof pipelineStages[number];
 
+export function pipelineDetailScope(repoKey: string, taskId: string, plan?: PipelinePlan) {
+  return JSON.stringify([repoKey, taskId, plan?.planId, plan?.planVersion]);
+}
+
 export function currentPipelineRuns(runs: readonly PipelineRun[]) {
   const attempts = new Map<string, PipelineRun>();
   for (const run of runs) {
@@ -38,6 +42,16 @@ export function canEditPipelineRevision(
   if (plan?.version == null || !blocked.size || runs.some(run => run.planId !== plan.id || run.planVersion !== plan.version)
     || pending.some(run => run.state !== "queued")) return false;
   const dependencies = new Map(plan.steps.map(step => [step.id, step.dependsOn]));
+  // Runtime recovery prerequisites are outside the original task graph.
+  if (blocked.has("nodal-dependencies")) {
+    for (const id of ["project-baseline", "project-tests"]) {
+      if (pending.some(run => run.stepId === id)) blocked.add(id);
+    }
+  }
+  if (blocked.has("project-baseline")) return true;
+  if (blocked.has("nodal-replan")) {
+    for (const run of pending) if (isPipelineImplementation(run)) blocked.add(run.stepId);
+  }
   for (let size = 0; size !== blocked.size;) {
     size = blocked.size;
     for (const { stepId } of pending) {
@@ -138,7 +152,7 @@ export function orderedPipelineRuns(
   const dependencies = new Map(plan.map(step => [step.id, step.dependsOn]));
   const started = runs.filter(run => run.startedAtMs != null)
     .sort((a, b) => a.startedAtMs! - b.startedAtMs!);
-  const order = new Set(["project-baseline", ...plan.map(step => step.id), ...started.map(run => run.stepId),
+  const order = new Set(["nodal-dependencies", "project-baseline", "nodal-replan", ...plan.map(step => step.id), ...started.map(run => run.stepId),
     ...evidence.map(step => step.stepId), ...pending.keys()]);
   return orderByDependencies(pending, dependencies, order);
 }

@@ -52,66 +52,121 @@ fn parse(text: &str, code: Option<i32>, root: &str) -> Option<Report> {
             }
         }
     } else {
-        let mut failed = BTreeSet::new();
-        let mut count = None;
-        let mut pending = None;
-        let mut trace = String::new();
-        for line in body.lines() {
-            if let Some((id, status)) = line.split_once(" ... ") {
-                if !id.ends_with(')') || !id.contains(" (") || !report.cases.insert(digest(id)) {
-                    return None;
-                }
-                match status {
-                    "ok" => {}
-                    "FAIL" => {
-                        failed.insert(digest(id));
-                    }
-                    _ => return None,
-                }
-            } else if let Some(id) = line.strip_prefix("FAIL: ") {
-                if pending.is_some() || !failed.contains(&digest(id)) {
-                    return None;
-                }
-                pending = Some(digest(id));
-                trace.clear();
-            } else if pending.is_some() && line.trim().starts_with("File ") {
-                trace.push_str(&line.replace(root, "."));
-            } else if pending.is_some() && line.starts_with("AssertionError: ") {
-                if trace.is_empty() {
-                    return None;
-                }
-                trace.push_str(line);
-                if report
-                    .failures
-                    .insert(pending.take()?, digest(&trace))
-                    .is_some()
-                {
-                    return None;
-                }
-            } else if let Some(n) = line.strip_prefix("Ran ") {
-                if count.is_some() || !(n.contains(" tests in ") || n.contains(" test in ")) {
-                    return None;
-                }
-                count = Some(n.split_whitespace().next()?.parse::<usize>().ok()?);
-            }
-        }
-        let summary = if failed.is_empty() {
-            "OK".to_owned()
-        } else {
-            format!("FAILED (failures={})", failed.len())
-        };
-        if pending.is_some()
-            || report.failures.len() != failed.len()
-            || count != Some(report.cases.len())
-            || body.lines().last() != Some(&summary)
-        {
-            return None;
-        }
+        report = parse_unittest(body, root)?;
     }
     if report.cases.is_empty() || code != Some(i32::from(!report.failures.is_empty())) {
         return None;
     }
     Some(report)
+}
+
+fn parse_unittest(body: &str, root: &str) -> Option<Report> {
+    let mut report = Report::default();
+    let mut expected = BTreeMap::new();
+    let (mut failures, mut errors) = (0, 0);
+    let mut count = None;
+    let mut pending = None;
+    let mut trace = String::new();
+    let environment_issue = environment_error(body);
+    for line in body.lines() {
+        if let Some((id, status)) = line.split_once(" ... ") {
+            if !id.ends_with(')') || !id.contains(" (") || !report.cases.insert(digest(id)) {
+                return None;
+            }
+            match status {
+                "ok" => continue,
+                "FAIL" => failures += 1,
+                "ERROR" if !environment_issue && !id.contains("unittest.loader._FailedTest") => {
+                    errors += 1;
+                }
+                _ => return None,
+            }
+            expected.insert(id, status);
+        } else if line.starts_with("FAIL: ") || line.starts_with("ERROR: ") {
+            let (kind, id) = line.split_once(": ")?;
+            if pending.is_some() || expected.remove(id)? != kind {
+                return None;
+            }
+            pending = Some((id, kind));
+            trace.clear();
+        } else if let Some(n) = line.strip_prefix("Ran ") {
+            if count.is_some()
+                || pending.is_some()
+                || !(n.contains(" tests in ") || n.contains(" test in "))
+            {
+                return None;
+            }
+            count = Some(n.split_whitespace().next()?.parse::<usize>().ok()?);
+        } else if let Some((id, kind)) = pending {
+            if line.trim_start().starts_with("File ") {
+                trace.push_str(&line.replace(root, "."));
+            } else if !trace.is_empty()
+                && !line.is_empty()
+                && !line.starts_with(char::is_whitespace)
+            {
+                // A bare exception (e.g. NotImplementedError) has no colon or message.
+                let exception = line.split(':').next()?;
+                if kind == "ERROR" {
+                    if !exception.ends_with("Error")
+                        || !exception
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                    {
+                        return None;
+                    }
+                    trace.push_str("ERROR:");
+                } else if exception != "AssertionError" {
+                    return None;
+                }
+                trace.push_str(line);
+                report.failures.insert(digest(id), digest(&trace));
+                pending = None;
+            }
+        }
+    }
+    let summary = match (failures, errors) {
+        (0, 0) => "OK".to_owned(),
+        (n, 0) => format!("FAILED (failures={n})"),
+        (0, n) => format!("FAILED (errors={n})"),
+        (f, e) => format!("FAILED (failures={f}, errors={e})"),
+    };
+    if pending.is_some()
+        || !expected.is_empty()
+        || count != Some(report.cases.len())
+        || body.lines().last() != Some(&summary)
+    {
+        return None;
+    }
+    Some(report)
+}
+
+fn missing_dependency(text: &str) -> Option<String> {
+    let line = text.lines().find(|line| {
+        [
+            "ModuleNotFoundError: No module named",
+            "Cannot find module",
+            "Cannot find package",
+            "ERR_MODULE_NOT_FOUND",
+            "command not found",
+        ]
+        .iter()
+        .any(|s| line.contains(s))
+    })?;
+    Some(super::delivery::tail(line).chars().take(240).collect())
+}
+
+fn environment_error(text: &str) -> bool {
+    missing_dependency(text).is_some()
+        || [
+            "ModuleNotFoundError",
+            "command not found",
+            "No such file or directory",
+            "ImportError",
+            "FileNotFoundError",
+            "PermissionError",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 fn environment(root: &Path, command: &PipelineTestCommand) -> Option<String> {
@@ -231,16 +286,15 @@ impl Execution {
             "identity":digest(&self.submission.worktree_identity),"head":fp.head_commit,"runId":self.run_id,
             "phase":if baseline {"baseline"}else{"project"},"fingerprint":fp.fingerprint,"exitCode":code});
         let Some(report) = parse(text, code, &root) else {
-            if [
-                "ModuleNotFoundError",
-                "command not found",
-                "No such file or directory",
-                "ImportError:",
-            ]
-            .iter()
-            .any(|marker| text.contains(marker))
-            {
+            if environment_error(text) {
                 evidence["classification"] = json!("environment");
+                if code.is_some_and(|code| code != 0)
+                    && !text.contains("[Earlier output truncated]")
+                    && let Some(diagnostic) = missing_dependency(text)
+                {
+                    evidence["missingDependency"] = json!(true);
+                    evidence["diagnostic"] = json!(diagnostic);
+                }
             }
             return evidence;
         };
@@ -506,6 +560,26 @@ mod tests {
         };
         let base = run();
         assert_eq!(base.failures.len(), 1);
+        fs::write(
+            root.join("cart.py"),
+            "def total(prices): raise NotImplementedError\n",
+        )
+        .unwrap();
+        let stub = run();
+        assert_eq!(stub.failures.len(), 2);
+        fs::write(
+            root.join("cart.py"),
+            "def total(prices):\n if not prices: raise ValueError('empty')\n return len(prices)\n",
+        )
+        .unwrap();
+        let mixed = run();
+        assert_eq!(mixed.failures.len(), 2);
+        assert_eq!(classify(&base, &mixed, true), "mixed");
+        fs::write(
+            root.join("cart.py"),
+            "def total(prices): return len(prices)\n",
+        )
+        .unwrap();
         fs::create_dir(root.join("game")).unwrap();
         fs::write(root.join("game/index.html"), "demo").unwrap();
         assert_eq!(classify(&base, &run(), true), "existing");
@@ -515,6 +589,8 @@ mod tests {
         )
         .unwrap();
         let fixed = run();
+        assert_eq!(classify(&stub, &fixed, false), "passed");
+        assert_eq!(classify(&fixed, &stub, false), "regression");
         assert_eq!(classify(&base, &fixed, false), "passed");
         assert_eq!(classify(&fixed, &base, false), "regression");
         let cmd = PipelineTestCommand {
@@ -524,6 +600,27 @@ mod tests {
         let env = environment(root, &cmd).unwrap();
         fs::write(root.join("requirements.txt"), "library==2").unwrap();
         assert_ne!(env, environment(root, &cmd).unwrap());
+    }
+
+    #[test]
+    fn unittest_error_requires_matching_case_trace_summary_and_exit_code() {
+        let raw = "test_a (test_app.Tests) ... ERROR\nERROR: test_a (test_app.Tests)\nTraceback (most recent call last):\n  File \"test_app.py\", line 3\nNotImplementedError\nRan 1 test in 0.01s\nFAILED (errors=1)";
+        let base = parse(raw, Some(1), "/repo").unwrap();
+        assert_eq!(base.failures.len(), 1);
+        assert!(parse(raw, Some(0), "/repo").is_none());
+        for broken in [
+            raw.replace("ERROR: test_a", "FAIL: test_a"),
+            raw.replace("ERROR: test_a", "ERROR: test_b"),
+            raw.replace("File ", "Missing "),
+            raw.replace("NotImplementedError", ""),
+            raw.replace("errors=1", "failures=1"),
+            raw.replace("Ran 1 test", "Ran 2 tests"),
+            raw.replace("NotImplementedError", "ModuleNotFoundError: missing"),
+            raw.replace("NotImplementedError", "ImportError: cannot import name"),
+            raw.replace("test_app.Tests", "unittest.loader._FailedTest"),
+        ] {
+            assert!(parse(&broken, Some(1), "/repo").is_none(), "{broken}");
+        }
     }
     #[cfg(unix)]
     async fn queued_baseline(path: &str) -> Execution {
@@ -588,15 +685,49 @@ mod tests {
             .await
             .unwrap();
         Execution {
+            fallback: None,
+            recovery_revision: None,
             store,
             submission: plan,
             project_path: path.into(),
             task_revision: 1,
             collaboration: None,
             run_id: run.id,
+            plan_step: None,
             lease,
             cancel: tokio_util::sync::CancellationToken::new(),
             test_command: Some(command),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_complete_dependency_diagnostics_can_trigger_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let execution = queued_baseline(path.to_str().unwrap()).await;
+        let fp = WorkspaceFingerprint {
+            head_commit: Some("abc".into()),
+            fingerprint: "before".into(),
+            dirty_files: vec![],
+            issue: None,
+        };
+        let missing = "ModuleNotFoundError: No module named 'requests'";
+        let sample = execution.sample(missing, Some(1), &fp, true).await;
+        assert_eq!(sample["classification"], "environment");
+        assert_eq!(sample["missingDependency"], true);
+        assert_eq!(sample["diagnostic"], missing);
+        for (text, code) in [
+            ("PermissionError: denied", Some(1)),
+            (
+                "[Earlier output truncated]\nModuleNotFoundError: No module named 'a'",
+                Some(1),
+            ),
+            (missing, None),
+            (missing, Some(0)),
+        ] {
+            let sample = execution.sample(text, code, &fp, false).await;
+            assert!(sample["missingDependency"].is_null());
         }
     }
 

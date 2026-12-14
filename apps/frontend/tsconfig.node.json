@@ -14,6 +14,7 @@
   "include": [
     "vite.config.ts",
     "benchmark.vite.config.ts",
+    "lead-stress.vite.config.ts",
     "eslint.config.js",
     "benchmark-react-flow-timing.ts"
   ]

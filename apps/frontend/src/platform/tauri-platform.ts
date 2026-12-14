@@ -83,6 +83,8 @@ import type {
   SyncProjectInput,
   SyncProjectResult,
   NodalStudioPlatform,
+  CodeViewAction,
+  CodeViewMenuState,
 } from "./types";
 import type {
   AppSettings,
@@ -103,6 +105,12 @@ import type {
 export class TauriPlatform implements NodalStudioPlatform {
   onWriteAuditFailure(callback: (id: string) => void): Promise<() => void> {
     return listen<string>("nodalstudio-audit-failed", (event) => callback(event.payload));
+  }
+  onNativeCodeView(callback: (action: CodeViewAction) => void): Promise<() => void> {
+    return listen<CodeViewAction>("nodalstudio-native-code-view", ({ payload }) => callback(payload));
+  }
+  async syncCodeViewMenu(state: CodeViewMenuState | null): Promise<void> {
+    if (/Mac/i.test(navigator.platform)) await invoke("sync_code_view_menu", { state });
   }
   onNativeNewTabShortcut(callback: () => void): Promise<() => void> {
     return listen("nodalstudio-native-new-tab", callback);
@@ -190,6 +198,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     },
     resolveFilePath: (projectId, path, cwd) => invoke("resolve_code_review_file_path", { projectId, path, cwd }),
     file: (projectId, path, compareFile, comparison, previous) => invoke("read_code_review_file", { projectId, path, compareFile, comparison, previous }),
+    saveEdit: (projectId, path, text, version) => invoke("save_code_edit", { projectId, path, text, version }),
     extensions: {
       list: (projectId) => invoke("list_code_extensions", { projectId }),
       install: (projectId) => invoke("install_code_extension", { projectId }),

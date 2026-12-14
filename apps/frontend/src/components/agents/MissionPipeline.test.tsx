@@ -14,6 +14,7 @@ import { PipelineTokenUsage } from "./PipelineTokenUsage";
 import { canEditPipelineRevision, matchesPipelineSubmission, orderedPipelineRuns } from "./pipeline-progress";
 import { useProjectPipeline } from "./use-project-pipeline";
 import { MissionPipeline as MissionPipelineView } from "./MissionPipeline";
+import { ProjectPipelineActivity } from "./PipelineActivity";
 import { ProjectPipelineBoard } from "./ProjectPipelineBoard";
 
 
@@ -63,7 +64,10 @@ function MissionPipeline(props: Omit<ComponentProps<typeof MissionPipelineView>,
 function TestBoard(props: Omit<ComponentProps<typeof ProjectPipelineBoard>, "view" | "onViewChange" | "pipeline">) {
   const pipeline = useProjectPipeline(props.projectPath, props.repoKey);
   const [view, setView] = useState({ workers: false, engine: "", status: "" });
-  return <ProjectPipelineBoard pipeline={pipeline} {...props} view={view} onViewChange={setView} />;
+  return <>
+    <ProjectPipelineBoard pipeline={pipeline} {...props} view={view} onViewChange={setView} />
+    <aside><ProjectPipelineActivity pipeline={pipeline} tasks={props.tasks} onOpenTask={props.onOpenTask} /></aside>
+  </>;
 }
 
 function renderPipeline(onStart?: () => Promise<void>) {
@@ -817,7 +821,7 @@ it("filters project workers without changing the live project counts", async () 
   render(<QueryClientProvider client={new QueryClient()}>
     <TestBoard onOpenTask={vi.fn()} projectPath="/workspace" repoKey="repo" tasks={[]} />
   </QueryClientProvider>);
-  fireEvent.click(await screen.findByRole("radio", { name: "Workers and activity" }));
+  fireEvent.click(await screen.findByRole("radio", { name: "Workers and usage" }));
   const workers = within(await screen.findByRole("region", { name: "Workers" }));
   expect(workers.getByText("2")).toBeVisible();
   expect(workers.getByText("1")).toBeVisible();
@@ -830,7 +834,7 @@ it("filters project workers without changing the live project counts", async () 
   expect(workers.queryByText("review")).not.toBeInTheDocument();
   expect(workers.getByText("2")).toBeVisible();
   fireEvent.click(screen.getByRole("radio", { name: "Task board" }));
-  fireEvent.click(screen.getByRole("radio", { name: "Workers and activity" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Workers and usage" }));
   expect(screen.getByLabelText("Engine")).toHaveValue("claude_code");
   fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
   expect(screen.getByText("review")).toBeVisible();
@@ -850,7 +854,7 @@ it("counts native usage once per run across attempts and leaves missing reports 
   render(<QueryClientProvider client={new QueryClient()}>
     <TestBoard onOpenTask={vi.fn()} projectPath="/workspace" repoKey="repo" tasks={[]} />
   </QueryClientProvider>);
-  fireEvent.click(await screen.findByRole("radio", { name: "Workers and activity" }));
+  fireEvent.click(await screen.findByRole("radio", { name: "Workers and usage" }));
   const usage = within(await screen.findByRole("region", { name: "Reported token usage" }));
   expect(usage.getByText("1 of 3 runs reported")).toBeVisible();
   expect(usage.getByText("Claude Code").closest("li")).toHaveTextContent(/107.*100%.*Unreported runs 1/);
@@ -893,8 +897,9 @@ it("shows the latest project events first and expands earlier history without ch
   render(<QueryClientProvider client={new QueryClient()}>
     <TestBoard projectPath="/workspace" repoKey="repo" tasks={[]} onOpenTask={vi.fn()} />
   </QueryClientProvider>);
-  fireEvent.click(screen.getByRole("radio", { name: "Workers and activity" }));
-  const log = await screen.findByRole("log");
+  fireEvent.click(screen.getByRole("radio", { name: "Workers and usage" }));
+  const log = await within(screen.getByRole("complementary")).findByRole("log");
+  expect(screen.getAllByRole("log")).toHaveLength(1);
   expect(within(log).getAllByRole("listitem")).toHaveLength(4);
   expect(log.querySelector("time")).toHaveAttribute("datetime", new Date(5000).toISOString());
   const toggle = screen.getByRole("button", { name: "Show 2 more" });
@@ -920,7 +925,7 @@ it("routes worker and activity actions to the selected task and checkout", async
   render(<QueryClientProvider client={new QueryClient()}>
     <TestBoard projectPath="/workspace" repoKey="repo" tasks={[task]} onOpenTask={open} onOpenChanges={changes} />
   </QueryClientProvider>);
-  fireEvent.click(screen.getByRole("radio", { name: "Workers and activity" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Workers and usage" }));
   const workers = within(await screen.findByRole("region", { name: "Workers" }));
   expect(workers.getByText("Implement task", { selector: "strong" })).toBeVisible();
   fireEvent.click(workers.getByRole("button", { name: /Export/ }));
@@ -1228,4 +1233,30 @@ it("keeps changed requirements local until the user confirms a new revision", as
   await waitFor(() => expect(start).toHaveBeenCalledWith("plan", handoff, undefined, undefined,
     { goal: task.goal, acceptanceCriteria: "UTF-8 headers" }));
   expect(task.acceptanceCriteria).toBe("Headers");
+});
+
+it("accepts just a goal at L4 and records recovery consent only when auto is enabled", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue({ plans: [], runs: [], events: [], limits,
+    policy: { revision: 2, autonomy: "L4", rollout: "auto" } });
+  const start = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}>
+    <TestBoard projectPath="/workspace" repoKey="goal-only" tasks={[]} onOpenTask={vi.fn()} onStartTask={start} />
+  </QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "New Task" }));
+  const sheet = within(screen.getByRole("dialog"));
+  expect(sheet.queryByRole("checkbox", { name: /cached dependencies/ })).toBeNull();
+  fireEvent.click(sheet.getByRole("radio", { name: /L4/ }));
+  expect(await sheet.findByRole("checkbox", { name: /cached dependencies/ })).toBeChecked();
+  const cross = sheet.getByRole("checkbox", { name: /Allow task context/ });
+  const online = sheet.getByRole("checkbox", { name: /Allow downloads/ });
+  expect(cross).not.toBeChecked();
+  expect(online).not.toBeChecked();
+  fireEvent.click(cross);
+  fireEvent.click(online);
+  fireEvent.change(sheet.getByLabelText("Goal"), { target: { value: "Export CSV" } });
+  fireEvent.click(sheet.getByRole("button", { name: "Create and Plan" }));
+  await waitFor(() => expect(start).toHaveBeenCalledWith(expect.objectContaining({
+    title: "Export CSV", goal: "Export CSV", acceptanceCriteria: "",
+    options: { autonomy: "L4", autonomousRecovery: true, crossEngineRecovery: true, onlineDependencies: true, priority: 0, confirmEach: false },
+  })));
 });

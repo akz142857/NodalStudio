@@ -64,15 +64,25 @@ export function navigateFiles(event: KeyboardEvent<HTMLDivElement>) {
   const expanded = current.getAttribute("aria-expanded");
   const action = treeNavigation(event.key, expanded === null ? undefined : expanded === "true");
   if (!action) return;
-  const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button[data-code-row]")]
-    .filter((row) => !row.closest("details:not([open])"));
-  const index = rows.indexOf(current);
   let target: HTMLButtonElement | undefined | null;
   switch (action) {
-    case "next": target = rows[index + 1]; break;
-    case "previous": target = rows[index - 1]; break;
-    case "first": target = rows[0]; break;
-    case "last": target = rows.at(-1); break;
+    case "next":
+    case "previous":
+    case "first":
+    case "last": {
+      // Start at the current button instead of scanning an entire project on
+      // every arrow key. Closed details and button contents are not rows.
+      const walker = document.createTreeWalker(event.currentTarget, NodeFilter.SHOW_ELEMENT, {
+        acceptNode(node) {
+          if (node instanceof HTMLButtonElement) return node.hasAttribute("data-code-row") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+          return node instanceof HTMLDetailsElement && !node.open ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        },
+      });
+      if (action === "next" || action === "previous") walker.currentNode = current;
+      const row = action === "last" ? walker.lastChild() : action === "previous" ? walker.previousNode() : walker.nextNode();
+      if (row instanceof HTMLButtonElement) target = row;
+      break;
+    }
     case "toggle": current.click(); break;
     case "child": target = current.parentElement?.querySelector(":scope > ul > li > button[data-code-row]"); break;
     case "parent": target = current.parentElement?.parentElement?.closest("li")?.querySelector(":scope > button[data-code-row]"); break;

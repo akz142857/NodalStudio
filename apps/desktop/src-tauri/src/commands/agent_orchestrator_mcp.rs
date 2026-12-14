@@ -34,10 +34,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 mod fingerprint;
-#[cfg(any(test, not(feature = "mac-app-store")))]
-pub(crate) use fingerprint::compute_workspace_fingerprint;
 #[cfg(test)]
 use fingerprint::{MAX_UNTRACKED_BYTES, compute_workspace_fingerprint_sync};
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) use fingerprint::{compute_workspace_fingerprint, proposal_baseline};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -134,6 +134,20 @@ pub(crate) enum StepExecutionMode {
     ReadOnly,
     Write,
     Verify,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn specialist_timeout_secs(
+    background: bool,
+    autonomy: AutonomyLevel,
+    mode: StepExecutionMode,
+) -> u64 {
+    // An autonomous writer also needs time to check and report its changes.
+    if background && autonomy == AutonomyLevel::L4 && mode == StepExecutionMode::Write {
+        20 * 60
+    } else {
+        DEFAULT_STEP_EXECUTION_TIMEOUT_SECS
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2982,6 +2996,14 @@ async fn handle_tool_plan_upsert(
         })
         .unwrap_or_default();
 
+    #[cfg(not(feature = "mac-app-store"))]
+    let acceptance_criteria =
+        pipeline::lead::planning_checks(state, ctx, acceptance_criteria).await?;
+    if ctx.config.background_project_path.is_some() && acceptance_criteria.is_empty() {
+        return Err(
+            "Derive measurable acceptance criteria from the goal before queueing the plan.".into(),
+        );
+    }
     let raw_steps = args
         .get("steps")
         .and_then(Value::as_array)
@@ -3034,7 +3056,10 @@ async fn handle_tool_plan_upsert(
         if ctx.config.background_project_path.is_some()
             && matches!(
                 step_id.as_str(),
-                pipeline::TEST_STEP_ID | pipeline::BASELINE_ID
+                pipeline::TEST_STEP_ID
+                    | pipeline::BASELINE_ID
+                    | snapshot_store::pipeline_store::DEPENDENCY_STEP
+                    | snapshot_store::pipeline_store::REPLAN_STEP
             )
         {
             continue;
@@ -3593,7 +3618,7 @@ fn build_specialist_prompt(
     focus_paths: &[String],
     fp: &WorkspaceFingerprint,
 ) -> String {
-    let mut sections: Vec<String> = Vec::new();
+    let mut sections = vec![super::agent_cli_driver::OWNERSHIP.to_owned()];
     sections.push(format!(
         "## Delegated Task from {lead_label}\n- Specialist Role: {} ({})\n- Execution Mode: {}\n- Task Title: {title}\n- Workspace Baseline: HEAD={} | diffFingerprint={}",
         member.label,
@@ -3619,7 +3644,7 @@ fn build_specialist_prompt(
                 "### HARD CONTRACT: STRICTLY READ-ONLY\n\
                  1. DO NOT create, edit, format, rename, or delete ANY file in the workspace.\n\
                  2. DO NOT run git commit, git checkout, git reset, or any command that mutates tracked/untracked files.\n\
-                 3. Inspect the actual files/diff directly and report concrete, grounded findings grouped by severity (`P0` blocker, `P1` major, `P2` minor/suggestion) with exact file paths and line numbers.\n\
+                 3. Stay within this task checkout and the supplied handoff. Never inspect other sessions, transcripts, app storage or unrelated paths. Use local checks and the supplied records for history. Report any evidence gap. Inspect the actual files/diff directly and report concrete, grounded findings grouped by severity (`P0` blocker, `P1` major, `P2` minor/suggestion) with exact file paths and line numbers.\n\
                  4. If a fix is needed, include one concise REWORK: line describing the observed defect for the implementation agent, without secrets or commands. End with an explicit verdict line: `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`."
                     .to_string(),
             );
@@ -4153,6 +4178,29 @@ async fn handle_tool_step_dispatch(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn mark_dispatch_started(
+    plan: &mut OrchestratorPlan,
+    step_id: Option<&str>,
+    context_id: Option<String>,
+) {
+    if let Some(sid) = step_id
+        && let Some(step) = plan.steps.iter_mut().find(|s| s.id == sid)
+    {
+        step.state = "running".to_string();
+        step.attempt = step.attempt.saturating_add(1);
+        step.stale = false;
+        step.contract_violation = false;
+        step.specialist_verdict = None;
+    }
+    plan.total_dispatches = plan.total_dispatches.saturating_add(1);
+    if plan.status == "interrupted" {
+        plan.status = "in_progress".to_string();
+    }
+    plan.active_context_id = context_id;
+    plan.updated_at = Utc::now().to_rfc3339();
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 #[allow(clippy::too_many_lines)]
 async fn execute_prepared_step(
     state: &McpInner,
@@ -4283,22 +4331,14 @@ async fn execute_prepared_step(
                 return Err("Workspace changed since plan approval. Refresh the plan and obtain approval before dispatching writes.".into());
             }
 
-            if let Some(ref sid) = step_id
-                && let Some(step) = plan.steps.iter_mut().find(|s| &s.id == sid)
-            {
-                step.state = "running".to_string();
-                step.attempt = step.attempt.saturating_add(1);
-                step.stale = false;
-                step.contract_violation = false;
-                step.specialist_verdict = None;
+            // A pipeline claim is still revocable. Only the native launch gate
+            // can consume its attempt and mark the plan running.
+            if from_pipeline {
+                None
+            } else {
+                mark_dispatch_started(plan, step_id.as_deref(), Some(ctx.context_id.clone()));
+                Some(plan.clone())
             }
-            plan.total_dispatches = plan.total_dispatches.saturating_add(1);
-            if plan.status == "interrupted" {
-                plan.status = "in_progress".to_string();
-            }
-            plan.active_context_id = (!from_pipeline).then(|| ctx.context_id.clone());
-            plan.updated_at = Utc::now().to_rfc3339();
-            Some(plan.clone())
         } else {
             None
         };
@@ -4309,6 +4349,12 @@ async fn execute_prepared_step(
     if let Some(ref plan) = running_plan_to_persist {
         persist_plan(state, plan).await;
     }
+    // Validate the immutable plan against the original assignee above. The
+    // queue authorizes the actual engine independently for this exact run.
+    #[cfg(not(feature = "mac-app-store"))]
+    let target_tool = pipeline
+        .and_then(|p| p.fallback.as_ref()?.engine)
+        .unwrap_or(target_tool);
     let cross_engine = target_tool != compare_engine;
 
     let delegation_id = format!("dlg_{}", Uuid::new_v4().simple());
@@ -4410,6 +4456,11 @@ async fn execute_prepared_step(
             before_fingerprint: before_fp.fingerprint.clone(),
             armed: true,
         };
+        // The normal approved role/model was checked above. Only a journaled, task-authorized
+        // fallback gets a fresh session with the authorized runtime.
+        let fallback = pipeline.and_then(|execution| execution.fallback.as_ref());
+        let launch_model =
+            fallback.map_or_else(|| member.model.clone(), |target| target.model.clone());
         let res = Box::pin(execute_cli_turn_internal(
             app,
             request_id.clone(),
@@ -4420,22 +4471,31 @@ async fn execute_prepared_step(
             None,
             sandbox_mode,
             CliRuntimeLaunchOptions {
-                model: member.model.clone(),
-                reasoning_effort: member.reasoning_effort.clone(),
-                fast_mode: member.fast_mode,
+                model: launch_model.clone(),
+                reasoning_effort: if fallback.is_some() {
+                    None
+                } else {
+                    member.reasoning_effort.clone()
+                },
+                fast_mode: fallback.is_none() && member.fast_mode,
                 cli_sandbox: member.cli_sandbox.clone(),
+                ..Default::default()
             },
             specialist_mcp_endpoints,
             ctx.attached_database_source_id,
             false,
             specialist_using_db_mcp,
             true,
-            Some(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
+            Some(specialist_timeout_secs(
+                from_pipeline,
+                ctx.config.autonomy_level,
+                mode,
+            )),
             None,
             pipeline.map(|execution| pipeline::ProcessLaunch {
                 execution,
                 before: &before_fp,
-                model: member.model.as_deref(),
+                model: launch_model.as_deref(),
                 evidence: Some(&mut native_evidence),
             }),
             super::agent_cli_driver::AgentHandoffLaunch::default(),
@@ -4450,8 +4510,9 @@ async fn execute_prepared_step(
         Err("sandbox_restricted::CLI delegation unavailable in Mac App Store build.".to_string());
 
     #[cfg(not(feature = "mac-app-store"))]
-    let capture_files =
-        from_pipeline && mode == StepExecutionMode::Write && ctx.config.collaboration.is_some();
+    let capture_files = from_pipeline
+        && mode == StepExecutionMode::Write
+        && (ctx.config.collaboration.is_some() || ctx.config.autonomy_level == AutonomyLevel::L4);
     #[cfg(feature = "mac-app-store")]
     let capture_files = false;
     let (after_fp, file_hashes) = if capture_files {
@@ -5635,6 +5696,28 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn only_background_l4_writes_use_the_longer_deadline() {
+        use StepExecutionMode::{ReadOnly, Verify, Write};
+        for level in [
+            AutonomyLevel::L1,
+            AutonomyLevel::L2,
+            AutonomyLevel::L3,
+            AutonomyLevel::L4,
+        ] {
+            for background in [false, true] {
+                for mode in [ReadOnly, Verify, Write] {
+                    let expected = match (level, background, mode) {
+                        (AutonomyLevel::L4, true, Write) => 1200,
+                        _ => 600,
+                    };
+                    assert_eq!(specialist_timeout_secs(background, level, mode), expected);
+                }
+            }
+        }
+    }
 
     fn sample_roster() -> Vec<OrchestratorRosterMember> {
         vec![

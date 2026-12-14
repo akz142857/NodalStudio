@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
@@ -7,6 +7,7 @@ import type {
   CodeChangeComparison, CodeDefinitionPosition, CodeDefinitionTarget, CodeExtension, CodeExtensionPlatform,
   CodeReviewChange, CodeReviewDocument, CodeReviewPlatform, CodeReviewProject, CodeReviewVersion,
 } from "../../platform/code-review";
+import type { CodeEditStore } from "./code-edit-store";
 import { ActionIcon } from "../ActionIcon";
 import { CodeFileContent, CodeFileViewSwitcher, type CodeFileView } from "./CodeFileContent";
 import { CodeMediaPreview } from "./CodeMediaPreview";
@@ -47,7 +48,7 @@ export type NoteStatus = ReviewNote["status"] | "recheck" | "pending";
 export type RenderDock = (current?: DisplayedCheckTarget, note?: { path: string; status: NoteStatus; body: ReactNode }) => ReactNode;
 export type RenderStatus = (status?: NoteStatus) => ReactNode;
 
-export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, onRevealInFinder, onRevealFolderInFinder, onRevealFolderInTree, onRevealFileInTree, gitControls,
+export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, editStore, onFirstEdit, onRevert, onRevealInFinder, onRevealFolderInFinder, onRevealFolderInTree, onRevealFileInTree, gitControls,
   onDefinition, allowLanguageTools, eslintAvailability, onBack, arrival, onArrival, showOutline, locateOutline, renderOutline, renderDock, renderStatus,
   checkFiles, extensionsApi, extensions, onSyntaxActivity, readerRef, debugSource, wrap, branchReviewKey, previousReview, markdownPreviewEnabled = true, yamlPreviewEnabled = true, markdownView: controlledMarkdownView, onMarkdownViewChange }: {
   api: CodeReviewPlatform;
@@ -71,6 +72,9 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   onSaved: () => void;
   onRefresh: () => void;
   onCopy: (text: string) => void;
+  editStore?: CodeEditStore;
+  onFirstEdit?: () => void;
+  onRevert?: () => void;
   onRevealInFinder?: () => void;
   onRevealFolderInFinder?: (path: string) => void;
   onRevealFolderInTree?: (folderPath: string) => void;
@@ -130,6 +134,17 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
     retry: false,
     gcTime: 30_000,
   });
+  const localSource = mode === "source" && !dependency && !branchReviewKey && !previousReview;
+  const buffer = localSource ? editStore?.snapshot().get(path) : undefined;
+  const raw = readWorkingTree ? workingTree.data : file.isPlaceholderData ? undefined : file.data;
+  // Reuse the loaded text on first edit. Only flatten the retained base
+  // when the cached disk document is missing or has a different version.
+  const retainedBase = buffer && raw?.editVersion !== buffer.version ? buffer.base : undefined;
+  const fallback = useMemo<CodeReviewDocument | undefined>(() => retainedBase ? {
+    before: null, after: { state: "text", text: retainedBase.toString() }, evidence: null, indexOnly: false,
+  } : undefined, [retainedBase]);
+  const retained = buffer ? fallback ?? raw : undefined;
+  const version = buffer?.version ?? raw?.editVersion;
   const diskVersion = !dependency && !branchReviewKey && !previousReview
     ? readWorkingTree ? workingTree.data?.after
       : scope !== "staged" && !file.data?.indexOnly ? file.data?.after : undefined
@@ -137,13 +152,13 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const diskBaseline = useRecentDiskBaseline(
     JSON.stringify([project.id, path, mode, scope]), textFor(diskVersion),
   );
-  if (file.isPending || (readWorkingTree && workingTree.isPending)) return <><div className="code-review-reader-body">
+  if (!retained && (file.isPending || (readWorkingTree && workingTree.isPending))) return <><div className="code-review-reader-body">
     <EmptyState className="code-review-placeholder" title={<span role="status">{t("navigation.loadingWorkspace")}</span>} />
     {renderOutline()}
   </div>{renderDock()}<div className="code-review-reading-status">{renderStatus()}</div></>;
-  const document = file.data ?? (readWorkingTree ? workingTree.data : undefined);
+  const document = file.data ?? raw ?? retained;
   const stale = (file.error instanceof Error ? file.error.message : String(file.error)) === "codeReviewStale";
-  if (!document || (readWorkingTree && !workingTree.data)) return <><div className="code-review-reader-body">
+  if (!document || (!retained && readWorkingTree && !workingTree.data)) return <><div className="code-review-reader-body">
     <div className="code-review-status code-review-placeholder" role="alert">
       <p>{t(dependency ? "codeReview.definitionSourceUnavailable" : stale ? "codeReview.stale" : "codeReview.fileFailed")}</p>
       <Button size="small" onClick={onRefresh}>{t("codeReview.refresh")}</Button>
@@ -156,7 +171,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const revised = textFor(after);
   const diffAvailable = Boolean(before && (original !== undefined || before.state === "missing")
     && (revised !== undefined || after.state === "missing"));
-  const source = readWorkingTree && workingTree.data ? workingTree.data.after : after;
+  const source = retained?.after ?? raw?.after ?? after;
   const showingOriginal = source.state === "missing" && original !== undefined;
   const fullText = textFor(source) ?? (showingOriginal ? original : undefined);
   const diff = diffAvailable && mode === "diff";
@@ -232,6 +247,12 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const dock = renderDock(branchReviewKey || previousReview ? undefined : { target: checkTarget, text: readerText, problem: checkProblem }, note);
   const status = renderStatus(noteStatus);
   return <>
+    {buffer?.error && <div className="code-review-status" role="alert">
+      {t(buffer.error === "conflict" ? "codeReview.edit.conflict" : buffer.error === "large" ? "codeReview.edit.large"
+        : buffer.error === "displaced" ? "codeReview.edit.displaced" : "codeReview.edit.failed")}
+      <Button size="small" onClick={() => onCopy(buffer.state.doc.toString())}>{t("codeReview.edit.copy")}</Button>
+      <Button size="small" onClick={onRevert}>{t("codeReview.edit.discard")}</Button>
+    </div>}
     {change?.previousPath && <p className="code-review-status">{t("codeReview.renamedFrom", { path: change.previousPath })}</p>}
     {mode === "diff" && document.executableChangedTo !== undefined && <p className="code-review-status" role="status">
       {t(document.executableChangedTo ? "codeReview.gitReview.executable" : "codeReview.gitReview.nonExecutable")}
@@ -240,11 +261,13 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       heading={heading} outline={inspector} dock={dock} footer={status}
       comparison={comparison} onRefresh={onRefresh} onRevealInFinder={onRevealInFinder} />
       : diff || fullText !== undefined ? <CodeFileContent path={displayPath} original={diff ? (original ?? "") : undefined}
+      edit={localSource && editStore && version && source.state === "text" && !isTextEncodedPdf
+        ? { store: editStore, version, onFirstChange: onFirstEdit } : undefined}
       preview={preview} onSwitchToSource={() => changeView("source")} onRefresh={onRefresh}
       sourceBaseline={!diff && change && !showingOriginal ? original : undefined}
       diskBaseline={diskBaseline}
       sourceFileChange={!diff && change ? showingOriginal ? "deleted" : before?.state === "missing" ? "added" : undefined : undefined}
-      text={readerText} onCopy={onCopy} onRevealInFinder={onRevealInFinder} viewSwitcher={viewSwitcher} heading={heading}
+      text={preview && buffer ? buffer.state.doc.toString() : readerText} onCopy={onCopy} onRevealInFinder={onRevealInFinder} viewSwitcher={viewSwitcher} heading={heading}
       fallbackCopy={after.state === "missing" && diff ? original : undefined} footer={status} dock={dock} comparison={comparison}
       reviewKey={reviewKey}
       readPosition={() => readPosition(positionKey) ?? (lastPosition.current?.key === positionKey ? lastPosition.current.position : undefined)}
@@ -254,7 +277,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       }}
       onDefinition={onDefinition && liveSource ? (gesture) => onDefinition(gesture, diff ? "diff" : "source") : undefined}
       onReferences={allowLanguageTools && liveSource && api.documentHighlights ? (position, text) => api.documentHighlights?.(project.id, { origin, position, text }) ?? Promise.resolve([]) : undefined}
-      outline={inspector} checkResult={checkResult} readerRef={readerRef}
+      outline={inspector} checkResult={buffer?.dirty ? undefined : checkResult} readerRef={readerRef}
       debugSource={liveSource && !diff ? debugSource : undefined}
       wrap={wrap}
       extensionsApi={dependency ? undefined : extensionsApi} extensions={extensions} projectId={project.id} onSyntaxActivity={onSyntaxActivity}

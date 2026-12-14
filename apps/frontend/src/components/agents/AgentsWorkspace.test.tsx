@@ -544,7 +544,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
   });
 
-  it("keeps the empty workflow drawer separate from conversation tabs and preserves the chat draft", async () => {
+  it("keeps project activity separate from conversation tabs and preserves the chat draft", async () => {
     const query = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const project = { id: "draft-project", key: "draft-project", name: "Draft project", savedProjectId: "draft-project", baseline: null, git: "folder" } as const;
     const codeReview: CodeReviewPlatform = {
@@ -576,7 +576,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(composer).not.toBeVisible();
 
     view.rerender(workspace(true));
-    expect(screen.getByRole("complementary", { name: "Workflow Drawer" })).toBeEmptyDOMElement();
+    expect(screen.getByRole("complementary", { name: "Recent project activity" })).toHaveTextContent("No recent project activity.");
     expect(contextPanel).toBeVisible();
     view.rerender(workspace(false));
     expect(screen.queryByRole("complementary")).toBeNull();

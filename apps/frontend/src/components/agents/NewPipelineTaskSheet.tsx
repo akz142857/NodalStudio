@@ -49,6 +49,7 @@ export function NewPipelineTaskSheet({ teamChoices, repoKey, canPlan, ceiling, a
   const initial = documentSource && taskFields(documentSource);
   const live = useRef(true);
   useLayoutEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  const [recovery, setRecovery] = useState(true);
   const [collaboration, setCollaboration] = useState<PipelineCollaboration>();
   const invalidPair = !!collaboration && !validCollaboration(collaboration, teamChoices?.engines ?? []);
   const [selectedLevel, setSelectedLevel] = useState<AutonomyLevel>(() => limitAutonomy(DEFAULT_AUTONOMY, ceiling));
@@ -80,19 +81,25 @@ export function NewPipelineTaskSheet({ teamChoices, repoKey, canPlan, ceiling, a
   function submit(form: HTMLFormElement, start: boolean) {
     if ((invalidPair && !savedTask) || submitting.current || create.isPending || hasActiveKeyboardComposition(document.activeElement)) return;
     const data = new FormData(form);
-    const invalid = savedTask ? [] : fields.filter(field => !readTaskField(data, field.name)).map(field => field.name);
+    const invalid = savedTask ? [] : fields.filter(field => (level !== "L4" || field.name === "goal") && !readTaskField(data, field.name)).map(field => field.name);
     setMissing(invalid);
     if (invalid.length) {
       const first = form.elements.namedItem(invalid[0]);
       if (first instanceof HTMLElement) first.focus();
       return;
     }
+    const goal = readTaskField(data, "goal");
     const task = pipelineTaskDraft({
       repoKey,
-      title: readTaskField(data, "title"), goal: readTaskField(data, "goal"), acceptanceCriteria: readTaskField(data, "criteria"),
+      title: readTaskField(data, "title") || goal.split("\n")[0].slice(0, 120).trim(), goal, acceptanceCriteria: readTaskField(data, "criteria"),
       ...(related ? { relatedFailure: { taskId: related.taskId, runId: related.runId } } : {}),
       options: {
         ...(collaboration ? { collaboration } : {}),
+        ...(level === "L4" && autoRework && data.has("recovery") ? {
+          autonomousRecovery: true,
+          ...(!collaboration && data.has("crossEngine") ? { crossEngineRecovery: true } : {}),
+          ...(data.has("onlineDependencies") ? { onlineDependencies: true } : {}),
+        } : {}),
         priority: Number(data.get("priority")),
         autonomy: level, confirmEach: level === "L1",
       },
@@ -128,7 +135,7 @@ export function NewPipelineTaskSheet({ teamChoices, repoKey, canPlan, ceiling, a
           const props = {
             defaultValue: initial ? initial[field.name] : related ? t(`agentPipeline.l4.repair.${field.name}`, { title: related.title }) : undefined,
             id: fieldId, name: field.name, required: true,
-            placeholder: t(field.placeholder), "aria-invalid": invalid || undefined,
+            placeholder: level === "L4" && field.name !== "goal" ? t("agentPipeline.l4.infer") : t(field.placeholder), "aria-invalid": invalid || undefined,
             "aria-describedby": invalid ? `${fieldId}-error` : undefined,
           };
           return <div key={field.name} className="agents-task-field">
@@ -157,6 +164,17 @@ export function NewPipelineTaskSheet({ teamChoices, repoKey, canPlan, ceiling, a
               : t(`agentsWorkspace.orchestrator.autonomy${level}Desc`)}
             {autoRework && (level === "L2" || level === "L3") && <> · {t("agentPipeline.board.reworkOn")}</>}
           </p>
+          {level === "L4" && autoRework && <>
+            <label className="agents-task-meta">
+              <input type="checkbox" name="recovery" checked={recovery} onChange={event => setRecovery(event.target.checked)} /> {t("agentPipeline.l4.recover")}
+            </label>
+            {recovery && !collaboration && <label className="agents-task-meta">
+              <input type="checkbox" name="crossEngine" /> {t("agentPipeline.l4.crossEngine")}
+            </label>}
+            {recovery && <label className="agents-task-meta">
+              <input type="checkbox" name="onlineDependencies" /> {t("agentPipeline.l4.onlineDependencies")}
+            </label>}
+          </>}
         </div>
         <div className="pipeline-task-options">
           <div className="pipeline-task-setting">

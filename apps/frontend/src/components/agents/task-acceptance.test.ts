@@ -140,3 +140,22 @@ it("requires the same verified task, run, report and live checkout for document 
     vi.restoreAllMocks();
   }
 });
+
+it("uses Lead criteria only for the matching goal-only revision", () => {
+  const draft = { ...task, acceptanceCriteria: "", options: { autonomy: "L4" as const, priority: 0, confirmEach: false } };
+  expect(acceptanceRows(draft, handoff, [run]).map(row => row.state)).toEqual(["pass", "pass"]);
+  expect(acceptanceRows({ ...draft, revision: 4 }, handoff, [run])).toEqual([]);
+  expect(acceptanceRows({ ...draft, goal: "changed" }, handoff, [run])).toEqual([]);
+});
+
+it("matches native numbering for additional verification without duplicating projected criteria", () => {
+  const options = { autonomy: "L4" as const, priority: 0, confirmEach: false, verification: "Check mobile layout" };
+  const evidence = { ...handoff, criteria: ["Layout", options.verification] };
+  for (const acceptanceCriteria of ["Layout", ""]) {
+    const rows = acceptanceRows({ ...task, acceptanceCriteria, options }, evidence, [run]);
+    expect(rows.map(row => row.text)).toEqual(evidence.criteria);
+    expect(rows.map(row => row.state)).toEqual(["pass", "pass"]);
+  }
+  const changed = { ...task, acceptanceCriteria: "Layout", options: { ...options, verification: "New requirement" } };
+  expect(acceptanceRows(changed, evidence, [run]).map(row => row.state)).toEqual(["expired", "expired"]);
+});

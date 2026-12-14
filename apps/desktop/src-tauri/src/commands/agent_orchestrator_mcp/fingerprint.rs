@@ -6,8 +6,8 @@ use std::{collections::BTreeMap, path::Path};
 type FileHashes = BTreeMap<String, String>;
 pub(super) const MAX_REVIEW_FILES: usize = 16;
 
-// Compute per-file receipts from the same read as the checkout fingerprint.
-// Only paired writes request them. No paths, link targets or content are stored.
+// Paired and L4 writes can supply bounded per-file digests for later reviews.
+// Store neither paths nor contents. These observations do not authorize delivery.
 pub(super) async fn implementation_fingerprint(
     worktree_path: &str,
 ) -> (WorkspaceFingerprint, FileHashes) {
@@ -48,7 +48,10 @@ pub(crate) async fn compute_workspace_fingerprint(worktree_path: &str) -> Worksp
         .unwrap_or_else(|_| unavailable(None, FingerprintIssue::Unreadable))
 }
 
-fn non_git_workspace(root: &Path) -> Result<WorkspaceFingerprint, FingerprintIssue> {
+fn non_git_workspace(
+    root: &Path,
+    omit: Option<&Path>,
+) -> Result<WorkspaceFingerprint, FingerprintIssue> {
     let mut files = Vec::new();
     let mut dirs = vec![root.to_owned()];
     let mut visited = 0;
@@ -78,7 +81,9 @@ fn non_git_workspace(root: &Path) -> Result<WorkspaceFingerprint, FingerprintIss
                     .ok()
                     .and_then(Path::to_str)
                     .ok_or(FingerprintIssue::Unreadable)?;
-                files.push(rel.to_owned());
+                if Some(path.as_path()) != omit {
+                    files.push(rel.to_owned());
+                }
             }
         }
     }
@@ -87,7 +92,7 @@ fn non_git_workspace(root: &Path) -> Result<WorkspaceFingerprint, FingerprintIss
     hasher.update(b"--NON-GIT-CONTENT--\n");
     let mut remaining = MAX_UNTRACKED_BYTES;
     for path in &files {
-        hash_untracked_file(root, path, &mut hasher, &mut remaining, None)?;
+        hash_worktree_file(root, path, &mut hasher, &mut remaining, None)?;
     }
     Ok(WorkspaceFingerprint {
         head_commit: None,
@@ -97,7 +102,7 @@ fn non_git_workspace(root: &Path) -> Result<WorkspaceFingerprint, FingerprintIss
     })
 }
 
-fn hash_untracked_file(
+fn hash_worktree_file(
     root: &Path,
     rel: &str,
     hasher: &mut Sha256,
@@ -195,8 +200,21 @@ pub(super) fn compute_workspace_fingerprint_sync(worktree_path: &str) -> Workspa
     scan(worktree_path, None)
 }
 
+fn scan(worktree_path: &str, receipts: Option<&mut FileHashes>) -> WorkspaceFingerprint {
+    scan_with_document(worktree_path, receipts, None)
+}
+
+// Only for checking a newly published proposal. Never use for queue or delivery evidence.
+pub(crate) fn proposal_baseline(worktree_path: &str, document: &Path) -> WorkspaceFingerprint {
+    scan_with_document(worktree_path, None, Some(document))
+}
+
 #[allow(clippy::too_many_lines)]
-fn scan(worktree_path: &str, mut receipts: Option<&mut FileHashes>) -> WorkspaceFingerprint {
+fn scan_with_document(
+    worktree_path: &str,
+    mut receipts: Option<&mut FileHashes>,
+    omit: Option<&Path>,
+) -> WorkspaceFingerprint {
     let root = Path::new(worktree_path);
     let is_git_repo = std::process::Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -212,7 +230,7 @@ fn scan(worktree_path: &str, mut receipts: Option<&mut FileHashes>) -> Workspace
         {
             return unavailable(None, FingerprintIssue::Git);
         }
-        return non_git_workspace(root).unwrap_or_else(|issue| unavailable(None, issue));
+        return non_git_workspace(root, omit).unwrap_or_else(|issue| unavailable(None, issue));
     }
 
     let head_commit = std::process::Command::new("git")
@@ -246,6 +264,22 @@ fn scan(worktree_path: &str, mut receipts: Option<&mut FileHashes>) -> Workspace
         return unavailable(head_commit, FingerprintIssue::Git);
     };
 
+    // Exclude only the exact untracked file, never staged or tracked changes.
+    let filtered;
+    let status_out = if let Some(path) = omit {
+        filtered = status_out
+            .split_inclusive('\0')
+            .filter(|entry| {
+                entry
+                    .strip_prefix("?? ")
+                    .and_then(|name| name.strip_suffix('\0'))
+                    .is_none_or(|name| root.join(name) != path)
+            })
+            .collect::<String>();
+        filtered.as_str()
+    } else {
+        status_out
+    };
     let diff_out = if head_commit.is_some() {
         let diff_output = std::process::Command::new("git")
             .args(["diff", "HEAD", "--no-ext-diff", "--no-textconv"])
@@ -291,6 +325,7 @@ fn scan(worktree_path: &str, mut receipts: Option<&mut FileHashes>) -> Workspace
 
     let mut dirty_files = Vec::new();
     let mut remaining = MAX_UNTRACKED_BYTES;
+    let mut tracked_budget = MAX_UNTRACKED_BYTES;
     let mut count = 0;
     let mut issue = None;
     for record in status_out.split_terminator('\0') {
@@ -307,8 +342,23 @@ fn scan(worktree_path: &str, mut receipts: Option<&mut FileHashes>) -> Workspace
                 let files = receipts
                     .as_deref_mut()
                     .filter(|files| files.len() < MAX_REVIEW_FILES);
-                hash_untracked_file(root, rel, &mut hasher, &mut remaining, files).err()
+                hash_worktree_file(root, rel, &mut hasher, &mut remaining, files).err()
             };
+        } else if issue.is_none()
+            && matches!(record.get(..2), Some(" M" | "M " | "MM" | "A " | "AM"))
+            && let Some(files) = receipts
+                .as_deref_mut()
+                .filter(|files| files.len() < MAX_REVIEW_FILES)
+        {
+            // Git's diff already covers tracked paths. Optional file receipts must
+            // never change the checkout hash or consume the untracked-file budget.
+            let _ = hash_worktree_file(
+                root,
+                rel,
+                &mut Sha256::new(),
+                &mut tracked_budget,
+                Some(files),
+            );
         }
     }
     if issue.is_some() {
@@ -332,6 +382,30 @@ fn scan(worktree_path: &str, mut receipts: Option<&mut FileHashes>) -> Workspace
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_baseline_excludes_only_the_new_document() {
+        for git in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if git {
+                git2::Repository::init(dir.path()).unwrap();
+            }
+            let root = dir.path().to_str().unwrap();
+            let draft = dir.path().join("plan.md");
+            let file = dir.path().join("work.txt");
+            std::fs::write(&file, "existing user work").unwrap();
+            let original = compute_workspace_fingerprint_sync(root).fingerprint;
+            assert_ne!(original, "unavailable");
+            std::fs::write(&draft, "reviewed").unwrap();
+            assert_eq!(original, proposal_baseline(root, &draft).fingerprint);
+            assert_ne!(
+                original,
+                compute_workspace_fingerprint_sync(root).fingerprint
+            );
+            std::fs::write(file, "different work").unwrap();
+            assert_ne!(original, proposal_baseline(root, &draft).fingerprint);
+        }
+    }
 
     #[test]
     #[ignore = "explicit local Git timing benchmark"]
@@ -393,20 +467,49 @@ mod tests {
     }
 
     #[test]
+    fn a_corrected_tracked_file_has_distinct_receipts_without_changing_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let path = dir.path().to_str().unwrap();
+        let file = dir.path().join("keys.py");
+        std::fs::write(&file, "stub").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("keys.py")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("QA", "test@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "base", &tree, &[])
+            .unwrap();
+        for candidate in ["lower", "casefold"] {
+            std::fs::write(&file, candidate).unwrap();
+            let mut files = FileHashes::new();
+            let observed = scan(path, Some(&mut files));
+            assert_eq!(
+                observed.fingerprint,
+                compute_workspace_fingerprint_sync(path).fingerprint
+            );
+            assert_eq!(
+                files[&hex::encode(Sha256::digest(b"keys.py"))],
+                hex::encode(Sha256::digest(candidate.as_bytes()))
+            );
+        }
+    }
+
+    #[test]
     fn deep_non_git_changes_and_missing_paths_are_not_silent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a/b/c/d/e/f");
         std::fs::create_dir_all(&path).unwrap();
         let file = path.join("sample");
         std::fs::write(&file, "one").unwrap();
-        let before = non_git_workspace(dir.path()).unwrap();
+        let before = non_git_workspace(dir.path(), None).unwrap();
         std::fs::write(&file, "two").unwrap();
         assert_ne!(
             before.fingerprint,
-            non_git_workspace(dir.path()).unwrap().fingerprint
+            non_git_workspace(dir.path(), None).unwrap().fingerprint
         );
         assert_eq!(
-            non_git_workspace(&path.join("absent")).unwrap_err(),
+            non_git_workspace(&path.join("absent"), None).unwrap_err(),
             FingerprintIssue::Unreadable
         );
     }

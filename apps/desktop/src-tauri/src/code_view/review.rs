@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -14,6 +14,7 @@ use std::{
 use cap_fs_ext::DirExt;
 use cap_std::{ambient_authority, fs::Dir};
 use git2::{Delta, Diff, DiffFindOptions, DiffOptions, FileMode, Oid, RepositoryOpenFlags};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snapshot_store::LocalSnapshotStore;
@@ -81,6 +82,38 @@ impl ReviewState {
             .lock()
             .ok()
             .and_then(|session| session.project.as_ref().map(|project| project.root.clone()))
+    }
+
+    // Code can be displaying a task checkout while Lead still reads the saved
+    // project. Only the selected project's own root may authorize a launch.
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn is_active_lead_project(&self, app: &AppHandle, root: &Path, key: &str) -> bool {
+        let Ok(Some(active)) = self.current() else {
+            return false;
+        };
+        if active.info.repo_key != key || active.directory().is_err() {
+            return false;
+        }
+        if crate::file_access::normalize_path(&active.root) == root {
+            return true;
+        }
+        let Ok(dir) = app.path().app_data_dir() else {
+            return false;
+        };
+        let Ok(_lock) = CATALOG_LOCK.lock() else {
+            return false;
+        };
+        let Ok(catalog) = ProjectCatalog::load(&dir.join("code-review-projects.json")) else {
+            return false;
+        };
+        active
+            .matches_saved_lead_root(&catalog, root)
+            .unwrap_or(false)
+            && self
+                .current()
+                .ok()
+                .flatten()
+                .is_some_and(|now| Arc::ptr_eq(&now, &active))
     }
 
     /// Resolves a caller-supplied workspace path against backend-authorized project roots
@@ -458,6 +491,7 @@ struct Entry {
     name: String,
     path: String,
     directory: bool,
+    ignored: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     compact_segments: Vec<String>,
 }
@@ -496,6 +530,8 @@ pub(super) enum FileVersion {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Document {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_version: Option<String>,
     before: Option<FileVersion>,
     pub(super) after: FileVersion,
     pub(super) evidence: Option<String>,
@@ -668,6 +704,31 @@ pub(crate) fn local_folder_key(root: &Path) -> Result<String, String> {
 }
 
 impl Project {
+    #[cfg(not(feature = "mac-app-store"))]
+    fn matches_saved_lead_root(
+        &self,
+        catalog: &ProjectCatalog,
+        root: &Path,
+    ) -> Result<bool, String> {
+        let saved = catalog.get(self.info.saved_project_id.ok_or(STALE)?)?;
+        if crate::file_access::normalize_path(&saved.root) != root
+            || saved.review_key != self.info.repo_key
+        {
+            return Ok(false);
+        }
+        let (directory, _) = saved.open_directory()?;
+        let original = open_git(&directory, &saved.root)?;
+        let selected = open_git(&self.directory()?, &self.root)?;
+        Ok(original
+            .commondir()
+            .canonicalize()
+            .map_err(|_| UNAVAILABLE)?
+            == selected
+                .commondir()
+                .canonicalize()
+                .map_err(|_| UNAVAILABLE)?)
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn key(&self) -> &str {
         &self.info.key
@@ -1295,6 +1356,7 @@ impl Project {
             _ => None,
         };
         Ok(Document {
+            edit_version: None,
             before: Some(read_blob(&repo, change.before)),
             after: read_blob(&repo, change.index),
             evidence: change.evidence,
@@ -1373,9 +1435,11 @@ impl Project {
             }
             return Ok(document);
         }
+        let (after, edit_version) = read_source(&directory, &relative);
         Ok(Document {
+            edit_version,
             before: None,
-            after: read_worktree(&directory, &relative),
+            after,
             evidence: None,
             index_only: false,
             executable_changed_to: None,
@@ -1864,6 +1928,7 @@ fn compare_scoped(directory: &Repository, repo: &git2::Repository, change: &Chan
         })
     };
     Document {
+        edit_version: None,
         before: Some(before),
         after,
         evidence,
@@ -2020,6 +2085,7 @@ fn compare(directory: &Repository, repo: &git2::Repository, change: &Change) -> 
     };
     let evidence = file_evidence(change, &before, &after, index_only);
     Document {
+        edit_version: None,
         before: Some(before),
         after,
         evidence,
@@ -2083,16 +2149,45 @@ fn read_blob(repo: &git2::Repository, version: Option<BlobVersion>) -> FileVersi
     }
 }
 
+fn read_source(directory: &Repository, path: &Path) -> (FileVersion, Option<String>) {
+    let read = || -> std::io::Result<_> {
+        let parent = open_nested_directory(
+            &directory.dir,
+            path.parent().ok_or(ErrorKind::InvalidInput)?,
+        )?;
+        let name = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
+        let (file, meta) = super::files::open_regular_file_nofollow(&parent, name, MAX_FILE_BYTES)?;
+        let mut text = String::with_capacity(meta.len() as usize);
+        file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        Ok((text, meta))
+    };
+    match read() {
+        Ok((text, _)) if text.contains('\0') => (FileVersion::Binary, None),
+        Ok((text, meta)) => {
+            let version = super::edit::version(&meta, &text);
+            (FileVersion::Text(text), version)
+        }
+        Err(err) => (worktree_read_error(err.kind()), None),
+    }
+}
+
 pub(super) fn read_worktree(directory: &Repository, path: &Path) -> FileVersion {
     match read_nested(&directory.dir, path, MAX_FILE_BYTES) {
         Ok(text) if text.contains('\0') => FileVersion::Binary,
         Ok(text) => FileVersion::Text(text),
-        Err(err) => match err.kind() {
-            ErrorKind::NotFound => FileVersion::Missing,
-            ErrorKind::FileTooLarge => FileVersion::TooLarge,
-            ErrorKind::InvalidData => FileVersion::Encoding,
-            _ => FileVersion::Unreadable,
-        },
+        Err(err) => worktree_read_error(err.kind()),
+    }
+}
+
+fn worktree_read_error(kind: ErrorKind) -> FileVersion {
+    match kind {
+        ErrorKind::NotFound => FileVersion::Missing,
+        ErrorKind::FileTooLarge => FileVersion::TooLarge,
+        ErrorKind::InvalidData => FileVersion::Encoding,
+        _ => FileVersion::Unreadable,
     }
 }
 
@@ -2170,7 +2265,7 @@ fn register_task_checkout(
     {
         return Err(UNAVAILABLE.into());
     }
-    catalog.register_task_checkout(&candidate.root, &candidate.folder, &current.info.key)
+    catalog.register_task_checkout(&candidate.root, &candidate.folder, &current.info.repo_key)
 }
 
 async fn with_project_catalog<T: Send + 'static>(
@@ -2668,6 +2763,69 @@ pub(crate) async fn read_code_review_media(
     .map_err(|_| UNAVAILABLE)?
 }
 
+// Match only the listed entries and compact-folder probes. Never walk a subtree
+// to decide whether its folder should be dimmed.
+#[derive(Clone, Default)]
+struct TreeIgnore<'a> {
+    git: Option<&'a (git2::Repository, git2::Index)>,
+    rules: Vec<Arc<Gitignore>>,
+    parent_ignored: bool,
+    ignore_case: bool,
+}
+
+impl TreeIgnore<'_> {
+    fn matches(&self, path: &Path, directory: bool) -> bool {
+        if self.parent_ignored {
+            return true;
+        }
+        // libgit2 can discard a negation when the positive rule lives in a
+        // parent file. Resolve local rules first, then consult Git for excludes.
+        self.rules
+            .iter()
+            .rev()
+            .map(|rules| rules.matched(path, directory))
+            .find(|matched| !matched.is_none())
+            .map_or_else(
+                || {
+                    self.git
+                        .is_some_and(|(repo, _)| repo.status_should_ignore(path).unwrap_or(false))
+                },
+                |matched| matched.is_ignore(),
+            )
+    }
+
+    fn ignored(&self, path: &str, directory: bool) -> bool {
+        if !self.matches(Path::new(path), directory) {
+            return false;
+        }
+        // Ignore patterns don't remove files already in the index.
+        self.git.is_none_or(|(_, index)| {
+            index.get_path(Path::new(path), 0).is_none()
+                && (!directory || index.find_prefix(format!("{path}/")).is_err())
+        })
+    }
+
+    fn enter(&mut self, dir: &Dir, path: &Path) {
+        if !path.as_os_str().is_empty() {
+            self.parent_ignored = self.matches(path, true);
+        }
+        if self.parent_ignored {
+            return;
+        }
+        let Ok(text) = super::files::read_file(dir, Path::new(".gitignore"), MAX_FILE_BYTES) else {
+            return;
+        };
+        let mut builder = GitignoreBuilder::new(path);
+        let _ = builder.case_insensitive(self.ignore_case);
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let _ = builder.add_line(None, line);
+        }
+        if let Ok(rules) = builder.build() {
+            self.rules.push(Arc::new(rules));
+        }
+    }
+}
+
 fn read_review_directory(
     project: &Project,
     path: &str,
@@ -2675,7 +2833,27 @@ fn read_review_directory(
 ) -> Result<Directory, String> {
     let relative = review_relative_path(path, true).map_err(|_| UNAVAILABLE)?;
     let root = project.directory()?;
-    let directory = open_nested_directory(&root.dir, &relative).map_err(|_| UNAVAILABLE)?;
+    let git = open_git(&root, &project.root)
+        .ok()
+        .and_then(|repo| repo.index().ok().map(|index| (repo, index)));
+    let mut ignore = TreeIgnore {
+        git: git.as_ref(),
+        ignore_case: git
+            .as_ref()
+            .and_then(|(repo, _)| repo.config().ok()?.get_bool("core.ignorecase").ok())
+            .unwrap_or(false),
+        ..TreeIgnore::default()
+    };
+    let mut directory = root.dir.try_clone().map_err(|_| UNAVAILABLE)?;
+    let mut prefix = PathBuf::new();
+    ignore.enter(&directory, &prefix);
+    for component in &relative {
+        directory = directory
+            .open_dir_nofollow(component)
+            .map_err(|_| UNAVAILABLE)?;
+        prefix.push(component);
+        ignore.enter(&directory, &prefix);
+    }
     let mut entries = Vec::new();
     let mut limited = false;
     for entry in directory.entries().map_err(|_| UNAVAILABLE)? {
@@ -2709,6 +2887,7 @@ fn read_review_directory(
         }
         entries.push(Entry {
             name,
+            ignored: ignore.ignored(&relative, kind.is_dir()),
             path: relative,
             directory: kind.is_dir(),
             compact_segments: Vec::new(),
@@ -2727,7 +2906,7 @@ fn read_review_directory(
             }
             if visibility.includes(&entry.name) {
                 entry.compact_segments =
-                    compact_folder_segments(&directory, entry, visibility, &mut remaining);
+                    compact_folder_segments(&directory, entry, visibility, &mut remaining, &ignore);
             }
         }
     }
@@ -2739,8 +2918,10 @@ fn compact_folder_segments(
     entry: &Entry,
     visibility: CompactFolders,
     remaining: &mut usize,
+    ignore: &TreeIgnore<'_>,
 ) -> Vec<String> {
     let mut segments = Vec::new();
+    let mut ignore = ignore.clone();
     let mut path = entry.path.clone();
     *remaining -= 1;
     let Ok(mut folder) = parent.open_dir_nofollow(&entry.name) else {
@@ -2753,8 +2934,12 @@ fn compact_folder_segments(
         let Ok(child) = folder.open_dir_nofollow(&name) else {
             break;
         };
+        ignore.enter(&folder, Path::new(&path));
         path.push('/');
         path.push_str(&name);
+        if ignore.ignored(&path, true) != entry.ignored {
+            break;
+        }
         segments.push(name);
         folder = child;
     }
@@ -3162,6 +3347,44 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn lead_uses_the_saved_project_when_code_displays_a_task_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main = root.join("main");
+        let linked = root.join("task");
+        let other = root.join("clone");
+        let repo = git2::Repository::init(&main).unwrap();
+        fs::write(main.join("base.txt"), "base").unwrap();
+        commit(&repo, &["base.txt"]);
+        repo.worktree("task", &linked, None).unwrap();
+        git2::Repository::clone(main.to_str().unwrap(), &other).unwrap();
+        let mut catalog = ProjectCatalog::default();
+        let project = Project::open(main.clone()).unwrap();
+        let saved = catalog
+            .register(&main, &project.folder, &project.info.key, None)
+            .unwrap();
+        let mut session = ReviewSession::default();
+        let current = session.activate(project.registered(saved.clone()));
+        let selected = session
+            .switch_worktree(&current, Project::open(linked.clone()).unwrap())
+            .unwrap();
+        assert!(selected.matches_saved_lead_root(&catalog, &main).unwrap());
+        assert!(!selected.matches_saved_lead_root(&catalog, &linked).unwrap());
+        assert!(!selected.matches_saved_lead_root(&catalog, &other).unwrap());
+        // Even a stale session with the same saved ID cannot authorize a different Git repository.
+        let stale = Project::open(other).unwrap().registered(saved);
+        assert!(!stale.matches_saved_lead_root(&catalog, &main).unwrap());
+        let second = root.join("second");
+        repo.worktree("second", &second, None).unwrap();
+        register_task_checkout(&selected, second.clone(), &mut catalog).unwrap();
+        let task = Project::open(second).unwrap();
+        assert_eq!(
+            catalog.review_key(&task.root, &task.folder),
+            Some(current.info.repo_key.as_str())
+        );
+    }
+
+    #[test]
     fn creating_a_task_authorizes_only_the_new_linked_checkout() {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
@@ -3411,6 +3634,85 @@ mod tests {
     }
 
     #[test]
+    fn only_editable_sources_provide_the_version_for_saving() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = Project::open(root.to_owned()).unwrap();
+        let read = || {
+            project
+                .read_review_file("main.ts", false, None, false)
+                .unwrap()
+        };
+        for unsafe_content in [&b"\0"[..], &[0xff], b"one\r\ntwo\n", b"%PDF-1.4"] {
+            fs::write(root.join("main.ts"), unsafe_content).unwrap();
+            assert!(read().edit_version.is_none());
+        }
+        fs::write(root.join("main.ts"), "\u{feff}one\r\n").unwrap();
+        let doc = read();
+        let token = doc.edit_version.as_deref().unwrap();
+        assert_eq!(serde_json::to_value(&doc).unwrap()["editVersion"], token);
+        let saved = crate::text_file::save(
+            &project.directory().unwrap().dir,
+            "main.ts",
+            "two\n",
+            Some(token),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(read().edit_version, Some(saved.version));
+        assert_eq!(
+            fs::read_to_string(root.join("main.ts")).unwrap(),
+            "\u{feff}two\r\n"
+        );
+    }
+
+    #[test]
+    fn directory_marks_ignored_entries_and_stops_compaction_at_rule_boundaries() {
+        for with_git in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let repo = with_git.then(|| git2::Repository::init(root).unwrap());
+            fs::create_dir_all(root.join("web/dist/assets")).unwrap();
+            fs::write(root.join("web/dist/assets/app.js"), "").unwrap();
+            fs::write(root.join("web/.gitignore"), "/dist/\n!keep.log\n").unwrap();
+            fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+            fs::write(root.join("web/keep.log"), "").unwrap();
+            fs::write(root.join("web/debug.log"), "").unwrap();
+            let project = Project::open(root.to_owned()).unwrap();
+            let read = |path, name| {
+                read_review_directory(&project, path, Some(CompactFolders::Visible))
+                    .unwrap()
+                    .entries
+                    .into_iter()
+                    .find(|entry| entry.name == name)
+                    .unwrap()
+            };
+            let web = read("", "web");
+            assert!(!web.ignored);
+            assert!(web.compact_segments.is_empty());
+            let dist = read("web", "dist");
+            assert!(dist.ignored);
+            assert_eq!(dist.compact_segments, ["assets"]);
+            assert!(read("web/dist/assets", "app.js").ignored);
+            assert!(read("web", "debug.log").ignored);
+            assert!(!read("web", "keep.log").ignored);
+            fs::remove_file(root.join("web/debug.log")).unwrap();
+            fs::remove_file(root.join("web/keep.log")).unwrap();
+            assert!(read("", "web").compact_segments.is_empty());
+            fs::write(root.join("web/.gitignore"), "").unwrap();
+            assert_eq!(read("", "web").compact_segments, ["dist", "assets"]);
+            if let Some(repo) = repo {
+                commit(&repo, &["web/dist/assets/app.js"]);
+                fs::write(root.join(".gitignore"), "dist/\n").unwrap();
+                fs::write(root.join("web/dist/assets/local.js"), "").unwrap();
+                assert!(!read("web", "dist").ignored);
+                assert!(!read("web/dist/assets", "app.js").ignored);
+                assert!(read("web/dist/assets", "local.js").ignored);
+            }
+        }
+    }
+
+    #[test]
     fn compact_directory_listing_respects_visible_siblings_and_probe_limits() {
         let temp = tempfile::tempdir().unwrap();
         for path in [
@@ -3451,7 +3753,8 @@ mod tests {
                 &parent,
                 &folder.entries[0],
                 CompactFolders::Visible,
-                &mut remaining
+                &mut remaining,
+                &TreeIgnore::default(),
             )
             .is_empty()
         );

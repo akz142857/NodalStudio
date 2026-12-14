@@ -1,6 +1,6 @@
 import { PipelineAssignmentSummary } from "./PipelineAssignments";
 import { TaskAcceptance } from "./TaskAcceptance";
-import { useId, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { unsupportedCodexChatGPTModel } from "../../platform/agent-models";
@@ -16,6 +16,7 @@ export interface DetailView {
   scope: string;
   tab: Tab;
   expanded: Record<string, boolean>;
+  focusRun?: string;
 }
 
 export function PipelineRequirements({ projectPath, task, path, evidence, runs, onRevise, onOpenCodeDiff }: {
@@ -76,16 +77,21 @@ export function PipelineDetail({ scope, pair, runs, allRuns, history, evidence, 
   const stale = evidence?.phase === "stale";
   const verified = evidence?.phase === "verified" || evidence?.phase === "ready_for_pr";
 
+  // A sidebar jump can mount this page, or switch an already open page back
+  // to Steps. Consume it once so polling and normal back navigation keep focus.
+  useLayoutEffect(() => {
+    if (saved?.scope !== scope || !saved.focusRun) return;
+    const target = document.getElementById(id + "-step-" + saved.focusRun);
+    if (target && panel.current?.contains(target)) {
+      target.focus();
+      target.scrollIntoView?.({ block: "nearest" });
+    }
+    update({ ...saved, focusRun: undefined });
+  }, [id, update, saved, scope]);
+
   function jump(run: PipelineRun) {
     if (!currentIds.has(run.id)) setHistoryOpen(true);
-    update({ ...view, tab: "steps", expanded: { ...expanded, [run.id]: true } });
-    requestAnimationFrame(() => {
-      const target = document.getElementById(id + "-step-" + run.id);
-      if (target && panel.current?.contains(target)) {
-        target.focus();
-        target.scrollIntoView?.({ block: "nearest" });
-      }
-    });
+    update({ ...view, tab: "steps", focusRun: run.id, expanded: { ...expanded, [run.id]: true } });
   }
 
   function row(run: PipelineRun, previous = false) {

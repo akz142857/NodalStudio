@@ -195,7 +195,7 @@ export interface PipelineCollaboration {
 
 export interface AgentTaskRecord {
   relatedFailure?: { taskId: string; runId: string };
-  options?: { collaboration?: PipelineCollaboration; priority: number; budget?: number; verification?: string; confirmEach: boolean; autonomy?: AutonomyLevel };
+  options?: { autonomousRecovery?: boolean; crossEngineRecovery?: boolean; onlineDependencies?: boolean; collaboration?: PipelineCollaboration; priority: number; budget?: number; verification?: string; confirmEach: boolean; autonomy?: AutonomyLevel };
   id: string;
   repoKey: string;
   title: string;

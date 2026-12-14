@@ -211,6 +211,9 @@ export interface AgentCliTurnEvent {
 }
 
 export interface RunAgentCliTurnInput {
+  discussionOnly?: boolean;
+  discussionRepo?: string;
+  proposalStage?: boolean;
   handoffId?: string;
   projectMemoryRepoKey?: string;
   localSessionId?: string;

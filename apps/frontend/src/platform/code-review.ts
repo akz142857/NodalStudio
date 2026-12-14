@@ -171,7 +171,7 @@ export interface CodeReviewChanges {
 export type CodeReviewCompactFolders = "visible" | "all";
 
 export interface CodeReviewDirectory {
-  entries: { name: string; path: string; directory: boolean; compactSegments?: string[] }[];
+  entries: { name: string; path: string; directory: boolean; ignored?: boolean; compactSegments?: string[] }[];
   limited: boolean;
 }
 
@@ -179,6 +179,7 @@ export type CodeReviewVersion = { state: "text"; text: string }
   | { state: "missing" | "binary" | "encoding" | "tooLarge" | "unreadable" };
 
 export interface CodeReviewDocument {
+  editVersion?: string;
   before: CodeReviewVersion | null;
   after: CodeReviewVersion;
   evidence: string | null;
@@ -317,6 +318,7 @@ export interface CodeWorkspaceChangeEvent {
 }
 
 export interface CodeReviewPlatform {
+  saveEdit?(projectId: string, path: string, text: string, version: string): Promise<string>;
   current(): Promise<CodeReviewProject | null>;
   choose(): Promise<CodeReviewProject | null>;
   projects?: CodeProjectLibrary;

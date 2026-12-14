@@ -106,3 +106,12 @@ describe("agent conversation timeline", () => {
       .toEqual(["native", "native", "run", "run"]);
   });
 });
+
+it("keeps the ownership prompt and queue probe out of the user request", () => {
+  const core = "[Nodal Studio • Project ownership]\nOwn the requested outcome\n[/Nodal Studio • Project ownership]\n\n";
+  const queue = "[Nodal Studio Project Queue]\nnodal_plan_upsert\nprobe\n[/Nodal Studio Project Queue]\n\n";
+  for (const body of [prompt, input, queue + prompt]) {
+    expect(splitNodalPrompt(core + body).prompt).toBe(prompt);
+  }
+  expect(splitNodalPrompt(prompt + core).context).toBeUndefined();
+});

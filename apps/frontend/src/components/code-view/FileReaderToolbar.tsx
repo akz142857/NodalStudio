@@ -50,7 +50,7 @@ export function FileReaderToolbar({
             onClick={() => {
               const state = editor?.current?.state;
               const selection = state && state.sliceDoc(state.selection.main.from, state.selection.main.to);
-              copy(selection || text || "");
+              copy(selection || (state && !state.readOnly ? state.doc.toString() : text || ""));
             }}
           />
         )}

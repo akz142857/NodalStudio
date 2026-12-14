@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { isUntitledConversation, sessionListKey } from "./use-project-conversations";
 import { useI18n } from "../../i18n";
@@ -13,6 +13,7 @@ import { SchemaObjectMenu } from "../SchemaObjectMenu";
 
 interface Props {
   roles: AgentRoleRecord[];
+  pipelineRows?: ReactNode;
   renderRole: (role: AgentRoleRecord, disclosure: { expanded: boolean; controls: string; toggle: () => void }, onClick: () => void) => ReactNode;
   onOpenRole: (role: AgentRoleRecord) => void;
   canCreate: (role: AgentRoleRecord) => boolean;
@@ -299,7 +300,7 @@ export function ConversationList(p: Props) {
         const key = roleGroup(role.id);
         const expanded = isExpanded(key);
         const controls = `${groupId}-${role.id}`;
-        return <li key={role.id}>
+        return <Fragment key={role.id}><li>
           {p.renderRole(role, { expanded, controls, toggle: () => toggle(key, !expanded) }, () => {
             toggle(key, true, role.id);
             p.onOpenRole(role);
@@ -312,7 +313,7 @@ export function ConversationList(p: Props) {
               excludedEngines={p.excludedEngines} fallback={groups.get(key)} locatedId={p.locatedId} toRow={sessionRow}
               renderRows={items => renderRows(items, false, role.label)} />
           </div>}
-        </li>;
+        </li>{role.isLead && p.pipelineRows}</Fragment>;
       })}
     </ul>
     {(["other", "compare"] as const).map(key => {

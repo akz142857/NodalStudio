@@ -114,9 +114,9 @@ export default function DocsWorkspace({
 }: Props) {
   const { t } = useI18n();
   const visible = useContext(WorkspaceVisibleContext);
-  const [s] = useState(() => new Session());
-  useSyncExternalStore(s.subscribe, s.snapshot);
   const bridge = useContext(DocsContext);
+  const [s] = useState(() => bridge?.session ?? new Session());
+  useSyncExternalStore(s.subscribe, s.snapshot);
   const register = bridge?.register;
   useEffect(() => {
     register?.(s);

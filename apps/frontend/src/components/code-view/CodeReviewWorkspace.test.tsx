@@ -1478,6 +1478,92 @@ it("provides a clear clean-tree action and accessible folder navigation", async 
   expect(await screen.findByRole("textbox", { name: "src/example.go" })).toHaveTextContent("package main");
 });
 
+it("marks ignored files and folders without hiding them and refreshes expanded rows on ignore edits", async () => {
+  const project = { id: "ignore", key: "ignore", name: "Web", git: "ready", baseline: "abc123" } as const;
+  let listener: ((event: CodeWorkspaceChangeEvent) => void) | undefined;
+  let ignored = true;
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    subscribeWorkspaceChanges: (callback) => {
+      listener = callback;
+      return Promise.resolve(() => { listener = undefined; });
+    },
+    directory: (_, path) => Promise.resolve({ limited: false, entries: path
+      ? [{ name: "bundle.js", path: "dist/bundle.js", directory: false, ignored }]
+      : [{ name: "dist", path: "dist", directory: true, ignored }, { name: "src", path: "src", directory: true }] }),
+    file: vi.fn(),
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Browse Files" }));
+  const dist = await screen.findByRole("button", { name: "dist" });
+  expect(dist).toHaveAttribute("data-ignored", "true");
+  expect(dist).toHaveAccessibleDescription("Ignored by Git");
+  expect(dist).not.toHaveAttribute("data-has-status");
+  expect(screen.getByRole("button", { name: "src" })).not.toHaveAttribute("data-ignored");
+  fireEvent.click(dist);
+  const file = await screen.findByRole("button", { name: "bundle.js" });
+  expect(file).toHaveAttribute("data-ignored", "true");
+  expect(file).toHaveAttribute("title", "dist/bundle.js · Ignored by Git");
+  ignored = false;
+  act(() => listener?.({
+    projectId: project.id, overflow: false, dirtyDirs: [], dirtyFiles: [".gitignore"],
+    gitChanged: false, worktreesChanged: false,
+  }));
+  await waitFor(() => {
+    expect(dist).not.toHaveAttribute("data-ignored");
+    expect(file).toHaveAttribute("title", "dist/bundle.js");
+  });
+});
+
+it("remembers the opt-in Git ignore filter across workspaces without closing files or hiding other dotfiles", async () => {
+  const key = "nodalstudio:code-review:hide-git-ignored";
+  localStorage.removeItem(key);
+  const launch = (id: string) => renderWorkspace({
+    current: () => Promise.resolve({ id, key: id, name: id, git: "folder", baseline: null }),
+    choose: vi.fn(), changes: vi.fn(),
+    directory: (_, path) => Promise.resolve({ limited: false, entries: path ? [
+      { name: "local.txt", path: "src/local.txt", directory: false, ignored: true },
+      { name: "main.ts", path: "src/main.ts", directory: false },
+    ] : [
+      { name: "dist", path: "dist", directory: true, ignored: true, compactSegments: ["assets"] },
+      { name: "src", path: "src", directory: true },
+      { name: ".gitignore", path: ".gitignore", directory: false },
+      { name: ".env", path: ".env", directory: false, ignored: true },
+    ] }),
+    file: () => Promise.resolve({ before: null, after: { state: "text", text: "local" }, evidence: null, indexOnly: false }),
+  });
+  const toggle = (checked: boolean, name = "Hide Git-ignored files and folders") => {
+    fireEvent.click(screen.getByRole("button", { name: "View options" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name, checked }));
+  };
+  try {
+    const first = launch("first");
+    const tree = within(await screen.findByRole("tree", { name: "Files" }));
+    expect(tree.getByRole("button", { name: "dist / assets" })).toBeVisible();
+    fireEvent.click(tree.getByRole("button", { name: "src" }));
+    fireEvent.click(await tree.findByRole("button", { name: "local.txt" }));
+    const editor = await screen.findByRole("textbox", { name: "src/local.txt" });
+    toggle(false);
+    expect(tree.queryByRole("button", { name: "dist / assets" })).toBeNull();
+    expect(tree.queryByRole("button", { name: "local.txt" })).toBeNull();
+    expect(tree.getByRole("button", { name: "main.ts" })).toBeVisible();
+    expect(editor).toBeVisible();
+    toggle(false, "Show hidden files");
+    expect(await screen.findByRole("button", { name: ".gitignore" })).toBeVisible();
+    expect(tree.queryByRole("button", { name: ".env" })).toBeNull();
+    first.unmount();
+
+    launch("second");
+    await screen.findByRole("button", { name: "src" });
+    expect(screen.queryByRole("button", { name: "dist / assets" })).toBeNull();
+    toggle(true);
+    expect(screen.getByRole("button", { name: "dist / assets" })).toHaveAttribute("data-ignored", "true");
+    expect(localStorage.getItem(key)).toBe("false");
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
 it("reveals Code files and folders in Finder, including compact folders, search results and Quick Open", async () => {
   const project = { id: "finder-review", key: "finder-review", name: "Finder project", git: "folder", baseline: null } as const;
   const path = "src/reports/total.go";
@@ -2310,6 +2396,189 @@ it("exposes copy path, copy relative path, cut, rename, and delete in Files and 
   const deleteDialog = within(await screen.findByRole("dialog", { name: "Delete Item" }));
   fireEvent.click(deleteDialog.getByRole("button", { name: "Delete" }));
   await waitFor(() => expect(deleteEntry).toHaveBeenCalledWith(project.id, "src/app.ts"));
+});
+
+function treeDrag(source: Element) {
+  const point = { pointerId: 1, clientX: 40, clientY: 60 };
+  const hit = (target: Element) => Object.defineProperty(document, "elementFromPoint", {
+    configurable: true, value: () => target,
+  });
+  fireEvent.pointerDown(source, { pointerId: 1, button: 0, clientX: 10, clientY: 10 });
+  return {
+    over(target: Element) {
+      hit(target);
+      fireEvent.pointerMove(target, point);
+    },
+    drop(target: Element) {
+      hit(target);
+      fireEvent.pointerUp(target, point);
+    },
+    end: () => fireEvent.keyDown(window, { key: "Escape" }),
+  };
+}
+
+it("moves the tree tab stop across nested rows and keeps one keyboard entry point after collapse", async () => {
+  const project = { id: "keys", key: "keys", name: "Keys", git: "folder", baseline: null } as const;
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(), file: vi.fn(),
+    directory: (_, path) => Promise.resolve({ limited: false, entries: path ? [
+      { name: "nested", path: "src/nested", directory: false },
+    ] : [
+      { name: "src", path: "src", directory: true },
+      { name: "end", path: "end", directory: false },
+    ] }),
+  });
+  const tree = await screen.findByRole("tree", { name: "Files" });
+  const src = within(tree).getByTitle("src");
+  const end = within(tree).getByTitle("end");
+  fireEvent.click(src);
+  const child = await within(tree).findByTitle("src/nested");
+  const step = (from: HTMLElement, key: string, to: HTMLElement) => {
+    fireEvent.keyDown(from, { key });
+    expect(to).toHaveFocus();
+    expect([...tree.querySelectorAll('button[tabindex="0"]')]).toEqual([to]);
+  };
+  step(src, "ArrowDown", child);
+  step(child, "End", end);
+  step(end, "ArrowUp", child);
+  step(child, "Home", src);
+  step(src, "ArrowRight", child);
+  step(child, "ArrowLeft", src);
+  fireEvent.keyDown(src, { key: "ArrowLeft" });
+  expect(child).not.toBeInTheDocument();
+  step(src, "ArrowDown", end);
+});
+
+it("coalesces pointer samples per frame and resolves a fast drop at the release point", async ({ onTestFinished }) => {
+  const project = { id: "frames", key: "frames", name: "Frames", git: "folder", baseline: null } as const;
+  const moveEntry = vi.fn<NonNullable<CodeReviewPlatform["moveEntry"]>>().mockRejectedValue("codeReviewEntryExists");
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(), file: vi.fn(), moveEntry,
+    directory: () => Promise.resolve({ limited: false, entries: [
+      { name: "one", path: "one", directory: true },
+      { name: "two", path: "two", directory: true },
+      { name: "a", path: "a", directory: false },
+    ] }),
+  });
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  const source = tree.getByTitle("a");
+  const one = tree.getByTitle("one");
+  const two = tree.getByTitle("two");
+  const hit = vi.fn((x: number) => x < 150 ? one : two);
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: hit });
+  onTestFinished(() => { Reflect.deleteProperty(document, "elementFromPoint"); });
+  treeDrag(source);
+  for (let i = 0; i < 120; i++) fireEvent.pointerMove(source, { pointerId: 1, clientX: 20 + i, clientY: 40 });
+  await waitFor(() => expect(one).toHaveAttribute("data-tree-drop-active"));
+  expect(hit).toHaveBeenCalledExactlyOnceWith(139, 40);
+  fireEvent.pointerMove(source, { pointerId: 1, clientX: 145, clientY: 40 });
+  fireEvent.pointerUp(source, { pointerId: 1, clientX: 155, clientY: 40 });
+  expect(moveEntry).toHaveBeenCalledExactlyOnceWith(project.id, "a", "two");
+  expect(await screen.findByText("A file or folder with this name already exists.")).toBeVisible();
+  expect(one).not.toHaveAttribute("data-tree-drop-active");
+  expect(document.querySelector(".code-tree-move-ghost")).toBeNull();
+});
+
+it("shares one disk read between active editor refresh and conflict detection", async () => {
+  const project = { id: "read-once", key: "read-once", name: "Read once", git: "folder", baseline: null } as const;
+  let notify: ((event: CodeWorkspaceChangeEvent) => void) | undefined;
+  const file = vi.fn<CodeReviewPlatform["file"]>().mockResolvedValue({
+    before: null, after: { state: "text", text: "first" }, evidence: null, indexOnly: false, editVersion: "v1",
+  });
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false }), file, saveEdit: vi.fn(),
+    subscribeWorkspaceChanges: (listener) => { notify = listener; return Promise.resolve(() => { notify = undefined; }); },
+    directory: () => Promise.resolve({ limited: false, entries: [{ name: "a.txt", path: "a.txt", directory: false }] }),
+  });
+  fireEvent.click(await screen.findByTitle("a.txt"));
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "a.txt" }))!;
+  act(() => editor.dispatch({ changes: { from: 5, insert: "!" } }));
+  file.mockClear().mockResolvedValue({
+    before: null, after: { state: "text", text: "external" }, evidence: null, indexOnly: false, editVersion: "v2",
+  });
+  act(() => notify?.({ projectId: project.id, dirtyFiles: ["a.txt"], dirtyDirs: [], overflow: false, gitChanged: false, worktreesChanged: false }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("changed on disk");
+  expect(editor.state.doc.toString()).toBe("first!");
+  expect(file).toHaveBeenCalledExactlyOnceWith(project.id, "a.txt", false);
+});
+
+it("tree drag moves an open file to a compact parent, follows its tab and moves it back to root", async ({ onTestFinished }) => {
+  onTestFinished(() => { Reflect.deleteProperty(document, "elementFromPoint"); });
+  const project = { id: "drag-file", key: "drag-file", name: "Drag", git: "folder", baseline: null } as const;
+  let parent = "";
+  const file = vi.fn<CodeReviewPlatform["file"]>().mockResolvedValue({
+    before: null, after: { state: "text", text: "hello" }, evidence: null, indexOnly: false,
+  });
+  const moveEntry = vi.fn((_: string, _source: string, folder: string) => {
+    parent = folder;
+    return Promise.resolve(folder ? folder + "/a.js" : "a.js");
+  });
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(), file, moveEntry,
+    directory: (_, path) => Promise.resolve({ limited: false, entries: [
+      ...(path === "" ? [{ name: "docs", path: "docs", directory: true, compactSegments: parent ? [] : ["plans", "current"] }] : []),
+      ...(parent === path ? [{ name: "a.js", path: parent ? parent + "/a.js" : "a.js", directory: false }] : []),
+    ] }),
+  });
+  const tree = await screen.findByRole("tree", { name: "Files" });
+  const source = within(tree).getByRole("button", { name: "a.js" });
+  expect(source).toHaveAttribute("data-code-move-path", "a.js");
+  fireEvent.click(source);
+  await waitFor(() => expect(file).toHaveBeenCalledWith(project.id, "a.js", false));
+  const docs = tree.querySelector('[data-code-folder-path="docs"]')!;
+  const drag = treeDrag(source);
+  drag.over(docs);
+  await waitFor(() => expect(docs).toHaveAttribute("data-tree-drop-active"));
+  drag.drop(docs);
+  expect(moveEntry).toHaveBeenCalledWith(project.id, "a.js", "docs");
+  await waitFor(() => expect(file).toHaveBeenCalledWith(project.id, "docs/a.js", false));
+  const nested = await within(tree).findByTitle("docs/a.js");
+  const list = tree.closest(".code-review-file-list")!;
+  const back = treeDrag(nested);
+  back.over(list);
+  expect(list).toHaveAttribute("data-tree-can-root");
+  back.drop(list);
+  expect(moveEntry).toHaveBeenLastCalledWith(project.id, "docs/a.js", "");
+  await within(tree).findByTitle("a.js");
+  expect(list).not.toHaveAttribute("data-tree-can-root");
+});
+
+it("tree drag expands hovered folders and rejects self, descendants, files, no-ops and canceled drags", async ({ onTestFinished }) => {
+  onTestFinished(() => { Reflect.deleteProperty(document, "elementFromPoint"); });
+  const project = { id: "drag-folder", key: "drag-folder", name: "Drag", git: "folder", baseline: null } as const;
+  const moveEntry = vi.fn<NonNullable<CodeReviewPlatform["moveEntry"]>>().mockRejectedValue("codeReviewEntryExists");
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: vi.fn(), file: vi.fn(), moveEntry,
+    directory: (_, path) => Promise.resolve({ limited: false, entries: path === "" ? [
+      { name: "src", path: "src", directory: true, compactSegments: ["domain", "client"] },
+      { name: "archive", path: "archive", directory: true },
+      { name: "a.js", path: "a.js", directory: false },
+    ] : path === "archive" ? [{ name: "nested", path: "archive/nested", directory: true }] : [] }),
+  });
+  const tree = await screen.findByRole("tree", { name: "Files" });
+  const archive = within(tree).getByRole("button", { name: "archive" });
+  const domain = tree.querySelector('[data-code-folder-path="src/domain"]')!;
+  const row = within(tree).getByRole("button", { name: "src / domain / client" });
+  for (const target of [row, domain, tree.querySelector('[data-code-folder-path="src"]')!, within(tree).getByTitle("a.js")]) {
+    const invalid = treeDrag(domain);
+    invalid.over(target);
+    expect(target).not.toHaveAttribute("data-tree-drop-active");
+    invalid.drop(target);
+  }
+  const canceled = treeDrag(domain);
+  canceled.over(archive);
+  canceled.end();
+  expect(archive).not.toHaveAttribute("data-tree-drop-active");
+  canceled.drop(archive);
+  expect(moveEntry).not.toHaveBeenCalled();
+  const drag = treeDrag(domain);
+  drag.over(archive);
+  const nested = await within(tree).findByTitle("archive/nested", {}, { timeout: 2000 });
+  drag.over(nested);
+  drag.drop(nested);
+  expect(moveEntry).toHaveBeenCalledWith(project.id, "src/domain", "archive/nested");
+  expect(await screen.findByText("A file or folder with this name already exists.")).toBeVisible();
+  expect(domain).toBeVisible();
 });
 
 it("renames the chosen folder in a compact path inline and restores the row on Escape", async () => {
@@ -3607,4 +3876,157 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
   fireEvent.click(reopenedTrigger);
   const restoredPopover = within(await screen.findByRole("region", { name: "Commit changes" }));
   expect(restoredPopover.getByRole("textbox", { name: "Commit message" })).toHaveValue("feat: commit staged only");
+});
+
+const autoSavePreference = "nodalstudio:code-review:auto-save";
+
+function editableWorkspace(saveEdit: NonNullable<CodeReviewPlatform["saveEdit"]>) {
+  const project = { id: "local", key: "editable", name: "Local", git: "folder", baseline: null } as const;
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ limited: false, entries: ["code.ts", "other.txt", "binary.dat"].map((name) => ({ name, path: name, directory: false })) }),
+    file: (_, path) => Promise.resolve({
+      editVersion: path !== "binary.dat" ? "v1" : undefined,
+      before: null, after: path === "binary.dat" ? { state: "binary" } : { state: "text", text: "original" }, evidence: null, indexOnly: false,
+    }),
+    saveEdit,
+  };
+  renderWorkspace(api);
+  return api;
+}
+
+it("keeps edits and undo history across tabs, protects close, and saves only the submitted version", async ({ onTestFinished }) => {
+  localStorage.setItem(autoSavePreference, "false");
+  onTestFinished(() => localStorage.removeItem(autoSavePreference));
+  let finish!: (version: string) => void;
+  const save = vi.fn<NonNullable<CodeReviewPlatform["saveEdit"]>>()
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+    .mockResolvedValueOnce("v3");
+  editableWorkspace(save);
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  fireEvent.click(tree.getByRole("button", { name: "code.ts" }));
+  await screen.findByRole("textbox", { name: "code.ts" });
+  expect(screen.queryByRole("button", { name: /^(Save|Edit file|Discard changes)$/ })).toBeNull();
+  const dirtyTab = () => document.querySelector(".code-review-tab[data-dirty]");
+  const editor = () => EditorView.findFromDOM(screen.getByRole("textbox", { name: "code.ts" }))!;
+  expect(editor().state.readOnly).toBe(false);
+  act(() => editor().dispatch({ changes: { from: 8, insert: "!" } }));
+  expect(save).not.toHaveBeenCalled();
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(false);
+  fireEvent.click(tree.getByRole("button", { name: "other.txt" }));
+  await screen.findByRole("textbox", { name: "other.txt" });
+  const tabs = within(screen.getByRole("navigation", { name: "Open files" }));
+  fireEvent.click(tabs.getByRole("button", { name: /^code\.ts/, current: false }));
+  await screen.findByRole("textbox", { name: "code.ts" });
+  expect(editor().state.doc.toString()).toBe("original!");
+  expect(dirtyTab()).toHaveTextContent("code.ts");
+  fireEvent.keyDown(editor().contentDOM, { key: "z", ctrlKey: true });
+  expect(editor().state.doc.toString()).toBe("original");
+  expect(dirtyTab()).toBeNull();
+  act(() => editor().dispatch({ changes: { from: 8, insert: "1" } }));
+  fireEvent.click(tabs.getByRole("button", { name: "Close code.ts" }));
+  const confirm = screen.getByRole("dialog", { name: "Save changes before closing?" });
+  fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+  fireEvent.keyDown(editor().contentDOM, { key: "s", metaKey: true });
+  fireEvent.keyDown(editor().contentDOM, { key: "s", metaKey: true });
+  expect(save).toHaveBeenCalledExactlyOnceWith("local", "code.ts", "original1", "v1");
+  act(() => editor().dispatch({ changes: { from: 9, insert: "2" } }));
+  await act(async () => { finish("v2"); await Promise.resolve(); });
+  expect(dirtyTab()).toHaveTextContent("code.ts");
+  fireEvent.keyDown(editor().contentDOM, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(dirtyTab()).toBeNull());
+  expect(save).toHaveBeenLastCalledWith("local", "code.ts", "original12", "v2");
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true);
+  expect(editor().state.doc.toString()).toBe("original12");
+});
+
+it("retains the working buffer on a disk conflict and requires explicit discard", async () => {
+  editableWorkspace(vi.fn().mockRejectedValue("conflict"));
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  fireEvent.click(tree.getByRole("button", { name: "binary.dat" }));
+  await screen.findByText(/binary file/i);
+  expect(screen.queryByRole("button", { name: "Edit file" })).toBeNull();
+  fireEvent.click(tree.getByRole("button", { name: "code.ts" }));
+  await screen.findByRole("textbox", { name: "code.ts" });
+  const editor = EditorView.findFromDOM(screen.getByRole("textbox", { name: "code.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 0, to: 8, insert: "mine" } }));
+  fireEvent.keyDown(editor.contentDOM, { key: "s", ctrlKey: true });
+  expect(await screen.findByRole("alert")).toHaveTextContent("changed on disk");
+  expect(editor.state.doc.toString()).toBe("mine");
+  fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+  const dialog = screen.getByRole("dialog", { name: "Discard unsaved changes?" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Discard changes" }));
+  expect(await screen.findByRole("textbox", { name: "code.ts" })).toHaveTextContent("original");
+});
+
+it("auto-saves by default after a pause and remembers opting out", async () => {
+  const save = vi.fn().mockResolvedValue("v2");
+  const key = autoSavePreference;
+  localStorage.removeItem(key);
+  try {
+    editableWorkspace(save);
+    const tree = within(await screen.findByRole("tree", { name: "Files" }));
+    fireEvent.click(tree.getByRole("button", { name: "code.ts" }));
+    const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "code.ts" }))!;
+    act(() => editor.dispatch({ changes: { from: 8, insert: "1" } }));
+    act(() => editor.dispatch({ changes: { from: 9, insert: "2" } }));
+    expect(save).not.toHaveBeenCalled();
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith("local", "code.ts", "original12", "v1"), { timeout: 2400 });
+    expect(editor.state.doc.toString()).toBe("original12");
+    fireEvent.click(screen.getByRole("button", { name: "View options" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Auto Save", checked: true }));
+    expect(localStorage.getItem(key)).toBe("false");
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
+it("flushes default auto-save on close without dropping another tab opened during the write", async () => {
+  let finish!: (version: string) => void;
+  const save = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
+  editableWorkspace(save);
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  fireEvent.click(tree.getByRole("button", { name: "code.ts" }));
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "code.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 8, insert: "!" } }));
+  fireEvent.click(screen.getByRole("button", { name: "Close code.ts" }));
+  expect(screen.queryByRole("dialog", { name: "Save changes before closing?" })).toBeNull();
+  expect(save).toHaveBeenCalledExactlyOnceWith("local", "code.ts", "original!", "v1");
+  fireEvent.click(tree.getByRole("button", { name: "other.txt" }));
+  await screen.findByRole("textbox", { name: "other.txt" });
+  await act(async () => { finish("v2"); await Promise.resolve(); });
+  expect(screen.queryByRole("button", { name: "Close code.ts" })).toBeNull();
+  expect(screen.getByRole("textbox", { name: "other.txt" })).toBeVisible();
+});
+
+it("wraps long lines in place, remembers the setting, and preserves edits and undo", async () => {
+  const key = "nodalstudio:code-review:word-wrap";
+  localStorage.removeItem(key);
+  const save = vi.fn();
+  try {
+    const api = editableWorkspace(save);
+    const tree = within(await screen.findByRole("tree", { name: "Files" }));
+    fireEvent.click(tree.getByRole("button", { name: "code.ts" }));
+    const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "code.ts" }))!;
+    act(() => editor.dispatch({ changes: { from: 8, insert: "x".repeat(200) }, selection: { anchor: 190 } }));
+    fireEvent.click(screen.getByRole("button", { name: "View options" }));
+    const wrap = screen.getByRole("menuitemcheckbox", { name: "Word Wrap", checked: false });
+    expect(wrap).toHaveTextContent(/Alt\+Z|⌥Z/);
+    fireEvent.click(wrap);
+    expect(editor.contentDOM).toHaveClass("cm-lineWrapping");
+    expect(editor.state.doc.lines).toBe(1);
+    expect(editor.state.selection.main.head).toBe(190);
+    fireEvent.keyDown(editor.contentDOM, { key: "z", ctrlKey: true });
+    expect(editor.state.doc.toString()).toBe("original");
+    expect(save).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).toBe("true");
+    fireEvent(window, new Event(codeShortcutEvent("new-draft"), { cancelable: true }));
+    expect(screen.getByRole("textbox", { name: "Untitled-1" })).toHaveClass("cm-lineWrapping");
+    const fresh = renderWorkspace({ ...api, current: () => Promise.resolve({ id: "another", key: "another", name: "Other", git: "folder", baseline: null }) });
+    const options = await within(fresh.container).findByRole("button", { name: "View options" });
+    fireEvent.click(options);
+    expect(screen.getByRole("menuitemcheckbox", { name: "Word Wrap", checked: true })).toBeVisible();
+  } finally {
+    localStorage.removeItem(key);
+  }
 });

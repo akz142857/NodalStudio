@@ -115,6 +115,7 @@ mod system_appearance;
 mod table_ddl;
 mod table_row_counts;
 mod table_understanding;
+mod text_file;
 mod update_backups;
 mod updates;
 mod upgrade_celebration;
@@ -2586,6 +2587,8 @@ pub fn run() {
             });
             #[cfg(not(feature = "mac-app-store"))]
             commands::agent_orchestrator_mcp::pipeline::start_scheduler(app.handle().clone());
+            #[cfg(all(debug_assertions, feature = "lead-desktop-qa", not(feature = "mac-app-store")))]
+            commands::agent_orchestrator_mcp::pipeline::stress::start(app.handle().clone());
             app.manage(database_export::Jobs::default());
             purchase::start(app.handle().clone());
             connection_sync::folder::start(app.handle().clone());
@@ -2664,6 +2667,8 @@ pub fn run() {
                 get_runtime_info,
                 #[cfg(target_os = "macos")]
                 desktop_menu::quit_from_keyboard,
+                #[cfg(target_os = "macos")]
+                desktop_menu::sync_code_view_menu,
                 #[cfg(target_os = "macos")]
                 get_system_accent,
                 startup_window::set_window_theme_background,
@@ -2768,6 +2773,7 @@ pub fn run() {
                 commands::agent_tools::detect_native_agent_tools,
                 commands::agent_tools::list_native_agent_models,
                 commands::agent_tools::launch_native_agent_tool,
+                commands::agent_cli_driver::set_lead_demand,
                 commands::agent_cli_driver::run_agent_cli_turn,
                 commands::agent_cli_driver::cancel_agent_cli_turn,
                 commands::agent_cli_driver::respond_codex_native_approval,
@@ -2814,6 +2820,8 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::prepare_resume_agent_orchestrator_plan,
                 commands::agent_orchestrator_mcp::compute_workspace_diff_fingerprint,
                 #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::lead::lead_execution,
+                #[cfg(not(feature = "mac-app-store"))]
                 commands::agent_orchestrator_mcp::pipeline::get_agent_pipeline,
                 #[cfg(not(feature = "mac-app-store"))]
                 commands::agent_orchestrator_mcp::pipeline::delivery::get_agent_pipeline_handoff,
@@ -2833,6 +2841,7 @@ pub fn run() {
                 code_view::search::stream_code_review_search,
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
+                code_view::edit::save_code_edit,
                 #[cfg(all(
                     target_os = "macos",
                     not(feature = "code-syntax-only"),

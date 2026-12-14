@@ -17,6 +17,7 @@ export interface PipelinePlan {
   taskId: string;
   worktreePath: string;
   paused: boolean;
+  taskCancelled?: boolean;
 }
 
 export interface PipelineRun {
@@ -103,6 +104,7 @@ export interface PipelineEvent {
 }
 
 export interface ProjectPipeline {
+  leadRequests?: import("./lead-execution").LeadRequest[];
   policy?: PipelinePolicy;
   limits: PipelineProjectLimits;
   testCommand?: PipelineTestCommand | null;
