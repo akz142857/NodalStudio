@@ -34,10 +34,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 mod fingerprint;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) use fingerprint::compute_workspace_fingerprint;
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) use fingerprint::proposal_baseline;
 #[cfg(test)]
 use fingerprint::{MAX_UNTRACKED_BYTES, compute_workspace_fingerprint_sync};
-#[cfg(any(test, not(feature = "mac-app-store")))]
-pub(crate) use fingerprint::{compute_workspace_fingerprint, proposal_baseline};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(test, not(feature = "mac-app-store")))]
