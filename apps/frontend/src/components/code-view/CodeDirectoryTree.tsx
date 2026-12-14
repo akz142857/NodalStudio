@@ -2,6 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSPropert
 import { useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import type { CodeReviewChange, CodeReviewCompactFolders, CodeReviewPlatform } from "../../platform/code-review";
+import { CODE_SHORTCUTS, formatCommandShortcut } from "../command-shortcuts";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { FileTreeRow, InlineEntryField, type InlineEntryEdit } from "./FileTreeEntry";
@@ -43,11 +44,17 @@ function folderRow(entry: TreeEntry, changedPaths: ChangedPaths, showHidden: boo
   return { names, paths, tail: path };
 }
 
-export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolders, toggleHidden, confirmPaste }: {
+export function FileViewOptions({ compactFolders, showHidden, hideGitIgnored, toggleCompactFolders, toggleHidden, toggleHideGitIgnored, wordWrap, toggleWordWrap, autoSave, toggleAutoSave, confirmPaste }: {
   compactFolders: boolean;
   showHidden: boolean;
+  hideGitIgnored: boolean;
   toggleCompactFolders: () => void;
   toggleHidden: () => void;
+  toggleHideGitIgnored: () => void;
+  wordWrap: boolean;
+  toggleWordWrap: () => void;
+  autoSave: boolean;
+  toggleAutoSave?: () => void;
   confirmPaste?: { checked: boolean; toggle: () => void };
 }) {
   const { t } = useI18n();
@@ -65,6 +72,10 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
       actions={[
         { label: t("codeReview.compactFolders"), checked: compactFolders, checkbox: true, run: toggleCompactFolders },
         { label: t("codeReview.showHidden"), checked: showHidden, checkbox: true, run: toggleHidden },
+        { label: t("codeReview.hideGitIgnored"), checked: hideGitIgnored, checkbox: true, run: toggleHideGitIgnored },
+        { label: t("codeReview.wordWrap"), checked: wordWrap, checkbox: true, separatorBefore: true, run: toggleWordWrap,
+          trailing: <kbd className="schema-menu-shortcut" aria-hidden="true">{formatCommandShortcut(CODE_SHORTCUTS["word-wrap"])}</kbd> },
+        ...(toggleAutoSave ? [{ label: t("codeReview.edit.autoSave"), checked: autoSave, checkbox: true, run: toggleAutoSave }] : []),
         ...(confirmPaste ? [{ label: t("codeReview.files.confirmFinderPaste"), checked: confirmPaste.checked, checkbox: true, run: confirmPaste.toggle }] : []),
       ]} onClose={(restoreFocus) => {
         setAnchor(undefined);
@@ -75,7 +86,7 @@ export function FileViewOptions({ compactFolders, showHidden, toggleCompactFolde
 
 const noChangedPaths: ChangedPaths = new Map();
 
-export function DirectoryTree({ api, projectId, path, depth = 0, active, focusedKey, onFocusRow, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, compact, changedPaths = noChangedPaths, expanded, onToggle, inlineEdit, emptyMessage, showLoading = true, onRefreshError, readDirectory = true, dropFolders }: {
+export function DirectoryTree({ api, projectId, path, depth = 0, active, focusedKey, onFocusRow, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal, showHidden, hideGitIgnored = false, compact, changedPaths = noChangedPaths, expanded, onToggle, inlineEdit, emptyMessage, showLoading = true, onRefreshError, readDirectory = true, dropFolders }: {
   api: Pick<CodeReviewPlatform, "directory">;
   projectId: string;
   path: string;
@@ -89,6 +100,7 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
   onFolderMenu?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => void;
   reveal?: { path: string };
   showHidden: boolean;
+  hideGitIgnored?: boolean;
   compact?: CodeReviewCompactFolders;
   changedPaths?: ChangedPaths;
   expanded: ReadonlySet<string>;
@@ -134,7 +146,9 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
   // Changes can contain files absent from the working tree, including a deleted directory's last file.
   const entries = missing.length === 0 ? workingEntries : [...workingEntries, ...missing].sort((a, b) =>
     Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name));
-  const visible = entries.filter((entry) => showHidden || !entry.name.startsWith("."));
+  const visible = entries.filter((entry) =>
+    (showHidden || !entry.name.startsWith(".")) &&
+    (!hideGitIgnored || !entry.ignored || changed?.has(treeEntryKey(entry))));
   const isRoot = path === "";
   const firstFileIndex = visible.findIndex((entry) => !entry.directory);
   const inlineInsertIndex = !newEntry ? -1
@@ -144,7 +158,9 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
   const renderEntry = (entry: TreeEntry, index: number) => {
       const key = treeEntryKey(entry);
       const kind = changed?.get(key)?.kind;
-      const status = kind ? t(entry.directory ? folderStatusMessage[kind] : `codeReview.kind.${kind}`) : undefined;
+      const ignored = !kind && entry.ignored;
+      const status = kind ? t(entry.directory ? folderStatusMessage[kind] : `codeReview.kind.${kind}`)
+        : ignored ? t("codeReview.gitIgnored") : undefined;
       const onDisk = present.has(key);
       const isOpen = expanded.has(entry.path);
       const isCurrent = entry.path === active;
@@ -169,7 +185,8 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
           data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
           data-code-drop-folder={dropFolders && entry.directory && onDisk ? tail : undefined}
           data-folder-change={entry.directory ? kind : undefined}
-          data-has-status={status ? "true" : undefined}
+          data-ignored={ignored || undefined}
+          data-has-status={kind ? "true" : undefined}
           ref={reveal && paths.includes(reveal.path) ? revealRow : undefined}
           onFocus={() => onFocusRow?.(key)}
           onMenu={menu || undefined}
@@ -199,7 +216,7 @@ export function DirectoryTree({ api, projectId, path, depth = 0, active, focused
         {entry.directory && isOpen && <DirectoryTree api={api} projectId={projectId} path={tail} depth={depth + 1} active={active}
           focusedKey={focusedKey} onFocusRow={onFocusRow} onPickPasteFolder={onPickPasteFolder} onOpen={onOpen}
           onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}
-          showHidden={showHidden} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
+          showHidden={showHidden} hideGitIgnored={hideGitIgnored} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
           inlineEdit={inlineEdit} emptyMessage={emptyMessage} showLoading={showLoading} onRefreshError={onRefreshError}
           readDirectory={onDisk || Boolean(readDirectory && directory.data?.limited)} dropFolders={dropFolders} />}
       </li>;

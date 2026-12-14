@@ -1146,7 +1146,17 @@ export interface SaveNetworkTableChangesResult {
 
 export interface QueryExportInput { locale?: "en" | "zh-CN"; result: QueryExecutionResult; format: "csv" | "json" | "xlsx" | "sql" | "markdown"; selectedRows: number[] | null; protectFormulas: boolean; tableName?: string; dialect?: DatabaseType }
 
+export type CodeViewAction = "command-palette" | "files" | "project-search" | "changes" | "word-wrap";
+export interface CodeViewMenuState {
+  project: boolean;
+  search: boolean;
+  git: boolean;
+  wordWrap: boolean;
+}
+
 export interface NodalStudioPlatform {
+  onNativeCodeView?(callback: (action: CodeViewAction) => void): Promise<() => void>;
+  syncCodeViewMenu?(state: CodeViewMenuState | null): Promise<void>;
   onNativeCloseShortcut?(callback: (closeWindow: () => void) => void): Promise<() => void>;
   quitFromKeyboard?(): Promise<void>;
   onWriteAuditFailure?(callback: (id: string) => void): Promise<() => void>;

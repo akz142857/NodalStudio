@@ -909,6 +909,12 @@
 .code-review [data-status="recheck"] { color: var(--ds-warning); }
 
 .code-review-tree button[data-has-status="true"] { grid-template-columns: 12px 16px minmax(0, 1fr) 16px; }
+.code-review-tree button[data-code-row][data-ignored]:not([aria-current="true"]) {
+  color: var(--ds-tertiary);
+}
+.code-review-tree button[data-code-row][data-ignored] :is(.code-review-folder-icon, .code-review-tree-file-icon, .code-review-disclosure, .code-review-compact-prefix) {
+  color: inherit;
+}
 .code-review-compact-name { display: flex; align-items: baseline; gap: 3px; min-width: 0; overflow: hidden; }
 .code-review-compact-prefix { flex: 0 1 auto; color: var(--ds-secondary); }
 .code-review-compact-separator { flex: none; color: var(--ds-tertiary); }

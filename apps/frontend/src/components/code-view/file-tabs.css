@@ -104,6 +104,16 @@
 .code-review-tab:focus-within .code-review-tab-close { opacity: 1; }
 .code-review-tab-close.icon-button > svg { width: 11px; height: 11px; }
 
+.code-review-tab[data-dirty] .code-review-tab-close { opacity: 1; }
+.code-review-tab[data-dirty]:not(:hover) :is(.code-review-tab-close, .code-review-tab-pin-badge):not(:focus-visible) > svg { display: none; }
+.code-review-tab[data-dirty]:not(:hover) :is(.code-review-tab-close, .code-review-tab-pin-badge):not(:focus-visible)::after {
+  content: "";
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 @media (forced-colors: active) {
   .code-review-tab:has([aria-current="true"]) { outline: 1px solid Highlight; outline-offset: -2px; }
 }

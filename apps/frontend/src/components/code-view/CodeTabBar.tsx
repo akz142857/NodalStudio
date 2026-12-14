@@ -42,6 +42,7 @@ interface CodeTabBarProps {
   tabState: CodeTabState;
   active: string | undefined;
   displayPathFor: (key: string) => string;
+  dirtyFor?: (key: string) => boolean;
   statusFor: (key: string) => TabReviewStatusInfo | undefined;
   statusLabelFor?: (key: string) => string | undefined;
   onSelectTab: (key: string) => void;
@@ -100,6 +101,7 @@ export function CodeTabBar({
   tabState,
   active,
   displayPathFor,
+  dirtyFor,
   statusFor,
   statusLabelFor,
   onSelectTab,
@@ -619,6 +621,7 @@ export function CodeTabBar({
     return (
       <div
         className="code-review-tab"
+        data-dirty={dirtyFor?.(key) || undefined}
         key={key}
         data-tab-key={key}
         data-tab-group-id={group?.id}
@@ -641,7 +644,7 @@ export function CodeTabBar({
         <FileTabButton
           path={path}
           label={label}
-          title={tooltip}
+          title={dirtyFor?.(key) ? [tooltip, statusLabelFor?.(key)].join(" · ") : tooltip}
           active={isActive}
           tone={tone}
           status={statusLabelFor?.(key)}

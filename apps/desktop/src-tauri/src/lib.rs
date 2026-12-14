@@ -115,6 +115,7 @@ mod system_appearance;
 mod table_ddl;
 mod table_row_counts;
 mod table_understanding;
+mod text_file;
 mod update_backups;
 mod updates;
 mod upgrade_celebration;
@@ -2667,6 +2668,8 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 desktop_menu::quit_from_keyboard,
                 #[cfg(target_os = "macos")]
+                desktop_menu::sync_code_view_menu,
+                #[cfg(target_os = "macos")]
                 get_system_accent,
                 startup_window::set_window_theme_background,
                 purchase::get_purchase_status,
@@ -2838,6 +2841,7 @@ pub fn run() {
                 code_view::search::stream_code_review_search,
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
+                code_view::edit::save_code_edit,
                 #[cfg(all(
                     target_os = "macos",
                     not(feature = "code-syntax-only"),

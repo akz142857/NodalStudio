@@ -6,7 +6,7 @@ import { App } from "./App";
 import { getPlatform } from "./platform";
 import type { CaptureSnapshotResult } from "./platform";
 import * as localAgentSessions from "./platform/local-agent-sessions";
-import type { ConnectionFolderStatus, RuntimeInfo } from "./platform/types";
+import type { CodeViewAction, ConnectionFolderStatus, RuntimeInfo } from "./platform/types";
 import { reportSnapshot } from "./test/schema-report-fixture";
 import type { SchemaCanvasProps } from "./components/SchemaCanvas";
 import type { TerminalWorkspaceProps } from "./components/terminal/TerminalWorkspace";
@@ -294,6 +294,56 @@ describe("App capability integration", () => {
       Reflect.deleteProperty(platform, "terminal");
     }
   });
+  it("keeps the native Code View menu in sync with shortcuts and the command palette", async () => {
+    const platform = getPlatform();
+    let nativeView: ((action: CodeViewAction) => void) | undefined;
+    localStorage.setItem("nodalstudio:last-workspace-mode", "explore");
+    const sync = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(platform, "syncCodeViewMenu", { configurable: true, value: sync });
+    Object.defineProperty(platform, "onNativeCodeView", { configurable: true, value: (listener: typeof nativeView) => {
+      nativeView = listener;
+      return Promise.resolve(() => { nativeView = undefined; });
+    } });
+    Object.defineProperty(platform, "codeReview", { configurable: true, value: {
+      current: () => Promise.resolve({ id: "view", key: "view", name: "View project", git: "folder", baseline: null }),
+      changes: () => Promise.resolve({ files: [], limited: false }),
+      directory: () => Promise.resolve({ entries: [{ name: "view.txt", path: "view.txt", directory: false }], limited: false }),
+      file: () => Promise.resolve({ before: null, after: { state: "text", text: "one long line" }, evidence: null, indexOnly: false }),
+      searchContent: () => Promise.resolve({ files: [], limited: false }),
+    } });
+    try {
+      await mount("desktop");
+      expect(sync).toHaveBeenLastCalledWith(null);
+      fireEvent.click(screen.getByRole("button", { name: "Code" }));
+      fireEvent.click(await screen.findByRole("button", { name: "view.txt" }));
+      const editor = await screen.findByRole("textbox", { name: "view.txt" });
+      expect(sync).toHaveBeenLastCalledWith({ project: true, search: true, git: false, wordWrap: false });
+      act(() => nativeView?.("word-wrap"));
+      expect(editor).toHaveClass("cm-lineWrapping");
+      expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ wordWrap: true }));
+      fireEvent.keyDown(editor, { key: "z", code: "KeyZ", altKey: true });
+      expect(editor).not.toHaveClass("cm-lineWrapping");
+      expect(sync).toHaveBeenLastCalledWith(expect.objectContaining({ wordWrap: false }));
+      act(() => nativeView?.("project-search"));
+      expect(document.activeElement).toHaveAttribute("data-code-content-field");
+      act(() => nativeView?.("files"));
+      expect(screen.getByRole("tree", { name: "Files" })).toBeVisible();
+      act(() => nativeView?.("command-palette"));
+      const palette = within(screen.getByRole("dialog", { name: "Command palette" }));
+      fireEvent.change(palette.getByRole("combobox"), { target: { value: "word wrap" } });
+      fireEvent.click(palette.getByRole("option", { name: "Toggle Word Wrap" }));
+      expect(editor).toHaveClass("cm-lineWrapping");
+      fireEvent.click(screen.getByRole("button", { name: "Model" }));
+      expect(sync).toHaveBeenLastCalledWith(null);
+      act(() => nativeView?.("word-wrap"));
+      expect(editor).toHaveClass("cm-lineWrapping");
+    } finally {
+      Reflect.deleteProperty(platform, "onNativeCodeView");
+      Reflect.deleteProperty(platform, "syncCodeViewMenu");
+      Reflect.deleteProperty(platform, "codeReview");
+    }
+  });
+
   it("routes the native Close shortcut to the active Code file and otherwise closes the window", async () => {
     const platform = getPlatform();
     let nativeClose: ((close: () => void) => void) | undefined;

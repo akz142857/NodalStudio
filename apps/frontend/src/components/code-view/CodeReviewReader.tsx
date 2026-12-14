@@ -1,8 +1,9 @@
+import type { CodeEditStore } from "./code-edit-store";
 import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { sql } from "@codemirror/lang-sql";
-import { defaultKeymap, history, historyKeymap, standardKeymap } from "@codemirror/commands";
-import { Compartment, EditorState, Text, type Extension } from "@codemirror/state";
+import { defaultKeymap, history, historyKeymap, indentWithTab, standardKeymap } from "@codemirror/commands";
+import { Compartment, EditorState, StateEffect, Text, type Extension } from "@codemirror/state";
 import { foldGutter, syntaxHighlighting } from "@codemirror/language";
 import { getChunks, goToNextChunk, goToPreviousChunk, uncollapseUnchanged, unifiedMergeView } from "@codemirror/merge";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
@@ -249,10 +250,11 @@ function expandCheckLine(view: EditorView, lineNumber: number) {
   }
 }
 
-export function CodeReviewReader({ path, text, original, sourceBaseline, sourceFileChange, diskBaseline, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
+export function CodeReviewReader({ path, text, edit, original, sourceBaseline, sourceFileChange, diskBaseline, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
   onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false, lineCommentsEnabled = true }: {
   path: string;
   text: string;
+  edit?: { store: CodeEditStore; version: string; onFirstChange?: () => void };
   original?: string;
   sourceBaseline?: string;
   sourceFileChange?: "added" | "deleted";
@@ -322,6 +324,12 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   const normalizedText = useMemo(() => normalizeReviewText(text), [text]);
   const normalizedOriginal = useMemo(() => original === undefined ? undefined : normalizeReviewText(original), [original]);
   const doc = useMemo(() => Text.of(normalizedText.split("\n")), [normalizedText]);
+  const editable = Boolean(edit);
+  const editRef = useRef(edit);
+  useLayoutEffect(() => { editRef.current = edit; }, [edit]);
+  // Refetching a saved file must not replace the live view or its undo stack.
+  const buffer = edit?.store.snapshot().get(path);
+  const initialDoc = buffer?.initialDoc ?? doc;
   const changes = useMemo(() => sourceChanges(doc, sourceBaseline === undefined ? undefined : normalizeReviewText(sourceBaseline), sourceFileChange),
     [doc, sourceBaseline, sourceFileChange]);
   const diskChanges = useMemo(() => sourceChanges(doc, diskBaseline === undefined ? undefined : normalizeReviewText(diskBaseline), undefined),
@@ -336,7 +344,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
     view.focus();
   }, []);
   const syntax = useExtensionSyntax(extensionsApi, extensions, projectId, path, normalizedText, onSyntaxActivity);
-  const tokens = syntax?.tokens;
+  const tokens = buffer?.dirty ? undefined : syntax?.tokens;
   const language = useReaderLanguage(fileExtension(path));
   const highlightsAvailable = Boolean(onReferences);
   const canNavigate = Boolean(onDefinition);
@@ -368,13 +376,13 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
     const syntaxSlot = contributedSyntax.current;
     const { readPosition: restore, onPosition: remember } = location.current;
     const saved = restore?.();
-    const document = normalizedText;
+    const store = editRef.current?.store;
     const autoFirstChange = !saved && normalizedOriginal === undefined && changesRef.current.length > 0
-      ? doc.line(Math.min(changesRef.current[0].from, doc.lines)).from
+      ? initialDoc.line(Math.min(changesRef.current[0].from, initialDoc.lines)).from
       : undefined;
     const selection = saved ? {
-      anchor: Math.min(saved.anchor, document.length),
-      head: Math.min(saved.head, document.length),
+      anchor: Math.min(saved.anchor, initialDoc.length),
+      head: Math.min(saved.head, initialDoc.length),
     } : autoFirstChange !== undefined ? { anchor: autoFirstChange, head: autoFirstChange } : undefined;
     const updateCursor = (state: EditorState) => {
       const head = state.selection.main.head;
@@ -388,58 +396,69 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
       setScopes((previous) => previous.length === next.length && previous.every((scope, index) =>
         scope.from === next[index].from && scope.text === next[index].text) ? previous : next);
     });
-    const view = new EditorView({
-      parent: host.current,
-      scrollTo: saved?.length === document.length ? saved.scroll
-        : selection ? EditorView.scrollIntoView(selection.head, { y: "center" }) : undefined,
-      state: EditorState.create({
-        doc,
-        selection,
-        extensions: [
-          EditorState.readOnly.of(true),
-          phrasesSlot.of(readerPhrases(translator.current)),
-          EditorView.editable.of(false),
-          EditorView.contentAttributes.of({ "aria-label": path, "aria-readonly": "true", role: "textbox", tabindex: "0" }),
-          debuggerSlot.current.of([]),
-          wrapping.current.of([]),
-          lineNumbers(),
-          lineCommentsSlot.current.of([]),
-          ...(normalizedOriginal === undefined ? [foldGutter()] : []),
-          highlightActiveLine(),
-          highlightActiveLineGutter(),
-          sourceChangesSlot.current.of([]),
-          diskUpdatesSlot.current.of([]),
-          diffHunkNavSlot.current.of([]),
-          stickyScroll,
-          EditorView.scrollMargins.of(() => ({ top: sticky.current?.offsetHeight ?? 0 })),
-          EditorView.updateListener.of((update) => { if (update.selectionSet) updateCursor(update.state); }),
-          search({ createPanel: createCodeFindPanel }),
-          ...(highlightsAvailable ? [codeReferenceHighlights((position) =>
-            location.current.onReferences?.(position, document) ?? Promise.resolve([]))] : []),
-          keymap.of([...readerSearchKeys, ...readerArrowKeys]),
-          keymap.of([
-            { key: "F12", run: (view) => definitionAt(view, view.state.selection.main.head) },
-            { key: "Alt-ArrowLeft", run: () => {
-              const back = location.current.onBack;
-              if (!back) return false;
-              back();
-              return true;
-            } },
-          ]),
-          ...(canNavigate ? [codeDefinitionLinks(definitionAt)] : []),
-          sourceTheme,
-          // CodeMirror caches deleted-line widgets when the merge view is created.
-          language,
-          syntaxSlot.of([]),
-          syntaxHighlighting(sqlHighlightStyle),
-          ...(normalizedOriginal === undefined ? [] : unifiedMergeView({
-            original: normalizedOriginal,
-            mergeControls: false,
-            collapseUnchanged: reviewDiffCollapse,
-            diffConfig: reviewDiffConfig,
-          })),
-        ],
+    const extensions: Extension[] = [
+      EditorState.readOnly.of(!editable),
+      ...(store ? [history(), EditorView.domEventHandlers({
+        compositionstart: () => store.setComposing(path, true),
+        compositionend: () => store.setComposing(path, false),
+      })] : []),
+      phrasesSlot.of(readerPhrases(translator.current)),
+      EditorView.editable.of(editable),
+      EditorView.contentAttributes.of({ "aria-label": path, "aria-readonly": String(!editable), spellcheck: "false", autocorrect: "off", autocapitalize: "off", role: "textbox", tabindex: "0" }),
+      debuggerSlot.current.of([]),
+      wrapping.current.of([]),
+      lineNumbers(),
+      lineCommentsSlot.current.of([]),
+      ...(normalizedOriginal === undefined ? [foldGutter()] : []),
+      highlightActiveLine(),
+      highlightActiveLineGutter(),
+      sourceChangesSlot.current.of([]),
+      diskUpdatesSlot.current.of([]),
+      diffHunkNavSlot.current.of([]),
+      stickyScroll,
+      EditorView.scrollMargins.of(() => ({ top: sticky.current?.offsetHeight ?? 0 })),
+      EditorView.updateListener.of((update) => {
+        if (update.selectionSet || update.docChanged) updateCursor(update.state);
+        const editing = editRef.current;
+        if (!update.docChanged || !editing) return;
+        const first = !editing.store.snapshot().has(path);
+        editing.store.change(path, editing.version, initialDoc, update.state);
+        if (first) editing.onFirstChange?.();
       }),
+      search({ createPanel: createCodeFindPanel }),
+      ...(highlightsAvailable ? [codeReferenceHighlights((position) =>
+        location.current.onReferences?.(position, view.state.doc.toString()) ?? Promise.resolve([]))] : []),
+      keymap.of([...readerSearchKeys, ...(editable ? [...historyKeymap, ...defaultKeymap, indentWithTab] : readerArrowKeys)]),
+      keymap.of([
+        { key: "F12", run: (view) => definitionAt(view, view.state.selection.main.head) },
+        { key: "Alt-ArrowLeft", run: () => {
+          const back = location.current.onBack;
+          if (!back) return false;
+          back();
+          return true;
+        } },
+      ]),
+      ...(canNavigate ? [codeDefinitionLinks(definitionAt)] : []),
+      sourceTheme,
+      // CodeMirror caches deleted-line widgets when the merge view is created.
+      language,
+      syntaxSlot.of([]),
+      syntaxHighlighting(sqlHighlightStyle),
+      ...(normalizedOriginal === undefined ? [] : unifiedMergeView({
+        original: normalizedOriginal,
+        mergeControls: false,
+        collapseUnchanged: reviewDiffCollapse,
+        diffConfig: reviewDiffConfig,
+      })),
+    ];
+    const restored = store?.snapshot().get(path)?.state;
+    const state = restored
+      ? restored.update({ effects: StateEffect.reconfigure.of(extensions) }).state
+      : EditorState.create({ doc: initialDoc, selection, extensions });
+    const view = new EditorView({
+      parent: host.current, state,
+      scrollTo: saved?.length === state.doc.length ? saved.scroll
+        : selection ? EditorView.scrollIntoView(state.selection.main.head, { y: "center" }) : undefined,
     });
     editor.current = view;
     updateCursor(view.state);
@@ -447,11 +466,15 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
       active = false;
       setScopes([]);
       const { anchor, head } = view.state.selection.main;
+      store?.setComposing(path, false);
+      if (store?.snapshot().has(path)) {
+        store.detach(path, view.state.update({ effects: StateEffect.reconfigure.of([history()]) }).state);
+      }
       remember?.({ anchor, head, length: view.state.doc.length, scroll: view.scrollSnapshot() });
       editor.current = null;
       view.destroy();
     };
-  }, [canNavigate, definitionAt, doc, highlightsAvailable, language, normalizedOriginal, normalizedText, path]);
+  }, [canNavigate, definitionAt, editable, highlightsAvailable, initialDoc, language, normalizedOriginal, path]);
 
   useLayoutEffect(() => {
     editor.current?.dispatch({ effects: phrases.current.reconfigure(readerPhrases(t)) });
@@ -527,7 +550,7 @@ export function CodeReviewReader({ path, text, original, sourceBaseline, sourceF
   useLayoutEffect(() => {
     const view = editor.current;
     if (view) view.dispatch({ effects: debuggerSlot.current.reconfigure(debugSource ? pythonDebugSourceExtension(view.state, debugSource) : []) });
-  }, [canNavigate, debugSource, definitionAt, doc, highlightsAvailable, language, normalizedOriginal, normalizedText, path]);
+  }, [canNavigate, debugSource, definitionAt, editable, highlightsAvailable, initialDoc, language, normalizedOriginal, path]);
 
   useLayoutEffect(() => {
     const view = editor.current;

@@ -1,14 +1,12 @@
-use super::{Path, PathBuf, Serialize, Uuid, Value, json};
+use super::{Path, PathBuf, Serialize, Value, json};
 use crate::code_view::files::{
     open_nested_directory, open_regular_file_nofollow, read_document_media, relative_path,
 };
+use crate::text_file::{self, Document, MAX_TEXT, publish_new};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_fs_ext::MetadataExt;
-use cap_std::fs::{Dir, OpenOptions};
-use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use cap_std::fs::Dir;
 
-const MAX_TEXT: u64 = 2 * 1024 * 1024;
 pub(super) fn is_text(path: &str) -> bool {
     matches!(
         path.rsplit_once('.')
@@ -35,39 +33,6 @@ fn parent(dir: &Dir, path: &str) -> Result<(Dir, String), String> {
     Ok((parent, name))
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Document {
-    pub text: String,
-    pub version: String,
-    bom: bool,
-    crlf: bool,
-}
-// Search needs validated bytes, not a save token or a second normalized copy.
-fn read_bytes(dir: &Dir, name: &str) -> Result<(Vec<u8>, cap_std::fs::Metadata), String> {
-    let (file, meta) =
-        open_regular_file_nofollow(dir, Path::new(name), MAX_TEXT).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::FileTooLarge {
-                "large"
-            } else {
-                "missing"
-            }
-        })?;
-    if meta.nlink() != 1 {
-        return Err("access".into());
-    }
-    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0) + 1);
-    file.take(MAX_TEXT + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| "missing")?;
-    if raw.len() as u64 > MAX_TEXT {
-        return Err("large".into());
-    }
-    if raw.contains(&0) {
-        return Err("encoding".into());
-    }
-    Ok((raw, meta))
-}
 pub(super) fn search_text(dir: &Dir, path: &str) -> Result<String, String> {
     search_document(dir, path).map(|v| v.0)
 }
@@ -86,33 +51,19 @@ pub(super) fn search_document(
 ) -> Result<(String, cap_std::fs::Metadata), String> {
     let (bytes, meta) = if path.contains('/') {
         let (folder, name) = parent(dir, path)?;
-        read_bytes(&folder, &name)?
+        text_file::read_bytes(&folder, &name, MAX_TEXT)?
     } else {
         valid(path)?;
-        read_bytes(dir, path)?
+        text_file::read_bytes(dir, path, MAX_TEXT)?
     };
     Ok((String::from_utf8(bytes).map_err(|_| "encoding")?, meta))
-}
-fn load(dir: &Dir, name: &str) -> Result<Document, String> {
-    let (raw, meta) = read_bytes(dir, name)?;
-    let version = format!("{}-{}-{:x}", meta.dev(), meta.ino(), Sha256::digest(&raw));
-    let raw = std::str::from_utf8(&raw).map_err(|_| "encoding")?;
-    Ok(Document {
-        text: raw
-            .strip_prefix('\u{feff}')
-            .unwrap_or(raw)
-            .replace("\r\n", "\n"),
-        version,
-        bom: raw.starts_with('\u{feff}'),
-        crlf: raw.contains("\r\n"),
-    })
 }
 pub(super) fn read(dir: &Dir, path: &str) -> Result<Document, String> {
     if !is_text(path) {
         return Err("invalid".into());
     }
     let (folder, name) = parent(dir, path)?;
-    load(&folder, &name)
+    text_file::load(&folder, &name, MAX_TEXT)
 }
 
 pub(super) fn media(dir: &Dir, path: &str) -> Result<Value, String> {
@@ -129,58 +80,6 @@ pub(super) fn media(dir: &Dir, path: &str) -> Result<Value, String> {
     )
 }
 
-fn publish_new(from: &Dir, name: &str, to: &Dir, target: &str) -> Result<(), String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return rustix::fs::renameat_with(from, name, to, target, rustix::fs::RenameFlags::NOREPLACE)
-        .map_err(|err| {
-            if err == rustix::io::Errno::EXIST {
-                "exists".into()
-            } else {
-                "write".into()
-            }
-        });
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        if to.symlink_metadata(target).is_ok() {
-            return Err("exists".into());
-        }
-        from.rename(name, to, target).map_err(|_| "write".into())
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn replace_existing(
-    dir: &Dir,
-    tmp: &str,
-    name: &str,
-    expected: &str,
-    written: &str,
-) -> Result<(), String> {
-    use rustix::fs::{RenameFlags, renameat_with};
-    let exchange = || renameat_with(dir, tmp, dir, name, RenameFlags::EXCHANGE);
-    exchange().map_err(|_| "write")?;
-    if load(dir, tmp).is_ok_and(|old| old.version == expected) {
-        let _ = dir.remove_file(tmp);
-        return Ok(());
-    }
-    if load(dir, name).is_ok_and(|current| current.version == written) && exchange().is_ok() {
-        return Err("conflict".into());
-    }
-    // A second writer also changed the new path. Keep the displaced bytes for recovery.
-    Err("displaced".into())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn replace_existing(
-    dir: &Dir,
-    tmp: &str,
-    name: &str,
-    _expected: &str,
-    _written: &str,
-) -> Result<(), String> {
-    dir.rename(tmp, dir, name).map_err(|_| "write".into())
-}
-
 pub(super) fn save(
     dir: &Dir,
     path: &str,
@@ -191,67 +90,7 @@ pub(super) fn save(
         return Err("invalid".into());
     }
     let (folder, name) = parent(dir, path)?;
-    let previous = if let Some(version) = expected {
-        let before = load(&folder, &name).map_err(|_| "conflict")?;
-        if before.version != version {
-            return Err("conflict".into());
-        }
-        Some(before)
-    } else {
-        None
-    };
-    let mut bytes = if previous.as_ref().is_some_and(|p| p.bom) {
-        "\u{feff}".to_owned()
-    } else {
-        String::new()
-    };
-    if previous.as_ref().is_some_and(|p| p.crlf) {
-        bytes.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
-    } else {
-        bytes.push_str(text);
-    }
-    if bytes.len() as u64 > MAX_TEXT {
-        return Err("large".into());
-    }
-    let tmp = format!(".nodal-doc-{}", Uuid::new_v4());
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = folder.open_with(&tmp, &options).map_err(|_| "write")?;
-    let result = (|| {
-        if previous.is_some() {
-            let permissions = folder
-                .symlink_metadata(&name)
-                .map_err(|_| "conflict")?
-                .permissions();
-            if permissions.readonly() {
-                return Err("write".into());
-            }
-            file.set_permissions(permissions).map_err(|_| "write")?;
-        }
-        file.write_all(bytes.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|_| "write")?;
-        drop(file);
-        let written = load(&folder, &tmp)?;
-        if let Some(version) = expected {
-            if load(&folder, &name).map_err(|_| "conflict")?.version != version {
-                return Err("conflict".into());
-            }
-            replace_existing(&folder, &tmp, &name, version, &written.version)?;
-        } else {
-            publish_new(&folder, &tmp, &folder, &name)?;
-        }
-        Ok(written)
-    })();
-    if result.as_ref().is_err_and(|e| e != "displaced") {
-        let _ = folder.remove_file(&tmp);
-    }
-    result
+    text_file::save(&folder, &name, text, expected, MAX_TEXT)
 }
 
 pub(super) fn mkdir(dir: &Dir, path: &str) -> Result<(), String> {
@@ -411,7 +250,7 @@ mod tests {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             assert_eq!(
-                replace_existing(
+                text_file::replace_existing(
                     &dir,
                     "candidate.md",
                     "entry.md",

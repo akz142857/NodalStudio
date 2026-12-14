@@ -3,7 +3,8 @@ import { createHandoffInbox, type Receipt } from "./components/agents/agent-hand
 import { tableNodeId } from "./graph/table-identity";
 import { useOntologyDefinitions } from "./components/ontology/use-ontology-definitions";
 import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
-import { createCodeReviewStore } from "./components/code-view/code-review-store";
+import type { CodeViewAction } from "./platform/types";
+import { createCodeReviewStore, useCodeReviewLayout } from "./components/code-view/code-review-store";
 import { WORKSPACE_LEFT_WIDTH } from "./design-system/workspace-layout";
 import { WorkspaceVisibleContext } from "./design-system/workspace-visibility";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
@@ -32,6 +33,7 @@ import { ConnectionEnvironmentBadge } from "./components/ConnectionEnvironmentBa
 import { GlobalReadOnlyControl, GlobalReadOnlyUnlockDialog } from "./components/GlobalReadOnlyControl";
 import { GlobalNote } from "./components/GlobalNote";
 import { useGlobalNote } from "./components/use-global-note";
+import { hasPendingCodeEdits } from "./components/code-view/code-edit-store";
 import { ConfirmQuitShortcut } from "./components/ConfirmQuitShortcut";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { BusinessExplorer } from "./components/BusinessExplorer";
@@ -1861,6 +1863,7 @@ export function App() {
   const bindings = settings.app.shortcuts.bindings;
   const desktopShortcuts = runtime.data?.kind === "desktop";
   const quitFromKeyboard = async () => {
+    if (hasPendingCodeEdits(platform.codeReview)) { switchWorkspace("code"); return t("codeReview.edit.pending"); }
     if (!(await docsQuit.current())) { switchWorkspace("docs"); return t("docs.pending"); }
     if (!(await globalNote.prepareToQuit())) return t("globalNote.quitPending");
     await platform.quitFromKeyboard?.();
@@ -2288,7 +2291,26 @@ export function App() {
     [paletteSessionById, t],
   );
 
+  const codeWordWrap = useCodeReviewLayout(codeLayoutStore, (state) => state.wordWrap);
+  const codeHasProject = Boolean(activeCodeProject.data);
+  const codeCanSearch = codeHasProject && (platform.codeReview?.searchContent !== undefined || platform.codeReview?.streamSearchContent !== undefined);
+  const codeHasGit = activeCodeProject.data?.git === "ready" || activeCodeProject.data?.git === "noBaseline";
+  const codeViewMenu = useMemo(() => codeVisible && !settingsOpen && !ddlPreviewOpen && !commandPaletteOpen
+    ? { project: codeHasProject, search: codeCanSearch, git: codeHasGit, wordWrap: codeWordWrap } : null,
+  [codeVisible, settingsOpen, ddlPreviewOpen, commandPaletteOpen, codeHasProject, codeCanSearch, codeHasGit, codeWordWrap]);
+  useEffect(() => {
+    void platform.syncCodeViewMenu?.(codeViewMenu).catch(() => {});
+  }, [codeViewMenu]);
+
   const commands: AppCommand<WorkspaceCommandId>[] = [
+    { id: "word-wrap", group: "view", icon: "codeDocument", label: t("settings.codeShortcut.wrap"), keywords: "word wrap line wrapping 自动换行 折行",
+      available: codeVisible, shortcut: formatCommandShortcut(CODE_SHORTCUTS["word-wrap"], appleKeyboard) },
+    { id: "files", group: "view", icon: "folder", label: t("codeReview.files"), keywords: "explorer file tree 文件资源管理器 目录树",
+      available: codeVisible && codeHasProject, shortcut: formatCommandShortcut(CODE_SHORTCUTS.files, appleKeyboard) },
+    { id: "project-search", group: "view", icon: "search", label: t("codeReview.searchProject"), keywords: "project search files 项目搜索",
+      available: codeVisible && codeCanSearch, shortcut: formatCommandShortcut(CODE_SHORTCUTS["project-search"], appleKeyboard) },
+    { id: "changes", group: "view", icon: "git", label: t("codeReview.changesLabel"), keywords: "git source control changes 源代码管理 版本控制 改动",
+      available: codeVisible && codeHasGit, shortcut: formatCommandShortcut(CODE_SHORTCUTS.changes, appleKeyboard) },
     { id: "search", group: "view", icon: "search", label: t(mode === "code" ? "codeReview.find" : "navigation.searchSchema"), keywords: "find code table column 搜索 查找 代码 表 字段",
       available: mode === "code" || Boolean(snapshot), shortcut: appShortcut(bindings.focusSearch) },
     ...modeOptions.map(({ command, icon, shortcutLabel, available, value }): AppCommand<WorkspaceCommandId> => ({
@@ -2391,6 +2413,14 @@ export function App() {
           window.dispatchEvent(new Event("nodalstudio:database-new-sql-tab"));
         }
         return;
+      case "word-wrap":
+        if (codeVisible) codeLayoutStore.getState().toggleWordWrap();
+        return;
+      case "files":
+      case "project-search":
+      case "changes":
+        if (codeVisible) dispatchCodeShortcut(id);
+        return;
       case "open-code": return openCodeReview();
       case "open-terminal": return openTerminal();
       case "open-docs": return switchWorkspace("docs");
@@ -2463,6 +2493,15 @@ export function App() {
     return () => window.removeEventListener("nodalstudio:save-reply", receiveDocsReply);
   }, []);
   const nativeNewTab = useEffectEvent(createWorkspaceTab);
+  const nativeCodeView = useEffectEvent((action: CodeViewAction) => {
+    if (!codeViewMenu || document.querySelector("dialog[open], [aria-modal='true']") || hasActiveKeyboardComposition(document.activeElement)) {
+      // macOS checks the item before delivery. Undo that change when a modal owns input.
+      if (action === "word-wrap") void platform.syncCodeViewMenu?.(codeViewMenu).catch(() => {});
+      return;
+    }
+    if (action === "command-palette") openCommandPalette();
+    else runWorkspaceCommand(action);
+  });
   const nativeToggleInspector = useEffectEvent(() => {
     if (!rightSidebarAvailable || settingsOpen || ddlPreviewOpen || commandPaletteOpen
       || document.querySelector("dialog[open], [aria-modal='true']")
@@ -2507,11 +2546,13 @@ export function App() {
     });
     const unlisten = platform.onNativeCloseShortcut?.((closeWindow) => nativeCloseShortcut(closeWindow));
     const unlistenNewTab = platform.onNativeNewTabShortcut?.(() => nativeNewTab());
+    const unlistenCodeView = platform.onNativeCodeView?.((action) => nativeCodeView(action));
     const unlistenToggleInspector = platform.onNativeToggleInspector?.(() => nativeToggleInspector());
     return () => {
       void unlisten?.then((dispose) => dispose(), () => {});
       void unlistenAudit?.then((dispose) => dispose(), () => {});
       void unlistenNewTab?.then((dispose) => dispose(), () => {});
+      void unlistenCodeView?.then((dispose) => dispose(), () => {});
       void unlistenToggleInspector?.then((dispose) => dispose(), () => {});
     };
   }, [translate]);
@@ -4060,7 +4101,7 @@ export function App() {
   );
 }
 
-type WorkspaceCommandId = "open-model" | "open-ontology" | "open-database" | "open-note" | "new-sql-tab" | "open-code" | "open-terminal" | "open-docs" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
+type WorkspaceCommandId = Exclude<CodeViewAction, "command-palette"> | "open-model" | "open-ontology" | "open-database" | "open-note" | "new-sql-tab" | "open-code" | "open-terminal" | "open-docs" | "open-agents" | "search" | "toggle-left" | "toggle-right" | "fit" | "view-all" | "focus-selected"
   | "relayout" | "ddl-preview" | "refresh" | "preflight" | "review" | "settings" | "settings-git" | "settings-ai" | "capabilities"
   | `agent-session:${string}`;
 

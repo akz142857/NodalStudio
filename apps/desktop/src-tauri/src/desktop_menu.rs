@@ -1,7 +1,10 @@
 //! Keep macOS menu shortcuts native while routing workspace actions to the webview.
 use tauri::{
     AppHandle, Emitter, Manager, Wry,
-    menu::{Menu, MenuEvent, MenuItem, Submenu, WINDOW_SUBMENU_ID},
+    menu::{
+        CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+        WINDOW_SUBMENU_ID,
+    },
 };
 
 const CLOSE: &str = "workspace-close";
@@ -13,16 +16,104 @@ const NEW_TAB_LABEL: &str = "New Tab";
 const TOGGLE_INSPECTOR: &str = "workspace-toggle-inspector";
 const TOGGLE_INSPECTOR_EVENT: &str = "nodalstudio-native-toggle-inspector";
 const QUIT: &str = "application-quit";
+const CODE_VIEW_EVENT: &str = "nodalstudio-native-code-view";
+const PALETTE: &str = "code-command-palette";
+const FILES: &str = "code-files";
+const SEARCH: &str = "code-project-search";
+const CHANGES: &str = "code-changes";
+const WRAP: &str = "code-word-wrap";
+
+// Detach Code accelerators when leaving the workspace so other modes keep
+// their own shortcuts. Keep Tauri's fullscreen and inspector items intact.
+pub(crate) struct CodeViewMenu {
+    view: Submenu<Wry>,
+    palette: MenuItem<Wry>,
+    files: MenuItem<Wry>,
+    search: MenuItem<Wry>,
+    changes: MenuItem<Wry>,
+    wrap: CheckMenuItem<Wry>,
+    separators: [PredefinedMenuItem<Wry>; 3],
+}
+
+impl CodeViewMenu {
+    fn new(app: &AppHandle, view: &Submenu<Wry>) -> tauri::Result<Self> {
+        let item = |id, text, shortcut| MenuItem::with_id(app, id, text, true, Some(shortcut));
+        Ok(Self {
+            view: view.clone(),
+            palette: item(PALETTE, "Command Palette…", "Cmd+Shift+P")?,
+            files: item(FILES, "Explorer", "Cmd+Shift+E")?,
+            search: item(SEARCH, "Search", "Cmd+Shift+F")?,
+            changes: item(CHANGES, "Source Control", "Ctrl+Shift+G")?,
+            wrap: CheckMenuItem::with_id(app, WRAP, "Word Wrap", true, false, Some("Alt+Z"))?,
+            separators: [
+                PredefinedMenuItem::separator(app)?,
+                PredefinedMenuItem::separator(app)?,
+                PredefinedMenuItem::separator(app)?,
+            ],
+        })
+    }
+
+    fn sync(&self, state: Option<CodeViewState>) -> tauri::Result<()> {
+        let items: [&dyn IsMenuItem<Wry>; 8] = [
+            &self.palette,
+            &self.separators[0],
+            &self.files,
+            &self.search,
+            &self.changes,
+            &self.separators[1],
+            &self.wrap,
+            &self.separators[2],
+        ];
+        let attached = self.view.get(PALETTE).is_some();
+        if let Some(state) = state {
+            self.files.set_enabled(state.project)?;
+            self.search.set_enabled(state.search)?;
+            self.changes.set_enabled(state.git)?;
+            self.wrap.set_checked(state.word_wrap)?;
+            if !attached {
+                self.view.insert_items(&items, 0)?;
+            }
+        } else if attached {
+            for item in items {
+                self.view.remove(item)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodeViewState {
+    project: bool,
+    search: bool,
+    git: bool,
+    word_wrap: bool,
+}
+
+#[tauri::command]
+pub(crate) fn sync_code_view_menu(
+    menu: tauri::State<'_, CodeViewMenu>,
+    state: Option<CodeViewState>,
+) -> Result<(), String> {
+    menu.sync(state).map_err(|error| error.to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     EmitToMain(&'static str),
+    CodeView(&'static str),
     CloseWindow,
     Quit,
 }
 
 fn menu_action_for_id(id: &str) -> Option<MenuAction> {
     match id {
+        PALETTE => Some(MenuAction::CodeView("command-palette")),
+        FILES => Some(MenuAction::CodeView("files")),
+        SEARCH => Some(MenuAction::CodeView("project-search")),
+        CHANGES => Some(MenuAction::CodeView("changes")),
+        WRAP => Some(MenuAction::CodeView("word-wrap")),
         NEW_TAB => Some(MenuAction::EmitToMain(NEW_TAB_EVENT)),
         TOGGLE_INSPECTOR => Some(MenuAction::EmitToMain(TOGGLE_INSPECTOR_EVENT)),
         CLOSE => Some(MenuAction::EmitToMain(CLOSE_EVENT)),
@@ -86,6 +177,7 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 Some("Cmd+W"),
             )?)?;
         } else if submenu.text()? == "View" {
+            app.manage(CodeViewMenu::new(app, submenu)?);
             submenu.append(&MenuItem::with_id(
                 app,
                 TOGGLE_INSPECTOR,
@@ -115,6 +207,9 @@ pub(super) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
                 let _ = window.emit_to("main", event_name, ());
             }
         }
+        Some(MenuAction::CodeView(action)) => {
+            let _ = app.emit_to("main", CODE_VIEW_EVENT, action);
+        }
         Some(MenuAction::CloseWindow) => {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.close();
@@ -137,6 +232,23 @@ mod tests {
         CLOSE, CLOSE_EVENT, CLOSE_WINDOW, MenuAction, NEW_TAB, NEW_TAB_EVENT, NEW_TAB_LABEL, QUIT,
         TOGGLE_INSPECTOR, TOGGLE_INSPECTOR_EVENT, menu_action_for_id,
     };
+
+    #[test]
+    fn code_view_menu_routes_to_existing_workspace_actions() {
+        for action in [
+            "command-palette",
+            "files",
+            "project-search",
+            "changes",
+            "word-wrap",
+        ] {
+            assert_eq!(
+                menu_action_for_id(&format!("code-{action}")),
+                Some(MenuAction::CodeView(action))
+            );
+        }
+        assert_eq!(menu_action_for_id("code-unknown"), None);
+    }
 
     #[test]
     fn new_tab_menu_item_uses_workspace_new_tab_contract() {

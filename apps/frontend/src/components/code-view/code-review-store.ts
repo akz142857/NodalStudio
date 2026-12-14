@@ -1,3 +1,4 @@
+import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
 import { readPanelWidth, WORKSPACE_DETAIL_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
@@ -8,7 +9,28 @@ export const codeReviewSidebarMinWidth = 280;
 export const codeReviewSidebarMaxWidth = 420;
 const layoutKey = "nodalstudio:code:layout";
 
+const wordWrapKey = "nodalstudio:code-review:word-wrap";
+
+export function readFileViewPreference(key: string, fallback: boolean) {
+  try {
+    const value = localStorage.getItem(key);
+    return value === "true" || (value !== "false" && fallback);
+  } catch { return fallback; }
+}
+
+export function writeFileViewPreference(recordKey: string, enabled: boolean) {
+  const value = String(enabled);
+  try {
+    localStorage.setItem(recordKey, value);
+    syncWorkspaceRecordInBackground({
+      entityType: "user_preference", scopeKey: "global", recordKey, payloadJson: JSON.stringify({ value }),
+    });
+  } catch { /* The current workspace can still use the setting. */ }
+}
+
 export interface CodeReviewLayoutState {
+  wordWrap: boolean;
+  toggleWordWrap: () => void;
   sidebarWidth: number;
   outlineWidth: number;
   dockSizes: Record<ReviewDock, number>;
@@ -28,6 +50,12 @@ function clampSize(value: number, min: number, max: number) {
 
 export function createCodeReviewStore() {
   return createStore<CodeReviewLayoutState>((set, get) => ({
+    wordWrap: readFileViewPreference(wordWrapKey, false),
+    toggleWordWrap: () => {
+      const wordWrap = !get().wordWrap;
+      writeFileViewPreference(wordWrapKey, wordWrap);
+      set({ wordWrap });
+    },
     sidebarWidth: readPanelWidth(`${layoutKey}:sidebar`, WORKSPACE_DETAIL_WIDTH, codeReviewSidebarMinWidth, codeReviewSidebarMaxWidth),
     outlineWidth: readPanelWidth(`${layoutKey}:outline`, 280, codeReviewOutlineMinWidth, codeReviewOutlineMaxWidth),
     dockSizes: {

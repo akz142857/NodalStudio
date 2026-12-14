@@ -1,5 +1,6 @@
 mod analysis;
 mod definition;
+pub(crate) mod edit;
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 pub(crate) mod eslint;
 #[cfg(target_os = "macos")]
