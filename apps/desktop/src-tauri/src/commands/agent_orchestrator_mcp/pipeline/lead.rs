@@ -1,5 +1,10 @@
 //! The desktop UI is the only caller. Deliberately absent from the MCP tool registry.
-use super::*;
+use super::{
+    AppHandle, AppState, Deserialize, HashSet, LocalSnapshotStore, Manager, McpInner,
+    OrchestratorContext, Path, ReviewState, Serialize, State, Uuid, Value, checkout_identity,
+    compute_workspace_fingerprint, emit_change, ensure_remote_ai_allowed, json, normalize_path,
+    safe_store_error, verify_project,
+};
 use crate::code_view::github_git::{
     CreateManagedWorktreeInput, code_review_create_managed_worktree,
 };
@@ -201,9 +206,9 @@ fn empty_base(root: &str) -> Result<String, String> {
             .and_then(|r| r.strip_prefix("refs/heads/nodal/"))
             .ok_or("baseline")?;
         if reference.target() != Some(expected)
-            || !name
+            || name
                 .strip_prefix("lead-")
-                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+                .is_none_or(|id| Uuid::parse_str(id).is_err())
             || repo
                 .find_worktree(name)
                 .and_then(|tree| tree.validate())
@@ -314,6 +319,7 @@ fn checked_files(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_lines)] // Keep receipt validation and confirmation in one command flow.
 pub(crate) async fn lead_execution(
     app: AppHandle,
     window: tauri::WebviewWindow,
@@ -398,11 +404,8 @@ pub(crate) async fn lead_execution(
             // advanced settings UI. Never opt into extra permissions or replace work.
             match (&chat, &display) {
                 (Some(id), None)
-                    if Uuid::parse_str(id).is_ok() && !cross && !online && previous.is_none() =>
-                {
-                    ()
-                }
-                (None, Some(_)) if !standalone => (),
+                    if Uuid::parse_str(id).is_ok() && !cross && !online && previous.is_none() => {}
+                (None, Some(_)) if !standalone => {}
                 _ => return Err(STALE.into()),
             }
             if !app

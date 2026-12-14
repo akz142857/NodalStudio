@@ -153,6 +153,68 @@ async fn persist_task(tx: &mut Tx<'_>, task: &Value, insert: bool) -> Result<()>
     )
 }
 
+async fn validate_lead_proposal(
+    tx: &mut Tx<'_>,
+    input: &Confirmation<'_>,
+    proposal_body: &Value,
+    terms: &Value,
+    topic: &str,
+    revision: i64,
+) -> Result<()> {
+    let &Confirmation {
+        repo,
+        scope,
+        proposal,
+        snapshot,
+        ..
+    } = input;
+    // Only the exact live user turn requesting unchanged execution may
+    // follow a reviewed snapshot. Any other message invalidates it.
+    let valid:bool=sqlx::query_scalar("SELECT EXISTS(
+        SELECT 1 FROM workspace_records w WHERE entity_type='agent_proposal' AND scope_key=?1
+        AND workspace_id='personal' AND visibility='personal' AND deleted_at IS NULL AND record_key=?2 AND payload_json=?3
+        AND NOT EXISTS (SELECT 1 FROM workspace_records n WHERE n.entity_type='agent_proposal'
+          AND n.scope_key=?1 AND n.workspace_id='personal' AND n.deleted_at IS NULL AND n.record_key<>?2
+          AND json_extract(n.payload_json,'$.topic')=?4 AND json_extract(n.payload_json,'$.revision')>=?5)
+        AND (SELECT count(*) FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
+          AND d.workspace_id='personal' AND d.deleted_at IS NULL AND json_extract(d.payload_json,'$.topic')=?4
+          AND json_extract(d.payload_json,'$.status')<>'stopped'
+          AND NOT (d.record_key IS ?8 AND json_extract(d.payload_json,'$.reuses') IS ?2
+            AND json_extract(d.payload_json,'$.status')='done'))=json_array_length(?3,'$.sources')
+        AND NOT EXISTS(SELECT 1 FROM json_each(?3,'$.sources') s WHERE NOT EXISTS (
+          SELECT 1 FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
+          AND d.workspace_id='personal' AND d.deleted_at IS NULL AND d.record_key=s.value
+          AND json_extract(d.payload_json,'$.topic')=?4 AND json_extract(d.payload_json,'$.status')<>'stopped'))
+        AND COALESCE((SELECT revision FROM local_pipeline_policy WHERE repo_key=?6),0)=?7)")
+        .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(revision).bind(repo).bind(terms["policy"].as_i64()).bind(terms["chat"].as_str())
+        .fetch_one(&mut **tx).await?;
+    require(valid && proposal_body["id"] == proposal && proposal_body["status"] == "passed")?;
+    if terms["standalone"] == true {
+        let chat = terms["chat"].as_str().ok_or_else(changed)?;
+        require(
+            proposal_body["baseline"]["head"].is_null()
+                && terms["emptyBase"].is_string()
+                && proposal_body["sources"]
+                    .as_array()
+                    .and_then(|s| s.last())
+                    .and_then(Value::as_str)
+                    == Some(chat)
+                && terms["previous"].is_null()
+                && terms["online"] == false
+                && terms["cross"] == false,
+        )?;
+        let selected: bool = sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM workspace_records WHERE scope_key=?1 AND record_key=?2
+            AND entity_type='agent_discussion' AND workspace_id='personal' AND visibility='personal'
+            AND deleted_at IS NULL AND json_extract(payload_json,'$.topic')=?3
+            AND json_extract(payload_json,'$.originalTopic')=?3 AND json_extract(payload_json,'$.status')='done'
+            AND json_type(payload_json,'$.standalone')='true')")
+            .bind(scope).bind(chat).bind(topic).fetch_one(&mut **tx).await?;
+        require(selected)?;
+    }
+    Ok(())
+}
+
 impl LocalSnapshotStore {
     /// # Errors
     /// Returns a storage error when the receipts cannot be read.
@@ -171,11 +233,11 @@ impl LocalSnapshotStore {
     pub async fn authorize_lead(&self, input: Confirmation<'_>) -> Result<String> {
         let Confirmation {
             repo,
-            scope,
             proposal,
             snapshot,
             proof,
             ticket,
+            ..
         } = input;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let p: Value = serde_json::from_str(snapshot)?;
@@ -187,50 +249,7 @@ impl LocalSnapshotStore {
             .bind(repo).bind(proposal).bind(ticket).bind(proof).fetch_optional(&mut *tx).await? {
             return Ok(task);
         }
-        // Only the exact live user turn requesting unchanged execution may
-        // follow a reviewed snapshot. Any other message invalidates it.
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(
-            SELECT 1 FROM workspace_records w WHERE entity_type='agent_proposal' AND scope_key=?1
-            AND workspace_id='personal' AND visibility='personal' AND deleted_at IS NULL AND record_key=?2 AND payload_json=?3
-            AND NOT EXISTS (SELECT 1 FROM workspace_records n WHERE n.entity_type='agent_proposal'
-              AND n.scope_key=?1 AND n.workspace_id='personal' AND n.deleted_at IS NULL AND n.record_key<>?2
-              AND json_extract(n.payload_json,'$.topic')=?4 AND json_extract(n.payload_json,'$.revision')>=?5)
-            AND (SELECT count(*) FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
-              AND d.workspace_id='personal' AND d.deleted_at IS NULL AND json_extract(d.payload_json,'$.topic')=?4
-              AND json_extract(d.payload_json,'$.status')<>'stopped'
-              AND NOT (d.record_key IS ?8 AND json_extract(d.payload_json,'$.reuses') IS ?2
-                AND json_extract(d.payload_json,'$.status')='done'))=json_array_length(?3,'$.sources')
-            AND NOT EXISTS(SELECT 1 FROM json_each(?3,'$.sources') s WHERE NOT EXISTS (
-              SELECT 1 FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
-              AND d.workspace_id='personal' AND d.deleted_at IS NULL AND d.record_key=s.value
-              AND json_extract(d.payload_json,'$.topic')=?4 AND json_extract(d.payload_json,'$.status')<>'stopped'))
-            AND COALESCE((SELECT revision FROM local_pipeline_policy WHERE repo_key=?6),0)=?7)")
-            .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(rev).bind(repo).bind(terms["policy"].as_i64()).bind(terms["chat"].as_str())
-            .fetch_one(&mut *tx).await?;
-        require(valid && p["id"] == proposal && p["status"] == "passed")?;
-        if terms["standalone"] == true {
-            let chat = terms["chat"].as_str().ok_or_else(changed)?;
-            require(
-                p["baseline"]["head"].is_null()
-                    && terms["emptyBase"].is_string()
-                    && p["sources"]
-                        .as_array()
-                        .and_then(|s| s.last())
-                        .and_then(Value::as_str)
-                        == Some(chat)
-                    && terms["previous"].is_null()
-                    && terms["online"] == false
-                    && terms["cross"] == false,
-            )?;
-            let selected: bool = sqlx::query_scalar("SELECT EXISTS(
-                SELECT 1 FROM workspace_records WHERE scope_key=?1 AND record_key=?2
-                AND entity_type='agent_discussion' AND workspace_id='personal' AND visibility='personal'
-                AND deleted_at IS NULL AND json_extract(payload_json,'$.topic')=?3
-                AND json_extract(payload_json,'$.originalTopic')=?3 AND json_extract(payload_json,'$.status')='done'
-                AND json_type(payload_json,'$.standalone')='true')")
-                .bind(scope).bind(chat).bind(topic).fetch_one(&mut *tx).await?;
-            require(selected)?;
-        }
+        validate_lead_proposal(&mut tx, &input, &p, &terms, topic, rev).await?;
         let old = sqlx::query_as::<_, LeadRequest>(
             "SELECT * FROM local_lead_requests WHERE repo=? AND topic=? AND state!='replaced'",
         )

@@ -84,6 +84,7 @@ impl CodeViewMenu {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)] // These are independent menu capabilities.
 pub(crate) struct CodeViewState {
     project: bool,
     search: bool,
@@ -92,6 +93,7 @@ pub(crate) struct CodeViewState {
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri supplies the command argument by value.
 pub(crate) fn sync_code_view_menu(
     menu: tauri::State<'_, CodeViewMenu>,
     state: Option<CodeViewState>,

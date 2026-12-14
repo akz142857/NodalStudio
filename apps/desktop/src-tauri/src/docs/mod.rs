@@ -400,6 +400,7 @@ pub(crate) fn lead_document(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_lines)] // One dispatcher holds the workspace grant for scoped actions.
 pub(crate) async fn docs_action(
     app: AppHandle,
     id: Uuid,
@@ -453,7 +454,10 @@ pub(crate) async fn docs_action(
             #[cfg(not(feature = "mac-app-store"))]
             Action::ProposalBaseline { project } => {
                 let relative = files::valid(&path)?;
-                if !path.starts_with("Nodal-Plans/") || !path.ends_with(".md") {
+                // Proposal paths are generated with a canonical lowercase suffix.
+                #[allow(clippy::case_sensitive_file_extension_comparisons)]
+                let is_proposal_path = path.starts_with("Nodal-Plans/") && path.ends_with(".md");
+                if !is_proposal_path {
                     return Err("invalid".into());
                 }
                 let absolute = root.join(relative);

@@ -636,6 +636,7 @@ pub(crate) struct AgentCliTurnResult {
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // The parser tracks separate stream signals.
 struct CliParseState {
     discussion_only: bool,
     discussion_reply: Option<String>,

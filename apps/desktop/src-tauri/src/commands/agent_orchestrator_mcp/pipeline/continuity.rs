@@ -503,6 +503,7 @@ fn execution_evidence(run: &PipelineRun, result: &Value, detail: Option<&str>) -
     })
 }
 
+#[allow(clippy::too_many_lines)] // Keep handoff selection and evidence ordering together.
 pub(super) async fn attach_prior_execution(
     store: &LocalSnapshotStore,
     submission: &PipelinePlan,
