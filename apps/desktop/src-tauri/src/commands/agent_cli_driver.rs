@@ -637,6 +637,8 @@ pub(crate) struct AgentCliTurnResult {
 #[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Default)]
 struct CliParseState {
+    discussion_only: bool,
+    discussion_reply: Option<String>,
     saw_claude_thinking_delta: bool,
     saw_claude_text_delta: bool,
     claude_tools: Vec<AgentCliToolActivity>,
@@ -1868,6 +1870,27 @@ fn parse_cli_output_line_with_state(
     };
 
     // One headless prompt has one authoritative terminal usage report.
+    // Keep progress in the UI stream, but never concatenate it with a tool
+    // request or proposal. Only provider-framed messages can be final.
+    if state.discussion_only && !state.saw_terminal_success {
+        match tool {
+            AgentNativeToolKind::Codex if val["type"] == "item.completed" => {
+                let item = &val["item"];
+                state.discussion_reply =
+                    if matches!(item["type"].as_str(), Some("agent_message" | "message"))
+                        && item["phase"] != "commentary"
+                    {
+                        item["text"].as_str().map(str::to_owned)
+                    } else {
+                        None
+                    };
+            }
+            AgentNativeToolKind::ClaudeCode if val["type"] == "result" => {
+                state.discussion_reply = val["result"].as_str().map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
     if state.usage.is_none() {
         state.usage = NativeTurnUsage::reported(tool, &val);
     }
@@ -2438,7 +2461,10 @@ pub(crate) async fn execute_cli_turn_internal(
     let mut turn_failed = false;
     let mut turn_failure: Option<String> = None;
     let mut latest_session_id = provider_session_id;
-    let mut parse_state = CliParseState::default();
+    let mut parse_state = CliParseState {
+        discussion_only: extras.runtime.discussion_only,
+        ..Default::default()
+    };
     let mut timeout_fut =
         timeout_secs.map(|secs| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(secs))));
 
@@ -2581,13 +2607,16 @@ pub(crate) async fn execute_cli_turn_internal(
         evidence.record_tools(&tool_activities);
     }
 
-    let final_content = if accumulated.trim().is_empty() {
+    let final_content = if parse_state.discussion_only {
+        parse_state.discussion_reply.take().unwrap_or_default()
+    } else if accumulated.trim().is_empty() {
         fallback_done_text.unwrap_or_default()
     } else {
         accumulated
     };
 
-    let missing_terminal_result = pipeline.is_some() && !parse_state.saw_terminal_success;
+    let missing_terminal_result =
+        (pipeline.is_some() || parse_state.discussion_only) && !parse_state.saw_terminal_success;
     if !status.success() || turn_failed || missing_terminal_result {
         if (turn_failed || !parse_state.saw_terminal_success)
             && let Some(evidence) = pipeline
@@ -4202,6 +4231,39 @@ mod tests {
         assert!(WorktreeWriter::acquire(path, true).is_err());
         drop(handoff);
         assert!(WorktreeWriter::acquire(path, false).is_ok());
+    }
+
+    #[test]
+    fn lead_uses_only_the_provider_final_message() {
+        use AgentNativeToolKind::{ClaudeCode, Codex};
+        for (tool, lines) in [
+            (
+                Codex,
+                [
+                    r#"{"type":"item.completed","item":{"type":"agent_message","text":"Working"}}"#,
+                    r#"{"type":"item.completed","item":{"type":"agent_message","text":"final"}}"#,
+                    r#"{"type":"turn.completed"}"#,
+                ],
+            ),
+            (
+                ClaudeCode,
+                [
+                    r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Working"}]}}"#,
+                    r#"{"type":"result","subtype":"success","result":"final"}"#,
+                    "debug text",
+                ],
+            ),
+        ] {
+            let mut state = CliParseState {
+                discussion_only: true,
+                ..Default::default()
+            };
+            for line in lines {
+                parse_cli_output_line_with_state("lead", tool, line, &mut state);
+            }
+            assert!(state.saw_terminal_success);
+            assert_eq!(state.discussion_reply.as_deref(), Some("final"));
+        }
     }
 
     #[test]

@@ -133,6 +133,29 @@ it("allows a separate topic to proceed while keeping one request per topic, and 
   expect(nextDiscussion(store.snapshot().turns)?.id).toBe(second.id);
 });
 
+it.each(["stop", "supersede", "live"])("only dispatches a live Lead response once (%s)", async mode => {
+  const store = await loadDiscussion("alpha", "/main");
+  const first = send(store, "Use the approach we discussed");
+  const call = { request: first.id, tool: "implement", evidence: first.prompt, reply: "I'll draft it." };
+  let release = () => {};
+  vi.mocked(runAgentCliTurn).mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ requestId: first.id, content: JSON.stringify(call), exitCode: 0,
+      providerSessionId: null, completedAt: "now" });
+  }));
+  vi.mocked(cancelAgentCliTurn).mockResolvedValueOnce(true);
+  const pending = store.run(first.id, { canExecute: true });
+  await vi.waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledOnce());
+  if (mode === "stop") await store.stop(first.id);
+  if (mode === "supersede") send(store, "Wait, I changed my mind");
+  release();
+  expect(await pending).toEqual(mode === "live" ? call : undefined);
+  await store.save();
+  const restored = await loadDiscussion("alpha", "/main");
+  expect(await restored.run(first.id)).toBeUndefined();
+  expect(runAgentCliTurn).toHaveBeenCalledOnce();
+  expect(restored.snapshot().proposals).toEqual([]);
+});
+
 it("does not send an unrecorded prompt if storage fails", async () => {
   const store = await loadDiscussion("alpha", "/main");
   vi.mocked(batchUpsertWorkspaceRecords).mockRejectedValue(new Error("disk full"));

@@ -180,6 +180,8 @@ impl LocalSnapshotStore {
             .bind(repo).bind(proposal).bind(ticket).bind(proof).fetch_optional(&mut *tx).await? {
             return Ok(task);
         }
+        // Only the exact live user turn requesting unchanged execution may
+        // follow a reviewed snapshot. Any other message invalidates it.
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(
             SELECT 1 FROM workspace_records w WHERE entity_type='agent_proposal' AND scope_key=?1
             AND workspace_id='personal' AND visibility='personal' AND deleted_at IS NULL AND record_key=?2 AND payload_json=?3
@@ -188,13 +190,15 @@ impl LocalSnapshotStore {
               AND json_extract(n.payload_json,'$.topic')=?4 AND json_extract(n.payload_json,'$.revision')>=?5)
             AND (SELECT count(*) FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
               AND d.workspace_id='personal' AND d.deleted_at IS NULL AND json_extract(d.payload_json,'$.topic')=?4
-              AND json_extract(d.payload_json,'$.status')<>'stopped')=json_array_length(?3,'$.sources')
+              AND json_extract(d.payload_json,'$.status')<>'stopped'
+              AND NOT (d.record_key IS ?8 AND json_extract(d.payload_json,'$.reuses') IS ?2
+                AND json_extract(d.payload_json,'$.status')='done'))=json_array_length(?3,'$.sources')
             AND NOT EXISTS(SELECT 1 FROM json_each(?3,'$.sources') s WHERE NOT EXISTS (
               SELECT 1 FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
               AND d.workspace_id='personal' AND d.deleted_at IS NULL AND d.record_key=s.value
               AND json_extract(d.payload_json,'$.topic')=?4 AND json_extract(d.payload_json,'$.status')<>'stopped'))
             AND COALESCE((SELECT revision FROM local_pipeline_policy WHERE repo_key=?6),0)=?7)")
-            .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(rev).bind(repo).bind(terms["policy"].as_i64())
+            .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(rev).bind(repo).bind(terms["policy"].as_i64()).bind(terms["chat"].as_str())
             .fetch_one(&mut *tx).await?;
         require(valid && p["id"] == proposal && p["status"] == "passed")?;
         let old = sqlx::query_as::<_, LeadRequest>(
@@ -472,6 +476,42 @@ mod tests {
             .await
             .unwrap();
         (store, p, ticket)
+    }
+
+    #[tokio::test]
+    async fn reuse_is_bound_to_exactly_one_live_turn() {
+        let (store, p, _) = fixture().await;
+        record(
+            &store,
+            "agent_discussion",
+            "new",
+            r#"{"topic":"home","status":"done","reuses":"p"}"#,
+        )
+        .await;
+        assert!(
+            store
+                .authorize_lead(input("p", &p, FIRST, None))
+                .await
+                .is_err()
+        );
+        let proof = FIRST.replace('{', r#"{"chat":"new","#);
+        let ticket = store
+            .authorize_lead(input("p", &p, &proof, None))
+            .await
+            .unwrap();
+        record(
+            &store,
+            "agent_discussion",
+            "edit",
+            r#"{"topic":"home","status":"done"}"#,
+        )
+        .await;
+        assert!(
+            store
+                .authorize_lead(input("p", &p, &proof, Some(&ticket)))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

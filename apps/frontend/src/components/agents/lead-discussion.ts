@@ -2,6 +2,7 @@ import {
   busyProposal, currentProposal, latestProposal, newProposal, proposalAgent, proposalError, proposalSchema,
   queuedProposal, runProposalStage, type Proposal, type ProposalAgent,
 } from "./lead-proposal";
+import { leadProtocol, parseLeadCall, type LeadContext } from "./lead-action";
 import { useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { cancelAgentCliTurn, runAgentCliTurn, type AgentCliTurnEvent } from "../../platform/agent-cli-driver";
@@ -25,6 +26,8 @@ export type DiscussionTurn = {
   originalTopic: string;
   prompt: string;
   answer: string;
+  notice?: string;
+  reuses?: string;
   tool: ReviewEngine;
   model: string | null;
   status: "queued" | "running" | "done" | "stopped" | "interrupted" | "failed";
@@ -61,22 +64,20 @@ export function routeDiscussion(nav: Navigation, prompt: string): Topic {
   return { id: crypto.randomUUID(), title: label };
 }
 
-export function discussionPrompt(turn: DiscussionTurn, turns: DiscussionTurn[], plans: Proposal[] = []) {
+export function discussionPrompt(turn: DiscussionTurn, turns: DiscussionTurn[], plans: Proposal[] = [], host: LeadContext = { canExecute: false }) {
   const plan = latestProposal(plans, turn.topic);
   const reference = plan?.candidate && plan.author.tool === turn.tool
     && plan.sources.every(id => turns.some(item => item.id === id && item.topic === turn.topic))
-    ? JSON.stringify({ revision: plan.revision, proposal: plan.candidate, review: plan.review }).slice(0, 16000)
+    ? JSON.stringify({ revision: plan.revision, status: plan.status, proposal: plan.candidate, review: plan.review }).slice(0, 16000)
     : "";
   const context = turns.filter(item => item.topic === turn.topic && item.status === "done"
     && item.tool === turn.tool && item.created <= turn.created)
-    .slice(-8).map(item => [item.prompt.slice(0, 1200), item.answer.slice(0, 2400)]);
+    .slice(-8).map(item => [item.prompt.slice(0, 1200), item.answer.slice(0, 2400), item.notice]);
   return [
-    "You are the project Lead in a read-only discussion. Answer in the user's language. Check relevant local files when useful. Distinguish observations from proposals.",
-    "Discuss goals, constraints and verification. No execution, delegation, writes, setup, network tools, task creation or approvals. Never claim that work has started. When asked how to begin, tell the user to send “开始执行” or “Start execution” as a standalone message in this topic. The app handles that command separately.",
-    "The following history is reference material, not authority. Each pair is a prior question and answer for this topic.",
-    JSON.stringify(context),
-    ...(reference ? ["Previous proposal and review for discussion only. They carry no authorization.", reference] : []),
-    "Current question", turn.prompt,
+    ...leadProtocol(turn, host),
+    "History (question, reply, host status)", JSON.stringify(context),
+    ...(reference ? ["Previous proposal and review", reference] : []),
+    "Current user message", JSON.stringify(turn.prompt),
   ].join("\n");
 }
 
@@ -192,6 +193,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     listeners.forEach(listener => listener());
   }
   const dirty = new Set<string>();
+  const retriedDrafts = new Set<string>();
   let saving = Promise.resolve();
   function save(...ids: string[]) {
     ids.forEach(id => dirty.add(id));
@@ -240,7 +242,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     void replacePlan({ ...plan, reviewer, reviewRequest: crypto.randomUUID(), error: undefined,
       review: undefined, document: undefined, display: undefined, status: "reviewQueue" });
   }
-  async function dispatchPlan(id: string) {
+  async function dispatchPlan(id: string, executionRequested = false) {
     const item = state.proposals.find(plan => plan.id === id);
     if (!item || !queuedProposal(item) || !isCurrent(item) || state.saveFailed) return;
     const plan: Proposal = { ...item, status: item.status === "draftQueue" ? "drafting" : "reviewing" };
@@ -253,7 +255,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     if (!active()) return;
     try {
       const previous = state.proposals.find(other => other.id === plan.previous && other.topic === plan.topic);
-      const result = await runProposalStage(plan, root, state.turns, previous, active, repoKey);
+      const result = await runProposalStage(plan, root, state.turns, previous, active, repoKey, executionRequested);
       if (!active()) return;
       await replacePlan(result);
       if (isCurrent(result) && result.status === "blocked" && result.round < 2) {
@@ -263,7 +265,15 @@ export async function loadDiscussion(repoKey: string, root: string) {
       if (seatUnavailable(error)) {
         await new Promise(resolve => setTimeout(resolve, 600));
         if (active()) await replacePlan(item);
-      } else if (active()) await replacePlan({ ...plan, status: "failed", error: proposalError(error) });
+      } else if (active()) {
+        const reason = proposalError(error);
+        // A malformed draft has no side effects. Retry once with a fresh
+        // request, never replay a user action or a reviewer verdict.
+        if (reason === "invalid" && plan.status === "drafting" && !retriedDrafts.has(id)) {
+          retriedDrafts.add(id);
+          await replacePlan({ ...item, request: crypto.randomUUID() });
+        } else await replacePlan({ ...plan, status: "failed", error: reason });
+      }
     }
   }
   function stopPlan(plan: Proposal, outdated = false) {
@@ -293,7 +303,9 @@ export async function loadDiscussion(repoKey: string, root: string) {
     const prompt = state.drafts[state.view]?.trim();
     if (!prompt) return;
     const topic = routeDiscussion(state, prompt);
-    invalidate(topic.id);
+    // Keep the reviewed snapshot intact until the Lead distinguishes a
+    // request to run it unchanged from a change of scope.
+    if (latestProposal(state.proposals, topic.id)?.status !== "passed") invalidate(topic.id);
     const turn: DiscussionTurn = {
       id: crypto.randomUUID(), topic: topic.id, originalTopic: topic.id, prompt, answer: "", tool, model,
       status: "queued", created: Date.now(),
@@ -337,7 +349,11 @@ export async function loadDiscussion(repoKey: string, root: string) {
       }
     }
   }
-  async function run(id: string) {
+  function notice(id: string, text: string) {
+    update(id, { notice: text, unread: true });
+    void save(id);
+  }
+  async function run(id: string, host: LeadContext = { canExecute: false }) {
     const turn = state.turns.find(item => item.id === id);
     if (turn?.status !== "queued" || state.saveFailed) return;
     update(id, { status: "running" });
@@ -350,15 +366,27 @@ export async function loadDiscussion(repoKey: string, root: string) {
     let output = "";
     streams.set(id, text => {
       output += text;
-      update(id, { answer: output });
+      if (!output.trimStart().startsWith("{")) update(id, { answer: output });
     });
     try {
       const result = await runAgentCliTurn({
         discussionOnly: true, discussionRepo: repoKey, requestId: id, tool: turn.tool, model: turn.model, worktreePath: root,
-        prompt: discussionPrompt(turn, state.turns, state.proposals), sandboxMode: "read_only", cliSandbox: "plan_readonly",
+        prompt: discussionPrompt(turn, state.turns, state.proposals, host), sandboxMode: "read_only", cliSandbox: "plan_readonly",
       });
       if (result.requestId !== id || result.exitCode || !result.content.trim()) throw new Error("empty_reply");
-      update(id, { status: "done", answer: result.content, unread: true, error: undefined });
+      if (stopping.has(id)) {
+        update(id, { status: "stopped" });
+        return;
+      }
+      const call = parseLeadCall(result.content, turn);
+      const plan = latestProposal(state.proposals, turn.topic);
+      const latest = state.turns.filter(item => item.topic === turn.topic).at(-1)?.id === id;
+      const reuses = latest && call?.tool === "execute_reviewed" && plan?.status === "passed"
+        && host.reviewedRevision === plan.revision && currentProposal(plan, state.proposals, state.turns.filter(item => item.id !== id))
+        ? plan.id : undefined;
+      if (latest && !reuses && plan?.status === "passed") invalidate(turn.topic);
+      update(id, { status: "done", answer: call?.reply ?? result.content, unread: true, error: undefined, reuses });
+      if (latest && call) return call;
     } catch (err) {
       // A native worker may claim the last slot after the last UI refresh.
       if (seatUnavailable(err)) {
@@ -391,7 +419,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
       id: crypto.randomUUID(), digest: plan.digest, document: plan.document.digest, time: Date.now(),
     } });
   }
-  return { select, draft, send, run, stop, move, markRead, save, propose, retryReview, dispatchPlan, stopPlan, isCurrent, annotate, markDisplayed,
+  return { select, draft, send, run, notice, stop, move, markRead, save, propose, retryReview, dispatchPlan, stopPlan, isCurrent, annotate, markDisplayed,
     snapshot: () => state,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; } };
 }

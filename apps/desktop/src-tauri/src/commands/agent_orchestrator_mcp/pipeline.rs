@@ -1719,7 +1719,18 @@ async fn verify_recoverable_run(
         .filter(|run| {
             run.recovered_at_ms.is_none()
                 && (run.state == PipelineRunState::Interrupted
-                    || (run.state == PipelineRunState::Cancelled && run.cancel_requested))
+                    || (run.state == PipelineRunState::Cancelled && run.cancel_requested)
+                    || (run.state == PipelineRunState::Failed
+                        && !run.writes
+                        && run
+                            .result_json
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .is_some_and(|r| {
+                                r["specialistVerdict"] == "REQUEST_CHANGES"
+                                    && r["contractViolation"] == false
+                                    && r["executionStatus"] == "completed"
+                            })))
         })
         .ok_or("The run is no longer awaiting recovery.")?;
     match run.process_id {
@@ -1764,6 +1775,8 @@ async fn verify_recoverable_run(
         || task.stage.as_deref() == Some("done")
         || task.revision != config.task_revision
         || interrupted_write_changed
+        || (run.state == PipelineRunState::Failed
+            && checkout_changed_since_launch(run.start_json.as_deref(), &current))
         || plan.as_ref().is_none_or(|plan| {
             i64::try_from(plan.version).ok() != Some(run.plan_version)
                 || !plan.approved
@@ -1843,7 +1856,8 @@ async fn recover_run(
         .filter(|plan| i64::try_from(plan.version).ok() == Some(run.plan_version))
         .map(|plan| {
             if let Some(step) = plan.steps.iter_mut().find(|step| step.id == run.step_id)
-                && matches!(step.state.as_str(), "running" | "cancelled")
+                && (matches!(step.state.as_str(), "running" | "cancelled")
+                    || (retry && !run.writes && step.state == "failed"))
             {
                 step.state = if retry { "pending" } else { "blocked" }.to_string();
             }

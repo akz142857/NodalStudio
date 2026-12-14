@@ -66,6 +66,24 @@ async function start() {
   return store;
 }
 
+it("retries a malformed draft only once, without replaying the user turn or skipping review", async () => {
+  const store = await loadDiscussion("repo", root);
+  store.draft("Plan a change");
+  store.send("codex", null);
+  const turn = store.snapshot().turns[0];
+  await store.run(turn.id);
+  const plan = store.propose(turn.topic, lead, reviewer)!;
+  vi.mocked(runAgentCliTurn).mockImplementation(input => Promise.resolve({
+    requestId: input.requestId, content: "partial", exitCode: 0, providerSessionId: null, completedAt: "now",
+  }));
+  await stage(store);
+  expect(latest(store).status).toBe("draftQueue");
+  expect(latest(store).request).not.toBe(plan.request);
+  await stage(store);
+  expect(latest(store)).toMatchObject({ status: "failed", error: "invalid" });
+  expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
+});
+
 it("runs isolated read-only review and checks immutable evidence after restart", async () => {
   const store = await start();
   const state = store.snapshot();

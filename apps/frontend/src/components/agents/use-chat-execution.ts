@@ -1,22 +1,15 @@
-import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useRef } from "react";
 import { useI18n } from "../../i18n";
 import { execution } from "../../platform/lead-execution";
+import { inspectAgentPipelineRecovery, updateAgentPipeline } from "../../platform/agent-pipeline";
 import type { ReviewEngine } from "../../platform/agent-engine-registry";
 import { notifyAgentRecordsChanged } from "../code-view/agents/agent-storage";
 import { DocsContext } from "../docs/handoff";
 import { LeadExecution, type Project } from "./lead-execution-context";
-import type { Discussion } from "./lead-discussion";
-import { busyProposal, latestProposal, queuedProposal, reviewerFor, verifiedProposal, type Proposal, type ProposalAgent } from "./lead-proposal";
+import type { Discussion, DiscussionTurn } from "./lead-discussion";
+import { busyProposal, currentProposal, latestProposal, queuedProposal, reviewerFor, verifiedProposal, type Proposal, type ProposalAgent } from "./lead-proposal";
 import { checkProposalDocument } from "./proposal-document";
-
-// Only the composer submit event can create an intent. Never infer one from
-// model output, restored messages, a document or a substring in a question.
-export function isStartCommand(text: string) {
-  const command = text.trim().replace(/[。！!.]$/u, "").trim();
-  return /^(?:好的?[，,]\s*)?(?:请|现在|直接)?(?:开始执行(?:任务)?|开始实施|执行任务|开始任务|直接执行|确认执行|开工)吧?$/u.test(command)
-    || /^(?:请|就)?按(?:当前|这个|此)?方案(?:开始)?执行吧?$/u.test(command)
-    || /^(?:please\s+)?(?:start (?:execution|implementation|the task)|execute (?:the )?plan)$/iu.test(command);
-}
+import { currentPipelineRuns } from "./pipeline-progress";
 
 type Intent = {
   id: string; topic: string; plan: string; project: Project; author: ProposalAgent;
@@ -54,87 +47,155 @@ async function confirmChat(store: Discussion, plan: Proposal, intent: Intent,
   project.refresh();
 }
 
-export function useChatExecution(store: Discussion, topic: string | undefined, author: ProposalAgent | undefined,
-  engines: ReviewEngine[], enabled: boolean) {
+export function useChatExecution(store: Discussion, author: ProposalAgent | undefined,
+  engines: ReviewEngine[], enabled: boolean, choices: Record<string, ReviewEngine>) {
   const project = useContext(LeadExecution);
   const docs = useContext(DocsContext);
   const { t } = useI18n();
-  const active = useRef<Intent | null>(null);
-  const [reply, setReply] = useState<{ topic?: string; prompt: string; text: string; pending?: boolean }>();
-  const state = store.snapshot();
-
-  function start(prompt: string, choice?: ReviewEngine) {
-    store.draft("");
-    if (active.current) return;
-    const answer = (text: string, pending = false) => setReply({ topic, prompt, text, pending });
-    if (!topic || !author) return answer(t("lead.needGoal"));
-    const turns = state.turns.filter(turn => turn.topic === topic && turn.status !== "stopped");
-    if (!turns.length) return answer(t("lead.needGoal"));
-    if (turns.at(-1)?.status !== "done" || turns.some(turn => turn.status === "running" || turn.status === "queued")) {
-      return answer(t("lead.notReady"));
-    }
-    if (!project?.pipeline.policy || !enabled || !project.current()) return answer(t("lead.needProject"));
-    const existing = project.pipeline.leadRequests?.find(row => row.topic === topic);
-    if (existing) return answer(t(existing.state === "frozen" ? "execution.frozenHelp" : "lead.alreadyStarted"));
-    let plan = latestProposal(state.proposals, topic);
-    if (turns.at(-1)?.tool !== author.tool || (plan && store.isCurrent(plan)
-      && (plan.author.tool !== author.tool || plan.author.model !== author.model))) return answer(t("proposal.agentChanged"));
-    if (!plan || !store.isCurrent(plan) || !(busyProposal(plan) || queuedProposal(plan) || plan.status === "passed")) {
-      const reviewer = choice ?? plan?.reviewer.tool ?? author.tool;
-      if (!engines.includes(reviewer)) return answer(t("proposal.agentChanged"));
-      plan = store.propose(topic, author, reviewerFor(reviewer, author));
-    }
-    if (!plan) return answer(t("lead.notReady"));
-    active.current = { id: crypto.randomUUID(), topic, plan: plan.id, author, project, policy: project.pipeline.policy.revision, submitting: false };
-    answer(t("lead.preparing"), true);
-  }
-
-  function clear() {
-    active.current = null;
-    setReply(undefined);
-  }
-  useLayoutEffect(() => () => { active.current = null; }, [store]);
+  // Only live, completed CLI calls can dispatch. Restoring a discussion never
+  // recreates these capabilities, even if a response contains valid JSON.
+  const active = useRef(new Map<string, Intent>());
+  const live = useRef({ project, author, enabled, engines });
   useLayoutEffect(() => {
-    const intent = active.current;
-    if (!intent) return;
-    function finish(text: string) {
-      if (active.current !== intent) return;
-      active.current = null;
-      setReply(old => old && { ...old, text, pending: false });
-    }
-    const plan = latestProposal(state.proposals, intent.topic);
-    const original = intent.project;
-    if (!enabled || topic !== intent.topic || !plan || !store.isCurrent(plan)
-      || project?.repo !== original.repo || project.root !== original.root || project.level !== original.level
-      || project.pipeline.policy?.revision !== intent.policy
-      || author?.tool !== intent.author.tool || author.model !== intent.author.model
-      || (plan.id !== intent.plan && !(plan.previous === intent.plan && plan.round > 0))) {
-      finish(t("execution.stale"));
-      return;
-    }
-    intent.plan = plan.id;
-    if (intent.submitting) return;
-    if (busyProposal(plan) || queuedProposal(plan) || (plan.status === "blocked" && plan.round < 2)) {
-      if (!engines.includes(plan.reviewer.tool)) finish(t("proposal.agentChanged"));
-      return;
-    }
-    if (plan.status !== "passed") {
-      finish(t(plan.status === "decision" ? "lead.needDecision" : "lead.reviewStopped"));
-      return;
-    }
-    intent.submitting = true;
-    void confirmChat(store, plan, intent, docs, () => active.current === intent).then(
-      () => finish(t("lead.submitted")),
-      error => {
-        if (active.current !== intent) return;
-        const reason = error instanceof Error ? error.message : String(error);
-        // The next explicit request must review the new baseline, not retry
-        // the same stale ticket forever. Never retry a launch on our own.
-        if (reason === "baseline" || reason === "dirty") store.stopPlan(plan, true);
-        finish(t(reason === "dirty" ? "execution.dirty" : reason === "baseline" || reason === "conflict"
-          || reason === "access" || reason === "invalid" ? `proposal.${reason}` : "execution.stale"));
-      },
-    );
+    live.current = { project, author, enabled, engines };
   });
-  return { start, clear, reply: reply?.topic === topic ? reply : undefined };
+  useLayoutEffect(() => {
+    const intents = active.current;
+    return () => {
+      intents.clear();
+      live.current.enabled = false;
+    };
+  }, [store]);
+
+  async function run(turn: DiscussionTurn) {
+    const { id, topic } = turn;
+    const prior = project?.pipeline.leadRequests?.find(row => row.topic === topic);
+    const task = prior && project?.tasks.get(prior.taskId);
+    const state = store.snapshot();
+    const last = latestProposal(state.proposals, topic);
+    const reviewedRevision = last?.status === "passed" && last.author.tool === turn.tool && last.author.model === turn.model
+      && currentProposal(last, state.proposals, state.turns.filter(item => item.id !== id)) ? last.revision : undefined;
+    const policy = project?.pipeline.policy?.revision;
+    const steps = prior?.plan && project ? currentPipelineRuns(project.pipeline.runs.filter(
+      run => run.planId === prior.plan && run.planVersion === prior.version,
+    )) : [];
+    const call = await store.run(id, {
+      reviewedRevision, level: project?.level, canExecute: !!project && policy !== undefined && !prior,
+      steps: steps.map(({ stepId, state, writes }) => ({ stepId, state, writes })),
+      task: prior && { state: prior.state, revision: prior.revision, taskRevision: prior.taskRevision,
+        title: task?.title, stage: task?.stage, waitingApproval: !!project?.approvals.has(prior.taskId) },
+    });
+    if (!call) return;
+    await store.save();
+    const now = store.snapshot();
+    const latest = now.turns.filter(item => item.topic === topic).at(-1);
+    if (latest?.id !== id || latest.status !== "done" || now.saveFailed) return;
+    const answer = (text: string) => store.notice(id, text);
+    const current = live.current;
+    if (!current.enabled || !current.author || current.author.tool !== turn.tool || current.author.model !== turn.model) {
+      return answer(t("lead.startUnavailable"));
+    }
+    const reviewer = choices[topic] ?? last?.reviewer.tool ?? turn.tool;
+    function draft() {
+      if (!current.author || !current.engines.includes(reviewer)) return;
+      return store.propose(topic, current.author, reviewerFor(reviewer, current.author));
+    }
+    if (call.tool === "review_plan") {
+      if (!draft()) answer(t("proposal.agentChanged"));
+      return;
+    }
+    const target = current.project;
+    if (!target || !project || policy === undefined || !target.current() || target.repo !== project.repo
+      || target.root !== project.root) return answer(t("lead.needProject"));
+    if (target.level !== project.level || target.pipeline.policy?.revision !== policy) return answer(t("lead.policyChanged"));
+    const row = target.pipeline.leadRequests?.find(item => item.topic === topic);
+    if (call.tool === "freeze_task" || call.tool === "retry_task" || call.tool === "retry_review") {
+      if (!row || !prior || row.proposal !== prior.proposal || row.taskRevision !== prior.taskRevision
+        || target.tasks.get(row.taskId)?.revision !== row.taskRevision || target.tasks.get(row.taskId)?.stage === "done"
+        || row.state === "frozen") return answer(t("lead.taskChanged"));
+      if (call.tool === "retry_review") {
+        const failed = steps.filter(step => !step.writes && step.state === "failed" && step.engine !== "local_test");
+        if (failed.length !== 1 || row.state !== "queued" || row.plan !== prior.plan || row.version !== prior.version
+          || target.approvals.has(row.taskId)) return answer(t("lead.taskChanged"));
+        const runId = failed[0].id;
+        try {
+          const preview = await inspectAgentPipelineRecovery(target.root, target.repo, runId);
+          const fresh = live.current;
+          if (preview.requiresReapproval || !fresh.enabled || !target.current() || fresh.project?.repo !== target.repo
+            || fresh.project.root !== target.root || fresh.project.pipeline.policy?.revision !== policy
+            || fresh.project.level !== target.level || store.snapshot().turns.filter(item => item.topic === topic).at(-1)?.id !== id
+            || !await updateAgentPipeline(target.root, target.repo, {
+              kind: "recover", runId, fingerprint: preview.workspace.fingerprint, retry: true,
+            })) return answer(t("lead.taskChanged"));
+          target.refresh();
+          answer(t("lead.reviewQueued"));
+        } catch { answer(t("lead.taskChanged")); }
+      } else if (call.tool === "retry_task") {
+        if (row.state !== "blocked" || prior.state !== "blocked") return answer(t("lead.taskChanged"));
+        target.retry(row);
+      } else {
+        try {
+          await execution(target.root, target.repo, row.proposal).freeze();
+          target.refresh();
+        } catch { answer(t("lead.taskChanged")); }
+      }
+      return;
+    }
+    if (row || prior) return answer(t(row?.state === "frozen" ? "execution.frozenHelp" : "lead.alreadyStarted"));
+    if (active.current.has(topic)) return answer(t("lead.preparing"));
+    if (call.tool === "execute_reviewed" && (!last || latest.reuses !== last.id || !store.isCurrent(last))) {
+      return answer(t("lead.topicChanged"));
+    }
+    const plan = call.tool === "execute_reviewed" ? last : draft();
+    if (!plan) return answer(t("proposal.agentChanged"));
+    active.current.set(topic, { id, topic, plan: plan.id, author: current.author, project: target, policy, submitting: false });
+    answer(t("lead.preparing"));
+  }
+
+  useLayoutEffect(() => {
+    const state = store.snapshot();
+    for (const [topic, intent] of active.current) {
+      const valid = () => active.current.get(topic)?.id === intent.id;
+      const finish = (text: string) => {
+        if (!valid()) return;
+        active.current.delete(topic);
+        store.notice(intent.id, text);
+      };
+      const plan = latestProposal(state.proposals, topic);
+      const original = intent.project;
+      if (!plan || !store.isCurrent(plan)
+        || (plan.id !== intent.plan && !(plan.previous === intent.plan && plan.round > 0))) {
+        finish(t("lead.topicChanged"));
+      } else if (project?.repo !== original.repo || project.root !== original.root || !project.current()) {
+        finish(t("lead.needProject"));
+      } else if (project.level !== original.level || project.pipeline.policy?.revision !== intent.policy) {
+        finish(t("lead.policyChanged"));
+      } else if (author?.tool !== intent.author.tool || author.model !== intent.author.model) {
+        finish(t("proposal.agentChanged"));
+      } else if (!enabled) {
+        finish(t(state.saveFailed ? "lead.saveFailed" : "lead.startUnavailable"));
+      } else if (!intent.submitting) {
+        if (intent.plan !== plan.id) active.current.set(topic, { ...intent, plan: plan.id });
+        if (busyProposal(plan) || queuedProposal(plan) || (plan.status === "blocked" && plan.round < 2)) {
+          if (!engines.includes(plan.reviewer.tool)) finish(t("proposal.agentChanged"));
+        } else if (plan.status !== "passed") {
+          const issues = plan.review?.issues.filter(issue => issue.severity === "choice").map(issue => issue.problem);
+          finish(plan.status === "decision" ? [t("lead.needDecision"), ...(issues ?? [])].join(" ") : t("lead.reviewStopped"));
+        } else {
+          active.current.set(topic, { ...intent, plan: plan.id, submitting: true });
+          void confirmChat(store, plan, intent, docs, valid).then(
+            () => finish(t("lead.submitted")),
+            error => {
+              if (!valid()) return;
+              const reason = error instanceof Error ? error.message : String(error);
+              if (reason === "baseline" || reason === "dirty") store.stopPlan(plan, true);
+              finish(t(reason === "dirty" ? "execution.dirty" : reason === "baseline" || reason === "conflict"
+                || reason === "access" || reason === "invalid" ? `proposal.${reason}` : "execution.stale"));
+            },
+          );
+        }
+      }
+    }
+  });
+  return { run, pending: (topic: string) => active.current.has(topic) };
 }

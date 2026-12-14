@@ -164,9 +164,14 @@ fn empty_base(root: &str) -> Result<String, String> {
     let repo = git2::Repository::open(root).map_err(|_| "baseline")?;
     if repo.is_bare()
         || repo.is_worktree()
-        || !repo.is_empty().map_err(|_| "baseline")?
         || !repo.index().map_err(|_| "baseline")?.is_empty()
         || !matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch)
+        || !repo
+            .find_reference("HEAD")
+            .map_err(|_| "baseline")?
+            .symbolic_target()
+            .map_err(|_| "baseline")?
+            .is_some_and(|name| name.starts_with("refs/heads/"))
     {
         return Err("baseline".into());
     }
@@ -177,8 +182,37 @@ fn empty_base(root: &str) -> Result<String, String> {
         .map_err(|_| "baseline")?;
     let author = git2::Signature::new("Nodal Studio", "nodal@localhost", &git2::Time::new(0, 0))
         .map_err(|_| "baseline")?;
+    // libgit2's is_empty also requires HEAD to match its own default branch,
+    // which may differ from system Git. Check actual refs instead. Previously
+    // isolated Lead worktrees at this exact empty base may coexist.
+    let message = "Empty task baseline";
+    let buffer = repo
+        .commit_create_buffer(&author, &author, message, &tree, &[])
+        .map_err(|_| "baseline")?;
+    let expected =
+        git2::Oid::hash_object(git2::ObjectType::Commit, &buffer).map_err(|_| "baseline")?;
+    for reference in repo.references().map_err(|_| "baseline")? {
+        let reference = reference.map_err(|_| "baseline")?;
+        let name = reference
+            .name()
+            .ok()
+            .and_then(|r| r.strip_prefix("refs/heads/nodal/"))
+            .ok_or("baseline")?;
+        if reference.target() != Some(expected)
+            || !name
+                .strip_prefix("lead-")
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            || repo
+                .find_worktree(name)
+                .and_then(|tree| tree.validate())
+                .is_err()
+        {
+            return Err("baseline".into());
+        }
+    }
     let id = repo
-        .commit(None, &author, &author, "Empty task baseline", &tree, &[])
+        .odb()
+        .and_then(|odb| odb.write(git2::ObjectType::Commit, &buffer))
         .map_err(|_| "baseline")?;
     let short = std::process::Command::new("git")
         .args(["rev-parse", "--short", &id.to_string()])
@@ -192,19 +226,31 @@ fn empty_base(root: &str) -> Result<String, String> {
     Ok(hash)
 }
 
-fn plan_file(path: &str, topic: &str) -> bool {
-    if path.starts_with("Nodal-Plans/") && path.ends_with(".md") {
-        return true;
-    }
-    // The project's Docs root can be the docs subdirectory.
-    path.strip_prefix(&format!("docs/Nodal-Plans/{topic}/"))
-        .is_some_and(|file| {
-            file.strip_prefix("draft-")
-                .unwrap_or(file)
-                .strip_prefix('v')
-                .and_then(|v| v.strip_suffix(".md"))
-                .is_some_and(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
-        })
+fn plan_file(path: &str) -> bool {
+    let Some((topic, file)) = path
+        .strip_prefix("docs/")
+        .unwrap_or(path)
+        .strip_prefix("Nodal-Plans/")
+        .and_then(|p| p.split_once('/'))
+    else {
+        return false;
+    };
+    Uuid::parse_str(topic).is_ok()
+        && file
+            .strip_prefix("draft-")
+            .unwrap_or(file)
+            .strip_prefix('v')
+            .and_then(|v| v.strip_suffix(".md"))
+            .is_some_and(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// The root and its index are never modified. In a project with no commits
+// the isolated task may start empty if there is no user content to carry.
+fn isolated_input(root: &Path, path: &str, unborn: bool) -> bool {
+    let Ok(meta) = root.join(path).symlink_metadata() else {
+        return false;
+    };
+    meta.is_file() && (plan_file(path) || (unborn && meta.len() == 0))
 }
 
 fn checked_files(
@@ -237,7 +283,7 @@ fn checked_files(
     if base
         .dirty_files
         .iter()
-        .any(|f| !plan_file(f, p["topic"].as_str().unwrap_or_default()))
+        .any(|f| !isolated_input(Path::new(root), f, base.head_commit.is_none()))
     {
         return Err("dirty".into());
     }
@@ -548,15 +594,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         let repo = git2::Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/custom-initial-branch").unwrap();
         let path = root.to_str().unwrap();
         let base = empty_base(path).unwrap();
         assert_eq!(empty_base(path).unwrap(), base);
         assert!(repo.head().is_err());
+        let name = format!("lead-{}", Uuid::new_v4());
         let tree = crate::code_view::github_git::create_managed_worktree_in_repo(
             &repo,
             &CreateManagedWorktreeInput {
-                worktree_name: "lead-test".into(),
-                branch_name: Some("nodal/lead-test".into()),
+                worktree_name: name.clone(),
+                branch_name: Some(format!("nodal/{name}")),
                 detached: false,
                 base_ref: Some(base.clone()),
                 target_sha: None,
@@ -566,10 +614,35 @@ mod tests {
         assert_eq!(
             super::super::super::fingerprint::compute_workspace_fingerprint_sync(&tree.path)
                 .head_commit,
-            Some(base)
+            Some(base.clone())
         );
         assert!(repo.head().is_err());
+        assert_eq!(empty_base(path).unwrap(), base);
+        repo.reference(
+            "refs/heads/other",
+            repo.revparse_single(&base).unwrap().id(),
+            false,
+            "test",
+        )
+        .unwrap();
         assert!(empty_base(path).is_err());
+    }
+
+    #[test]
+    fn only_empty_placeholders_and_generated_documents_can_stay_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("placeholder"), "").unwrap();
+        assert!(isolated_input(root, "placeholder", true));
+        assert!(!isolated_input(root, "placeholder", false));
+        std::fs::write(root.join("placeholder"), "edited").unwrap();
+        assert!(!isolated_input(root, "placeholder", true));
+        assert!(plan_file(&format!(
+            "docs/Nodal-Plans/{}/draft-v001.md",
+            Uuid::new_v4()
+        )));
+        assert!(!plan_file("docs/Nodal-Plans/user/notes.md"));
+        assert!(!isolated_input(root, "missing", true));
     }
 
     #[test]

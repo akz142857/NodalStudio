@@ -1412,7 +1412,11 @@ impl LocalSnapshotStore {
             "UPDATE local_pipeline_runs
              SET recovered_at_ms = ?1
              WHERE id = ?2 AND recovered_at_ms IS NULL
-               AND (state = 'interrupted' OR (?4 AND state = 'cancelled' AND cancel_requested = 1))
+               AND (state = 'interrupted' OR (?4 AND state = 'cancelled' AND cancel_requested = 1)
+                    OR (?4 AND state = 'failed' AND writes = 0
+                        AND json_extract(result_json,'$.specialistVerdict') = 'REQUEST_CHANGES'
+                        AND json_extract(result_json,'$.contractViolation') = 0
+                        AND json_extract(result_json,'$.executionStatus') = 'completed'))
                AND NOT EXISTS (SELECT 1 FROM local_pipeline_runs newer
                    WHERE newer.plan_id = local_pipeline_runs.plan_id
                      AND newer.plan_version = local_pipeline_runs.plan_version
@@ -2895,6 +2899,64 @@ mod tests {
             store.list_pipeline_runs("repo").await.unwrap()[0].state,
             PipelineRunState::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn review_retry_is_read_only_single_use_and_preserves_the_rejection() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let plan = approve_plan(&store, "plan", "/tree", 1).await;
+        let mut step = implementation(PipelineRunState::Queued);
+        step.writes = false;
+        store.enqueue_pipeline(&plan, &[step]).await.unwrap();
+        let run = claim(&store, "claude_code").await.unwrap();
+        let result = r#"{"specialistVerdict":"REQUEST_CHANGES","contractViolation":false,"executionStatus":"completed"}"#;
+        assert!(
+            store
+                .finish_pipeline_run(
+                    &run.id,
+                    run.lease_token.as_deref().unwrap(),
+                    PipelineOutcome::Failed,
+                    result
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .recover_pipeline_run("other", &run.id, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .recover_pipeline_run("repo", &run.id, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .recover_pipeline_run("repo", &run.id, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .recover_pipeline_run("repo", &run.id, true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_pipeline_run("repo", &run.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            PipelineRunState::Failed
+        );
+        let next = claim(&store, "claude_code").await.unwrap();
+        assert!(!next.writes);
+        assert_eq!(next.attempt, 2);
     }
 
     #[tokio::test]

@@ -20,7 +20,6 @@ import { createLeadAgent, createSpecialistAgent, listAgentRoles, listAgentTasks,
 import { ActiveTaskProvider } from "../github/ActiveTaskContext";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { loadDiscussion } from "./lead-discussion";
-import { isStartCommand } from "./use-chat-execution";
 import { AgentsWorkspace } from "./AgentsWorkspace";
 import type { CompareRunRecord } from "./compare/compare-run";
 import { AgentSessionTerminal } from "./AgentSessionTerminal";
@@ -463,16 +462,7 @@ describe("project-native Codex conversations", () => {
     expect(reviewer()).toHaveValue("codex");
   });
 
-  it("recognizes only a standalone user command", () => {
-    for (const phrase of ["开始执行", "请按当前方案开始执行。", "按方案执行！", "Start execution"]) {
-      expect(isStartCommand(phrase)).toBe(true);
-    }
-    for (const phrase of ["如何开始执行？", "开始执行吗", "不要开始执行", "“开始执行”", "开始执行\n先等等", "start execution?"]) {
-      expect(isStartCommand(phrase)).toBe(false);
-    }
-  });
-
-  it.each(["manual", "conflict", "chat", "reuse", "decision", "changed", "empty", "baseline"])("requires a verified execution ticket via %s", async mode => {
+  it.each(["manual", "conflict", "chat", "reuse", "decision", "changed", "empty", "baseline", "switch-view", "review-only", "discuss"])("requires a verified execution ticket via %s", async mode => {
     pipelineFixture = { policy: { revision: 4, autonomy: "L4", rollout: "auto" }, leadRequests: [],
       plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
     const pipeline = pipelineFixture;
@@ -517,6 +507,8 @@ describe("project-native Codex conversations", () => {
     session.root = { id: "docs", key: "folder", path: "/notes", git: null, name: null, watching: true };
     const openDocs = vi.fn();
     let needsDecision = mode === "decision" || mode === "empty";
+    let finishReview: () => void = () => {};
+    const held = new Promise<void>(resolve => { finishReview = resolve; });
     let document = "";
     const file = () => Promise.resolve({ text: document, version: "version" });
     const spies = [
@@ -531,7 +523,12 @@ describe("project-native Codex conversations", () => {
     ];
     try {
       vi.mocked(runAgentCliTurn).mockImplementation(input => {
-        const content = input.prompt.includes("Draft a concrete") ? JSON.stringify({
+        const message = mode === "discuss" ? "开始执行" : "就照咱们商量的办，辛苦你了";
+        const select = input.prompt.endsWith(JSON.stringify(message));
+        const content = select ? mode === "discuss" ? "Discussing the words only." : JSON.stringify({
+          request: input.requestId, evidence: message, reply: "Understood.",
+          tool: mode === "reuse" ? "execute_reviewed" : mode === "review-only" ? "review_plan" : "implement",
+        }) : input.prompt.includes("Draft a concrete") ? JSON.stringify({
           title: "Home refresh", goal: "Keep login", scope: "Home only", approach: "Layout change",
           evidence: "index.html", risk: "Rollback layout", decisions: "Keep header", delivery: "No new packages",
           focus: "Accessibility", checks: [{ id: "AC-01", condition: "Login remains visible", method: "Keyboard navigation" }],
@@ -539,7 +536,9 @@ describe("project-native Codex conversations", () => {
           ? JSON.stringify(needsDecision ? { verdict: "decision", evidence: "Missing scope", issues: [
             { severity: "choice", problem: "Choose site", evidence: "No files", recommendation: "Clarify" },
           ] } : { verdict: "pass", evidence: "Login anchor exists", issues: [] }) : "Keep the login link";
-        return Promise.resolve({ requestId: input.requestId, content, exitCode: 0, providerSessionId: null, completedAt: "now" });
+        const response = { requestId: input.requestId, content, exitCode: 0, providerSessionId: null, completedAt: "now" };
+        return mode === "switch-view" && input.prompt.includes("independent reviewer")
+          ? held.then(() => response) : Promise.resolve(response);
       });
       const code = project();
       if (mode === "empty") {
@@ -594,11 +593,27 @@ describe("project-native Codex conversations", () => {
         fireEvent.click(launch);
       } else {
         const start = () => {
-          fireEvent.change(input, { target: { value: "开始执行" } });
+          fireEvent.change(input, { target: { value: mode === "discuss" ? "开始执行" : "就照咱们商量的办，辛苦你了" } });
           fireEvent.keyDown(input, { key: "Enter" });
         };
         start();
+        if (mode === "discuss" || mode === "review-only") {
+          await screen.findByText(mode === "discuss" ? "Discussing the words only." : "Review passed");
+          expect(invoke).not.toHaveBeenCalledWith("lead_execution", expect.anything());
+          return;
+        }
         if (mode === "chat") start();
+        if (mode === "switch-view") {
+          await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(4));
+          for (const [request] of vi.mocked(runAgentCliTurn).mock.calls.slice(2)) {
+            expect(request.prompt).toContain("The user requested execution");
+            expect(request.prompt).toContain("does not grant new permissions");
+          }
+          fireEvent.click(screen.getByRole("button", { name: "Task board" }));
+          fireEvent.click(screen.getByRole("button", { name: /^Lead chat/ }));
+          await act(async () => { finishReview(); await held; });
+          expect(screen.queryByText(/project, version or authorization changed/i)).toBeNull();
+        }
         if (stale) {
           await screen.findByText("Project files changed or could not be verified. Create a new version.");
           expect(await listAgentTasks("repo")).toHaveLength(0);
@@ -606,12 +621,12 @@ describe("project-native Codex conversations", () => {
           start();
         }
         if (needsDecision) {
-          expect(await screen.findByText(/The review needs your input/)).toBeVisible();
+          expect(await screen.findByText(/The review needs your input/)).toHaveTextContent("Choose site");
           expect(invoke).not.toHaveBeenCalledWith("lead_execution", expect.anything());
           if (mode === "decision") return;
           needsDecision = false;
           start();
-          await waitFor(() => expect(vi.mocked(runAgentCliTurn).mock.calls[3][0].prompt).toContain("Choose site"));
+          await waitFor(() => expect(vi.mocked(runAgentCliTurn).mock.calls[5][0].prompt).toContain("Choose site"));
         }
         if (mode === "changed") {
           await screen.findByText("Hold on");
@@ -627,7 +642,8 @@ describe("project-native Codex conversations", () => {
         });
         expect(docs.save).not.toHaveBeenCalled();
       }
-      const count = mode === "empty" || mode === "baseline" ? 6 : 4;
+      const count = mode === "manual" || mode === "conflict" ? 4
+        : mode === "empty" || mode === "baseline" ? 8 : mode === "chat" ? 6 : 5;
       await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(count));
       expect(screen.queryByText(/Run v1 · L4/)).toBeNull();
       expect(screen.queryByRole("button", { name: "Check execution settings" })).toBeNull();

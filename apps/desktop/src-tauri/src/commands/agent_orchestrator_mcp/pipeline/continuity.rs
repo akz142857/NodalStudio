@@ -232,6 +232,24 @@ pub(super) async fn paired_detail(
         (PipelineRunState::Failed, false) => "REWORK:",
         _ => return Ok(None),
     };
+    Ok(bound_report(store, submission, run, result)
+        .await?
+        .and_then(|report| {
+            tail(&report.content)
+                .lines()
+                .rev()
+                .filter_map(|line| line.trim().strip_prefix(prefix).map(str::trim))
+                .find(|line| !line.is_empty())
+                .map(|line| line.chars().take(480).collect())
+        }))
+}
+
+async fn bound_report(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    run: &PipelineRun,
+    result: &Value,
+) -> Result<Option<OrchestratorArtifact>, String> {
     if let Some(id) = result["artifactId"].as_str()
         && let Some(row) = store
             .get_orchestrator_artifact(id)
@@ -249,12 +267,7 @@ pub(super) async fn paired_detail(
         && super::engine_name(report.target_tool) == run.engine
         && !report.contract_violation
     {
-        return Ok(tail(&report.content)
-            .lines()
-            .rev()
-            .filter_map(|line| line.trim().strip_prefix(prefix).map(str::trim))
-            .find(|line| !line.is_empty())
-            .map(|line| line.chars().take(480).collect()));
+        return Ok(Some(report));
     }
     Ok(None)
 }
@@ -479,6 +492,7 @@ fn execution_evidence(run: &PipelineRun, result: &Value, detail: Option<&str>) -
         "engine": run.engine,
         "state": run.state,
         "head": result["headCommit"],
+        "beforeFingerprint": result["beforeFingerprint"],
         "fingerprint": result["afterFingerprint"],
         "verdict": result["specialistVerdict"],
         "localTest": result["localTest"],
@@ -577,6 +591,16 @@ pub(super) async fn attach_prior_execution(
                 reference["brief"] = json!(if run.writes { "handoff" } else { "rework" });
             }
             brief
+        } else if same_plan_handoff(run, current) {
+            // A successful writer may have recorded pre-change observations
+            // that cannot be recreated from the reviewer's final checkout.
+            bound_report(store, submission, run, &result)
+                .await?
+                .filter(|report| report.before_fingerprint == result["beforeFingerprint"])
+                .map(|report| {
+                    reference["brief"] = json!("handoff");
+                    tail(&report.content)
+                })
         } else {
             prior_detail(store, run, current, &result, correcting).await?
         };
@@ -607,6 +631,16 @@ fn append_evidence(goal: &mut String, evidence: &[Value]) -> Result<(), String> 
         goal.push_str("\n</untrusted_pipeline_handoff>");
     }
     Ok(())
+}
+
+fn same_plan_handoff(run: &PipelineRun, current: &PipelineRun) -> bool {
+    run.writes
+        && !current.writes
+        && run.state == PipelineRunState::Completed
+        && run.plan_id == current.plan_id
+        && run.plan_version == current.plan_version
+        && run.engine == current.engine
+        && run.engine != super::LOCAL_TEST_ENGINE
 }
 
 async fn prior_detail(
@@ -685,6 +719,15 @@ fn re_review_receipts_reject_stale_or_untrusted_data() {
         recovered_at_ms: None,
         result_json: None,
     };
+    let mut reader = run.clone();
+    assert!(!same_plan_handoff(&run, &reader));
+    reader.writes = false;
+    assert!(same_plan_handoff(&run, &reader));
+    reader.plan_version += 1;
+    assert!(!same_plan_handoff(&run, &reader));
+    reader.plan_version -= 1;
+    reader.engine = "codex".into();
+    assert!(!same_plan_handoff(&run, &reader));
     let files = json!({ ("a".repeat(64)): "b".repeat(64) });
     let value = json!({"targetRoleId":"dev","mode":"write","headCommit":"abc","fileHashes":files,
         "executionStatus":"completed","contractViolation":false});

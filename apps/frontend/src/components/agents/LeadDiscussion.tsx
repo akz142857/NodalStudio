@@ -13,7 +13,7 @@ import type { ResolvedAgentRuntime } from "./model-picker/engine-capabilities";
 import { ProposalCard } from "./LeadProposal";
 import { agentLabel, busyProposal, proposalAgent, queuedProposal } from "./lead-proposal";
 import { nextDiscussion, nextProposal, type Discussion } from "./lead-discussion";
-import { isStartCommand, useChatExecution } from "./use-chat-execution";
+import { useChatExecution } from "./use-chat-execution";
 import "./lead-discussion.css";
 
 export function LeadTopics({ store }: { store: Discussion }) {
@@ -100,7 +100,8 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const [moving, setMoving] = useState<string>();
   // A new reply moves the proposal card to a different message. Keep choices with the topic.
   const [choices, setChoices] = useState<Record<string, ReviewEngine>>({});
-  const chat = useChatExecution(store, current?.id, author, reviewers, !disabled && !loading && open && visible);
+  // Browsing the board or another view does not revoke a submitted command.
+  const chat = useChatExecution(store, author, reviewers, !disabled && !loading, choices);
   const [history, setHistory] = useState({ view, limit: 50 });
   const limit = history.view === view ? history.limit : 50;
   const log = useRef<HTMLDivElement>(null);
@@ -135,9 +136,9 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const last = active.at(-1);
   useEffect(() => {
     if (disabled || loading) return;
-    if (pending) void store.run(pending.id);
-    else if (stage) void store.dispatchPlan(stage.id);
-  }, [disabled, loading, pending, stage, store]);
+    if (pending) void chat.run(pending);
+    else if (stage) void store.dispatchPlan(stage.id, chat.pending(stage.topic));
+  }, [disabled, loading, pending, stage, store, chat]);
   useEffect(() => {
     if (open && visible) store.markRead();
   }, [open, visible, view, store, turns]);
@@ -146,17 +147,12 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   }, [view, visible, open]);
   useLayoutEffect(() => {
     if (visible && log.current && follow.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [visible, open, view, last, active.length, state.proposals, draft, chat.reply]);
+  }, [visible, open, view, last, active.length, state.proposals, draft]);
 
   function submit() {
     if (!tool || disabled || !draft.trim()) return;
     follow.current = true;
-    if (isStartCommand(draft)) {
-      chat.start(draft.trim(), current && choices[current.id]);
-    } else {
-      chat.clear();
-      store.send(tool, lead?.model ?? null);
-    }
+    store.send(tool, lead?.model ?? null);
     input.current?.focus();
   }
   if (!open) return null;
@@ -219,17 +215,14 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
               {t("lead.restore")}
             </Button>}
           </div>
+          {turn.notice && <p role="status">{turn.notice}</p>}
           {recent.get(turn.topic) === turn.id && <ProposalCard topic={turn.topic} store={store}
-            starting={chat.reply?.pending && current?.id === turn.topic} choice={choices[turn.topic]} onChoose={engine => setChoices(old => ({ ...old, [turn.topic]: engine }))}
+            starting={chat.pending(turn.topic)} choice={choices[turn.topic]} onChoose={engine => setChoices(old => ({ ...old, [turn.topic]: engine }))}
             plans={state.proposals.filter(plan => plan.topic === turn.topic)} author={author} engines={reviewers}
             disabled={disabled || waiting.has(turn.topic) || turn.tool !== tool || !!draft.trim()}
             visible={visible} root={root} repoKey={repoKey} onCopy={onCopy} />}
         </article>;
       })}
-      {chat.reply && <article className="lead-exchange">
-        <div className="lead-question">{chat.reply.prompt}</div>
-        <div className="lead-reply" role="status">{chat.reply.text}</div>
-      </article>}
     </div>
     <footer>
       {saveFailed && <div role="alert">{t("lead.saveFailed")} <Button size="small" onClick={() => void store.save()}>{t("docs.retry")}</Button></div>}

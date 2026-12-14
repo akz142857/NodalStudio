@@ -12,6 +12,7 @@ import type { Proposal } from "./lead-proposal";
 import { checkProposalDocument, firstChange, proposalText } from "./proposal-document";
 import { acceptanceRows } from "./task-acceptance";
 import { currentPipelineRuns, matchesPipelineSubmission, pipelineProgress } from "./pipeline-progress";
+import { PipelineStepDocuments } from "./PipelineStepDocuments";
 
 export function ConfirmProposal({ store, plan, plans, disabled }: {
   store: Discussion; plan: Proposal; plans: Proposal[]; disabled: boolean;
@@ -111,6 +112,12 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
     && handoff.data.taskRevision === row.taskRevision && matchesPipelineSubmission(submission, runs, handoff.data)
     ? handoff.data : undefined;
   const checks = task && task.revision === row.taskRevision ? acceptanceRows(task, proof, runs) : [];
+  // A narrative review is evidence for the task as a whole. Do not infer
+  // per-criterion verdicts by parsing prose or display a misleading zero.
+  const narrative = proof && (proof.phase === "verified" || proof.phase === "ready_for_pr")
+    && checks.every(check => check.state === "unverified") && !proof.steps.some(step => step.review);
+  const report = proof?.steps.find(step => step.state === "completed" && step.verdict === "APPROVE" && step.artifactId);
+  const reviewer = report && runs.find(run => run.id === report.runId && !run.writes && run.engine !== "local_test");
   const progress = pipelineProgress({ submission, runs, handoff: proof, planApproval: project.approvals.has(row.taskId) });
   const status = row.state === "planning" && project.approvals.has(row.taskId) ? t("execution.waiting")
     : row.state === "queued" ? t(`agentPipeline.progress.${submission ? progress.status : "loading"}`)
@@ -125,9 +132,12 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
     {row.state === "blocked" && <small>{project.errors[repo + ":" + row.taskId]}</small>}
     {row.state === "frozen" && <small>{t("execution.frozenHelp")}</small>}
     {!!checks.length && <details>
-      <summary>{t("execution.evidence", { count: checks.filter(c => c.state === "pass").length, total: checks.length })}</summary>
-      {checks.map(check => <p key={check.index}><strong>{t(`execution.${check.state}`)}</strong> {check.text}</p>)}
+      <summary>{narrative ? t("execution.reviewCriteria", { total: checks.length })
+        : t("execution.evidence", { count: checks.filter(c => c.state === "pass").length, total: checks.length })}</summary>
+      {checks.map(check => <p key={check.index}>{!narrative && <strong>{t(`execution.${check.state}`)} </strong>}{check.text}</p>)}
     </details>}
+    {reviewer && report?.artifactId && submission && <PipelineStepDocuments run={reviewer} title={report.title}
+      report={{ artifactId: report.artifactId, worktreePath: submission.worktreePath }} />}
     <div className="proposal-actions">
       {task && <Button size="small" variant="ghost" onClick={() => project.open(task)}>{t("execution.task")}</Button>}
       {task?.deviceWorktreePath && project.changes && <Button size="small" variant="ghost"
