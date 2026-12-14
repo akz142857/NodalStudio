@@ -96,6 +96,7 @@ export function authorPrompt(plan: Proposal, turns: DiscussionTurn[], previous?:
   return [...rules,
     "You are the Lead. Draft a concrete development proposal from the goals and constraints below.",
     "Describe the future implementation after explicit confirmation. In delivery, specify the deliverables and continuing restrictions. Keep the temporary read-only rules for this drafting turn out of the implementation requirements. Never claim confirmation has occurred.",
+    "Resolve routine implementation choices yourself, including test setup for a new project. Choose reversible local defaults within the user’s scope. Do not assume consent for network access, asset reuse, publication or spending. If the goal or a required permission is undecided, leave it explicit for the reviewer.",
     "Return exactly these fields with string values except checks. title, goal, scope (allowed changes and exclusions), approach (steps, alternatives and tradeoffs), evidence (actual observations, assumptions), checks (array of {id,condition,method} including manual checks), risk (failure modes and rollback), delivery (outputs, permissions, recovery and budget limits), decisions (address each prior issue with reasoning), focus (most important independent review perspective).",
     "Use stable IDs AC-01, AC-02 etc. Keep IDs for unchanged checks. Do not invent approval, budget or evidence. Keep each field below 2000 characters.",
     JSON.stringify({ history, previous: linked ? previous.candidate : undefined,

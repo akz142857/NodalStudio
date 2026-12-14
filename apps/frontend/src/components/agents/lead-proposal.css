@@ -49,3 +49,11 @@
 .lead-confirm label { display: flex; gap: 8px; align-items: center; }
 .lead-confirm small { color: var(--ds-secondary); }
 .lead-confirm [role="alert"] { color: var(--ds-warning); }
+
+.lead-proposal .lead-options > summary { color: var(--ds-secondary); font-size: var(--ds-text-control); }
+.lead-options > .proposal-actions { margin-block: 10px; }
+.lead-proposal:has(> .lead-options:only-child:not([open])) {
+  background: transparent;
+  padding: 0;
+  border: 0;
+}

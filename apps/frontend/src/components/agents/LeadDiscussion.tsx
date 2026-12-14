@@ -13,6 +13,7 @@ import type { ResolvedAgentRuntime } from "./model-picker/engine-capabilities";
 import { ProposalCard } from "./LeadProposal";
 import { agentLabel, busyProposal, proposalAgent, queuedProposal } from "./lead-proposal";
 import { nextDiscussion, nextProposal, type Discussion } from "./lead-discussion";
+import { isStartCommand, useChatExecution } from "./use-chat-execution";
 import "./lead-discussion.css";
 
 export function LeadTopics({ store }: { store: Discussion }) {
@@ -69,7 +70,7 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const tool = lead && supportsEnforcedReadOnly(lead.tool) ? lead.tool : undefined;
   const baseline = useQuery({
     queryKey: ["discussion-baseline", root], queryFn: () => computeWorkspaceDiffFingerprint(root),
-    enabled: open && git && visible, retry: false, networkMode: "always",
+    enabled: open && visible && (git || !!pipeline), retry: false, networkMode: "always",
   });
   const reviewers = engines.filter(supportsEnforcedReadOnly);
   const author = tool ? { tool, model: lead?.model ?? null } : undefined;
@@ -99,6 +100,7 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const [moving, setMoving] = useState<string>();
   // A new reply moves the proposal card to a different message. Keep choices with the topic.
   const [choices, setChoices] = useState<Record<string, ReviewEngine>>({});
+  const chat = useChatExecution(store, current?.id, author, reviewers, !disabled && !loading && open && visible);
   const [history, setHistory] = useState({ view, limit: 50 });
   const limit = history.view === view ? history.limit : 50;
   const log = useRef<HTMLDivElement>(null);
@@ -144,24 +146,28 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   }, [view, visible, open]);
   useLayoutEffect(() => {
     if (visible && log.current && follow.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [visible, open, view, last, active.length, state.proposals, draft]);
+  }, [visible, open, view, last, active.length, state.proposals, draft, chat.reply]);
 
   function submit() {
     if (!tool || disabled || !draft.trim()) return;
     follow.current = true;
-    store.send(tool, lead?.model ?? null);
+    if (isStartCommand(draft)) {
+      chat.start(draft.trim(), current && choices[current.id]);
+    } else {
+      chat.clear();
+      store.send(tool, lead?.model ?? null);
+    }
     input.current?.focus();
   }
   if (!open) return null;
   const location = t("lead.directory", { path: root });
   const gitStatus = baseline.data?.headCommit
     ? t("lead.baseline", { head: baseline.data.headCommit.slice(0, 9) + (baseline.data.dirtyFiles.length ? " *" : "") })
-    : !git ? t("lead.noGit") : null;
+    : !git ? t(pipeline ? "lead.emptyBase" : "lead.noGit") : null;
   return <section className="lead-discussion" data-empty={!active.length} aria-label={t("lead.chat")}>
     <header>
       <strong>{name}</strong>
       <span title={root}>{view === "new" ? t("lead.new") : view === "all" ? t("lead.all") : current?.title}</span>
-      <small><ActionIcon name="lock" />{t("lead.readOnly")}</small>
     </header>
     <div ref={log} className="lead-log" onScroll={event => {
       const node = event.currentTarget;
@@ -214,12 +220,16 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
             </Button>}
           </div>
           {recent.get(turn.topic) === turn.id && <ProposalCard topic={turn.topic} store={store}
-            choice={choices[turn.topic]} onChoose={engine => setChoices(old => ({ ...old, [turn.topic]: engine }))}
+            starting={chat.reply?.pending && current?.id === turn.topic} choice={choices[turn.topic]} onChoose={engine => setChoices(old => ({ ...old, [turn.topic]: engine }))}
             plans={state.proposals.filter(plan => plan.topic === turn.topic)} author={author} engines={reviewers}
             disabled={disabled || waiting.has(turn.topic) || turn.tool !== tool || !!draft.trim()}
             visible={visible} root={root} repoKey={repoKey} onCopy={onCopy} />}
         </article>;
       })}
+      {chat.reply && <article className="lead-exchange">
+        <div className="lead-question">{chat.reply.prompt}</div>
+        <div className="lead-reply" role="status">{chat.reply.text}</div>
+      </article>}
     </div>
     <footer>
       {saveFailed && <div role="alert">{t("lead.saveFailed")} <Button size="small" onClick={() => void store.save()}>{t("docs.retry")}</Button></div>}

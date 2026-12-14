@@ -20,6 +20,7 @@ import { createLeadAgent, createSpecialistAgent, listAgentRoles, listAgentTasks,
 import { ActiveTaskProvider } from "../github/ActiveTaskContext";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { loadDiscussion } from "./lead-discussion";
+import { isStartCommand } from "./use-chat-execution";
 import { AgentsWorkspace } from "./AgentsWorkspace";
 import type { CompareRunRecord } from "./compare/compare-run";
 import { AgentSessionTerminal } from "./AgentSessionTerminal";
@@ -449,7 +450,10 @@ describe("project-native Codex conversations", () => {
       fireEvent.click(button);
       await waitFor(() => expect(screen.getAllByText("Answer 2")).toHaveLength(count));
     };
-    const reviewer = () => screen.getByRole("combobox", { name: "Independent reviewer" });
+    const reviewer = () => {
+      fireEvent.click(screen.getByText("Proposal and review options"));
+      return screen.getByRole("combobox", { name: "Independent reviewer" });
+    };
     await send("Home page", 1);
     fireEvent.change(reviewer(), { target: { value: "claude_code" } });
     await send("Keep the login link", 2);
@@ -459,11 +463,21 @@ describe("project-native Codex conversations", () => {
     expect(reviewer()).toHaveValue("codex");
   });
 
-  it.each([false, true])("publishes to Docs and requires an explicit execution ticket, confirm=%s", async confirm => {
+  it("recognizes only a standalone user command", () => {
+    for (const phrase of ["开始执行", "请按当前方案开始执行。", "按方案执行！", "Start execution"]) {
+      expect(isStartCommand(phrase)).toBe(true);
+    }
+    for (const phrase of ["如何开始执行？", "开始执行吗", "不要开始执行", "“开始执行”", "开始执行\n先等等", "start execution?"]) {
+      expect(isStartCommand(phrase)).toBe(false);
+    }
+  });
+
+  it.each(["manual", "conflict", "chat", "reuse", "decision", "changed", "empty", "baseline"])("requires a verified execution ticket via %s", async mode => {
     pipelineFixture = { policy: { revision: 4, autonomy: "L4", rollout: "auto" }, leadRequests: [],
       plans: [], runs: [], events: [], limits: { project: 2, codex: 2, claude_code: 2, antigravity: 2 } };
     const pipeline = pipelineFixture;
     const original = vi.mocked(invoke).getMockImplementation()!;
+    let stale = mode === "baseline";
     const task = {
       id: "lead-fixture", repoKey: "repo", title: "Home refresh", goal: "Keep login\nDraft only until confirmed. No publishing.",
       acceptanceCriteria: "[AC-01] Login remains visible — Keyboard navigation", stage: "plan" as const,
@@ -474,11 +488,20 @@ describe("project-native Codex conversations", () => {
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command !== "lead_execution") return original(command, args);
       const { action, proposal } = args as { action: { kind: string; ticket?: string }; proposal: string };
-      if (action.kind === "review" && !action.ticket) return { ticket: "native", files: null };
+      if (action.kind === "review" && !action.ticket) {
+        if (stale) throw new Error("baseline");
+        if (mode === "changed") {
+          const input = screen.getByRole("textbox", { name: "Message the Lead" });
+          fireEvent.change(input, { target: { value: "Hold on" } });
+          fireEvent.keyDown(input, { key: "Enter" });
+        }
+        return { ticket: "native", files: null };
+      }
       if (action.kind === "review") {
         expect(action).toMatchObject({ ticket: "native", policy: 4, level: "L4", online: false, cross: false });
         await saveAgentTask(task);
-        pipelineFixture = { ...pipeline, leadRequests: [{ proposal, topic: session.active!.path.split("/")[1],
+        const topic = query.getQueryData<Awaited<ReturnType<typeof loadDiscussion>>>(["agent-discussion", "repo", main])!.snapshot().current;
+        pipelineFixture = { ...pipeline, leadRequests: [{ proposal, topic,
           taskId: task.id, taskRevision: 1, revision: 1, plan: null, version: null, state: "pending" }] };
         return { taskId: task.id };
       }
@@ -493,6 +516,7 @@ describe("project-native Codex conversations", () => {
     const session = new Session();
     session.root = { id: "docs", key: "folder", path: "/notes", git: null, name: null, watching: true };
     const openDocs = vi.fn();
+    let needsDecision = mode === "decision" || mode === "empty";
     let document = "";
     const file = () => Promise.resolve({ text: document, version: "version" });
     const spies = [
@@ -512,50 +536,103 @@ describe("project-native Codex conversations", () => {
           evidence: "index.html", risk: "Rollback layout", decisions: "Keep header", delivery: "No new packages",
           focus: "Accessibility", checks: [{ id: "AC-01", condition: "Login remains visible", method: "Keyboard navigation" }],
         }) : input.prompt.includes("independent reviewer")
-          ? JSON.stringify({ verdict: "pass", evidence: "Login anchor exists", issues: [] }) : "Keep the login link";
+          ? JSON.stringify(needsDecision ? { verdict: "decision", evidence: "Missing scope", issues: [
+            { severity: "choice", problem: "Choose site", evidence: "No files", recommendation: "Clarify" },
+          ] } : { verdict: "pass", evidence: "Login anchor exists", issues: [] }) : "Keep the login link";
         return Promise.resolve({ requestId: input.requestId, content, exitCode: 0, providerSessionId: null, completedAt: "now" });
       });
+      const code = project();
+      if (mode === "empty") {
+        const ready = await code.current();
+        if (!ready) throw new Error("Missing fixture");
+        code.current = () => Promise.resolve({ ...ready, git: "noBaseline", baseline: null });
+        vi.mocked(computeWorkspaceDiffFingerprint).mockImplementation(path => Promise.resolve(path === main
+          ? { headCommit: null, fingerprint: "empty", dirtyFiles: ["docs/Nodal-Plans/home/draft-v001.md"] }
+          : { headCommit: "b-base", fingerprint: "b-tree", dirtyFiles: [] }));
+      }
       render(<DocsContext.Provider value={{ session, repo: "repo", canTask: true, register: vi.fn(), forward: vi.fn(),
-        clear: vi.fn(), openCode: vi.fn(), openDocs, located: vi.fn() }}>{workspace(project(), query)}</DocsContext.Provider>);
+        clear: vi.fn(), openCode: vi.fn(), openDocs, located: vi.fn() }}>{workspace(code, query)}</DocsContext.Provider>);
       fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
       const input = await screen.findByRole("textbox", { name: "Message the Lead" });
       fireEvent.change(input, { target: { value: "Discuss homepage" } });
       const send = screen.getByRole("button", { name: "Send" });
       await waitFor(() => expect(send).toBeEnabled());
       fireEvent.click(send);
-      fireEvent.click(await screen.findByRole("button", { name: "Draft & review" }));
-      expect(await screen.findByText("Review passed")).toBeVisible();
-      expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
-      expect(docs.save).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole("button", { name: "Save to Docs" }));
-      const open = await screen.findByRole("button", { name: "Open in Docs" });
-      await waitFor(() => expect(open).toBeEnabled());
-      fireEvent.click(open);
-      await waitFor(() => expect(openDocs).toHaveBeenCalledOnce());
-      expect(session.active?.path).toMatch(/^Nodal-Plans\/[^/]+\/v001\.md$/);
-      expect(document).toContain("AC-01");
-      expect(document).not.toContain("Discuss homepage");
-      expect(await listAgentTasks("repo")).toHaveLength(0);
-      expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
-      fireEvent.click(screen.getByText(/Read proposal/));
-      fireEvent.click(await screen.findByRole("button", { name: "Check execution settings" }));
-      const launch = await screen.findByRole("button", { name: "Confirm and execute" });
-      expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
-      expect(await listAgentTasks("repo")).toHaveLength(0);
-      if (!confirm) {
-        document += "External edit";
-        fireEvent.click(launch);
-        await screen.findByRole("alert");
-        expect(await listAgentTasks("repo")).toHaveLength(0);
-        expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
-        return;
+      const options = await screen.findByText("Proposal and review options");
+      if (mode === "manual" || mode === "conflict" || mode === "reuse") {
+        fireEvent.click(options);
+        fireEvent.click(await screen.findByRole("button", { name: "Draft & review" }));
+        expect(await screen.findByText("Review passed")).toBeVisible();
       }
-      fireEvent.click(launch);
-      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(4));
+      if (mode === "manual" || mode === "conflict") {
+        expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
+        expect(docs.save).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByText("Proposal and review options"));
+        fireEvent.click(screen.getByRole("button", { name: "Save to Docs" }));
+        const open = await screen.findByRole("button", { name: "Open in Docs" });
+        await waitFor(() => expect(open).toBeEnabled());
+        fireEvent.click(open);
+        await waitFor(() => expect(openDocs).toHaveBeenCalledOnce());
+        expect(session.active?.path).toMatch(/^Nodal-Plans\/[^/]+\/v001\.md$/);
+        expect(document).toContain("AC-01");
+        expect(document).not.toContain("Discuss homepage");
+        expect(await listAgentTasks("repo")).toHaveLength(0);
+        expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
+        fireEvent.click(screen.getByText(/Read proposal/));
+        fireEvent.click(await screen.findByRole("button", { name: "Check execution settings" }));
+        const launch = await screen.findByRole("button", { name: "Confirm and execute" });
+        expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
+        expect(await listAgentTasks("repo")).toHaveLength(0);
+        if (mode === "conflict") {
+          document += "External edit";
+          fireEvent.click(launch);
+          await screen.findByRole("alert");
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
+          return;
+        }
+        fireEvent.click(launch);
+      } else {
+        const start = () => {
+          fireEvent.change(input, { target: { value: "开始执行" } });
+          fireEvent.keyDown(input, { key: "Enter" });
+        };
+        start();
+        if (mode === "chat") start();
+        if (stale) {
+          await screen.findByText("Project files changed or could not be verified. Create a new version.");
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          stale = false;
+          start();
+        }
+        if (needsDecision) {
+          expect(await screen.findByText(/The review needs your input/)).toBeVisible();
+          expect(invoke).not.toHaveBeenCalledWith("lead_execution", expect.anything());
+          if (mode === "decision") return;
+          needsDecision = false;
+          start();
+          await waitFor(() => expect(vi.mocked(runAgentCliTurn).mock.calls[3][0].prompt).toContain("Choose site"));
+        }
+        if (mode === "changed") {
+          await screen.findByText("Hold on");
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          return;
+        }
+        await waitFor(() => {
+          const calls = vi.mocked(invoke).mock.calls.filter(([name]) => name === "lead_execution");
+          const confirmation = calls[mode === "baseline" ? 2 : 1]?.[1];
+          expect(confirmation).toMatchObject({ action: { kind: "review", ticket: "native", document: null } });
+          const action = (confirmation as { action: { chat: string } }).action;
+          expect(action.chat).toMatch(/^[a-f0-9-]{36}$/);
+        });
+        expect(docs.save).not.toHaveBeenCalled();
+      }
+      const count = mode === "empty" || mode === "baseline" ? 6 : 4;
+      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(count));
       expect(screen.queryByText(/Run v1 · L4/)).toBeNull();
       expect(screen.queryByRole("button", { name: "Check execution settings" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Confirmed · Waiting to start" })).toBeNull();
-      const planning = vi.mocked(runAgentCliTurn).mock.calls[3][0];
+      const planning = vi.mocked(runAgentCliTurn).mock.calls[count - 1][0];
       expect(planning.orchestration).toMatchObject({ leadRunId: "native-plan", taskId: task.id,
         backgroundTaskRevision: 1, autonomyLevel: "L4", backgroundProjectPath: main });
       expect(planning.prompt).toContain("AC-01");

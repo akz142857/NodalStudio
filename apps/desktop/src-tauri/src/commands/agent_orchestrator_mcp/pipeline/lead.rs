@@ -13,7 +13,7 @@ const STALE: &str = "lead_changed";
 // Match the canonical field order of the Zod schema used for M2 receipts.
 #[derive(Deserialize, Serialize)]
 struct Baseline {
-    head: String,
+    head: Option<String>,
     fingerprint: String,
 }
 #[derive(Deserialize, Serialize)]
@@ -40,7 +40,12 @@ fn sha(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn validate(p: &Value, display: &str, digest: &str, document: &str) -> Result<String, String> {
+fn validate(
+    p: &Value,
+    display: Option<&str>,
+    digest: &str,
+    document: Option<&str>,
+) -> Result<Option<String>, String> {
     let baseline: Baseline =
         serde_json::from_value(p["baseline"].clone()).map_err(|_| "baseline")?;
     let body: Candidate = serde_json::from_value(p["candidate"].clone()).map_err(|_| STALE)?;
@@ -49,6 +54,21 @@ fn validate(p: &Value, display: &str, digest: &str, document: &str) -> Result<St
     let sources = p["sources"].as_array().ok_or(STALE)?;
     let path = format!("Nodal-Plans/{topic}/v{revision:03}.md");
     let d = &p["document"];
+    // Chat confirms the stored snapshot directly. A linked Docs copy, if present,
+    // is still part of that snapshot and must pass all the same disk checks.
+    if let Some(id) = display
+        && (document.is_none()
+            || p["display"]["id"] != id
+            || p["display"]["digest"] != digest
+            || p["display"]["document"] != json!(document))
+    {
+        return Err(STALE.into());
+    }
+    match document {
+        Some(hash) if d["draft"] == false && d["path"] == path && d["digest"] == hash => (),
+        None if d.is_null() => (),
+        _ => return Err(STALE.into()),
+    }
     let r = &p["review"];
     let bytes =
         serde_json::to_vec(&(topic, revision, sources, &baseline, &body)).map_err(|_| STALE)?;
@@ -63,14 +83,8 @@ fn validate(p: &Value, display: &str, digest: &str, document: &str) -> Result<St
             .len()
             != sources.len()
         || p["status"] != "passed"
-        || p["display"]["id"] != display
-        || p["display"]["digest"] != digest
-        || p["display"]["document"] != document
         || p["digest"] != digest
         || sha(bytes) != digest
-        || d["draft"] != false
-        || d["path"] != path
-        || d["digest"] != document
         || r["request"] != p["reviewRequest"]
         || p["request"] == r["request"]
         || r["request"].as_str().is_none()
@@ -90,16 +104,17 @@ fn validate(p: &Value, display: &str, digest: &str, document: &str) -> Result<St
     {
         return Err(STALE.into());
     }
-    Ok(path)
+    Ok(document.map(|_| path))
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Action {
     Review {
-        display: String,
+        display: Option<String>,
+        chat: Option<String>,
         digest: String,
-        document: String,
+        document: Option<String>,
         ticket: Option<String>,
         level: String,
         policy: i64,
@@ -143,22 +158,75 @@ pub(super) async fn requests(
     Ok(rows)
 }
 
+// A new project can run in a managed worktree without touching the user's
+// HEAD or index. Both halves of the ticket must resolve the same empty tree.
+fn empty_base(root: &str) -> Result<String, String> {
+    let repo = git2::Repository::open(root).map_err(|_| "baseline")?;
+    if repo.is_bare()
+        || repo.is_worktree()
+        || !repo.is_empty().map_err(|_| "baseline")?
+        || !repo.index().map_err(|_| "baseline")?.is_empty()
+        || !matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch)
+    {
+        return Err("baseline".into());
+    }
+    let tree = repo
+        .treebuilder(None)
+        .and_then(|b| b.write())
+        .and_then(|id| repo.find_tree(id))
+        .map_err(|_| "baseline")?;
+    let author = git2::Signature::new("Nodal Studio", "nodal@localhost", &git2::Time::new(0, 0))
+        .map_err(|_| "baseline")?;
+    let id = repo
+        .commit(None, &author, &author, "Empty task baseline", &tree, &[])
+        .map_err(|_| "baseline")?;
+    let short = std::process::Command::new("git")
+        .args(["rev-parse", "--short", &id.to_string()])
+        .current_dir(root)
+        .output()
+        .map_err(|_| "baseline")?;
+    let hash = String::from_utf8_lossy(&short.stdout).trim().to_owned();
+    if !short.status.success() || hash.is_empty() || !id.to_string().starts_with(&hash) {
+        return Err("baseline".into());
+    }
+    Ok(hash)
+}
+
+fn plan_file(path: &str, topic: &str) -> bool {
+    if path.starts_with("Nodal-Plans/") && path.ends_with(".md") {
+        return true;
+    }
+    // The project's Docs root can be the docs subdirectory.
+    path.strip_prefix(&format!("docs/Nodal-Plans/{topic}/"))
+        .is_some_and(|file| {
+            file.strip_prefix("draft-")
+                .unwrap_or(file)
+                .strip_prefix('v')
+                .and_then(|v| v.strip_suffix(".md"))
+                .is_some_and(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 fn checked_files(
     app: &AppHandle,
     root: &str,
     p: &Value,
-    path: &str,
+    path: Option<&str>,
     prior: Option<&str>,
-) -> Result<Value, String> {
-    let d = &p["document"];
-    let (absolute, text, version) =
-        crate::docs::lead_document(app, d["folder"].as_str().ok_or("access")?, path)?;
-    if d["version"] != version || d["digest"] != sha(&text) {
-        return Err("conflict".into());
-    }
-    let base = super::super::proposal_baseline(root, &absolute);
+) -> Result<(Value, Option<String>), String> {
+    let base = if let Some(path) = path {
+        let d = &p["document"];
+        let (absolute, text, version) =
+            crate::docs::lead_document(app, d["folder"].as_str().ok_or("access")?, path)?;
+        if d["version"] != version || d["digest"] != sha(&text) {
+            return Err("conflict".into());
+        }
+        super::super::proposal_baseline(root, &absolute)
+    } else {
+        super::super::fingerprint::compute_workspace_fingerprint_sync(root)
+    };
     if base.issue.is_some()
-        || base.head_commit.is_none()
+        || (base.head_commit.is_none() && prior.is_some())
         || base.fingerprint == "unavailable"
         || p["baseline"]["head"] != json!(base.head_commit)
         || p["baseline"]["fingerprint"] != base.fingerprint
@@ -169,7 +237,7 @@ fn checked_files(
     if base
         .dirty_files
         .iter()
-        .any(|f| !f.starts_with("Nodal-Plans/") || !f.ends_with(".md"))
+        .any(|f| !plan_file(f, p["topic"].as_str().unwrap_or_default()))
     {
         return Err("dirty".into());
     }
@@ -181,9 +249,18 @@ fn checked_files(
         {
             return Err("baseline".into());
         }
-        return Ok(json!({"fingerprint":fp.fingerprint,"files":fp.dirty_files}));
+        return Ok((
+            json!({"fingerprint":fp.fingerprint,"files":fp.dirty_files}),
+            None,
+        ));
     }
-    Ok(Value::Null)
+    Ok((
+        Value::Null,
+        base.head_commit
+            .is_none()
+            .then(|| empty_base(root))
+            .transpose()?,
+    ))
 }
 
 #[tauri::command]
@@ -235,6 +312,7 @@ pub(crate) async fn lead_execution(
         }
         Action::Review {
             display,
+            chat,
             digest,
             document,
             ticket,
@@ -265,7 +343,24 @@ pub(crate) async fn lead_execution(
                 .find(|r| r.workspace_id == "personal" && r.record_key == proposal)
                 .ok_or(STALE)?;
             let p: Value = serde_json::from_str(&row.payload_json).map_err(|_| STALE)?;
-            let path = validate(&p, &display, &digest, &document)?;
+            // Only a fresh desktop chat command can authorize without the
+            // advanced settings UI. Never opt into extra permissions or replace work.
+            match (&chat, &display) {
+                (Some(id), None)
+                    if Uuid::parse_str(id).is_ok() && !cross && !online && previous.is_none() =>
+                {
+                    ()
+                }
+                (None, Some(_)) => (),
+                _ => return Err(STALE.into()),
+            }
+            if !app
+                .state::<ReviewState>()
+                .is_active_lead_project(&app, &active_root, repo)
+            {
+                return Err(STALE.into());
+            }
+            let path = validate(&p, display.as_deref(), &digest, document.as_deref())?;
             let prior = store
                 .lead_requests(repo)
                 .await
@@ -281,14 +376,14 @@ pub(crate) async fn lead_execution(
             }
             let root = project_path.clone();
             let handle = app.clone();
-            let checkout = tokio::task::spawn_blocking(move || {
-                checked_files(&handle, &root, &p, &path, tree.as_deref())
+            let (checkout, empty_base) = tokio::task::spawn_blocking(move || {
+                checked_files(&handle, &root, &p, path.as_deref(), tree.as_deref())
             })
             .await
             .map_err(|_| STALE)??;
             let proof=json!({"root":project_path,"window":window.label(),"display":display,"digest":digest,
                 "document":document,"level":level,"policy":policy,"cross":cross,"online":online,"previous":previous,
-                "snapshot":sha(&row.payload_json),"checkout":checkout}).to_string();
+                "snapshot":sha(&row.payload_json),"checkout":checkout,"chat":chat,"emptyBase":empty_base}).to_string();
             if !app
                 .state::<ReviewState>()
                 .is_active_lead_project(&app, &active_root, repo)
@@ -436,10 +531,56 @@ mod tests {
             "review":{"request":"reviewer","verdict":"pass","issues":[],"evidence":"checked","digest":hash},
             "display":{"id":"display","digest":hash,"document":"doc"},
             "document":{"draft":false,"digest":"doc","path":format!("Nodal-Plans/{topic}/v001.md")}});
-        assert!(validate(&p, "display", &hash, "doc").is_ok());
-        assert!(validate(&p, "old", &hash, "doc").is_err());
-        assert!(validate(&p, "display", &hash, "other").is_err());
+        assert!(validate(&p, Some("display"), &hash, Some("doc")).is_ok());
+        assert!(validate(&p, Some("old"), &hash, Some("doc")).is_err());
+        assert!(validate(&p, Some("display"), &hash, Some("other")).is_err());
+        assert!(validate(&p, None, &hash, None).is_err());
+        assert!(validate(&p, None, &hash, Some("doc")).is_ok());
+        p.as_object_mut().unwrap().remove("document");
+        assert!(validate(&p, None, &hash, None).unwrap().is_none());
+        assert!(validate(&p, Some("display"), &hash, None).is_err());
         p["candidate"]["checks"][0]["method"] = json!("changed");
-        assert!(validate(&p, "display", &hash, "doc").is_err());
+        assert!(validate(&p, None, &hash, None).is_err());
+    }
+
+    #[test]
+    fn empty_task_has_a_reusable_base_without_committing_project_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let repo = git2::Repository::init(&root).unwrap();
+        let path = root.to_str().unwrap();
+        let base = empty_base(path).unwrap();
+        assert_eq!(empty_base(path).unwrap(), base);
+        assert!(repo.head().is_err());
+        let tree = crate::code_view::github_git::create_managed_worktree_in_repo(
+            &repo,
+            &CreateManagedWorktreeInput {
+                worktree_name: "lead-test".into(),
+                branch_name: Some("nodal/lead-test".into()),
+                detached: false,
+                base_ref: Some(base.clone()),
+                target_sha: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::super::fingerprint::compute_workspace_fingerprint_sync(&tree.path)
+                .head_commit,
+            Some(base)
+        );
+        assert!(repo.head().is_err());
+        assert!(empty_base(path).is_err());
+    }
+
+    #[test]
+    fn staged_files_block_empty_task_baselines() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        std::fs::write(temp.path().join("user.txt"), "pending").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("user.txt")).unwrap();
+        index.write().unwrap();
+        assert!(empty_base(temp.path().to_str().unwrap()).is_err());
+        assert!(repo.head().is_err());
     }
 }

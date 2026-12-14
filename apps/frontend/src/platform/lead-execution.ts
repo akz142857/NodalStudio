@@ -22,6 +22,9 @@ export interface Terms {
   document: string;
   previous: string | null;
 }
+type ChatTerms = Omit<Terms, "display" | "document" | "previous" | "online" | "cross"> & {
+  chat: string; document: string | null; previous: null; online: false; cross: false;
+};
 export interface Ticket { ticket: string; files: string[] | null }
 
 export function execution(projectPath: string, repoKey: string, proposal: string) {
@@ -29,8 +32,8 @@ export function execution(projectPath: string, repoKey: string, proposal: string
     return invoke<T>("lead_execution", { projectPath, repoKey, proposal, action });
   }
   return {
-    review: (terms: Terms) => request<Ticket>({ kind: "review", ...terms }),
-    confirm: (terms: Terms, ticket: string) => request<{ taskId: string }>({ kind: "review", ...terms, ticket }),
+    review: (terms: Terms | ChatTerms) => request<Ticket>({ kind: "review", ...terms }),
+    confirm: (terms: Terms | ChatTerms, ticket: string) => request<{ taskId: string }>({ kind: "review", ...terms, ticket }),
     start: (project: string, retry: boolean) => request<{ task: AgentTaskRecord; run: string }>({ kind: "start", project, retry }),
     finish: (run: string, waiting: boolean) => request<void>({ kind: "finish", run, waiting }),
     freeze: () => request<void>({ kind: "freeze" }),

@@ -121,6 +121,7 @@ interface Props {
   plans: Proposal[];
   author?: ProposalAgent;
   engines: ReviewEngine[];
+  starting?: boolean;
   choice?: ReviewEngine;
   onChoose: (engine: ReviewEngine) => void;
   disabled: boolean;
@@ -130,7 +131,7 @@ interface Props {
   onCopy: (text: string) => void;
 }
 
-export function ProposalCard({ topic, store, plans, author, engines, choice, onChoose, disabled, visible, root, repoKey, onCopy }: Props) {
+export function ProposalCard({ topic, store, plans, author, engines, starting, choice, onChoose, disabled, visible, root, repoKey, onCopy }: Props) {
   const { t } = useI18n();
   const last = plans.at(-1);
   const request = useContext(LeadExecution)?.pipeline.leadRequests?.find(row => row.topic === topic);
@@ -176,13 +177,16 @@ export function ProposalCard({ topic, store, plans, author, engines, choice, onC
       {plan.error && <small role="alert">{t(`proposal.${plan.error}`)}</small>}
       {active && (!engines.includes(proposalAgent(plan).tool) || author?.tool !== plan.author.tool
         || author.model !== plan.author.model) && <small>{t("proposal.agentChanged")}</small>}
-      {visible && expanded && current && plan.status === "passed" && plan.document && !plan.document.draft &&
+    </>}
+    {pending && last ? <div className="proposal-actions">
+      <Button size="small" onClick={() => store.stopPlan(last)}>{t("proposal.stop")}</Button>
+    </div> : !starting && <details className="lead-options">
+      <summary>{t("lead.options")}</summary>
+      {visible && expanded && current && plan?.status === "passed" && plan.document && !plan.document.draft &&
         <ConfirmProposal key={`confirm-${plan.id}`} store={store} plan={plan} plans={plans} disabled={disabled || !author ||
           author.tool !== plan.author.tool || author.model !== plan.author.model} />}
-      {body && (plan.document || (current && !pending)) && <ProposalFile key={`file-${plan.id}`} plan={plan} root={root} store={store} visible={visible} repoKey={repoKey} />}
-    </>}
-    <div className="proposal-actions">
-      {pending && last ? <Button size="small" onClick={() => store.stopPlan(last)}>{t("proposal.stop")}</Button> : <>
+      {plan && body && (plan.document || current) && <ProposalFile key={`file-${plan.id}`} plan={plan} root={root} store={store} visible={visible} repoKey={repoKey} />}
+      <div className="proposal-actions">
         <label>{t("proposal.reviewer")}
           <select value={reviewer ?? ""} onChange={event => {
             const engine = engines.find(tool => tool === event.target.value);
@@ -202,8 +206,8 @@ export function ProposalCard({ topic, store, plans, author, engines, choice, onC
             setHistory(undefined);
             store.propose(topic, author, reviewerFor(reviewer, author));
           }}>{t(last ? "proposal.revise" : "proposal.start")}</Button>
-      </>}
-    </div>
-    {!pending && author && <small>{t(author.tool === reviewer ? "proposal.same" : "proposal.cross")}</small>}
+      </div>
+      {author && <small>{t(author.tool === reviewer ? "proposal.same" : "proposal.cross")}</small>}
+    </details>}
   </section>;
 }

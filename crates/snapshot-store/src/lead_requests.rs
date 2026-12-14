@@ -108,10 +108,14 @@ fn task_for(repo: &str, plan: &Value, proof: &Value, old: Option<&LeadRequest>) 
         body["decisions"]
     );
     let level = &proof["level"];
+    let base = plan["baseline"]["head"]
+        .as_str()
+        .or_else(|| proof["emptyBase"].as_str())
+        .ok_or_else(changed)?;
     Ok(
         json!({"id":id,"repoKey":repo,"title":body["title"],"goal":goal,"acceptanceCriteria":checks.join("\n"),
         "stage":"plan","revision":old.map_or(1,|o|o.task_revision+1),
-        "deviceWorktreePath":prior["deviceWorktreePath"],"baseCommit":plan["baseline"]["head"],"targetCommit":null,
+        "deviceWorktreePath":prior["deviceWorktreePath"],"baseCommit":base,"targetCommit":null,
         "isWorktreeSnapshot":false,"diffFingerprint":null,"contextPaths":[],
         "createdAt":prior["createdAt"].as_str().unwrap_or(&now),"updatedAt":now,
         "options":{"priority":0,"autonomy":level,"confirmEach":level=="L1",
@@ -468,6 +472,39 @@ mod tests {
             .await
             .unwrap();
         (store, p, ticket)
+    }
+
+    #[tokio::test]
+    async fn chat_ticket_binds_empty_base_and_request() {
+        let (store, _, _) = fixture().await;
+        let p = draft("chat", 2);
+        let mut snapshot: Value = serde_json::from_str(&p).unwrap();
+        snapshot["baseline"]["head"] = Value::Null;
+        let p = snapshot.to_string();
+        record(&store, "agent_proposal", "chat", &p).await;
+        let proof = FIRST.replace('{', r#"{"chat":"request","emptyBase":"abc1234","#);
+        let ticket = store
+            .authorize_lead(input("chat", &p, &proof, None))
+            .await
+            .unwrap();
+        for changed in [
+            proof.replace("request", "other"),
+            proof.replace("abc1234", "def5678"),
+        ] {
+            assert!(
+                store
+                    .authorize_lead(input("chat", &p, &changed, Some(&ticket)))
+                    .await
+                    .is_err()
+            );
+        }
+        store
+            .authorize_lead(input("chat", &p, &proof, Some(&ticket)))
+            .await
+            .unwrap();
+        let rows = store.lead_requests("repo").await.unwrap();
+        let task: Value = serde_json::from_str(&rows[0].task).unwrap();
+        assert_eq!(task["baseCommit"], "abc1234");
     }
 
     #[tokio::test]
