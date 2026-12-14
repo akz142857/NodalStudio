@@ -1,7 +1,33 @@
 //! Fingerprints used by the queue, interactive review and session handoff.
 use super::{FingerprintIssue, WorkspaceFingerprint};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
+
+type FileHashes = BTreeMap<String, String>;
+pub(super) const MAX_REVIEW_FILES: usize = 16;
+
+// Compute per-file receipts from the same read as the checkout fingerprint.
+// Only paired writes request them. No paths, link targets or content are stored.
+pub(super) async fn implementation_fingerprint(
+    worktree_path: &str,
+) -> (WorkspaceFingerprint, FileHashes) {
+    let path = worktree_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut files = FileHashes::new();
+        let fp = scan(&path, Some(&mut files));
+        if fp.issue.is_some() {
+            files.clear();
+        }
+        (fp, files)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            unavailable(None, FingerprintIssue::Unreadable),
+            FileHashes::new(),
+        )
+    })
+}
 
 const MAX_UNTRACKED_HASH_FILES: usize = 1024;
 pub(super) const MAX_UNTRACKED_BYTES: u64 = 32 * 1024 * 1024;
@@ -61,7 +87,7 @@ fn non_git_workspace(root: &Path) -> Result<WorkspaceFingerprint, FingerprintIss
     hasher.update(b"--NON-GIT-CONTENT--\n");
     let mut remaining = MAX_UNTRACKED_BYTES;
     for path in &files {
-        hash_untracked_file(root, path, &mut hasher, &mut remaining)?;
+        hash_untracked_file(root, path, &mut hasher, &mut remaining, None)?;
     }
     Ok(WorkspaceFingerprint {
         head_commit: None,
@@ -76,6 +102,7 @@ fn hash_untracked_file(
     rel: &str,
     hasher: &mut Sha256,
     remaining: &mut u64,
+    receipts: Option<&mut FileHashes>,
 ) -> Result<(), FingerprintIssue> {
     use std::io::Read;
     if !Path::new(rel)
@@ -130,6 +157,7 @@ fn hash_untracked_file(
         }
     }
     hasher.update(actual.len().to_le_bytes());
+    let mut digest = receipts.as_ref().map(|_| Sha256::new());
     let mut buffer = [0; 8192];
     let mut read = 0;
     loop {
@@ -137,9 +165,16 @@ fn hash_untracked_file(
             .read(&mut buffer)
             .map_err(|_| FingerprintIssue::Unreadable)?;
         if n == 0 {
-            return (read == actual.len())
-                .then_some(())
-                .ok_or(FingerprintIssue::Unreadable);
+            if read != actual.len() {
+                return Err(FingerprintIssue::Unreadable);
+            }
+            if let (Some(files), Some(digest)) = (receipts, digest) {
+                files.insert(
+                    hex::encode(Sha256::digest(rel.as_bytes())),
+                    hex::encode(digest.finalize()),
+                );
+            }
+            return Ok(());
         }
         let bytes = u64::try_from(n).map_err(|_| FingerprintIssue::Unreadable)?;
         read += bytes;
@@ -150,11 +185,18 @@ fn hash_untracked_file(
             .checked_sub(bytes)
             .ok_or(FingerprintIssue::ByteLimit)?;
         hasher.update(&buffer[..n]);
+        if let Some(digest) = &mut digest {
+            digest.update(&buffer[..n]);
+        }
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn compute_workspace_fingerprint_sync(worktree_path: &str) -> WorkspaceFingerprint {
+    scan(worktree_path, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn scan(worktree_path: &str, mut receipts: Option<&mut FileHashes>) -> WorkspaceFingerprint {
     let root = Path::new(worktree_path);
     let is_git_repo = std::process::Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -262,7 +304,10 @@ pub(super) fn compute_workspace_fingerprint_sync(worktree_path: &str) -> Workspa
             issue = if count > MAX_UNTRACKED_HASH_FILES {
                 Some(FingerprintIssue::FileCount)
             } else {
-                hash_untracked_file(root, rel, &mut hasher, &mut remaining).err()
+                let files = receipts
+                    .as_deref_mut()
+                    .filter(|files| files.len() < MAX_REVIEW_FILES);
+                hash_untracked_file(root, rel, &mut hasher, &mut remaining, files).err()
             };
         }
     }
@@ -320,6 +365,31 @@ mod tests {
                 samples[9], samples[18]
             );
         }
+    }
+
+    #[test]
+    fn paired_hashes_are_bounded_and_leave_the_checkout_fingerprint_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let _repo = git2::Repository::init(dir.path()).unwrap();
+        let path = dir.path().to_str().unwrap();
+        for i in 0..=MAX_REVIEW_FILES {
+            std::fs::write(dir.path().join(format!("file-{i}")), b"hello").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("file-0", dir.path().join("a-link")).unwrap();
+        let mut files = FileHashes::new();
+        let fp = scan(path, Some(&mut files));
+        assert!(fp.issue.is_none());
+        assert_eq!(
+            fp.fingerprint,
+            compute_workspace_fingerprint_sync(path).fingerprint
+        );
+        assert_eq!(files.len(), MAX_REVIEW_FILES);
+        assert!(!files.contains_key(&hex::encode(Sha256::digest(b"a-link"))));
+        assert_eq!(
+            files[&hex::encode(Sha256::digest(b"file-0"))],
+            hex::encode(Sha256::digest(b"hello"))
+        );
     }
 
     #[test]

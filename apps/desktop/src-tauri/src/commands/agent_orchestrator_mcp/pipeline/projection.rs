@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 fn source(value: &Value) -> Option<Value> {
     Some(json!({
         "stepId":value["stepId"].as_str()?,
+        "brief":value["brief"].as_str().filter(|s| matches!(*s, "handoff" | "rework")),
         "engine":value["engine"].as_str()?,
         "planVersion":value["planVersion"].as_i64()?,
         "attempt":value["attempt"].as_i64()?,

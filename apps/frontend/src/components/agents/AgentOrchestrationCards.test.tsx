@@ -17,6 +17,26 @@ const decision: PendingHumanDecision = {
 };
 
 describe("orchestration approval and evidence", () => {
+  it("shows local tests before the dependent reviewer without attributing tests to the model", () => {
+    const review: OrchestratorPlan["steps"][number] = {
+      id: "review", title: "Review", assigneeRoleId: "reader", assigneeLabel: "Reviewer",
+      assigneeTool: "codex", assigneeModel: "gpt-6.1-terra", mode: "read_only", dependsOn: ["build", "project-tests"],
+      goal: "Review", state: "pending", attempt: 0, stale: false, contractViolation: false, crossEngine: false,
+    };
+    const current: OrchestratorPlan = { ...plan, background: true, steps: [
+      { ...review, id: "build", mode: "write", assigneeLabel: "Writer", dependsOn: [], assigneeTool: "antigravity", assigneeModel: "gemini-4-neon" },
+      review, { ...review, id: "project-tests", mode: "verify", dependsOn: ["build"], assigneeModel: null },
+    ] };
+    render(<OrchestratorTurnDecisions plansById={{ [current.id]: current }} decisions={[decision]} toolLabels={toolLabels}
+      onApprovePlan={vi.fn()} onRejectPlan={vi.fn()} onRespondQuestion={vi.fn()} onOpenFullPlan={vi.fn()} />);
+    const local = screen.getByText("Local tests");
+    expect(screen.getByText("Writer").compareDocumentPosition(local)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(local.compareDocumentPosition(screen.getByText("Reviewer"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.queryByText("(Codex)")).toBeNull();
+    expect(screen.getByText("(Codex · gpt-6.1-terra)")).toBeVisible();
+    expect(current.steps[1].id).toBe("review");
+  });
+
   it("only shows the current plan's approval and keeps revision feedback attached to its decision", () => {
     const card = (current: OrchestratorPlan, pendingApproval: PendingHumanDecision) => (
       <OrchestratorTurnDecisions plansById={{ [current.id]: current }} decisions={[pendingApproval]} toolLabels={toolLabels}
@@ -25,7 +45,12 @@ describe("orchestration approval and evidence", () => {
     const view = render(card(plan, { ...decision, planVersion: 1 }));
     expect(screen.queryByRole("button", { name: "Request Changes" })).toBeNull();
 
-    view.rerender(card(plan, decision));
+    view.rerender(card({ ...plan, steps: [{
+      id: "check", title: "Review", assigneeRoleId: "reviewer", assigneeLabel: "Reviewer",
+      assigneeTool: "codex", assigneeModel: "gpt-5.4", mode: "read_only", dependsOn: [], goal: "Review",
+      state: "pending", attempt: 0, stale: false, contractViolation: false, crossEngine: true,
+    }] }, decision));
+    expect(screen.getByText("(Codex · gpt-5.4)")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Request Changes" }));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Feedback on revision two" } });
 

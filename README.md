@@ -43,6 +43,27 @@ to other agents. Nodal Studio runs installed tools such as Codex and Claude Code
 through their own CLIs in the selected Git worktree. You can follow the plan and
 approve write steps according to the approval level you choose.
 
+For a coding task in the Community desktop app, open **Agents → New Task** and
+enable **Assign models for implementation and review**. Choose two installed
+engines or two explicit models from one engine. With Codex and Google
+Antigravity installed, the suggested pairing uses Antigravity for implementation
+and Codex for review. Codex or Claude Code can lead or review. The Lead plans
+the work in read-only mode. The implementer makes ordered changes and an
+independent read-only reviewer checks the result. Project tests and automatic corrections follow the project
+policy. Leave the option off for automatic assignment or read-only tasks.
+
+Both tools receive task and workspace context. The app can pass a short
+implementation summary or review finding between them. **Context sources**
+shows which steps contributed. Check the actual diff and test results before
+accepting a change. An engine default uses that CLI's configured model.
+
+Use **Choose models** on an existing draft or change assignments when
+replanning a failed task. This creates a new revision. The previous run keeps
+its original model and evidence. Filter the board by **Multi-model** or search
+for a model, then open a task and select a role to inspect its current step.
+See [multi-model acceptance checks](docs/AGENT_COLLABORATION_ACCEPTANCE.md) for
+local verification and the optional live CLI test.
+
 ### Terminal
 
 Run CLI tools, tests, or scripts in a local shell opened from your project. For

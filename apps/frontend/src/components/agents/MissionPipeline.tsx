@@ -15,11 +15,12 @@ import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { PipelineDetail, PipelineRequirements, type DetailView } from "./PipelineDetail";
 import { PipelineReplanSheet } from "./PipelineReplanSheet";
+import type { PipelineTeamChoices } from "./PipelineAssignments";
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { PipelineConversationButton } from "./PipelineConversationButton";
 import { PipelinePullRequest } from "./PipelinePullRequest";
-import { checkoutIssue, matchesPipelineSubmission, currentPipelineRuns, orderedPipelineRuns, pipelineProgress, reviewChangesRequested, reviewFinding } from "./pipeline-progress";
-import type { Requirements } from "./task-acceptance";
+import { canEditPipelineRevision, checkoutIssue, matchesPipelineSubmission, currentPipelineRuns, orderedPipelineRuns, pipelineProgress, reviewChangesRequested, reviewFinding } from "./pipeline-progress";
+import type { PipelineRevision } from "./task-acceptance";
 import { TaskAcceptance } from "./TaskAcceptance";
 import { PipelineStepDocuments } from "./PipelineStepDocuments";
 import { pipelineLoadFailed, type useProjectPipeline } from "./use-project-pipeline";
@@ -36,7 +37,7 @@ export interface MissionPipelineProps {
   repoKey: string;
   taskId: string;
   activePlan?: OrchestratorPlan | null;
-  onStart?: (previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: Requirements) => Promise<void>;
+  onStart?: (previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: PipelineRevision) => Promise<void>;
   onOpenDraftPr?: (proof: PipelineDraftPrProof) => void;
   onOpenConversation?: (session: LocalAgentSession) => void;
   planApprovalPending?: boolean;
@@ -46,6 +47,7 @@ export interface MissionPipelineProps {
   planningError?: string;
   startBlockedReason?: string;
   task?: AgentTaskRecord;
+  teamChoices?: PipelineTeamChoices;
   taskLevel?: AutonomyLevel;
   verification?: ReactNode;
   onBack?: () => void;
@@ -60,7 +62,7 @@ export interface MissionPipelineProps {
 }
 
 export function MissionPipeline({
-  pipeline, projectPath, repoKey, taskId, activePlan, onStart, onOpenDraftPr, onOpenConversation, task, taskLevel, offline = false,
+  pipeline, projectPath, repoKey, taskId, activePlan, onStart, onOpenDraftPr, onOpenConversation, task, teamChoices, taskLevel, offline = false,
   planApprovalPending, humanQuestion, decisionPanel, planning, planningError, startBlockedReason, verification,
   onBack, onRelatedTask, onOpenChanges, outputFor, onOpenPlan, onOpenCodeDiff, savedView, onViewChange,
 }: MissionPipelineProps) {
@@ -108,10 +110,10 @@ export function MissionPipeline({
   const matchesSubmission = (value: PipelineHandoff) => matchesPipelineSubmission(submission, current, value);
   const issue = !handoffFailed && handoff.data && handoff.data.planId === submission?.planId
     && handoff.data.planVersion === submission.planVersion ? checkoutIssue(handoff.data) : null;
-  const settings = JSON.stringify([task?.revision, taskLevel, pipeline.data?.policy, pipeline.data?.testCommand]);
+  const settings = JSON.stringify([task?.revision, task?.options?.collaboration, taskLevel, pipeline.data?.policy, pipeline.data?.testCommand]);
   const scope = JSON.stringify([repoKey, taskId, submission?.planId, submission?.planVersion]);
   const start = useMutation({
-    mutationFn: async ({ previousPlan, ci, note, revision }: { previousPlan?: string; ci?: PipelineCiFailure; note?: string; revision?: Requirements }) => {
+    mutationFn: async ({ previousPlan, ci, note, revision }: { previousPlan?: string; ci?: PipelineCiFailure; note?: string; revision?: PipelineRevision }) => {
       const evidence = previousPlan && previousPlan === submission?.planId
         ? (await handoff.refetch({ throwOnError: true })).data : null;
       if (previousPlan && previousPlan === submission?.planId && (!evidence || checkoutIssue(evidence) || !matchesSubmission(evidence))) throw new Error(t("agentPipeline.publishStale"));
@@ -197,9 +199,10 @@ export function MissionPipeline({
   const startAvailable = !issue && !planApprovalPending && !humanQuestion && !planning && (!submission || canRevise) && !(submission?.paused && canPause)
     && !pipeline.isPending && !pipelineFailed && task?.stage !== "done";
 
-  const editable = Boolean(task && onStart && submission && evidence && !issue && !humanQuestion
+  const draft = !submission && startAvailable && !!task && !!onStart;
+  const editable = draft || Boolean(task && onStart && submission && evidence && (!blockedPlan || blockedPlan.id === submission.planId) && !issue && !humanQuestion
     && !planning && !planApprovalPending && task.stage !== "done" && !start.isPending
-    && latestRuns.every(run => ["completed", "failed", "blocked", "cancelled"].includes(run.state)));
+    && canEditPipelineRevision(latestRuns, plan));
 
   const currentRunIds = new Set(latestRuns.map(run => run.id));
 
@@ -232,7 +235,7 @@ export function MissionPipeline({
     return <div className="pipeline-step-content">
       {run.engine !== "local_test" && proof && proof.title !== titleOf(run) && <strong>{proof.title}</strong>}
       {step && run.engine !== "local_test" && step.goal !== step.title && <p>{step.goal}</p>}
-      {result?.verification && <p>{t(`agentPipeline.l4.${result.verification.classification}`)}
+      {!rejected && result?.verification && <p>{t(`agentPipeline.l4.${result.verification.classification}`)}
         {result.verification.count != null && <> · {t("agentPipeline.l4.samples", { count: result.verification.count, failed: result.verification.failed ?? 0 })}</>}
       </p>}
       {proof?.exitCode != null && <small>{t("agentPipeline.testExitCode", { code: proof.exitCode })}</small>}
@@ -332,6 +335,10 @@ export function MissionPipeline({
           : canOpenChanges && <Button variant={startAvailable && onStart ? "secondary" : "primary"} onClick={() => onOpenChanges(path)}>
             <ActionIcon name="diff" />{t(dirty ? "agentPipeline.detail.local" : "activeTask.openChanges")}
           </Button>}
+        {draft && teamChoices && (task.options?.collaboration || teamChoices.engines.length > 0) &&
+          <Button disabled={start.isPending} onClick={() => setConfirmation({ scope, action: "replan", settings })}>
+            {t("agentPipeline.pair.configure")}
+          </Button>}
         {startAvailable && onStart && <Button variant="primary" busy={start.isPending}
           onClick={() => submission
             ? setConfirmation({ scope, action: "replan", settings })
@@ -349,7 +356,7 @@ export function MissionPipeline({
         <Button size="small" variant="secondary" onClick={() => setRepairRun(projectCheck.id)}>
           {t("agentPipeline.l4.repairTask")}
         </Button>
-        {repairRun === projectCheck.id && <NewPipelineTaskSheet repoKey={repoKey} autoRework={pipeline.data?.policy?.rollout === "auto"}
+        {repairRun === projectCheck.id && <NewPipelineTaskSheet teamChoices={teamChoices} repoKey={repoKey} autoRework={pipeline.data?.policy?.rollout === "auto"}
           ceiling={pipeline.data?.policy?.autonomy} canPlan={!!onStart}
           related={{ taskId, runId: projectCheck.id, title: task?.title ?? taskId }}
           onDismiss={() => setRepairRun(undefined)}
@@ -360,14 +367,15 @@ export function MissionPipeline({
         <code>{evidence.testCommand ? JSON.stringify([evidence.testCommand.program, ...evidence.testCommand.args]) : t("agentPipeline.l4.unconfigured")}</code>
       </details>
     </section>}
-    {submission && confirmation?.scope === scope && confirmation.action === "replan" &&
-      <PipelineReplanSheet editOnly={!startAvailable} key={scope + ":" + task?.revision} requirements={editable ? task : undefined} title={task?.title} level={taskLevel ?? pipeline.data?.policy?.autonomy} project={pipeline.data} evidence={evidence}
+    {(submission || draft) && confirmation?.scope === scope && confirmation.action === "replan" &&
+      <PipelineReplanSheet initial={draft} teamChoices={teamChoices} collaboration={task?.options?.collaboration}
+        editOnly={!startAvailable} key={scope + ":" + task?.revision} requirements={editable ? task : undefined} title={task?.title} level={taskLevel ?? pipeline.data?.policy?.autonomy} project={pipeline.data} evidence={evidence}
         previousLevel={plan?.autonomyLevel} changed={confirmation.settings !== settings}
         onReviewSettings={() => setConfirmation({ ...confirmation, settings })}
         disabled={(!startAvailable && !editable) || start.isPending} onDismiss={() => setConfirmation(undefined)}
         onConfirm={(note, revision) => {
           setConfirmation(undefined);
-          start.mutate({ previousPlan: blockedPlan?.id ?? submission.planId, note, revision });
+          start.mutate({ previousPlan: blockedPlan?.id ?? submission?.planId, note, revision });
         }} />}
     {submission && confirmation?.scope === scope && confirmation.action === "stop" && <ModalSurface
       label={t("agentPipeline.l4.stop")} onDismiss={() => setConfirmation(undefined)}>
@@ -423,7 +431,7 @@ export function MissionPipeline({
     {decisionPanel}
     {!onBack && task && <TaskAcceptance projectPath={projectPath} task={task} showGoal={false} evidence={evidence} runs={latestRuns} />}
     <div className="pipeline-detail-layout">
-      <PipelineDetail key={scope} scope={scope}
+      <PipelineDetail key={scope} scope={scope} pair={task?.options?.collaboration}
         runs={latestRuns} allRuns={runs} evidence={evidence} history={history} verification={verification}
         savedView={savedView} onViewChange={onViewChange} renderRun={renderRun} titleOf={titleOf} />
       {onBack && task && <PipelineRequirements projectPath={projectPath} task={task} runs={latestRuns} path={path} evidence={evidence} onOpenCodeDiff={onOpenCodeDiff}

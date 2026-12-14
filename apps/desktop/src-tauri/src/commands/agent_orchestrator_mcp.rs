@@ -177,6 +177,9 @@ pub(crate) struct OrchestratorTurnConfig {
     pub background_task_revision: Option<u64>,
     #[serde(default)]
     pub background_policy_revision: Option<i64>,
+    #[cfg(not(feature = "mac-app-store"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<pipeline::Collaboration>,
     #[serde(default)]
     pub task_id: Option<String>,
     #[serde(default)]
@@ -225,6 +228,8 @@ pub(crate) struct ApprovedPlanStepSnapshot {
     pub id: String,
     pub assignee_role_id: String,
     pub assignee_tool: Option<AgentNativeToolKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_model: Option<String>,
     pub mode: StepExecutionMode,
     pub title: String,
     pub goal: String,
@@ -249,6 +254,8 @@ pub(crate) struct OrchestratorPlanStep {
     pub assignee_role_id: String,
     pub assignee_label: String,
     pub assignee_tool: Option<AgentNativeToolKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_model: Option<String>,
     pub mode: StepExecutionMode,
     #[serde(default)]
     pub depends_on: Vec<String>,
@@ -436,6 +443,8 @@ pub(crate) struct ScopedMcpEndpoint {
 struct AgentOrchestratorEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_revision: Option<u64>,
     context_id: String,
     repo_key: String,
     worktree_path: String,
@@ -2554,6 +2563,7 @@ fn make_event_from_meta(
 ) -> AgentOrchestratorEvent {
     AgentOrchestratorEvent {
         task_id: None,
+        task_revision: None,
         context_id,
         repo_key,
         worktree_path,
@@ -2608,6 +2618,7 @@ fn base_event(ctx: &OrchestratorContext, kind: &str) -> AgentOrchestratorEvent {
         kind,
     );
     event.task_id.clone_from(&ctx.config.task_id);
+    event.task_revision = ctx.config.background_task_revision;
     event.lead_run_id.clone_from(&ctx.config.lead_run_id);
     event
 }
@@ -2688,6 +2699,7 @@ async fn handle_tool_roster_list(
                 "mandate": m.mandate,
                 "isLead": m.is_lead,
                 "nativeTool": m.native_tool,
+                "model": m.model,
                 "toolInstalled": m.tool_installed,
                 "defaultReadOnly": m.default_read_only,
                 "canEditWorkspace": m.can_edit_workspace,
@@ -2724,6 +2736,7 @@ fn step_snapshot_from(step: &OrchestratorPlanStep) -> ApprovedPlanStepSnapshot {
         id: step.id.clone(),
         assignee_role_id: step.assignee_role_id.clone(),
         assignee_tool: step.assignee_tool,
+        assignee_model: step.assignee_model.clone(),
         mode: step.mode,
         title: step.title.clone(),
         goal: step.goal.clone(),
@@ -3102,6 +3115,7 @@ async fn handle_tool_plan_upsert(
             id: step_id.clone(),
             assignee_role_id: member.id.clone(),
             assignee_tool: member.native_tool,
+            assignee_model: member.model.clone(),
             mode,
             title: step_title.clone(),
             goal: goal.clone(),
@@ -3118,6 +3132,7 @@ async fn handle_tool_plan_upsert(
             assignee_role_id: member.id.clone(),
             assignee_label: member.label.clone(),
             assignee_tool: member.native_tool,
+            assignee_model: member.model.clone(),
             mode,
             depends_on,
             goal,
@@ -3159,6 +3174,9 @@ async fn handle_tool_plan_upsert(
 
     #[cfg(not(feature = "mac-app-store"))]
     if ctx.config.background_project_path.is_some() && preflight_issues.is_empty() {
+        if let Some(team) = &ctx.config.collaboration {
+            team.validate(&ctx.config, &steps)?;
+        }
         pipeline::prepare_delivery_steps(
             ctx.background_test_command.as_ref(),
             &mut steps,
@@ -3755,6 +3773,11 @@ fn validate_step_dispatch_against_plan(
         return Err(format!(
             "Step '{sid}' in approved plan '{pid}' is assigned to '{}', not '{}'.",
             snap_step.assignee_role_id, member.id
+        ));
+    }
+    if snap_step.assignee_model.is_some() && snap_step.assignee_model != member.model {
+        return Err(format!(
+            "Step '{sid}' requires the approved specialist model. Replan before switching models."
         ));
     }
     if let Some(expected_tool) = snap_step.assignee_tool
@@ -4426,7 +4449,19 @@ async fn execute_prepared_step(
     let turn_result: Result<super::agent_cli_driver::AgentCliTurnResult, String> =
         Err("sandbox_restricted::CLI delegation unavailable in Mac App Store build.".to_string());
 
-    let after_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
+    #[cfg(not(feature = "mac-app-store"))]
+    let capture_files =
+        from_pipeline && mode == StepExecutionMode::Write && ctx.config.collaboration.is_some();
+    #[cfg(feature = "mac-app-store")]
+    let capture_files = false;
+    let (after_fp, file_hashes) = if capture_files {
+        fingerprint::implementation_fingerprint(&ctx.worktree_path).await
+    } else {
+        (
+            compute_workspace_fingerprint(&ctx.worktree_path).await,
+            std::collections::BTreeMap::new(),
+        )
+    };
     let dirty_files_delta =
         compute_dirty_files_delta(&before_fp.dirty_files, &after_fp.dirty_files);
     let mutated_workspace =
@@ -4673,6 +4708,7 @@ async fn execute_prepared_step(
         "violationReason": violation_reason,
         "beforeFingerprint": before_fp.fingerprint,
         "afterFingerprint": after_fp.fingerprint,
+        "fileHashes": file_hashes,
         "headCommit": after_fp.head_commit,
         "providerSessionId": provider_session_id,
         "exitCode": exit_code,
@@ -5675,6 +5711,8 @@ mod tests {
             background_project_path: None,
             background_task_revision: None,
             background_policy_revision: None,
+            #[cfg(not(feature = "mac-app-store"))]
+            collaboration: None,
             task_id: None,
             lead_run_id: None,
             lead_session_id: "sess_lead".into(),
@@ -7033,6 +7071,7 @@ mod tests {
                     assignee_role_id: "role_dev".into(),
                     assignee_label: "代码实现".into(),
                     assignee_tool: Some(AgentNativeToolKind::ClaudeCode),
+                    assignee_model: None,
                     mode: StepExecutionMode::Write,
                     depends_on: vec![],
                     goal: "Edit".into(),
@@ -7186,7 +7225,10 @@ mod tests {
             let mut contexts = state.inner.contexts.write().await;
             let ctx = contexts.get_mut(&ctx_id).unwrap();
             ctx.config.autonomy_level = AutonomyLevel::L1;
+            ctx.config.background_task_revision = Some(7);
             let ev = base_event(ctx, "delegation_started");
+            assert_eq!(serde_json::to_value(&ev).unwrap()["taskRevision"], 7);
+            ctx.config.background_task_revision = None;
             assert_eq!(ev.worktree_path, dir.path().to_string_lossy());
         }
 

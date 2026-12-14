@@ -160,7 +160,7 @@ export const AgentTurnBubble = memo(function AgentTurnBubble({
   const runInTurnWorktree = onRunInTerminal ? (command: string) => onRunInTerminal(command, runWorktreePath) : undefined;
   const isCompactReceipt = !outcome && !runtimeContext && turnBlocks.length === 0 && !isLiveThisRun
     && !inputImages?.length && !replyImages.length && !recordedProgress.length && !nativeApprovals?.length
-    && run.status !== "failed" && run.status !== "cancelled";
+    && run.status !== "failed" && run.status !== "cancelled" && run.status !== "interrupted";
 
   if (isCompactReceipt) {
     return (

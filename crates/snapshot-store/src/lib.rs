@@ -2703,6 +2703,8 @@ impl LocalSnapshotStore {
         self.initialize_relationship_batches().await?;
         self.initialize_sync_tables().await?;
         orchestrator_store::ensure_orchestrator_tables(&self.pool).await?;
+        // The queue reconciles interrupted runs against workspace_records at startup.
+        workspace_records::ensure_workspace_records_schema(&self.pool).await?;
         pipeline_store::ensure_tables(&self.pool).await?;
         local_agent_sessions::ensure_tables(&self.pool).await?;
         agent_handoffs::ensure_tables(&self.pool).await?;
@@ -2928,7 +2930,6 @@ impl LocalSnapshotStore {
         )
         .execute(&self.pool)
         .await?;
-        workspace_records::ensure_workspace_records_schema(&self.pool).await?;
         sync_state::ensure_sync_state_schema(&self.pool).await?;
         Ok(())
     }

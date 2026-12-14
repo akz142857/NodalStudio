@@ -1,3 +1,4 @@
+import { orderedPlanSteps } from "./pipeline-progress";
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -81,14 +82,14 @@ export function OrchestratorTurnDecisions({
 
             {plan.steps.length > 0 && (
               <div className="agents-decision-steps">
-                {plan.steps.map((step, idx) => (
+                {orderedPlanSteps(plan).map((step, idx) => (
                   <span key={step.id} className="agents-decision-step-chip">
                     <span className="agents-decision-step-idx">{idx + 1}</span>
                     <span>{stepModeLabel(step.mode, t)}</span>
                     <span className="agents-decision-step-sep">·</span>
-                    <span>{step.assigneeLabel}</span>
-                    {step.assigneeTool && (
-                      <span className="agents-decision-step-engine">({toolLabels[step.assigneeTool]})</span>
+                    <span>{step.localTest ? t("agentPipeline.engine.local_test") : step.assigneeLabel}</span>
+                    {!step.localTest && step.assigneeTool && (
+                      <span className="agents-decision-step-engine">({toolLabels[step.assigneeTool]}{step.assigneeModel && " · " + step.assigneeModel})</span>
                     )}
                   </span>
                 ))}

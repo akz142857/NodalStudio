@@ -1,3 +1,4 @@
+import { PipelineAssignmentSummary } from "./PipelineAssignments";
 import { TaskAcceptance } from "./TaskAcceptance";
 import { useId, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../design-system/Button";
@@ -5,7 +6,7 @@ import { useI18n } from "../../i18n";
 import { unsupportedCodexChatGPTModel } from "../../platform/agent-models";
 import { readPipelineResult, pipelineRunDisplayState, type PipelineEvent, type PipelineHandoff, type PipelineRun } from "../../platform/agent-pipeline";
 import { ActionIcon } from "../ActionIcon";
-import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
 import { reviewChangesRequested, reviewFinding } from "./pipeline-progress";
 import { PipelineActivity } from "./PipelineActivity";
 
@@ -46,9 +47,10 @@ export function PipelineRequirements({ projectPath, task, path, evidence, runs, 
   </aside>;
 }
 
-export function PipelineDetail({ scope, runs, allRuns, history, evidence, verification, renderRun, titleOf,
+export function PipelineDetail({ scope, pair, runs, allRuns, history, evidence, verification, renderRun, titleOf,
   savedView, onViewChange }: {
   scope: string;
+  pair?: PipelineCollaboration;
   runs: PipelineRun[];
   allRuns: PipelineRun[];
   history: PipelineEvent[];
@@ -96,7 +98,7 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
     const check = result?.verification?.classification;
     const model = run.model ?? (run.engine === "codex" && typeof result?.error === "string"
       ? unsupportedCodexChatGPTModel(result.error) : undefined);
-    const attention = (check != null && check !== "passed" && check !== "reviewed") || (state === "cancelled" && run.cancelRequested) || state === "awaiting_approval" || (state === "interrupted" && !run.recoveredAtMs);
+    const attention = (check != null && check !== "passed" && check !== "reviewed") || (state === "cancelled" && run.cancelRequested) || state === "awaiting_approval" || state === "interrupted";
     const open = expanded[run.id] ?? (!previous && (failed || attention));
     const tone = previous || (stale && state === "completed") ? "neutral" : rejected ? "warning" : failed ? "danger" : attention ? "warning"
       : state === "completed" ? "success" : state === "checking" || state === "running" ? "active" : "neutral";
@@ -130,6 +132,7 @@ export function PipelineDetail({ scope, runs, allRuns, history, evidence, verifi
   const pending = runs.find(run => run.state === "awaiting_approval" || (run.state === "interrupted" && !run.recoveredAtMs))
     ?? runs.find(run => run.state === "failed" || run.state === "blocked" || (run.state === "cancelled" && run.cancelRequested));
   return <section className="pipeline-sections">
+    {pair && <PipelineAssignmentSummary pair={pair} runs={stale || !evidence ? [] : runs} jump={jump} />}
     <div className="pipeline-tabbar">
       <div role="tablist" aria-label={t("agentPipeline.title")}>
         {tabs.map((item, index) => <button type="button" key={item} role="tab" id={id + item}

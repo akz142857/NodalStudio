@@ -592,6 +592,7 @@ mod tests {
             submission: plan,
             project_path: path.into(),
             task_revision: 1,
+            collaboration: None,
             run_id: run.id,
             lease,
             cancel: tokio_util::sync::CancellationToken::new(),
