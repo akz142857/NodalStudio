@@ -2070,7 +2070,7 @@ export function App() {
     : terminalVisible
       ? { id: terminalDetailsId, expanded: terminalDetailsExpanded, label: t(terminalDetailsExpanded ? "terminal.hideDetails" : "terminal.showDetails") }
       : mode === "agents"
-        ? { id: agentsWorkflowDrawerId, expanded: agentsWorkflowDrawerOpen, label: t("agentsWorkspace.workflowDrawer") }
+        ? { id: agentsWorkflowDrawerId, expanded: agentsWorkflowDrawerOpen, label: t("agentPipeline.projectActivity") }
         : mode === "database"
           ? {
             id: databaseIdentifiersId,

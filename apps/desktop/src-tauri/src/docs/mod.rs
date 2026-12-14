@@ -345,6 +345,10 @@ pub(crate) enum Action {
         text: Option<String>,
         version: String,
     },
+    #[cfg(not(feature = "mac-app-store"))]
+    ProposalBaseline {
+        project: String,
+    },
     CopyTo {
         key: Uuid,
         text: String,
@@ -376,6 +380,25 @@ fn drafts(app: &AppHandle, grant: Uuid, path: &str, action: Action) -> Result<Va
     }
     Ok(Value::Array(drafts))
 }
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn lead_document(
+    app: &AppHandle,
+    folder: &str,
+    path: &str,
+) -> Result<(PathBuf, String, String), String> {
+    let state = app.state::<Workspace>();
+    let slot = state.current.lock().map_err(|_| "access")?;
+    let grant = &slot
+        .as_ref()
+        .filter(|s| s.grant.id.to_string() == folder)
+        .ok_or("access")?
+        .grant;
+    let (repo, _) =
+        Repository::open_directory(&grant.path, Some(&grant.identity)).map_err(|_| "access")?;
+    let doc = files::read(&repo.dir, path)?;
+    Ok((grant.path.join(files::valid(path)?), doc.text, doc.version))
+}
+
 #[tauri::command]
 pub(crate) async fn docs_action(
     app: AppHandle,
@@ -426,6 +449,19 @@ pub(crate) async fn docs_action(
                 files::media(dir, &path)?;
                 crate::code_view::files::open_in_default_editor(&root.join(path))
                     .map_err(|_| "media")?;
+            }
+            #[cfg(not(feature = "mac-app-store"))]
+            Action::ProposalBaseline { project } => {
+                let relative = files::valid(&path)?;
+                if !path.starts_with("Nodal-Plans/") || !path.ends_with(".md") {
+                    return Err("invalid".into());
+                }
+                let absolute = root.join(relative);
+                files::read(dir, &path)?;
+                drop(slot);
+                return Ok(json!(
+                    crate::commands::agent_orchestrator_mcp::proposal_baseline(&project, &absolute)
+                ));
             }
             Action::Mkdir => files::mkdir(dir, &path)?,
             Action::Move { target } => {

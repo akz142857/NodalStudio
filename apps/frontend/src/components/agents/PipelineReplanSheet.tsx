@@ -108,7 +108,7 @@ export function PipelineReplanSheet({ initial, teamChoices, collaboration, editO
       </div>
       <footer className="agents-task-actions">
         <Button onClick={onDismiss}>{t("codeReview.cancel")}</Button>
-        <Button variant="primary" disabled={disabled || changed || invalidTeam || (editOnly && !revision) || Boolean(edited && (!goal.trim() || !criteria.trim()))}
+        <Button variant="primary" disabled={disabled || changed || invalidTeam || (editOnly && !revision) || Boolean(edited && (!goal.trim() || (!criteria.trim() && (level !== "L4" || !!requirements?.acceptanceCriteria.trim()))))}
           onClick={() => onConfirm(note.trim() || undefined, revision)}>
           {t(initial ? "agentPipeline.start" : editOnly || revision ? "taskEvidence.saveRevision" : "agentPipeline.l4.confirmReplan")}
         </Button>

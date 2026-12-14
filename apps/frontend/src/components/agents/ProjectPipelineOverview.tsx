@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
@@ -28,14 +27,13 @@ export interface PipelineMonitorProps {
   onOpenTask: (task: AgentTaskRecord) => void;
   onOpenChanges?: (path: string, view: "local" | "branch" | "auto") => void;
   onOpenConversation?: (session: LocalAgentSession) => void;
-  children: ReactNode;
 }
 
 const order = { awaiting_approval: 0, interrupted: 1, failed: 2, blocked: 3, running: 4, claimed: 5, queued: 6, completed: 7, cancelled: 8 };
 
 export function ProjectPipelineOverview({
   projectPath, repoKey, tasks, submissions, plansByTask, allRuns, engine, status, onFilter,
-  onOpenTask, onOpenChanges, onOpenConversation, children,
+  onOpenTask, onOpenChanges, onOpenConversation,
 }: PipelineMonitorProps) {
   const { t, formatNumber } = useI18n();
   const byTask = new Map(tasks.map(task => [task.id, task]));
@@ -89,10 +87,12 @@ export function ProjectPipelineOverview({
       <ul className="pipeline-worker-list">
         {visible.map(({ run, task, path, step }) => {
           const state = pipelineRunDisplayState(run);
-          const title = !task ? step?.title ?? run.stepId
+          const title = run.stepId === "nodal-dependencies" ? t("agentPipeline.l4.dependencies")
+            : run.stepId === "nodal-replan" ? t("agentPipeline.l4.correctionPlan")
+            : !task ? step?.title ?? run.stepId
             : run.engine === "local_test" ? t("agentPipeline.detail.test")
             : step?.title || t(run.writes ? "agentPipeline.detail.implement" : "agentPipeline.detail.review");
-          const model = run.model ?? step?.assigneeModel;
+          const model = run.startedAtMs == null && step?.assigneeTool === run.engine ? step.assigneeModel : run.model;
           const engineName = [t(`agentPipeline.engine.${run.engine}`), model].filter(Boolean).join(" · ");
           return <li key={run.id}>
             <div className="pipeline-worker-identity">
@@ -122,9 +122,6 @@ export function ProjectPipelineOverview({
       {visible.some(({ run }) => run.engine !== "local_test" && run.startedAtMs != null) &&
         <small className="pipeline-context-note"><ActionIcon name="info" />{t("agentPipeline.contextUnreported")}</small>}
     </section>
-    <div className="pipeline-monitor-side">
-      <PipelineTokenUsage runs={allRuns} />
-      {children}
-    </div>
+    <PipelineTokenUsage runs={allRuns} />
   </div>;
 }

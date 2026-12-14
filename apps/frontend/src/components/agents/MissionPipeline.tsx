@@ -19,7 +19,7 @@ import type { PipelineTeamChoices } from "./PipelineAssignments";
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { PipelineConversationButton } from "./PipelineConversationButton";
 import { PipelinePullRequest } from "./PipelinePullRequest";
-import { canEditPipelineRevision, checkoutIssue, matchesPipelineSubmission, currentPipelineRuns, orderedPipelineRuns, pipelineProgress, reviewChangesRequested, reviewFinding } from "./pipeline-progress";
+import { canEditPipelineRevision, checkoutIssue, matchesPipelineSubmission, currentPipelineRuns, orderedPipelineRuns, pipelineDetailScope, pipelineProgress, reviewChangesRequested, reviewFinding } from "./pipeline-progress";
 import type { PipelineRevision } from "./task-acceptance";
 import { TaskAcceptance } from "./TaskAcceptance";
 import { PipelineStepDocuments } from "./PipelineStepDocuments";
@@ -111,7 +111,7 @@ export function MissionPipeline({
   const issue = !handoffFailed && handoff.data && handoff.data.planId === submission?.planId
     && handoff.data.planVersion === submission.planVersion ? checkoutIssue(handoff.data) : null;
   const settings = JSON.stringify([task?.revision, task?.options?.collaboration, taskLevel, pipeline.data?.policy, pipeline.data?.testCommand]);
-  const scope = JSON.stringify([repoKey, taskId, submission?.planId, submission?.planVersion]);
+  const scope = pipelineDetailScope(repoKey, taskId, submission);
   const start = useMutation({
     mutationFn: async ({ previousPlan, ci, note, revision }: { previousPlan?: string; ci?: PipelineCiFailure; note?: string; revision?: PipelineRevision }) => {
       const evidence = previousPlan && previousPlan === submission?.planId
@@ -180,6 +180,7 @@ export function MissionPipeline({
   const projectCheck = latestRuns.find(run => run.stepId === "project-tests");
   const diagnosis = projectCheck && readPipelineResult(projectCheck)?.verification;
   const status = stopped ? t("agentPipeline.l4.stopped") : active?.stepId === "project-baseline" ? t("agentPipeline.l4.baseline")
+    : active && (active.stepId === "nodal-dependencies" || active.stepId === "nodal-replan") ? titleOf(active)
     : correcting && !submission?.paused ? t("agentPipeline.correcting", { count: correction })
     : failedTest ? t("agentPipeline.detail.testFailed")
     : progress.status === "checking" && active?.engine === "local_test" ? t("agentPipeline.detail.testing")
@@ -207,6 +208,8 @@ export function MissionPipeline({
   const currentRunIds = new Set(latestRuns.map(run => run.id));
 
   function titleOf(run: PipelineRun) {
+    if (run.stepId === "nodal-dependencies") return t("agentPipeline.l4.dependencies");
+    if (run.stepId === "nodal-replan") return t("agentPipeline.l4.correctionPlan");
     if (run.stepId === "project-baseline") return t("agentPipeline.l4.baseline");
     if (run.engine === "local_test") return t("agentPipeline.detail.test");
     const proof = evidence?.steps.find(step => step.stepId === run.stepId);
@@ -233,7 +236,7 @@ export function MissionPipeline({
     const restartable = !stopped && current && cancelled && run.cancelRequested && run.recoveredAtMs == null && task?.stage !== "done"
       && !task?.isWorktreeSnapshot && task?.interactionMode !== "review" && !planApprovalPending && !humanQuestion;
     return <div className="pipeline-step-content">
-      {run.engine !== "local_test" && proof && proof.title !== titleOf(run) && <strong>{proof.title}</strong>}
+      {run.engine !== "local_test" && !["nodal-dependencies", "nodal-replan"].includes(run.stepId) && proof && proof.title !== titleOf(run) && <strong>{proof.title}</strong>}
       {step && run.engine !== "local_test" && step.goal !== step.title && <p>{step.goal}</p>}
       {!rejected && result?.verification && <p>{t(`agentPipeline.l4.${result.verification.classification}`)}
         {result.verification.count != null && <> · {t("agentPipeline.l4.samples", { count: result.verification.count, failed: result.verification.failed ?? 0 })}</>}

@@ -1,3 +1,5 @@
+import { useQuery } from "@tanstack/react-query";
+import { getAgentPipelineHandoff } from "../../platform/agent-pipeline";
 import { useId, useState, type Ref } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -9,16 +11,29 @@ import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import type { PendingHumanDecision } from "./agent-orchestration";
 import type { PipelineTeamChoices } from "./PipelineAssignments";
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
-import { PipelineActivity } from "./PipelineActivity";
 import { ProjectPipelineOverview, type PipelineMonitorProps } from "./ProjectPipelineOverview";
 import { PipelineLanes } from "./PipelineLanes";
+import type { usePipelineArchive } from "./pipeline-archive";
 import { currentPipelineTasks } from "./pipeline-presence";
 import { pipelineProgress, pipelineStages } from "./pipeline-progress";
 import { pipelineLoadFailed, type useProjectPipeline } from "./use-project-pipeline";
 import "./pipeline-monitor.css";
 
+function ArchivedCheckout({ task, root }: { task: AgentTaskRecord; root: string }) {
+  const { t } = useI18n();
+  const result = useQuery({
+    queryKey: ["agent-pipeline-handoff", root, task.repoKey, task.id],
+    queryFn: () => getAgentPipelineHandoff(root, task.repoKey, task.id),
+    networkMode: "always", retry: false, staleTime: 10000,
+  });
+  const checkout = result.isSuccess && result.data?.worktreePath === task.deviceWorktreePath ? result.data?.checkout : undefined;
+  if (!checkout || checkout.issue || checkout.fingerprint === "unavailable") return <small>{t("agentPipeline.archive.tree")}</small>;
+  return checkout.dirtyFiles.length ? <small>{t("agentPipeline.detail.dirty", { count: checkout.dirtyFiles.length })}</small> : null;
+}
+
 export interface PipelineView {
   workers: boolean;
+  archived?: boolean;
   detail?: import("./PipelineDetail").DetailView;
   search?: string;
   metric?: "total" | "attention" | "active" | "paired";
@@ -28,8 +43,9 @@ export interface PipelineView {
 }
 
 export function ProjectPipelineBoard({
-  teamChoices, pipeline, projectLevel, projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange, pageRef,
+  archive, teamChoices, pipeline, projectLevel, projectPath, repoKey, tasks, decisionsByTask, planningTasks, planningErrors, plansByTask, onOpenTask, onStartTask, onOpenConversation, onOpenChanges, view, onViewChange, pageRef,
 }: Pick<PipelineMonitorProps, "onOpenConversation" | "onOpenChanges"> & {
+  archive?: ReturnType<typeof usePipelineArchive>;
   pipeline: ReturnType<typeof useProjectPipeline>;
   teamChoices?: PipelineTeamChoices;
   projectLevel?: AutonomyLevel;
@@ -46,7 +62,7 @@ export function ProjectPipelineBoard({
   view: PipelineView;
   onViewChange: (view: PipelineView) => void;
 }) {
-  const { t, formatNumber } = useI18n();
+  const { t, formatNumber, formatDate } = useI18n();
   const heading = useId();
   const group = useId();
   const [creating, setCreating] = useState(false);
@@ -54,8 +70,7 @@ export function ProjectPipelineBoard({
 
   const pipelineFailed = pipelineLoadFailed(pipeline);
   const submissions = currentPipelineTasks(pipeline.data);
-  const plans = pipeline.data?.plans ?? [];
-  const cards = tasks.filter(task => task.repoKey === repoKey && !task.isWorktreeSnapshot).map(task => {
+  const allCards = tasks.filter(task => task.repoKey === repoKey && !task.isWorktreeSnapshot).map(task => {
     const execution = submissions.get(task.id);
     const submission = execution?.submission;
     const runs = execution?.runs ?? [];
@@ -80,13 +95,14 @@ export function ProjectPipelineBoard({
     const keywords = [task.title, ...models.flatMap(item => [item.model, NATIVE_TOOL_LABELS[item.engine]]),
       ...runs.flatMap(run => [run.model, t(`agentPipeline.engine.${run.engine}`)])].join(" ").toLocaleLowerCase();
     const attention = progress.tone === "danger" || progress.tone === "warning";
-    return { task, progress, models, keywords, attention, paired: !!pair, engines, stepsDone, stepCount: runs.length, active, lastChanged };
+    const entry = archive?.entries.get(task.id);
+    return { task, entry, progress, models, keywords, attention, paired: !!pair, engines, stepsDone, stepCount: runs.length, active, lastChanged };
   }).sort((a, b) => {
     const order = { active: 0, warning: 1, danger: 2, neutral: 3, success: 4 };
     return order[a.progress.tone] - order[b.progress.tone] || b.lastChanged - a.lastChanged;
   });
-  const tasksById = new Map(tasks.map(task => [task.id, task]));
-  const tasksByPlan = new Map(plans.map(plan => [`${plan.planId}:${plan.planVersion}`, tasksById.get(plan.taskId)]));
+  const cards = allCards.filter(card => !card.entry?.reason);
+  const archived = allCards.filter(card => card.entry?.reason).sort((a, b) => b.lastChanged - a.lastChanged);
   const searchTerm = search.trim().toLocaleLowerCase();
   const visibleCards = cards.filter(card => (metric === "total" || card[metric]) && card.keywords.includes(searchTerm));
   const lanes = pipelineStages.map(stage => {
@@ -96,15 +112,12 @@ export function ProjectPipelineBoard({
   });
   const visibleStages = new Map(lanes.flatMap(lane => lane.shown.map(({ task }) => [task.id, lane.stage] as const)));
 
-  const activity = pipeline.data && <PipelineActivity events={pipeline.data.events} runs={pipeline.data.runs}
-    live openTask={onOpenTask} taskByEvent={event => tasksByPlan.get(`${event.planId}:${event.planVersion}`)} />;
-
   return <section ref={pageRef} className="agents-pipeline-page" aria-labelledby={heading}>
     <div className="agents-pipeline-content">
       <header className="agents-pipeline-heading">
         <div>
           <h2 id={heading}>{t("agentPipeline.board.title")}</h2>
-          <p>{view.workers ? t("agentPipeline.monitor.intro") : t("agentPipeline.board.intro")}</p>
+          <p>{view.archived ? t("agentPipeline.archive.intro") : view.workers ? t("agentPipeline.monitor.intro") : t("agentPipeline.board.intro")}</p>
         </div>
         <Button variant="primary" onClick={() => setCreating(true)}>
           <ActionIcon name="add" /> {t("agentsWorkspace.newTask")}
@@ -112,18 +125,28 @@ export function ProjectPipelineBoard({
       </header>
       <div className="pipeline-view-switch" role="radiogroup" aria-labelledby={heading}>
         {[false, true].map(workers => <label key={String(workers)}>
-          <input type="radio" name={group} checked={view.workers === workers}
-            onChange={() => onViewChange({ ...view, workers })} />
+          <input type="radio" name={group} checked={!view.archived && view.workers === workers}
+            onChange={() => onViewChange({ ...view, workers, archived: false })} />
           <span><ActionIcon name={workers ? "viewer" : "grid"} />
             {workers ? t("agentPipeline.projectRuns") : t("agentPipeline.monitor.board")}
           </span>
         </label>)}
+        {archive && <label>
+          <input type="radio" name={group} checked={!!view.archived}
+            onChange={() => onViewChange({ ...view, workers: false, archived: true })} />
+          <span><ActionIcon name="archive" />{t("agentPipeline.archive.tab", { count: archived.length })}</span>
+        </label>}
       </div>
+      {(archive?.readError || archive?.saveError) && <p role="alert" className="agents-task-error">
+        {t(archive.readError ? "agentPipeline.archive.readError" : "agentPipeline.archive.saveError")}
+        {archive.readError && <Button size="small" onClick={() => void archive.retry()}>{t("agentPipeline.board.tryAgain")}</Button>}
+      </p>}
       {creating && <NewPipelineTaskSheet teamChoices={teamChoices} repoKey={repoKey} autoRework={pipeline.data?.policy?.rollout === "auto"}
           ceiling={pipeline.data?.policy?.autonomy ?? projectLevel} canPlan={Boolean(onStartTask)}
         onDismiss={() => setCreating(false)}
         onCreate={(task, start) => {
           setCreating(false);
+          if (view.archived) onViewChange({ ...view, archived: false });
           onOpenTask(task);
           if (start) onStartTask?.(task);
         }} />}
@@ -136,10 +159,32 @@ export function ProjectPipelineBoard({
       {pipeline.data && view.workers && <ProjectPipelineOverview projectPath={projectPath} repoKey={repoKey}
         submissions={submissions} plansByTask={plansByTask} allRuns={pipeline.data.runs} tasks={tasks} onOpenTask={onOpenTask}
         onOpenConversation={onOpenConversation} onOpenChanges={onOpenChanges}
-        engine={view.engine} status={view.status} onFilter={(engine, status) => onViewChange({ ...view, engine, status })}>
-        {activity}
-      </ProjectPipelineOverview>}
-      {pipeline.data && !view.workers && <>
+        engine={view.engine} status={view.status} onFilter={(engine, status) => onViewChange({ ...view, engine, status })} />}
+      {pipeline.data && view.archived && archive && <>
+        {!archived.length && !archive.readError && <p className="agents-task-meta">{t("agentPipeline.archive.empty")}</p>}
+        <ul className="pipeline-archive-list">
+          {archived.map(({ task, entry, lastChanged, progress, stepsDone, stepCount }) => <li key={task.id}>
+            <button type="button" className="agents-pipeline-card" onClick={() => onOpenTask(task)}>
+              <strong>{task.title}</strong>
+              <small>{t(entry?.reason === "replaced" ? "agentPipeline.archive.replaced" : entry?.reason === "cancelled" ? "agentPipeline.archive.cancelled" : "agentPipeline.archive.manual")}
+                {" · "}{t(`agentPipeline.progress.${progress.status}`)}
+                {stepCount > 0 && <> · {t("agentPipeline.board.steps", { done: stepsDone, total: stepCount })}</>}
+                {lastChanged > 0 && <> · {formatDate(new Date(lastChanged), "local")}</>}
+              </small>
+            </button>
+            {task.deviceWorktreePath && <div className="pipeline-archive-tree">
+              <ArchivedCheckout task={task} root={projectPath} />
+              {onOpenChanges && <Button size="small" variant="ghost" onClick={() => onOpenChanges(task.deviceWorktreePath!, "local")}>
+                {t("execution.changes")}</Button>}
+            </div>}
+            <Button size="small" variant="ghost" disabled={archive.pending}
+              onClick={() => archive.setArchived(task.id, false)}>
+              <ActionIcon name="undo" />{t("agentPipeline.archive.restore")}
+            </Button>
+          </li>)}
+        </ul>
+      </>}
+      {pipeline.data && !view.workers && !view.archived && <>
         <div className="agents-pipeline-metrics" role="group" aria-labelledby={heading}>
           {([
             ["total", cards.length],
@@ -169,7 +214,7 @@ export function ProjectPipelineBoard({
               <h3>{t(`agentPipeline.progress.stage.${stage}`)} <span>{formatNumber(count)}</span></h3>
               {count === 0 && <p className="agents-task-meta">{t("agentPipeline.board.emptyStage")}</p>}
               <ul className="agents-pipeline-cards">
-                {shown.map(({ task, progress, models, engines, stepsDone, stepCount, active }) => <li key={task.id}>
+                {shown.map(({ task, entry, progress, models, engines, stepsDone, stepCount, active }) => <li key={task.id}>
                   <button type="button" className="agents-pipeline-card" data-pipeline-task={task.id}
                     data-running={active || undefined} onClick={() => onOpenTask(task)}>
                     <strong>{task.title}</strong>
@@ -183,6 +228,22 @@ export function ProjectPipelineBoard({
                       </small>) : engines.length > 0 && <small>{engines.map(engine => t(`agentPipeline.engine.${engine}`)).join(" · ")}</small>}
                     {stepCount > 0 && <small>{t("agentPipeline.board.steps", { done: stepsDone, total: stepCount })}</small>}
                   </button>
+                  {archive && !!entry?.candidates?.length && <label className="pipeline-replacement">
+                    {t("agentPipeline.archive.replace")}
+                    <select disabled={archive.pending} value={entry.candidates.find(next => next.id === entry.replacement?.id && next.revision === entry.replacement.revision)?.id ?? ""}
+                      onChange={event => archive.replace(task.id, event.target.value)}>
+                      <option value="">{t("agentPipeline.archive.none")}</option>
+                      {entry.candidates.map(next => <option key={next.id} value={next.id}>
+                        {next.title} · {next.id.slice(-8)} · v{next.revision}
+                      </option>)}
+                    </select>
+                  </label>}
+                  {archive && entry && <button type="button" className="pipeline-archive-action"
+                    title={t("agentPipeline.archive.action", { title: task.title })}
+                    aria-label={t("agentPipeline.archive.action", { title: task.title })}
+                    disabled={archive.pending} onClick={() => archive.setArchived(task.id, true)}>
+                    <ActionIcon name="archive" />
+                  </button>}
                 </li>)}
               </ul>
               {count > 4 && <Button size="small" variant="ghost" aria-expanded={expanded}
@@ -192,7 +253,6 @@ export function ProjectPipelineBoard({
             </li>
           ))}
         </PipelineLanes>
-        {activity}
       </>}
     </div>
   </section>;

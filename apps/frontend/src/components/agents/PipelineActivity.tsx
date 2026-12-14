@@ -1,12 +1,17 @@
 import { useId, useState } from "react";
 import { useI18n } from "../../i18n";
 import { isPipelineImplementation, type PipelineEvent, type PipelineRun } from "../../platform/agent-pipeline";
+import { pipelineLoadFailed, type useProjectPipeline } from "./use-project-pipeline";
 import { ActionIcon } from "../ActionIcon";
 import { Button } from "../../design-system/Button";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 
 const activityLabels = {
   task_cancelled: "agentPipeline.l4.stopped",
+  "nodal-dependencies": "agentPipeline.l4.dependencies",
+  "nodal-replan": "agentPipeline.l4.correctionPlan",
+  engine_fallback: "agentPipeline.l4.switchedEngine",
+  model_fallback: "agentPipeline.l4.fallback",
   environment_retry: "agentPipeline.l4.retry",
   submitted: "agentPipeline.event.submitted",
   paused: "agentPipeline.progress.paused",
@@ -29,6 +34,25 @@ const activityLabels = {
   superseded: "agentPipeline.event.superseded",
 } as const;
 
+export function ProjectPipelineActivity({ pipeline, tasks, onOpenTask }: {
+  pipeline?: ReturnType<typeof useProjectPipeline>;
+  tasks: readonly AgentTaskRecord[];
+  onOpenTask: (task: AgentTaskRecord) => void;
+}) {
+  const { t } = useI18n();
+  const data = pipeline?.data;
+  const tasksById = new Map(tasks.map(task => [task.id, task]));
+  const tasksByPlan = new Map(data?.plans.map(plan => [`${plan.planId}:${plan.planVersion}`, tasksById.get(plan.taskId)]));
+  return <section className="agents-pipeline-activity">
+    <h3><ActionIcon name="history" />{t("agentPipeline.projectActivity")}</h3>
+    {pipeline && pipelineLoadFailed(pipeline) && <p role="alert" className="agents-task-error">{t("agentPipeline.loadFailed")}</p>}
+    {data ? <PipelineActivity events={data.events} runs={data.runs} live openTask={onOpenTask}
+      taskByEvent={event => tasksByPlan.get(`${event.planId}:${event.planVersion}`)} />
+      : !pipeline?.isError && <p className="agents-task-meta">{t(pipeline?.isPending
+        ? "agentPipeline.progress.loading" : "agentPipeline.noProjectActivity")}</p>}
+  </section>;
+}
+
 export function PipelineActivity({ events, runs, live, taskByEvent, openTask, onLocate }: {
   events: readonly PipelineEvent[];
   runs: readonly PipelineRun[];
@@ -41,7 +65,9 @@ export function PipelineActivity({ events, runs, live, taskByEvent, openTask, on
   const listId = useId();
   const [expanded, setExpanded] = useState(false);
   const available = events.filter(event => Object.hasOwn(activityLabels, event.kind));
-  if (!available.length) return onLocate ? <p>{t("agentPipeline.detail.noActivity")}</p> : null;
+  if (!available.length) return <p className="agents-task-meta">
+    {t(live ? "agentPipeline.noProjectActivity" : "agentPipeline.detail.noActivity")}
+  </p>;
   const history = available.slice(live && !expanded ? -4 : 0).reverse();
   const today = new Date().toDateString();
   const byId = new Map(runs.map(run => [run.id, run]));
@@ -66,15 +92,12 @@ export function PipelineActivity({ events, runs, live, taskByEvent, openTask, on
         </li>;
       })}
     </ol>;
-  if (live) return <section className="agents-pipeline-activity">
-    <div className="pipeline-activity-heading">
-      <h3><ActionIcon name="history" />{t("agentPipeline.projectActivity")}</h3>
-      {available.length > 4 && <Button variant="ghost" size="small" aria-controls={listId} aria-expanded={expanded}
-        onClick={() => setExpanded(value => !value)}>
-        {expanded ? t("agentPipeline.board.showLess") : t("agentPipeline.board.showMore", { count: available.length - 4 })}
-      </Button>}
-    </div>
+  if (!live || available.length <= 4) return rows;
+  return <>
     {rows}
-  </section>;
-  return rows;
+    <Button variant="ghost" size="small" aria-controls={listId} aria-expanded={expanded}
+      onClick={() => setExpanded(value => !value)}>
+      {expanded ? t("agentPipeline.board.showLess") : t("agentPipeline.board.showMore", { count: available.length - 4 })}
+    </Button>
+  </>;
 }

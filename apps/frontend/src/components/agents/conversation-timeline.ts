@@ -41,15 +41,19 @@ export function splitNodalPrompt(text: string): { prompt: string; context?: stri
       prompt = prompt.slice(boundary + 2);
     }
   }
-  if (prompt.startsWith(contractStart + "\n")) {
-    const closing = prompt.indexOf("\n" + contractEnd + "\n\n");
-    if (closing >= 0) {
-      const context = prompt.slice(contractStart.length, closing).trim();
-      const body = prompt.slice(closing + contractEnd.length + 3);
-      if (context.includes("HARD ORCHESTRATION RULES:") && context.includes("nodal_plan_upsert") && body.trim()) {
-        contexts.push(context);
-        prompt = body;
-      }
+  for (const [start, end, marker] of [
+    ["[Nodal Studio • Project ownership]", "[/Nodal Studio • Project ownership]", "Own the requested outcome"],
+    [contractStart, contractEnd, "HARD ORCHESTRATION RULES:"],
+    ["[Nodal Studio Project Queue]", "[/Nodal Studio Project Queue]", "nodal_plan_upsert"],
+  ]) {
+    if (!prompt.startsWith(start + "\n")) continue;
+    const closing = prompt.indexOf("\n" + end + "\n\n");
+    if (closing < 0) continue;
+    const context = prompt.slice(start.length, closing).trim();
+    const body = prompt.slice(closing + end.length + 3);
+    if (context.includes(marker) && (start !== contractStart || context.includes("nodal_plan_upsert")) && body.trim()) {
+      contexts.push(context);
+      prompt = body;
     }
   }
   return contexts.length && prompt.trim() ? { prompt, context: contexts.join("\n\n") } : { prompt: text };

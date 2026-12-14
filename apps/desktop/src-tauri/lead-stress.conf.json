@@ -1,0 +1,14 @@
+{
+  "identifier": "com.claycosmos.nodalstudio.leadstress1214",
+  "productName": "Nodal Lead Stress",
+  "build": {
+    "beforeBuildCommand": "pnpm --dir ../frontend exec vite build --config lead-stress.vite.config.ts",
+    "frontendDist": "../../frontend/dist/lead-stress"
+  },
+  "app": {
+    "windows": [
+      {"label":"main","title":"Lead stress • main","width":1100,"height":760,"visible":true,"url":"lead-stress.html"},
+      {"label":"peer","title":"Lead stress • peer","width":360,"height":240,"visible":true,"url":"lead-stress.html"}
+    ]
+  }
+}

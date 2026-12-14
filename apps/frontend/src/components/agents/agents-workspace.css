@@ -51,7 +51,10 @@
 }
 
 .agents-workflow-drawer {
-  inline-size: clamp(140px, calc(100vw - 820px), 280px);
+  box-sizing: border-box;
+  inline-size: clamp(240px, 22vw, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   min-block-size: 0;
   border-inline-start: 1px solid var(--ds-separator);
   background: var(--ds-sidebar);
@@ -2922,6 +2925,32 @@ a.agents-user-brief-ref:hover {
   transition: transform var(--ds-motion-fast), box-shadow var(--ds-motion-fast);
 }
 
+.agents-workspace-roster-row[data-pipeline-phase="coordinating"] .agents-workspace-roster-avatar-hit {
+  box-shadow: 0 0 0 2px var(--ds-accent);
+}
+
+.agents-workspace-roster-row:is([data-pipeline-phase="coordinating"], [data-pipeline-phase="switching"]) .agents-role-pipeline-status {
+  color: var(--ds-accent);
+}
+
+.ds-surface .agents-pipeline-worker .agents-workspace-roster-branch-btn {
+  padding-inline-start: 28px;
+}
+
+.agents-pipeline-worker .agents-workspace-roster-avatar-hit {
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.agents-pipeline-worker .agents-workspace-roster-avatar-hit svg {
+  width: 16px;
+  height: 16px;
+}
+
 .agents-workspace-roster-row[data-pipeline-active="true"] .agents-workspace-roster-avatar-hit {
   box-shadow: 0 0 0 2px var(--ds-positive);
 }
@@ -2935,7 +2964,17 @@ a.agents-user-brief-ref:hover {
 }
 
 .agents-role-pipeline-status {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   padding-inline-end: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agents-role-pipeline-status > span:first-child {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ds-surface .agents-roster-pipeline-task {
@@ -3030,6 +3069,10 @@ a.agents-user-brief-ref:hover {
 
 .agents-workspace-roster-tool {
   flex: none;
+  max-width: 58%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   padding: 1px 6px;
   border-radius: var(--ds-radius-pill);
   background: color-mix(in srgb, var(--ds-text) 7%, transparent);
@@ -3099,7 +3142,7 @@ a.agents-user-brief-ref:hover {
   pointer-events: auto;
 }
 
-.agents-workspace-roster-row:hover .agents-workspace-roster-tool,
+.agents-workspace-roster-row:has(.agents-workspace-roster-chat-btn):hover .agents-workspace-roster-tool,
 .agents-workspace-roster-row:has(.agents-workspace-roster-chat-btn:focus-visible) .agents-workspace-roster-tool {
   opacity: 0;
 }
@@ -6299,6 +6342,7 @@ a.agents-user-brief-ref:hover {
 
 .agents-pipeline-page {
   container: agent-pipeline / inline-size;
+  scrollbar-gutter: stable;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -6672,15 +6716,19 @@ a.agents-user-brief-ref:hover {
 }
 
 .agents-pipeline-lanes {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  --lane-columns: 4;
+  --lane-gap: 10px;
+
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--lane-gap);
 }
 
 .agents-pipeline-lanes > li {
   --pipeline-lane: var(--ds-secondary);
 
   display: grid;
+  flex: 1 1 calc(100% / var(--lane-columns) - var(--lane-gap));
   align-content: start;
   gap: 9px;
   min-width: 0;
@@ -6802,7 +6850,7 @@ a.agents-user-brief-ref:hover {
 
 @container agent-pipeline (width < 760px) {
   .agents-pipeline-lanes {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    --lane-columns: 2;
   }
 }
 
@@ -6812,7 +6860,7 @@ a.agents-user-brief-ref:hover {
 
 @container agent-pipeline (width < 400px) {
   .agents-pipeline-lanes {
-    grid-template-columns: minmax(0, 1fr);
+    --lane-columns: 1;
   }
 
   .agents-pipeline-metrics > button {

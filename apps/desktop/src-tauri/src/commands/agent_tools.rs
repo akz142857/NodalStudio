@@ -294,22 +294,73 @@ pub(crate) fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
             candidates.push(home_path.join(directory).join(binary));
         }
     }
-    candidates.into_iter().find(|path| {
-        let Ok(metadata) = path.metadata() else {
-            return false;
-        };
-        #[cfg(unix)]
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return false;
+    candidates.into_iter().find(|path| is_executable(path))
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    metadata.is_file()
+}
+
+// macOS can have two active Codex installs sharing one model configuration.
+// Compare only known package links, without executing probes or overriding a
+// custom PATH entry, a pinned release path, or a prerelease.
+#[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+fn preferred_codex(first: &Path, home: &Path, brew: &Path) -> Option<PathBuf> {
+    let standalone = home.join(".local/bin/codex");
+    let cask = brew.join("bin/codex");
+    if first != standalone && first != cask {
+        return None;
+    }
+    let release = |link: &Path, root: &Path| {
+        let target = link.canonicalize().ok()?;
+        let dir = target.parent()?.parent()?;
+        if !target.ends_with("bin/codex") || dir.parent()? != root {
+            return None;
         }
-        metadata.is_file()
-    })
+        let name = dir.file_name()?.to_str()?;
+        let number = if link == standalone {
+            name.strip_suffix("-aarch64-apple-darwin")
+                .or_else(|| name.strip_suffix("-x86_64-apple-darwin"))?
+        } else {
+            name
+        };
+        let version = semver::Version::parse(number).ok()?;
+        (version.pre.is_empty() && is_executable(&target)).then_some(version)
+    };
+    let local = release(
+        &standalone,
+        &home.join(".codex/packages/standalone/releases"),
+    )?;
+    let packaged = release(&cask, &brew.join("Caskroom/codex"))?;
+    match local.cmp_precedence(&packaged) {
+        std::cmp::Ordering::Less => Some(cask),
+        std::cmp::Ordering::Greater => Some(standalone),
+        std::cmp::Ordering::Equal => None,
+    }
 }
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn resolve_native_tool_binary(tool: AgentNativeToolKind) -> Option<PathBuf> {
     let (_, binary_name, _) = tool_metadata(tool);
-    find_binary_on_system(binary_name)
+    let first = find_binary_on_system(binary_name)?;
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+    if tool == AgentNativeToolKind::Codex
+        && let Some(home) = std::env::home_dir()
+        && let Some(preferred) = ["/opt/homebrew", "/usr/local"]
+            .iter()
+            .find_map(|prefix| preferred_codex(&first, &home, Path::new(prefix)))
+    {
+        return Some(preferred);
+    }
+    Some(first)
 }
 
 fn tool_supports_dynamic_models(tool: AgentNativeToolKind) -> bool {
@@ -779,6 +830,45 @@ pub(crate) async fn launch_native_agent_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+    #[test]
+    fn selects_newer_managed_codex_without_running_or_replacing_custom_commands() {
+        use std::{fs, os::unix::fs::symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let brew = home.join("brew");
+        let local = home.join(".local/bin/codex");
+        let cask = brew.join("bin/codex");
+        let install = |link: &Path, dir: &str| {
+            let binary = home.join(dir).join("bin/codex");
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            fs::write(&binary, "").unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            if link.is_symlink() {
+                fs::remove_file(link).unwrap();
+            }
+            symlink(binary, link).unwrap();
+        };
+        install(
+            &local,
+            ".codex/packages/standalone/releases/0.173.0-aarch64-apple-darwin",
+        );
+        let pick = |first: &Path| preferred_codex(first, &home, &brew);
+        assert_eq!(pick(&local), None);
+        install(&cask, "brew/Caskroom/codex/0.177.4");
+        assert_eq!(pick(&local), Some(cask.clone()));
+        assert_eq!(pick(&home.join("custom/codex")), None);
+        install(&cask, "brew/Caskroom/codex/0.99.0");
+        assert_eq!(pick(&cask), Some(local.clone()));
+        install(&cask, "brew/Caskroom/codex/0.173.0");
+        assert_eq!(pick(&cask), None);
+        install(&cask, "brew/Caskroom/codex/0.180.0-beta.1");
+        assert_eq!(pick(&local), None);
+        install(&cask, "other/0.180.0");
+        assert_eq!(pick(&local), None);
+    }
 
     #[test]
     fn registry_preserves_handoff_permissions() {

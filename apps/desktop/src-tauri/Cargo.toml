@@ -98,6 +98,8 @@ code-extensions = ["zip/deflate-flate2"]
 code-extensions-preview = ["code-extensions"]
 # Only for isolated loopback upgrade acceptance builds. Never enable for distribution.
 updater-smoke-test = []
+# Dedicated debug bundle only. See docs/AGENT_LEAD_DESKTOP_STRESS.md.
+lead-desktop-qa = []
 
 [[example]]
 name = "sandbox_compatibility"

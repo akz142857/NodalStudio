@@ -10,6 +10,9 @@ export type WorkspaceEntityType =
   | "agent_connection"
   | "agent_role"
   | "agent_task"
+  | "agent_task_archive"
+  | "agent_discussion"
+  | "agent_proposal"
   | "agent_run"
   | "agent_compare_run";
 

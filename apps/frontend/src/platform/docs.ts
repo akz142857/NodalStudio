@@ -69,6 +69,8 @@ export const docs = {
   list: (root: Root, offset: number, expanded: string[], focus = "") =>
     action<{ total: number; entries: Entry[]; position?: number | null }>(root, focus, "list", { offset, expanded }),
   read: (root: Root, path: string) => action<DocumentText>(root, path, "read"),
+  proposalBaseline: (root: Root, path: string, project: string) =>
+    action<import("./agent-cli-driver").WorkspaceFingerprint>(root, path, "proposalBaseline", { project }),
   media: (root: Root, path: string) => action<CodeReviewMedia>(root, path, "media"),
   pdf: (root: Root, path: string) => action(root, path, "openPdf"),
   drafts: (root: Root) => action<Draft[]>(root, "", "drafts"),

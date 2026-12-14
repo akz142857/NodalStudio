@@ -1,18 +1,25 @@
+import { NATIVE_TOOL_LABELS, type AgentNativeTool } from "../../platform/agent-engine-registry";
 import type { OrchestratorPlan } from "../../platform/agent-cli-driver";
 import { isPipelineImplementation, readPipelineResult, type PipelinePlan, type PipelineRun, type ProjectPipeline } from "../../platform/agent-pipeline";
-import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { Translate } from "../../i18n/messages";
+import { LEAD_AGENT_ID, type AgentTaskRecord } from "../code-view/agents/agent-types";
 import type { PendingHumanDecision } from "./agent-orchestration";
 import type { AgentPipelineAttention, AgentPipelinePresence } from "./agent-presence-store";
 import { worktreePathKey } from "./managed-worktree-items";
 import { currentPipelineRuns } from "./pipeline-progress";
 
-export type PipelineRolePhase = "planning" | "building" | "reviewing" | "cancelling" | "approval" | "queued" | "blocked";
+export function rosterEngineLabel(engine: AgentNativeTool) {
+  return engine === "antigravity" ? "Antigravity" : NATIVE_TOOL_LABELS[engine];
+}
+
+export type PipelineRolePhase = "planning" | "replanning" | "restoring" | "switching" | "building" | "reviewing" | "cancelling" | "approval" | "queued" | "blocked";
 
 export interface PipelineRoleActivity {
   task: AgentTaskRecord;
   runId: string;
   worktreePath: string | null;
-  step?: { title: string; goal: string; engine: Exclude<PipelineRun["engine"], "local_test"> };
+  startedAtMs?: number | null;
+  step?: { label: string; title: string; goal: string; engine: Exclude<PipelineRun["engine"], "local_test"> };
   phase: PipelineRolePhase;
   running: boolean;
 }
@@ -38,8 +45,11 @@ export function pipelineRoleActivity(
   submissions: ReturnType<typeof currentPipelineTasks>,
   plansById: Readonly<Record<string, OrchestratorPlan>>,
   planning: readonly { taskId: string; roleId: string; runId: string; waiting: boolean }[],
+  t: Translate,
+  events: ProjectPipeline["events"] = [],
 ) {
   const byRole = new Map<string, PipelineRoleActivity[]>();
+  const switching = new Set(events.filter(event => event.kind === "engine_fallback").map(event => event.runId));
   function add(roleId: string, activity: PipelineRoleActivity) {
     const existing = byRole.get(roleId);
     if (existing) existing.push(activity);
@@ -56,26 +66,71 @@ export function pipelineRoleActivity(
   }
   for (const [taskId, { submission, runs }] of submissions) {
     const task = tasks.get(taskId);
+    if (!task || submission.repoKey !== task.repoKey) continue;
     const plan = plansById[submission.planId];
-    if (!task || plan?.version !== submission.planVersion) continue;
-    const steps = new Map(plan.steps.map(step => [step.id, step]));
+    const steps = plan?.version === submission.planVersion && plan.repoKey === task.repoKey
+      && (!plan.taskId || plan.taskId === taskId) ? plan.steps : [];
+    const writer = steps.find(step => step.mode === "write");
     for (const run of runs) {
-      const step = steps.get(run.stepId);
-      if (!step?.assigneeRoleId || run.engine === "local_test") continue;
+      if (run.engine === "local_test") continue;
+      const replan = run.stepId === "nodal-replan";
+      const restoring = run.stepId === "nodal-dependencies";
+      const step = restoring ? writer : steps.find(item => item.id === run.stepId);
+      // Recovery runs are not plan steps. Before plan hydration, never guess a
+      // saved role from an engine name: a provider can serve several workers.
+      const roleId = replan ? LEAD_AGENT_ID : step?.assigneeRoleId || `pipeline-run:${run.id}`;
+      const label = replan ? t("agentsWorkspace.leadAgent") : step?.assigneeLabel
+        || t(run.writes || restoring ? "agentPipeline.team.developer" : "agentPipeline.team.reviewer");
+      const title = replan ? t("agentPipeline.l4.correctionPlan") : restoring ? t("agentPipeline.l4.dependencies")
+        : step?.title || label;
       const running = run.state === "running";
       let phase: PipelineRolePhase;
-      if (running) phase = run.cancelRequested ? "cancelling" : isPipelineImplementation(run) ? "building" : "reviewing";
+      if (running) phase = run.cancelRequested ? "cancelling" : replan ? "replanning" : restoring ? "restoring"
+        : isPipelineImplementation(run) ? "building" : "reviewing";
       else if (run.state === "awaiting_approval" && run.decisionId) phase = "approval";
-      else if (run.state === "queued" || run.state === "claimed" || run.state === "awaiting_approval") phase = "queued";
-      else if (run.state === "blocked" || (run.state === "interrupted" && !run.recoveredAtMs)) phase = "blocked";
+      else if (run.state === "queued" || run.state === "claimed" || run.state === "awaiting_approval") {
+        phase = switching.has(run.id) ? "switching" : "queued";
+      } else if (run.state === "blocked" || (run.state === "interrupted" && !run.recoveredAtMs)) phase = "blocked";
       else continue;
-      add(step.assigneeRoleId, {
-        task, runId: run.id, worktreePath: submission.worktreePath, phase, running,
-        step: { title: step.title, goal: step.goal, engine: run.engine },
+      add(roleId, {
+        task, runId: run.id, worktreePath: submission.worktreePath, phase, running, startedAtMs: run.startedAtMs,
+        step: { label, title, goal: replan || restoring ? task.goal : step?.goal || task.goal, engine: run.engine },
       });
     }
   }
   return byRole;
+}
+
+// Sidebar-only entries never become members of the project team. In particular,
+// ownership and local commands must not create agent turns or inflate usage.
+export function pipelineRoster(
+  tasks: ReadonlyMap<string, AgentTaskRecord>,
+  submissions: ReturnType<typeof currentPipelineTasks>,
+  activityByRole: ReadonlyMap<string, readonly PipelineRoleActivity[]>,
+  knownRoles: ReadonlySet<string>,
+) {
+  const coordinated = new Map<string, AgentTaskRecord>();
+  const local: { task: AgentTaskRecord; run: PipelineRun }[] = [];
+  for (const [taskId, { submission, runs }] of submissions) {
+    const task = tasks.get(taskId);
+    if (!task || submission.repoKey !== task.repoKey) continue;
+    const active = runs.filter(run => run.state === "running" || run.state === "claimed");
+    if (!active.length && (submission.paused || !runs.some(run => run.state === "queued")
+      || runs.some(run => run.state !== "queued" && run.state !== "completed"))) continue;
+    coordinated.set(taskId, task);
+    for (const run of active) if (run.engine === "local_test") local.push({ task, run });
+  }
+  const temporary: { roleId: string; activity: PipelineRoleActivity }[] = [];
+  for (const [roleId, activities] of activityByRole) {
+    if (knownRoles.has(roleId)) continue;
+    for (const activity of activities) {
+      if (activity.step && (coordinated.has(activity.task.id) || activity.phase === "approval")) {
+        temporary.push({ roleId, activity });
+      }
+    }
+  }
+  temporary.sort((a, b) => Number(b.activity.running) - Number(a.activity.running));
+  return { coordinated: [...coordinated.values()], local, temporary };
 }
 
 export function projectPipelinePresence({

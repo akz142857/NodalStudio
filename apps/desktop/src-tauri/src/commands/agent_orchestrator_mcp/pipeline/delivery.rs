@@ -527,18 +527,32 @@ async fn handoff_steps(
     runs: &HashMap<&str, &PipelineRun>,
 ) -> Result<Vec<HandoffStep>, String> {
     let mut steps = Vec::with_capacity(plan.steps.len() + 1);
-    if let Some(run) = runs.get(super::BASELINE_ID) {
+    for (id, title) in [
+        (super::BASELINE_ID, "Project baseline"),
+        (super::DEPENDENCY_STEP, "Restore project dependencies"),
+        (super::REPLAN_STEP, "Lead correction plan"),
+    ] {
+        let Some(run) = runs.get(id) else { continue };
         steps.insert(
             0,
             HandoffStep {
                 run_id: run.id.clone(),
                 step_id: run.step_id.clone(),
-                title: "Project baseline".into(),
+                title: title.into(),
                 state: run.state,
                 artifact_id: None,
                 exit_code: None,
                 verdict: None,
-                detail: None,
+                detail: run
+                    .result_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| {
+                        v["strategy"]
+                            .as_str()
+                            .or_else(|| v["error"].as_str())
+                            .map(tail)
+                    }),
                 review: None,
             },
         );

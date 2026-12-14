@@ -83,6 +83,38 @@ impl ReviewState {
             .and_then(|session| session.project.as_ref().map(|project| project.root.clone()))
     }
 
+    // Code can be displaying a task checkout while Lead still reads the saved
+    // project. Only the selected project's own root may authorize a launch.
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn is_active_lead_project(&self, app: &AppHandle, root: &Path, key: &str) -> bool {
+        let Ok(Some(active)) = self.current() else {
+            return false;
+        };
+        if active.info.repo_key != key || active.directory().is_err() {
+            return false;
+        }
+        if crate::file_access::normalize_path(&active.root) == root {
+            return true;
+        }
+        let Ok(dir) = app.path().app_data_dir() else {
+            return false;
+        };
+        let Ok(_lock) = CATALOG_LOCK.lock() else {
+            return false;
+        };
+        let Ok(catalog) = ProjectCatalog::load(&dir.join("code-review-projects.json")) else {
+            return false;
+        };
+        active
+            .matches_saved_lead_root(&catalog, root)
+            .unwrap_or(false)
+            && self
+                .current()
+                .ok()
+                .flatten()
+                .is_some_and(|now| Arc::ptr_eq(&now, &active))
+    }
+
     /// Resolves a caller-supplied workspace path against backend-authorized project roots
     /// (the active Code Review project and saved projects in `ProjectCatalog`).
     /// Never trusts an arbitrary caller-supplied path outside registered workspaces.
@@ -668,6 +700,31 @@ pub(crate) fn local_folder_key(root: &Path) -> Result<String, String> {
 }
 
 impl Project {
+    #[cfg(not(feature = "mac-app-store"))]
+    fn matches_saved_lead_root(
+        &self,
+        catalog: &ProjectCatalog,
+        root: &Path,
+    ) -> Result<bool, String> {
+        let saved = catalog.get(self.info.saved_project_id.ok_or(STALE)?)?;
+        if crate::file_access::normalize_path(&saved.root) != root
+            || saved.review_key != self.info.repo_key
+        {
+            return Ok(false);
+        }
+        let (directory, _) = saved.open_directory()?;
+        let original = open_git(&directory, &saved.root)?;
+        let selected = open_git(&self.directory()?, &self.root)?;
+        Ok(original
+            .commondir()
+            .canonicalize()
+            .map_err(|_| UNAVAILABLE)?
+            == selected
+                .commondir()
+                .canonicalize()
+                .map_err(|_| UNAVAILABLE)?)
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn key(&self) -> &str {
         &self.info.key
@@ -2170,7 +2227,7 @@ fn register_task_checkout(
     {
         return Err(UNAVAILABLE.into());
     }
-    catalog.register_task_checkout(&candidate.root, &candidate.folder, &current.info.key)
+    catalog.register_task_checkout(&candidate.root, &candidate.folder, &current.info.repo_key)
 }
 
 async fn with_project_catalog<T: Send + 'static>(
@@ -3160,6 +3217,44 @@ pub(crate) async fn read_code_definition_source(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn lead_uses_the_saved_project_when_code_displays_a_task_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main = root.join("main");
+        let linked = root.join("task");
+        let other = root.join("clone");
+        let repo = git2::Repository::init(&main).unwrap();
+        fs::write(main.join("base.txt"), "base").unwrap();
+        commit(&repo, &["base.txt"]);
+        repo.worktree("task", &linked, None).unwrap();
+        git2::Repository::clone(main.to_str().unwrap(), &other).unwrap();
+        let mut catalog = ProjectCatalog::default();
+        let project = Project::open(main.clone()).unwrap();
+        let saved = catalog
+            .register(&main, &project.folder, &project.info.key, None)
+            .unwrap();
+        let mut session = ReviewSession::default();
+        let current = session.activate(project.registered(saved.clone()));
+        let selected = session
+            .switch_worktree(&current, Project::open(linked.clone()).unwrap())
+            .unwrap();
+        assert!(selected.matches_saved_lead_root(&catalog, &main).unwrap());
+        assert!(!selected.matches_saved_lead_root(&catalog, &linked).unwrap());
+        assert!(!selected.matches_saved_lead_root(&catalog, &other).unwrap());
+        // Even a stale session with the same saved ID cannot authorize a different Git repository.
+        let stale = Project::open(other).unwrap().registered(saved);
+        assert!(!stale.matches_saved_lead_root(&catalog, &main).unwrap());
+        let second = root.join("second");
+        repo.worktree("second", &second, None).unwrap();
+        register_task_checkout(&selected, second.clone(), &mut catalog).unwrap();
+        let task = Project::open(second).unwrap();
+        assert_eq!(
+            catalog.review_key(&task.root, &task.folder),
+            Some(current.info.repo_key.as_str())
+        );
+    }
 
     #[test]
     fn creating_a_task_authorizes_only_the_new_linked_checkout() {

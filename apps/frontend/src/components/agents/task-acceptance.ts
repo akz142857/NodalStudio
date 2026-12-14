@@ -25,6 +25,13 @@ export function acceptanceRows(
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
+  if (!criteria.length && task.options?.autonomy === "L4" && evidence?.repoKey === task.repoKey
+      && evidence.taskId === task.id && evidence.taskRevision === task.revision && evidence.taskGoal === task.goal) {
+    // The native projection already includes additional verification in this case.
+    criteria.push(...evidence.criteria);
+  } else if (task.options?.verification?.trim()) {
+    criteria.push(task.options.verification);
+  }
   const rows = criteria.map((text, i): Criterion => ({ text, index: i + 1, state: "unverified" }));
   if (!evidence || evidence.repoKey !== task.repoKey || evidence.taskId !== task.id) return rows;
   const { checkout, worktreePath, taskRevision, phase } = evidence;

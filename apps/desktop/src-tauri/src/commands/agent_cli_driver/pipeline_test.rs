@@ -123,9 +123,36 @@ pub(crate) async fn run_configured_test(
     launch: ProcessLaunch<'_>,
     timeout: Duration,
 ) -> Result<AgentCliTurnResult, String> {
-    let state = app.state::<AgentCliState>();
     let checkout = crate::file_access::normalize_path(Path::new(worktree_path));
     let mut command = command_in_checkout(config, &checkout);
+    if Path::new(&config.program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with("python"))
+        && let Some(dir) = launch.python_dependency_path().await
+    {
+        let mut paths = vec![dir];
+        if let Some(existing) = std::env::var_os("PYTHONPATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        command.env(
+            "PYTHONPATH",
+            std::env::join_paths(paths).map_err(|_| "Invalid dependency search path.")?,
+        );
+    }
+    run_tracked(app, request_id, worktree_path, command, launch, timeout).await
+}
+
+pub(crate) async fn run_tracked(
+    app: &AppHandle,
+    request_id: &str,
+    worktree_path: &str,
+    mut command: Command,
+    launch: ProcessLaunch<'_>,
+    timeout: Duration,
+) -> Result<AgentCliTurnResult, String> {
+    let state = app.state::<AgentCliState>();
+    let checkout = crate::file_access::normalize_path(Path::new(worktree_path));
     let gate = crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
         .lock()
         .await;
