@@ -460,7 +460,7 @@ async fn pause_during_preparation_does_not_spend_an_attempt_or_strand_a_running_
         collaboration: None,
         fallback: None,
         recovery_revision: None,
-        cancel: Default::default(),
+        cancel: tokio_util::sync::CancellationToken::new(),
         test_command: None,
     };
     assert!(
@@ -492,8 +492,11 @@ async fn pause_during_preparation_does_not_spend_an_attempt_or_strand_a_running_
 /// open until the answer arrives so a response queued behind it cannot pass.
 #[tokio::test]
 #[ignore = "Uses a signed-in Codex CLI on synthetic data in a disposable repository"]
+#[allow(clippy::too_many_lines)]
 async fn live_lead_during_background_work() {
+    use std::process::Stdio;
     use std::{fs, path::Path, time::Instant};
+    use tokio::io::{AsyncBufReadExt, BufReader};
     let dir = isolated_repo();
     let root = dir.path();
     let checkout = tempfile::tempdir().unwrap();
@@ -542,8 +545,6 @@ async fn live_lead_during_background_work() {
         .envs(launch.extra_env)
         .current_dir(root)
         .kill_on_drop(true);
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader};
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

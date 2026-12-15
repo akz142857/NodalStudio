@@ -131,7 +131,11 @@ mod tests {
         ] {
             assert!(target(&dir, path).is_err());
         }
-        for text in ["bad\0", "bad\r", &"x".repeat(MAX_FILE_BYTES as usize + 1)] {
+        for text in [
+            "bad\0",
+            "bad\r",
+            &"x".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1),
+        ] {
             assert!(save(&dir, ".gitignore", text, &doc).is_err());
         }
         for bytes in [&b"x\0"[..], &[255], b"a\r\nb\n"] {

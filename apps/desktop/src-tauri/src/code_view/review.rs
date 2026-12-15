@@ -225,6 +225,7 @@ pub(super) struct Project {
     changes: Mutex<ReviewChanges>,
     languages: Mutex<ProjectLanguages>,
     watcher: Mutex<ProjectWatcher>,
+    references: Mutex<Option<ReferenceIndex>>,
     pub(super) file_index: Arc<super::file_index::FileIndex>,
     pub(super) search: super::search::SearchSession,
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
@@ -662,6 +663,9 @@ impl ReviewSession {
                 languages.stop();
             }
             old.stop_watcher();
+            if let Ok(mut slot) = old.references.lock() {
+                slot.take();
+            }
             old.search.cancel();
             #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
             old.eslint.close();
@@ -802,6 +806,7 @@ impl Project {
             }),
             languages: Mutex::default(),
             watcher: Mutex::default(),
+            references: Mutex::default(),
             file_index,
             search: super::search::SearchSession::default(),
             #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
@@ -2157,7 +2162,7 @@ fn read_source(directory: &Repository, path: &Path) -> (FileVersion, Option<Stri
         )?;
         let name = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
         let (file, meta) = super::files::open_regular_file_nofollow(&parent, name, MAX_FILE_BYTES)?;
-        let mut text = String::with_capacity(meta.len() as usize);
+        let mut text = String::with_capacity(usize::try_from(meta.len()).unwrap_or_default());
         file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
         if text.len() as u64 > MAX_FILE_BYTES {
             return Err(ErrorKind::FileTooLarge.into());
@@ -2995,6 +3000,40 @@ pub(crate) async fn list_code_review_paths(
         .map_err(|_| UNAVAILABLE)?
 }
 
+// Keep at most one secondary worktree hot per active project. Every lookup
+// reauthorizes the root. Selected paths always go through fresh no-follow opens.
+struct ReferenceIndex {
+    root: PathBuf,
+    key: StableFolderKey,
+    index: Arc<super::file_index::FileIndex>,
+    _watcher: super::watcher::WorkspaceWatcher,
+}
+
+fn reference_index(
+    project: &Project,
+    root: &Path,
+    directory: &Repository,
+    key: StableFolderKey,
+) -> Option<Arc<super::file_index::FileIndex>> {
+    let mut slot = project.references.lock().ok()?;
+    let repo = open_git(directory, root).ok()?;
+    if let Some(entry) = slot.as_ref()
+        && entry.root == root
+        && entry.key == key
+    {
+        return Some(entry.index.clone());
+    }
+    let index = Arc::new(super::file_index::FileIndex::new(root.into()));
+    let watcher = super::watcher::WorkspaceWatcher::index_only(root, &repo, index.clone())?;
+    *slot = Some(ReferenceIndex {
+        root: root.into(),
+        key,
+        index: index.clone(),
+        _watcher: watcher,
+    });
+    Some(index)
+}
+
 /// Lists reference candidates, or confirms chosen paths, in the conversation's authorized checkout.
 #[tauri::command]
 pub(crate) async fn agent_reference_paths(
@@ -3022,16 +3061,15 @@ pub(crate) async fn agent_reference_paths(
     {
         return Err(UNAVAILABLE.into());
     }
-    let active = state
-        .current()?
-        .filter(|project| crate::file_access::normalize_path(&project.root) == root);
+    let active = state.current()?;
     tokio::task::spawn_blocking(move || {
         if selected_paths.is_none()
-            && let Some(project) = active
+            && let Some(project) = &active
+            && crate::file_access::normalize_path(&project.root) == root
         {
-            return project_paths(&project);
+            return project_paths(project);
         }
-        let (directory, _) = Repository::open_directory(&root, None)?;
+        let (directory, identity) = Repository::open_directory(&root, None)?;
         if let Some(selected) = selected_paths {
             let paths = selected
                 .into_iter()
@@ -3051,6 +3089,16 @@ pub(crate) async fn agent_reference_paths(
                 paths,
                 limited: false,
             });
+        }
+        if let Some(project) = active
+            && let Some(index) = reference_index(
+                &project,
+                &root,
+                &directory,
+                ProjectFolderIdentity::from_directory(&directory, identity).stable_key(),
+            )
+        {
+            return Ok(index.snapshot());
         }
         Ok(super::file_index::FileIndex::new(root).snapshot())
     })
@@ -4645,6 +4693,42 @@ mod tests {
         assert_eq!(snapshot.git.unwrap().index_revision, committed);
         assert!(snapshot.staged.is_empty());
         assert_eq!(primary_project.git_revision().unwrap(), primary_revision);
+    }
+
+    #[tokio::test]
+    async fn agent_reference_index_reuses_only_the_same_checkout() {
+        let primary = tempfile::tempdir().unwrap();
+        let project = Project::open(primary.path().to_owned()).unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let open = |dir: &Path| {
+            let root = dir.canonicalize().unwrap();
+            let (directory, id) = Repository::open_directory(&root, None).unwrap();
+            let key = ProjectFolderIdentity::from_directory(&directory, id).stable_key();
+            reference_index(&project, &root, &directory, key).unwrap()
+        };
+        for dir in [&first, &second] {
+            git2::Repository::init(dir.path()).unwrap();
+        }
+        fs::write(first.path().join("first.txt"), "one").unwrap();
+        let index = open(first.path());
+        assert!(Arc::ptr_eq(&index, &open(first.path())));
+        assert!(
+            index
+                .snapshot()
+                .paths
+                .iter()
+                .any(|path| path == "first.txt")
+        );
+        let other = open(second.path());
+        assert!(!Arc::ptr_eq(&index, &other));
+        assert!(
+            !other
+                .snapshot()
+                .paths
+                .iter()
+                .any(|path| path == "first.txt")
+        );
     }
 
     #[test]

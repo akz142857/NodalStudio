@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { batchUpsertWorkspaceRecords, listWorkspaceRecords, type WorkspaceRecord } from "../../platform/workspace-records";
 import { cancelAgentCliTurn, runAgentCliTurn } from "../../platform/agent-cli-driver";
 import type { ProjectPipeline } from "../../platform/agent-pipeline";
-import { additionalTurns, plannerSlots, discussionPrompt, loadDiscussion, nextDiscussion, type Discussion } from "./lead-discussion";
+import { applyDiscussionEvent, additionalTurns, plannerSlots, discussionPrompt, loadDiscussion, nextDiscussion, type Discussion } from "./lead-discussion";
 
 vi.mock("../../platform/workspace-records", () => ({
   batchUpsertWorkspaceRecords: vi.fn(), listWorkspaceRecords: vi.fn(),
@@ -203,4 +203,62 @@ it("requeues the same foreground request when another window takes the last seat
   expect(store.snapshot().turns).toMatchObject([{ id: question.id, status: "queued" }]);
   await store.run(question.id);
   expect(store.snapshot().turns).toMatchObject([{ id: question.id, status: "done" }]);
+});
+
+it("shows the first fragment immediately and never overwrites the final answer with a buffered update", async () => {
+  const store = await loadDiscussion("stream", "/main");
+  const turn = send(store, "hello");
+  vi.mocked(runAgentCliTurn).mockImplementationOnce(input => {
+    applyDiscussionEvent({ requestId: input.requestId, kind: "delta", text: "first" });
+    expect(store.snapshot().turns[0].answer).toBe("first");
+    applyDiscussionEvent({ requestId: input.requestId, kind: "delta", text: " second" });
+    return Promise.resolve({ requestId: input.requestId, content: "final", providerSessionId: null, exitCode: 0, completedAt: "now" });
+  });
+  await store.run(turn.id);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(store.snapshot().turns[0]).toMatchObject({ answer: "final", status: "done" });
+});
+
+it("keeps older constraints and the latest replies in bounded Lead context", async () => {
+  const store = await loadDiscussion("context", "/main");
+  const turn = send(store, "current");
+  const history = Array.from({ length: 8 }, (_, index) => ({
+    ...turn, id: crypto.randomUUID(), prompt: "rule-" + index, status: "done" as const,
+    answer: "a".repeat(1000) + "middle-" + index + "b".repeat(1000) + "end-" + index,
+  }));
+  const prompt = discussionPrompt(turn, history);
+  expect(prompt).toContain("rule-0");
+  expect(prompt).toContain("end-0");
+  expect(prompt).toContain("middle-0");
+  expect(prompt).toContain("middle-7");
+});
+
+it("reuses serialized context only for unchanged turns and leaves the current request at the end", async () => {
+  const store = await loadDiscussion("prefix", "/main");
+  const turn = send(store, "current");
+  const old = { ...turn, id: crypto.randomUUID(), prompt: "previous", status: "done" as const, answer: "first reply" };
+  const first = discussionPrompt(turn, [old]);
+  const next = discussionPrompt({ ...turn, id: crypto.randomUUID(), prompt: "next" }, [old]);
+  expect(next).toContain(first.slice(0, first.indexOf(turn.id)));
+  expect(next.endsWith(JSON.stringify("next"))).toBe(true);
+  const moved = discussionPrompt(turn, [{ ...old, topic: "different" }]);
+  expect(moved).not.toContain("previous");
+  expect(discussionPrompt(turn, [{ ...old, answer: "changed" }])).not.toContain("first reply");
+});
+
+it("combines drafts queued during a write and saves the latest before resolving", async () => {
+  const store = await loadDiscussion("pending", "/main");
+  let finish!: (count: number) => void;
+  vi.mocked(batchUpsertWorkspaceRecords).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  store.draft("initial");
+  await Promise.resolve();
+  for (let i = 1; i <= 80; i++) store.draft("draft " + i);
+  const saved = store.save();
+  expect(batchUpsertWorkspaceRecords).toHaveBeenCalledTimes(1);
+  finish(1);
+  await saved;
+  store.draft("draft 80");
+  await store.save();
+  expect(batchUpsertWorkspaceRecords).toHaveBeenCalledTimes(2);
+  expect((await loadDiscussion("pending", "/main")).snapshot().drafts.all).toBe("draft 80");
 });

@@ -30,6 +30,7 @@ const activityLabels = {
   recovered: "agentPipeline.event.recovered",
   retried: "agentPipeline.event.retried",
   rework: "agentPipeline.event.rework",
+  rework_exhausted: "lead.repairLimit",
   rework_stalled: "agentPipeline.l4.stalled",
   superseded: "agentPipeline.event.superseded",
 } as const;

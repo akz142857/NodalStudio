@@ -187,6 +187,7 @@ export type PipelineAction =
   | { kind: "pause"; planId: string; planVersion: number; paused: boolean }
   | { kind: "cancel"; runId: string }
   | { kind: "decide"; decisionId: string; approved: boolean }
+  | { kind: "repair_review"; runId: string; fingerprint: string }
   | { kind: "recover"; runId: string; fingerprint: string; retry: boolean }
   | { kind: "configure"; revision?: number; limits: PipelineProjectLimits }
   | { kind: "set_test_command"; revision?: number; command: PipelineTestCommand | null }

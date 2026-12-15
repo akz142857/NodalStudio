@@ -770,9 +770,12 @@ it.each([{ phase: "stale" as const }, { branch: "renamed" }, { steps: [{ ...comp
   expect(openDraft).not.toHaveBeenCalled();
 });
 
-it("shows stalled rework and sends new information with the reviewed plan", async () => {
+it.each([
+  ["rework_stalled", /No new code changes/],
+  ["rework_exhausted", /Two repair rounds/],
+] as const)("shows %s and sends new information with the reviewed plan", async (kind, message) => {
   const data = submission({ ...run, state: "failed" });
-  data.events.push({ ...data.events[0], sequence: 43, runId: run.id, kind: "rework_stalled" });
+  data.events.push({ ...data.events[0], sequence: 43, runId: run.id, kind });
   vi.mocked(getAgentPipeline).mockResolvedValue(data);
   const handoff = {
     planId: "plan", planVersion: 1, phase: "needs_changes" as const, branch: null, headSha: null,
@@ -783,7 +786,7 @@ it("shows stalled rework and sends new information with the reviewed plan", asyn
   vi.mocked(getAgentPipelineHandoff).mockResolvedValue(handoff);
   const start = vi.fn();
   renderPipeline(start);
-  expect(await screen.findByText(/No new code changes/)).toBeVisible();
+  expect(await screen.findByText(message)).toBeVisible();
   expect(await screen.findByText("Starts 12/16 · Corrections 4 · View settings")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Revise plan" }));
   const dialog = within(screen.getByRole("dialog"));

@@ -3352,6 +3352,7 @@ dependencies = [
  "sqlx",
  "storekit-bridge",
  "sync-engine",
+ "sysctl",
  "tar",
  "tauri",
  "tauri-build",

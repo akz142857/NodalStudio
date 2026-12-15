@@ -412,6 +412,7 @@ pub(super) async fn run(
         Some(super::super::DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
         None,
         Some(ProcessLaunch {
+            worker_role: None,
             execution,
             before: &before,
             model: model.as_deref(),

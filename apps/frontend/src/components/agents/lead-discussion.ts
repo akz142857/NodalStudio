@@ -1,3 +1,4 @@
+import { waitForAgentCapacity } from "../../platform/agent-capacity";
 import {
   busyProposal, currentProposal, latestProposal, newProposal, proposalAgent, proposalError, proposalSchema,
   queuedProposal, runProposalStage, type Proposal, type ProposalAgent,
@@ -65,19 +66,38 @@ export function routeDiscussion(nav: Navigation, prompt: string): Topic {
   return { id: crypto.randomUUID(), title: label };
 }
 
+// Updates and topic moves replace turn objects. Weak keys let closed projects
+// and edited entries go without sharing a cache by path or conversation ID.
+const historyEntries = new WeakMap<DiscussionTurn, string>();
+function historyEntry(item: DiscussionTurn) {
+  let entry = historyEntries.get(item);
+  if (!entry) {
+    entry = JSON.stringify([item.prompt.slice(0, 1200), item.answer.slice(0, 2400), item.notice]);
+    historyEntries.set(item, entry);
+  }
+  return entry;
+}
+
 export function discussionPrompt(turn: DiscussionTurn, turns: DiscussionTurn[], plans: Proposal[] = [], host: LeadContext = { canExecute: false }) {
   const plan = latestProposal(plans, turn.topic);
-  const reference = plan?.candidate && plan.author.tool === turn.tool
-    && plan.sources.every(id => turns.some(item => item.id === id && item.topic === turn.topic))
-    ? JSON.stringify({ revision: plan.revision, status: plan.status, proposal: plan.candidate, review: plan.review }).slice(0, 16000)
-    : "";
-  const context = turns.filter(item => item.topic === turn.topic && item.status === "done"
-    && item.tool === turn.tool && item.created <= turn.created)
-    .slice(-8).map(item => [item.prompt.slice(0, 1200), item.answer.slice(0, 2400), item.notice]);
+  const sources = new Set(plan?.candidate && plan.author.tool === turn.tool ? plan.sources : []);
+  const recent: string[] = [];
+  // Stop as soon as both the bounded history and proposal provenance are known.
+  for (let i = turns.length - 1; i >= 0 && (recent.length < 8 || sources.size); i--) {
+    const item = turns[i];
+    if (item.topic !== turn.topic) continue;
+    sources.delete(item.id);
+    if (recent.length < 8 && item.status === "done" && item.tool === turn.tool && item.created <= turn.created) {
+      recent.push(historyEntry(item));
+    }
+  }
+  const history = ["History (question, reply, host status)", "[" + recent.reverse().join(",") + "]"];
+  if (plan?.candidate && plan.author.tool === turn.tool && !sources.size) {
+    history.push("Previous proposal and review",
+      JSON.stringify({ revision: plan.revision, status: plan.status, proposal: plan.candidate, review: plan.review }).slice(0, 16000));
+  }
   return [
-    ...leadProtocol(turn, host),
-    "History (question, reply, host status)", JSON.stringify(context),
-    ...(reference ? ["Previous proposal and review", reference] : []),
+    ...leadProtocol(turn, host, history),
     "Current user message", JSON.stringify(turn.prompt),
   ].join("\n");
 }
@@ -196,9 +216,15 @@ export async function loadDiscussion(repoKey: string, root: string) {
   const dirty = new Set<string>();
   const retriedDrafts = new Set<string>();
   let saving = Promise.resolve();
+  let scheduled = false;
   function save(...ids: string[]) {
     ids.forEach(id => dirty.add(id));
+    // At most one pending batch behind the active transaction. Callers
+    // awaiting save() still wait for their own snapshot to reach storage.
+    if (scheduled) return saving;
+    scheduled = true;
     saving = saving.then(async () => {
+      scheduled = false;
       if (!dirty.size) return;
       const keys = Array.from(dirty);
       dirty.clear();
@@ -264,7 +290,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
       }
     } catch (error) {
       if (seatUnavailable(error)) {
-        await new Promise(resolve => setTimeout(resolve, 600));
+        await waitForAgentCapacity();
         if (active()) await replacePlan(item);
       } else if (active()) {
         const reason = proposalError(error);
@@ -297,6 +323,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     void save("navigation");
   }
   function draft(text: string) {
+    if (state.drafts[state.view] === text && !state.saveFailed) return;
     publish({ drafts: { ...state.drafts, [state.view]: text } });
     void save("navigation");
   }
@@ -366,9 +393,18 @@ export async function loadDiscussion(repoKey: string, root: string) {
       return;
     }
     let output = "";
+    // The platform listener already batches each request. A second timer
+    // here delayed every subsequent fragment, particularly in background tabs.
+    let visible = false;
     streams.set(id, text => {
+      if (stopping.has(id)) return;
       output += text;
-      if (!output.trimStart().startsWith("{")) update(id, { answer: output });
+      if (!visible) {
+        const start = output.trimStart();
+        if (!start || start.startsWith("{")) return;
+        visible = true;
+      }
+      update(id, { answer: output });
     });
     try {
       const result = await runAgentCliTurn({
@@ -380,7 +416,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
         update(id, { status: "stopped" });
         return;
       }
-      const call = parseLeadCall(result.content, turn);
+      const call = parseLeadCall(result.content, turn, host);
       const plan = latestProposal(state.proposals, turn.topic);
       const latest = state.turns.filter(item => item.topic === turn.topic).at(-1)?.id === id;
       const reuses = latest && call?.tool === "execute_reviewed" && plan?.status === "passed"
@@ -393,7 +429,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
       // A native worker may claim the last slot after the last UI refresh.
       if (seatUnavailable(err)) {
         streams.delete(id);
-        await new Promise(resolve => setTimeout(resolve, 600));
+        await waitForAgentCapacity();
         update(id, { status: stopping.has(id) ? "stopped" : "queued" });
         return;
       }

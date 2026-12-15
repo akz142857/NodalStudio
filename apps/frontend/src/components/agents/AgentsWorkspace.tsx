@@ -42,6 +42,7 @@ import {
   listenAgentCliTurnEvents,
   listenCodexAppServerTurnEvents,
   listenAgentOrchestratorEvents,
+  prepareAgentChat,
   prepareResumeAgentOrchestratorPlan,
   respondAgentOrchestratorDecision,
   runAgentCliTurn,
@@ -103,7 +104,7 @@ import { createAgentMessageQueue, type QueuedMessage, type QueuedMessageDraft, t
 import { AgentMessageQueue } from "./AgentMessageQueue";
 import { ComposerMentionActions, ComposerMentionText, ComposerSuggestions, type ComposerSuggestionGroup } from "./ComposerSuggestions";
 import {
-  composerTokenAt, composerOptionId, removeComposerToken, rankComposerMatches, formatComposerReferences, hasDatabaseReference, isDatabaseReference,
+  composerTokenAt, composerOptionId, removeComposerToken, rankComposerMatches, indexReferencePaths, formatComposerReferences, hasDatabaseReference, isDatabaseReference,
   composerMentionReferences, composerMentionText, insertComposerMention, mapComposerMentions,
   type ComposerMention, type ComposerReference, type ComposerSuggestion,
 } from "./composer-references";
@@ -636,7 +637,7 @@ export function AgentsWorkspace({
   const [listLimit, setListLimit] = useState(50);
   const [selection, setSelection] = useState<{ root: string; session: LocalAgentSession; writable: boolean } | null>(null);
   const currentConversation = useRef<LocalAgentSession | null>(null);
-  const runBindings = useRef(new Map<string, { root: string; input: LocalAgentSessionInput }>());
+  const runBindings = useRef(new Map<string, { root: string; input: LocalAgentSessionInput; binding?: Promise<void> }>());
   const submittingDrafts = useRef(new Set<string>());
   const { nativeTools, nativeToolsLoaded, redetectTools } = useNativeAgentTools(visible);
   const installedTools = useMemo(
@@ -1351,13 +1352,27 @@ export function AgentsWorkspace({
   }, [repoKey, turnsStore, lastFinishedStep]);
 
   const repoKeyRef = useRef(repoKey);
-  const bindProvider = useCallback(async (runId: string, providerSessionId: string) => {
+  const bindProvider = useCallback((runId: string, providerSessionId: string): Promise<void> => {
     const binding = runBindings.current.get(runId);
-    if (!binding) return;
-    binding.input = { ...binding.input, providerSessionId, updatedAt: Date.now() };
-    const saved = await saveLocalAgentSession(binding.root, binding.input);
-    setSelection(prev => prev?.root === binding.root && prev.session.localSessionId === binding.input.localSessionId
-      ? { ...prev, session: saved } : prev);
+    if (!binding) return Promise.resolve();
+    // The stream and the completed turn can report the same provider ID.
+    // Await the first write, including when it is still in flight.
+    if (binding.input.providerSessionId === providerSessionId) return binding.binding ?? Promise.resolve();
+    const previous = binding.input;
+    const input = { ...previous, providerSessionId, updatedAt: Date.now() };
+    binding.input = input;
+    binding.binding = saveLocalAgentSession(binding.root, input).then(saved => {
+      if (binding.input !== input) return;
+      setSelection(prev => prev?.root === binding.root && prev.session.localSessionId === input.localSessionId
+        ? { ...prev, session: saved } : prev);
+    }).catch((error: unknown) => {
+      if (binding.input === input) {
+        binding.input = previous;
+        binding.binding = undefined;
+      }
+      throw error;
+    });
+    return binding.binding;
   }, []);
   const leadLabelRef = useRef("");
 
@@ -2342,6 +2357,8 @@ export function AgentsWorkspace({
     staleTime: 10_000,
     retry: false,
   });
+  const filePaths = referenceFileQuery.data?.paths;
+  const matchFiles = useMemo(() => filePaths ? indexReferencePaths(filePaths) : undefined, [filePaths]);
   const suggestionKind = suggestionToken?.kind;
   const builtInGroups = useMemo<ComposerSuggestionGroup[]>(() => {
     if (!suggestionsOpen || docSuggestions.explicit) return [];
@@ -2360,12 +2377,13 @@ export function AgentsWorkspace({
     const sourceId = snapshot?.sourceId;
     const database = logicalDbName ?? "";
     const dbReady = Boolean(sourceId && (dbContextAllowed || dbMcpAllowed));
-    const files = referenceWorktree ? [group("file", t("agentsWorkspace.references.files"), referenceFileQuery.data?.paths ?? [], 7,
-      path => [path.slice(path.lastIndexOf("/") + 1), path], path => {
+    const matches = matchFiles?.(referenceQuery, 7) ?? [];
+    const files = referenceWorktree ? [{ kind: "file" as const, label: t("agentsWorkspace.references.files"), rank: matches[0]?.rank ?? 0,
+      items: matches.map(({ item: path }) => {
         const label = path.slice(path.lastIndexOf("/") + 1);
         return suggest({ kind: "file", id: JSON.stringify(["file", referenceWorktree, path]), label, path,
           worktreePath: referenceWorktree }, path === label ? undefined : path);
-      })] : [];
+      }) }] : [];
     const objects = dbReady && sourceId ? [
       group("table", t("agentsWorkspace.references.tables"), allTables, 5,
         table => [table.key.name, formatTableId(table.key.schema, table.key.name)], table => {
@@ -2387,7 +2405,7 @@ export function AgentsWorkspace({
       role => [role.label, role.presetKey ?? ""], role => suggest({ kind: "agent", id: JSON.stringify(["agent", role.id]),
         label: role.label, roleId: role.id }, NATIVE_TOOL_SHORT_LABELS[role.nativeTool ?? defaultNativeTool]));
     return [...files, ...objects, agents].filter(({ items }) => items.length > 0).sort((a, b) => b.rank - a.rank);
-  }, [allTables, projectTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, referenceFileQuery.data?.paths,
+  }, [allTables, projectTeam, dbContextAllowed, dbMcpAllowed, defaultNativeTool, logicalDbName, matchFiles,
     referenceQuery, referenceWorktree, semantics?.savedViews, snapshot, suggestionKind, suggestionsOpen, docSuggestions.explicit, t]);
   const suggestionGroups = docSuggestions.explicit ? docSuggestions.groups : [...builtInGroups, ...docSuggestions.groups];
   const composerSuggestions = suggestionGroups.flatMap((group) => group.items);
@@ -4159,6 +4177,12 @@ Task: `
         preflightFailure = "review";
         throw new Error(t("docs.changed"));
       }
+      const launchOptions = {
+        model: turnRuntime.model,
+        reasoningEffort: effectiveReasoningEffort !== "default" ? effectiveReasoningEffort : null,
+        fastMode: effectiveFastMode,
+        cliSandbox: effectiveCliSandbox,
+      };
       if (useIndex) {
         const newTitle = params.reviewHandoff ? t("taskEvidence.reviewConversation") : extractRosterSnippet(cleanPrompt, 80);
         const input: LocalAgentSessionInput = {
@@ -4172,6 +4196,12 @@ Task: `
         };
         const saved = await saveLocalAgentSession(sessionProjectRoot, input);
         input.localSessionId = saved.localSessionId;
+        if (!conversation && !queued && !turnTaskId && !params.handoffId && !params.reviewHandoff
+          && !params.compareRunId && !params.backgroundProjectPath && !turnDbSourceId && !enableBrowserMcp
+          && !isLeadOrchestrated && !docAttachments.length && effectiveCliSandbox !== "full_access"
+          && !stopRequested.current.has(requestId)) {
+          prepareAgentChat(sessionProjectRoot, saved.localSessionId, requestId, effectiveTurnTool, launchOptions, codexPilot);
+        }
         runBindings.current.set(runId, { root: sessionProjectRoot, input });
         if (!conversation && params.consumeComposerDraft) {
           const persistedKey = `${repoKey}:session:${saved.localSessionId}`;
@@ -4197,7 +4227,8 @@ Task: `
           if (repoKeyRef.current === repoKey && workspaceScopeKeyRef.current === workspaceScopeKey
             && selectedSessionIdRef.current === params.session.id && !currentConversation.current) selectConversation(saved, true);
         }
-        await conversations.reloadLocal();
+        // The session is durable. Sidebar pagination need not delay prompt delivery.
+        void conversations.reloadLocal();
       }
       if (useIndex && !params.handoffId && historyReaders.has(effectiveTurnTool)) {
         initialRun.nativePromptDigest = await fingerprintSubmittedPrompt(fullPrompt);
@@ -4210,7 +4241,19 @@ Task: `
           lookup: turnDbLookup ? turnDbFullScope ? "full" : "scoped" : "off",
         };
       }
-      await saveAgentRun(initialRun);
+      const canTrackWorktreeDiff = Boolean(
+        effectiveCliSandbox !== "plan_readonly"
+        && activeProject
+        && codeReview
+        && activeWorktreePath
+        && worktreePathKey(activeWorktreePath) === worktreePathKey(effectiveWorktreePath),
+      );
+      const [, preChanges] = await Promise.all([
+        saveAgentRun(initialRun),
+        canTrackWorktreeDiff && activeProject && codeReview
+          ? codeReview.changes(activeProject.id).catch(() => null)
+          : null,
+      ]);
       let orchestrationTeam = projectTeam;
       const collaboration = params.backgroundProjectPath ? turnTask?.options?.collaboration : undefined;
       if (collaboration && turnTask) {
@@ -4255,21 +4298,11 @@ Task: `
       const hasStaticDbContext = Boolean(turnDbContext?.markdown.trim() && turnDbSourceId);
       const attachedDatabaseSourceId = (hasStaticDbContext || turnDbLookup) ? turnDbSourceId ?? null : null;
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
-      const canTrackWorktreeDiff = Boolean(
-        effectiveCliSandbox !== "plan_readonly"
-        && activeProject
-        && codeReview
-        && activeWorktreePath
-        && worktreePathKey(activeWorktreePath) === worktreePathKey(effectiveWorktreePath),
-      );
       const fingerprintChanges = (files: readonly { path: string; kind: string; additions?: number; deletions?: number }[]) =>
         files
           .map((file) => `${file.path}|${file.kind}|${file.additions ?? ""}|${file.deletions ?? ""}`)
           .sort()
           .join("\n");
-      const preChanges = canTrackWorktreeDiff && activeProject && codeReview
-        ? await codeReview.changes(activeProject.id).catch(() => null)
-        : null;
       const preChangeFingerprint = preChanges ? fingerprintChanges(preChanges.files) : null;
       preflightFailure = stopRequested.current.has(requestId) ? "stopped" : queued?.canStart();
       if (preflightFailure) throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
@@ -4288,6 +4321,7 @@ Task: `
         handoffId: params.handoffId,
         projectMemoryRepoKey: !params.handoffId && !params.reviewHandoff && !params.compareBaseCommit && !conversation?.providerSessionId ? turnTask?.repoKey : undefined,
         localSessionId: useIndex ? liveId : undefined,
+        runtimeRoleId: useIndex && (!conversation || conversation.source === "nodal") ? activeRole.id : undefined,
         codexAppServerRunId: codexPilot ? runId : undefined,
         requestId,
         tool: effectiveTurnTool,
@@ -4296,10 +4330,7 @@ Task: `
         providerSessionId: useIndex ? conversation?.providerSessionId ?? null
           : queued ? queued.providerSessionId() : providerSessionIdBySession[`${scopedSessionKey}:${effectiveTurnTool}`] ?? null,
         nativeSession: conversation && (conversation.providerSessionId || conversation.taskId) ? { projectPath: sessionProjectRoot, localSessionId: conversation.localSessionId } : undefined,
-        model: turnRuntime.model,
-        reasoningEffort: effectiveReasoningEffort !== "default" ? effectiveReasoningEffort : null,
-        fastMode: effectiveFastMode,
-        cliSandbox: effectiveCliSandbox,
+        ...launchOptions,
         orchestration: orchestrationConfig,
         attachedDatabaseSourceId,
         hasStaticDbContext,
@@ -4319,9 +4350,11 @@ Task: `
       waitingForCliResult = false;
       initialRun.nativePromptDigest = result.nativePromptDigest ?? initialRun.nativePromptDigest;
       providerCompleted = result.exitCode === null || result.exitCode === 0;
-      if (result.providerSessionId && useIndex) {
-        await bindProvider(runId, result.providerSessionId);
-      } else if (result.providerSessionId) {
+      // Provider binding and read-only change detection are independent. Never
+      // commit the run or advance the queue until the binding is durable.
+      const providerBinding = result.providerSessionId && useIndex
+        ? bindProvider(runId, result.providerSessionId) : undefined;
+      if (result.providerSessionId && !useIndex) {
         setProviderSessionIdBySession((prev) => {
           const next = {
             ...prev,
@@ -4341,6 +4374,7 @@ Task: `
       const toolActivities = finishToolActivities(result.toolActivities ?? liveSnapshotAtEnd?.activities);
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
       if (result.exitCode !== null && result.exitCode !== 0) {
+        await providerBinding;
         const interruptedForSend = interruptToSendRequested.current.has(requestId);
         turnResult = interruptedForSend ? "superseded" : stopRequested.current.has(requestId) ? "stopped" : "failed";
         const message = t("agentsWorkspace.cliExitError", { code: result.exitCode });
@@ -4371,10 +4405,11 @@ Task: `
         if (!params.onPlanningResult && !queued && !interruptedForSend && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(message, "error");
         return turnResult;
       }
-      const treeAfter = turnTaskId ? await computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath).catch(() => null) : null;
-      const postChanges = canTrackWorktreeDiff && activeProject && codeReview
-        ? await codeReview.changes(activeProject.id).catch(() => null)
-        : null;
+      const [, treeAfter, postChanges] = await Promise.all([
+        providerBinding,
+        turnTaskId ? computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath).catch(() => null) : null,
+        canTrackWorktreeDiff && activeProject && codeReview ? codeReview.changes(activeProject.id).catch(() => null) : null,
+      ]);
       if (gitSetup && activeProject && postChanges?.git && (activeProject.git === "folder" || postChanges.git.head)) {
         queryClient.setQueryData(codeReviewKeys.changes(activeProject.id), postChanges);
         if (repoKeyRef.current === repoKey) {
@@ -4385,7 +4420,7 @@ Task: `
       const postChangedFiles = postChanges
         && postChanges.files.length > 0
         && (preChangeFingerprint === null || postChangeFingerprint !== preChangeFingerprint)
-        ? postChanges.files.map((file) => file.path).slice(0, 60)
+        ? postChanges.files.slice(0, 60).map((file) => file.path)
         : [];
       await persistResult({
         ...initialRun,

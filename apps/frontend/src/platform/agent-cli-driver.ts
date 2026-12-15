@@ -217,6 +217,7 @@ export interface RunAgentCliTurnInput {
   handoffId?: string;
   projectMemoryRepoKey?: string;
   localSessionId?: string;
+  runtimeRoleId?: string;
   codexAppServerRunId?: string;
   nativeSession?: NativeSessionExecution;
   requestId: string;
@@ -284,6 +285,41 @@ export function respondCodexNativeApproval(requestId: string, approvalId: string
   return invoke<boolean>("respond_codex_native_approval", { requestId, approvalId, approved });
 }
 
+// Render the first text fragment immediately. Coalesce bursts within a frame,
+// flushing before tool/terminal events so ordering and per-request isolation hold.
+export function bufferAgentText(deliver: (event: AgentCliTurnEvent) => void) {
+  const bursts = new Map<string, { text: string; timer: ReturnType<typeof setTimeout> }>();
+  function flush(requestId: string) {
+    const block = bursts.get(requestId);
+    if (!block) return;
+    bursts.delete(requestId);
+    clearTimeout(block.timer);
+    if (block.text) deliver({ requestId, kind: "delta", text: block.text });
+  }
+  return {
+    accept(event: AgentCliTurnEvent) {
+      const { requestId } = event;
+      if (event.kind !== "delta" || !event.text) {
+        flush(requestId);
+        deliver(event);
+        return;
+      }
+      const block = bursts.get(requestId);
+      if (!block) {
+        bursts.set(requestId, { text: "", timer: setTimeout(() => flush(requestId), 16) });
+        deliver(event);
+        return;
+      }
+      block.text += event.text;
+      if (block.text.length >= 8192) flush(requestId);
+    },
+    dispose() {
+      for (const block of bursts.values()) clearTimeout(block.timer);
+      bursts.clear();
+    },
+  };
+}
+
 export async function listenAgentCliTurnEvents(
   handler: (event: AgentCliTurnEvent) => void,
 ): Promise<UnlistenFn> {
@@ -291,9 +327,12 @@ export async function listenAgentCliTurnEvents(
     return () => undefined;
   }
   try {
-    return await listen<AgentCliTurnEvent>("agent-cli-turn-event", (event) => {
-      handler(event.payload);
-    });
+    const stream = bufferAgentText(handler);
+    const stop = await listen<AgentCliTurnEvent>("agent-cli-turn-event", event => stream.accept(event.payload));
+    return () => {
+      stop();
+      stream.dispose();
+    };
   } catch {
     return () => undefined;
   }
@@ -312,6 +351,15 @@ export async function listenAgentOrchestratorEvents(
   } catch {
     return () => undefined;
   }
+}
+
+/** Only after a new conversation is saved. Never pass a prompt, resume ID or attached tools. */
+export function prepareAgentChat(projectRoot: string, localSessionId: string, requestId: string,
+  tool: AgentNativeTool, runtime: Pick<RunAgentCliTurnInput, "model" | "reasoningEffort" | "fastMode" | "cliSandbox">,
+  interactive = false) {
+  if (!isDesktopRecordStoreAvailable()) return;
+  void invoke("prepare_agent_chat", { projectRoot, localSessionId, requestId, tool, runtime, interactive })
+    .catch(() => undefined); // The foreground launch validates independently and handles errors.
 }
 
 export function runAgentCliTurn(input: RunAgentCliTurnInput): Promise<AgentCliTurnResult> {

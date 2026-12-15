@@ -206,6 +206,7 @@ pub(crate) struct Execution {
 
 pub(crate) struct ProcessLaunch<'a> {
     pub(super) execution: &'a Execution,
+    pub(super) worker_role: Option<&'a str>,
     pub(super) before: &'a WorkspaceFingerprint,
     pub(super) model: Option<&'a str>,
     pub(crate) evidence: Option<&'a mut super::super::agent_cli_driver::NativeTurnEvidence>,
@@ -327,6 +328,72 @@ impl Execution {
 }
 
 impl ProcessLaunch<'_> {
+    #[cfg(unix)]
+    pub(crate) fn worker_run_id(&self) -> &str {
+        &self.execution.run_id
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn worker_identity(&self) -> Option<(String, &str)> {
+        let e = self.execution;
+        let plan = &e.submission;
+        if e.fallback.is_some()
+            || e.plan_step.is_none()
+            || e.test_command.is_some()
+            || self.evidence.is_none()
+        {
+            return None;
+        }
+        let key = json!([
+            plan.repo_key,
+            plan.task_id,
+            e.task_revision,
+            plan.plan_id,
+            plan.plan_version,
+            plan.worktree_identity
+        ]);
+        Some((key.to_string(), self.worker_role?))
+    }
+
+    // A provider can finish successfully before the scheduler observes a
+    // cancellation or detects a contract violation. Never reuse that live state.
+    #[cfg(unix)]
+    pub(crate) async fn confirmed_worker(&self, prior: &str, provider: &str) -> bool {
+        let e = self.execution;
+        let plan = &e.submission;
+        let Ok(Some(row)) = e.store.get_pipeline_run(&plan.repo_key, prior).await else {
+            return false;
+        };
+        if row.plan_id != plan.plan_id
+            || row.plan_version != plan.plan_version
+            || row.cancel_requested
+            || row.state != PipelineRunState::Completed
+            || row.process_id.is_some()
+        {
+            return false;
+        }
+        let Ok(result) = serde_json::from_str::<Value>(row.result_json.as_deref().unwrap_or(""))
+        else {
+            return false;
+        };
+        result["contractViolation"] == false
+            && result["executionStatus"] == "completed"
+            && result["targetRoleId"].as_str() == self.worker_role
+            && result["providerSessionId"] == provider
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn detach_idle(&self, pid: u32) -> bool {
+        let e = self.execution;
+        !e.cancel.is_cancelled()
+            && matches!(
+                e.store
+                    .detach_idle_pipeline_process(&e.run_id, &e.lease, pid)
+                    .await,
+                Ok(true)
+            )
+    }
+
     // Only expose the isolated install to this version's configured Python tests.
     pub(crate) async fn python_dependency_path(&self) -> Option<PathBuf> {
         let path = Path::new(&self.execution.submission.worktree_path).join(".deps");
@@ -398,36 +465,46 @@ impl ProcessLaunch<'_> {
                 () = self.cancelled() => return Err("cancelled::The pipeline step was cancelled.".into()),
                 () = tokio::time::sleep(delay) => {}
             }
-            match execution
-                .store
-                .renew_pipeline_run(&execution.run_id, &execution.lease, LEASE_MS)
-                .await
-                .map_err(safe_store_error)?
-            {
-                Some(false) => {}
-                Some(true) => return Err("cancelled::The pipeline step was cancelled.".into()),
-                None => return Err("claim_changed::The run claim is no longer active.".into()),
-            }
-            execution.check_task().await?;
-            let identity = checkout_identity(
-                app,
-                &execution.project_path,
-                &execution.submission.repo_key,
-                checkout,
-            )
-            .await?;
-            let current = compute_workspace_fingerprint(&execution.submission.worktree_path).await;
-            if identity != execution.submission.worktree_identity
-                || current.fingerprint != self.before.fingerprint
-            {
-                return Err(
-                    "worktree_changed::The worktree changed during launch preparation.".into(),
-                );
-            }
-            if execution.test_command.is_none() {
-                ensure_remote_ai_allowed(&execution.store, None).await?;
-            }
+            self.recheck_launch(app, checkout).await?;
         }
+    }
+
+    // A retry or native handshake may take seconds. A lease held at process
+    // startup does not authorize sending a prompt after a cancellation/change.
+    pub(crate) async fn recheck_launch(
+        &self,
+        app: &AppHandle,
+        checkout: &Path,
+    ) -> Result<(), String> {
+        let execution = self.execution;
+        match execution
+            .store
+            .renew_pipeline_run(&execution.run_id, &execution.lease, LEASE_MS)
+            .await
+            .map_err(safe_store_error)?
+        {
+            Some(false) => {}
+            Some(true) => return Err("cancelled::The pipeline step was cancelled.".into()),
+            None => return Err("claim_changed::The run claim is no longer active.".into()),
+        }
+        execution.check_task().await?;
+        let identity = checkout_identity(
+            app,
+            &execution.project_path,
+            &execution.submission.repo_key,
+            checkout,
+        )
+        .await?;
+        let current = compute_workspace_fingerprint(&execution.submission.worktree_path).await;
+        if identity != execution.submission.worktree_identity
+            || current.fingerprint != self.before.fingerprint
+        {
+            return Err("worktree_changed::The worktree changed during launch preparation.".into());
+        }
+        if execution.test_command.is_none() {
+            ensure_remote_ai_allowed(&execution.store, None).await?;
+        }
+        Ok(())
     }
 
     /// Called with the shared worktree activity gate held, immediately before spawning.
@@ -486,6 +563,16 @@ impl ProcessLaunch<'_> {
 
 fn emit_change(app: &AppHandle, repo_key: &str) {
     let _ = app.emit(CHANGE_EVENT, repo_key);
+}
+
+// Only a committed transition can wake the scheduler. Claiming still runs
+// through the transactional dependency, approval, worktree and quota checks.
+fn queue_changed(app: &AppHandle, repo_key: &str) {
+    if let Some(state) = app.try_state::<AgentOrchestratorState>() {
+        state.wake_pipeline();
+        let _ = app.emit("agent-capacity-available", ());
+    }
+    emit_change(app, repo_key);
 }
 
 fn verify_project(app: &AppHandle, project_path: &str, repo_key: &str) -> Result<PathBuf, String> {
@@ -731,12 +818,13 @@ pub(super) async fn queue_approved_plan(
     let (policy, criteria) = resolve_policy(&store, ctx, plan, &task).await?;
     let config = ExecutionConfig {
         task_goal: Some(task.goal),
-        approved_plan_rework: policy.rollout == "auto"
-            && match plan.autonomy_level {
-                AutonomyLevel::L1 => false,
-                AutonomyLevel::L2 => plan.approved_by_human,
-                AutonomyLevel::L3 | AutonomyLevel::L4 => true,
-            },
+        approved_plan_rework: rework::inherits_default(&policy, &turn)
+            || policy.rollout == "auto"
+                && match plan.autonomy_level {
+                    AutonomyLevel::L1 => false,
+                    AutonomyLevel::L2 => plan.approved_by_human,
+                    AutonomyLevel::L3 | AutonomyLevel::L4 => true,
+                },
         policy: Some(policy),
         options: task.options,
         criteria,
@@ -758,7 +846,7 @@ pub(super) async fn queue_approved_plan(
         .enqueue_pipeline(&submission, &steps)
         .await
         .map_err(safe_store_error)?;
-    emit_change(&app, &plan.repo_key);
+    queue_changed(&app, &plan.repo_key);
     Ok(())
 }
 
@@ -837,6 +925,7 @@ pub(crate) fn start_scheduler(app: AppHandle) {
     let state = app.state::<AgentOrchestratorState>();
     let inner = state.inner.clone();
     let shutdown = state.pipeline_shutdown.clone();
+    let ready = state.pipeline_ready.clone();
     let store = app.state::<AppState>().store.clone();
     tauri::async_runtime::spawn(async move {
         *inner.app_handle.write().await = Some(app.clone());
@@ -847,6 +936,7 @@ pub(crate) fn start_scheduler(app: AppHandle) {
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 _ = clock.tick() => {}
+                () = ready.notified() => {}
             }
             let lifecycle = inner.lifecycle.read().await;
             if lifecycle.is_cancelled() {
@@ -869,13 +959,21 @@ pub(crate) fn start_scheduler(app: AppHandle) {
                 };
                 match store.claim_pipeline_run(engine, limits).await {
                     Ok(Some(run)) => {
+                        // Look for more independent work (also on the same engine)
+                        // without waiting for the next fallback poll.
+                        ready.notify_one();
                         let app = app.clone();
                         let inner = inner.clone();
                         let store = store.clone();
                         let shutdown = shutdown.clone();
                         let generation = lifecycle.clone();
                         tokio::spawn(async move {
-                            Box::pin(run_claim(app, inner, store, run, shutdown, generation)).await;
+                            crate::commands::agent_cli_driver::latency::trace(
+                                engine,
+                                "worker",
+                                Box::pin(run_claim(app, inner, store, run, shutdown, generation)),
+                            )
+                            .await;
                         });
                     }
                     Ok(None) => {}
@@ -955,7 +1053,7 @@ async fn run_claim(
     {
         eprintln!("[agent-pipeline] {}", safe_store_error(error));
     }
-    emit_change(&app, &submission.repo_key);
+    queue_changed(&app, &submission.repo_key);
 }
 
 async fn monitor_claim(store: &LocalSnapshotStore, run_id: &str, lease: &str) {
@@ -1061,6 +1159,7 @@ async fn run_baseline(
             &submission.worktree_path,
             command,
             ProcessLaunch {
+                worker_role: None,
                 execution,
                 before: &before,
                 model: None,
@@ -1096,6 +1195,24 @@ async fn run_baseline(
         json!({"status":status,"mode":"baseline","verification":check,"afterFingerprint":after.fingerprint,
             "headCommit":after.head_commit,"exitCode":output.exit_code}),
     )
+}
+
+fn worker_criteria(
+    plan: &OrchestratorPlan,
+    step: &super::OrchestratorPlanStep,
+    strict: bool,
+    criteria: &[String],
+) -> Vec<String> {
+    // Strict reviewers already have the numbered criteria in their goal.
+    if strict
+        && step.mode == StepExecutionMode::ReadOnly
+        && !criteria.is_empty()
+        && criteria == plan.acceptance_criteria
+    {
+        Vec::new()
+    } else {
+        plan.acceptance_criteria.clone()
+    }
 }
 
 fn worker_goal(
@@ -1293,7 +1410,7 @@ async fn run_step(
             plan_id: Some(plan.id.clone()),
             step_id: Some(step.id.clone()),
             plan_version: Some(plan.version),
-            acceptance_criteria: plan.acceptance_criteria.clone(),
+            acceptance_criteria: worker_criteria(&plan, step, strict, &config.criteria),
             constraints: plan.constraints.clone(),
             focus_paths: ctx.config.context_files.clone(),
             compare_engine: ctx.lead_tool,
@@ -1548,6 +1665,10 @@ pub(crate) enum PipelineAction {
         fingerprint: String,
         retry: bool,
     },
+    RepairReview {
+        run_id: String,
+        fingerprint: String,
+    },
     Configure {
         revision: i64,
         limits: PipelineProjectLimits,
@@ -1624,6 +1745,12 @@ pub(crate) async fn update_agent_pipeline(
         } => {
             return recover_run(&app, &project_path, &repo_key, &run_id, &fingerprint, retry).await;
         }
+        PipelineAction::RepairReview {
+            run_id,
+            fingerprint,
+        } => {
+            return rework::resume(&app, &project_path, &repo_key, &run_id, &fingerprint).await;
+        }
         PipelineAction::Configure { limits, revision } => store
             .set_pipeline_project_limits_at(&repo_key, limits, Some(revision))
             .await
@@ -1639,7 +1766,7 @@ pub(crate) async fn update_agent_pipeline(
     }
     .map_err(safe_store_error)?;
     if changed {
-        emit_change(&app, &repo_key);
+        queue_changed(&app, &repo_key);
     }
     Ok(changed)
 }
@@ -1871,7 +1998,7 @@ async fn recover_run(
     if let Some(plan) = updated {
         persist_plan(state, &plan).await;
     }
-    emit_change(app, repo_key);
+    queue_changed(app, repo_key);
     Ok(true)
 }
 

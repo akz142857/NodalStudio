@@ -399,6 +399,14 @@ pub(crate) fn lead_document(
     Ok((grant.path.join(files::valid(path)?), doc.text, doc.version))
 }
 
+fn open_pdf(dir: &cap_std::fs::Dir, root: &std::path::Path, path: &str) -> Result<(), String> {
+    if !path.to_ascii_lowercase().ends_with(".pdf") {
+        return Err("invalid".into());
+    }
+    files::media(dir, path)?;
+    crate::code_view::files::open_in_default_editor(&root.join(path)).map_err(|_| "media".into())
+}
+
 #[tauri::command]
 pub(crate) async fn docs_action(
     app: AppHandle,
@@ -443,17 +451,14 @@ pub(crate) async fn docs_action(
             Action::Read => return Ok(json!(files::read(dir, &path)?)),
             Action::Media => return files::media(dir, &path),
             Action::OpenPdf => {
-                if !path.to_ascii_lowercase().ends_with(".pdf") {
-                    return Err("invalid".into());
-                }
-                files::media(dir, &path)?;
-                crate::code_view::files::open_in_default_editor(&root.join(path))
-                    .map_err(|_| "media")?;
+                open_pdf(dir, root, &path)?;
             }
             #[cfg(not(feature = "mac-app-store"))]
             Action::ProposalBaseline { project } => {
                 let relative = files::valid(&path)?;
-                if !path.starts_with("Nodal-Plans/") || !path.ends_with(".md") {
+                if !path.starts_with("Nodal-Plans/")
+                    || relative.extension().is_none_or(|ext| ext != "md")
+                {
                     return Err("invalid".into());
                 }
                 let absolute = root.join(relative);

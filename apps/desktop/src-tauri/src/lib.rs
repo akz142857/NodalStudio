@@ -2774,6 +2774,7 @@ pub fn run() {
                 commands::agent_tools::list_native_agent_models,
                 commands::agent_tools::launch_native_agent_tool,
                 commands::agent_cli_driver::set_lead_demand,
+                commands::agent_cli_driver::prepare_agent_chat,
                 commands::agent_cli_driver::run_agent_cli_turn,
                 commands::agent_cli_driver::cancel_agent_cli_turn,
                 commands::agent_cli_driver::respond_codex_native_approval,

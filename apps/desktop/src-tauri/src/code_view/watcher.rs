@@ -243,6 +243,26 @@ impl Drop for WorkspaceWatcher {
 }
 
 impl WorkspaceWatcher {
+    // A secondary checkout is only used by the reference picker. Keep its
+    // updates private so they cannot invalidate the active editor's state.
+    pub(super) fn index_only(
+        root: &Path,
+        repo: &git2::Repository,
+        index: Arc<FileIndex>,
+    ) -> Option<Self> {
+        index.set_common_dir(Some(repo.commondir().to_path_buf()));
+        Self::start_with_sink(
+            Uuid::new_v4(),
+            root,
+            Some(repo.path().to_path_buf()),
+            Some(repo.commondir().to_path_buf()),
+            DEBOUNCE_WINDOW,
+            MAX_COALESCE_WAIT,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |payload| index.apply_watcher_event(&payload)),
+        )
+    }
+
     pub(super) fn start(
         project_id: Uuid,
         worktree_root: &Path,

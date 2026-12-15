@@ -468,7 +468,16 @@ fn review_history(runs: &[PipelineRun], current: &PipelineRun, goal: &mut String
     }
     if !history.is_empty() {
         history.reverse();
-        goal.push_str("\nHost history for this approved revision, oldest first. Match tests to implementation by fingerprint. A dependency attempt records a checkout-preserving run, not its exact commands. Verify installed contents against the local lockfile and cache. Files map SHA-256 of repository-relative UTF-8 paths to SHA-256 of observed regular file bytes, bounded to 16 per attempt. Reconstruct any historical candidate in memory to compare digests. Missing entries prove nothing. Never search external logs or sessions.\n");
+        goal.push_str("\nHost records for this revision, oldest first. Match test and implementation fingerprints. Verify criteria independently on the current checkout. Never search external logs or sessions. Missing entries prove nothing.\n");
+        if history
+            .iter()
+            .any(|v| v["record"]["dependencyAttempt"] == true)
+        {
+            goal.push_str("Dependency attempts preserve the checkout but do not record exact commands. Verify installed contents against the local lockfile and cache.\n");
+        }
+        if history.iter().any(|v| v["record"]["files"].is_object()) {
+            goal.push_str("Files map SHA-256 of relative UTF-8 paths to SHA-256 of observed regular file bytes (up to 16 per attempt). For historical comparisons reconstruct candidates in memory.\n");
+        }
         goal.push_str(
             &Value::Array(history)
                 .to_string()
@@ -564,12 +573,7 @@ pub(super) async fn attach_prior_execution(
                 continue;
             }
         }
-        let source = || {
-            json!({
-                "stepId":run.step_id, "engine":run.engine, "planVersion":run.plan_version,
-                "attempt":run.attempt, "runId":run.id,
-            })
-        };
+        let source = || run_source(run);
         if member.provider_session_id.is_none() {
             member.provider_session_id =
                 resume_session(run, &result, current, submission, &member.id);
@@ -604,15 +608,11 @@ pub(super) async fn attach_prior_execution(
         } else {
             prior_detail(store, run, current, &result, correcting).await?
         };
-        if paired_plan.is_some() && !current.writes {
-            if run.writes && run.engine != super::LOCAL_TEST_ENGINE {
-                if let Some(files) = file_receipt(&result) {
-                    receipts.push(json!({"implementationAttempt":run.attempt,"newFiles":files,
-                        "firstAttemptFiles":first_write_receipt(&runs, run, &result)}));
-                }
-            } else if let Some(check) = local_test_receipt(run, &result) {
-                receipts.push(json!({"projectTests":check}));
-            }
+        if paired_plan.is_some()
+            && !current.writes
+            && let Some(receipt) = review_receipt(&runs, run, &result)
+        {
+            receipts.push(receipt);
         }
         sources.push(reference);
         evidence.push(execution_evidence(run, &result, detail.as_deref()));
@@ -620,6 +620,23 @@ pub(super) async fn attach_prior_execution(
     append_receipts(goal, receipts);
     append_evidence(goal, &evidence)?;
     Ok(json!({"resumed": resumed, "sources":sources}))
+}
+
+fn run_source(run: &PipelineRun) -> Value {
+    json!({
+        "stepId":run.step_id, "engine":run.engine, "planVersion":run.plan_version,
+        "attempt":run.attempt, "runId":run.id,
+    })
+}
+
+fn review_receipt(runs: &[PipelineRun], run: &PipelineRun, result: &Value) -> Option<Value> {
+    if run.writes && run.engine != super::LOCAL_TEST_ENGINE {
+        let files = file_receipt(result)?;
+        Some(json!({"implementationAttempt":run.attempt,"newFiles":files,
+            "firstAttemptFiles":first_write_receipt(runs, run, result)}))
+    } else {
+        local_test_receipt(run, result).map(|check| json!({"projectTests":check}))
+    }
 }
 
 fn append_evidence(goal: &mut String, evidence: &[Value]) -> Result<(), String> {
