@@ -3,6 +3,10 @@ import type { CodeReviewPlatform } from "../../platform/code-review";
 
 const maxBytes = 512 * 1024;
 
+function requiresRecovery(error?: string) {
+  return error === "conflict" || error === "displaced";
+}
+
 interface EditBuffer {
   initialDoc: Text;
   base: Text;
@@ -69,10 +73,12 @@ export class CodeEditStore {
   }
   async checkDisk(path: string, read: () => ReturnType<CodeReviewPlatform["file"]>) {
     const file = this.buffers.get(path);
-    if (!file || file.saving || file.error === "conflict") return;
+    if (!file || file.saving || requiresRecovery(file.error)) return;
     const version = file.version;
     const current = await read().catch(() => undefined);
-    if (file !== this.buffers.get(path) || file.saving || file.version !== version || current?.editVersion === version) return;
+    // A cancelled or failed IPC read is not evidence of a new disk version.
+    // The backend still checks the original version on every write.
+    if (!current || file !== this.buffers.get(path) || file.saving || file.version !== version || current.editVersion === version) return;
     if (!file.dirty) return this.close([path]);
     clearTimeout(file.timer);
     file.error = "conflict";
@@ -84,9 +90,10 @@ export class CodeEditStore {
     if (!existing) this.buffers.set(path, file);
     file.state = state;
     const dirty = !file.base.eq(state.doc);
-    const notify = !existing || dirty !== file.dirty || file.error === "large";
+    const retry = file.error !== undefined && !requiresRecovery(file.error);
+    const notify = !existing || dirty !== file.dirty || retry;
     file.dirty = dirty;
-    if (file.error === "large") file.error = undefined;
+    if (retry) file.error = undefined;
     this.schedule(path, file);
     if (notify) this.publish();
   }
@@ -95,7 +102,7 @@ export class CodeEditStore {
     const file = this.buffers.get(path);
     if (file && file.state.doc === state.doc) file.state = state;
   }
-  async save(api: CodeReviewPlatform, projectId: string, path: string) {
+  async save(api: Pick<CodeReviewPlatform, "saveEdit">, projectId: string, path: string) {
     const file = this.buffers.get(path);
     if (!file?.dirty || file.saving || !api.saveEdit) return false;
     const snapshot = file.state.doc;
@@ -112,7 +119,9 @@ export class CodeEditStore {
       file.dirty = !snapshot.eq(file.state.doc);
       return true;
     } catch (error) {
-      file.error = error instanceof Error ? error.message : String(error);
+      const reason = error instanceof Error ? error.message : String(error);
+      // Retry only after an edit, including one made while a write was pending.
+      file.error = file.state.doc === snapshot || requiresRecovery(reason) ? reason : undefined;
       return false;
     } finally {
       file.saving = false;

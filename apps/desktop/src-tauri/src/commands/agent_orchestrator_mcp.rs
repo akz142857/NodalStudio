@@ -34,10 +34,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 mod fingerprint;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) use fingerprint::compute_workspace_fingerprint;
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) use fingerprint::proposal_baseline;
 #[cfg(test)]
 use fingerprint::{MAX_UNTRACKED_BYTES, compute_workspace_fingerprint_sync};
-#[cfg(any(test, not(feature = "mac-app-store")))]
-pub(crate) use fingerprint::{compute_workspace_fingerprint, proposal_baseline};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -4444,10 +4446,12 @@ async fn execute_prepared_step(
             StepExecutionMode::Write => None,
         };
         if !review_index.is_empty() {
-            specialist_prompt.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                specialist_prompt,
                 "\n\n### Checkout navigation (not evidence)\n{} dirty paths. First tracked diff hunks vs HEAD (file ordinal:+start,count including context): {review_index}. Batch independent read-only inspections when possible. Check actual status, complete diff, untracked paths and required behavior yourself. Include concise evidence for every criterion and all findings; avoid repeating the task or narrating progress.",
                 before_fp.dirty_files.len()
-            ));
+            );
         }
         let specialist_using_db_mcp = !specialist_mcp_endpoints.is_empty();
         if specialist_using_db_mcp {

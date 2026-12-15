@@ -3628,6 +3628,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Exercise all repair attempts against one live receipt.
     async fn lead_review_requires_a_live_receipt_and_stops_after_two_repairs() {
         let store = l4_store_with_test_and_review().await;
         let policy = store.pipeline_policy("repo").await.unwrap();

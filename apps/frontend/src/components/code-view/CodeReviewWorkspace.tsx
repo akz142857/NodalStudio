@@ -2165,11 +2165,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const handleWorkspaceChangeEvent = useEffectEvent((event: CodeWorkspaceChangeEvent) => {
     const activePath = activeRef.current;
     const isRealActive = Boolean(activePath && !activePath.startsWith("\0"));
-    const activeTouched = Boolean(activePath && isRealActive && (
-      event.overflow
-      || event.dirtyFiles.includes(activePath)
-      || event.dirtyDirs.some((dir) => dir && (activePath === dir || activePath.startsWith(`${dir}/`)))
-    ));
+    const touched = (path: string) => event.overflow
+      || event.dirtyFiles.includes(path)
+      || event.dirtyDirs.some((dir) => dir && (path === dir || path.startsWith(`${dir}/`)));
+    const activeTouched = Boolean(activePath && isRealActive && touched(activePath));
     const editingNote = activeTouched && isComposingNote();
     // In Git repos, keep compare=true Diff tabs synced through `changes` refetch (new evidence) to avoid stale flicker.
     const workingTreeOnly = canCompare;
@@ -2177,9 +2176,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     // Invalidation starts the visible editor's fetch synchronously. Share it
     // with the version check instead of reading the same file twice over IPC.
     const checkBuffers = () => {
-      const touched = event.overflow ? edits.keys() : event.dirtyFiles;
-      for (const path of touched) {
-        if (!edits.has(path)) continue;
+      for (const path of edits.keys()) {
+        if (!touched(path)) continue;
         void editStore.checkDisk(path, () => {
           const queryKey = codeReviewKeys.file(projectId, path, false);
           const query = client.getQueryCache().find<CodeReviewDocument>({ queryKey, exact: true });

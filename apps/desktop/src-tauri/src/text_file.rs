@@ -59,19 +59,30 @@ pub(crate) fn version(meta: &cap_std::fs::Metadata, text: &str) -> String {
 }
 
 pub(crate) fn load(dir: &Dir, name: &str, limit: u64) -> Result<Document, String> {
+    load_with_permissions(dir, name, limit).map(|(doc, _)| doc)
+}
+
+fn load_with_permissions(
+    dir: &Dir,
+    name: &str,
+    limit: u64,
+) -> Result<(Document, cap_std::fs::Permissions), String> {
     let (raw, meta) = read_bytes(dir, name, limit)?;
     let raw = std::str::from_utf8(&raw).map_err(|_| "encoding")?;
     let version = version(&meta, raw);
     let crlf = raw.contains("\r\n");
-    Ok(Document {
-        text: raw
-            .strip_prefix('\u{feff}')
-            .unwrap_or(raw)
-            .replace("\r\n", "\n"),
-        version,
-        bom: raw.starts_with('\u{feff}'),
-        crlf,
-    })
+    Ok((
+        Document {
+            text: raw
+                .strip_prefix('\u{feff}')
+                .unwrap_or(raw)
+                .replace("\r\n", "\n"),
+            version,
+            bom: raw.starts_with('\u{feff}'),
+            crlf,
+        },
+        meta.permissions(),
+    ))
 }
 pub(crate) fn publish_new(from: &Dir, name: &str, to: &Dir, target: &str) -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -103,12 +114,15 @@ pub(crate) fn replace_existing(
     use rustix::fs::{RenameFlags, renameat_with};
     let exchange = || renameat_with(dir, tmp, dir, name, RenameFlags::EXCHANGE);
     exchange().map_err(|_| "write")?;
-    if load(dir, tmp, MAX_TEXT).is_ok_and(|old| old.version == expected) {
+    let current_is_ours = load(dir, name, MAX_TEXT).is_ok_and(|current| current.version == written);
+    if current_is_ours && load(dir, tmp, MAX_TEXT).is_ok_and(|old| old.version == expected) {
         let _ = dir.remove_file(tmp);
         return Ok(());
     }
-    if load(dir, name, MAX_TEXT).is_ok_and(|current| current.version == written)
+    // After a rollback, only let the caller remove our own unchanged candidate.
+    if current_is_ours
         && exchange().is_ok()
+        && load(dir, tmp, MAX_TEXT).is_ok_and(|candidate| candidate.version == written)
     {
         return Err("conflict".into());
     }
@@ -141,20 +155,24 @@ pub(crate) fn save(
         return Err("invalid".into());
     }
     let previous = if let Some(version) = expected {
-        let before = load(folder, name, limit).map_err(|_| "conflict")?;
+        let (before, permissions) =
+            load_with_permissions(folder, name, limit).map_err(|_| "conflict")?;
+        if permissions.readonly() {
+            return Err("write".into());
+        }
         if before.version != version {
             return Err("conflict".into());
         }
-        Some(before)
+        Some((before, permissions))
     } else {
         None
     };
-    let mut bytes = if previous.as_ref().is_some_and(|p| p.bom) {
+    let mut bytes = if previous.as_ref().is_some_and(|(doc, _)| doc.bom) {
         "\u{feff}".to_owned()
     } else {
         String::new()
     };
-    if previous.as_ref().is_some_and(|p| p.crlf) {
+    if previous.as_ref().is_some_and(|(doc, _)| doc.crlf) {
         bytes.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
     } else {
         bytes.push_str(text);
@@ -172,27 +190,26 @@ pub(crate) fn save(
     }
     let mut file = folder.open_with(&tmp, &options).map_err(|_| "write")?;
     let result = (|| {
-        if previous.is_some() {
-            let permissions = folder
-                .symlink_metadata(name)
-                .map_err(|_| "conflict")?
-                .permissions();
-            if permissions.readonly() {
-                return Err("write".into());
-            }
-            file.set_permissions(permissions).map_err(|_| "write")?;
-        }
         file.write_all(bytes.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|_| "write")?;
-        drop(file);
-        let written = load(folder, &tmp, limit)?;
-        if let Some(version) = expected {
-            if load(folder, name, limit).map_err(|_| "conflict")?.version != version {
+        let candidate = version(&file.metadata().map_err(|_| "write")?, &bytes);
+        let written = load(folder, &tmp, limit).map_err(|_| "displaced")?;
+        if written.version != candidate {
+            return Err("displaced".into());
+        }
+        if let Some((before, permissions)) = previous {
+            let (current, current_permissions) =
+                load_with_permissions(folder, name, limit).map_err(|_| "conflict")?;
+            if current.version != before.version || current_permissions != permissions {
                 return Err("conflict".into());
             }
-            replace_existing(folder, &tmp, name, version, &written.version)?;
+            // Use the permissions of the verified original, never a new path lookup.
+            file.set_permissions(permissions).map_err(|_| "write")?;
+            drop(file);
+            replace_existing(folder, &tmp, name, &before.version, &written.version)?;
         } else {
+            drop(file);
             publish_new(folder, &tmp, folder, name)?;
         }
         Ok(written)
@@ -201,4 +218,26 @@ pub(crate) fn save(
         let _ = folder.remove_file(&tmp);
     }
     result
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn unexpected_candidate_cannot_destroy_the_original_or_report_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+    let before = save(&dir, "source", "original", None, MAX_TEXT).unwrap();
+    let candidate = save(&dir, "candidate", "edit", None, MAX_TEXT).unwrap();
+    dir.write("candidate", "concurrent write").unwrap();
+    assert_eq!(
+        replace_existing(
+            &dir,
+            "candidate",
+            "source",
+            &before.version,
+            &candidate.version
+        ),
+        Err("displaced".into())
+    );
+    assert_eq!(dir.read_to_string("candidate").unwrap(), "original");
+    assert_eq!(dir.read_to_string("source").unwrap(), "concurrent write");
 }

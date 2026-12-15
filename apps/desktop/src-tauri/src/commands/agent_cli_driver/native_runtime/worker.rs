@@ -1,6 +1,30 @@
 //! A background lease is never anonymous. Only the scheduler can construct it.
 //! The session writer owns the sole candidate. A missed scope resumes on a new child.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// A failed stream drops its result, even when tools have already run. Recovery
+// must distinguish this from a rejection before the first tool. Retain no payload.
+#[derive(Default)]
+pub(in crate::commands::agent_cli_driver) struct ObservedTools(AtomicBool);
+
+impl ObservedTools {
+    pub(in crate::commands::agent_cli_driver) fn observe(&self, event: &AgentCliEventPayload) {
+        if event.kind == "tool" || event.tool_activity.is_some() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn record_interruption(&self, evidence: &mut NativeTurnEvidence) {
+        if self.0.load(Ordering::Relaxed) && evidence.tool_outcomes.is_empty() {
+            evidence.tool_outcomes.push(NativeToolOutcome {
+                category: "unknown".into(),
+                phase: "unknown",
+                exit_code: None,
+            });
+        }
+    }
+}
 
 pub(in crate::commands::agent_cli_driver) struct Lease {
     scope: Scope,
@@ -204,6 +228,7 @@ impl Connection {
         launch: &mut ProcessLaunch<'_>,
         writer: Option<&SessionWriter>,
         result: &Result<AgentCliTurnResult, String>,
+        observed: &ObservedTools,
     ) {
         if let Some(e) = launch.evidence.as_deref_mut() {
             e.usage = self.wire.usage;
@@ -211,6 +236,7 @@ impl Connection {
                 e.exit_code = turn.exit_code;
                 e.record_tools(&turn.tool_activities);
             } else if let Err(err) = result {
+                observed.record_interruption(e);
                 e.provider_failure = self
                     .wire
                     .provider_failure
@@ -279,4 +305,20 @@ fn idle_requires_unchanged_owned_group() {
         assert!(group_snapshot(&format!("{baseline}{extra}"), 723, true).is_none());
     }
     assert!(group_snapshot("", 723, true).is_none());
+}
+
+#[test]
+fn interrupted_worker_after_a_tool_is_neither_untouched_nor_verified() {
+    let observed = ObservedTools::default();
+    let mut evidence = NativeTurnEvidence::default();
+    observed.observe(&delta_event("worker", "working".into()));
+    observed.record_interruption(&mut evidence);
+    assert!(evidence.tool_outcomes.is_empty());
+    observed.observe(&tool_event("worker", "sensitive command".into()));
+    observed.record_interruption(&mut evidence);
+    assert!(!evidence.observed_check());
+    assert_eq!(
+        serde_json::to_value(evidence.tool_outcomes).unwrap(),
+        json!([{"category":"unknown","phase":"unknown"}])
+    );
 }

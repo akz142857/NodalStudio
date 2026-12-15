@@ -419,6 +419,41 @@ impl Connection {
         }
     }
 
+    async fn read_events(
+        &mut self,
+        request_id: &str,
+        state: &mut CliParseState,
+        writer: Option<&SessionWriter>,
+        has_content: bool,
+    ) -> Result<(bool, Vec<AgentCliEventPayload>), String> {
+        let tool = self.scope.tool;
+        loop {
+            let frame = self.wire.next().await?;
+            if frame["type"] == "control_request" {
+                self.wire.write(&json!({"type":"control_response","response":{
+                    "subtype":"error","request_id":frame["request_id"],"error":"Permission unavailable"
+                }})).await?;
+                continue;
+            }
+            let terminal = frame["event"] == "result" || frame["type"] == "result";
+            if terminal {
+                super::latency::mark("terminal");
+            }
+            let events = if tool == AgentNativeToolKind::ClaudeCode
+                && writer.is_some_and(|w| frame["session_id"] == w.provider_id())
+            {
+                bound_claude_events(request_id, &frame, state, has_content)
+            } else {
+                parse_cli_value(request_id, tool, &frame, state)
+            };
+            if terminal {
+                self.wire.usage = state.usage;
+                self.wire.provider_failure = state.provider_failure;
+            }
+            return Ok((terminal, events));
+        }
+    }
+
     pub async fn stream(
         &mut self,
         request_id: &str,
@@ -442,31 +477,14 @@ impl Connection {
         self.wire.write(&Self::user_frame(tool, prompt)).await?;
         super::latency::mark("sent");
         loop {
-            let frame = self.wire.next().await?;
-            if frame["type"] == "control_request" {
-                self.wire.write(&json!({"type":"control_response","response":{
-                    "subtype":"error","request_id":frame["request_id"],"error":"Permission unavailable"
-                }})).await?;
-                continue;
-            }
-            let terminal = frame["event"] == "result" || frame["type"] == "result";
-            if terminal {
-                super::latency::mark("terminal");
-            }
-            let events = if tool == AgentNativeToolKind::ClaudeCode
-                && announced
-                && writer
-                    .as_ref()
-                    .is_some_and(|w| frame["session_id"] == w.provider_id())
-            {
-                bound_claude_events(request_id, &frame, &mut state, !content.is_empty())
-            } else {
-                parse_cli_value(request_id, tool, &frame, &mut state)
-            };
-            if terminal {
-                self.wire.usage = state.usage;
-                self.wire.provider_failure = state.provider_failure;
-            }
+            let (terminal, events) = self
+                .read_events(
+                    request_id,
+                    &mut state,
+                    writer.as_ref().filter(|_| announced),
+                    !content.is_empty(),
+                )
+                .await?;
             for event in events {
                 if let Some(id) = &event.provider_session_id {
                     bind(writer, &self.scope, id)?;

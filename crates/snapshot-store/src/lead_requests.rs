@@ -153,6 +153,105 @@ async fn persist_task(tx: &mut Tx<'_>, task: &Value, insert: bool) -> Result<()>
     )
 }
 
+// A chat confirmation must reference the completed turn that requested this
+// plan or explicitly reused it. Check again when consuming the ticket.
+async fn validate_chat(
+    tx: &mut Tx<'_>,
+    scope: &str,
+    topic: &str,
+    p: &Value,
+    terms: &Value,
+) -> Result<()> {
+    let standalone = terms["standalone"] == true;
+    if terms["chat"].is_null() {
+        return require(!standalone);
+    }
+    let chat = terms["chat"].as_str().ok_or_else(changed)?;
+    let payload: Option<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM workspace_records WHERE scope_key=? AND record_key=?
+         AND entity_type='agent_discussion' AND workspace_id='personal' AND visibility='personal'
+         AND deleted_at IS NULL",
+    )
+    .bind(scope)
+    .bind(chat)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let turn: Value = serde_json::from_str(payload.as_deref().ok_or_else(changed)?)?;
+    let last_source = p["sources"]
+        .as_array()
+        .and_then(|s| s.last())
+        .and_then(Value::as_str);
+    require(
+        turn["topic"] == topic
+            && turn["status"] == "done"
+            && (turn["standalone"] == true) == standalone
+            && (if turn["reuses"].is_null() {
+                last_source == Some(chat)
+            } else {
+                !standalone && turn["reuses"] == p["id"]
+            }),
+    )?;
+    if standalone {
+        require(
+            p["baseline"]["head"].is_null()
+                && terms["emptyBase"].is_string()
+                && turn["originalTopic"] == topic
+                && terms["previous"].is_null()
+                && terms["online"] == false
+                && terms["cross"] == false,
+        )?;
+    }
+    Ok(())
+}
+
+async fn replaceable_task(
+    tx: &mut Tx<'_>,
+    repo: &str,
+    topic: &str,
+    rev: i64,
+    previous: &Value,
+) -> Result<Option<LeadRequest>> {
+    let old = sqlx::query_as::<_, LeadRequest>(
+        "SELECT * FROM local_lead_requests WHERE repo=? AND topic=? AND state!='replaced'",
+    )
+    .bind(repo)
+    .bind(topic)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(o) = &old {
+        require(
+            o.state == "frozen"
+                && o.revision < rev
+                && previous.as_str() == Some(o.proposal.as_str()),
+        )?;
+        let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_pipeline_runs r
+                JOIN local_pipeline_plans q USING(plan_id,plan_version) WHERE q.repo_key=? AND q.task_id=?
+                AND (r.state IN ('claimed','running') OR (r.state='interrupted' AND r.recovered_at_ms IS NULL)))")
+                .bind(repo).bind(&o.task_id).fetch_one(&mut **tx).await?;
+        require(!busy)?;
+        let current: Option<String> = sqlx::query_scalar(
+                "SELECT payload_json FROM workspace_records WHERE entity_type='agent_task'
+                 AND workspace_id='personal' AND scope_key=? AND record_key=? AND deleted_at IS NULL AND status='open'")
+                .bind(repo).bind(&o.task_id).fetch_optional(&mut **tx).await?;
+        let actual: Value = serde_json::from_str(current.as_deref().ok_or_else(changed)?)?;
+        let original: Value = serde_json::from_str(&o.task)?;
+        require(
+            [
+                "revision",
+                "goal",
+                "acceptanceCriteria",
+                "deviceWorktreePath",
+                "options",
+            ]
+            .iter()
+            .all(|key| actual[key] == original[key]),
+        )?;
+    } else {
+        require(previous.is_null())?;
+    }
+    Ok(old)
+}
+
 impl LocalSnapshotStore {
     /// # Errors
     /// Returns a storage error when the receipts cannot be read.
@@ -208,63 +307,8 @@ impl LocalSnapshotStore {
             .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(rev).bind(repo).bind(terms["policy"].as_i64()).bind(terms["chat"].as_str())
             .fetch_one(&mut *tx).await?;
         require(valid && p["id"] == proposal && p["status"] == "passed")?;
-        if terms["standalone"] == true {
-            let chat = terms["chat"].as_str().ok_or_else(changed)?;
-            require(
-                p["baseline"]["head"].is_null()
-                    && terms["emptyBase"].is_string()
-                    && p["sources"]
-                        .as_array()
-                        .and_then(|s| s.last())
-                        .and_then(Value::as_str)
-                        == Some(chat)
-                    && terms["previous"].is_null()
-                    && terms["online"] == false
-                    && terms["cross"] == false,
-            )?;
-            let selected: bool = sqlx::query_scalar("SELECT EXISTS(
-                SELECT 1 FROM workspace_records WHERE scope_key=?1 AND record_key=?2
-                AND entity_type='agent_discussion' AND workspace_id='personal' AND visibility='personal'
-                AND deleted_at IS NULL AND json_extract(payload_json,'$.topic')=?3
-                AND json_extract(payload_json,'$.originalTopic')=?3 AND json_extract(payload_json,'$.status')='done'
-                AND json_type(payload_json,'$.standalone')='true')")
-                .bind(scope).bind(chat).bind(topic).fetch_one(&mut *tx).await?;
-            require(selected)?;
-        }
-        let old = sqlx::query_as::<_, LeadRequest>(
-            "SELECT * FROM local_lead_requests WHERE repo=? AND topic=? AND state!='replaced'",
-        )
-        .bind(repo)
-        .bind(topic)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(o) = &old {
-            require(o.state == "frozen" && o.revision < rev && terms["previous"] == o.proposal)?;
-            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_pipeline_runs r
-                JOIN local_pipeline_plans q USING(plan_id,plan_version) WHERE q.repo_key=? AND q.task_id=?
-                AND (r.state IN ('claimed','running') OR (r.state='interrupted' AND r.recovered_at_ms IS NULL)))")
-                .bind(repo).bind(&o.task_id).fetch_one(&mut *tx).await?;
-            require(!busy)?;
-            let current: Option<String> = sqlx::query_scalar(
-                "SELECT payload_json FROM workspace_records WHERE entity_type='agent_task'
-                 AND workspace_id='personal' AND scope_key=? AND record_key=? AND deleted_at IS NULL AND status='open'")
-                .bind(repo).bind(&o.task_id).fetch_optional(&mut *tx).await?;
-            let actual: Value = serde_json::from_str(current.as_deref().ok_or_else(changed)?)?;
-            let original: Value = serde_json::from_str(&o.task)?;
-            require(
-                [
-                    "revision",
-                    "goal",
-                    "acceptanceCriteria",
-                    "deviceWorktreePath",
-                    "options",
-                ]
-                .iter()
-                .all(|key| actual[key] == original[key]),
-            )?;
-        } else {
-            require(terms["previous"].is_null())?;
-        }
+        validate_chat(&mut tx, scope, topic, &p, &terms).await?;
+        let old = replaceable_task(&mut tx, repo, topic, rev, &terms["previous"]).await?;
         let now = Utc::now().timestamp();
         let Some(ticket) = ticket else {
             let id = Uuid::new_v4().to_string();
@@ -589,6 +633,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_requires_the_last_completed_source_or_a_live_reuse() {
+        let (store, _, _) = fixture().await;
+        record(
+            &store,
+            "agent_discussion",
+            "last",
+            r#"{"topic":"home","status":"done"}"#,
+        )
+        .await;
+        let mut p: Value = serde_json::from_str(&draft("second", 2)).unwrap();
+        p["sources"] = json!(["turn", "last"]);
+        let p = p.to_string();
+        record(&store, "agent_proposal", "second", &p).await;
+        let proof = FIRST.replace('{', r#"{"chat":"last","#);
+        for invalid in ["missing", "turn"] {
+            assert!(
+                store
+                    .authorize_lead(input("second", &p, &proof.replace("last", invalid), None))
+                    .await
+                    .is_err()
+            );
+        }
+        let ticket = store
+            .authorize_lead(input("second", &p, &proof, None))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workspace_records SET payload_json=json_set(payload_json,'$.status','failed') WHERE record_key='last'")
+            .execute(&store.pool).await.unwrap();
+        assert!(
+            store
+                .authorize_lead(input("second", &p, &proof, Some(&ticket)))
+                .await
+                .is_err()
+        );
+        assert!(store.lead_requests("repo").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn chat_ticket_binds_empty_base_and_request() {
         let (store, _, _) = fixture().await;
         let p = draft("chat", 2);
@@ -596,13 +678,13 @@ mod tests {
         snapshot["baseline"]["head"] = Value::Null;
         let p = snapshot.to_string();
         record(&store, "agent_proposal", "chat", &p).await;
-        let proof = FIRST.replace('{', r#"{"chat":"request","emptyBase":"abc1234","#);
+        let proof = FIRST.replace('{', r#"{"chat":"turn","emptyBase":"abc1234","#);
         let ticket = store
             .authorize_lead(input("chat", &p, &proof, None))
             .await
             .unwrap();
         for changed in [
-            proof.replace("request", "other"),
+            proof.replace("turn", "other"),
             proof.replace("abc1234", "def5678"),
         ] {
             assert!(

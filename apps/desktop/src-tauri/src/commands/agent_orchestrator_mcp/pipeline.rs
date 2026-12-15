@@ -1197,6 +1197,24 @@ async fn run_baseline(
     )
 }
 
+fn worker_criteria(
+    plan: &OrchestratorPlan,
+    step: &super::OrchestratorPlanStep,
+    strict: bool,
+    criteria: &[String],
+) -> Vec<String> {
+    // Strict reviewers already have the numbered criteria in their goal.
+    if strict
+        && step.mode == StepExecutionMode::ReadOnly
+        && !criteria.is_empty()
+        && criteria == plan.acceptance_criteria
+    {
+        Vec::new()
+    } else {
+        plan.acceptance_criteria.clone()
+    }
+}
+
 fn worker_goal(
     plan: &OrchestratorPlan,
     step: &super::OrchestratorPlanStep,
@@ -1392,16 +1410,7 @@ async fn run_step(
             plan_id: Some(plan.id.clone()),
             step_id: Some(step.id.clone()),
             plan_version: Some(plan.version),
-            // Strict reviewers already have the numbered criteria in their goal.
-            acceptance_criteria: if strict
-                && step.mode == StepExecutionMode::ReadOnly
-                && !config.criteria.is_empty()
-                && config.criteria == plan.acceptance_criteria
-            {
-                Vec::new()
-            } else {
-                plan.acceptance_criteria.clone()
-            },
+            acceptance_criteria: worker_criteria(&plan, step, strict, &config.criteria),
             constraints: plan.constraints.clone(),
             focus_paths: ctx.config.context_files.clone(),
             compare_engine: ctx.lead_tool,

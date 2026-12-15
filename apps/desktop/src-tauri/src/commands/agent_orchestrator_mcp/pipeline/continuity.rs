@@ -573,12 +573,7 @@ pub(super) async fn attach_prior_execution(
                 continue;
             }
         }
-        let source = || {
-            json!({
-                "stepId":run.step_id, "engine":run.engine, "planVersion":run.plan_version,
-                "attempt":run.attempt, "runId":run.id,
-            })
-        };
+        let source = || run_source(run);
         if member.provider_session_id.is_none() {
             member.provider_session_id =
                 resume_session(run, &result, current, submission, &member.id);
@@ -613,15 +608,11 @@ pub(super) async fn attach_prior_execution(
         } else {
             prior_detail(store, run, current, &result, correcting).await?
         };
-        if paired_plan.is_some() && !current.writes {
-            if run.writes && run.engine != super::LOCAL_TEST_ENGINE {
-                if let Some(files) = file_receipt(&result) {
-                    receipts.push(json!({"implementationAttempt":run.attempt,"newFiles":files,
-                        "firstAttemptFiles":first_write_receipt(&runs, run, &result)}));
-                }
-            } else if let Some(check) = local_test_receipt(run, &result) {
-                receipts.push(json!({"projectTests":check}));
-            }
+        if paired_plan.is_some()
+            && !current.writes
+            && let Some(receipt) = review_receipt(&runs, run, &result)
+        {
+            receipts.push(receipt);
         }
         sources.push(reference);
         evidence.push(execution_evidence(run, &result, detail.as_deref()));
@@ -629,6 +620,23 @@ pub(super) async fn attach_prior_execution(
     append_receipts(goal, receipts);
     append_evidence(goal, &evidence)?;
     Ok(json!({"resumed": resumed, "sources":sources}))
+}
+
+fn run_source(run: &PipelineRun) -> Value {
+    json!({
+        "stepId":run.step_id, "engine":run.engine, "planVersion":run.plan_version,
+        "attempt":run.attempt, "runId":run.id,
+    })
+}
+
+fn review_receipt(runs: &[PipelineRun], run: &PipelineRun, result: &Value) -> Option<Value> {
+    if run.writes && run.engine != super::LOCAL_TEST_ENGINE {
+        let files = file_receipt(result)?;
+        Some(json!({"implementationAttempt":run.attempt,"newFiles":files,
+            "firstAttemptFiles":first_write_receipt(runs, run, result)}))
+    } else {
+        local_test_receipt(run, result).map(|check| json!({"projectTests":check}))
+    }
 }
 
 fn append_evidence(goal: &mut String, evidence: &[Value]) -> Result<(), String> {

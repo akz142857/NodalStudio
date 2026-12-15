@@ -2162,7 +2162,7 @@ fn read_source(directory: &Repository, path: &Path) -> (FileVersion, Option<Stri
         )?;
         let name = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
         let (file, meta) = super::files::open_regular_file_nofollow(&parent, name, MAX_FILE_BYTES)?;
-        let mut text = String::with_capacity(meta.len() as usize);
+        let mut text = String::with_capacity(usize::try_from(meta.len()).unwrap_or_default());
         file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
         if text.len() as u64 > MAX_FILE_BYTES {
             return Err(ErrorKind::FileTooLarge.into());

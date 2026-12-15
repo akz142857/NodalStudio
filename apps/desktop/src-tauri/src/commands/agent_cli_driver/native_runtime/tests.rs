@@ -432,3 +432,23 @@ fn bound_claude_keeps_errors_usage_and_non_streamed_replies() {
     assert_eq!(events[0].kind, "turn_failed");
     assert!(state.usage.is_none());
 }
+
+#[test]
+fn claude_requires_unambiguous_success_even_after_streaming_text() {
+    for frame in [
+        json!({"type":"result","subtype":"cancelled","is_error":false,"result":"partial"}),
+        json!({"type":"result","subtype":"failed","is_error":false}),
+        json!({"type":"result","subtype":"success","is_error":"true"}),
+        json!({"type":"result","subtype":null,"is_error":false}),
+        json!({"type":"result","result":"incomplete"}),
+    ] {
+        let mut state = CliParseState::default();
+        let events = bound_claude_events("turn", &frame, &mut state, true);
+        assert!(!state.saw_terminal_success);
+        assert_eq!(events[0].kind, "turn_failed");
+        let events = parse_cli_value("turn", AgentNativeToolKind::ClaudeCode, &frame, &mut state);
+        assert!(!state.saw_terminal_success);
+        assert!(events.iter().any(|e| e.kind == "turn_failed"));
+    }
+    assert!(claude_success(&json!({"type":"result","is_error":false})));
+}

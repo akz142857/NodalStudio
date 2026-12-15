@@ -666,6 +666,7 @@ pub(crate) struct AgentCliTurnResult {
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // Independent observations from a streamed turn.
 struct CliParseState {
     discussion_only: bool,
     discussion_reply: Option<String>,
@@ -1479,12 +1480,7 @@ fn parse_claude_json(
                 events.push(event);
             }
         }
-    } else if kind == "result"
-        && (inner["is_error"].as_bool() == Some(true)
-            || inner["subtype"]
-                .as_str()
-                .is_some_and(|value| value.starts_with("error_")))
-    {
+    } else if kind == "result" && !claude_success(inner) {
         let error = inner["errors"]
             .as_array()
             .and_then(|errors| errors.iter().find_map(serde_json::Value::as_str))
@@ -1926,12 +1922,13 @@ fn parse_cli_output_line_with_state(
 #[cfg(any(test, not(feature = "mac-app-store")))]
 fn claude_success(val: &serde_json::Value) -> bool {
     val["type"] == "result"
-        && val["is_error"] != true
-        && (val["subtype"] == "success"
-            || (val["is_error"] == false
-                && !val["subtype"]
-                    .as_str()
-                    .is_some_and(|value| value.starts_with("error_"))))
+        && match val.get("subtype") {
+            Some(status) => {
+                status == "success" && val.get("is_error").is_none_or(|flag| flag == false)
+            }
+            // Older CLIs reported only the boolean flag.
+            None => val["is_error"] == false,
+        }
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -2502,7 +2499,13 @@ pub(crate) async fn execute_cli_turn_internal(
             } else {
                 "connected"
             });
+            #[cfg(unix)]
+            let observed = native_runtime::worker::ObservedTools::default();
             let emit_cli = |event: &AgentCliEventPayload| {
+                #[cfg(unix)]
+                if !eligible {
+                    observed.observe(event);
+                }
                 latency::observe(event);
                 let _ = app.emit(CLI_TURN_EVENT_NAME, event);
             };
@@ -2576,7 +2579,7 @@ pub(crate) async fn execute_cli_turn_internal(
                 #[cfg(unix)]
                 if let Some(launch) = pipeline.as_mut() {
                     connection
-                        .finish_worker(launch, session_writer.as_ref(), &result)
+                        .finish_worker(launch, session_writer.as_ref(), &result, &observed)
                         .await;
                 }
             }
@@ -3144,11 +3147,11 @@ pub(crate) async fn run_agent_cli_turn(
         } else {
             "chat"
         };
-        latency::trace(
+        Box::pin(latency::trace(
             input.tool.id(),
             kind,
             run_admitted_turn(app, orchestrator_state, browser_state, input),
-        )
+        ))
         .await
     }
 }
