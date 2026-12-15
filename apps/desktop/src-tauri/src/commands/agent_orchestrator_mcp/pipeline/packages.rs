@@ -323,6 +323,7 @@ pub(super) async fn restore(
         &plan.worktree_path,
         cmd,
         ProcessLaunch {
+            #[cfg(unix)]
             worker_role: None,
             execution,
             before,

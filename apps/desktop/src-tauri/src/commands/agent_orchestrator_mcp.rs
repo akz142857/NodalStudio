@@ -4418,6 +4418,7 @@ async fn execute_prepared_step(
             &ctx.worktree_path,
             command,
             pipeline::ProcessLaunch {
+                #[cfg(unix)]
                 worker_role: None,
                 execution,
                 before: &before_fp,
@@ -4521,6 +4522,7 @@ async fn execute_prepared_step(
             )),
             None,
             pipeline.map(|execution| pipeline::ProcessLaunch {
+                #[cfg(unix)]
                 worker_role: Some(&member.id),
                 execution,
                 before: &before_fp,

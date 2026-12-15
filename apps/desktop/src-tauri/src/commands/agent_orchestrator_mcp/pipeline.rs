@@ -206,6 +206,7 @@ pub(crate) struct Execution {
 
 pub(crate) struct ProcessLaunch<'a> {
     pub(super) execution: &'a Execution,
+    #[cfg(unix)]
     pub(super) worker_role: Option<&'a str>,
     pub(super) before: &'a WorkspaceFingerprint,
     pub(super) model: Option<&'a str>,
@@ -1159,6 +1160,7 @@ async fn run_baseline(
             &submission.worktree_path,
             command,
             ProcessLaunch {
+                #[cfg(unix)]
                 worker_role: None,
                 execution,
                 before: &before,
