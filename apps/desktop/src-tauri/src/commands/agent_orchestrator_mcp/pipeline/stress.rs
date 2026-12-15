@@ -14,7 +14,10 @@ pub(crate) fn start(app: AppHandle) {
     let Ok(mode) = std::env::var("NODAL_LEAD_STRESS") else {
         return;
     };
-    if !matches!(mode.as_str(), "parallel" | "crash" | "resume") {
+    if !matches!(
+        mode.as_str(),
+        "parallel" | "crash" | "resume" | "resident" | "worker"
+    ) {
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -79,10 +82,15 @@ async fn submit(app: &AppHandle, root: &str, repo: &str, name: &str) -> Check<St
     let store = &app.state::<AppState>().store;
     let path = Path::new(root).with_file_name(name);
     let checkout = path.to_str().ok_or("checkout")?;
-    let goal = format!(
-        "Create only {name}.out containing exactly {name} and one LF. Keep all other files intact. No commits, internet access or subagents."
+    let mut goal = format!(
+        "Create only {name}.out containing exactly {name} and one LF. Keep all other files intact."
     );
-    let instruction = if name == "restart" {
+    if name != "worker" {
+        goal.push_str(" No commits, internet access or subagents.");
+    }
+    let instruction = if name == "worker" {
+        format!("{goal} No commits, internet access or subagents.")
+    } else if name == "restart" {
         format!("{goal} After writing the file run sleep 10 then check its bytes.")
     } else if name == "beta" {
         format!(
@@ -124,10 +132,20 @@ async fn submit(app: &AppHandle, root: &str, repo: &str, name: &str) -> Check<St
     let unavailable = "nodal-qa-unavailable-model";
     let writer = (name == "alpha").then_some(unavailable);
     let reader = (name == "beta").then_some(unavailable);
+    let engine = if name == "worker" {
+        match std::env::var("NODAL_BENCH_ENGINE").as_deref() {
+            Ok("antigravity") => "antigravity",
+            Ok("claude_code") => "claude_code",
+            Ok("codex") | Err(_) => "codex",
+            _ => return Err("unsupported benchmark engine".into()),
+        }
+    } else {
+        "codex"
+    };
     let config: OrchestratorTurnConfig = serde_json::from_value(json!({
         "repoKey":repo,"backgroundProjectPath":root,"backgroundTaskRevision":1,"backgroundPolicyRevision":policy.revision,
         "taskId":task_id,"leadRunId":row.run,"leadSessionId":proposal,"leadRoleId":"lead","leadLabel":"Lead","autonomyLevel":"L4",
-        "roster":[{"id":"dev","label":"Dev","nativeTool":"codex","model":writer,"presetKey":"developer","toolInstalled":true,"canEditWorkspace":true,"cliSandbox":"workspace_write"},
+        "roster":[{"id":"dev","label":"Dev","nativeTool":engine,"model":writer,"presetKey":"developer","toolInstalled":true,"canEditWorkspace":true,"cliSandbox":"workspace_write"},
             {"id":"reviewer","label":"Review","nativeTool":"codex","model":reader,"presetKey":"reviewer","toolInstalled":true,"defaultReadOnly":true,"cliSandbox":"plan_readonly"}]
     }))?;
     let baseline = compute_workspace_fingerprint(checkout).await;
@@ -137,11 +155,20 @@ async fn submit(app: &AppHandle, root: &str, repo: &str, name: &str) -> Check<St
         "approvedVersion":1,"approved":true,"title":name,"userRequest":goal,"acceptanceCriteria":[task["acceptanceCriteria"]],
         "headCommitAtApproval":baseline.head_commit,"diffFingerprintAtApproval":baseline.fingerprint,
         "createdAt":now,"updatedAt":now,"status":"in_progress","autonomyLevel":"L4",
-        "steps":[{"id":"build","title":"Build","assigneeRoleId":"dev","assigneeLabel":"Dev","assigneeTool":"codex","assigneeModel":writer,
+        "steps":[{"id":"build","title":"Build","assigneeRoleId":"dev","assigneeLabel":"Dev","assigneeTool":engine,"assigneeModel":writer,
              "mode":"write","state":"pending","goal":instruction},
             {"id":"review","title":"Review","assigneeRoleId":"reviewer","assigneeLabel":"Review","assigneeTool":"codex","assigneeModel":reader,
              "mode":"read_only","state":"pending","dependsOn":["build"],"goal":"Independently check AC-01 and report evidence."}]
     }))?;
+    if name == "worker" {
+        let mut follow = plan.steps[0].clone();
+        follow.id = "follow".into();
+        follow.title = "Confirm".into();
+        follow.goal = "Inspect your implementation against the original goal. Only correct it if needed, otherwise keep all bytes unchanged. No network, commits or subagents.".into();
+        follow.depends_on = vec!["build".into()];
+        plan.steps[1].depends_on = vec!["follow".into()];
+        plan.steps.insert(1, follow);
+    }
     let command = store.pipeline_test_command(repo).await?;
     prepare_delivery_steps(command.as_ref(), &mut plan.steps, None)?;
     plan.approved_snapshot = Some(build_plan_snapshot(
@@ -173,6 +200,9 @@ async fn submit(app: &AppHandle, root: &str, repo: &str, name: &str) -> Check<St
 
 async fn run(app: &AppHandle, mode: &str) -> Check<()> {
     let store = &app.state::<AppState>().store;
+    if mode == "resident" {
+        return crate::commands::agent_cli_driver::resident_bench::run(app).await;
+    }
     if mode == "resume" {
         return resume(app).await;
     }
@@ -217,6 +247,22 @@ async fn run(app: &AppHandle, mode: &str) -> Check<()> {
             }),
         )
         .await?;
+    if mode == "worker" {
+        let task = submit(app, root, repo, mode).await?;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(480),
+            check_worker(app, root, repo, &task, &parent),
+        )
+        .await;
+        if !matches!(outcome, Ok(Ok(()))) {
+            for run in store.list_pipeline_runs(repo).await? {
+                store
+                    .cancel_pipeline_task(repo, &run.plan_id, run.plan_version)
+                    .await?;
+            }
+        }
+        return outcome?;
+    }
     if mode == "crash" {
         let task = submit(app, root, repo, "restart").await?;
         record(
@@ -379,6 +425,77 @@ async fn run(app: &AppHandle, mode: &str) -> Check<()> {
         return Err("isolation or overlap".into());
     }
     Ok(())
+}
+
+async fn check_worker(
+    app: &AppHandle,
+    root: &str,
+    repo: &str,
+    task: &str,
+    parent: &Path,
+) -> Check<()> {
+    let store = &app.state::<AppState>().store;
+    loop {
+        let runs = store.list_pipeline_runs(repo).await?;
+        if runs.iter().any(|r| {
+            matches!(
+                r.state,
+                PipelineRunState::Blocked
+                    | PipelineRunState::Failed
+                    | PipelineRunState::Interrupted
+                    | PipelineRunState::Cancelled
+            )
+        }) {
+            return Err("worker acceptance interrupted".into());
+        }
+        if runs
+            .iter()
+            .any(|r| r.step_id == "review" && r.state == PipelineRunState::Completed)
+        {
+            let proof = json!(
+                delivery::get_agent_pipeline_handoff(
+                    app.clone(),
+                    app.state(),
+                    root.into(),
+                    repo.into(),
+                    task.into()
+                )
+                .await?
+            );
+            let result = |step: &str| -> Check<Value> {
+                let run = runs
+                    .iter()
+                    .find(|r| {
+                        r.step_id == step
+                            && r.attempt == 1
+                            && r.state == PipelineRunState::Completed
+                    })
+                    .ok_or("missing step")?;
+                Ok(serde_json::from_str(
+                    run.result_json.as_deref().ok_or("missing result")?,
+                )?)
+            };
+            let writer = result("build")?;
+            let follow = result("follow")?;
+            let review = result("review")?;
+            if !writer["providerSessionId"].is_string()
+                || writer["providerSessionId"] != follow["providerSessionId"]
+                || follow["context"]["resumed"]["stepId"] != "build"
+                || review["providerSessionId"] == writer["providerSessionId"]
+                || !review["context"]["resumed"].is_null()
+                || review["specialistVerdict"] != "APPROVE"
+                || proof["phase"] != "verified"
+                || proof["goalVerified"] != true
+                || proof["projectStatus"] != "passed"
+                || fs::read(parent.join("worker/worker.out"))? != b"worker\n"
+            {
+                return Err("missing worker or independent review evidence".into());
+            }
+            eprintln!("WORKER continuation=true independent=true verified=true");
+            return Ok(());
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn resume(app: &AppHandle) -> Check<()> {

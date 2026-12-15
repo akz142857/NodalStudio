@@ -1,4 +1,4 @@
-//! Codex App Server transport for the indexed desktop conversation pilot.
+//! Codex App Server transport for interactive approvals, foreground chat and ephemeral Lead turns.
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -25,7 +25,7 @@ const MAX_MESSAGES: usize = 32;
 const MAX_APPROVALS: usize = 20;
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(6);
-const TRANSPORT_CLOSED: &str = "stream_failed::The Codex App Server connection closed.";
+const TRANSPORT_CLOSED: &str = "stream_failed::The native agent connection closed.";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,14 +103,13 @@ impl ApprovalInbox {
 pub(super) struct Launch<'a> {
     pub emit: &'a (dyn Fn(Emission<'_>) + Sync),
     pub active: &'a Mutex<HashMap<String, ActiveCliEntry>>,
-    pub child: Child,
     pub request_id: &'a str,
     pub run_id: &'a str,
     pub cwd: &'a str,
     pub prompt: &'a str,
     pub thread_id: Option<String>,
     pub profile: &'a str,
-    pub session_writer: Option<SessionWriter>,
+    pub session_writer: &'a mut Option<SessionWriter>,
     pub read_only: bool,
     pub cancel: oneshot::Receiver<()>,
     pub approvals: mpsc::UnboundedReceiver<(String, bool)>,
@@ -122,15 +121,37 @@ impl Launch<'_> {
     }
 }
 
-struct Wire {
+pub(super) struct Wire {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     frame: Vec<u8>,
     next_id: u64,
+    pub(super) usage: Option<super::NativeTurnUsage>,
+    pub(super) provider_failure: Option<super::ProviderFailure>,
 }
 
 impl Wire {
-    async fn write(&mut self, message: &Value) -> Result<(), String> {
+    pub(super) fn attach(child: &mut Child) -> Result<Self, String> {
+        let _diagnostics = super::spawn_stderr_collector(child.stderr.take());
+        Ok(Self {
+            input: child.stdin.take().ok_or(TRANSPORT_CLOSED)?,
+            output: BufReader::new(child.stdout.take().ok_or(TRANSPORT_CLOSED)?),
+            frame: Vec::new(),
+            next_id: 0,
+            usage: None,
+            provider_failure: None,
+        })
+    }
+
+    pub(super) async fn initialize(&mut self) -> Result<(), String> {
+        self.request("initialize", json!({
+            "clientInfo":{"name":"nodal_studio","title":"Nodal Studio","version":env!("CARGO_PKG_VERSION")},
+            "capabilities":{"experimentalApi":true}
+        })).await?;
+        self.write(&json!({"method":"initialized"})).await
+    }
+
+    pub(super) async fn write(&mut self, message: &Value) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(message).map_err(|_| TRANSPORT_CLOSED)?;
         bytes.push(b'\n');
         tokio::time::timeout(RPC_TIMEOUT, self.input.write_all(&bytes))
@@ -139,7 +160,7 @@ impl Wire {
             .map_err(|_| TRANSPORT_CLOSED.into())
     }
 
-    async fn next(&mut self) -> Result<Value, String> {
+    pub(super) async fn next(&mut self) -> Result<Value, String> {
         let remaining = (MAX_FRAME + 1).saturating_sub(self.frame.len());
         let n = (&mut self.output)
             .take(remaining as u64)
@@ -150,19 +171,19 @@ impl Wire {
             return Err(TRANSPORT_CLOSED.into());
         }
         let message = serde_json::from_slice(&self.frame)
-            .map_err(|_| "stream_failed::Invalid Codex App Server message.".to_owned());
+            .map_err(|_| "stream_failed::Invalid native agent message.".to_owned());
         self.frame.clear();
         message
     }
 
-    async fn send(&mut self, method: &str, params: Value) -> Result<u64, String> {
+    pub(super) async fn send(&mut self, method: &str, params: Value) -> Result<u64, String> {
         self.next_id += 1;
         self.write(&json!({"id":self.next_id,"method":method,"params":params}))
             .await?;
         Ok(self.next_id)
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.send(method, params).await?;
         tokio::time::timeout(RPC_TIMEOUT, async {
             loop {
@@ -536,30 +557,52 @@ fn remember(launch: &Launch<'_>, id: &str, pending: bool) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Interactive,
+    Worker,
+    Chat,
+    Discussion,
+}
+
 #[allow(clippy::too_many_lines)]
-pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, String> {
-    let mut wire = Wire {
-        input: launch.child.stdin.take().ok_or(TRANSPORT_CLOSED)?,
-        output: BufReader::new(launch.child.stdout.take().ok_or(TRANSPORT_CLOSED)?),
-        frame: Vec::new(),
-        next_id: 0,
-    };
-    let _diagnostics = super::spawn_stderr_collector(launch.child.stderr.take());
-    let policy = if launch.read_only {
+pub(super) async fn run(
+    mut launch: Launch<'_>,
+    wire: &mut Wire,
+    mode: Mode,
+    warm: bool,
+) -> Result<AgentCliTurnResult, String> {
+    wire.usage = None;
+    wire.provider_failure = None;
+    let interactive = mode == Mode::Interactive;
+    let ephemeral = mode == Mode::Discussion;
+    let policy = if launch.read_only || !interactive {
         "never"
     } else {
         "on-request"
     };
     let open_thread = async {
-        wire.request("initialize", json!({
-            "clientInfo":{"name":"nodal_studio","title":"Nodal Studio","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":true}
-        })).await?;
-        wire.write(&json!({"method":"initialized"})).await?;
+        if wire.next_id == 0 {
+            wire.initialize().await?;
+        }
+        // A leased connection is bound to this one thread by the writer lock.
+        if warm && !ephemeral {
+            return wire
+                .request(
+                    "thread/read",
+                    json!({"threadId":launch.thread_id,"includeTurns":false}),
+                )
+                .await;
+        }
         let mut params =
             json!({"cwd":launch.cwd,"approvalPolicy":policy,"approvalsReviewer":"user"});
         if launch.read_only {
             params["sandbox"] = json!("read-only");
+        }
+        if ephemeral {
+            params["ephemeral"] = json!(true);
+        } else if !launch.read_only && !interactive {
+            params["sandbox"] = json!("workspace-write");
         }
         if let Some(thread) = &launch.thread_id {
             params["threadId"] = json!(thread);
@@ -591,14 +634,21 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
     {
         return Err("session_mismatch::Codex opened a different working directory.".into());
     }
-    if launch.session_writer.is_none() {
-        launch.session_writer = Some(SessionWriter::acquire_for_profile(
+    if ephemeral && opened["thread"]["ephemeral"] != true {
+        return Err("session_mismatch::Codex did not confirm a temporary thread.".into());
+    }
+    if !ephemeral && launch.session_writer.is_none() {
+        *launch.session_writer = Some(SessionWriter::acquire_for_profile(
             AgentNativeToolKind::Codex,
             launch.profile,
             thread_id,
         )?);
     }
-    (launch.emit)(Emission::Cli(&session_event(launch.request_id, thread_id)));
+    if !ephemeral {
+        (launch.emit)(Emission::Cli(&session_event(launch.request_id, thread_id)));
+    }
+    let mut final_message = None;
+    let mut streamed = HashSet::new();
     let mut params = json!({
         "threadId":thread_id, "cwd":launch.cwd, "input":[{"type":"text","text":launch.prompt}],
         "clientUserMessageId":launch.run_id, "approvalPolicy":policy, "approvalsReviewer":"user"
@@ -608,6 +658,7 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
     }
     // Process notifications in order even if they arrive before the turn/start response.
     let start_id = wire.send("turn/start", params).await?;
+    super::latency::mark("sent");
     let start_deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
     let mut turn_id: Option<String> = None;
     let mut cancel_deadline = None;
@@ -683,7 +734,8 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
                 method,
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
             ) {
-                let pending = if own_turn
+                let pending = if interactive
+                    && own_turn
                     && !launch.read_only
                     && cancel_deadline.is_none()
                     && receipts.len() < MAX_APPROVALS
@@ -729,6 +781,13 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
                 if let (Some(id), Some(delta)) =
                     (params["itemId"].as_str(), params["delta"].as_str())
                 {
+                    if !interactive {
+                        streamed.insert(id.to_owned());
+                        (launch.emit)(Emission::Cli(&super::delta_event(
+                            launch.request_id,
+                            delta.into(),
+                        )));
+                    }
                     let item =
                         items.message(id, Some(delta), message_phase(&params["phase"]), true);
                     launch.publish(TurnEvent::Message { item });
@@ -752,6 +811,21 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
             "item/started" | "item/completed" => {
                 let item = &params["item"];
                 let completed = method == "item/completed";
+                if completed && !interactive {
+                    // Lead actions may only originate from a completed, non-commentary message.
+                    final_message = (item["type"] == "agentMessage"
+                        && item["phase"] != "commentary")
+                        .then(|| item["text"].as_str().map(str::to_owned))
+                        .flatten();
+                    if let Some(text) = &final_message
+                        && !item["id"].as_str().is_some_and(|id| streamed.remove(id))
+                    {
+                        (launch.emit)(Emission::Cli(&super::delta_event(
+                            launch.request_id,
+                            text.clone(),
+                        )));
+                    }
+                }
                 if item["type"] == "agentMessage" {
                     if let Some(id) = item["id"].as_str() {
                         let item = items.message(
@@ -788,7 +862,16 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
                     }));
                 }
             }
-            "turn/completed" => break params["turn"].clone(),
+            "thread/tokenUsage/updated" if mode == Mode::Worker => {
+                // Report only this turn's increment, never the thread's cumulative spend.
+                if let Some(total_tokens) = params["tokenUsage"]["last"]["totalTokens"].as_u64() {
+                    wire.usage = Some(super::NativeTurnUsage { total_tokens });
+                }
+            }
+            "turn/completed" => {
+                super::latency::mark("terminal");
+                break params["turn"].clone();
+            }
             _ => {}
         }
     };
@@ -815,7 +898,20 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
             ));
         }
     }
-    let content = items.answer_text();
+    if cancel_deadline.is_some() {
+        return Err("cancelled::Request cancelled by user.".into());
+    }
+    let content = if interactive {
+        items.answer_text()
+    } else if ephemeral || mode == Mode::Worker {
+        final_message.unwrap_or_default()
+    } else {
+        final_message.unwrap_or_else(|| items.answer_text())
+    };
+    if ephemeral {
+        wire.send("thread/unsubscribe", json!({"threadId":thread_id}))
+            .await?;
+    }
     let tools_used = items
         .activities
         .iter()
@@ -823,7 +919,7 @@ pub(super) async fn run(mut launch: Launch<'_>) -> Result<AgentCliTurnResult, St
         .collect();
     Ok(AgentCliTurnResult {
         request_id: launch.request_id.into(),
-        provider_session_id: Some(thread_id.into()),
+        provider_session_id: (!ephemeral).then(|| thread_id.into()),
         content,
         thinking_text: None,
         tools_used,
@@ -1130,23 +1226,29 @@ mod tests {
                 Emission::Native(_) => {}
             }
         };
+        let mut child = spawn_test_server(root);
+        let mut wire = Wire::attach(&mut child).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(90),
-            run(Launch {
-                emit: &observe,
-                active: &active,
-                child: spawn_test_server(root),
-                request_id: &request,
-                run_id: &request,
-                prompt,
-                cwd: root.to_str().unwrap(),
-                thread_id,
-                profile: &profile,
-                session_writer: writer,
-                read_only,
-                cancel,
-                approvals,
-            }),
+            run(
+                Launch {
+                    emit: &observe,
+                    active: &active,
+                    request_id: &request,
+                    run_id: &request,
+                    prompt,
+                    cwd: root.to_str().unwrap(),
+                    thread_id,
+                    profile: &profile,
+                    session_writer: &mut { writer },
+                    read_only,
+                    cancel,
+                    approvals,
+                },
+                &mut wire,
+                Mode::Interactive,
+                false,
+            ),
         )
         .await
         .expect("Codex probe timed out");
@@ -1281,6 +1383,8 @@ mod tests {
             output: BufReader::new(child.stdout.take().unwrap()),
             frame: Vec::new(),
             next_id: 0,
+            usage: None,
+            provider_failure: None,
         };
         wire.request("initialize", json!({"clientInfo":{"name":"nodal_test","version":"1"},"capabilities":{"experimentalApi":true}})).await.unwrap();
         wire.write(&json!({"method":"initialized"})).await.unwrap();

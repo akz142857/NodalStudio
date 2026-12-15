@@ -125,20 +125,54 @@ export function composerMentionText(text: string, mentions: readonly ComposerMen
   return result + text.slice(start);
 }
 
+// Bound temporary ranking storage to four buckets. Within a tier keep the
+// original order, including when more than the requested limit match.
+function ranked<T>(limit: number, visit: (collect: (item: T, rank: number) => void) => void) {
+  const buckets: T[][] = [[], [], [], []];
+  visit((item, rank) => {
+    if (rank && buckets[4 - rank].length < limit) buckets[4 - rank].push(item);
+  });
+  return buckets.flatMap((items, i) => items.map(item => ({ item, rank: 4 - i }))).slice(0, limit);
+}
+
 export function rankComposerMatches<T>(items: readonly T[], query: string, limit: number,
   names: (item: T) => readonly [name: string, ...aliases: string[]]) {
   if (!query) return items.slice(0, limit).map(item => ({ item, rank: 0 }));
-  const matches: { item: T; rank: number }[] = [];
-  for (const item of items) {
-    const [name, ...aliases] = names(item).map(value => value.toLowerCase());
-    let rank = 0;
-    if (name === query || aliases.includes(query)) rank = 4;
-    else if (name.startsWith(query) || aliases.some(alias => alias.startsWith(query))) rank = 3;
-    else if (name.includes(query)) rank = 2;
-    else if (aliases.some(alias => alias.includes(query))) rank = 1;
-    if (rank) matches.push({ item, rank });
-  }
-  return matches.sort((a, b) => b.rank - a.rank).slice(0, limit);
+  return ranked<T>(limit, collect => {
+    for (const item of items) {
+      const [name, ...aliases] = names(item).map(value => value.toLowerCase());
+      if (name === query || aliases.includes(query)) collect(item, 4);
+      else if (name.startsWith(query) || aliases.some(alias => alias.startsWith(query))) collect(item, 3);
+      else if (name.includes(query)) collect(item, 2);
+      else if (aliases.some(alias => alias.includes(query))) collect(item, 1);
+    }
+  });
+}
+
+// Immutable query snapshots come from the watched project index. A longer
+// substring can only match paths that matched its prefix. Keep ALL such rows
+// (including those outside the visible window) and recompute their ranks.
+export function indexReferencePaths(paths: readonly string[]) {
+  const all = paths.map(path => ({ path, file: path.slice(path.lastIndexOf("/") + 1).toLowerCase(), key: path.toLowerCase() }));
+  let prefix = "";
+  let previous = all;
+  return (query: string, limit: number) => {
+    if (!query) return paths.slice(0, limit).map(item => ({ item, rank: 0 }));
+    const source = query.startsWith(prefix) ? previous : all;
+    const matches: typeof all = [];
+    const result = ranked<string>(limit, collect => {
+      for (const row of source) {
+        const { path, file, key } = row;
+        if (!key.includes(query) && !file.includes(query)) continue;
+        matches.push(row);
+        collect(path, file === query || key === query ? 4
+          : file.startsWith(query) || key.startsWith(query) ? 3 : file.includes(query) ? 2 : 1);
+      }
+    });
+    prefix = query;
+    previous = matches;
+    return result;
+  };
 }
 
 export function isDatabaseReference(reference: ComposerReference): reference is DatabaseReference {

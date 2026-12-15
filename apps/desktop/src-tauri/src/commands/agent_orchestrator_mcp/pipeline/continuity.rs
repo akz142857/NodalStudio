@@ -468,7 +468,16 @@ fn review_history(runs: &[PipelineRun], current: &PipelineRun, goal: &mut String
     }
     if !history.is_empty() {
         history.reverse();
-        goal.push_str("\nHost history for this approved revision, oldest first. Match tests to implementation by fingerprint. A dependency attempt records a checkout-preserving run, not its exact commands. Verify installed contents against the local lockfile and cache. Files map SHA-256 of repository-relative UTF-8 paths to SHA-256 of observed regular file bytes, bounded to 16 per attempt. Reconstruct any historical candidate in memory to compare digests. Missing entries prove nothing. Never search external logs or sessions.\n");
+        goal.push_str("\nHost records for this revision, oldest first. Match test and implementation fingerprints. Verify criteria independently on the current checkout. Never search external logs or sessions. Missing entries prove nothing.\n");
+        if history
+            .iter()
+            .any(|v| v["record"]["dependencyAttempt"] == true)
+        {
+            goal.push_str("Dependency attempts preserve the checkout but do not record exact commands. Verify installed contents against the local lockfile and cache.\n");
+        }
+        if history.iter().any(|v| v["record"]["files"].is_object()) {
+            goal.push_str("Files map SHA-256 of relative UTF-8 paths to SHA-256 of observed regular file bytes (up to 16 per attempt). For historical comparisons reconstruct candidates in memory.\n");
+        }
         goal.push_str(
             &Value::Array(history)
                 .to_string()

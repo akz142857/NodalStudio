@@ -60,6 +60,73 @@ fn parse(text: &str, code: Option<i32>, root: &str) -> Option<Report> {
     Some(report)
 }
 
+// Strict subset of Node's flat TAP reporter. A partial stream, skipped case,
+// suite, diagnostic or ambiguous failure isn't evidence of a clean baseline.
+fn parse_node_tap(text: &str, code: Option<i32>) -> Option<Report> {
+    if code != Some(0) || text.len() > 50_000 || text.contains("[Earlier output truncated]") {
+        return None;
+    }
+    let mut lines = text.trim().lines().peekable();
+    if lines.next()? != "TAP version 13" {
+        return None;
+    }
+    let mut report = Report::default();
+    let duration = |line: &str, prefix: &str| {
+        line.strip_prefix(prefix)
+            .and_then(|s| s.parse::<f64>().ok())
+            .is_some_and(|s| s.is_finite() && s >= 0.0)
+    };
+    while let Some(name) = lines.peek()?.strip_prefix("# Subtest: ") {
+        let n = report.cases.len() + 1;
+        lines.next();
+        if name.trim().is_empty()
+            || name.contains('#')
+            || !report.cases.insert(digest(name))
+            || lines.next()? != format!("ok {n} - {name}")
+            || lines.next()? != "  ---"
+            || !duration(lines.next()?, "  duration_ms: ")
+            || lines.next()? != "  type: 'test'"
+            || lines.next()? != "  ..."
+        {
+            return None;
+        }
+    }
+    let count = report.cases.len();
+    if count == 0
+        || lines.next()? != format!("1..{count}")
+        || lines.next()? != format!("# tests {count}")
+        || lines.next()? != "# suites 0"
+        || lines.next()? != format!("# pass {count}")
+    {
+        return None;
+    }
+    for summary in ["# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"] {
+        if lines.next()? != summary {
+            return None;
+        }
+    }
+    (duration(lines.next()?, "# duration_ms ") && lines.next().is_none()).then_some(report)
+}
+
+#[test]
+fn node_tap_requires_exact_complete_success() {
+    let text = "TAP version 13\n# Subtest: reset\nok 1 - reset\n  ---\n  duration_ms: 2.467\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 5";
+    assert_eq!(parse_node_tap(text, Some(0)).unwrap().cases.len(), 1);
+    assert!(parse_node_tap(text, Some(1)).is_none());
+    for (from, to) in [
+        ("ok 1", "not ok 1"),
+        ("# pass 1", "# pass 0"),
+        ("ok 1", "ok 2"),
+        ("1..1", "1..2"),
+        ("skipped 0", "skipped 1"),
+        ("# todo 0", ""),
+        ("2.467", "NaN"),
+        ("# duration_ms 5", ""),
+    ] {
+        assert!(parse_node_tap(&text.replace(from, to), Some(0)).is_none());
+    }
+}
+
 fn parse_unittest(body: &str, root: &str) -> Option<Report> {
     let mut report = Report::default();
     let mut expected = BTreeMap::new();
@@ -285,7 +352,17 @@ impl Execution {
         let mut evidence = json!({"classification":"incomplete","command":digest(json!(command).to_string()),
             "identity":digest(&self.submission.worktree_identity),"head":fp.head_commit,"runId":self.run_id,
             "phase":if baseline {"baseline"}else{"project"},"fingerprint":fp.fingerprint,"exitCode":code});
-        let Some(report) = parse(text, code, &root) else {
+        let node = Path::new(&command.program)
+            .file_stem()
+            .is_some_and(|s| s == "node")
+            && command.args.iter().any(|s| s == "--test")
+            && command.args.iter().any(|s| s == "--test-reporter=tap");
+        let report = if node {
+            parse_node_tap(text, code)
+        } else {
+            parse(text, code, &root)
+        };
+        let Some(report) = report else {
             if environment_error(text) {
                 evidence["classification"] = json!("environment");
                 if code.is_some_and(|code| code != 0)

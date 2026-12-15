@@ -9,7 +9,7 @@ import { LeadExecution, type Project } from "./lead-execution-context";
 import type { Discussion, DiscussionTurn } from "./lead-discussion";
 import { busyProposal, currentProposal, latestProposal, queuedProposal, reviewerFor, verifiedProposal, type Proposal, type ProposalAgent } from "./lead-proposal";
 import { checkProposalDocument } from "./proposal-document";
-import { currentPipelineRuns } from "./pipeline-progress";
+import { currentPipelineRuns, reviewChangesRequested } from "./pipeline-progress";
 
 type Intent = {
   id: string; topic: string; plan: string; project: Project; author: ProposalAgent;
@@ -82,7 +82,7 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
     )) : [];
     const call = await store.run(id, {
       reviewedRevision, level: project?.level, canExecute: !!project && policy !== undefined && !prior,
-      steps: steps.map(({ stepId, state, writes }) => ({ stepId, state, writes })),
+      steps: steps.filter(step => step.engine !== "local_test").map(step => ({ stepId: step.stepId, state: step.state, writes: step.writes, changesRequested: reviewChangesRequested(step) })),
       task: prior && { state: prior.state, revision: prior.revision, taskRevision: prior.taskRevision,
         title: task?.title, stage: task?.stage, waitingApproval: !!project?.approvals.has(prior.taskId) },
     });
@@ -110,26 +110,30 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
       || target.root !== project.root) return answer(t("lead.needProject"));
     if (target.level !== project.level || target.pipeline.policy?.revision !== policy) return answer(t("lead.policyChanged"));
     const row = target.pipeline.leadRequests?.find(item => item.topic === topic);
-    if (call.tool === "freeze_task" || call.tool === "retry_task" || call.tool === "retry_review") {
+    if (call.tool === "freeze_task" || call.tool === "retry_task" || call.tool === "retry_review" || call.tool === "repair_review") {
       if (!row || !prior || row.proposal !== prior.proposal || row.taskRevision !== prior.taskRevision
         || target.tasks.get(row.taskId)?.revision !== row.taskRevision || target.tasks.get(row.taskId)?.stage === "done"
         || row.state === "frozen") return answer(t("lead.taskChanged"));
-      if (call.tool === "retry_review") {
+      if (call.tool === "retry_review" || call.tool === "repair_review") {
+        const repair = call.tool === "repair_review";
         const failed = steps.filter(step => !step.writes && step.state === "failed" && step.engine !== "local_test");
         if (failed.length !== 1 || row.state !== "queued" || row.plan !== prior.plan || row.version !== prior.version
           || target.approvals.has(row.taskId)) return answer(t("lead.taskChanged"));
+        if (repair && !reviewChangesRequested(failed[0])) return answer(t("lead.taskChanged"));
         const runId = failed[0].id;
         try {
           const preview = await inspectAgentPipelineRecovery(target.root, target.repo, runId);
           const fresh = live.current;
           if (preview.requiresReapproval || !fresh.enabled || !target.current() || fresh.project?.repo !== target.repo
             || fresh.project.root !== target.root || fresh.project.pipeline.policy?.revision !== policy
-            || fresh.project.level !== target.level || store.snapshot().turns.filter(item => item.topic === topic).at(-1)?.id !== id
-            || !await updateAgentPipeline(target.root, target.repo, {
-              kind: "recover", runId, fingerprint: preview.workspace.fingerprint, retry: true,
-            })) return answer(t("lead.taskChanged"));
+            || fresh.project.level !== target.level || store.snapshot().turns.filter(item => item.topic === topic).at(-1)?.id !== id) return answer(t("lead.taskChanged"));
+          const fingerprint = preview.workspace.fingerprint;
+          const queued = await updateAgentPipeline(target.root, target.repo, repair
+            ? { kind: "repair_review", runId, fingerprint }
+            : { kind: "recover", runId, fingerprint, retry: true });
+          if (!queued) return answer(t(repair ? "lead.repairUnavailable" : "lead.taskChanged"));
           target.refresh();
-          answer(t("lead.reviewQueued"));
+          answer(t(repair ? "lead.repairQueued" : "lead.reviewQueued"));
         } catch { answer(t("lead.taskChanged")); }
       } else if (call.tool === "retry_task") {
         if (row.state !== "blocked" || prior.state !== "blocked") return answer(t("lead.taskChanged"));

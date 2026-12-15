@@ -353,6 +353,7 @@ pub(crate) async fn factory_reset(
     code_view::review::reset_local_data(&app, &review).await;
     #[cfg(target_os = "macos")]
     code_view::extensions::remove_all_storage(&app).await;
+    super::agent_cli_driver::clear_idle_agents();
     let affected = orchestrator
         .reset_local_data(&state.store)
         .await

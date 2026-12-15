@@ -6,12 +6,81 @@ use super::{
 use chrono::Utc;
 use snapshot_store::pipeline_store::PipelineRework;
 use std::collections::HashSet;
+use tauri::Manager;
+
+pub(super) fn inherits_default(
+    policy: &super::PipelinePolicy,
+    turn: &super::OrchestratorTurnConfig,
+) -> bool {
+    policy.default_lead_rework()
+        && turn.lead_run_id.is_some()
+        && matches!(turn.autonomy_level, AutonomyLevel::L3 | AutonomyLevel::L4)
+}
+
+/// A previously rejected task must never restart just because the app upgraded.
+pub(super) async fn resume(
+    app: &super::AppHandle,
+    project: &str,
+    repo: &str,
+    id: &str,
+    fingerprint: &str,
+) -> Result<bool, String> {
+    let orchestrator = app.state::<super::AgentOrchestratorState>();
+    let lifecycle = orchestrator.inner.lifecycle.read().await;
+    if lifecycle.is_cancelled() {
+        return Ok(false);
+    }
+    let _gate = crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
+        .lock()
+        .await;
+    let (run, preview) = super::verify_recoverable_run(app, project, repo, id).await?;
+    if preview.requires_reapproval
+        || preview.workspace.fingerprint != fingerprint
+        || run.state != super::PipelineRunState::Failed
+        || run.writes
+    {
+        return Ok(false);
+    }
+    let store = &app.state::<super::AppState>().store;
+    let submission = store
+        .get_pipeline_plan(&run.plan_id, run.plan_version)
+        .await
+        .map_err(super::safe_store_error)?
+        .ok_or("Missing submission")?;
+    let result: Value = serde_json::from_str(run.result_json.as_deref().unwrap_or_default())
+        .map_err(|_| "Missing review")?;
+    if result["afterFingerprint"] != fingerprint || result["specialistVerdict"] != "REQUEST_CHANGES"
+    {
+        return Ok(false);
+    }
+    let Some(fix) = prepare_inner(store, &submission, &run, &result, true).await else {
+        return Ok(false);
+    };
+    let changed = store
+        .resume_lead_rework(&submission, &run, &fix)
+        .await
+        .map_err(super::safe_store_error)?;
+    if changed {
+        super::emit_change(app, repo);
+    }
+    Ok(changed)
+}
 
 pub(super) async fn prepare(
     store: &LocalSnapshotStore,
     submission: &PipelinePlan,
     run: &PipelineRun,
     result: &Value,
+) -> Option<PipelineRework> {
+    prepare_inner(store, submission, run, result, false).await
+}
+
+async fn prepare_inner(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    run: &PipelineRun,
+    result: &Value,
+    requested: bool,
 ) -> Option<PipelineRework> {
     // Never treat an engine error, missing verdict or read-only violation as a code defect.
     if result["executionStatus"] != "completed"
@@ -48,26 +117,35 @@ pub(super) async fn prepare(
         return None;
     }
     let config: ExecutionConfig = serde_json::from_str(&submission.execution_json).ok()?;
-    if config.turn.autonomy_level != plan.autonomy_level
-        || (plan.autonomy_level != AutonomyLevel::L4
-            && (!config.approved_plan_rework || config.policy.is_none()))
-    {
+    if config.turn.autonomy_level != plan.autonomy_level || config.options.confirm_each {
         return None;
     }
-    if let Some(policy) = &config.policy
-        && (policy.rollout != "auto"
-            || store
-                .pipeline_policy(&submission.repo_key)
-                .await
-                .ok()?
-                .rollout
-                != "auto"
+    if let Some(policy) = &config.policy {
+        let current = store.pipeline_policy(&submission.repo_key).await.ok()?;
+        let inherited = inherits_default(policy, &config.turn)
+            && current.default_lead_rework()
+            && submission.task_id.starts_with("lead-")
+            && !run.writes
+            && run.engine != super::LOCAL_TEST_ENGINE
+            && result["mode"] == "read_only"
+            && result["beforeFingerprint"] == result["afterFingerprint"];
+        let authorized = if inherited {
+            config.approved_plan_rework || requested
+        } else {
+            policy.rollout == "auto"
+                && current.rollout == "auto"
+                && (config.approved_plan_rework || plan.autonomy_level == AutonomyLevel::L4)
+        };
+        if !authorized
             || (run.step_id == super::TEST_STEP_ID
                 && !matches!(
                     result["verification"]["classification"].as_str(),
                     Some("regression" | "mixed")
-                )))
-    {
+                ))
+        {
+            return None;
+        }
+    } else if plan.autonomy_level != AutonomyLevel::L4 || requested {
         return None;
     }
     let task = task_binding(store, submission, false).await.ok()?;
@@ -341,6 +419,29 @@ mod tests {
                 .iter()
                 .all(|s| s.state == "pending" && s.artifact_id.is_none())
         );
+    }
+
+    #[test]
+    fn only_unconfigured_lead_tasks_at_l3_or_l4_inherit_review_corrections() {
+        let mut policy = super::super::PipelinePolicy {
+            revision: 0,
+            autonomy: None,
+            rollout: "observe".into(),
+        };
+        let mut turn:super::super::OrchestratorTurnConfig=serde_json::from_value(json!({
+            "repoKey":"r","leadSessionId":"s","leadRoleId":"lead","leadLabel":"Lead","autonomyLevel":"L3"
+        })).unwrap();
+        assert!(!inherits_default(&policy, &turn));
+        turn.lead_run_id = Some("receipt".into());
+        assert!(inherits_default(&policy, &turn));
+        turn.autonomy_level = AutonomyLevel::L1;
+        assert!(!inherits_default(&policy, &turn));
+        turn.autonomy_level = AutonomyLevel::L2;
+        assert!(!inherits_default(&policy, &turn));
+        turn.autonomy_level = AutonomyLevel::L4;
+        assert!(inherits_default(&policy, &turn));
+        policy.revision = 1;
+        assert!(!inherits_default(&policy, &turn));
     }
 
     #[test]

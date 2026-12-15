@@ -62,6 +62,8 @@ export function ConfirmProposal({ store, plan, plans, disabled }: {
     <small>{t("execution.scope")} · {plan.baseline?.head?.slice(0, 10)}</small>
     <small>{t(`agentPipeline.l4.${policy.rollout}`)} · {project.pipeline.testCommand
       ? [project.pipeline.testCommand.program, ...project.pipeline.testCommand.args].join(" ") : t("execution.noTests")}</small>
+    {policy.revision === 0 && policy.rollout === "observe" && (level === "L3" || level === "L4")
+      && <small>{t("lead.repairDefault")}</small>}
     {level === "L4" && policy.rollout === "auto" && <>
       <label><input type="checkbox" checked={cross} disabled={mutation.isPending} onChange={event => {
         setCross(event.target.checked); mutation.reset();
@@ -101,6 +103,10 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
   const task = project.tasks.get(row.taskId);
   const submission = pipeline.plans.find(p => p.taskId === row.taskId && p.planId === row.plan && p.planVersion === row.version);
   const runs = currentPipelineRuns(pipeline.runs.filter(r => r.planId === row.plan && r.planVersion === row.version));
+  const events = pipeline.events.filter(event => event.planId === row.plan && event.planVersion === row.version);
+  const repairs = events.filter(event => event.kind === "rework").length;
+  const stop = events.find(event => (event.kind === "rework_exhausted" || event.kind === "rework_stalled")
+    && runs.some(run => run.id === event.runId));
   const draining = runs.some(r => r.state === "running");
   const handoff = useQuery({
     queryKey: ["agent-pipeline-handoff", root, repo, row.taskId],
@@ -129,6 +135,8 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
   });
   return <section className="lead-confirm">
     <strong role="status">v{row.revision} · {status}</strong>
+    {row.state === "queued" && stop && <small>{t(stop.kind === "rework_exhausted" ? "lead.repairLimit" : "agentPipeline.l4.stalled")}</small>}
+    {row.state === "queued" && !stop && repairs > 0 && <small>{t("lead.repairCount", { count: repairs })}</small>}
     {row.state === "blocked" && <small>{project.errors[repo + ":" + row.taskId]}</small>}
     {row.state === "frozen" && <small>{t("execution.frozenHelp")}</small>}
     {!!checks.length && <details>

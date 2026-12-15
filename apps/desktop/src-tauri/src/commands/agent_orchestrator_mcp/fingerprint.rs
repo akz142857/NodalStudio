@@ -201,12 +201,70 @@ pub(super) fn compute_workspace_fingerprint_sync(worktree_path: &str) -> Workspa
 }
 
 fn scan(worktree_path: &str, receipts: Option<&mut FileHashes>) -> WorkspaceFingerprint {
-    scan_with_document(worktree_path, receipts, None)
+    scan_with_document(worktree_path, receipts, None, None)
+}
+
+// Navigation only. Reuse bytes already read for the fresh launch fingerprint.
+// Never pass Git paths, function headers or patch contents to a prompt here.
+fn review_index(diff: &[u8]) -> String {
+    let mut ranges = Vec::new();
+    let mut file = 0usize;
+    for line in diff.split(|b| *b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            file += 1;
+        } else if file > 0 && line.starts_with(b"@@ -") {
+            let Some(range) = line
+                .split(|b| *b == b' ')
+                .nth(2)
+                .and_then(|r| r.strip_prefix(b"+"))
+                .filter(|r| r.len() <= 21)
+                .and_then(|r| std::str::from_utf8(r).ok())
+            else {
+                continue;
+            };
+            let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+            if let (Ok(start), Ok(count)) = (start.parse::<u32>(), count.parse::<u32>()) {
+                ranges.push(format!("{file}:+{start},{count}"));
+                if ranges.len() == 16 {
+                    break;
+                }
+            }
+        }
+    }
+    ranges.join(" ")
+}
+
+pub(super) async fn review_snapshot(path: &str) -> (WorkspaceFingerprint, String) {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut index = String::new();
+        let fp = scan_with_document(&path, None, None, Some(&mut index));
+        (fp, index)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            unavailable(None, FingerprintIssue::Unreadable),
+            String::new(),
+        )
+    })
+}
+
+#[test]
+fn review_index_is_bounded_and_ignores_patch_content() {
+    let patch = "diff --git a/private b/private\n@@ -1 +9 @@ secret\n+@@ -1 +22 @@\n@@ -1 +3,0 @@\n@@ -1 +injection @@\n";
+    assert_eq!(review_index(patch.as_bytes()), "1:+9,1 1:+3,0");
+    assert_eq!(
+        review_index(patch.repeat(20).as_bytes())
+            .split_whitespace()
+            .count(),
+        16
+    );
 }
 
 // Only for checking a newly published proposal. Never use for queue or delivery evidence.
 pub(crate) fn proposal_baseline(worktree_path: &str, document: &Path) -> WorkspaceFingerprint {
-    scan_with_document(worktree_path, None, Some(document))
+    scan_with_document(worktree_path, None, Some(document), None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -214,16 +272,34 @@ fn scan_with_document(
     worktree_path: &str,
     mut receipts: Option<&mut FileHashes>,
     omit: Option<&Path>,
+    review: Option<&mut String>,
 ) -> WorkspaceFingerprint {
     let root = Path::new(worktree_path);
-    let is_git_repo = std::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
+    // In a committed checkout a single rev-parse provides both answers.
+    // Keep the separate probe on failure to distinguish unborn and non-Git roots.
+    let head_commit = std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree", "--short", "HEAD"])
         .current_dir(root)
         .output()
         .ok()
-        .is_some_and(|o| o.status.success());
-
-    if !is_git_repo {
+        .filter(|o| o.status.success())
+        .and_then(|out| {
+            let value = std::str::from_utf8(&out.stdout).ok()?;
+            let mut fields = value.lines();
+            if fields.next() != Some("true") {
+                return None;
+            }
+            let id = fields.next()?;
+            (!id.is_empty() && id.bytes().all(|c| c.is_ascii_hexdigit()) && fields.next().is_none())
+                .then(|| id.to_owned())
+        });
+    if head_commit.is_none()
+        && !std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(root)
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"true"))
+    {
         if root
             .ancestors()
             .any(|p| p.join(".git").symlink_metadata().is_ok())
@@ -233,17 +309,27 @@ fn scan_with_document(
         return non_git_workspace(root, omit).unwrap_or_else(|issue| unavailable(None, issue));
     }
 
-    let head_commit = std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    // Read-only, no optional index writes. Always reap the diff process even
+    // on an invalid status record. Never reuse a snapshot as authorization.
+    let diff = head_commit.as_ref().map(|_| {
+        std::process::Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "diff",
+                "HEAD",
+                "--no-ext-diff",
+                "--no-textconv",
+            ])
+            .current_dir(root)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+    });
 
     let status_output = std::process::Command::new("git")
         .args([
+            "--no-optional-locks",
             "-c",
             "core.quotePath=false",
             "status",
@@ -254,6 +340,7 @@ fn scan_with_document(
         ])
         .current_dir(root)
         .output();
+    let diff_output = diff.map(|child| child.and_then(std::process::Child::wait_with_output));
     let Ok(status_res) = status_output else {
         return unavailable(head_commit, FingerprintIssue::Git);
     };
@@ -280,11 +367,7 @@ fn scan_with_document(
     } else {
         status_out
     };
-    let diff_out = if head_commit.is_some() {
-        let diff_output = std::process::Command::new("git")
-            .args(["diff", "HEAD", "--no-ext-diff", "--no-textconv"])
-            .current_dir(root)
-            .output();
+    let diff_out = if let Some(diff_output) = diff_output {
         match diff_output {
             Ok(out) if out.status.success() => out.stdout,
             _ => {
@@ -322,6 +405,9 @@ fn scan_with_document(
     hasher.update(status_out.replace('\0', "\n").as_bytes());
     hasher.update(b"\n--DIFF--\n");
     hasher.update(&diff_out);
+    if let Some(index) = review {
+        *index = review_index(&diff_out);
+    }
 
     let mut dirty_files = Vec::new();
     let mut remaining = MAX_UNTRACKED_BYTES;

@@ -91,5 +91,6 @@ async function test() {
 // Vite's development server can also serve HTML files by name. Only the
 // dedicated bundled entry should poll for fixtures or start CLI turns.
 if (import.meta.env.PROD) {
+  if (label === "main") void import("./resident").then(({ resident }) => resident(root));
   void test().catch(error => report("error-" + label, { message: String(error).slice(0, 180) }));
 }

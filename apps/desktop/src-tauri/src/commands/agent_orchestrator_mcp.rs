@@ -1007,6 +1007,10 @@ pub(crate) struct AgentOrchestratorState {
     inner: McpInner,
     #[cfg(not(feature = "mac-app-store"))]
     pipeline_shutdown: CancellationToken,
+    #[cfg(not(feature = "mac-app-store"))]
+    pipeline_ready: Arc<tokio::sync::Notify>,
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) seat_changed: tokio::sync::Notify,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -1287,6 +1291,12 @@ fn generate_bearer_token() -> Result<String, String> {
 }
 
 impl AgentOrchestratorState {
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn wake_pipeline(&self) {
+        self.pipeline_ready.notify_one();
+        self.seat_changed.notify_waiters();
+    }
+
     pub(crate) async fn reset_local_data(
         &self,
         store: &crate::LocalSnapshotStore,
@@ -4300,7 +4310,14 @@ async fn execute_prepared_step(
         (app, endpoints, db_guard)
     };
 
-    let before_fp = compute_workspace_fingerprint(&ctx.worktree_path).await;
+    let (before_fp, review_index) = if from_pipeline && mode == StepExecutionMode::ReadOnly {
+        fingerprint::review_snapshot(&ctx.worktree_path).await
+    } else {
+        (
+            compute_workspace_fingerprint(&ctx.worktree_path).await,
+            String::new(),
+        )
+    };
     if before_fp.fingerprint == "unavailable" {
         return Err("worktree_changed::Cannot verify the checkout. Check file access and keep untracked files within 1024 entries and 32 MiB total.".into());
     }
@@ -4399,6 +4416,7 @@ async fn execute_prepared_step(
             &ctx.worktree_path,
             command,
             pipeline::ProcessLaunch {
+                worker_role: None,
                 execution,
                 before: &before_fp,
                 model: None,
@@ -4425,6 +4443,12 @@ async fn execute_prepared_step(
             }
             StepExecutionMode::Write => None,
         };
+        if !review_index.is_empty() {
+            specialist_prompt.push_str(&format!(
+                "\n\n### Checkout navigation (not evidence)\n{} dirty paths. First tracked diff hunks vs HEAD (file ordinal:+start,count including context): {review_index}. Batch independent read-only inspections when possible. Check actual status, complete diff, untracked paths and required behavior yourself. Include concise evidence for every criterion and all findings; avoid repeating the task or narrating progress.",
+                before_fp.dirty_files.len()
+            ));
+        }
         let specialist_using_db_mcp = !specialist_mcp_endpoints.is_empty();
         if specialist_using_db_mcp {
             specialist_prompt = format!(
@@ -4493,6 +4517,7 @@ async fn execute_prepared_step(
             )),
             None,
             pipeline.map(|execution| pipeline::ProcessLaunch {
+                worker_role: Some(&member.id),
                 execution,
                 before: &before_fp,
                 model: launch_model.as_deref(),

@@ -7,7 +7,7 @@
   },
   "app": {
     "windows": [
-      {"label":"main","title":"Lead stress • main","width":1100,"height":760,"visible":true,"url":"lead-stress.html"},
+      {"label":"main","backgroundThrottling":"disabled","title":"Lead stress • main","width":1100,"height":760,"visible":true,"url":"lead-stress.html"},
       {"label":"peer","title":"Lead stress • peer","width":360,"height":240,"visible":true,"url":"lead-stress.html"}
     ]
   }

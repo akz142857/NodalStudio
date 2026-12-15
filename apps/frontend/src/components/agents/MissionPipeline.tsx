@@ -157,6 +157,7 @@ export function MissionPipeline({
   const canPause = !stopped && latestRuns.some(run => run.state === "awaiting_approval" || canCancelStep(run));
   const correction = evidence?.corrections ?? history.filter(event => event.kind === "rework" && event.planId === submission?.planId
     && event.planVersion === submission?.planVersion).length;
+  const exhausted = history.some(event => event.kind === "rework_exhausted" && latestRuns.some(run => run.id === event.runId));
   const stalled = history.some(event => event.kind === "rework_stalled" && latestRuns.some(run => run.id === event.runId));
   const correcting = correction > 0 && latestRuns.some(run => canCancelStep(run) && run.writes && run.engine !== "local_test" && run.attempt > 1);
   const canRevise = Boolean(blockedPlan || evidence?.phase === "stale" || evidence?.phase === "blocked" || latestRuns.some(run => ["failed", "blocked", "cancelled"].includes(run.state) || run.recoveredAtMs))
@@ -189,6 +190,7 @@ export function MissionPipeline({
     : correcting ? t("agentPipeline.correctionHint")
     : !active && diagnosis?.classification === "existing" ? t("agentPipeline.l4.existingHint")
     : projectCheck?.state === "blocked" && diagnosis ? t(`agentPipeline.l4.${diagnosis.classification}`)
+    : exhausted ? t("lead.repairLimit")
     : stalled ? t("agentPipeline.l4.stalled")
     : rejectedReview && evidence?.policy && evidence.policy.rollout !== "auto" ? t("agentPipeline.review.manual")
     : rejectedReview ? t("agentPipeline.review.next")

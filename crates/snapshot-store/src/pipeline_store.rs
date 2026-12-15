@@ -126,6 +126,14 @@ pub struct PipelinePolicy {
     pub rollout: String,
 }
 
+impl PipelinePolicy {
+    /// Only an untouched project inherits Lead's scoped review loop.
+    /// Saving even the "observe" setting is an explicit project choice.
+    pub fn default_lead_rework(&self) -> bool {
+        self.revision == 0 && self.autonomy.is_none() && self.rollout == "observe"
+    }
+}
+
 async fn advance_policy(
     tx: &mut Transaction<'_, Sqlite>,
     repo: &str,
@@ -434,6 +442,21 @@ async fn allow_rework(
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         .unwrap_or_default();
     let options = &config["options"];
+    // A changing checkout is not proof of progress. Bound consecutive Lead
+    // corrections even when each attempt generates different report files.
+    if config["turnV2"]["leadRunId"].is_string() {
+        let used: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM local_pipeline_events WHERE plan_id=? AND plan_version=? AND kind='rework'",
+        )
+        .bind(&failed.plan_id)
+        .bind(failed.plan_version)
+        .fetch_one(&mut **tx)
+        .await?;
+        if used >= 2 {
+            record_run_event(tx, failed, "rework_exhausted", None, now).await?;
+            return Ok(false);
+        }
+    }
     if !options.is_object() || options.get("budget").is_some() {
         let max = if evidence["verification"]["progress"] == true {
             4
@@ -678,13 +701,51 @@ async fn recover_blocker(
     Ok(())
 }
 
+// The default is local to a live Lead receipt. It never enables project-wide
+// automation, fallback engines, dependency installation or rerunning a test job.
+async fn can_rework(
+    tx: &mut Transaction<'_, Sqlite>,
+    failed: &PipelineRun,
+    requested: bool,
+) -> Result<bool, SnapshotStoreError> {
+    let (lead, permitted, inherited, read_only_retry): (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT q.task_id LIKE 'lead-%',
+          EXISTS(SELECT 1 FROM local_lead_permits l JOIN local_lead_requests r
+            ON l.repo=r.repo AND l.task_id=r.task_id AND r.plan=l.plan AND r.version=l.version
+            WHERE l.repo=q.repo_key AND l.task_id=q.task_id AND l.plan=q.plan_id AND l.version=q.plan_version
+              AND r.run=json_extract(q.execution_json,'$.turnV2.leadRunId') AND r.identity=q.worktree_identity),
+          COALESCE(json_extract(q.execution_json,'$.approvedPlanRework')=1
+            AND json_extract(q.execution_json,'$.policy.rollout')='observe'
+            AND json_extract(q.execution_json,'$.policy.revision')=0
+            AND json_extract(q.execution_json,'$.options.confirmEach')=0
+            AND NOT EXISTS (SELECT 1 FROM local_pipeline_policy WHERE repo_key=q.repo_key)
+            AND json_extract(a.payload_json,'$.autonomyLevel') IN ('L3','L4'),0),
+          EXISTS(SELECT 1 FROM local_pipeline_events WHERE run_id=? AND kind='retried' AND detail IS NULL)
+         FROM local_pipeline_plans q JOIN local_orchestrator_plans a ON a.id=q.plan_id
+         WHERE q.plan_id=? AND q.plan_version=?",
+    )
+    .bind(&failed.id)
+    .bind(&failed.plan_id)
+    .bind(failed.plan_version)
+    .fetch_one(&mut **tx)
+    .await?;
+    if lead && (!permitted || (read_only_retry && !requested)) {
+        return Ok(false);
+    }
+    if lead && inherited && !failed.writes && failed.engine != "local_test" {
+        return Ok(true);
+    }
+    can_automate(tx, failed).await
+}
+
 async fn queue_rework(
     tx: &mut Transaction<'_, Sqlite>,
     failed: &PipelineRun,
     fix: &PipelineRework,
     recovery: Option<PipelineRecovery>,
+    requested: bool,
     now: i64,
-) -> Result<(), SnapshotStoreError> {
+) -> Result<bool, SnapshotStoreError> {
     // Only latest attempts count. Never reactivate cancelled, interrupted,
     // declined or blocked work. The scheduler still observes the pause flag.
     let latest: Vec<PipelineRun> = sqlx::query_as(
@@ -698,7 +759,7 @@ async fn queue_rework(
     .bind(failed.plan_version)
     .fetch_all(&mut **tx)
     .await?;
-    if !can_automate(tx, failed).await?
+    if !can_rework(tx, failed, requested).await?
         || !latest.iter().any(|r| r.id == failed.id)
         || !latest.iter().any(|r| {
             r.step_id == fix.writer_step
@@ -716,10 +777,10 @@ async fn queue_rework(
                     ))
         })
     {
-        return Ok(());
+        return Ok(false);
     }
     if !allow_rework(tx, failed, now).await? {
-        return Ok(());
+        return Ok(false);
     }
     let changed = sqlx::query(
         "UPDATE local_orchestrator_plans
@@ -736,7 +797,7 @@ async fn queue_rework(
     .execute(&mut **tx)
     .await?;
     if changed.rows_affected() == 0 {
-        return Ok(());
+        return Ok(false);
     }
     for old in latest {
         let writer = old.step_id == fix.writer_step;
@@ -758,7 +819,7 @@ async fn queue_rework(
         let kind = if writer { "rework" } else { "retried" };
         record_run_event(tx, &next, kind, Some(&failed.id), now).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn retire_superseded_claims(
@@ -1217,12 +1278,37 @@ impl LocalSnapshotStore {
         let result = sqlx::query(
             "UPDATE local_pipeline_runs SET process_id = ?1
              WHERE id = ?2 AND lease_token = ?3 AND lease_until_ms > ?4
-               AND state = 'running' AND process_id IS NULL",
+               AND state = 'running' AND process_id IS NULL AND cancel_requested = 0",
         )
         .bind(i64::from(process_id))
         .bind(id)
         .bind(lease)
         .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Release only the exact idle native process owned by a still-live claim.
+    /// A cancelled or expired run keeps its PID for recovery and must kill the child.
+    ///
+    /// # Errors
+    /// Returns an error if the ownership check cannot be committed.
+    pub async fn detach_idle_pipeline_process(
+        &self,
+        id: &str,
+        lease: &str,
+        pid: u32,
+    ) -> Result<bool, SnapshotStoreError> {
+        let result = sqlx::query(
+            "UPDATE local_pipeline_runs SET process_id = NULL
+             WHERE id = ? AND lease_token = ? AND process_id = ?
+               AND state = 'running' AND cancel_requested = 0 AND lease_until_ms > ?",
+        )
+        .bind(id)
+        .bind(lease)
+        .bind(i64::from(pid))
+        .bind(Utc::now().timestamp_millis())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -1295,6 +1381,54 @@ impl LocalSnapshotStore {
         .await?)
     }
 
+    /// Adopt a prior rejected Lead review only after a fresh foreground repair request.
+    /// The grant and all attempts commit together or not at all.
+    ///
+    /// # Errors
+    /// Returns an error if the saved review or plan cannot be read or journaled.
+    pub async fn resume_lead_rework(
+        &self,
+        submission: &PipelinePlan,
+        failed: &PipelineRun,
+        fix: &PipelineRework,
+    ) -> Result<bool, SnapshotStoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = sqlx::query(
+            "UPDATE local_pipeline_plans SET execution_json=json_set(execution_json,'$.approvedPlanRework',json('true'))
+             WHERE plan_id=? AND plan_version=? AND repo_key=? AND execution_json=? AND paused=0
+              AND task_id LIKE 'lead-%' AND worktree_identity=?
+              AND EXISTS(SELECT 1 FROM local_pipeline_runs r WHERE r.id=? AND r.state='failed'
+                AND r.plan_id=local_pipeline_plans.plan_id AND r.plan_version=local_pipeline_plans.plan_version
+                AND r.writes=0 AND r.cancel_requested=0 AND r.recovered_at_ms IS NULL AND r.result_json=?
+                AND json_extract(r.result_json,'$.specialistVerdict')='REQUEST_CHANGES')",
+        )
+        .bind(&failed.plan_id)
+        .bind(failed.plan_version)
+        .bind(&submission.repo_key)
+        .bind(&submission.execution_json)
+        .bind(&submission.worktree_identity)
+        .bind(&failed.id)
+        .bind(&failed.result_json)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1
+            || !queue_rework(
+                &mut tx,
+                failed,
+                fix,
+                None,
+                true,
+                Utc::now().timestamp_millis(),
+            )
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Commit a result and any recovery prerequisites atomically with the normal follow-up.
     ///
     /// # Errors
@@ -1340,7 +1474,7 @@ impl LocalSnapshotStore {
                 }
             }
             if run.state == PipelineRunState::Failed && let Some(fix) = rework {
-                queue_rework(&mut tx, run, fix, recovery, now).await?;
+                queue_rework(&mut tx, run, fix, recovery, false, now).await?;
             }
         } else if let Some(late) = sqlx::query_as::<_, PipelineRun>(
             "SELECT * FROM local_pipeline_runs
@@ -2477,6 +2611,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_owned_idle_worker_can_detach_its_pid() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let plan = approve_plan(&store, "lease", "/worktrees/lease", 1).await;
+        assert!(
+            store
+                .enqueue_pipeline(&plan, &[implementation(PipelineRunState::Queued)])
+                .await
+                .unwrap()
+        );
+        let run = claim(&store, "claude_code").await.unwrap();
+        let lease = run.lease_token.as_deref().unwrap();
+        assert!(
+            store
+                .start_pipeline_run(&run.id, lease, "{}", 16)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_pipeline_process(&run.id, lease, 123)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .detach_idle_pipeline_process(&run.id, "stale", 123)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .detach_idle_pipeline_process(&run.id, lease, 124)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .detach_idle_pipeline_process(&run.id, lease, 123)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .detach_idle_pipeline_process(&run.id, lease, 123)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_pipeline_process(&run.id, lease, 124)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE local_pipeline_runs SET cancel_requested=1 WHERE id=?")
+            .bind(&run.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .detach_idle_pipeline_process(&run.id, lease, 124)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn claims_are_unique_and_release_fresh_dependencies() {
         let path = std::env::temp_dir().join(format!("nodal-pipeline-{}.sqlite3", Uuid::new_v4()));
         let store = LocalSnapshotStore::open_path(&path).await.unwrap();
@@ -3424,6 +3625,141 @@ mod tests {
             true,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn lead_review_requires_a_live_receipt_and_stops_after_two_repairs() {
+        let store = l4_store_with_test_and_review().await;
+        let policy = store.pipeline_policy("repo").await.unwrap();
+        assert!(policy.default_lead_rework());
+        let config = serde_json::json!({"policy":policy,"options":{"confirmEach":false},
+            "turnV2":{"leadRunId":"lead-run"},"approvedPlanRework":false});
+        sqlx::query("UPDATE local_pipeline_plans SET task_id='lead-1', execution_json=?")
+            .bind(config.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE local_orchestrator_plans SET payload_json=json_set(payload_json,'$.taskId','lead-1','$.autonomyLevel','L3','$.updatedAt','now')")
+            .execute(&store.pool).await.unwrap();
+        let task = serde_json::json!({"goal":"goal","acceptanceCriteria":"tests","deviceWorktreePath":"/tree","options":{},"revision":1});
+        sqlx::query("INSERT INTO workspace_records(id,entity_type,scope_key,record_key,payload_json,status,created_at,updated_at)
+            VALUES('id','agent_task','repo','lead-1',?,'open','now','now')")
+            .bind(task.to_string()).execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO local_lead_requests(repo,topic,proposal,revision,task_id,task_revision,ticket,proof,snapshot,task,state,run,plan,version,identity)
+            VALUES('repo','home','proposal',1,'lead-1',1,'ticket',?,'{}',?,'queued','lead-run','plan',1,'/tree')")
+            .bind(r#"{"policy":0}"#).bind(task.to_string()).execute(&store.pool).await.unwrap();
+        for attempt in 1..=3 {
+            for engine in ["claude_code", "local_test"] {
+                let run = started(&store, engine).await;
+                assert_eq!(run.attempt, attempt);
+                store
+                    .finish_pipeline_run(
+                        &run.id,
+                        run.lease_token.as_deref().unwrap(),
+                        PipelineOutcome::Completed,
+                        "{}",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let review = started(&store, "codex").await;
+            let payload = store
+                .get_orchestrator_plan("plan")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload_json;
+            let fix = PipelineRework {
+                expected_plan: payload.clone(),
+                updated_plan: payload,
+                writer_step: "implement".into(),
+            };
+            let result = serde_json::json!({"specialistVerdict":"REQUEST_CHANGES","afterFingerprint":format!("v{attempt}")});
+            store
+                .finish_pipeline_run_with_rework(
+                    &review.id,
+                    review.lease_token.as_deref().unwrap(),
+                    PipelineOutcome::Failed,
+                    &result.to_string(),
+                    Some(&fix),
+                )
+                .await
+                .unwrap();
+            if attempt == 1 {
+                // A pre-upgrade rejection cannot schedule writes without a fresh request.
+                assert!(claim(&store, "claude_code").await.is_none());
+                let plan = store.get_pipeline_plan("plan", 1).await.unwrap().unwrap();
+                let failed = store
+                    .get_pipeline_run("repo", &review.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sqlx::query("UPDATE local_lead_requests SET state='frozen'")
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    !store
+                        .resume_lead_rework(&plan, &failed, &fix)
+                        .await
+                        .unwrap()
+                );
+                sqlx::query("UPDATE local_lead_requests SET state='queued'")
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    store
+                        .resume_lead_rework(&plan, &failed, &fix)
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .resume_lead_rework(&plan, &failed, &fix)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        assert!(claim(&store, "claude_code").await.is_none());
+        let events = store.list_pipeline_events("repo", 0).await.unwrap();
+        assert_eq!(events.iter().filter(|e| e.kind == "rework").count(), 2);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "rework_exhausted")
+                .count(),
+            1
+        );
+        // A read-only retry never turns into a writer on its own. An explicit
+        // request still needs the receipt, the fingerprint and remaining budget.
+        let failed = store
+            .list_pipeline_runs("repo")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|run| run.state == PipelineRunState::Failed && run.attempt == 3)
+            .unwrap();
+        let mut tx = store.pool.begin().await.unwrap();
+        assert!(can_rework(&mut tx, &failed, false).await.unwrap());
+        record_run_event(&mut tx, &failed, "retried", None, 0)
+            .await
+            .unwrap();
+        assert!(!can_rework(&mut tx, &failed, false).await.unwrap());
+        assert!(can_rework(&mut tx, &failed, true).await.unwrap());
+        tx.rollback().await.unwrap();
+        store.set_pipeline_policy("repo", &policy).await.unwrap();
+        let mut tx = store.pool.begin().await.unwrap();
+        assert!(!can_rework(&mut tx, &failed, true).await.unwrap());
+        tx.rollback().await.unwrap();
+        assert!(
+            !store
+                .pipeline_policy("repo")
+                .await
+                .unwrap()
+                .default_lead_rework()
+        );
     }
 
     async fn check_rework_sequence(config: &str, fingerprints: &[&str], stalled: bool) {

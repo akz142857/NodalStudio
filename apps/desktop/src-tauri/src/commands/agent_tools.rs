@@ -264,9 +264,44 @@ pub(crate) fn resolved_shell_path_env() -> Option<String> {
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
+    // Detection primes the same ordered search plan used by Lead, workers and
+    // project probes. Never cache "installed" or skip current permission checks.
+    let path = resolved_shell_path_env();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidates = search_candidates(binary, path.as_deref(), home.as_deref());
+    candidates.iter().find(|path| is_executable(path)).cloned()
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Default)]
+struct SearchPlan {
+    path: Option<String>,
+    home: Option<PathBuf>,
+    candidates: HashMap<String, std::sync::Arc<[PathBuf]>>,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn search_candidates(
+    binary: &str,
+    search_path: Option<&str>,
+    home: Option<&Path>,
+) -> std::sync::Arc<[PathBuf]> {
+    static PLAN: OnceLock<Mutex<SearchPlan>> = OnceLock::new();
+    let mut plan = PLAN
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if plan.path.as_deref() != search_path || plan.home.as_deref() != home {
+        plan.path = search_path.map(str::to_owned);
+        plan.home = home.map(Path::to_path_buf);
+        plan.candidates.clear();
+    }
+    if let Some(paths) = plan.candidates.get(binary) {
+        return paths.clone();
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(path_var) = resolved_shell_path_env() {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = search_path {
+        for dir in std::env::split_paths(path_var) {
             candidates.push(dir.join(binary));
             #[cfg(windows)]
             {
@@ -282,8 +317,7 @@ pub(crate) fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
         }
     }
     #[cfg(unix)]
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(home);
+    if let Some(home_path) = home {
         for directory in [
             ".local/bin",
             ".claude/local",
@@ -294,7 +328,14 @@ pub(crate) fn find_binary_on_system(binary: &str) -> Option<PathBuf> {
             candidates.push(home_path.join(directory).join(binary));
         }
     }
-    candidates.into_iter().find(|path| is_executable(path))
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|p| seen.insert(p.clone()));
+    let paths: std::sync::Arc<[PathBuf]> = candidates.into();
+    if plan.candidates.len() >= 32 {
+        plan.candidates.clear();
+    }
+    plan.candidates.insert(binary.to_owned(), paths.clone());
+    paths
 }
 
 #[cfg(not(feature = "mac-app-store"))]
