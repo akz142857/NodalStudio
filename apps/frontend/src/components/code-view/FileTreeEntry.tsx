@@ -4,8 +4,7 @@ import { useI18n } from "../../i18n";
 import type { CodeNewEntryKind } from "../../platform/code-review";
 import { isCodeContextMenuKey } from "./use-code-context-menu";
 import { ActionIcon } from "../ActionIcon";
-import { CodeFolderIcon } from "./CodeFileIcon";
-import { supportsCodeNavigation } from "./code-review-file-types";
+import { CodeFileIcon, CodeFolderIcon } from "./CodeFileIcon";
 import "./file-tree-entry.css";
 
 export function FileTreeIcon({ folder, path, open }: { folder: boolean; path: string; open: boolean }) {
@@ -17,10 +16,7 @@ export function FileTreeIcon({ folder, path, open }: { folder: boolean; path: st
       {folder ? (
         <CodeFolderIcon open={open} className="code-review-folder-icon" />
       ) : (
-        <ActionIcon
-          name={supportsCodeNavigation(path) ? "codeDocument" : "document"}
-          className="code-review-tree-file-icon"
-        />
+        <CodeFileIcon path={path} className="code-review-tree-file-icon" />
       )}
     </>
   );

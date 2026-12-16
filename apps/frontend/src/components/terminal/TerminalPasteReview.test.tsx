@@ -80,4 +80,31 @@ describe("TerminalPasteReview", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/High-risk command detected/);
     expect(screen.getByRole("alert")).toHaveTextContent(/Recursive or forced file deletion/);
   });
+
+  it("strips a single outer Markdown code fence with undo and supports line-by-line submission", () => {
+    const onChoose = vi.fn();
+    render(
+      <TerminalPasteReview
+        text={"```sh\necho one\necho two\n```"}
+        image={false}
+        target="Local · zsh"
+        onChoose={onChoose}
+      />,
+    );
+
+    const editor = screen.getByRole("textbox", { name: "Editable paste content" });
+    fireEvent.click(screen.getByRole("button", { name: "Strip code fence" }));
+    expect(editor).toHaveValue("echo one\necho two");
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(editor).toHaveValue("```sh\necho one\necho two\n```");
+
+    fireEvent.click(screen.getByRole("button", { name: "Strip code fence" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send line by line" }));
+    expect(onChoose).toHaveBeenCalledWith({
+      kind: "text",
+      text: "echo one\necho two",
+      mode: "lineByLine",
+    });
+  });
 });

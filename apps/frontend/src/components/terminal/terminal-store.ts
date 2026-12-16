@@ -2,6 +2,7 @@ import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
 import type { CodeFileOpenRequest } from "../../platform/code-review";
 import {
+  buildTiledSplitTree,
   collectPaneIds,
   findAdjacentPane,
   removePaneFromTree,
@@ -34,6 +35,7 @@ export interface CreateTabOptions {
   sshHostName?: string;
   customTitle?: string;
   color?: TerminalTabColor;
+  pendingStartupCommand?: string;
 }
 
 export interface TerminalWorkspaceState {
@@ -58,6 +60,7 @@ export interface TerminalWorkspaceState {
   togglePinTab: (tabId: string) => void;
   setTabColor: (tabId: string, color: TerminalTabColor) => void;
   setTabAttention: (tabId: string, attention: boolean) => void;
+  setTabUnreadOutput: (tabId: string, unreadOutput: boolean) => void;
   setTabCustomTitle: (tabId: string, title: string) => void;
   reorderTab: (draggedTabId: string, targetTabId: string, position: "before" | "after") => void;
   setActivePane: (tabId: string, paneId: string) => void;
@@ -68,6 +71,7 @@ export interface TerminalWorkspaceState {
   restartPane: (paneId: string) => string | undefined;
   restoreLayout: (snapshot: { tabs: TerminalTabModel[]; activeTabId?: string; panes: Record<string, TerminalPaneModel> }) => boolean;
   restoreDisconnectedPanesInTab: (tabId: string) => void;
+  tileOpenTerminals: (tabIds?: readonly string[], title?: string) => string | undefined;
   setRenamingTabId: (tabId: string | undefined) => void;
   setSearchPaneId: (paneId: string | undefined) => void;
 }
@@ -103,6 +107,7 @@ export function createTerminalStore() {
         requestedCwd: options?.cwd,
         requestedRelativePath: options?.relativePath,
         requestedShell: options?.shell,
+        pendingStartupCommand: options?.pendingStartupCommand?.trim() || undefined,
         sshHostId: options?.sshHostId,
         sshHostName: options?.sshHostName,
         sshSessionNumber: nextSshSessionNumber(get().panes, options?.sshHostId),
@@ -159,7 +164,9 @@ export function createTerminalStore() {
         if (!state.tabs.some((tab) => tab.id === tabId)) return state;
         return {
           tabs: state.tabs.map((tab) =>
-            tab.id === tabId && tab.attention ? { ...tab, attention: false } : tab,
+            tab.id === tabId && (tab.attention || tab.unreadOutput)
+              ? { ...tab, attention: false, unreadOutput: false }
+              : tab,
           ),
           activeTabId: tabId,
           searchPaneId: undefined,
@@ -175,7 +182,9 @@ export function createTerminalStore() {
       const nextTabId = tabs[nextIndex]?.id;
       set({
         tabs: tabs.map((tab) =>
-          tab.id === nextTabId && tab.attention ? { ...tab, attention: false } : tab,
+          tab.id === nextTabId && (tab.attention || tab.unreadOutput)
+            ? { ...tab, attention: false, unreadOutput: false }
+            : tab,
         ),
         activeTabId: nextTabId,
         searchPaneId: undefined,
@@ -374,6 +383,19 @@ export function createTerminalStore() {
       }));
     },
 
+    setTabUnreadOutput(tabId, unreadOutput) {
+      set((state) => {
+        if (unreadOutput && state.activeTabId === tabId) return state;
+        const target = state.tabs.find((tab) => tab.id === tabId);
+        if (!target || Boolean(target.unreadOutput) === unreadOutput) return state;
+        return {
+          tabs: state.tabs.map((tab) =>
+            tab.id === tabId ? { ...tab, unreadOutput } : tab,
+          ),
+        };
+      });
+    },
+
     setTabCustomTitle(tabId, title) {
       const trimmed = title.trim();
       set((state) => ({
@@ -536,6 +558,69 @@ export function createTerminalStore() {
 
     setRenamingTabId(tabId) {
       set({ renamingTabId: tabId });
+    },
+
+    tileOpenTerminals(tabIds, title) {
+      const state = get();
+      const sourceTabs = state.tabs.filter((tab) => (
+        tab.kind === "terminal" && (!tabIds || tabIds.includes(tab.id))
+      ));
+      const collectedPaneIds: string[] = [];
+      for (const tab of sourceTabs) {
+        if (tab.kind !== "terminal") continue;
+        for (const paneId of collectPaneIds(tab.root)) {
+          if (state.panes[paneId] && !collectedPaneIds.includes(paneId)) {
+            collectedPaneIds.push(paneId);
+          }
+        }
+      }
+      if (collectedPaneIds.length < 2) return undefined;
+      const tiledPaneIds = collectedPaneIds.slice(0, 16);
+      const tiledSet = new Set(tiledPaneIds);
+      const root = buildTiledSplitTree(tiledPaneIds, () => makeId("split"));
+      if (!root) return undefined;
+
+      const tiledTabId = makeId("term");
+      const newTab: TerminalTabModel = {
+        kind: "terminal",
+        id: tiledTabId,
+        customTitle: title?.trim() || `Tiled (${tiledPaneIds.length})`,
+        pinned: false,
+        color: "none",
+        root,
+        activePaneId: tiledPaneIds[0],
+        createdAt: Date.now(),
+      };
+
+      const remainingTabs: TerminalTabModel[] = [];
+      for (const tab of state.tabs) {
+        if (tab.kind !== "terminal") {
+          remainingTabs.push(tab);
+          continue;
+        }
+        const untouched = collectPaneIds(tab.root).filter((id) => !tiledSet.has(id));
+        if (untouched.length === 0) continue;
+        let nextRoot: typeof tab.root | null = tab.root;
+        for (const movedId of tiledPaneIds) {
+          if (nextRoot) nextRoot = removePaneFromTree(nextRoot, movedId).nextRoot;
+        }
+        if (nextRoot) {
+          remainingTabs.push({
+            ...tab,
+            root: nextRoot,
+            activePaneId: untouched.includes(tab.activePaneId) ? tab.activePaneId : untouched[0],
+            zoomedPaneId: tab.zoomedPaneId && untouched.includes(tab.zoomedPaneId) ? tab.zoomedPaneId : undefined,
+          });
+        }
+      }
+
+      set({
+        tabs: sortPinnedFirst([...remainingTabs, newTab]),
+        activeTabId: tiledTabId,
+        renamingTabId: undefined,
+        searchPaneId: undefined,
+      });
+      return tiledTabId;
     },
 
     setSearchPaneId(paneId) {

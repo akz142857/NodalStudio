@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
 use uuid::Uuid;
 
-use super::{Issue, Outcome, Progress, Result, Stop};
+use super::{ConflictPolicy, Issue, Outcome, Progress, Result, Stop};
 use crate::terminal::{remote_files::RemotePathKind, ssh_channel::sftp_command};
 
 const MAX_ENTRIES: usize = 10_000;
@@ -230,7 +230,7 @@ impl<'a> Transfer<'a> {
             .await?
             .handle;
         let copied = stop
-            .run(self.send_blocks(&mut local, remote.as_ref(), original.len()))
+            .run(self.send_blocks(stop, &mut local, remote.as_ref(), original.len()))
             .await;
         // Close the remote handle even after user cancellation so NFS-backed
         // staging directories can unlink and rmdir cleanly without residue.
@@ -260,6 +260,7 @@ impl<'a> Transfer<'a> {
 
     async fn send_blocks(
         &mut self,
+        stop: &Stop,
         local: &mut tokio::fs::File,
         remote: &[u8],
         size: u64,
@@ -268,6 +269,7 @@ impl<'a> Transfer<'a> {
         let mut pending = VecDeque::with_capacity(IN_FLIGHT);
         let mut offset = 0;
         while offset < size || !pending.is_empty() {
+            stop.wait_if_paused().await?;
             while offset < size && pending.len() < IN_FLIGHT {
                 let count = usize::try_from((size - offset).min(WRITE_BLOCK as u64))
                     .map_err(|_| Issue::Limit)?;
@@ -337,7 +339,13 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    async fn receive_file(&mut self, path: &str, destination: &Dir, name: &str) -> Result<()> {
+    async fn receive_file(
+        &mut self,
+        stop: &Stop,
+        path: &str,
+        destination: &Dir,
+        name: &str,
+    ) -> Result<()> {
         let remote = self
             .client
             .open(path, OpenFlags::READ, FileAttributes::empty())
@@ -345,7 +353,7 @@ impl<'a> Transfer<'a> {
             .map_err(remote_error)?
             .handle;
         let result = self
-            .receive_blocks(remote.as_ref(), destination, name)
+            .receive_blocks(stop, remote.as_ref(), destination, name)
             .await;
         let closed = self.client.close(remote).await.map_err(remote_error);
         result?;
@@ -353,7 +361,13 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    async fn receive_blocks(&mut self, remote: &[u8], destination: &Dir, name: &str) -> Result<()> {
+    async fn receive_blocks(
+        &mut self,
+        stop: &Stop,
+        remote: &[u8],
+        destination: &Dir,
+        name: &str,
+    ) -> Result<()> {
         let original = self.client.fstat(remote).await.map_err(remote_error)?.attrs;
         if original.file_type() != FileType::File {
             return Err(Issue::UnsupportedItem);
@@ -376,7 +390,10 @@ impl<'a> Transfer<'a> {
             })
             .buffered(IN_FLIGHT);
         let mut blocks = std::pin::pin!(blocks);
-        while let Some(block) = timed(async { Ok(blocks.next().await) }).await? {
+        while let Some(block) = {
+            stop.wait_if_paused().await?;
+            timed(async { Ok(blocks.next().await) }).await?
+        } {
             let bytes = block?;
             timed(async { output.write_all(&bytes).await.map_err(local_error) }).await?;
             self.advance(bytes.len() as u64, 0);
@@ -390,12 +407,14 @@ impl<'a> Transfer<'a> {
 
     async fn download_entry(
         &mut self,
+        stop: &Stop,
         path: &str,
         destination: &Dir,
         name: &str,
         depth: usize,
         expected: Option<RemotePathKind>,
     ) -> Result<()> {
+        stop.wait_if_paused().await?;
         self.visit(depth)?;
         let attrs = self.client.lstat(path).await.map_err(remote_error)?.attrs;
         match attrs.file_type() {
@@ -409,7 +428,7 @@ impl<'a> Transfer<'a> {
                     .map_err(remote_error)?
                     .handle;
                 let result = self
-                    .download_children(path, &destination, remote.as_ref(), depth)
+                    .download_children(stop, path, &destination, remote.as_ref(), depth)
                     .await;
                 let closed = self.client.close(remote).await.map_err(remote_error);
                 result?;
@@ -417,7 +436,7 @@ impl<'a> Transfer<'a> {
             }
             FileType::File if expected != Some(RemotePathKind::Directory) => {
                 canonical(self.client, path).await?;
-                self.receive_file(path, destination, name).await?;
+                self.receive_file(stop, path, destination, name).await?;
             }
             _ => return Err(Issue::UnsupportedItem),
         }
@@ -427,12 +446,14 @@ impl<'a> Transfer<'a> {
 
     async fn download_children(
         &mut self,
+        stop: &Stop,
         path: &str,
         destination: &Dir,
         remote: &[u8],
         depth: usize,
     ) -> Result<()> {
         loop {
+            stop.wait_if_paused().await?;
             let page = match self.client.readdir(remote).await {
                 Ok(page) if !page.files.is_empty() => page.files,
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
@@ -448,7 +469,8 @@ impl<'a> Transfer<'a> {
                 }
                 name_component(&name)?;
                 let child = join(path, &name)?;
-                Box::pin(self.download_entry(&child, destination, &name, depth + 1, None)).await?;
+                Box::pin(self.download_entry(stop, &child, destination, &name, depth + 1, None))
+                    .await?;
             }
         }
     }
@@ -525,42 +547,219 @@ fn item_name(path: &Path) -> Result<&str> {
     )
 }
 
+fn split_conflict_name(name: &str) -> (&str, &str) {
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        return (&name[..dot], &name[dot..]);
+    }
+    (name, "")
+}
+
+async fn resolve_unique_remote_path(
+    client: &RawSftpSession,
+    directory: &str,
+    name: &str,
+    reserved: &mut HashSet<String>,
+) -> Result<(String, String)> {
+    let base_path = join(directory, name)?;
+    if !reserved.contains(name) {
+        match available(client, &base_path).await {
+            Ok(()) => {
+                reserved.insert(name.to_owned());
+                return Ok((name.to_owned(), base_path));
+            }
+            Err(Issue::Exists) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let (stem, ext) = split_conflict_name(name);
+    for index in 1_u32..=999 {
+        let candidate_name = format!("{stem} ({index}){ext}");
+        if reserved.contains(&candidate_name) {
+            continue;
+        }
+        let candidate_path = join(directory, &candidate_name)?;
+        match available(client, &candidate_path).await {
+            Ok(()) => {
+                reserved.insert(candidate_name.clone());
+                return Ok((candidate_name, candidate_path));
+            }
+            Err(Issue::Exists) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Issue::Exists)
+}
+
 async fn upload_items(
     transfer: &mut Transfer<'_>,
     stop: &Stop,
     directory: &str,
     sources: Vec<PathBuf>,
+    policy: ConflictPolicy,
     stage: &mut RemoteStage,
     outcome: &mut Outcome,
 ) -> Result<()> {
-    for source in sources {
+    let mut reserved_names = HashSet::new();
+    for (index, source) in sources.into_iter().enumerate() {
+        stop.wait_if_paused().await?;
         let name = item_name(&source)?;
         outcome.item = Some(name.to_owned());
+        if policy == ConflictPolicy::Skip {
+            if reserved_names.contains(name) {
+                continue;
+            }
+            let check_path = join(directory, name)?;
+            match stop.run(available(transfer.client, &check_path)).await {
+                Ok(()) => {}
+                Err(Issue::Exists) => continue,
+                Err(error) => return Err(error),
+            }
+        }
         let parent = Dir::open_ambient_dir(
             source.parent().ok_or(Issue::InvalidPath)?,
             ambient_authority(),
         )
         .map_err(local_error)?;
-        let temp = join(&stage.path, name)?;
-        let final_path = join(directory, name)?;
+        // Prefix each staged item with its batch index so duplicate basenames in the same batch never collide.
+        let temp = join(&stage.path, &format!("{index}-{name}"))?;
         transfer
             .upload_entry(stop, &parent, name, &temp, 0, stage)
             .await?;
-        stop.run(available(transfer.client, &final_path)).await?;
-        // Standard SFTP rename refuses an existing destination. The POSIX
-        // rename extension intentionally replaces it, so it is not used here.
-        stop.online(timed(async {
-            if let Err(error) = transfer
-                .client
-                .rename(temp.as_str(), final_path.as_str())
-                .await
-            {
-                available(transfer.client, &final_path).await?;
-                return Err(remote_error(error));
+
+        let mut backup_path: Option<String> = None;
+        let mut final_path = match policy {
+            ConflictPolicy::Rename => {
+                let (chosen_name, path) = stop
+                    .run(resolve_unique_remote_path(
+                        transfer.client,
+                        directory,
+                        name,
+                        &mut reserved_names,
+                    ))
+                    .await?;
+                outcome.item = Some(chosen_name);
+                path
             }
-            Ok(())
-        }))
-        .await?;
+            ConflictPolicy::Overwrite => {
+                let path = join(directory, name)?;
+                // Verify target type and park any existing regular file inside stage.path
+                // so a failed rename restores the original file with zero data-loss window.
+                let existing = stop
+                    .run(async {
+                        match transfer.client.lstat(path.as_str()).await {
+                            Ok(stat) => Ok(Some(stat.attrs)),
+                            Err(error) if missing(&error) => Ok(None),
+                            Err(error) => Err(remote_error(error)),
+                        }
+                    })
+                    .await?;
+                if let Some(attrs) = existing {
+                    if attrs.file_type() != FileType::File {
+                        return Err(Issue::Exists);
+                    }
+                    let parked = join(&stage.path, &format!("backup-{index}-{name}"))?;
+                    stop.online(timed(async {
+                        transfer
+                            .client
+                            .rename(path.as_str(), parked.as_str())
+                            .await
+                            .map_err(remote_error)
+                            .map(|_| ())
+                    }))
+                    .await?;
+                    backup_path = Some(parked);
+                }
+                path
+            }
+            ConflictPolicy::Fail | ConflictPolicy::Skip => {
+                let path = join(directory, name)?;
+                stop.run(available(transfer.client, &path)).await?;
+                path
+            }
+        };
+
+        let mut renamed = false;
+        for attempt in 0..2 {
+            let result = stop
+                .online(timed(async {
+                    if let Err(error) = transfer
+                        .client
+                        .rename(temp.as_str(), final_path.as_str())
+                        .await
+                    {
+                        available(transfer.client, &final_path).await?;
+                        return Err(remote_error(error));
+                    }
+                    Ok(())
+                }))
+                .await;
+            match result {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(Issue::Exists) if policy == ConflictPolicy::Rename && attempt == 0 => {
+                    let (chosen_name, path) = stop
+                        .run(resolve_unique_remote_path(
+                            transfer.client,
+                            directory,
+                            name,
+                            &mut reserved_names,
+                        ))
+                        .await?;
+                    outcome.item = Some(chosen_name);
+                    final_path = path;
+                }
+                Err(error) => {
+                    if let Some(parked) = backup_path.as_deref() {
+                        let _ = stop
+                            .online(timed(async {
+                                transfer
+                                    .client
+                                    .rename(parked, final_path.as_str())
+                                    .await
+                                    .map_err(remote_error)
+                                    .map(|_| ())
+                            }))
+                            .await;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if !renamed {
+            if let Some(parked) = backup_path.as_deref() {
+                let _ = stop
+                    .online(timed(async {
+                        transfer
+                            .client
+                            .rename(parked, final_path.as_str())
+                            .await
+                            .map_err(remote_error)
+                            .map(|_| ())
+                    }))
+                    .await;
+            }
+            return Err(Issue::Exists);
+        }
+        if let Some(parked) = backup_path.as_deref() {
+            let _ = stop
+                .online(timed(async {
+                    transfer
+                        .client
+                        .remove(parked)
+                        .await
+                        .map_err(remote_error)
+                        .map(|_| ())
+                }))
+                .await;
+        }
+        if policy == ConflictPolicy::Skip {
+            reserved_names.insert(name.to_owned());
+        }
         stage.entries.clear();
         outcome.completed += 1;
     }
@@ -572,6 +771,7 @@ pub(super) async fn upload(
     stop: &Stop,
     directory: &str,
     sources: Vec<PathBuf>,
+    policy: ConflictPolicy,
     mut notify: impl FnMut(Progress) + Send,
 ) -> Outcome {
     let mut outcome = Outcome::default();
@@ -586,10 +786,14 @@ pub(super) async fn upload(
             for source in &sources {
                 let name = item_name(source)?;
                 outcome.item = Some(name.to_owned());
-                if !source.is_absolute() || !names.insert(name) {
+                if !source.is_absolute()
+                    || (policy == ConflictPolicy::Fail && !names.insert(name))
+                {
                     return Err(Issue::InvalidPath);
                 }
-                available(client, &join(directory, name)?).await?;
+                if policy == ConflictPolicy::Fail {
+                    available(client, &join(directory, name)?).await?;
+                }
             }
             stage.path = join(
                 directory,
@@ -625,6 +829,7 @@ pub(super) async fn upload(
         stop,
         directory,
         sources,
+        policy,
         &mut stage,
         &mut outcome,
     )
@@ -686,7 +891,7 @@ pub(super) async fn download(
     };
     let mut transfer = Transfer::new(client, &mut notify);
     outcome.issue = stop
-        .run(transfer.download_entry(path, &stage, name, 0, Some(expected)))
+        .run(transfer.download_entry(stop, path, &stage, name, 0, Some(expected)))
         .await
         .err();
     if outcome.issue.is_none() {
@@ -784,10 +989,12 @@ mod tests {
         fs::write(&local_file, &bytes).unwrap();
         fs::write(source.join(".hidden"), b"hidden\n").unwrap();
         let (_online, offline) = watch::channel(false);
+        let (_pause_tx, paused) = watch::channel(false);
         let stop = Stop {
             user: CancellationToken::new(),
             session: CancellationToken::new(),
             offline,
+            paused,
         };
         let remote_dir = remote.to_str().unwrap();
         let mut sent = 0;
@@ -796,6 +1003,7 @@ mod tests {
             &stop,
             remote_dir,
             vec![source.clone(), local_file.clone()],
+            ConflictPolicy::Fail,
             |progress| sent = progress.bytes,
         )
         .await;
@@ -858,11 +1066,89 @@ mod tests {
             Some(Issue::Exists)
         );
         assert_eq!(
-            upload(client, &stop, remote_dir, vec![local_file.clone()], |_| {})
-                .await
-                .issue,
+            upload(
+                client,
+                &stop,
+                remote_dir,
+                vec![local_file.clone()],
+                ConflictPolicy::Fail,
+                |_| {}
+            )
+            .await
+            .issue,
             Some(Issue::Exists)
         );
+        let renamed = upload(
+            client,
+            &stop,
+            remote_dir,
+            vec![local_file.clone()],
+            ConflictPolicy::Rename,
+            |_| {},
+        )
+        .await;
+        assert_eq!(renamed.issue, None, "{renamed:?}");
+        assert_eq!(renamed.completed, 1);
+        let expected_renamed = {
+            let (stem, ext) = split_conflict_name(local_file.file_name().unwrap().to_str().unwrap());
+            format!("{stem} (1){ext}")
+        };
+        assert_eq!(renamed.item.as_deref(), Some(expected_renamed.as_str()));
+        assert_eq!(fs::read(remote.join(&expected_renamed)).unwrap(), bytes);
+
+        // Counterexample regression: duplicate basenames from two different local folders
+        // in one batch must stage cleanly without colliding under ConflictPolicy::Rename.
+        let dup_a = base.join("dup-a");
+        let dup_b = base.join("dup-b");
+        fs::create_dir(&dup_a).unwrap();
+        fs::create_dir(&dup_b).unwrap();
+        let dup_file_a = dup_a.join("config.yaml");
+        let dup_file_b = dup_b.join("config.yaml");
+        fs::write(&dup_file_a, b"v1").unwrap();
+        fs::write(&dup_file_b, b"v2").unwrap();
+        let batch = upload(
+            client,
+            &stop,
+            remote_dir,
+            vec![dup_file_a, dup_file_b.clone()],
+            ConflictPolicy::Rename,
+            |_| {},
+        )
+        .await;
+        assert_eq!(batch.issue, None, "{batch:?}");
+        assert_eq!(batch.completed, 2);
+        assert_eq!(fs::read(remote.join("config.yaml")).unwrap(), b"v1");
+        assert_eq!(fs::read(remote.join("config (1).yaml")).unwrap(), b"v2");
+
+        // Overwrite replaces existing regular file atomically, but refuses to overwrite a directory.
+        let overwritten = upload(
+            client,
+            &stop,
+            remote_dir,
+            vec![dup_file_b],
+            ConflictPolicy::Overwrite,
+            |_| {},
+        )
+        .await;
+        assert_eq!(overwritten.issue, None, "{overwritten:?}");
+        assert_eq!(fs::read(remote.join("config.yaml")).unwrap(), b"v2");
+
+        let dir_collision = base.join("dir-collision");
+        fs::create_dir(&dir_collision).unwrap();
+        let file_named_like_remote_folder =
+            dir_collision.join(remote_folder.file_name().unwrap());
+        fs::write(&file_named_like_remote_folder, b"cannot overwrite dir").unwrap();
+        let refused_dir_overwrite = upload(
+            client,
+            &stop,
+            remote_dir,
+            vec![file_named_like_remote_folder],
+            ConflictPolicy::Overwrite,
+            |_| {},
+        )
+        .await;
+        assert_eq!(refused_dir_overwrite.issue, Some(Issue::Exists));
+        assert!(remote_folder.is_dir());
 
         rejects_links_and_cleans_up(client, &stop, &remote_folder, &local_file, &output).await;
     }
@@ -900,6 +1186,7 @@ mod tests {
             stop,
             remote_dir,
             vec![rejected_folder.clone()],
+            ConflictPolicy::Fail,
             |_| {},
         )
         .await;
@@ -907,9 +1194,16 @@ mod tests {
         assert!(!remote.join("with-link").exists());
         assert!(staging_is_empty(remote));
 
-        let cancelled = upload(client, stop, remote_dir, vec![rejected_folder], |_| {
-            stop.user.cancel();
-        })
+        let cancelled = upload(
+            client,
+            stop,
+            remote_dir,
+            vec![rejected_folder],
+            ConflictPolicy::Fail,
+            |_| {
+                stop.user.cancel();
+            },
+        )
         .await;
         assert_eq!(cancelled.issue, Some(Issue::Cancelled));
         assert_eq!(cancelled.residue, None);

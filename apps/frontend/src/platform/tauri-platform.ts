@@ -300,14 +300,19 @@ export class TauriPlatform implements NodalStudioPlatform {
       }
     },
     readRemotePath: (sessionId, path, expectedKind) => invoke("terminal_read_remote_path", { sessionId, path, expectedKind }),
+    discoverRemotePorts: (sessionId) => invoke("terminal_discover_remote_ports", { sessionId }),
+    measureSshRtt: (sessionId) => invoke("terminal_measure_ssh_rtt", { sessionId }),
+    suggestInlineAiCommand: (input) => invoke("terminal_inline_ai_suggest", { input }),
     remoteTransfers: /Mac|Linux/i.test(navigator.platform) ? {
       listenForDrop: (callback) => listen<TerminalRemoteDrop>("terminal-remote-drop", (event) => callback(event.payload),
         { target: { kind: "Webview", label: "main" } }),
+      consumeLocalDrop: (token) => invoke("terminal_consume_local_drop", { token }),
       start: (sessionId, id, request, onProgress) => {
         const progress = new Channel<TerminalRemoteTransferProgress>();
         progress.onmessage = onProgress;
         return invoke("terminal_transfer_remote_files", { sessionId, id, request, onProgress: progress });
       },
+      pause: (sessionId, id, paused) => invoke("terminal_pause_remote_transfer", { sessionId, id, paused }),
       cancel: (sessionId, id) => invoke("terminal_cancel_remote_transfer", { sessionId, id }),
     } : undefined,
     resolveLocalPath: (sessionId, path, cwd) => invoke("terminal_resolve_local_path", { sessionId, path, cwd }),
@@ -334,6 +339,14 @@ export class TauriPlatform implements NodalStudioPlatform {
       listen<HostTunnelRuntime>("nodalstudio-ops-tunnel-status", (event) =>
         callback(event.payload),
       ),
+    checkHostKey: (hostId) => invoke("ops_check_host_key", { hostId }),
+    trustHostKey: (hostId, expectedFingerprint, hostEntry, replaceExisting) =>
+      invoke("ops_trust_host_key", { hostId, expectedFingerprint, hostEntry, replaceExisting }),
+    savePrivilegeSecret: (scopeId, kind, secret) =>
+      invoke("ops_save_privilege_secret", { scopeId, kind, secret }),
+    hasPrivilegeSecret: (scopeId) => invoke("ops_has_privilege_secret", { scopeId }),
+    fillPrivilegeSecret: (sessionId, scopeId, kind) => invoke("ops_fill_privilege_secret", { sessionId, scopeId, kind }),
+    deletePrivilegeSecret: (scopeId, kind) => invoke("ops_delete_privilege_secret", { scopeId, kind }),
   };
 
   readonly browserBridge: BrowserBridgePlatform = createTauriBrowserBridgePlatform();

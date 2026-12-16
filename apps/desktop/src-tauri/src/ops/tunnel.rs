@@ -281,6 +281,7 @@ impl HostTunnels {
 pub(crate) struct OpsTunnelManager {
     next_run_id: AtomicU64,
     hosts: Arc<Mutex<HashMap<Uuid, HostTunnels>>>,
+    suppression: Arc<Mutex<crate::terminal::ssh_pool::ForwardRestoreSuppression>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -638,6 +639,15 @@ impl OpsTunnelManager {
     ) -> Result<HostTunnelRuntime, String> {
         let mut rules = select_tunnel_rules(host, rule_ids)?;
         let host_id = host.id;
+        let snapshot_rev = if let Ok(mut sup) = self.suppression.lock() {
+            for rule in &rules {
+                sup.clear_on_explicit_start(host_id, rule.id);
+            }
+            sup.snapshot_revision()
+        } else {
+            0
+        };
+        let suppression = Arc::clone(&self.suppression);
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancellationToken::new();
         let done = CancellationToken::new();
@@ -757,6 +767,13 @@ impl OpsTunnelManager {
                 }
 
                 if attempt > 0 {
+                    if let Ok(sup) = suppression.lock() {
+                        rules.retain(|rule| !sup.suppressed_since(host_id, rule.id, snapshot_rev));
+                    }
+                    if rules.is_empty() {
+                        report(TunnelConnectionState::Disconnected, &logs, None);
+                        break;
+                    }
                     let wait_secs = BACKOFF_SECONDS
                         .get(attempt.saturating_sub(1))
                         .copied()
@@ -926,18 +943,46 @@ impl OpsTunnelManager {
 
     pub(crate) fn disconnect(&self, app: &AppHandle, host_id: Uuid) {
         if let Ok(mut hosts) = self.hosts.lock() {
-            hosts
+            let stopped = hosts
                 .entry(host_id)
                 .or_insert_with(|| HostTunnels::new(host_id))
                 .stop(Some(app));
+            if let Ok(mut sup) = self.suppression.lock() {
+                for run in stopped.values() {
+                    for &rule_id in &run.rule_ids {
+                        sup.record_stop(host_id, rule_id);
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn disconnect_all(&self, app: Option<&AppHandle>) {
         if let Ok(mut hosts) = self.hosts.lock() {
-            for host in hosts.values_mut().filter(|host| !host.runs.is_empty()) {
-                host.stop(app);
+            let mut stopped_entries: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
+            for (&host_id, host) in hosts.iter_mut().filter(|(_, host)| !host.runs.is_empty()) {
+                let stopped = host.stop(app);
+                let rule_ids = stopped
+                    .values()
+                    .flat_map(|run| run.rule_ids.iter().copied())
+                    .collect::<Vec<_>>();
+                if !rule_ids.is_empty() {
+                    stopped_entries.push((host_id, rule_ids));
+                }
             }
+            if let Ok(mut sup) = self.suppression.lock() {
+                for (host_id, rule_ids) in stopped_entries {
+                    for rule_id in rule_ids {
+                        sup.record_stop(host_id, rule_id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn purge_host(&self, host_id: Uuid) {
+        if let Ok(mut sup) = self.suppression.lock() {
+            sup.purge_host(host_id);
         }
     }
 }

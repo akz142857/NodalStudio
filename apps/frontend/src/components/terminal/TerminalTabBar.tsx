@@ -16,17 +16,31 @@ import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
 import { collectPaneIds, formatTabTitle } from "./terminal-tree";
 import { useLocalPreviewPorts } from "./terminal-preview-ports";
+import type { SavedLocalTerminalProfile } from "./terminal-local-profiles";
 import type { TerminalPaneModel, TerminalTabModel } from "./terminal-types";
+
+export interface TabScopeOption {
+  value: string;
+  label: string;
+}
 
 export interface TerminalTabBarProps {
   tabs: TerminalTabModel[];
+  totalTabCount?: number;
+  tabScope?: string;
+  tabScopeOptions?: TabScopeOption[];
+  onChangeTabScope?: (scope: string) => void;
+  onTileOpenTerminals?: () => void;
   activeTabId: string | undefined;
   panes: Record<string, TerminalPaneModel>;
   profiles: TerminalShellProfile[];
+  savedProfiles?: SavedLocalTerminalProfile[];
   renamingTabId: string | undefined;
   activeProjectName?: string;
   onSelectTab: (tabId: string) => void;
   onCreateTab: (shell?: string) => void;
+  onLaunchSavedProfile?: (profile: SavedLocalTerminalProfile) => void;
+  onManageLocalProfiles?: () => void;
   onCloseTab: (tabId: string) => void;
   onOpenTabMenu: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, tab: TerminalTabModel) => void;
   onStartRename: (tabId: string) => void;
@@ -37,6 +51,12 @@ export interface TerminalTabBarProps {
   onSplitDown: () => void;
   onOpenSearch: () => void;
   onOpenPreviewUrl?: (url: string) => void;
+  quickBarOpen?: boolean;
+  onToggleQuickBar?: () => void;
+  onOpenCommandPalette?: () => void;
+  onOpenRemotePorts?: () => void;
+  broadcastActiveCount?: number;
+  onToggleBroadcastForTab?: () => void;
   remoteFilesButtonRef?: Ref<HTMLButtonElement>;
   remoteFiles?: { expanded: boolean; transferring?: boolean; controls: string; onToggle: (event: MouseEvent<HTMLButtonElement>) => void };
 }
@@ -98,13 +118,21 @@ interface DragGhostState {
 
 export function TerminalTabBar({
   tabs,
+  totalTabCount,
+  tabScope = "all",
+  tabScopeOptions = [],
+  onChangeTabScope,
+  onTileOpenTerminals,
   activeTabId,
   panes,
   profiles,
+  savedProfiles = [],
   renamingTabId,
   activeProjectName,
   onSelectTab,
   onCreateTab,
+  onLaunchSavedProfile,
+  onManageLocalProfiles,
   onCloseTab,
   onOpenTabMenu,
   onStartRename,
@@ -115,6 +143,12 @@ export function TerminalTabBar({
   onSplitDown,
   onOpenSearch,
   onOpenPreviewUrl,
+  quickBarOpen = false,
+  onToggleQuickBar,
+  onOpenCommandPalette,
+  onOpenRemotePorts,
+  broadcastActiveCount = 0,
+  onToggleBroadcastForTab,
   remoteFilesButtonRef,
   remoteFiles,
 }: TerminalTabBarProps) {
@@ -265,6 +299,7 @@ export function TerminalTabBar({
         data-status={activePane?.status}
         data-progress-state={progress?.state}
         data-attention={tab.attention || undefined}
+        data-unread={(!tab.attention && tab.unreadOutput && !selected) || undefined}
         data-dragging={isDragging || undefined}
         style={tabStyle}
         title={tab.kind === "markdown" ? tab.document.path : activePane?.cwd ? `${title} — ${activePane.cwd}` : title}
@@ -333,6 +368,10 @@ export function TerminalTabBar({
           <span className="terminal-tab-attention-dot" aria-hidden="true" />
         )}
 
+        {!tab.attention && tab.unreadOutput && !selected && !isRenaming && (
+          <span className="terminal-tab-unread-dot" aria-hidden="true" />
+        )}
+
         {paneIds.length > 1 && !isRenaming && (
           <span className="terminal-tab-pane-count" aria-label={t("terminal.paneCount", { value0: paneIds.length })}>
             {paneIds.length}
@@ -381,6 +420,30 @@ export function TerminalTabBar({
       role={tabs.length ? "tablist" : undefined}
       aria-label={tabs.length ? t("terminal.tabsLabel") : undefined}
     >
+      {onChangeTabScope && tabScopeOptions.length > 2 && (
+        <div className="terminal-scope-filter">
+          <select
+            className="terminal-scope-select"
+            aria-label={t("terminal.scope.label")}
+            value={tabScope}
+            onChange={(event) => onChangeTabScope(event.target.value)}
+          >
+            {tabScopeOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+          {tabScope !== "all" && totalTabCount !== undefined && (
+            <button
+              type="button"
+              className="terminal-scope-reset"
+              title={t("terminal.scope.showAll")}
+              onClick={() => onChangeTabScope("all")}
+            >
+              {tabs.length}/{totalTabCount} ×
+            </button>
+          )}
+        </div>
+      )}
       {pinnedTabs.length > 0 && (
         <div className="terminal-tabbar-pinned">{pinnedTabs.map(renderTab)}</div>
       )}
@@ -435,13 +498,30 @@ export function TerminalTabBar({
               {profileMenuAnchor && (
                 <SchemaObjectMenu anchor={profileMenuAnchor} name={t("terminal.chooseShellProfile")} showName={false}
                   className="terminal-profile-popover"
-                  actions={profiles.map((profile) => ({
-                    id: profile.id,
-                    label: profile.label,
-                    leading: <ActionIcon name="terminal" />,
-                    trailing: profile.isDefault ? <span className="terminal-profile-default">{t("terminal.defaultBadge")}</span> : undefined,
-                    run: () => onCreateTab(profile.path),
-                  }))}
+                  actions={[
+                    ...profiles.map((profile) => ({
+                      id: profile.id,
+                      label: profile.label,
+                      leading: <ActionIcon name="terminal" />,
+                      trailing: profile.isDefault ? <span className="terminal-profile-default">{t("terminal.defaultBadge")}</span> : undefined,
+                      run: () => onCreateTab(profile.path),
+                    })),
+                    ...savedProfiles.map((saved, index) => ({
+                      id: saved.id,
+                      label: saved.name,
+                      description: saved.cwd,
+                      leading: <ActionIcon name="folder" />,
+                      separatorBefore: index === 0 && profiles.length > 0,
+                      run: () => onLaunchSavedProfile?.(saved),
+                    })),
+                    ...(onManageLocalProfiles ? [{
+                      id: "__manage_local_profiles__",
+                      label: t("terminal.localProfiles.manage"),
+                      leading: <ActionIcon name="edit" />,
+                      separatorBefore: true,
+                      run: onManageLocalProfiles,
+                    }] : []),
+                  ]}
                   onClose={(restoreFocus) => {
                     setProfileMenuAnchor(undefined);
                     if (restoreFocus) profileMenuAnchor.focus({ preventScroll: true });
@@ -470,6 +550,70 @@ export function TerminalTabBar({
 
         {tabs.length > 0 && (
           <>
+            {onOpenRemotePorts && (
+              <button
+                type="button"
+                className="terminal-bar-button"
+                aria-label={t("terminal.remotePorts.title")}
+                title={t("terminal.remotePorts.title")}
+                onClick={onOpenRemotePorts}
+              >
+                <ActionIcon name="tunnel" />
+              </button>
+            )}
+            {onToggleBroadcastForTab && (
+              <button
+                type="button"
+                className="terminal-bar-button"
+                data-active={broadcastActiveCount > 0 || undefined}
+                aria-pressed={broadcastActiveCount > 0}
+                aria-label={t("terminal.sync.toggleButton")}
+                title={broadcastActiveCount > 0
+                  ? t("terminal.sync.activeCount", { count: broadcastActiveCount })
+                  : t("terminal.sync.toggleButton")}
+                onClick={onToggleBroadcastForTab}
+              >
+                <ActionIcon name="relationships" />
+                {broadcastActiveCount > 0 && (
+                  <span className="terminal-bar-count-badge">{broadcastActiveCount}</span>
+                )}
+              </button>
+            )}
+            {onToggleQuickBar && (
+              <button
+                type="button"
+                className="terminal-bar-button"
+                data-active={quickBarOpen || undefined}
+                aria-pressed={quickBarOpen}
+                aria-label={t("terminal.quickCommands.toggleBar")}
+                title={t("terminal.quickCommands.toggleBar")}
+                onClick={onToggleQuickBar}
+              >
+                <ActionIcon name="bolt" />
+              </button>
+            )}
+            {onTileOpenTerminals && (
+              <button
+                type="button"
+                className="terminal-bar-button"
+                aria-label={t("terminal.tile.action")}
+                title={t("terminal.tile.action")}
+                onClick={onTileOpenTerminals}
+              >
+                <ActionIcon name="grid" />
+              </button>
+            )}
+            {onOpenCommandPalette && (
+              <button
+                type="button"
+                className="terminal-bar-button"
+                aria-label={t("terminal.palette.title")}
+                title={t("terminal.palette.title")}
+                onClick={onOpenCommandPalette}
+              >
+                <ActionIcon name="keyboard" />
+              </button>
+            )}
             {remoteFiles && (
               <IconButton
                 ref={remoteFilesButtonRef}

@@ -1,6 +1,8 @@
 //! Ops SSH host and tunnel management.
 pub(crate) mod catalog;
 pub(crate) mod credentials;
+pub(crate) mod host_key;
+pub(crate) mod privilege;
 #[cfg(any(test, not(feature = "sandboxed-ops-ssh")))]
 pub(crate) mod ssh_config;
 pub(crate) mod tunnel;
@@ -133,6 +135,7 @@ pub(crate) fn apply_synced_catalog_ops(
         for host_id in delete_host_ids {
             if catalog.delete_host(*host_id) {
                 credentials::delete_secret(*host_id);
+                privilege::delete_scope_secrets(&host_id.to_string());
             }
         }
         catalog.save(&path)
@@ -140,6 +143,7 @@ pub(crate) fn apply_synced_catalog_ops(
     if let Some(state) = app.try_state::<OpsState>() {
         for host_id in delete_host_ids {
             state.tunnels.disconnect(app, *host_id);
+            state.tunnels.purge_host(*host_id);
         }
         let _guard = state
             .catalog_lock
@@ -379,10 +383,12 @@ pub(crate) async fn ops_delete_host(
     host_id: Uuid,
 ) -> Result<bool, String> {
     state.tunnels.disconnect(&app, host_id);
+    state.tunnels.purge_host(host_id);
     let lock = Arc::clone(&state.catalog_lock);
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         credentials::delete_secret(host_id);
+        privilege::delete_scope_secrets(&host_id.to_string());
         let _guard = lock
             .lock()
             .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;

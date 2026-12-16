@@ -1,6 +1,7 @@
 use super::{Path, PathBuf, Serialize, Value, json};
 use crate::code_view::files::{
-    open_nested_directory, open_regular_file_nofollow, read_document_media, relative_path,
+    compare_file_names, open_nested_directory, open_regular_file_nofollow, read_document_media,
+    relative_path,
 };
 use crate::text_file::{self, Document, MAX_TEXT, publish_new};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -187,22 +188,24 @@ pub(super) fn list_cancellable(
         };
         if kind.is_dir() || kind.is_file() {
             bytes += child.len();
-            entries.push((!kind.is_dir(), child.to_lowercase(), child));
+            entries.push(Entry {
+                path: child,
+                folder: kind.is_dir(),
+            });
         }
         if entries.len() > MAX_ENTRIES || bytes > MAX_PATH_BYTES {
             return Err("large".into());
         }
     }
-    // Preserve folder-first, case-folded order and its original-name tie
-    // breaker without cloning every path a second time for the sort key.
-    entries.sort_unstable();
-    Ok(entries
-        .into_iter()
-        .map(|(file, _, path)| Entry {
-            path,
-            folder: !file,
-        })
-        .collect())
+    // Preserve folder-first, VS Code-style natural case-insensitive order.
+    entries.sort_unstable_by(|a, b| {
+        let a_leaf = a.path.rsplit_once('/').map_or(a.path.as_str(), |(_, n)| n);
+        let b_leaf = b.path.rsplit_once('/').map_or(b.path.as_str(), |(_, n)| n);
+        b.folder
+            .cmp(&a.folder)
+            .then_with(|| compare_file_names(a_leaf, b_leaf))
+    });
+    Ok(entries)
 }
 
 #[cfg(test)]

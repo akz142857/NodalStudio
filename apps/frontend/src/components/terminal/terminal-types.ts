@@ -43,6 +43,7 @@ export interface TerminalPaneModel {
   requestedCwd?: string;
   requestedRelativePath?: string;
   requestedShell?: string;
+  pendingStartupCommand?: string;
   sshHostId?: string;
   sshHostName?: string;
   sshSessionNumber?: number;
@@ -96,6 +97,7 @@ interface TerminalTabBase {
   pinned: boolean;
   color: TerminalTabColor;
   attention?: boolean;
+  unreadOutput?: boolean;
   createdAt: number;
 }
 
@@ -119,11 +121,14 @@ export interface TerminalPaneController {
   fit(): void;
   clear(): void;
   copySelection(): boolean;
+  getSelection?(): string;
   pasteText(text: string): void;
+  writeRawInput?(data: string): void;
   isInputPaused?(): boolean;
   pasteCommand?(command: string): boolean;
   isBracketedPasteEnabled?(): boolean;
   isAtShellPrompt?(): boolean;
+  isAtPrivilegePrompt?(): boolean;
   hasPendingInput?(): boolean;
   inputRevision?(): number;
   isCommandRunning?(): boolean;

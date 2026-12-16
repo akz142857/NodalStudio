@@ -1,14 +1,17 @@
 //! Integrated PTY terminal manager and Tauri IPC commands.
 pub(crate) mod command_policy;
+pub(crate) mod inline_ai;
 mod links;
 mod process;
 pub(crate) mod remote_files;
+pub(crate) mod remote_ports;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod remote_transfer;
 pub(crate) mod screenshot;
 mod session;
 pub(crate) mod shell;
 mod ssh_channel;
+pub(crate) mod ssh_pool;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -82,7 +85,7 @@ pub(crate) struct TerminalState {
 }
 
 impl TerminalState {
-    fn get(&self, session_id: Uuid) -> Result<Arc<PtySession>, String> {
+    pub(crate) fn get(&self, session_id: Uuid) -> Result<Arc<PtySession>, String> {
         let sessions = self
             .sessions
             .lock()

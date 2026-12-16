@@ -4,7 +4,7 @@ import { useI18n } from "../../i18n";
 import type { TerminalRemoteTransferPlatform, TerminalRemoteTransferRequest } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
-import { cancelRemoteTransfer, discardRemoteTransfer, type RemoteTransferStore } from "./terminal-remote-transfer-store";
+import { cancelRemoteTransfer, discardRemoteTransfer, togglePauseRemoteTransfer, type RemoteTransferStore } from "./terminal-remote-transfer-store";
 
 const messages = {
   busy: "terminal.transfer.busy",
@@ -68,7 +68,7 @@ export function TerminalRemoteTransferStatus({ store, platform, sessionId, onBro
   else if (outcome) {
     heading = download ? t("terminal.transfer.downloaded") : outcome.completed === 1 ? t("terminal.transfer.uploaded")
       : t("terminal.transfer.uploadedMany", { count: outcome.completed });
-  } else heading = t(job.cancelling ? "terminal.transfer.cancelling" : !progress ? "terminal.transfer.preparing"
+  } else heading = t(job.cancelling ? "terminal.transfer.cancelling" : job.paused ? "terminal.transfer.paused" : !progress ? "terminal.transfer.preparing"
     : download ? "terminal.transfer.downloading" : "terminal.transfer.uploading");
 
   return <div className="terminal-transfer-status" data-state={state}>
@@ -92,6 +92,11 @@ export function TerminalRemoteTransferStatus({ store, platform, sessionId, onBro
       {outcome?.residue && <span role="alert">{t("terminal.transfer.residue")} <bdi>{outcome.residue}</bdi></span>}
     </div>
     {(outcome || progress) && <div className="terminal-transfer-actions">
+      {!outcome && typeof platform.pause === "function" && (
+        <Button size="small" variant="ghost" disabled={job.cancelling} onClick={() => void togglePauseRemoteTransfer(store, platform, sessionId)}>
+          {t(job.paused ? "terminal.transfer.resume" : "terminal.transfer.pause")}
+        </Button>
+      )}
       {!outcome && <Button size="small" disabled={job.cancelling} onClick={() => void cancelRemoteTransfer(store, platform, sessionId)}>
         {t("terminal.transfer.cancel")}
       </Button>}

@@ -2,6 +2,7 @@ import type { CodeChangeComparison, CodeReviewChange, CodeReviewChanges } from "
 import type { NoteStatus } from "./CodeFileReview";
 import type { GitReviewScope } from "./CodeGitReviewControls";
 import { reviewHistory, saveReviewNote, type ReviewNote } from "./code-review-notes";
+import { compareRelativePaths } from "./file-sort";
 
 export function versionReviewStatus(history: ReviewNote[], evidence: string | null, comparison?: CodeChangeComparison): NoteStatus {
   return history.find((note) => note.evidence === evidence)?.status
@@ -20,7 +21,7 @@ export function changesInScope(changes: CodeReviewChanges | undefined, scope: Gi
   // Both versions remain available. In the combined list the working-tree
   // version opens first for a path that has both changes.
   return [...new Map([...(changes.staged ?? []), ...(changes.unstaged ?? [])].map((entry) => [entry.path, entry])).values()]
-    .sort((left, right) => left.path.localeCompare(right.path));
+    .sort((left, right) => compareRelativePaths(left.path, right.path));
 }
 
 

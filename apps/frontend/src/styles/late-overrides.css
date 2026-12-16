@@ -342,13 +342,13 @@ html[data-macos-titlebar="overlay"] .page-loading-overlay > [role="status"] { pa
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
-  :is(.ds-menu-surface, .canvas-command-bar, .workspace-receipts, .agents-handoff-review, .terminal-command-review) {
+  :is(.ds-menu-surface, .canvas-command-bar, .workspace-receipt-item, .agents-handoff-review, .terminal-command-review) {
     background: var(--ds-surface);
     backdrop-filter: none;
     border: 1px solid currentcolor;
   }
 
-  :is(.ds-menu-surface, .canvas-command-bar, .workspace-receipts, .agents-handoff-review, .terminal-command-review) button:focus-visible {
+  :is(.ds-menu-surface, .canvas-command-bar, .workspace-receipt-item, .agents-handoff-review, .terminal-command-review) button:focus-visible {
     outline: 2px solid currentcolor;
     outline-offset: -3px;
   }

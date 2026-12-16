@@ -311,3 +311,42 @@ export function formatTabTitle(
   if (cwdLabel) return cwdLabel;
   return active.shellName || "~";
 }
+
+function chainSplitNodes(
+  nodes: readonly SplitNode[],
+  direction: "horizontal" | "vertical",
+  makeSplitId: () => string,
+): SplitNode {
+  if (nodes.length === 1) return nodes[0];
+  const first = nodes[0];
+  const rest = chainSplitNodes(nodes.slice(1), direction, makeSplitId);
+  const ratio = clampSplitRatio(1 / nodes.length);
+  return {
+    kind: "split",
+    splitId: makeSplitId(),
+    direction,
+    ratio,
+    first,
+    second: rest,
+  };
+}
+
+/**
+ * Builds a balanced ceil(sqrt(N)) tiled grid SplitNode from 1..16 live paneIds
+ * without unmounting or reconnecting any underlying PTY/SSH sessions.
+ */
+export function buildTiledSplitTree(
+  paneIds: readonly string[],
+  makeSplitId: () => string,
+): SplitNode | undefined {
+  const limited = paneIds.slice(0, 16);
+  if (limited.length === 0) return undefined;
+  if (limited.length === 1) return { kind: "pane", paneId: limited[0] };
+  const cols = Math.ceil(Math.sqrt(limited.length));
+  const rowNodes: SplitNode[] = [];
+  for (let i = 0; i < limited.length; i += cols) {
+    const slice = limited.slice(i, i + cols).map<SplitNode>((paneId) => ({ kind: "pane", paneId }));
+    rowNodes.push(chainSplitNodes(slice, "horizontal", makeSplitId));
+  }
+  return chainSplitNodes(rowNodes, "vertical", makeSplitId);
+}

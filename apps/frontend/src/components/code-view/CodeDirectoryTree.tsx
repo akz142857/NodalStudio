@@ -10,6 +10,7 @@ export type { InlineEntryEdit } from "./FileTreeEntry";
 import type { ReadingMode } from "./code-review-checks";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { treeEntryKey, type ChangedPaths, type TreeEntry } from "./code-directory-tree-utils";
+import { compareFileNames } from "./file-sort";
 
 const fileStatusMarker: Record<CodeReviewChange["kind"], string> = {
   added: "A", modified: "M", deleted: "D", renamed: "R", conflict: "!",
@@ -167,8 +168,8 @@ const DirectoryBranch = memo(function DirectoryBranch({
     const present = new Set(workingEntries.map(treeEntryKey));
     const missing = [...(changed?.values() ?? [])].filter((entry) => !present.has(treeEntryKey(entry)));
     // Changes can contain files absent from the working tree, including a deleted directory's last file.
-    const entries = missing.length === 0 ? workingEntries : [...workingEntries, ...missing].sort((a, b) =>
-      Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name));
+    const entries = [...workingEntries, ...missing].sort((a, b) =>
+      Number(b.directory) - Number(a.directory) || compareFileNames(a.name, b.name));
     const visible = entries.filter((entry) =>
       (showHidden || !entry.name.startsWith(".")) &&
       (!hideGitIgnored || !entry.ignored || changed?.has(treeEntryKey(entry))));

@@ -963,6 +963,9 @@
 .code-review-tree button[data-code-row][data-ignored] :is(.code-review-folder-icon, .code-review-tree-file-icon, .code-review-disclosure, .code-review-compact-prefix) {
   color: inherit;
 }
+.code-review-tree button[data-code-row][data-ignored] .code-review-tree-file-icon {
+  opacity: 0.6;
+}
 .code-review-compact-name { display: flex; align-items: baseline; gap: 3px; min-width: 0; overflow: hidden; }
 .code-review-compact-prefix { flex: 0 1 auto; color: var(--ds-secondary); }
 .code-review-compact-separator { flex: none; color: var(--ds-tertiary); }
