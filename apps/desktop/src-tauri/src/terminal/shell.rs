@@ -219,6 +219,15 @@ pub(crate) fn list_profiles() -> Vec<ShellProfile> {
 const ZSH_INTEGRATION: &str = include_str!("shell-integration.zsh");
 
 #[cfg(all(unix, not(feature = "mac-app-store")))]
+const BASH_INTEGRATION: &str = include_str!("shell-integration.bash");
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+const FISH_INTEGRATION: &str = include_str!("shell-integration.fish");
+
+#[cfg(windows)]
+const POWERSHELL_INTEGRATION: &str = include_str!("shell-integration.ps1");
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
 const ZSH_STARTUP: &str = r#"
 if (( ${+NODAL_ORIGINAL_ZDOTDIR} )); then
   builtin export ZDOTDIR="$NODAL_ORIGINAL_ZDOTDIR"
@@ -247,6 +256,130 @@ pub(crate) fn install_zsh_integration(
     }
     command.env("ZDOTDIR", startup.path().as_os_str());
     Ok(startup)
+}
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+pub(crate) fn install_fish_integration(
+    command: &mut CommandBuilder,
+) -> std::io::Result<tempfile::TempDir> {
+    let startup = tempfile::Builder::new().prefix("nodal-fish-").tempdir()?;
+    let vendor_dir = startup.path().join("fish").join("vendor_conf.d");
+    std::fs::create_dir_all(&vendor_dir)?;
+    std::fs::write(vendor_dir.join("nodalstudio.fish"), FISH_INTEGRATION)?;
+    let existing = command
+        .get_env("XDG_DATA_DIRS")
+        .and_then(|value| value.to_str())
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var("XDG_DATA_DIRS").ok())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+    command.env(
+        "XDG_DATA_DIRS",
+        format!("{}:{existing}", startup.path().display()),
+    );
+    Ok(startup)
+}
+
+#[cfg(all(unix, not(feature = "mac-app-store")))]
+pub(crate) fn prepare_bash_integration(
+    args: &mut Vec<String>,
+    trusted_env: &mut HashMap<String, String>,
+) -> std::io::Result<Option<tempfile::TempDir>> {
+    let simple_interactive = args
+        .iter()
+        .all(|arg| matches!(arg.as_str(), "-l" | "--login" | "-i"));
+    if !simple_interactive {
+        return Ok(None);
+    }
+    let is_login = args.iter().any(|arg| arg == "-l" || arg == "--login");
+    let startup = tempfile::Builder::new().prefix("nodal-bash-").tempdir()?;
+    let rc_path = startup.path().join("init.bash");
+    std::fs::write(&rc_path, BASH_INTEGRATION)?;
+    if is_login {
+        trusted_env.insert("NODAL_BASH_LOGIN".to_owned(), "1".to_owned());
+    }
+    args.clear();
+    args.push("--rcfile".to_owned());
+    args.push(rc_path.to_string_lossy().into_owned());
+    args.push("-i".to_owned());
+    Ok(Some(startup))
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_powershell_integration(
+    args: &mut Vec<String>,
+) -> std::io::Result<Option<tempfile::TempDir>> {
+    let has_script_arg = args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower == "-command" || lower == "-c" || lower == "-file" || lower == "-f"
+    });
+    if has_script_arg {
+        return Ok(None);
+    }
+    let startup = tempfile::Builder::new().prefix("nodal-ps-").tempdir()?;
+    let script_path = startup.path().join("init.ps1");
+    std::fs::write(&script_path, POWERSHELL_INTEGRATION)?;
+    let escaped = script_path.to_string_lossy().replace('\'', "''");
+    args.push("-NoExit".to_owned());
+    args.push("-Command".to_owned());
+    args.push(format!(". '{escaped}'"));
+    Ok(Some(startup))
+}
+
+/// Builds a non-invasive, session-scoped remote SSH bootstrap command that emits
+/// OSC 7 (working directory) and OSC 133 (command boundaries & exit codes) for bash/zsh
+/// without modifying any remote dotfiles (`~/.bashrc`, `~/.zshrc`, `~/.profile`).
+pub(crate) fn remote_ssh_integration_command() -> String {
+    r#"case "${SHELL##*/}" in
+bash)
+  __ns_d=$(mktemp -d 2>/dev/null)
+  if [ -n "$__ns_d" ]; then
+    cat >"$__ns_d/rc" <<'__NODAL_EOF__'
+if [ -r "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile"; elif [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"; elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"; elif [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+rm -rf -- "$__NODAL_RC_DIR" 2>/dev/null
+unset __NODAL_RC_DIR
+__nodal_r=0; __nodal_p=1; __nodal_c=0
+__nodal_enc(){ local s="$1"; s="${s//$'\r'/}"; s="${s//$'\033'/}"; s="${s//$'\007'/}"; s="${s//%/%25}"; s="${s// /%20}"; s="${s//;/%3B}"; s="${s//\?/%3F}"; s="${s//#/%23}"; REPLY="$s"; }
+__nodal_cwd(){ __nodal_enc "$PWD"; printf '\033]7;file://localhost%s\007' "$REPLY"; }
+__nodal_pre(){ [ "$__nodal_p" -eq 1 ] && return; case "$BASH_COMMAND" in __nodal_*) return;; esac; if [ "$__nodal_r" -eq 0 ]; then __nodal_r=1; __nodal_cwd; local raw="${BASH_COMMAND%%$'\n'*}"; __nodal_enc "${raw:0:140}"; printf '\033]133;C;cmd=%s\007' "$REPLY"; fi; }
+__nodal_pstart(){ __nodal_c=$?; __nodal_p=1; if [ "$__nodal_r" -eq 1 ]; then printf '\033]133;D;%d\007' "$__nodal_c"; __nodal_r=0; fi; return "$__nodal_c"; }
+__nodal_pend(){ __nodal_cwd; printf '\033]133;A\007'; __nodal_p=0; return "$__nodal_c"; }
+trap '__nodal_pre' DEBUG
+if [ -z "${PROMPT_COMMAND:-}" ]; then PROMPT_COMMAND="__nodal_pstart;__nodal_pend"; elif [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then PROMPT_COMMAND=("__nodal_pstart" "${PROMPT_COMMAND[@]}" "__nodal_pend"); else PROMPT_COMMAND="__nodal_pstart;${PROMPT_COMMAND};__nodal_pend"; fi
+__NODAL_EOF__
+    export __NODAL_RC_DIR="$__ns_d"
+    exec "$SHELL" --rcfile "$__ns_d/rc" -i
+  fi
+  exec "$SHELL" -l
+  ;;
+zsh)
+  __ns_d=$(mktemp -d 2>/dev/null)
+  if [ -n "$__ns_d" ]; then
+    cat >"$__ns_d/.zshenv" <<'__NODAL_EOF__'
+if (( ${+__NODAL_ORIG_ZDOTDIR} )); then builtin export ZDOTDIR="$__NODAL_ORIG_ZDOTDIR"; else builtin unset ZDOTDIR; fi
+builtin unset __NODAL_ORIG_ZDOTDIR
+rm -rf -- "$__NODAL_RC_DIR" 2>/dev/null; builtin unset __NODAL_RC_DIR
+[ -r "${ZDOTDIR:-$HOME}/.zshenv" ] && builtin source "${ZDOTDIR:-$HOME}/.zshenv"
+if [[ -o interactive ]]; then
+  __nodal_r=0
+  __nodal_enc(){ builtin local s="$1"; s="${s//$'\r'/}"; s="${s//$'\033'/}"; s="${s//$'\007'/}"; s="${s//\%/%25}"; s="${s// /%20}"; s="${s//;/%3B}"; s="${s//\?/%3F}"; s="${s//\#/%23}"; REPLY="$s"; }
+  __nodal_cwd(){ __nodal_enc "$PWD"; builtin printf '\e]7;file://localhost%s\a' "$REPLY"; }
+  __nodal_precmd(){ builtin local -i c=$?; if (( __nodal_r )); then builtin printf '\e]133;D;%d\a' "$c"; __nodal_r=0; fi; __nodal_cwd; builtin printf '\e]133;A\a'; }
+  __nodal_preexec(){ __nodal_cwd; __nodal_r=1; builtin local raw="${1%%$'\n'*}"; __nodal_enc "${raw[1,140]}"; builtin printf '\e]133;C;cmd=%s\a' "$REPLY"; }
+  autoload -Uz add-zsh-hook && add-zsh-hook precmd __nodal_precmd && add-zsh-hook preexec __nodal_preexec
+fi
+__NODAL_EOF__
+    [ -n "${ZDOTDIR+x}" ] && export __NODAL_ORIG_ZDOTDIR="$ZDOTDIR"
+    export __NODAL_RC_DIR="$__ns_d" ZDOTDIR="$__ns_d"
+    exec "$SHELL" -l
+  fi
+  exec "$SHELL" -l
+  ;;
+*)
+  exec "${SHELL:-/bin/sh}" -l
+  ;;
+esac"#
+        .to_owned()
 }
 
 #[cfg(feature = "mac-app-store")]

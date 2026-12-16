@@ -22,6 +22,19 @@ export function discardRemoteTransfer(store: RemoteTransferStore, sessionId: str
   store.setState(jobs, true);
 }
 
+/** Immediately terminates any in-flight transfer on a disconnected session without migrating it across reconnects. */
+export function failRemoteTransferOnDisconnect(store: RemoteTransferStore, sessionId: string) {
+  const job = store.getState()[sessionId];
+  if (!job || job.outcome) return;
+  store.setState({
+    [sessionId]: {
+      ...job,
+      cancelling: false,
+      outcome: transferFailure("connection"),
+    },
+  });
+}
+
 function transferFailure(issue: string): TerminalRemoteTransferOutcome {
   return { completed: 0, issue, item: null, residue: null };
 }

@@ -1162,6 +1162,7 @@ export interface NodalStudioPlatform {
   onWriteAuditFailure?(callback: (id: string) => void): Promise<() => void>;
   onNativeNewTabShortcut?(callback: () => void): Promise<() => void>;
   onNativeToggleInspector?(callback: () => void): Promise<() => void>;
+  onNativeSelectAll?(callback: () => void): Promise<() => void>;
   setWindowThemeBackground?(theme: import("./settings-types").Theme): Promise<void>;
   onWindowFullscreenChange?(callback: (fullscreen: boolean) => void): Promise<() => void>;
   readonly codeView?: CodeViewPlatform;

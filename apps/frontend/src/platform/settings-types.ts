@@ -32,6 +32,7 @@ export interface TerminalSettings {
   defaultCwd?: string;
   customHomeDir?: string;
   useUserShellConfig?: boolean;
+  restoreWorkspaceLayout?: boolean;
 }
 export type BrowserBridgeProfileMode = "ephemeral" | "project";
 export type BrowserBridgeMcpMode = "observe_only" | "interactive";

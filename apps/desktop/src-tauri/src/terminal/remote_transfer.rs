@@ -324,7 +324,9 @@ pub(crate) async fn terminal_transfer_remote_files(
         }
     }
     let session = terminals.get(session_id).map_err(|_| Issue::Connection)?;
-    let (socket, cancelled) = session.ssh_channel().map_err(|_| Issue::Connection)?;
+    let transport = session.ssh_transport().map_err(|_| Issue::Connection)?;
+    let socket = transport.socket_path().to_path_buf();
+    let cancelled = transport.cancellation();
     let offline = app.state::<crate::AppState>().subscribe_offline();
     if crate::ops::is_offline_mode(&app)
         .await

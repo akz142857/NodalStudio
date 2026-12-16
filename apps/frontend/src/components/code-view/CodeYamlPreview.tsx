@@ -1475,7 +1475,7 @@ export function CodeYamlPreview({
 
     <div className="code-review-reader-body">
       <div className="code-review-yaml-frame">
-        <article className="code-review-yaml-content" aria-label={t("codeReview.preview")}>
+        <article className="code-review-yaml-content" aria-label={t("codeReview.preview")} data-select-all-scope="true">
           {!parsed.ok ? (
             <div className="code-yaml-error-card" role="alert">
               <div className="code-yaml-error-head">

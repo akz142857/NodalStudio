@@ -15,6 +15,8 @@ const NEW_TAB_EVENT: &str = "nodalstudio-native-new-tab";
 const NEW_TAB_LABEL: &str = "New Tab";
 const TOGGLE_INSPECTOR: &str = "workspace-toggle-inspector";
 const TOGGLE_INSPECTOR_EVENT: &str = "nodalstudio-native-toggle-inspector";
+const SELECT_ALL: &str = "workspace-select-all";
+const SELECT_ALL_EVENT: &str = "nodalstudio-native-select-all";
 const QUIT: &str = "application-quit";
 const CODE_VIEW_EVENT: &str = "nodalstudio-native-code-view";
 const PALETTE: &str = "code-command-palette";
@@ -118,6 +120,7 @@ fn menu_action_for_id(id: &str) -> Option<MenuAction> {
         WRAP => Some(MenuAction::CodeView("word-wrap")),
         NEW_TAB => Some(MenuAction::EmitToMain(NEW_TAB_EVENT)),
         TOGGLE_INSPECTOR => Some(MenuAction::EmitToMain(TOGGLE_INSPECTOR_EVENT)),
+        SELECT_ALL => Some(MenuAction::EmitToMain(SELECT_ALL_EVENT)),
         CLOSE => Some(MenuAction::EmitToMain(CLOSE_EVENT)),
         CLOSE_WINDOW => Some(MenuAction::CloseWindow),
         QUIT => Some(MenuAction::Quit),
@@ -137,6 +140,29 @@ fn remove_close_window_item(submenu: &Submenu<Wry>) -> tauri::Result<()> {
             .is_some_and(|text| text.eq_ignore_ascii_case("Close Window"));
         if is_close {
             submenu.remove(&item)?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn replace_select_all_item(app: &AppHandle, submenu: &Submenu<Wry>) -> tauri::Result<()> {
+    for (index, item) in submenu.items()?.into_iter().enumerate() {
+        let title = item
+            .as_predefined_menuitem()
+            .and_then(|predefined| predefined.text().ok())
+            .or_else(|| {
+                item.as_menuitem()
+                    .and_then(|menu_item| menu_item.text().ok())
+            });
+        if let Some(title) = title
+            && title.eq_ignore_ascii_case("Select All")
+        {
+            submenu.remove(&item)?;
+            submenu.insert(
+                &MenuItem::with_id(app, SELECT_ALL, title, true, Some("Cmd+A"))?,
+                index,
+            )?;
             return Ok(());
         }
     }
@@ -178,6 +204,9 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 true,
                 Some("Cmd+W"),
             )?)?;
+        } else if submenu.text()? == "Edit" {
+            // Route Cmd+A through the webview so virtualized editors and scoped previews select cleanly.
+            replace_select_all_item(app, submenu)?;
         } else if submenu.text()? == "View" {
             app.manage(CodeViewMenu::new(app, submenu)?);
             submenu.append(&MenuItem::with_id(
@@ -232,7 +261,7 @@ pub(crate) fn quit_from_keyboard(app: AppHandle) {
 mod tests {
     use super::{
         CLOSE, CLOSE_EVENT, CLOSE_WINDOW, MenuAction, NEW_TAB, NEW_TAB_EVENT, NEW_TAB_LABEL, QUIT,
-        TOGGLE_INSPECTOR, TOGGLE_INSPECTOR_EVENT, menu_action_for_id,
+        SELECT_ALL, SELECT_ALL_EVENT, TOGGLE_INSPECTOR, TOGGLE_INSPECTOR_EVENT, menu_action_for_id,
     };
 
     #[test]
@@ -284,5 +313,10 @@ mod tests {
             TOGGLE_INSPECTOR_EVENT,
             "nodalstudio-native-toggle-inspector"
         );
+        assert_eq!(
+            menu_action_for_id(SELECT_ALL),
+            Some(MenuAction::EmitToMain(SELECT_ALL_EVENT))
+        );
+        assert_eq!(SELECT_ALL_EVENT, "nodalstudio-native-select-all");
     }
 }

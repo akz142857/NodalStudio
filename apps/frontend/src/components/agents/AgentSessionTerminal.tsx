@@ -12,6 +12,7 @@ import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { SCOPED_SELECT_ALL_EVENT } from "../editor-selection";
 import { stripTerminalControlChars } from "./renderer";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { usesAppleKeyboard } from "../command-shortcuts";
@@ -427,6 +428,11 @@ export function AgentSessionTerminal({
     const resizeObserver = new ResizeObserver(() => {
       safeFit();
     });
+    const handleScopedSelectAll = (event: Event) => {
+      event.preventDefault();
+      term.selectAll();
+    };
+    container.addEventListener(SCOPED_SELECT_ALL_EVENT, handleScopedSelectAll);
     resizeObserver.observe(container);
 
     const contextClick = attachTerminalContextClick(container, apple);
@@ -537,6 +543,7 @@ export function AgentSessionTerminal({
         ackFlushTimer = undefined;
       }
       contextClick.dispose();
+      container.removeEventListener(SCOPED_SELECT_ALL_EVENT, handleScopedSelectAll);
       resizeObserver.disconnect();
       osc52Disposable?.dispose();
       selectionDisposable.dispose();

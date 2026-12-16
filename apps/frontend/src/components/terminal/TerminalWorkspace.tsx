@@ -14,7 +14,7 @@ import type { CodeReviewPlatform } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { OpsPlatform } from "../../platform/ops";
 import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
-import type { TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
+import type { TerminalCommandRiskAssessment, TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "../agents/renderer";
 import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
@@ -24,16 +24,22 @@ import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
 import { formatCommandShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
 import { writeTerminalClipboard } from "./terminal-clipboard";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
+import { TerminalDiagnosticsHud } from "./TerminalDiagnosticsHud";
 import type { TerminalCommandSummary } from "./terminal-command-history";
 import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
 import { TerminalRemoteFilesPanel } from "./TerminalRemoteFilesPanel";
-import { createRemoteTransferStore } from "./terminal-remote-transfer-store";
+import { createRemoteTransferStore, failRemoteTransferOnDisconnect } from "./terminal-remote-transfer-store";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
+import {
+  clearSavedTerminalWorkspaceLayout,
+  loadTerminalWorkspaceLayout,
+  saveTerminalWorkspaceLayout,
+} from "./terminal-persistence";
 import { hasActiveTerminalComposition } from "./terminal-input";
 import { terminalPresetTheme } from "./terminal-theme";
 import { collectPaneIds, containsPane, formatSshSessionTitle, formatTabTitle } from "./terminal-tree";
@@ -322,6 +328,27 @@ export function TerminalWorkspace({
   // Consume explicit Open-in-Terminal requests from Code mode or Agents mode (optionally pasting a command without executing)
   const consumedRequestIdRef = useRef<number | undefined>(undefined);
   const [pendingCommand, setPendingCommand] = useState<PendingCommand | null>(null);
+  const [pendingRiskResult, setPendingRiskResult] = useState<{
+    command: string;
+    assessment: TerminalCommandRiskAssessment;
+  } | null>(null);
+  const reviewedCommand = pendingCommand?.review ? pendingCommand.command : undefined;
+  const pendingCommandRisk = reviewedCommand && pendingRiskResult?.command === reviewedCommand
+    ? pendingRiskResult.assessment
+    : null;
+
+  useEffect(() => {
+    if (!reviewedCommand || !api.classifyCommand) return;
+    let cancelled = false;
+    void api.classifyCommand(reviewedCommand, false, false)
+      .then((assessment) => {
+        if (!cancelled) setPendingRiskResult({ command: reviewedCommand, assessment });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [api, reviewedCommand]);
 
   useEffect(() => {
     if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
@@ -433,14 +460,48 @@ export function TerminalWorkspace({
     [store, visible],
   );
 
-  // Spawn the first tab lazily on first visit to Terminal mode
+  // Restore saved layout (as disconnected placeholders) or spawn the first tab lazily on first visit
+  const restoreLayoutEnabled = settings.restoreWorkspaceLayout !== false;
   useEffect(() => {
     if (!visible || initializedRef.current || openRequest) return;
     initializedRef.current = true;
     if (store.getState().tabs.length === 0) {
-      store.getState().createTab();
+      const restored = restoreLayoutEnabled ? loadTerminalWorkspaceLayout() : null;
+      if (!restored || !store.getState().restoreLayout(restored)) {
+        store.getState().createTab();
+      }
     }
-  }, [visible, store, openRequest]);
+  }, [visible, store, openRequest, restoreLayoutEnabled]);
+
+  useEffect(() => {
+    if (!restoreLayoutEnabled) {
+      clearSavedTerminalWorkspaceLayout();
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastSavedJson: string | null | undefined;
+    const flush = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (!initializedRef.current) return;
+      lastSavedJson = saveTerminalWorkspaceLayout(store.getState(), lastSavedJson);
+    };
+    const unsubscribe = store.subscribe(() => {
+      if (!initializedRef.current) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(flush, 300);
+    });
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [restoreLayoutEnabled, store]);
 
   const localDetailsPaneId = detailsOpen && visible && !remotePane && activePane?.status === "running"
     ? activePane.paneId : undefined;
@@ -673,20 +734,31 @@ export function TerminalWorkspace({
         || (isRemote
           ? exitCode !== 0
           : exitCode !== 0 && exitCode !== null && livedMs < 1500);
+      if (ended.sessionId) {
+        failRemoteTransferOnDisconnect(remoteTransferStore, ended.sessionId);
+      }
       if (!keepOpen) {
         state.closePane(tabId, paneId);
         return;
       }
+      const nextConnectionState = isRemote
+        ? (cleanExit ? "disconnected" : "linkDown")
+        : undefined;
+      const nextDisconnectReason = isRemote
+        ? (ended.disconnectReason ?? (cleanExit ? "user" : signal ? "signal" : exitCode === 255 ? "network" : "exitCode"))
+        : undefined;
       state.updatePane(paneId, {
         sessionId: undefined,
         sshChannelAvailable: false,
         status: ended.status === "error" ? "error" : "exited",
+        connectionState: nextConnectionState,
+        disconnectReason: nextDisconnectReason,
         exitCode,
         exitSignal: signal,
       });
       if (!cleanExit) handlePaneAttention(tabId);
     },
-    [handlePaneAttention, store],
+    [handlePaneAttention, remoteTransferStore, store],
   );
 
   const handleRestartPane = useCallback(
@@ -868,6 +940,7 @@ export function TerminalWorkspace({
           paneId,
           title: inSplit ? formatSshSessionTitle(pane) : formatTabTitle(tab, panes),
           status: pane.status,
+          connectionState: pane.connectionState,
           active: tab.id === activeTabId && tab.activePaneId === paneId,
           inSplit,
         });
@@ -875,6 +948,11 @@ export function TerminalWorkspace({
     }
     return sessions;
   }, [activeTabId, panes, tabs]);
+
+  const disconnectedCountInActiveTab = useMemo(() => {
+    if (activeTab?.kind !== "terminal") return 0;
+    return collectPaneIds(activeTab.root).filter((paneId) => panes[paneId]?.status === "disconnected").length;
+  }, [activeTab, panes]);
 
   return (
     <section
@@ -960,10 +1038,28 @@ export function TerminalWorkspace({
           showToast(t("terminal.commandPasteCancelled"));
         }
       }}>
+        {activeTab?.kind === "terminal" && disconnectedCountInActiveTab > 1 && (
+          <div className="terminal-restore-banner" role="status">
+            <span>{t("terminal.restore.paneDescription")}</span>
+            <Button
+              type="button"
+              size="small"
+              onClick={() => store.getState().restoreDisconnectedPanesInTab(activeTab.id)}
+            >
+              {t("terminal.restore.restoreTab")}
+            </Button>
+          </div>
+        )}
         {pendingCommand?.review && activePane?.paneId === pendingCommand.paneId && (
           <div className="terminal-pane-status-banner terminal-command-review" role="group" aria-label={t("terminal.reviewCommand")}>
             <div>
               <strong>{t("terminal.reviewCommand")}</strong>
+              {pendingCommandRisk?.level === "highRisk" && (
+                <div className="terminal-risk-callout" role="alert">
+                  <strong>{t("terminal.risk.highRiskTitle")}</strong>
+                  {pendingCommandRisk.reasons.length > 0 && <p>{pendingCommandRisk.reasons[0]}</p>}
+                </div>
+              )}
               <div>{t("terminal.detailsLocalShell")} · {pendingCommand.review.cwd ?? activePane.shellName} · {pendingCommand.review.sessionId.slice(0, 8)}</div>
               {pendingCommand.cwd && pendingCommand.cwd !== pendingCommand.review.cwd && <div>{t("terminal.requestedCwd")} · {pendingCommand.cwd}</div>}
               <pre>{pendingCommand.command}</pre>
@@ -1251,6 +1347,14 @@ export function TerminalWorkspace({
               </ul>
             )}
           </section>
+        )}
+        {activePane && (
+          <TerminalDiagnosticsHud
+            api={api}
+            pane={activePane}
+            visible={visible && Boolean(detailsOpen)}
+            onCopyReport={(json) => copyWorkspaceText(json, t("terminal.diagnostics.copied"))}
+          />
         )}
       </aside>}
 

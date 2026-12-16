@@ -9,6 +9,7 @@ import { GitHubIntegrationSettings } from "./settings/GitHubIntegrationSettings"
 import { Button } from "../design-system/Button";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { I18nProvider, useI18n, type Locale, formatDate } from "../i18n";
+import { clearSavedTerminalWorkspaceLayout } from "./terminal/terminal-persistence";
 import applicationLicense from "../../../../LICENSE?raw";
 import { PrivacyPolicy } from "./settings/PrivacyPolicy";
 import { UpdatePanel } from "./settings/UpdatePanel";
@@ -790,6 +791,27 @@ function SettingsContent({
                     checked={Boolean(term.optionAsMeta)}
                     onChange={(optionAsMeta) => void saveTerminal({ optionAsMeta })}
                   />
+                  <ToggleRow
+                    label={t("terminal.restore.settingLabel")}
+                    description={t("terminal.restore.settingHint")}
+                    checked={term.restoreWorkspaceLayout !== false}
+                    onChange={(restoreWorkspaceLayout) => {
+                      if (!restoreWorkspaceLayout) clearSavedTerminalWorkspaceLayout();
+                      void saveTerminal({ restoreWorkspaceLayout });
+                    }}
+                  />
+                  <div className="setting-action-row">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => {
+                        clearSavedTerminalWorkspaceLayout();
+                        setOperationMessage(t("terminal.restore.cleared"));
+                      }}
+                    >
+                      {t("terminal.restore.clearSaved")}
+                    </Button>
+                  </div>
                 </SettingsGroup>
                 {isMas ? (
                   <SettingsGroup title={t("settings.terminal.sandboxGroup")}>

@@ -116,10 +116,58 @@ export interface TerminalRemoteTransferPlatform {
   cancel(sessionId: string, id: string): Promise<void>;
 }
 
+export type TerminalConnectionState =
+  | "connecting"
+  | "active"
+  | "linkDown"
+  | "reconnecting"
+  | "disconnected";
+
+export type TerminalDisconnectReason =
+  | "offline"
+  | "network"
+  | "auth"
+  | "hostKey"
+  | "exitCode"
+  | "signal"
+  | "user"
+  | "restored";
+
 export type TerminalStreamEvent =
   | { kind: "data"; bytes: Uint8Array | number[]; seq?: number }
+  | { kind: "connectionState"; state: TerminalConnectionState; reason?: TerminalDisconnectReason }
   | { kind: "exit"; exitCode?: number | null; signal?: string | null }
   | { kind: "error"; message: string };
+
+export interface TerminalSessionDiagnostics {
+  unackedBytes: number;
+  highWatermarkBytes: number;
+  lowWatermarkBytes: number;
+  bytesRead: number;
+  bytesWritten: number;
+  backpressureWaits: number;
+  backpressureWaitMs: number;
+  closed: boolean;
+  reaped: boolean;
+}
+
+export type TerminalCommandRiskLevel = "readOnly" | "standardWrite" | "highRisk";
+
+export type TerminalCommandRiskCategory =
+  | "safeInspection"
+  | "workspaceMutation"
+  | "destructive"
+  | "privilegeEscalation"
+  | "credentialAccess"
+  | "remoteExecution"
+  | "productionEnvironment";
+
+export interface TerminalCommandRiskAssessment {
+  level: TerminalCommandRiskLevel;
+  requiresExplicitConfirmation: boolean;
+  categories: TerminalCommandRiskCategory[];
+  reasons: string[];
+}
 
 export interface TerminalPlatform {
   listProfiles(): Promise<TerminalShellProfile[]>;
@@ -130,6 +178,12 @@ export interface TerminalPlatform {
   write(sessionId: string, data: Uint8Array | string): Promise<void>;
   resize(sessionId: string, cols: number, rows: number): Promise<void>;
   ack(sessionId: string, bytes: number): Promise<void>;
+  getDiagnostics?(sessionId: string): Promise<TerminalSessionDiagnostics>;
+  classifyCommand?(
+    command: string,
+    isRemote: boolean,
+    isProduction: boolean,
+  ): Promise<TerminalCommandRiskAssessment>;
   kill(sessionId: string): Promise<void>;
   interrupt?(sessionId: string): Promise<void>;
   getCwd(sessionId: string): Promise<string | null>;

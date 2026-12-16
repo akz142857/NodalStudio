@@ -27,6 +27,7 @@ import type { CodeReviewProject } from "../../platform/code-review";
 import { protectClose, docs, type Entry } from "../../platform/docs";
 import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
+import { selectAllInCodeMirror, selectAllInElement } from "../editor-selection";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { CodeFileViewSwitcher } from "../code-view/CodeFileContent";
@@ -44,6 +45,7 @@ import { folderName } from "./projects";
 import "../code-view/code-review.css";
 import { codeReviewSidebarMaxWidth as max, codeReviewSidebarMinWidth as min } from "../code-view/code-review-store";
 import { Editor, Media, Preview } from "./Editor";
+import type { SelectionStats } from "../code-view/vscode-selection";
 import { Session, leaf, parent, isText, type Tab } from "./session";
 import { FileDialog, type Task } from "./FileDialog";
 import { Tree, Matches, DocsQuickOpen } from "./Tree";
@@ -142,11 +144,37 @@ export default function DocsWorkspace({
   const [agent, organize] = useState<{ initialQuestion?: string; intent: Intent; sources: Source[]; target?: Source }>();
   const [link, linkTo] = useState<{ term: string; choices?: string[]; heading?: string }>();
   const [composing, compose] = useState(false);
+  const [selectionStats, setSelectionStats] = useState<SelectionStats | null>(null);
 
   const input = useRef<HTMLInputElement>(null);
   const [editorHost] = useState(() => new EditorHost());
   const root = s.root,
     tab = s.active;
+  useEffect(() => {
+    if (!tab?.preview) return;
+    const syncPreviewSelection = () => {
+      const sel = window.getSelection();
+      const article = main.current?.querySelector(".docs-preview .code-review-markdown-article");
+      if (!sel || sel.isCollapsed || !article?.contains(sel.anchorNode) || !article.contains(sel.focusNode)) {
+        setSelectionStats((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const text = sel.toString();
+      if (!text.length) {
+        setSelectionStats((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const lines = text.split("\n").length;
+      const chars = text.length;
+      setSelectionStats((prev) => (prev && prev.chars === chars && prev.lines === lines ? prev : { chars, lines }));
+    };
+    syncPreviewSelection();
+    document.addEventListener("selectionchange", syncPreviewSelection);
+    return () => {
+      document.removeEventListener("selectionchange", syncPreviewSelection);
+      setSelectionStats(null);
+    };
+  }, [tab?.path, tab?.preview]);
   const currentAssistant = assistant && root?.id === assistant.source.rootId && tab?.path === assistant.source.path
     ? assistant : undefined;
   const opened = currentAssistant?.collapsed ? undefined : currentAssistant;
@@ -1035,41 +1063,65 @@ export default function DocsWorkspace({
         ref={main}
         className="docs-main code-review ds-surface"
         onContextMenu={(event) => {
-          if (!tab || !isText(tab.path) || (event.target as Element).closest(".docs-inline-host") || !(event.target as Element).closest(".docs-preview,.cm-content"))
+          if (!tab || !isText(tab.path) || (event.target as Element).closest(".docs-inline-host") || !(event.target as Element).closest(".docs-preview,.cm-scroller,.cm-content"))
             return;
           const selection = selectionSnapshot();
-          if (!selection?.text) return;
-          const anchor = previewAnchor();
+          const hasSelection = Boolean(selection?.text);
+          const anchor = hasSelection ? previewAnchor() : undefined;
           const view = editorHost.view;
           const replace = (text: string) => {
-            if (view && view === editorHost.view && tab === s.active && selectionSnapshot()?.text === selection.text) {
+            if (view && view === editorHost.view && tab === s.active && (!hasSelection || selectionSnapshot()?.text === selection?.text)) {
               view.dispatch(view.state.replaceSelection(text));
               view.focus();
             }
+          };
+          const previewArticle = main.current?.querySelector(".docs-preview .code-review-markdown-article");
+          const selectAllAction: SchemaObjectMenuAction = {
+            label: t("codeReview.menu.selectAll"),
+            disabled: !tab.text.length,
+            run: () => {
+              if (view) selectAllInCodeMirror(view);
+              else if (previewArticle) selectAllInElement(previewArticle);
+            },
           };
           tabMenu.show(event, leaf(tab.path), [
             ...(view
               ? [
                   {
                     label: t("codeReview.files.cutItem"),
-                    run: () => run(navigator.clipboard.writeText(selection.text).then(() => replace(""))),
+                    disabled: !hasSelection || s.busy,
+                    run: () => {
+                      if (selection?.text) run(navigator.clipboard.writeText(selection.text).then(() => replace("")));
+                    },
                   },
                 ]
               : []),
-            { label: t("codeReview.copy"), run: () => run(navigator.clipboard.writeText(selection.text)) },
+            {
+              label: t("codeReview.copy"),
+              disabled: !hasSelection,
+              run: () => {
+                if (selection?.text) run(navigator.clipboard.writeText(selection.text));
+              },
+            },
             ...(view
               ? [
                   {
                     label: t("codeReview.files.pasteItem"),
+                    disabled: s.busy,
                     run: () => run(navigator.clipboard.readText().then(replace)),
                   },
                 ]
               : []),
-            { label: t("docs.ask"), run: () => run(askHere(selection, anchor)) },
-            ...(selection.range
+            selectAllAction,
+            {
+              label: t("docs.ask"),
+              separatorBefore: true,
+              run: () => run(askHere(hasSelection ? selection : undefined, anchor)),
+            },
+            ...(selection?.range
               ? [{ label: t("docs.rewrite"), run: () => run(prepare("update", [tab.path], selection)) }]
               : []),
-          ]);
+          ], view?.contentDOM ?? main.current?.querySelector<HTMLElement>(".docs-preview") ?? event.currentTarget);
         }}
         style={tab?.contentWidth ? ({ "--file-content-width": tab.contentWidth + "px" } as CSSProperties) : undefined}
       >
@@ -1219,13 +1271,28 @@ export default function DocsWorkspace({
                 onReady={(editor) => {
                   editorHost.attach(editor);
                 }}
+                onSelectionStats={(stats) => {
+                  setSelectionStats((prev) => (
+                    prev?.chars === stats?.chars && prev?.lines === stats?.lines ? prev : stats
+                  ));
+                }}
                 jump={tab.jump}
                 position={tab}
               />
             )}
             {isText(tab.path) && (
               <footer className="code-review-reading-status docs-status">
-                <span className="code-review-status-context">{/\.txt$/i.test(tab.path) ? "TXT" : "Markdown"}</span>
+                <span className="code-review-status-context">
+                  {/\.txt$/i.test(tab.path) ? "TXT" : "Markdown"}
+                  {selectionStats && (
+                    <span className="docs-status-selection">
+                      {" · "}
+                      {selectionStats.lines > 1
+                        ? t("codeReview.selectionLines", selectionStats)
+                        : t("codeReview.selectionChars", { chars: selectionStats.chars })}
+                    </span>
+                  )}
+                </span>
                 <span role="status">
                   {!tab.dirty && !tab.saving && !tab.error && <ActionIcon name="check" />}
                   {tab.error && !tab.dirty

@@ -10,6 +10,7 @@ import { WorkspaceVisibleContext } from "./design-system/workspace-visibility";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
+import { performScopedSelectAll } from "./components/editor-selection";
 import { DocsContext, type DocOffer, type DocUpdate } from "./components/docs/handoff";
 import type { Session as DocsSession } from "./components/docs/session";
 import type { TaskSource } from "./platform/docs";
@@ -2548,12 +2549,16 @@ export function App() {
     const unlistenNewTab = platform.onNativeNewTabShortcut?.(() => nativeNewTab());
     const unlistenCodeView = platform.onNativeCodeView?.((action) => nativeCodeView(action));
     const unlistenToggleInspector = platform.onNativeToggleInspector?.(() => nativeToggleInspector());
+    const unlistenSelectAll = platform.onNativeSelectAll?.(() => {
+      performScopedSelectAll();
+    });
     return () => {
       void unlisten?.then((dispose) => dispose(), () => {});
       void unlistenAudit?.then((dispose) => dispose(), () => {});
       void unlistenNewTab?.then((dispose) => dispose(), () => {});
       void unlistenCodeView?.then((dispose) => dispose(), () => {});
       void unlistenToggleInspector?.then((dispose) => dispose(), () => {});
+      void unlistenSelectAll?.then((dispose) => dispose(), () => {});
     };
   }, [translate]);
   useEffect(() => { codeChord.current = 0; }, [mode]);
@@ -2615,8 +2620,17 @@ export function App() {
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
-      if (ddlPreviewOpen || commandPaletteOpen || event.defaultPrevented || isKeyboardComposing(event)) return;
+      if (event.defaultPrevented || isKeyboardComposing(event)) return;
       const target = event.target instanceof Element ? event.target : null;
+      const modA = (appleKeyboard ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+        && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "a";
+      if (modA) {
+        if (performScopedSelectAll({ activeElement: target ?? document.activeElement, allowNativeInput: true })) {
+          event.preventDefault();
+          return;
+        }
+      }
+      if (ddlPreviewOpen || commandPaletteOpen) return;
       if (target?.closest(".global-note-panel")) {
         if (!appleKeyboard && matchesCodeShortcut(event, CODE_SHORTCUTS["close-tab"], false)) {
           event.preventDefault();

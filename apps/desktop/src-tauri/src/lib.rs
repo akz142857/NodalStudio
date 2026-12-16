@@ -100,6 +100,8 @@ mod local_semantic_index;
 mod local_semantic_neural;
 mod local_semantic_pack;
 mod local_sqlite_cache;
+#[cfg(target_os = "macos")]
+mod macos_input;
 mod ontology;
 mod postgres_export;
 mod purchase;
@@ -2497,6 +2499,8 @@ fn safe_git_workspace_error(error: &git_workspace::GitWorkspaceError) -> String 
 ///
 /// Panics when Tauri cannot initialize the configured desktop runtime or local store.
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    macos_input::configure_key_repeat();
     let context = tauri::generate_context!();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let context = terminal::remote_transfer::enable_file_drop(context);
@@ -3082,6 +3086,8 @@ pub fn run() {
                 terminal::terminal_write,
                 terminal::terminal_resize,
                 terminal::terminal_ack,
+                terminal::terminal_get_diagnostics,
+                terminal::terminal_classify_command,
                 terminal::terminal_kill,
                 terminal::terminal_interrupt,
                 terminal::terminal_get_cwd,

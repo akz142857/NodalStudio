@@ -104,6 +104,14 @@ pub(crate) struct PortForwardRule {
     pub target_port: Option<u16>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RemoteShellIntegration {
+    #[default]
+    Off,
+    SessionOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(clippy::struct_excessive_bools)]
@@ -133,6 +141,8 @@ pub(crate) struct SshHostProfile {
     pub auto_reconnect: bool,
     #[serde(default)]
     pub notify_on_status_change: bool,
+    #[serde(default)]
+    pub remote_shell_integration: RemoteShellIntegration,
     #[serde(default)]
     pub tunnels: Vec<PortForwardRule>,
     #[serde(default)]

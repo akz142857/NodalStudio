@@ -233,12 +233,11 @@
   font-size: var(--ds-text-subheading);
   font-weight: 600;
 }
-.docs-editor .cm-selectionBackground,
-.docs-editor .cm-focused .cm-selectionBackground {
-  background: var(--ds-selection-strong) !important;
-}
 .docs-editor .cm-cursor {
   border-color: var(--ds-text);
+}
+.docs-status-selection {
+  color: var(--ds-secondary);
 }
 .docs-inline-image {
   display: inline-block;

@@ -11,6 +11,7 @@ import type { CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
 import type { TerminalCodeNavigation } from "./TerminalPane";
 import { TerminalWorkspace, type TerminalWorkspaceProps } from "./TerminalWorkspace";
+import { clearSavedTerminalWorkspaceLayout } from "./terminal-persistence";
 import { createTerminalCommandHistory } from "./terminal-command-history";
 import { createTerminalCopyMode } from "./terminal-copy-mode";
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
@@ -79,6 +80,7 @@ async function openTerminal(apple = false) {
 
 afterEach(() => {
   cleanup();
+  clearSavedTerminalWorkspaceLayout();
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
