@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { Button } from "../../../design-system/Button";
+import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
 import type {
   OpsPlatform,
@@ -42,6 +44,7 @@ export interface OpsSidebarRegionProps {
   onCloseSshSession: (tabId: string, paneId: string) => void;
   onRetrySshSession: (tabId: string, paneId: string) => void;
   onNotify: (message: string) => void;
+  onCatalogChange?: (catalog: { hosts: SshHostProfile[]; tags: OpsTag[] }) => void;
 }
 
 function makeUuid(): string {
@@ -63,6 +66,7 @@ export function OpsSidebarRegion({
   onCloseSshSession,
   onRetrySshSession,
   onNotify,
+  onCatalogChange,
 }: OpsSidebarRegionProps) {
   const { t } = useI18n();
   const [store] = useState(createOpsStore);
@@ -80,6 +84,7 @@ export function OpsSidebarRegion({
   } | null>(null);
   const [tagModal, setTagModal] = useState<{ tag?: OpsTag } | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [pendingDeleteHost, setPendingDeleteHost] = useState<SshHostProfile | null>(null);
   const [tagMenu, setTagMenu] = useState<{
     x?: number;
     y?: number;
@@ -94,6 +99,10 @@ export function OpsSidebarRegion({
     onNotifyRef.current = onNotify;
     tRef.current = t;
   }, [onNotify, t]);
+
+  useEffect(() => {
+    onCatalogChange?.({ hosts, tags });
+  }, [hosts, onCatalogChange, tags]);
 
   // Initial load + live tunnel status event subscription
   useEffect(() => {
@@ -165,19 +174,22 @@ export function OpsSidebarRegion({
     [api, store],
   );
 
-  const handleDeleteHost = useCallback(
-    async (host: SshHostProfile) => {
-      if (!window.confirm(t("ops.confirmDeleteHost", { value0: host.name }))) return;
-      try {
-        await api.deleteHost(host.id);
-        store.getState().removeHost(host.id);
-        onNotify(t("ops.toast.hostDeleted", { value0: host.name }));
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [api, onNotify, store, t],
-  );
+  const handleDeleteHost = useCallback((host: SshHostProfile) => {
+    setPendingDeleteHost(host);
+  }, []);
+
+  const confirmDeleteHost = useCallback(async () => {
+    const host = pendingDeleteHost;
+    if (!host) return;
+    setPendingDeleteHost(null);
+    try {
+      await api.deleteHost(host.id);
+      store.getState().removeHost(host.id);
+      onNotify(t("ops.toast.hostDeleted", { value0: host.name }));
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err));
+    }
+  }, [api, onNotify, pendingDeleteHost, store, t]);
 
   const handleDuplicateHost = useCallback(
     async (host: SshHostProfile) => {
@@ -414,6 +426,37 @@ export function OpsSidebarRegion({
           onImport={handleImportCandidates}
           onClose={() => setImportOpen(false)}
         />
+      )}
+
+      {pendingDeleteHost && (
+        <ModalSurface
+          label={t("ops.deleteHostTitle")}
+          onDismiss={() => setPendingDeleteHost(null)}
+        >
+          <div className="terminal-dialog-backdrop">
+            <div className="ds-surface terminal-dialog">
+              <h2>{t("ops.deleteHostTitle")}</h2>
+              <p>{t("ops.confirmDeleteHost", { value0: pendingDeleteHost.name })}</p>
+              <div className="terminal-dialog-actions">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  data-modal-focus
+                  onClick={() => setPendingDeleteHost(null)}
+                >
+                  {t("ops.cancel")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="danger"
+                  onClick={() => void confirmDeleteHost()}
+                >
+                  {t("ops.delete")}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </ModalSurface>
       )}
 
       {tagMenu &&

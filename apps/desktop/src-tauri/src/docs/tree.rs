@@ -1,5 +1,6 @@
 //! Bounded, sorted directory snapshots. A window can cross any number of open folders.
 use super::{Value, files, json};
+use crate::code_view::files::compare_file_names;
 use cap_std::fs::Dir;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,13 +95,16 @@ impl Tree {
         // Folder breadcrumbs and file selections both use the same sorted snapshot.
         // Resolve the local index once, then count only expanded siblings before it.
         let locate = |name: &str, file: bool| {
-            let key = name.to_lowercase();
+            let target_leaf = name.rsplit_once('/').map_or(name, |(_, leaf)| leaf);
             entries
                 .binary_search_by(|entry| {
+                    let entry_leaf = entry
+                        .path
+                        .rsplit_once('/')
+                        .map_or(entry.path.as_str(), |(_, leaf)| leaf);
                     (!entry.folder)
                         .cmp(&file)
-                        .then_with(|| entry.path.to_lowercase().cmp(&key))
-                        .then_with(|| entry.path.as_str().cmp(name))
+                        .then_with(|| compare_file_names(entry_leaf, target_leaf))
                 })
                 .ok()
         };
@@ -179,5 +183,44 @@ mod tests {
         assert!(tree.page(&dir, 1, 0, &["../no".into()], "").is_err());
         dir.write("new.md", "").unwrap();
         assert_eq!(tree.page(&dir, 2, 0, &[], "").unwrap()["total"], 4);
+    }
+
+    #[test]
+    fn sorts_docs_entries_in_vscode_natural_order_and_locates_focus() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        dir.create_dir("migration").unwrap();
+        for name in [
+            "migration/V100__admin.sql",
+            "migration/V10__lock.sql",
+            "migration/V2__drop.sql",
+            "migration/V1__init.sql",
+            "migration/V10__create.sql",
+        ] {
+            dir.write(name, "").unwrap();
+        }
+        let mut tree = Tree::default();
+        let expanded = vec!["migration".to_string()];
+        let page = tree
+            .page(&dir, 1, 0, &expanded, "migration/V10__lock.sql")
+            .unwrap();
+        let actual: Vec<_> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                "migration",
+                "migration/V1__init.sql",
+                "migration/V2__drop.sql",
+                "migration/V10__create.sql",
+                "migration/V10__lock.sql",
+                "migration/V100__admin.sql",
+            ]
+        );
+        assert_eq!(page["position"], 4);
     }
 }

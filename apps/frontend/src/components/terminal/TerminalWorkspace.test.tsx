@@ -1889,7 +1889,7 @@ paths:
 
       const activePane = container.querySelector('.terminal-pane[data-active="true"]')!;
       fireEvent.contextMenu(activePane, { clientX: 120, clientY: 120 });
-      expect(shortcutOf("Maximize Pane")).toBeUndefined();
+      expect(shortcutOf("Maximize Pane")).toBe("⇧⌘Z");
       fireEvent.click(screen.getByRole("menuitem", { name: "Maximize Pane" }));
 
       // Non-Apple platforms render Ctrl+Shift+* hints including Ctrl+Shift+Enter for zoom

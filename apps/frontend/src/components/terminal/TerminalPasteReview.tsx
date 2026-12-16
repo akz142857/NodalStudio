@@ -3,13 +3,15 @@ import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { TerminalCommandRiskAssessment } from "../../platform/terminal";
+import { stripSingleMarkdownCodeFence } from "./terminal-clipboard";
 
 export type TerminalPasteChoice =
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; mode?: "immediate" | "lineByLine" }
   | { kind: "image" };
 
 const PREVIEW_LENGTH = 4096;
 const MAX_EDITABLE_LENGTH = 65_536;
+const MAX_UNDO_DEPTH = 32;
 
 function stripTrailingNewlines(value: string): string {
   return value.replace(/[\r\n]+$/u, "");
@@ -60,6 +62,7 @@ export function TerminalPasteReview({
   const { t } = useI18n();
   const editable = text.length <= MAX_EDITABLE_LENGTH;
   const [draft, setDraft] = useState(text);
+  const [undoStack, setUndoStack] = useState<string[]>([]);
   const [riskResult, setRiskResult] = useState<{
     text: string;
     assessment: TerminalCommandRiskAssessment;
@@ -70,7 +73,23 @@ export function TerminalPasteReview({
   const lastCode = activeText.length > 0 ? activeText.charCodeAt(activeText.length - 1) : 0;
   const hasTrailingNewline = lastCode === 10 || lastCode === 13;
   const hasAnyNewline = hasTrailingNewline || hasAnyNewlineChar(activeText);
+  const strippedFence = editable ? stripSingleMarkdownCodeFence(activeText) : null;
   const isModified = editable && draft !== text;
+
+  const applyTransform = (nextValue: string) => {
+    if (nextValue === draft) return;
+    setUndoStack((prev) => [...prev.slice(-(MAX_UNDO_DEPTH - 1)), draft]);
+    setDraft(nextValue);
+  };
+
+  const handleUndo = () => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const previous = prev[prev.length - 1];
+      setDraft(previous);
+      return prev.slice(0, -1);
+    });
+  };
 
   useEffect(() => {
     if (!classifyText || activeText.trim().length === 0) return;
@@ -88,9 +107,11 @@ export function TerminalPasteReview({
     };
   }, [activeText, classifyText]);
 
-  const submitText = () => {
+  const submitText = (mode: "immediate" | "lineByLine" = "immediate") => {
     if (activeText.length === 0) return;
-    onChoose({ kind: "text", text: activeText });
+    onChoose(mode === "lineByLine"
+      ? { kind: "text", text: activeText, mode: "lineByLine" }
+      : { kind: "text", text: activeText });
   };
 
   return (
@@ -119,12 +140,22 @@ export function TerminalPasteReview({
                   {t("terminal.pasteReview.stats", { lines, chars: activeText.length })}
                 </span>
                 <div className="terminal-paste-transforms">
+                  {strippedFence !== null && (
+                    <Button
+                      type="button"
+                      size="small"
+                      variant="ghost"
+                      onClick={() => applyTransform(strippedFence)}
+                    >
+                      {t("terminal.pasteReview.stripCodeFence")}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="small"
                     variant="ghost"
                     disabled={!hasTrailingNewline}
-                    onClick={() => setDraft(stripTrailingNewlines)}
+                    onClick={() => applyTransform(stripTrailingNewlines(draft))}
                   >
                     {t("terminal.pasteReview.stripTrailingNewline")}
                   </Button>
@@ -133,16 +164,26 @@ export function TerminalPasteReview({
                     size="small"
                     variant="ghost"
                     disabled={!hasAnyNewline}
-                    onClick={() => setDraft(collapsePasteToSingleLine)}
+                    onClick={() => applyTransform(collapsePasteToSingleLine(draft))}
                   >
                     {t("terminal.pasteReview.collapseSingleLine")}
                   </Button>
+                  {undoStack.length > 0 && (
+                    <Button
+                      type="button"
+                      size="small"
+                      variant="ghost"
+                      onClick={handleUndo}
+                    >
+                      {t("terminal.pasteReview.undo")}
+                    </Button>
+                  )}
                   {isModified && (
                     <Button
                       type="button"
                       size="small"
                       variant="ghost"
-                      onClick={() => setDraft(text)}
+                      onClick={() => applyTransform(text)}
                     >
                       {t("terminal.pasteReview.reset")}
                     </Button>
@@ -159,7 +200,7 @@ export function TerminalPasteReview({
                 onKeyDown={(event) => {
                   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                     event.preventDefault();
-                    submitText();
+                    submitText("immediate");
                   }
                 }}
               />
@@ -175,11 +216,21 @@ export function TerminalPasteReview({
             {image && <Button type="button" variant="secondary" onClick={() => onChoose({ kind: "image" })}>
               {t("terminal.pasteReview.uploadImage", { value0: target })}
             </Button>}
+            {hasAnyNewline && (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={activeText.length === 0}
+                onClick={() => submitText("lineByLine")}
+              >
+                {t("terminal.pasteReview.sendLineByLine")}
+              </Button>
+            )}
             <Button
               type="button"
               variant={risk?.level === "highRisk" ? "danger" : "primary"}
               disabled={activeText.length === 0}
-              onClick={submitText}
+              onClick={() => submitText("immediate")}
             >
               {t("terminal.pasteReview.pasteText")}
             </Button>

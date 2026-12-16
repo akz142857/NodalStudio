@@ -68,6 +68,7 @@ import { CodeRenameEntryDialog } from "./CodeNewEntryDialog";
 import { CodeChangesGitFooter, CodeChangesNavigation, CodeFilesGitFooter, CodeWorktreeSwitcher, type CodeChangesView, type CodeGitSyncAction } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
+import { compareRelativePaths } from "./file-sort";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { codeReviewSidebarMaxWidth, codeReviewSidebarMinWidth, createCodeReviewStore, useCodeReviewLayout, readFileViewPreference, writeFileViewPreference, type CodeReviewStore, type ReviewDock } from "./code-review-store";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
@@ -3386,14 +3387,16 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
 
   const prDiffChanges = useMemo<CodeReviewChange[]>(
     () =>
-      prDiffEntries.map((entry) => ({
-        path: entry.path,
-        previousPath: entry.previousPath,
-        kind: mapPrDiffStatus(entry.status),
-        staged: false,
-        indexOnly: false,
-        evidence: activePrDiff ? `pr:${activePrDiff.number}:${activePrDiff.baseSha}:${activePrDiff.headSha}` : null,
-      })),
+      prDiffEntries
+        .map((entry) => ({
+          path: entry.path,
+          previousPath: entry.previousPath,
+          kind: mapPrDiffStatus(entry.status),
+          staged: false,
+          indexOnly: false,
+          evidence: activePrDiff ? `pr:${activePrDiff.number}:${activePrDiff.baseSha}:${activePrDiff.headSha}` : null,
+        }))
+        .sort((left, right) => compareRelativePaths(left.path, right.path)),
     [activePrDiff, prDiffEntries],
   );
 

@@ -3100,8 +3100,15 @@ pub fn run() {
                 terminal::screenshot::terminal_upload_screenshot,
                 terminal::screenshot::terminal_cancel_screenshot_upload,
                 terminal::remote_files::terminal_read_remote_path,
+                terminal::remote_ports::terminal_discover_remote_ports,
+                terminal::inline_ai::terminal_inline_ai_suggest,
+                terminal::ssh_pool::terminal_measure_ssh_rtt,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 terminal::remote_transfer::terminal_transfer_remote_files,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                terminal::remote_transfer::terminal_consume_local_drop,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                terminal::remote_transfer::terminal_pause_remote_transfer,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 terminal::remote_transfer::terminal_cancel_remote_transfer,
                 terminal::terminal_resolve_local_path,
@@ -3120,7 +3127,13 @@ pub fn run() {
                 ops::ops_disconnect_all_tunnels,
                 ops::ops_get_tunnel_statuses,
                 ops::ops_build_ssh_command,
-                ops::ops_test_host
+                ops::ops_test_host,
+                ops::host_key::ops_check_host_key,
+                ops::host_key::ops_trust_host_key,
+                ops::privilege::ops_save_privilege_secret,
+                ops::privilege::ops_has_privilege_secret,
+                ops::privilege::ops_fill_privilege_secret,
+                ops::privilege::ops_delete_privilege_secret
             ];
             handler(invoke)
         })

@@ -70,18 +70,36 @@ pub(crate) struct Progress {
     local_directory: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConflictPolicy {
+    #[default]
+    Fail,
+    Rename,
+    Overwrite,
+    Skip,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Request {
     UploadFiles {
         directory: String,
+        #[serde(default)]
+        conflict_policy: ConflictPolicy,
     },
     UploadFolders {
         directory: String,
+        #[serde(default)]
+        conflict_policy: ConflictPolicy,
     },
     UploadDrop {
         directory: String,
         token: Uuid,
+        #[serde(default)]
+        rename_on_conflict: bool,
+        #[serde(default)]
+        conflict_policy: Option<ConflictPolicy>,
     },
     Download {
         path: String,
@@ -99,13 +117,14 @@ struct DropSelection {
 pub(crate) struct TransferState {
     dragging_files: AtomicBool,
     drop_selection: Mutex<Option<DropSelection>>,
-    jobs: Mutex<HashMap<Uuid, (Uuid, CancellationToken)>>,
+    jobs: Mutex<HashMap<Uuid, (Uuid, CancellationToken, watch::Sender<bool>)>>,
 }
 
 struct Job<'a> {
     state: &'a TransferState,
     session_id: Uuid,
     cancel: CancellationToken,
+    paused: watch::Receiver<bool>,
 }
 
 impl Drop for Job<'_> {
@@ -123,11 +142,13 @@ impl TransferState {
             return Err(Issue::Busy);
         };
         let cancel = CancellationToken::new();
-        slot.insert((id, cancel.clone()));
+        let (pause_tx, paused) = watch::channel(false);
+        slot.insert((id, cancel.clone(), pause_tx));
         Ok(Job {
             state: self,
             session_id,
             cancel,
+            paused,
         })
     }
 
@@ -241,9 +262,29 @@ struct Stop {
     user: CancellationToken,
     session: CancellationToken,
     offline: watch::Receiver<bool>,
+    paused: watch::Receiver<bool>,
 }
 
 impl Stop {
+    async fn wait_if_paused(&self) -> Result<()> {
+        let mut paused = self.paused.clone();
+        while *paused.borrow() {
+            self.online(async {
+                tokio::select! {
+                    biased;
+                    () = self.user.cancelled() => Err(Issue::Cancelled),
+                    changed = paused.changed() => {
+                        if changed.is_err() {
+                            return Ok(());
+                        }
+                        Ok(())
+                    }
+                }
+            })
+            .await?;
+        }
+        Ok(())
+    }
     async fn online<T>(&self, action: impl Future<Output = Result<T>>) -> Result<T> {
         tokio::select! {
             biased;
@@ -315,8 +356,8 @@ pub(crate) async fn terminal_transfer_remote_files(
     }
     let app = window.app_handle().clone();
     match &request {
-        Request::UploadFiles { directory }
-        | Request::UploadFolders { directory }
+        Request::UploadFiles { directory, .. }
+        | Request::UploadFolders { directory, .. }
         | Request::UploadDrop { directory, .. } => copy::absolute_path(directory)?,
         Request::Download { path, .. } => {
             copy::absolute_path(path)?;
@@ -339,6 +380,7 @@ pub(crate) async fn terminal_transfer_remote_files(
         user: job.cancel.clone(),
         session: cancelled,
         offline,
+        paused: job.paused.clone(),
     };
     let paths = if let Request::UploadDrop { token, .. } = request {
         Some(transfers.take_drop(token)?)
@@ -365,10 +407,36 @@ pub(crate) async fn terminal_transfer_remote_files(
         let _ = on_progress.send(event);
     };
     let mut outcome = match request {
-        Request::UploadFiles { directory }
-        | Request::UploadFolders { directory }
-        | Request::UploadDrop { directory, .. } => {
-            copy::upload(&sftp.client, &stop, &directory, paths, progress).await
+        Request::UploadFiles {
+            directory,
+            conflict_policy,
+        }
+        | Request::UploadFolders {
+            directory,
+            conflict_policy,
+        } => {
+            copy::upload(
+                &sftp.client,
+                &stop,
+                &directory,
+                paths,
+                conflict_policy,
+                progress,
+            )
+            .await
+        }
+        Request::UploadDrop {
+            directory,
+            rename_on_conflict,
+            conflict_policy,
+            ..
+        } => {
+            let policy = conflict_policy.unwrap_or(if rename_on_conflict {
+                ConflictPolicy::Rename
+            } else {
+                ConflictPolicy::Fail
+            });
+            copy::upload(&sftp.client, &stop, &directory, paths, policy, progress).await
         }
         Request::Download { path, expected } => {
             copy::download(&sftp.client, &stop, &path, expected, &paths[0], progress).await
@@ -380,13 +448,51 @@ pub(crate) async fn terminal_transfer_remote_files(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+pub(crate) fn terminal_consume_local_drop(
+    window: WebviewWindow,
+    transfers: State<'_, TransferState>,
+    token: Uuid,
+) -> Result<Vec<String>> {
+    if window.label() != "main" {
+        return Err(Issue::Permission);
+    }
+    let paths = transfers.take_drop(token)?;
+    if paths.is_empty() || paths.len() > MAX_SELECTION {
+        return Err(Issue::Limit);
+    }
+    paths
+        .into_iter()
+        .map(|path| path.to_str().map(str::to_owned).ok_or(Issue::InvalidPath))
+        .collect()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn terminal_pause_remote_transfer(
+    transfers: State<'_, TransferState>,
+    session_id: Uuid,
+    id: Uuid,
+    paused: bool,
+) -> bool {
+    if let Ok(jobs) = transfers.jobs.lock()
+        && let Some((active_id, _, pause_tx)) = jobs.get(&session_id)
+        && *active_id == id
+    {
+        let _ = pause_tx.send(paused);
+        return true;
+    }
+    false
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn terminal_cancel_remote_transfer(
     transfers: State<'_, TransferState>,
     session_id: Uuid,
     id: Uuid,
 ) {
     if let Ok(jobs) = transfers.jobs.lock()
-        && let Some((active_id, token)) = jobs.get(&session_id)
+        && let Some((active_id, token, _)) = jobs.get(&session_id)
         && *active_id == id
     {
         token.cancel();

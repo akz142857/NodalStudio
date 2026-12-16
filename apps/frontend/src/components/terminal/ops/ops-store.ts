@@ -163,6 +163,25 @@ export function isTunnelActive(runtime?: HostTunnelRuntime): boolean {
   );
 }
 
+export const PRESET_PROD_TAG_ID = "00000000-0000-4000-8000-000000000001";
+
+const PRODUCTION_TAG_NAME_RE = /(?:^|[\s/_-])(?:prod|production|prd|live)(?:$|[\s/_-])|生产|线上/iu;
+
+export function isProductionSshHost(
+  host: SshHostProfile | undefined,
+  tags: readonly OpsTag[],
+): boolean {
+  if (!host) return false;
+  if (host.tagIds.includes(PRESET_PROD_TAG_ID)) return true;
+  for (const tagId of host.tagIds) {
+    const tag = tags.find((item) => item.id === tagId);
+    if (tag && PRODUCTION_TAG_NAME_RE.test(tag.name.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveHostColor(host: SshHostProfile, tags: readonly OpsTag[]): TerminalTabColor {
   for (const tagId of host.tagIds) {
     const tag = tags.find((item) => item.id === tagId);

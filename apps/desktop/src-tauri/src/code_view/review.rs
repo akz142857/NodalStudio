@@ -27,9 +27,9 @@ use super::definition::{
     warmup_sources,
 };
 use super::files::{
-    MAX_FILE_BYTES, NewEntryKind, Repository, create_review_entry, delete_review_entry,
-    move_review_entry, open_nested_directory, read_nested, read_review_media, rename_review_entry,
-    review_relative_path,
+    MAX_FILE_BYTES, NewEntryKind, Repository, compare_file_names, compare_relative_paths,
+    create_review_entry, delete_review_entry, move_review_entry, open_nested_directory,
+    read_nested, read_review_media, rename_review_entry, review_relative_path,
 };
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 use super::finder::clipboard_paths;
@@ -1102,19 +1102,24 @@ impl Project {
             .commit
             .and_then(|id| collect_branch_changes(&repo, id).ok().flatten());
         let (branch, committed) = branch.unzip();
+        let sorted_changes = |map: &ChangeMap| -> Vec<Change> {
+            let mut items: Vec<Change> = map.values().cloned().collect();
+            items.sort_unstable_by(|a, b| compare_relative_paths(&a.path, &b.path));
+            items
+        };
         let result = Changes {
-            files: files.values().cloned().collect(),
-            staged: staged.values().cloned().collect(),
-            unstaged: unstaged.values().cloned().collect(),
+            files: sorted_changes(&files),
+            staged: sorted_changes(&staged),
+            unstaged: sorted_changes(&unstaged),
             limited: scoped_limited || limited,
             local_limited: scoped_limited,
             git: Some(git),
             previous_files: historical
                 .as_ref()
-                .map(|review| review.files.values().cloned().collect()),
+                .map(|review| sorted_changes(&review.files)),
             previous_staged: historical
                 .as_ref()
-                .map(|review| review.staged.values().cloned().collect()),
+                .map(|review| sorted_changes(&review.staged)),
             previous_limited: historical
                 .as_ref()
                 .is_some_and(|review| review.limited || scoped_limited),
@@ -1774,12 +1779,14 @@ fn collect_branch_changes(
         ));
         change.evidence = Some(format!("{:x}", hash.finalize()));
     }
+    let mut sorted_files: Vec<Change> = files.values().cloned().collect();
+    sorted_files.sort_unstable_by(|a, b| compare_relative_paths(&a.path, &b.path));
     Ok(Some((
         BranchChanges {
             target: target.clone(),
             base: base.to_string(),
             head: head.to_string(),
-            files: files.values().cloned().collect(),
+            files: sorted_files,
             limited,
         },
         CommittedReview {
@@ -2901,7 +2908,7 @@ fn read_review_directory(
     entries.sort_unstable_by(|a, b| {
         b.directory
             .cmp(&a.directory)
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| compare_file_names(&a.name, &b.name))
     });
     if let Some(visibility) = compact {
         let mut remaining = MAX_COMPACT_LOOKAHEAD;

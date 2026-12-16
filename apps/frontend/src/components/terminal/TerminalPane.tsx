@@ -6,7 +6,12 @@ import { Button } from "../../design-system/Button";
 import { useEventTranslator, useI18n } from "../../i18n";
 import type { CodeFileOpenRequest } from "../../platform/code-review";
 import type { TerminalSettings } from "../../platform/settings-types";
-import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
+import type {
+  PrivilegeFillResult,
+  PrivilegeSecretKind,
+  PrivilegeSecretStatus,
+} from "../../platform/ops";
+import { parseTerminalError, type SshRttSnapshot, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { SCOPED_SELECT_ALL_EVENT } from "../editor-selection";
 import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view/code-review-file-types";
@@ -15,7 +20,11 @@ import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../ag
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory, type TerminalCommandSummary } from "./terminal-command-history";
-import { createTerminalCopyMode, type CopyModeArrow } from "./terminal-copy-mode";
+import { createTerminalCopyMode, type CopyModeMotion } from "./terminal-copy-mode";
+import { formatDroppedLocalPaths, subscribeTerminalDrop } from "./terminal-drop";
+import { detectPrivilegePromptKind, looksLikePrivilegePrompt, type PaneSyncStatus } from "./terminal-sync-groups";
+import { findUnixTimestampAtColumn } from "./terminal-timestamp-hover";
+import { TerminalInlineAiOverlay } from "./TerminalInlineAiOverlay";
 import { createTerminalInputWriter, hasActiveTerminalComposition, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
 import {
@@ -45,6 +54,7 @@ export interface TerminalHostActions {
   onSelectTabByIndex?: (index: number, selectLastIfFewer?: boolean) => void;
   onFocusAdjacent: (direction: FocusDirection) => void;
   onToggleZoom: (paneId: string) => void;
+  onOpenCommandPalette?: () => void;
 }
 
 export interface TerminalCodeNavigation {
@@ -71,6 +81,12 @@ export interface TerminalPaneProps {
   isActive: boolean;
   isSplit: boolean;
   isZoomed: boolean;
+  isProduction?: boolean;
+  autoReconnect?: boolean;
+  privilegeStatus?: PrivilegeSecretStatus;
+  onFillPrivilegeSecret?: (sessionId: string, kind: PrivilegeSecretKind) => Promise<PrivilegeFillResult | undefined>;
+  onOpenPrivilegeSettings?: () => void;
+  onOpenHostKeyCheck?: () => void;
   searchOpen: boolean;
   codeNavigation?: TerminalCodeNavigation;
   onOpenMarkdown?: (target: CodeFileOpenRequest) => void;
@@ -82,9 +98,15 @@ export interface TerminalPaneProps {
   onFocusPane: (paneId: string) => void;
   onUpdatePane: (paneId: string, patch: Partial<TerminalPaneModel>) => void;
   onPaneAttention: (paneId: string) => void;
+  onPaneActivity?: (paneId: string) => void;
   onNotify?: (message: string) => void;
   onUploadFiles?: () => void;
+  onDropUploadToCwd?: (token: string | null) => void;
   remoteTransferInProgress?: boolean;
+  syncStatus?: PaneSyncStatus;
+  onToggleSyncIsolated?: (paneId: string, isolated: boolean) => void;
+  onLeaveSyncGroup?: (paneId: string) => void;
+  onBroadcastInput?: (paneId: string, data: string) => void;
   onPaneExit: (paneId: string, exitCode: number | null, signal: string | undefined, livedMs: number) => void;
   onClosePane: (paneId: string) => void;
   onRestartPane: (paneId: string) => void;
@@ -100,6 +122,12 @@ export function TerminalPane({
   isActive,
   isSplit,
   isZoomed,
+  isProduction = false,
+  autoReconnect = false,
+  privilegeStatus,
+  onFillPrivilegeSecret,
+  onOpenPrivilegeSettings,
+  onOpenHostKeyCheck,
   searchOpen,
   codeNavigation,
   onOpenMarkdown,
@@ -111,9 +139,15 @@ export function TerminalPane({
   onFocusPane,
   onUpdatePane,
   onPaneAttention,
+  onPaneActivity,
   onNotify,
   onUploadFiles,
+  onDropUploadToCwd,
   remoteTransferInProgress,
+  syncStatus,
+  onToggleSyncIsolated,
+  onLeaveSyncGroup,
+  onBroadcastInput,
   onPaneExit,
   onClosePane,
   onRestartPane,
@@ -242,6 +276,29 @@ export function TerminalPane({
   const [deferredImages, setDeferredImages] = useState<{ sessionId: string; paths: string[] }>();
   const pasteReviewSeq = useRef(0);
   const [pasteReview, setPasteReview] = useState<{ id: number; text: string; image: boolean }>();
+  const [inlineAiOpen, setInlineAiOpen] = useState(false);
+  const [inlineAiContext, setInlineAiContext] = useState<{ recentError?: string; selection?: string }>({});
+  const [sshRtt, setSshRtt] = useState<SshRttSnapshot | null>(null);
+  const [privilegePromptKind, setPrivilegePromptKind] = useState<"sudo" | "totp" | null>(null);
+  const [graceReconnect, setGraceReconnect] = useState<{ secondsLeft: number; attempt: number } | null>(null);
+  const graceCancelRef = useRef(false);
+  const consecutiveDropsRef = useRef(0);
+  const unreadReportedRef = useRef(false);
+  const privilegeEligibleRef = useRef(false);
+  const pendingStartupCommandRef = useRef<string | undefined>(pane.pendingStartupCommand);
+  const xtermScreenRef = useRef<HTMLElement | null>(null);
+  const lastHoverCellRef = useRef<{ row: number; col: number } | null>(null);
+  const [linePasteState, setLinePasteState] = useState<{ sent: number; total: number } | null>(null);
+  const linePasteCancelRef = useRef<((notifyInterrupt: boolean) => void) | undefined>(undefined);
+  const [dropOverlayActive, setDropOverlayActive] = useState(false);
+  const [timestampTooltip, setTimestampTooltip] = useState<{
+    raw: string;
+    formattedLocal: string;
+    isoUtc: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const timestampFrameRef = useRef<number>(0);
   const reconnectButtonRef = useRef<HTMLButtonElement>(null);
   const resolvePasteReview = useRef<((choice?: TerminalPasteChoice) => void) | undefined>(undefined);
   const finishPasteReview = useCallback((choice?: TerminalPasteChoice) => {
@@ -269,6 +326,68 @@ export function TerminalPane({
   const markEdit = useCallback(() => {
     inputVersion.current++;
     promptEdited.current = true;
+    linePasteCancelRef.current?.(true);
+    setPrivilegePromptKind((prev) => (prev ? null : prev));
+  }, []);
+
+  const startLineByLinePaste = useCallback((term: Terminal, rawText: string) => {
+    linePasteCancelRef.current?.(false);
+    const normalized = rawText.replace(/\r\n|\r/gu, "\n");
+    const rawLines = normalized.split("\n");
+    const hasTrailing = normalized.endsWith("\n");
+    const lines = hasTrailing ? rawLines.slice(0, -1) : rawLines;
+    if (lines.length === 0) return;
+
+    let sent = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const total = lines.length;
+    setLinePasteState({ sent: 0, total });
+
+    const cancel = (notifyInterrupt: boolean) => {
+      if (stopped) return;
+      stopped = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (linePasteCancelRef.current === cancel) {
+        linePasteCancelRef.current = undefined;
+      }
+      setLinePasteState(null);
+      if (notifyInterrupt && sent < total) {
+        onNotify?.(eventT("terminal.pasteReview.lineByLineStopped", { sent, next: sent + 1 }));
+      }
+    };
+    linePasteCancelRef.current = cancel;
+
+    const sendNext = () => {
+      if (stopped) return;
+      const writer = inputWriterRef.current;
+      if (!writer || writer.paused || terminalRef.current !== term) {
+        cancel(true);
+        return;
+      }
+      const line = lines[sent] ?? "";
+      const isLast = sent === total - 1;
+      const suffix = !isLast || hasTrailing ? "\r" : "";
+      promptEdited.current = true;
+      writer.write(`${line}${suffix}`);
+      sent += 1;
+      if (sent >= total) {
+        cancel(false);
+        return;
+      }
+      setLinePasteState({ sent, total });
+      timer = setTimeout(sendNext, 100);
+    };
+
+    sendNext();
+  }, [eventT, onNotify]);
+
+  useEffect(() => () => {
+    linePasteCancelRef.current?.(false);
+    if (timestampFrameRef.current) cancelAnimationFrame(timestampFrameRef.current);
   }, []);
   const insertImagePaths = useCallback((term: Terminal, paths: string[], manual = false) => {
     const separator = lastImageVersion.current === inputVersion.current ? " " : "";
@@ -331,7 +450,11 @@ export function TerminalPane({
         // outside the queue invalidate the following snapshots.
         lastImageVersion.current = -1;
         promptEdited.current = true;
-        term.paste(choice.text);
+        if (choice.mode === "lineByLine") {
+          startLineByLinePaste(term, choice.text);
+        } else {
+          term.paste(choice.text);
+        }
         term.focus();
         return;
       }
@@ -381,7 +504,7 @@ export function TerminalPane({
     }).finally(() => {
       queue.pending--;
     });
-  }, [api, insertImagePaths]);
+  }, [api, insertImagePaths, startLineByLinePaste]);
 
   const sendResizeIfChanged = useCallback(
     (sid: string | undefined, cols: number, rows: number) => {
@@ -425,6 +548,10 @@ export function TerminalPane({
   const settingsRef = useRef(settings);
   const onUpdatePaneRef = useRef(onUpdatePane);
   const onPaneAttentionRef = useRef(onPaneAttention);
+  const onPaneActivityRef = useRef(onPaneActivity);
+  const onBroadcastInputRef = useRef(onBroadcastInput);
+  const onNotifyRef = useRef(onNotify);
+  const suppressedSecretPromptRef = useRef(false);
   const onPaneExitRef = useRef(onPaneExit);
   const onFocusPaneRef = useRef(onFocusPane);
   const onSearchOpenChangeRef = useRef(onSearchOpenChange);
@@ -462,13 +589,211 @@ export function TerminalPane({
     settingsRef.current = settings;
     onUpdatePaneRef.current = onUpdatePane;
     onPaneAttentionRef.current = onPaneAttention;
+    onPaneActivityRef.current = onPaneActivity;
+    onBroadcastInputRef.current = onBroadcastInput;
+    onNotifyRef.current = onNotify;
     onPaneExitRef.current = onPaneExit;
     onFocusPaneRef.current = onFocusPane;
     onSearchOpenChangeRef.current = onSearchOpenChange;
     paneIdRef.current = pane.paneId;
-  }, [hostActions, settings, onUpdatePane, onPaneAttention, onPaneExit, onFocusPane, onSearchOpenChange, pane.paneId]);
+    privilegeEligibleRef.current = Boolean(
+      onFillPrivilegeSecret && (privilegeStatus?.hasSudo || privilegeStatus?.hasTotp),
+    );
+    pendingStartupCommandRef.current = pane.pendingStartupCommand;
+    if (isActive && visible) {
+      unreadReportedRef.current = false;
+    }
+  }, [hostActions, isActive, onBroadcastInput, onFillPrivilegeSecret, onFocusPane, onNotify, onPaneActivity, onPaneAttention, onPaneExit, onSearchOpenChange, onUpdatePane, pane.paneId, pane.pendingStartupCommand, privilegeStatus?.hasSudo, privilegeStatus?.hasTotp, settings, visible]);
+
+  const openInlineAi = useCallback(() => {
+    const term = terminalRef.current;
+    const history = commandHistoryRef.current;
+    const selection = term?.hasSelection() ? term.getSelection().trim() : undefined;
+    const commands = history?.listCommands() ?? [];
+    const failed = [...commands].reverse().find((c) => c.exitCode !== undefined && c.exitCode !== 0 && c.hasLiveOutput);
+    let recentError: string | undefined;
+    if (failed) {
+      const read = history?.readCommandOutput(failed.id);
+      if (read?.ok) recentError = read.text;
+    }
+    setInlineAiContext({ recentError, selection });
+    setInlineAiOpen(true);
+  }, []);
+  const openInlineAiRef = useRef(openInlineAi);
+  useLayoutEffect(() => {
+    openInlineAiRef.current = openInlineAi;
+  }, [openInlineAi]);
+
+  // Live SSH RTT sampler (10s interval when visible & running; paused when hidden)
+  const rttEligible = Boolean(
+    remote
+    && visible
+    && pane.status === "running"
+    && pane.sshChannelAvailable
+    && pane.sessionId
+    && typeof api.measureSshRtt === "function",
+  );
+  useEffect(() => {
+    if (!rttEligible || !pane.sessionId || typeof api.measureSshRtt !== "function") return;
+    const sid = pane.sessionId;
+    const measure = api.measureSshRtt;
+    let disposed = false;
+    const sample = () => {
+      void measure(sid).then((snap) => {
+        if (!disposed) setSshRtt(snap);
+      }).catch(() => {});
+    };
+    const initialTimer = window.setTimeout(sample, 1_500);
+    const interval = window.setInterval(sample, 10_000);
+    return () => {
+      disposed = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [api.measureSshRtt, pane.sessionId, rttEligible]);
+
+  // Reset consecutive drop budget once an SSH session reaches a healthy active state.
+  useEffect(() => {
+    if (pane.status === "running" && (!remote || pane.connectionState === "active")) {
+      consecutiveDropsRef.current = 0;
+    }
+  }, [pane.connectionState, pane.status, remote]);
+
+  // Bounded 30s Grace Period auto-reconnect (3s -> 6s -> 10s, max 3 attempts) for dropped SSH sessions.
+  const graceEligible = Boolean(
+    remote
+    && autoReconnect
+    && pane.status === "exited"
+    && pane.connectionState === "linkDown"
+    && pane.disconnectReason !== "user"
+    && pane.disconnectReason !== "auth"
+    && pane.disconnectReason !== "hostKey"
+    && pane.disconnectReason !== "offline",
+  );
+  const onRestartPaneRef = useRef(onRestartPane);
+  useLayoutEffect(() => {
+    onRestartPaneRef.current = onRestartPane;
+  }, [onRestartPane]);
+
+  useEffect(() => {
+    if (!graceEligible) {
+      graceCancelRef.current = false;
+      return;
+    }
+    if (graceCancelRef.current) return;
+    const backoffSteps = [3, 6, 10];
+    const attemptIndex = consecutiveDropsRef.current;
+    if (attemptIndex >= backoffSteps.length) {
+      return;
+    }
+    let secondsLeft = backoffSteps[attemptIndex] ?? 5;
+    const attemptNumber = attemptIndex + 1;
+    let cancelled = false;
+    const triggerReconnect = () => {
+      if (cancelled || graceCancelRef.current) return;
+      consecutiveDropsRef.current += 1;
+      setGraceReconnect(null);
+      onRestartPaneRef.current(paneIdRef.current);
+    };
+    const startFrame = requestAnimationFrame(() => {
+      if (!cancelled) setGraceReconnect({ secondsLeft, attempt: attemptNumber });
+    });
+    const tick = window.setInterval(() => {
+      if (cancelled || graceCancelRef.current) return;
+      secondsLeft -= 1;
+      if (secondsLeft <= 0) {
+        window.clearInterval(tick);
+        triggerReconnect();
+      } else {
+        setGraceReconnect({ secondsLeft, attempt: attemptNumber });
+      }
+    }, 1000);
+    const onOnline = () => {
+      window.clearInterval(tick);
+      triggerReconnect();
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(startFrame);
+      window.clearInterval(tick);
+      window.removeEventListener("online", onOnline);
+      setGraceReconnect(null);
+    };
+  }, [graceEligible, pane.restartNonce]);
 
   const isDisconnectedPlaceholder = pane.status === "disconnected";
+
+  // Native file drag-and-drop directly onto the terminal canvas:
+  // Local PTY -> POSIX shell-quoted paths inserted at cursor.
+  // SSH PTY -> upload directly to the terminal's current working directory (rename on conflict).
+  const dropEligible = Boolean(
+    api.remoteTransfers
+    && visible
+    && pane.status === "running"
+    && !isDisconnectedPlaceholder
+    && (remote ? Boolean(onDropUploadToCwd) : typeof api.remoteTransfers.consumeLocalDrop === "function"),
+  );
+  useEffect(() => {
+    const transfers = api.remoteTransfers;
+    if (!transfers || !dropEligible) return;
+
+    let disposed = false;
+
+    const hitsTerminalHost = (x: number, y: number): boolean => {
+      const container = hostRef.current;
+      if (!container) return false;
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !container.contains(hit)) return false;
+      if (hit.closest(".terminal-remote-files-tree")) return false;
+      return true;
+    };
+
+    const unsubscribe = subscribeTerminalDrop(transfers, (event) => {
+      if (disposed) return;
+      if (event.type === "leave") {
+        setDropOverlayActive(false);
+        return;
+      }
+      const inside = hitsTerminalHost(event.x, event.y);
+      if (event.type === "over") {
+        setDropOverlayActive((prev) => (prev === inside ? prev : inside));
+        return;
+      }
+      setDropOverlayActive(false);
+      if (!inside) return;
+      onFocusPaneRef.current(paneIdRef.current);
+      if (remote) {
+        onDropUploadToCwd?.(event.token);
+        return;
+      }
+      if (!event.token || typeof transfers.consumeLocalDrop !== "function") {
+        onNotify?.(eventT("terminal.drop.localFailed"));
+        return;
+      }
+      void transfers.consumeLocalDrop(event.token).then((paths) => {
+        if (disposed) return;
+        const formatted = formatDroppedLocalPaths(paths);
+        const term = terminalRef.current;
+        const writer = inputWriterRef.current;
+        if (!formatted || !term || !writer || writer.paused) {
+          onNotify?.(eventT("terminal.drop.localFailed"));
+          return;
+        }
+        markEdit();
+        term.paste(formatted);
+        term.focus();
+      }).catch(() => {
+        if (!disposed) onNotify?.(eventT("terminal.drop.localFailed"));
+      });
+    });
+
+    return () => {
+      disposed = true;
+      unsubscribe();
+      setDropOverlayActive(false);
+    };
+  }, [api.remoteTransfers, dropEligible, eventT, markEdit, onDropUploadToCwd, onNotify, remote]);
 
   useEffect(() => {
     if (!isDisconnectedPlaceholder) return;
@@ -563,7 +888,34 @@ export function TerminalPane({
       validateCopyMode();
     }));
     disposables.push(term.onScroll(validateCopyMode));
-    disposables.push(term.onWriteParsed(validateCopyMode));
+    let privilegeCheckTimer: ReturnType<typeof setTimeout> | undefined;
+    disposables.push(term.onWriteParsed(() => {
+      validateCopyMode();
+      // Zero-overhead fast path: skip all timers, buffer reads, and regexes when no privilege secrets exist.
+      if (!privilegeEligibleRef.current) return;
+      if (privilegeCheckTimer !== undefined) return;
+      privilegeCheckTimer = setTimeout(() => {
+        privilegeCheckTimer = undefined;
+        const activeBuf = term.buffer.active;
+        if (activeBuf.type === "alternate") {
+          setPrivilegePromptKind((prev) => (prev ? null : prev));
+          return;
+        }
+        const line = activeBuf.getLine(activeBuf.baseY + activeBuf.cursorY)?.translateToString(true);
+        const kind = detectPrivilegePromptKind(line);
+        setPrivilegePromptKind((prev) => (prev === kind ? prev : kind));
+      }, 150);
+    }));
+    disposables.push({
+      dispose: () => {
+        if (privilegeCheckTimer !== undefined) {
+          clearTimeout(privilegeCheckTimer);
+          privilegeCheckTimer = undefined;
+        }
+        xtermScreenRef.current = null;
+        lastHoverCellRef.current = null;
+      },
+    });
     disposables.push(term.parser.registerOscHandler(133, (payload) => {
       if (payload.split(";", 1)[0] === "A") {
         markEdit();
@@ -721,6 +1073,20 @@ export function TerminalPane({
     disposables.push(
       listenForTerminalInput(term, apple, (data) => {
         if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
+        const broadcast = onBroadcastInputRef.current;
+        if (broadcast) {
+          const activeBuf = term.buffer.active;
+          const cursorLine = activeBuf.getLine(activeBuf.baseY + activeBuf.cursorY)?.translateToString(true);
+          if (looksLikePrivilegePrompt(cursorLine)) {
+            if (!suppressedSecretPromptRef.current) {
+              suppressedSecretPromptRef.current = true;
+              onNotifyRef.current?.(eventT("terminal.sync.secretSuppressed"));
+            }
+          } else {
+            suppressedSecretPromptRef.current = false;
+            broadcast(paneIdRef.current, data);
+          }
+        }
       }, markEdit),
     );
 
@@ -837,6 +1203,8 @@ export function TerminalPane({
         }
         if (event.shiftKey && !event.altKey && !event.ctrlKey) {
           if (key === "d") return runOnce(() => actions.onSplit(paneIdRef.current, "down"));
+          if (key === "z") return runOnce(() => actions.onToggleZoom(paneIdRef.current));
+          if (key === "p" && actions.onOpenCommandPalette) return runOnce(() => actions.onOpenCommandPalette?.());
           if (event.key === "ArrowUp") { event.preventDefault(); commandHistoryRef.current?.navigate(-1); return false; }
           if (event.key === "ArrowDown") { event.preventDefault(); commandHistoryRef.current?.navigate(1); return false; }
           if (key === "[" || key === "{") { event.preventDefault(); actions.onCycleTab(-1); return false; }
@@ -855,6 +1223,7 @@ export function TerminalPane({
           if (key === "r") return runOnce(actions.onRenameActiveTab);
           if (key === "k") return runOnce(clearTerminal);
           if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
+          if (key === "i") return runOnce(() => openInlineAiRef.current());
           if (key === "a") { event.preventDefault(); term.selectAll(); return false; }
           if (event.key === "=" || event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
           if (event.key === "-" || event.code === "Minus") { event.preventDefault(); adjustFontSize(-1); return false; }
@@ -889,6 +1258,8 @@ export function TerminalPane({
         if (key === "r") return runOnce(actions.onRenameActiveTab);
         if (key === "k") return runOnce(clearTerminal);
         if (key === "f") return runOnce(() => onSearchOpenChangeRef.current(paneIdRef.current, true));
+        if (key === "i") return runOnce(() => openInlineAiRef.current());
+        if (key === "p" && actions.onOpenCommandPalette) return runOnce(() => actions.onOpenCommandPalette?.());
         if (key === "enter") return runOnce(() => actions.onToggleZoom(paneIdRef.current));
         if (event.key === "ArrowUp") { event.preventDefault(); commandHistoryRef.current?.navigate(-1); return false; }
         if (event.key === "ArrowDown") { event.preventDefault(); commandHistoryRef.current?.navigate(1); return false; }
@@ -947,13 +1318,26 @@ export function TerminalPane({
         copyText(text);
         return true;
       },
+      getSelection: () => (term.hasSelection() ? term.getSelection() : ""),
       pasteText: (text: string) => {
         if (!inputWriter.paused) { markEdit(); term.paste(text); }
+      },
+      writeRawInput: (data: string) => {
+        if (!inputWriter.paused && sessionIdRef.current) {
+          promptEdited.current = true;
+          inputWriter.write(data);
+        }
       },
       isInputPaused: () => inputWriter.paused,
       isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
       isAtShellPrompt: () => term.buffer.active.type === "normal" && !promptEdited.current
         && history.isAtPrompt() && !pasteQueue.current.pending,
+      isAtPrivilegePrompt: () => {
+        const activeBuf = term.buffer.active;
+        if (activeBuf.type === "alternate") return false;
+        const cursorLine = activeBuf.getLine(activeBuf.baseY + activeBuf.cursorY)?.translateToString(true);
+        return looksLikePrivilegePrompt(cursorLine);
+      },
       hasPendingInput: () => promptEdited.current || pasteQueue.current.pending > 0,
       inputRevision: () => inputVersion.current,
       isCommandRunning: () => Boolean(commandHistoryRef.current?.isCommandRunning()),
@@ -1004,9 +1388,11 @@ export function TerminalPane({
 
     let cancelled = false;
     let pendingAckBytes = 0;
+    let consecutiveAckFailures = 0;
     let ackFlushTimer: ReturnType<typeof setTimeout> | undefined;
     const ACK_BATCH_THRESHOLD = 16 * 1024;
     const ACK_BATCH_DELAY_MS = 80;
+    const MAX_ACK_RETRIES = 3;
     const flushPendingAck = () => {
       if (ackFlushTimer !== undefined) {
         clearTimeout(ackFlushTimer);
@@ -1017,7 +1403,18 @@ export function TerminalPane({
       if (!sid) return;
       const bytesToAck = pendingAckBytes;
       pendingAckBytes = 0;
-      void api.ack(sid, bytesToAck).catch(() => {});
+      void api.ack(sid, bytesToAck).then(() => {
+        consecutiveAckFailures = 0;
+      }).catch(() => {
+        if (cancelled || sessionIdRef.current !== sid) return;
+        consecutiveAckFailures += 1;
+        if (consecutiveAckFailures <= MAX_ACK_RETRIES) {
+          pendingAckBytes += bytesToAck;
+          if (ackFlushTimer === undefined) {
+            ackFlushTimer = setTimeout(flushPendingAck, ACK_BATCH_DELAY_MS * consecutiveAckFailures);
+          }
+        }
+      });
     };
     const queueAck = (count: number) => {
       if (cancelled || count <= 0) return;
@@ -1047,6 +1444,11 @@ export function TerminalPane({
     const handleStreamEvent = (event: TerminalStreamEvent) => {
       if (event.kind === "data") {
         const bytes = event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
+        // O(1) unread reporting: fire at most once per background period instead of per PTY packet.
+        if (!activeRef.current && !unreadReportedRef.current && bytes.length > 0) {
+          unreadReportedRef.current = true;
+          onPaneActivityRef.current?.(paneIdRef.current);
+        }
         // Only infer "active" from raw bytes when the transport did not emit authoritative ConnectionState events.
         if (pane.sshHostId && !sshActivated && !backendReportedConnectionState && bytes.length > 0) {
           sshActivated = true;
@@ -1074,6 +1476,8 @@ export function TerminalPane({
           disconnectReason: event.reason,
         });
       } else if (event.kind === "exit") {
+        linePasteCancelRef.current?.(false);
+        setPrivilegePromptKind(null);
         inputWriter.dispose();
         inputWriterRef.current = null;
         screenshotAbortRef.current?.abort();
@@ -1145,6 +1549,13 @@ export function TerminalPane({
           errorMessage: undefined,
         });
         startupEvents.splice(0).forEach(handleStreamEvent);
+        // Deterministically deliver a saved profile's startup command once the PTY session is live.
+        const startupCmd = pendingStartupCommandRef.current?.trim();
+        if (startupCmd && !inputWriter.paused) {
+          pendingStartupCommandRef.current = undefined;
+          onUpdatePaneRef.current(paneIdRef.current, { pendingStartupCommand: undefined });
+          term.paste(startupCmd);
+        }
         // Sync final fitted dimensions after spawn settles
         requestAnimationFrame(() => {
           if (cancelled || sessionIdRef.current !== result.sessionId || !container.offsetWidth || !container.offsetHeight) return;
@@ -1442,12 +1853,47 @@ export function TerminalPane({
       hostActions.onCycleTab(event.shiftKey ? -1 : 1);
     } else if ((event.target === event.currentTarget && matchesCodeShortcut(keyEvent, "Enter", apple))
       || matchesCodeShortcut(keyEvent, "Mod+C", apple)
-      || (!apple && matchesCodeShortcut(keyEvent, "Ctrl+Shift+C", false))) {
+      || (!apple && matchesCodeShortcut(keyEvent, "Ctrl+Shift+C", false))
+      || (!event.metaKey && !event.ctrlKey && !event.altKey && event.key === "y")) {
       if (!event.repeat) copyModeSelection();
-    } else if (!event.metaKey && !event.ctrlKey && !event.altKey && /^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown)$/u.test(event.key)) {
-      if (copyModeRef.current?.move(event.key as CopyModeArrow, event.shiftKey)) setCopyFeedback(undefined);
+    } else if (!event.metaKey && !event.ctrlKey && !event.altKey && event.key === "v") {
+      if (!event.repeat) {
+        copyModeRef.current?.toggleVisual();
+        setCopyFeedback(undefined);
+      }
+    } else {
+      let motion: CopyModeMotion | undefined;
+      let extend = event.shiftKey;
+      const wordMod = apple ? event.altKey && !event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey && !event.altKey;
+      const lineMod = apple && event.metaKey && !event.altKey && !event.ctrlKey;
+      if (wordMod && event.key === "ArrowLeft") motion = "wordLeft";
+      else if (wordMod && event.key === "ArrowRight") motion = "wordRight";
+      else if (lineMod && event.key === "ArrowLeft") motion = "lineStart";
+      else if (lineMod && event.key === "ArrowRight") motion = "lineEnd";
+      else if (event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "u") motion = "halfPageUp";
+      else if (event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === "d") motion = "halfPageDown";
+      else if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (/^(ArrowLeft|ArrowRight|ArrowUp|ArrowDown)$/u.test(event.key)) {
+          motion = event.key as CopyModeMotion;
+        } else if (event.key === "Home") motion = "lineStart";
+        else if (event.key === "End") motion = "lineEnd";
+        else if (event.key === "PageUp") motion = "pageUp";
+        else if (event.key === "PageDown") motion = "pageDown";
+        else if (event.key === "h" || event.key === "H") { motion = "ArrowLeft"; extend = extend || event.key === "H"; }
+        else if (event.key === "j" || event.key === "J") { motion = "ArrowDown"; extend = extend || event.key === "J"; }
+        else if (event.key === "k" || event.key === "K") { motion = "ArrowUp"; extend = extend || event.key === "K"; }
+        else if (event.key === "l" || event.key === "L") { motion = "ArrowRight"; extend = extend || event.key === "L"; }
+        else if (event.key === "b" || event.key === "B") { motion = "wordLeft"; extend = extend || event.key === "B"; }
+        else if (event.key === "w" || event.key === "W") { motion = "wordRight"; extend = extend || event.key === "W"; }
+        else if (event.key === "0") motion = "lineStart";
+        else if (event.key === "$") motion = "lineEnd";
+        else if (event.key === "g") motion = "bufferTop";
+        else if (event.key === "G") motion = "bufferBottom";
+      }
+      if (!motion) return;
+      if (copyModeRef.current?.move(motion, extend)) setCopyFeedback(undefined);
       else stopCopyMode(true);
-    } else return;
+    }
     event.preventDefault();
     event.stopPropagation();
   }
@@ -1720,6 +2166,23 @@ export function TerminalPane({
         ]
       : []),
     {
+      label: t("terminal.inlineAi.title"),
+      leading: <ActionIcon name="ai" />,
+      trailing: menuShortcut("Mod+I", "Ctrl+Shift+I"),
+      separatorBefore: true,
+      run: openInlineAi,
+    },
+    ...(remote && onOpenHostKeyCheck ? [{
+      label: t("terminal.hostKey.verifyMenu"),
+      leading: <ActionIcon name="shield" />,
+      run: onOpenHostKeyCheck,
+    }] : []),
+    ...(onOpenPrivilegeSettings ? [{
+      label: t("terminal.privilege.manageMenu"),
+      leading: <ActionIcon name="lock" />,
+      run: onOpenPrivilegeSettings,
+    }] : []),
+    {
       label: t("terminal.find"),
       leading: <ActionIcon name="search" />,
       trailing: menuShortcut("Mod+F", "Ctrl+Shift+F"),
@@ -1817,7 +2280,7 @@ export function TerminalPane({
           {
             label: t(isZoomed ? "terminal.paneMenu.restorePane" : "terminal.paneMenu.maximizePane"),
             leading: <ActionIcon name={isZoomed ? "collapse" : "expand"} />,
-            trailing: copyModeApple ? undefined : menuShortcut("Ctrl+Shift+Enter", "Ctrl+Shift+Enter"),
+            trailing: menuShortcut("Mod+Shift+Z", "Ctrl+Shift+Enter"),
             run: () => hostActions.onToggleZoom(pane.paneId),
           },
         ]
@@ -1859,6 +2322,46 @@ export function TerminalPane({
       onDoubleClick={handleDoubleClick}
       onContextMenuCapture={handlePaneContextMenu}
     >
+      {syncStatus && (
+        <div
+          className="terminal-sync-banner"
+          data-state={syncStatus.isolated ? "isolated" : syncStatus.enabled ? "syncing" : "paused"}
+          role="status"
+        >
+          <span className="terminal-sync-banner-label">
+            <strong>{syncStatus.groupName}</strong>
+            <span>
+              {syncStatus.isolated
+                ? t("terminal.sync.statusIsolated")
+                : syncStatus.enabled
+                  ? t("terminal.sync.statusSyncing", { count: syncStatus.activeTargetCount })
+                  : t("terminal.sync.statusPaused")}
+            </span>
+          </span>
+          <span className="terminal-sync-banner-actions">
+            {onToggleSyncIsolated && (
+              <Button
+                type="button"
+                size="small"
+                variant="ghost"
+                onClick={() => onToggleSyncIsolated(pane.paneId, !syncStatus.isolated)}
+              >
+                {syncStatus.isolated ? t("terminal.sync.resume") : t("terminal.sync.isolate")}
+              </Button>
+            )}
+            {onLeaveSyncGroup && (
+              <Button
+                type="button"
+                size="small"
+                variant="ghost"
+                onClick={() => onLeaveSyncGroup(pane.paneId)}
+              >
+                {t("terminal.sync.leave")}
+              </Button>
+            )}
+          </span>
+        </div>
+      )}
       {(isSplit || remote || allowProgramClipboard) && (
         <div className="terminal-pane-identity">
           <ActionIcon name={remote ? "server" : "terminal"} />
@@ -1866,6 +2369,20 @@ export function TerminalPane({
           {remote && pane.connectionState && pane.connectionState !== "active" && (
             <span className="terminal-pane-conn-badge" data-state={pane.connectionState}>
               {t(`terminal.connectionState.${pane.connectionState}`)}
+            </span>
+          )}
+          {rttEligible && sshRtt?.status === "measured" && sshRtt.millis !== undefined && (
+            <span
+              className="terminal-pane-rtt-badge"
+              data-tier={sshRtt.millis < 80 ? "good" : sshRtt.millis < 250 ? "warn" : "slow"}
+              title={t("terminal.rtt.tooltip", { ms: sshRtt.millis })}
+            >
+              {sshRtt.millis} ms
+            </span>
+          )}
+          {rttEligible && sshRtt?.status === "timeout" && (
+            <span className="terminal-pane-rtt-badge" data-tier="slow">
+              {t("terminal.rtt.timeout")}
             </span>
           )}
           {isActive && <span className="terminal-pane-current">{t("terminal.identity.current")}</span>}
@@ -2048,8 +2565,76 @@ export function TerminalPane({
 
       <div ref={hostRef} className="terminal-xterm-host"
         hidden={isDisconnectedPlaceholder}
+        data-terminal-drop-active={(dropEligible && dropOverlayActive) || undefined}
         onFocus={() => { if (visible) onFocusPane(pane.paneId); }}
+        onMouseMove={(event) => {
+          const clientX = event.clientX;
+          const clientY = event.clientY;
+          if (timestampFrameRef.current) cancelAnimationFrame(timestampFrameRef.current);
+          timestampFrameRef.current = requestAnimationFrame(() => {
+            timestampFrameRef.current = 0;
+            const term = terminalRef.current;
+            const container = hostRef.current;
+            if (!term || !container) {
+              setTimestampTooltip((prev) => (prev ? null : prev));
+              return;
+            }
+            let screen = xtermScreenRef.current;
+            if (!screen || !screen.isConnected) {
+              screen = container.querySelector<HTMLElement>(".xterm-screen");
+              xtermScreenRef.current = screen;
+            }
+            if (!screen) {
+              setTimestampTooltip((prev) => (prev ? null : prev));
+              return;
+            }
+            const cell = terminalCellAtPoint(term, screen, { clientX, clientY });
+            if (!cell) {
+              lastHoverCellRef.current = null;
+              setTimestampTooltip((prev) => (prev ? null : prev));
+              return;
+            }
+            const prevCell = lastHoverCellRef.current;
+            if (prevCell && prevCell.row === cell.row && prevCell.col === cell.column) {
+              return;
+            }
+            lastHoverCellRef.current = { row: cell.row, col: cell.column };
+            const lineText = terminalTextAtRow(term, cell.row);
+            if (!lineText || cell.column >= lineText.length) {
+              setTimestampTooltip((prev) => (prev ? null : prev));
+              return;
+            }
+            const code = lineText.charCodeAt(cell.column);
+            if (code < 48 || code > 57) {
+              setTimestampTooltip((prev) => (prev ? null : prev));
+              return;
+            }
+            const match = findUnixTimestampAtColumn(lineText, cell.column);
+            if (!match) {
+              setTimestampTooltip((prev) => (prev ? null : prev));
+              return;
+            }
+            const bounds = container.getBoundingClientRect();
+            const relX = Math.max(12, Math.min(bounds.width - 240, clientX - bounds.left + 12));
+            const relY = Math.max(8, clientY - bounds.top - 34);
+            setTimestampTooltip((prev) => (
+              prev && prev.raw === match.raw && Math.abs(prev.x - relX) < 4 && Math.abs(prev.y - relY) < 4
+                ? prev
+                : { raw: match.raw, formattedLocal: match.formattedLocal, isoUtc: match.isoUtc, x: relX, y: relY }
+            ));
+          });
+        }}
+        onMouseLeave={() => {
+          if (timestampFrameRef.current) {
+            cancelAnimationFrame(timestampFrameRef.current);
+            timestampFrameRef.current = 0;
+          }
+          lastHoverCellRef.current = null;
+          setTimestampTooltip(null);
+        }}
+        onWheel={() => setTimestampTooltip(null)}
         onMouseDownCapture={(event) => {
+          setTimestampTooltip(null);
           const tracking = terminalRef.current?.modes?.mouseTrackingMode;
           if (event.button === 0 && !event.ctrlKey) programCopyRef.current = undefined;
           if (event.button === 0 && (event.altKey || (tracking && tracking !== "none"))) markEdit();
@@ -2066,6 +2651,30 @@ export function TerminalPane({
           pasteFromClipboard(snapshot);
         }}
       />
+
+      {dropEligible && dropOverlayActive && (
+        <div className="terminal-drop-overlay" aria-hidden="true">
+          <div className="terminal-drop-overlay-pill">
+            <ActionIcon name={remote ? "export" : "folder"} />
+            <span>
+              {remote
+                ? t("terminal.drop.uploadToCwd", { value0: pane.cwd || "~" })
+                : t("terminal.drop.insertPaths")}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {timestampTooltip && !copyModeActive && !paneMenu && (
+        <div
+          className="terminal-timestamp-tooltip"
+          role="tooltip"
+          style={{ left: `${timestampTooltip.x}px`, top: `${timestampTooltip.y}px` }}
+        >
+          <strong>{timestampTooltip.formattedLocal}</strong>
+          <span>UTC: {timestampTooltip.isoUtc}</span>
+        </div>
+      )}
 
       {isDisconnectedPlaceholder && (
         <div className="terminal-disconnected-placeholder" role="region" aria-label={targetLabel}>
@@ -2094,6 +2703,39 @@ export function TerminalPane({
         </div>
       )}
 
+      {inlineAiOpen && visible && isActive && (
+        <TerminalInlineAiOverlay
+          shell={pane.shellName}
+          cwd={pane.cwd}
+          isRemote={remote}
+          isProduction={Boolean(isProduction)}
+          recentError={inlineAiContext.recentError}
+          selection={inlineAiContext.selection}
+          onSuggest={api.suggestInlineAiCommand}
+          onInsertCommand={(command, execute) => {
+            const term = terminalRef.current;
+            const writer = inputWriterRef.current;
+            if (!term || !writer || writer.paused) return;
+            markEdit();
+            if (execute) {
+              writer.write(`${command}\r`);
+            } else {
+              term.paste(command);
+            }
+            term.focus();
+          }}
+          onCopyCommand={(command) => copyText(command)}
+          onSendToAgent={canSendAgent ? (prompt) => {
+            const excerpt = inlineAiContext.recentError ?? inlineAiContext.selection ?? prompt;
+            sendOutputToAgent(`${prompt}\n\n${excerpt}`, "selection", { switchToWorkspace: true });
+          } : undefined}
+          onClose={() => {
+            setInlineAiOpen(false);
+            terminalRef.current?.focus();
+          }}
+        />
+      )}
+
       {pasteReview && visible && isActive && <TerminalPasteReview
         key={pasteReview.id}
         text={pasteReview.text}
@@ -2101,9 +2743,31 @@ export function TerminalPane({
         target={target}
         onChoose={finishPasteReview}
         classifyText={api.classifyCommand
-          ? (value) => api.classifyCommand!(value, remote, false)
+          ? (value) => api.classifyCommand!(value, remote, Boolean(isProduction))
           : undefined}
       />}
+
+      {linePasteState && (
+        <div className="terminal-pane-status-banner" role="status">
+          <span>
+            {t("terminal.pasteReview.lineByLineProgress", {
+              sent: linePasteState.sent,
+              total: linePasteState.total,
+            })}
+          </span>
+          <Button
+            type="button"
+            size="small"
+            variant="secondary"
+            onClick={() => {
+              linePasteCancelRef.current?.(true);
+              terminalRef.current?.focus();
+            }}
+          >
+            {t("terminal.pasteReview.stopSending")}
+          </Button>
+        </div>
+      )}
 
       {(imageNotice || deferredImages) && (
         <div className="terminal-pane-status-banner" role="status">
@@ -2140,6 +2804,50 @@ export function TerminalPane({
         </div>
       )}
 
+      {privilegePromptKind && pane.status === "running" && pane.sessionId && onFillPrivilegeSecret && (
+        (privilegePromptKind === "sudo" && privilegeStatus?.hasSudo)
+        || (privilegePromptKind === "totp" && privilegeStatus?.hasTotp)
+      ) && (
+        <div className="terminal-pane-status-banner" role="status">
+          <span>
+            {privilegePromptKind === "totp"
+              ? t("terminal.privilege.totpPromptDetected")
+              : t("terminal.privilege.sudoPromptDetected")}
+          </span>
+          <div className="terminal-pane-status-actions">
+            <Button
+              type="button"
+              size="small"
+              variant="primary"
+              onClick={() => {
+                const kind = privilegePromptKind;
+                const sid = pane.sessionId;
+                if (!sid) return;
+                // Credential is written directly into PTY inside Rust (never crosses IPC to JS).
+                void onFillPrivilegeSecret(sid, kind).then((res) => {
+                  if (res?.filled) {
+                    setPrivilegePromptKind(null);
+                    terminalRef.current?.focus();
+                  }
+                }).catch(() => {});
+              }}
+            >
+              {privilegePromptKind === "totp"
+                ? t("terminal.privilege.fillTotp")
+                : t("terminal.privilege.fillSudo")}
+            </Button>
+            <Button
+              type="button"
+              size="small"
+              variant="ghost"
+              onClick={() => setPrivilegePromptKind(null)}
+            >
+              {t("ops.cancel")}
+            </Button>
+          </div>
+        </div>
+      )}
+
       {inputPaused && pane.status === "running" && <TerminalInputPausedBanner overflow={inputPaused === "overflow"} onResume={() => {
         if (inputWriterRef.current?.resume()) {
           setInputPaused(false);
@@ -2150,15 +2858,33 @@ export function TerminalPane({
       {(pane.status === "exited" || pane.status === "error") && (
         <div className="terminal-pane-status-banner" role="status">
           <span>
-            {pane.status === "error"
-              ? t("terminal.errorBanner", { value0: pane.errorMessage ?? "" })
-              : pane.exitSignal
-                ? t("terminal.exitedWithSignal", { value0: pane.exitSignal })
-                : pane.exitCode === null || pane.exitCode === undefined
-                ? t("terminal.exitedBanner")
-                : t("terminal.exitedWithCode", { value0: pane.exitCode })}
+            {graceReconnect
+              ? t("terminal.graceReconnect.countdown", {
+                  seconds: graceReconnect.secondsLeft,
+                  attempt: graceReconnect.attempt,
+                })
+              : pane.status === "error"
+                ? t("terminal.errorBanner", { value0: pane.errorMessage ?? "" })
+                : pane.exitSignal
+                  ? t("terminal.exitedWithSignal", { value0: pane.exitSignal })
+                  : pane.exitCode === null || pane.exitCode === undefined
+                  ? t("terminal.exitedBanner")
+                  : t("terminal.exitedWithCode", { value0: pane.exitCode })}
           </span>
           <div className="terminal-pane-status-actions">
+            {graceReconnect && (
+              <Button
+                type="button"
+                size="small"
+                variant="ghost"
+                onClick={() => {
+                  graceCancelRef.current = true;
+                  setGraceReconnect(null);
+                }}
+              >
+                {t("terminal.graceReconnect.cancel")}
+              </Button>
+            )}
             {pane.status === "exited" && <Button type="button" size="small" variant="secondary" onClick={() => {
               const term = terminalRef.current;
               const output = term && recentTerminalOutput(term);

@@ -20,6 +20,7 @@ import "../code-view/code-review.css";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { isKeyboardComposing } from "../keyboard-composition";
+import { quotePosixShellWord } from "./terminal-drop";
 import { createRemoteTransferStore, reportDropLimit, startRemoteTransfer, type RemoteTransferStore } from "./terminal-remote-transfer-store";
 import { TerminalRemoteTransferStatus } from "./TerminalRemoteTransferStatus";
 import { useTerminalRemoteDrop } from "./use-terminal-remote-drop";
@@ -32,9 +33,20 @@ interface Props {
   uploadFilesOnOpen?: boolean;
   readPath: NonNullable<TerminalPlatform["readRemotePath"]>;
   onCopy: (text: string, success?: string) => void;
+  onCdInTerminal?: (command: string) => void;
   visible?: boolean;
   transferPlatform?: TerminalRemoteTransferPlatform;
   transferStore?: RemoteTransferStore;
+}
+
+const FOLLOW_CWD_KEY = "nodalstudio:terminal:remote-files-follow-cwd";
+function readFollowCwdPreference(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(FOLLOW_CWD_KEY) === "1";
+  } catch {
+    return false;
+  }
 }
 
 const noTransfers = createRemoteTransferStore();
@@ -169,7 +181,7 @@ function RemotePathLoading({ floating }: { floating: boolean }) {
   </div>;
 }
 
-export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPathOnOpen, uploadFilesOnOpen, readPath, onCopy,
+export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPathOnOpen, uploadFilesOnOpen, readPath, onCopy, onCdInTerminal,
   visible = true, transferPlatform, transferStore = noTransfers }: Props) {
   const { t } = useI18n();
   const client = useQueryClient();
@@ -340,6 +352,42 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
     setRequest({ path, expectedKind, reveal });
   }, []);
 
+  const [followTerminal, setFollowTerminal] = useState(readFollowCwdPreference);
+  const lastFollowedDirRef = useRef<string | undefined>(terminalDirectory);
+  useEffect(() => {
+    if (!followTerminal || !visible || !terminalDirectory) {
+      lastFollowedDirRef.current = terminalDirectory;
+      return;
+    }
+    if (terminalDirectory === lastFollowedDirRef.current) return;
+    lastFollowedDirRef.current = terminalDirectory;
+    const frame = requestAnimationFrame(() => {
+      open(terminalDirectory, "directory");
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [followTerminal, open, terminalDirectory, visible]);
+
+  const toggleFollowTerminal = () => {
+    const next = !followTerminal;
+    setFollowTerminal(next);
+    try {
+      window.localStorage.setItem(FOLLOW_CWD_KEY, next ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+    if (next && terminalDirectory) {
+      lastFollowedDirRef.current = terminalDirectory;
+      open(terminalDirectory, "directory");
+    }
+  };
+
+  const cdCurrentDirectoryInTerminal = () => {
+    if (!onCdInTerminal || !directory) return;
+    const quoted = quotePosixShellWord(directory);
+    if (!quoted) return;
+    onCdInTerminal(`cd ${quoted}\r`);
+  };
+
   const openTreeFile = useCallback((path: string) => {
     if (root) open(joinPath(root, path), "file");
   }, [open, root]);
@@ -376,6 +424,27 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
           onClick={() => { if (parent) open(parent, "directory"); }} />
         <IconButton className="terminal-header-tool" icon="terminal" label={t("terminal.remoteFiles.terminalDirectory")}
           onClick={() => open(terminalDirectory ?? null, "directory")} />
+        <Button
+          type="button"
+          size="small"
+          variant={followTerminal ? "secondary" : "ghost"}
+          aria-pressed={followTerminal}
+          title={t("terminal.remoteFiles.followTerminalHint")}
+          onClick={toggleFollowTerminal}
+        >
+          {t("terminal.remoteFiles.followTerminal")}
+        </Button>
+        {onCdInTerminal && directory && (
+          <Button
+            type="button"
+            size="small"
+            variant="ghost"
+            title={t("terminal.remoteFiles.cdInTerminalHint", { value0: directory })}
+            onClick={cdCurrentDirectoryInTerminal}
+          >
+            {t("terminal.remoteFiles.cdInTerminal")}
+          </Button>
+        )}
         <IconButton className="terminal-header-tool" icon="refresh" label={t("terminal.remoteFiles.refresh")}
           onClick={refresh} aria-disabled={reading || undefined} />
         {transferPlatform && uploadDirectory && download && <div className="terminal-remote-files-transfers">

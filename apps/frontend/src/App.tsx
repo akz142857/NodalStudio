@@ -176,6 +176,7 @@ const OntologyWorkspace = lazy(() => import("./components/ontology/OntologyWorks
 const CodeReviewWorkspace = lazy(() => import("./components/code-view/CodeReviewWorkspace").then((module) => ({ default: module.CodeReviewWorkspace })));
 const DocsWorkspace = lazy(() => import("./components/docs/DocsWorkspace"));
 const TerminalWorkspace = lazy(() => import("./components/terminal/TerminalWorkspace").then((module) => ({ default: module.TerminalWorkspace })));
+const TerminalQuickDrawer = lazy(() => import("./components/terminal/TerminalQuickDrawer").then((module) => ({ default: module.TerminalQuickDrawer })));
 const AgentsWorkspace = lazy(() => import("./components/agents/AgentsWorkspace").then((module) => ({ default: module.AgentsWorkspace })));
 const DdlImportPanel = lazy(() => import("./components/DdlImportPanel").then((module) => ({ default: module.DdlImportPanel })));
 
@@ -1873,6 +1874,22 @@ export function App() {
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
   const codeVisible = mode === "code" && hasCodeWorkspace;
   const terminalVisible = mode === "terminal" && hasTerminalWorkspace;
+  const [quickTerminalDrawerOpen, setQuickTerminalDrawerOpen] = useState(false);
+  const [quickTerminalDrawerMounted, setQuickTerminalDrawerMounted] = useState(false);
+  useEffect(() => {
+    if (!hasTerminalWorkspace) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || hasActiveKeyboardComposition(event.target)) return;
+      if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.code === "Backquote") {
+        if (mode === "terminal") return;
+        event.preventDefault();
+        setQuickTerminalDrawerMounted(true);
+        setQuickTerminalDrawerOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hasTerminalWorkspace, mode]);
   const agentsVisible = mode === "agents";
   const docsVisible = desktopShortcuts && mode === "docs";
   if (docsVisible && !docsMounted) setDocsMounted(true);
@@ -2855,11 +2872,30 @@ export function App() {
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined}
       className="app-shell" onContextMenu={globalNote.contextMenu}>
       {auditFailure || receipt ? <aside className="workspace-receipts">
-        {auditFailure && <div role="alert"><span>{t("connectionSafety.auditFailed")} · {auditFailure.slice(0, 8)}</span>
-          <button type="button" onClick={() => setAuditFailure(undefined)}>{t("business.dismiss")}</button></div>}
-        {receipt && <div role={receipt.state === "rejected" ? "alert" : "status"}>
-          <span>#{receipt.id} · {t(`handoff.${receipt.state}`)} {receipt.detail}</span>
-          <button type="button" onClick={() => setReceipt(undefined)}>{t("business.dismiss")}</button></div>}
+        {auditFailure && <div className="workspace-receipt-item" role="alert" data-tone="error">
+          <ActionIcon name="error" />
+          <span className="workspace-receipt-text">
+            {t("connectionSafety.auditFailed")} · {auditFailure.slice(0, 8)}
+          </span>
+          <IconButton icon="close" className="workspace-receipt-close" label={t("business.dismiss")}
+            floatingTooltip={t("business.dismiss")} onClick={() => setAuditFailure(undefined)} />
+        </div>}
+        {receipt && (() => {
+          const tone = receipt.state === "rejected" ? "error"
+            : receipt.state === "attached" || receipt.state === "started" ? "success" : "info";
+          const icon = tone === "success" ? "check" : tone;
+          return <div className="workspace-receipt-item" role={tone === "error" ? "alert" : "status"} data-tone={tone}>
+            <ActionIcon name={icon} />
+            <span className="workspace-receipt-text">
+              <span className="workspace-receipt-id">#{receipt.id}</span>
+              <span className="workspace-receipt-sep" aria-hidden="true">·</span>
+              <span>{t(`handoff.${receipt.state}`)}</span>
+              {receipt.detail && <span className="workspace-receipt-detail">{receipt.detail}</span>}
+            </span>
+            <IconButton icon="close" className="workspace-receipt-close" label={t("business.dismiss")}
+              floatingTooltip={t("business.dismiss")} onClick={() => setReceipt(undefined)} />
+          </div>;
+        })()}
       </aside> : null}
       <header
         className="topbar"
@@ -3512,6 +3548,20 @@ export function App() {
                 onConsumeOpenRequest={(id) =>
                   setTerminalOpenRequest((current) => (current?.id === id ? undefined : current))
                 }
+              />
+            </Suspense>
+          ) : null}
+          {quickTerminalDrawerMounted && platform.terminal && hasTerminalWorkspace ? (
+            <Suspense fallback={null}>
+              <TerminalQuickDrawer
+                api={platform.terminal}
+                settings={settings.app.terminal}
+                visible={quickTerminalDrawerOpen && !terminalVisible}
+                onExpandToTerminalMode={() => {
+                  setQuickTerminalDrawerOpen(false);
+                  switchWorkspace("terminal");
+                }}
+                onClose={() => setQuickTerminalDrawerOpen(false)}
               />
             </Suspense>
           ) : null}

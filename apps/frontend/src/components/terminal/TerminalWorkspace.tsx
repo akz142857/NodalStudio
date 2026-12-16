@@ -12,7 +12,7 @@ import { readPanelWidth, writePanelWidth } from "../../design-system/workspace-l
 import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
-import type { OpsPlatform } from "../../platform/ops";
+import type { OpsPlatform, OpsTag, PrivilegeSecretKind, PrivilegeSecretStatus, SshHostProfile } from "../../platform/ops";
 import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
 import type { TerminalCommandRiskAssessment, TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
@@ -24,16 +24,48 @@ import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
 import { formatCommandShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
 import { writeTerminalClipboard } from "./terminal-clipboard";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
+import { TerminalCommandPalette } from "./TerminalCommandPalette";
 import { TerminalDiagnosticsHud } from "./TerminalDiagnosticsHud";
+import { TerminalHostKeyModal } from "./TerminalHostKeyModal";
+import { TerminalLocalProfileModal } from "./TerminalLocalProfileModal";
+import { TerminalPrivilegeModal } from "./TerminalPrivilegeModal";
+import { TerminalQuickCommandsBar } from "./TerminalQuickCommandsBar";
+import { TerminalRemotePortsPopover } from "./TerminalRemotePortsPopover";
+import type { TerminalPaletteItem } from "./terminal-command-palette";
+import {
+  loadSavedLocalProfiles,
+  saveLocalProfiles,
+  type SavedLocalTerminalProfile,
+} from "./terminal-local-profiles";
+import {
+  expandQuickCommand,
+  isQuickCommandAvailable,
+  loadQuickBarVisible,
+  loadQuickCommands,
+  saveQuickBarVisible,
+  saveQuickCommands,
+  type QuickCommand,
+  type QuickCommandContext,
+} from "./terminal-quick-commands";
+import {
+  createTerminalSyncGroupsStore,
+  useTerminalSyncGroupsStore,
+} from "./terminal-sync-groups";
 import type { TerminalCommandSummary } from "./terminal-command-history";
 import { TerminalMarkdownPreview } from "./TerminalMarkdownPreview";
 import { TerminalRemoteFilesPanel } from "./TerminalRemoteFilesPanel";
-import { createRemoteTransferStore, failRemoteTransferOnDisconnect } from "./terminal-remote-transfer-store";
+import {
+  createRemoteTransferStore,
+  failRemoteTransferOnDisconnect,
+  reportDropLimit,
+  startRemoteTransfer,
+} from "./terminal-remote-transfer-store";
 import { TerminalSplitTree } from "./TerminalSplitTree";
 import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
+import { isProductionSshHost } from "./ops/ops-store";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
 import {
   clearSavedTerminalWorkspaceLayout,
@@ -176,6 +208,58 @@ export function TerminalWorkspace({
   const searchPaneId = useTerminalStore(store, (state) => state.searchPaneId);
 
   const [profiles, setProfiles] = useState<TerminalShellProfile[]>([]);
+  const [savedLocalProfiles, setSavedLocalProfiles] = useState<SavedLocalTerminalProfile[]>(loadSavedLocalProfiles);
+  const [localProfileModalOpen, setLocalProfileModalOpen] = useState(false);
+  const [quickCommands, setQuickCommands] = useState<QuickCommand[]>(loadQuickCommands);
+  const [quickBarOpen, setQuickBarOpen] = useState<boolean>(loadQuickBarVisible);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [remotePortsOpen, setRemotePortsOpen] = useState(false);
+  const [hostKeyModalHost, setHostKeyModalHost] = useState<SshHostProfile | null>(null);
+  const [privilegeModalTarget, setPrivilegeModalTarget] = useState<{ scopeId: string; label: string } | null>(null);
+  const [privilegeStatusByScope, setPrivilegeStatusByScope] = useState<Record<string, PrivilegeSecretStatus>>({});
+  const [tabScope, setTabScope] = useState<string>("all");
+  const [syncGroupsStore] = useState(createTerminalSyncGroupsStore);
+  const syncGroups = useTerminalSyncGroupsStore(syncGroupsStore, (state) => state.groups);
+  const [opsCatalog, setOpsCatalog] = useState<{ hosts: SshHostProfile[]; tags: OpsTag[] }>({ hosts: [], tags: [] });
+  const [activeTunnelRulesByHost, setActiveTunnelRulesByHost] = useState<Record<string, string[]>>({});
+  const productionHostIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const host of opsCatalog.hosts) {
+      if (isProductionSshHost(host, opsCatalog.tags)) {
+        ids.add(host.id);
+      }
+    }
+    return ids;
+  }, [opsCatalog]);
+
+  const hostById = useMemo(
+    () => new Map(opsCatalog.hosts.map((h) => [h.id, h])),
+    [opsCatalog.hosts],
+  );
+
+  useEffect(() => {
+    if (!opsApi || !visible) return;
+    let active = true;
+    const syncStatuses = () => {
+      void Promise.resolve(opsApi.getTunnelStatuses?.()).then((list) => {
+        if (!active || !Array.isArray(list)) return;
+        const map: Record<string, string[]> = {};
+        for (const rt of list) {
+          map[rt.hostId] = rt.activeRuleIds;
+        }
+        setActiveTunnelRulesByHost(map);
+      }).catch(() => {});
+    };
+    syncStatuses();
+    const unlisten = Promise.resolve(opsApi.onTunnelStatus?.((rt) => {
+      if (!active) return;
+      setActiveTunnelRulesByHost((prev) => ({ ...prev, [rt.hostId]: rt.activeRuleIds }));
+    }));
+    return () => {
+      active = false;
+      void unlisten.then((fn) => fn?.(), () => {});
+    };
+  }, [opsApi, visible]);
   const [toast, setToast] = useState<string | undefined>(undefined);
   const [commandsByPane, setCommandsByPane] = useState<Record<string, TerminalCommandSummary[]>>({});
   const [failuresOnly, setFailuresOnly] = useState(false);
@@ -337,10 +421,14 @@ export function TerminalWorkspace({
     ? pendingRiskResult.assessment
     : null;
 
+  const reviewedPane = pendingCommand ? panes[pendingCommand.paneId] : undefined;
+  const reviewedRemote = Boolean(reviewedPane?.sshHostId || reviewedPane?.sessionKind === "ssh");
+  const reviewedProduction = Boolean(reviewedPane?.sshHostId && productionHostIds.has(reviewedPane.sshHostId));
+
   useEffect(() => {
     if (!reviewedCommand || !api.classifyCommand) return;
     let cancelled = false;
-    void api.classifyCommand(reviewedCommand, false, false)
+    void api.classifyCommand(reviewedCommand, reviewedRemote, reviewedProduction)
       .then((assessment) => {
         if (!cancelled) setPendingRiskResult({ command: reviewedCommand, assessment });
       })
@@ -348,7 +436,7 @@ export function TerminalWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [api, reviewedCommand]);
+  }, [api, reviewedCommand, reviewedProduction, reviewedRemote]);
 
   useEffect(() => {
     if (!openRequest || consumedRequestIdRef.current === openRequest.id) return;
@@ -763,13 +851,208 @@ export function TerminalWorkspace({
 
   const handleRestartPane = useCallback(
     (paneId: string) => {
+      syncGroupsStore.getState().isolateOnReconnect(paneId);
       const oldSessionId = store.getState().restartPane(paneId);
       if (oldSessionId) {
         void api.kill(oldSessionId).catch(() => {});
       }
     },
-    [api, store],
+    [api, store, syncGroupsStore],
   );
+
+  const handleBroadcastInput = useCallback(
+    (sourcePaneId: string, data: string) => {
+      const targets = syncGroupsStore.getState().getBroadcastTargets(sourcePaneId);
+      for (const targetPaneId of targets) {
+        controllersRef.current.get(targetPaneId)?.writeRawInput?.(data);
+      }
+    },
+    [syncGroupsStore],
+  );
+
+  const handleToggleBroadcastForActiveTab = useCallback(() => {
+    const state = store.getState();
+    const tab = state.tabs.find((item) => item.id === state.activeTabId);
+    if (tab?.kind !== "terminal") return;
+    const tabPaneIds = collectPaneIds(tab.root);
+    const sg = syncGroupsStore.getState();
+    const existingGroup = sg.groups.find((g) => tabPaneIds.some((pid) => g.memberPaneIds.includes(pid)));
+    if (existingGroup) {
+      sg.disbandGroup(existingGroup.id);
+      showToast(t("terminal.sync.disbanded"));
+      return;
+    }
+    if (tabPaneIds.length < 2) {
+      showToast(t("terminal.sync.needMultiplePanes"));
+      return;
+    }
+    sg.createGroup(formatTabTitle(tab, state.panes), tabPaneIds);
+    showToast(t("terminal.sync.enabledForTab", { count: tabPaneIds.length }));
+  }, [showToast, store, syncGroupsStore, t]);
+
+  const handleLaunchSavedProfile = useCallback((profile: SavedLocalTerminalProfile) => {
+    initializedRef.current = true;
+    store.getState().createTab({
+      shell: profile.shell,
+      cwd: profile.cwd,
+      customTitle: profile.name,
+      color: profile.color,
+      pendingStartupCommand: profile.startupCommand,
+    });
+  }, [store]);
+
+  const handleExecuteQuickCommand = useCallback((command: string, sendEnter: boolean, hasSecrets = false) => {
+    const state = store.getState();
+    const tab = state.tabs.find((item) => item.id === state.activeTabId);
+    if (tab?.kind !== "terminal") return;
+    const controller = controllersRef.current.get(tab.activePaneId);
+    if (!controller) return;
+    if (sendEnter && controller.writeRawInput) {
+      controller.writeRawInput(`${command}\r`);
+      // Never broadcast commands containing secret parameters or while active pane is at a password prompt.
+      if (!hasSecrets && !controller.isAtPrivilegePrompt?.()) {
+        handleBroadcastInput(tab.activePaneId, `${command}\r`);
+      }
+    } else {
+      controller.pasteText(command);
+    }
+    controller.focus();
+  }, [handleBroadcastInput, store]);
+
+  const activeHostProfile = useMemo(
+    () => (activePane?.sshHostId ? hostById.get(activePane.sshHostId) : undefined),
+    [activePane, hostById],
+  );
+
+  const activePrivilegeScopeId = activePane?.sshHostId ?? "local";
+  useEffect(() => {
+    if (!visible || !opsApi || typeof opsApi.hasPrivilegeSecret !== "function") return;
+    let active = true;
+    const scopeId = activePrivilegeScopeId;
+    void opsApi.hasPrivilegeSecret(scopeId).then((status) => {
+      if (active) {
+        setPrivilegeStatusByScope((prev) => ({ ...prev, [scopeId]: status }));
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [activePrivilegeScopeId, opsApi, visible]);
+
+  const tabScopeOptions = useMemo(() => {
+    const options: { value: string; label: string }[] = [
+      { value: "all", label: t("terminal.scope.all") },
+    ];
+    let hasLocal = false;
+    const sshHostsSeen = new Map<string, string>();
+    for (const tab of tabs) {
+      if (tab.kind !== "terminal") continue;
+      for (const pid of collectPaneIds(tab.root)) {
+        const p = panes[pid];
+        if (!p) continue;
+        if (p.sshHostId) {
+          sshHostsSeen.set(p.sshHostId, p.sshHostName ?? "SSH");
+        } else {
+          hasLocal = true;
+        }
+      }
+    }
+    if (hasLocal) {
+      options.push({ value: "local", label: t("terminal.scope.local") });
+    }
+    for (const [hostId, hostName] of sshHostsSeen) {
+      options.push({ value: `ssh:${hostId}`, label: `SSH · ${hostName}` });
+    }
+    return options;
+  }, [panes, t, tabs]);
+
+  const effectiveTabScope = tabScopeOptions.some((o) => o.value === tabScope) ? tabScope : "all";
+  const scopedTabs = useMemo(() => {
+    if (effectiveTabScope === "all") return tabs;
+    return tabs.filter((tab) => {
+      if (tab.kind !== "terminal") return effectiveTabScope === "local";
+      const tabPanes = collectPaneIds(tab.root).map((id) => panes[id]).filter(Boolean);
+      if (effectiveTabScope === "local") {
+        return tabPanes.some((p) => !p.sshHostId);
+      }
+      if (effectiveTabScope.startsWith("ssh:")) {
+        const targetHostId = effectiveTabScope.slice(4);
+        return tabPanes.some((p) => p.sshHostId === targetHostId);
+      }
+      return true;
+    });
+  }, [effectiveTabScope, panes, tabs]);
+
+  const handleTileOpenTerminals = useCallback(() => {
+    const terminalTabs = scopedTabs.filter((tab) => tab.kind === "terminal");
+    const totalPanes = terminalTabs.reduce((acc, tab) => acc + collectPaneIds(tab.root).length, 0);
+    if (totalPanes < 2) {
+      showToast(t("terminal.tile.needMultiple"));
+      return;
+    }
+    const tiledId = store.getState().tileOpenTerminals(terminalTabs.map((tab) => tab.id));
+    if (tiledId) {
+      setTabScope("all");
+      showToast(t("terminal.tile.success", { count: Math.min(16, totalPanes) }));
+    }
+  }, [scopedTabs, showToast, store, t]);
+
+  const quickCommandContext = useMemo<QuickCommandContext>(() => ({
+    protocol: activePane?.sshHostId || activePane?.sessionKind === "ssh" ? "ssh" : "local",
+    host: activeHostProfile?.host,
+    hostName: activePane?.sshHostName ?? activeHostProfile?.name,
+    username: activeHostProfile?.username,
+    cwd: activePane?.cwd,
+    shell: activePane?.shellName,
+    tagIds: activeHostProfile?.tagIds,
+  }), [activeHostProfile, activePane]);
+
+  const handleForwardDiscoveredPort = useCallback(async (remotePort: number, label: string) => {
+    if (!opsApi || !activeHostProfile) return;
+    const existing = activeHostProfile.tunnels.find((r) => r.kind === "local" && r.targetPort === remotePort);
+    const ruleId = existing?.id ?? crypto.randomUUID();
+    const usedBindPorts = new Set(
+      activeHostProfile.tunnels
+        .filter((r) => r.enabled && (r.kind === "local" || r.kind === "dynamic"))
+        .map((r) => r.bindPort),
+    );
+    let bindPort = remotePort;
+    while (!existing && usedBindPorts.has(bindPort) && bindPort < 65535) {
+      bindPort += 1;
+    }
+    const nextTunnels = existing
+      ? activeHostProfile.tunnels.map((r) => (r.id === existing.id ? { ...r, enabled: true } : r))
+      : [
+          ...activeHostProfile.tunnels,
+          {
+            id: ruleId,
+            name: label,
+            kind: "local" as const,
+            enabled: true,
+            bindHost: "127.0.0.1",
+            bindPort,
+            targetHost: "127.0.0.1",
+            targetPort: remotePort,
+          },
+        ];
+    try {
+      const saved = await opsApi.saveHost({ profile: { ...activeHostProfile, tunnels: nextTunnels } });
+      setOpsCatalog((prev) => ({
+        ...prev,
+        hosts: prev.hosts.map((h) => (h.id === saved.id ? saved : h)),
+      }));
+      const rt = await opsApi.connectTunnel(saved.id, [ruleId]);
+      setActiveTunnelRulesByHost((prev) => ({ ...prev, [saved.id]: rt.activeRuleIds }));
+      showToast(t("terminal.remotePorts.forwardedToast", { port: remotePort }));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  }, [activeHostProfile, opsApi, showToast, t]);
+
+  const activeTabBroadcastCount = useMemo(() => {
+    if (activeTab?.kind !== "terminal") return 0;
+    const status = syncGroups.find((g) => g.memberPaneIds.includes(activeTab.activePaneId));
+    if (!status || !status.enabled || status.isolatedPaneIds.includes(activeTab.activePaneId)) return 0;
+    return status.memberPaneIds.filter((id) => !status.isolatedPaneIds.includes(id)).length;
+  }, [activeTab, syncGroups]);
 
   const handleSelectSshSession = useCallback((tabId: string, paneId: string) => {
     const state = store.getState();
@@ -843,6 +1126,12 @@ export function TerminalWorkspace({
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
         event.preventDefault();
         if (!event.repeat) store.getState().cycleTab(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if ((apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+        && event.shiftKey && !event.altKey && event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        if (!event.repeat) setPaletteOpen((prev) => !prev);
       }
     };
     window.addEventListener("nodalstudio:terminal-new-tab", onNewTabEvent);
@@ -884,6 +1173,7 @@ export function TerminalWorkspace({
         if (!tab) return;
         store.getState().toggleZoomPane(tab.id, paneId);
       },
+      onOpenCommandPalette: () => setPaletteOpen(true),
     }),
     [handleCloseActive, handleSplitPane, selectTabByIndex, store],
   );
@@ -974,19 +1264,39 @@ export function TerminalWorkspace({
           onCloseSshSession={handleClosePane}
           onRetrySshSession={handleRetrySshSession}
           onNotify={showToast}
+          onCatalogChange={setOpsCatalog}
         />
       )}
 
       <div className="terminal-main-column" ref={mainColumn}>
       <TerminalTabBar
-        tabs={tabs}
+        tabs={scopedTabs}
+        totalTabCount={tabs.length}
+        tabScope={effectiveTabScope}
+        tabScopeOptions={tabScopeOptions}
+        onChangeTabScope={(nextScope) => {
+          setTabScope(nextScope);
+          if (nextScope !== "all") {
+            const firstMatch = tabs.find((tab) => {
+              if (tab.kind !== "terminal") return nextScope === "local";
+              const tabPanes = collectPaneIds(tab.root).map((id) => panes[id]).filter(Boolean);
+              if (nextScope === "local") return tabPanes.some((p) => !p.sshHostId);
+              return tabPanes.some((p) => p.sshHostId === nextScope.slice(4));
+            });
+            if (firstMatch) store.getState().selectTab(firstMatch.id);
+          }
+        }}
+        onTileOpenTerminals={scopedTabs.filter((tab) => tab.kind === "terminal").length >= 2 ? handleTileOpenTerminals : undefined}
         activeTabId={activeTabId}
         panes={panes}
         profiles={profiles}
+        savedProfiles={savedLocalProfiles}
         renamingTabId={renamingTabId}
         activeProjectName={activeProjectName}
         onSelectTab={(tabId) => store.getState().selectTab(tabId)}
         onCreateTab={handleCreateTab}
+        onLaunchSavedProfile={handleLaunchSavedProfile}
+        onManageLocalProfiles={() => setLocalProfileModalOpen(true)}
         onCloseTab={(tabId) => handleCloseTab(tabId)}
         onOpenTabMenu={openTabMenu}
         onStartRename={(tabId) => store.getState().setRenamingTabId(tabId)}
@@ -1007,6 +1317,22 @@ export function TerminalWorkspace({
           const tab = store.getState().tabs.find((item) => item.id === activeTabId);
           if (tab?.kind === "terminal") store.getState().setSearchPaneId(tab.activePaneId);
         }}
+        quickBarOpen={quickBarOpen}
+        onToggleQuickBar={() => {
+          setQuickBarOpen((prev) => {
+            saveQuickBarVisible(!prev);
+            return !prev;
+          });
+        }}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+        onOpenRemotePorts={activeRemoteSession && api.discoverRemotePorts && activeHostProfile
+          ? () => setRemotePortsOpen(true)
+          : undefined}
+        broadcastActiveCount={activeTabBroadcastCount}
+        onToggleBroadcastForTab={activeTab?.kind === "terminal"
+          && (collectPaneIds(activeTab.root).length > 1 || activeTabBroadcastCount > 0)
+          ? handleToggleBroadcastForActiveTab
+          : undefined}
         remoteFilesButtonRef={remoteFilesButton}
         remoteFiles={api.readRemotePath && activePane && activeRemoteSession ? {
           expanded: remoteFilesOpen,
@@ -1031,6 +1357,26 @@ export function TerminalWorkspace({
           }
         }}
       />
+
+      {quickBarOpen && activeTab?.kind === "terminal" && (
+        <TerminalQuickCommandsBar
+          commands={quickCommands}
+          context={quickCommandContext}
+          tags={opsCatalog.tags}
+          onExecute={handleExecuteQuickCommand}
+          onSaveCommands={(next) => {
+            setQuickCommands(next);
+            saveQuickCommands(next);
+          }}
+          classifyCommand={api.classifyCommand
+            ? (cmd) => api.classifyCommand!(
+                cmd,
+                quickCommandContext.protocol === "ssh",
+                Boolean(activePane?.sshHostId && productionHostIds.has(activePane.sshHostId)),
+              )
+            : undefined}
+        />
+      )}
 
       <div className="terminal-stage" onInputCapture={(event) => {
         if (pendingCommand && event.target instanceof HTMLTextAreaElement && event.target.closest(".xterm")) {
@@ -1140,6 +1486,27 @@ export function TerminalWorkspace({
                         isActive={tab.activePaneId === pane.paneId}
                         isSplit={isSplit}
                         isZoomed={tab.zoomedPaneId === pane.paneId}
+                        isProduction={Boolean(pane.sshHostId && productionHostIds.has(pane.sshHostId))}
+                        autoReconnect={Boolean(
+                          pane.sshHostId
+                          && hostById.get(pane.sshHostId)?.autoReconnect !== false,
+                        )}
+                        privilegeStatus={privilegeStatusByScope[pane.sshHostId ?? "local"]}
+                        onFillPrivilegeSecret={opsApi && typeof opsApi.fillPrivilegeSecret === "function"
+                          ? (sessionId: string, kind: PrivilegeSecretKind) => opsApi.fillPrivilegeSecret!(sessionId, pane.sshHostId ?? "local", kind)
+                          : undefined}
+                        onOpenPrivilegeSettings={opsApi && typeof opsApi.savePrivilegeSecret === "function"
+                          ? () => setPrivilegeModalTarget({
+                              scopeId: pane.sshHostId ?? "local",
+                              label: pane.sshHostName || pane.shellName || t("terminal.detailsLocalShell"),
+                            })
+                          : undefined}
+                        onOpenHostKeyCheck={pane.sshHostId && opsApi && typeof opsApi.checkHostKey === "function"
+                          ? () => {
+                              const found = hostById.get(pane.sshHostId!);
+                              if (found) setHostKeyModalHost(found);
+                            }
+                          : undefined}
                         searchOpen={searchPaneId === pane.paneId}
                         codeNavigation={codeNavigation}
                         onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tab.id, pane.paneId, document) : undefined}
@@ -1151,13 +1518,48 @@ export function TerminalWorkspace({
                         onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
                         onUpdatePane={(id, patch) => store.getState().updatePane(id, patch)}
                         onPaneAttention={() => handlePaneAttention(tab.id)}
+                        onPaneActivity={() => store.getState().setTabUnreadOutput(tab.id, true)}
                         onNotify={showToast}
                         onUploadFiles={uploadSession ? () => setRemoteFiles({
                           paneId, sessionId: uploadSession, focusPathOnOpen: false, uploadRequestId: crypto.randomUUID(),
                         }) : undefined}
+                        onDropUploadToCwd={uploadSession && api.remoteTransfers && api.readRemotePath ? (token) => {
+                          const transfers = api.remoteTransfers;
+                          const readRemotePath = api.readRemotePath;
+                          if (!transfers || !readRemotePath) return;
+                          setRemoteFiles({ paneId, sessionId: uploadSession, focusPathOnOpen: false });
+                          void (async () => {
+                            let directory = pane.cwd;
+                            if (!directory) {
+                              const resolved = await readRemotePath(uploadSession, null, "directory").catch(() => undefined);
+                              if (resolved?.kind === "directory") directory = resolved.path;
+                            }
+                            if (!directory) {
+                              showToast(t("terminal.drop.remoteCwdUnavailable"));
+                              return;
+                            }
+                            if (!token) {
+                              reportDropLimit(remoteTransferStore, uploadSession, directory);
+                              return;
+                            }
+                            await startRemoteTransfer(remoteTransferStore, transfers, uploadSession, {
+                              kind: "uploadDrop",
+                              directory,
+                              token,
+                              renameOnConflict: true,
+                            });
+                          })();
+                        } : undefined}
                         remoteTransferInProgress={uploadSession === activeRemoteSession && transferring}
+                        syncStatus={syncGroupsStore.getState().getPaneStatus(pane.paneId)}
+                        onToggleSyncIsolated={(id, isolated) => syncGroupsStore.getState().setPaneIsolated(id, isolated)}
+                        onLeaveSyncGroup={(id) => syncGroupsStore.getState().removePane(id)}
+                        onBroadcastInput={handleBroadcastInput}
                         onPaneExit={(id, exitCode, signal, livedMs) => handlePaneExit(tab.id, id, exitCode, signal, livedMs)}
-                        onClosePane={(id) => handleClosePane(tab.id, id)}
+                        onClosePane={(id) => {
+                          syncGroupsStore.getState().removePane(id);
+                          handleClosePane(tab.id, id);
+                        }}
                         onRestartPane={handleRestartPane}
                         onSearchOpenChange={(id, open) =>
                           store.getState().setSearchPaneId(open ? id : undefined)
@@ -1175,8 +1577,244 @@ export function TerminalWorkspace({
           id={remoteFilesId} sessionId={filesSession.sessionId} visible={visible && remoteFilesOpen}
           host={remoteFilesPane?.sshHostName || remoteFilesPane?.shellName || "SSH"} terminalDirectory={remoteFilesPane?.cwd}
           uploadFilesOnOpen={Boolean(filesSession.uploadRequestId)}
-          focusPathOnOpen={filesSession.focusPathOnOpen} readPath={api.readRemotePath} onCopy={copyWorkspaceText} onClose={closeRemoteFiles}
+          focusPathOnOpen={filesSession.focusPathOnOpen} readPath={api.readRemotePath} onCopy={copyWorkspaceText}
+          onCdInTerminal={remoteFilesPane ? (cmd) => {
+            const ctrl = controllersRef.current.get(remoteFilesPane.paneId);
+            if (ctrl?.writeRawInput) {
+              ctrl.writeRawInput(cmd);
+              ctrl.focus();
+            }
+          } : undefined}
+          onClose={closeRemoteFiles}
           transferPlatform={api.remoteTransfers} transferStore={remoteTransferStore} />}
+
+        {paletteOpen && visible && (
+          <TerminalCommandPalette
+            items={[
+              {
+                id: "act-new-tab",
+                category: "action",
+                title: t("terminal.newTab"),
+                shortcut: formatCommandShortcut(usesAppleKeyboard() ? "Mod+T" : "Ctrl+Shift+T", usesAppleKeyboard()),
+                icon: "add",
+                run: () => handleCreateTab(),
+              },
+              {
+                id: "act-split-right",
+                category: "action",
+                title: t("terminal.menu.splitRight"),
+                shortcut: formatCommandShortcut(usesAppleKeyboard() ? "Mod+D" : "Ctrl+Shift+D", usesAppleKeyboard()),
+                icon: "splitRight",
+                run: () => {
+                  const tab = store.getState().tabs.find((item) => item.id === store.getState().activeTabId);
+                  if (tab?.kind === "terminal") void handleSplitPane(tab.id, tab.activePaneId, "right");
+                },
+              },
+              {
+                id: "act-split-down",
+                category: "action",
+                title: t("terminal.menu.splitDown"),
+                shortcut: formatCommandShortcut(usesAppleKeyboard() ? "Mod+Shift+D" : "Ctrl+Shift+E", usesAppleKeyboard()),
+                icon: "splitDown",
+                run: () => {
+                  const tab = store.getState().tabs.find((item) => item.id === store.getState().activeTabId);
+                  if (tab?.kind === "terminal") void handleSplitPane(tab.id, tab.activePaneId, "down");
+                },
+              },
+              {
+                id: "act-toggle-quick-bar",
+                category: "action",
+                title: t("terminal.quickCommands.toggleBar"),
+                icon: "bolt",
+                run: () => {
+                  setQuickBarOpen((prev) => {
+                    saveQuickBarVisible(!prev);
+                    return !prev;
+                  });
+                },
+              },
+              {
+                id: "act-toggle-broadcast",
+                category: "action",
+                title: t("terminal.sync.toggleButton"),
+                icon: "relationships",
+                run: handleToggleBroadcastForActiveTab,
+              },
+              {
+                id: "act-manage-local-profiles",
+                category: "action",
+                title: t("terminal.localProfiles.manage"),
+                icon: "folder",
+                run: () => setLocalProfileModalOpen(true),
+              },
+              {
+                id: "act-tile-terminals",
+                category: "action",
+                title: t("terminal.tile.action"),
+                icon: "grid",
+                run: handleTileOpenTerminals,
+              },
+              ...(activeHostProfile && opsApi && typeof opsApi.checkHostKey === "function"
+                ? [{
+                    id: "act-verify-host-key",
+                    category: "action" as const,
+                    title: t("terminal.hostKey.verifyMenu"),
+                    subtitle: activeHostProfile.name,
+                    icon: "shield" as const,
+                    run: () => setHostKeyModalHost(activeHostProfile),
+                  }]
+                : []),
+              ...(opsApi && typeof opsApi.savePrivilegeSecret === "function"
+                ? [{
+                    id: "act-privilege-creds",
+                    category: "action" as const,
+                    title: t("terminal.privilege.manageMenu"),
+                    subtitle: activeHostProfile?.name ?? t("terminal.detailsLocalShell"),
+                    icon: "lock" as const,
+                    run: () => setPrivilegeModalTarget({
+                      scopeId: activePane?.sshHostId ?? "local",
+                      label: activePane?.sshHostName || activePane?.shellName || t("terminal.detailsLocalShell"),
+                    }),
+                  }]
+                : []),
+              ...(activeRemoteSession && typeof api.discoverRemotePorts === "function" && activeHostProfile
+                ? [{
+                    id: "act-remote-ports",
+                    category: "action" as const,
+                    title: t("terminal.remotePorts.title"),
+                    subtitle: activeHostProfile.name,
+                    icon: "tunnel" as const,
+                    run: () => setRemotePortsOpen(true),
+                  }]
+                : []),
+              ...savedLocalProfiles.map((prof): TerminalPaletteItem => ({
+                id: `local-prof-${prof.id}`,
+                category: "action",
+                title: prof.name,
+                subtitle: [prof.shell, prof.cwd].filter(Boolean).join(" · ") || t("terminal.localProfiles.title"),
+                icon: "folder",
+                run: () => handleLaunchSavedProfile(prof),
+              })),
+              ...tabs.flatMap((tab): TerminalPaletteItem[] => (
+                tab.kind !== "terminal"
+                  ? []
+                  : collectPaneIds(tab.root).flatMap((paneId) => {
+                      const p = panes[paneId];
+                      if (!p) return [];
+                      return [{
+                        id: `sess-${tab.id}-${paneId}`,
+                        category: "session",
+                        title: formatTabTitle(tab, panes),
+                        subtitle: [p.sshHostName ? `SSH · ${p.sshHostName}` : p.shellName, p.cwd].filter(Boolean).join(" · "),
+                        icon: p.sshHostId ? "server" : "terminal",
+                        run: () => handleSelectSshSession(tab.id, paneId),
+                      }];
+                    })
+              )),
+              ...opsCatalog.hosts.map((host): TerminalPaletteItem => ({
+                id: `host-${host.id}`,
+                category: "host",
+                title: host.name,
+                subtitle: `${host.username}@${host.host}:${host.port}`,
+                icon: "server",
+                run: () => {
+                  handleOpenSshTerminal({
+                    hostId: host.id,
+                    hostName: host.name,
+                    color: "none",
+                  });
+                },
+              })),
+              ...quickCommands
+                .filter((qc) => isQuickCommandAvailable(qc, quickCommandContext))
+                .map((qc): TerminalPaletteItem => ({
+                  id: `qc-${qc.id}`,
+                  category: "quickCommand",
+                  title: qc.name,
+                  subtitle: `${qc.category} · ${qc.command}`,
+                  keywords: qc.description,
+                  icon: "bolt",
+                  run: () => {
+                    const expanded = expandQuickCommand(qc, {}, quickCommandContext);
+                    if (expanded.missingParams.length > 0) {
+                      setQuickBarOpen(true);
+                      saveQuickBarVisible(true);
+                      return;
+                    }
+                    handleExecuteQuickCommand(expanded.command, qc.sendEnter, expanded.hasSecrets);
+                  },
+                })),
+            ]}
+            onClose={() => setPaletteOpen(false)}
+          />
+        )}
+
+        {remotePortsOpen && visible && activeHostProfile && activeRemoteSession && api.discoverRemotePorts && (
+          <TerminalRemotePortsPopover
+            host={activeHostProfile}
+            sessionId={activeRemoteSession}
+            discoverPorts={api.discoverRemotePorts}
+            activeRuleIds={activeTunnelRulesByHost[activeHostProfile.id] ?? []}
+            onForwardPort={handleForwardDiscoveredPort}
+            onCopyAddress={(address) => copyWorkspaceText(address, t("ops.toast.commandCopied"))}
+            onOpenPreviewUrl={(url) => {
+              const bridge = getPlatform().browserBridge;
+              if (bridge) {
+                void bridge.openUrl({
+                  url,
+                  profileMode: browserBridgeSettings?.profileMode ?? "ephemeral",
+                  binaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
+                }).catch(() => api.openUrl(url).catch(() => {}));
+              } else {
+                void api.openUrl(url).catch(() => {});
+              }
+            }}
+            onClose={() => setRemotePortsOpen(false)}
+          />
+        )}
+
+        {localProfileModalOpen && visible && (
+          <TerminalLocalProfileModal
+            profiles={savedLocalProfiles}
+            shells={profiles}
+            onSave={(next) => {
+              setSavedLocalProfiles(next);
+              saveLocalProfiles(next);
+            }}
+            onLaunch={handleLaunchSavedProfile}
+            onClose={() => setLocalProfileModalOpen(false)}
+          />
+        )}
+
+        {hostKeyModalHost && visible && opsApi && typeof opsApi.checkHostKey === "function" && typeof opsApi.trustHostKey === "function" && (
+          <TerminalHostKeyModal
+            host={hostKeyModalHost}
+            checkHostKey={(hostId) => opsApi.checkHostKey!(hostId)}
+            trustHostKey={(hostId, fp, entry, replace) => opsApi.trustHostKey!(hostId, fp, entry, replace)}
+            onVerified={() => showToast(t("terminal.hostKey.trustedToast", { value0: hostKeyModalHost.name }))}
+            onClose={() => setHostKeyModalHost(null)}
+          />
+        )}
+
+        {privilegeModalTarget && visible && opsApi
+          && typeof opsApi.hasPrivilegeSecret === "function"
+          && typeof opsApi.savePrivilegeSecret === "function"
+          && typeof opsApi.deletePrivilegeSecret === "function" && (
+          <TerminalPrivilegeModal
+            scopeId={privilegeModalTarget.scopeId}
+            targetLabel={privilegeModalTarget.label}
+            hasPrivilegeSecret={(scopeId) => opsApi.hasPrivilegeSecret!(scopeId)}
+            savePrivilegeSecret={(scopeId, kind, secret) => opsApi.savePrivilegeSecret!(scopeId, kind, secret)}
+            deletePrivilegeSecret={(scopeId, kind) => opsApi.deletePrivilegeSecret!(scopeId, kind)}
+            onUpdated={() => {
+              const scopeId = privilegeModalTarget.scopeId;
+              void opsApi.hasPrivilegeSecret?.(scopeId).then((st) => {
+                setPrivilegeStatusByScope((prev) => ({ ...prev, [scopeId]: st }));
+              }).catch(() => {});
+            }}
+            onClose={() => setPrivilegeModalTarget(null)}
+          />
+        )}
 
         {toast && (
           <div className="terminal-toast" role="status" aria-live="polite">

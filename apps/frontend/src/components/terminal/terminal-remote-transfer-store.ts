@@ -7,6 +7,7 @@ interface Transfer {
   progress?: TerminalRemoteTransferProgress;
   localDirectory?: string;
   outcome?: TerminalRemoteTransferOutcome;
+  paused?: boolean;
   cancelling?: boolean;
 }
 
@@ -69,6 +70,27 @@ export async function startRemoteTransfer(store: RemoteTransferStore, platform: 
 
 export function reportDropLimit(store: RemoteTransferStore, sessionId: string, directory: string) {
   store.setState({ [sessionId]: { id: crypto.randomUUID(), request: { kind: "uploadFiles", directory }, outcome: transferFailure("limit") } });
+}
+
+export async function togglePauseRemoteTransfer(
+  store: RemoteTransferStore,
+  platform: TerminalRemoteTransferPlatform,
+  sessionId: string,
+) {
+  const job = store.getState()[sessionId];
+  if (!job || job.cancelling || job.outcome || typeof platform.pause !== "function") return;
+  const nextPaused = !job.paused;
+  try {
+    const ok = await platform.pause(sessionId, job.id, nextPaused);
+    if (ok) {
+      const latest = store.getState()[sessionId];
+      if (latest?.id === job.id && !latest.outcome) {
+        store.setState({ [sessionId]: { ...latest, paused: nextPaused } });
+      }
+    }
+  } catch {
+    // ignore pause errors
+  }
 }
 
 export async function cancelRemoteTransfer(store: RemoteTransferStore, platform: TerminalRemoteTransferPlatform, sessionId: string) {

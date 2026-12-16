@@ -157,3 +157,29 @@ export async function writeTerminalClipboard(
   }
   return false;
 }
+
+/**
+ * Strips ONLY a single complete outer Markdown code fence (``` or ~~~, >=3 matching chars)
+ * with no trailing prose or multiple fenced blocks. Returns null if the payload is not
+ * wrapped in a single outer code fence.
+ */
+export function stripSingleMarkdownCodeFence(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const lines = trimmed.split(/\r\n|\r|\n/u);
+  if (lines.length < 2) return null;
+  const openMatch = /^(`{3,}|~{3,})([^\r\n]*)$/u.exec(lines[0] ?? "");
+  if (!openMatch) return null;
+  const fence = openMatch[1];
+  const fenceChar = fence[0];
+  if (fenceChar === "`" && openMatch[2].includes("`")) return null;
+  const closeLine = (lines[lines.length - 1] ?? "").trimEnd();
+  const closeRe = new RegExp(`^${fenceChar}{${fence.length},}$`, "u");
+  if (closeLine.length < fence.length || !closeRe.test(closeLine)) return null;
+  for (let i = 1; i < lines.length - 1; i += 1) {
+    const inner = (lines[i] ?? "").trim();
+    if (inner.length >= fence.length && closeRe.test(inner)) return null;
+  }
+  const lineEnding = value.includes("\r\n") ? "\r\n" : "\n";
+  return lines.slice(1, -1).join(lineEnding);
+}

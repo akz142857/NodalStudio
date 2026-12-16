@@ -792,6 +792,120 @@ pub(crate) fn open_in_default_editor(path: &Path) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NameToken<'a> {
+    Number(&'a str),
+    Char(char),
+}
+
+struct NameTokens<'a> {
+    rest: &'a str,
+    pending_lower: Option<std::char::ToLowercase>,
+}
+
+impl<'a> NameTokens<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            rest: input,
+            pending_lower: None,
+        }
+    }
+}
+
+impl<'a> Iterator for NameTokens<'a> {
+    type Item = NameToken<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(lower) = &mut self.pending_lower {
+            if let Some(ch) = lower.next() {
+                return Some(NameToken::Char(ch));
+            }
+            self.pending_lower = None;
+        }
+        let first = self.rest.chars().next()?;
+        if first.is_ascii_digit() {
+            let digits_end = self
+                .rest
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(self.rest.len());
+            let run = &self.rest[..digits_end];
+            self.rest = &self.rest[digits_end..];
+            return Some(NameToken::Number(run.trim_start_matches('0')));
+        }
+        self.rest = &self.rest[first.len_utf8()..];
+        let mut lower = first.to_lowercase();
+        let ch = lower.next()?;
+        self.pending_lower = Some(lower);
+        Some(NameToken::Char(ch))
+    }
+}
+
+/// VS Code-style natural, case-insensitive filename comparison with deterministic tie-breaking.
+pub(crate) fn compare_file_names(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut left_tokens = NameTokens::new(left);
+    let mut right_tokens = NameTokens::new(right);
+    loop {
+        match (left_tokens.next(), right_tokens.next()) {
+            (Some(a), Some(b)) => {
+                let ord = match (a, b) {
+                    (NameToken::Number(na), NameToken::Number(nb)) => {
+                        na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
+                    }
+                    (NameToken::Char(ca), NameToken::Char(cb)) => ca.cmp(&cb),
+                    (NameToken::Number(_), NameToken::Char(cb)) => {
+                        if cb < '0' {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    (NameToken::Char(ca), NameToken::Number(_)) => {
+                        if ca < '0' {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        }
+                    }
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => return left.cmp(right),
+        }
+    }
+}
+
+/// VS Code-style relative path comparison: folders before files at each directory level,
+/// with natural case-insensitive comparison on each path segment.
+pub(crate) fn compare_relative_paths(left: &str, right: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut left_parts = left.split('/').peekable();
+    let mut right_parts = right.split('/').peekable();
+    loop {
+        match (left_parts.next(), right_parts.next()) {
+            (Some(a), Some(b)) => {
+                let a_is_dir = left_parts.peek().is_some();
+                let b_is_dir = right_parts.peek().is_some();
+                let ord = b_is_dir
+                    .cmp(&a_is_dir)
+                    .then_with(|| compare_file_names(a, b));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => return left.cmp(right),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,6 +1059,60 @@ mod creation_tests {
         assert_eq!(dir.read_to_string("a.js").unwrap(), "source");
         assert!(move_review_entry(&dir, "a.js", "../outside").is_err());
         assert!(move_review_entry(&dir, "a.js", ".git").is_err());
+    }
+
+    #[test]
+    fn compares_file_names_and_paths_in_vscode_natural_order() {
+        let mut migrations = [
+            "V100__admin_identity_and_reset_invariants.sql",
+            "V10__scheduler_lock.sql",
+            "V2__drop_unused_api_keys_table.sql",
+            "V10__create_password_reset_tokens.sql",
+            "V1__initial_schema.sql",
+            "V25__create_blog.sql",
+            "V11__create_notification_tables.sql",
+            "V9__create_faq_tables.sql",
+        ];
+        migrations.sort_by(|a, b| compare_file_names(a, b));
+        assert_eq!(
+            migrations,
+            [
+                "V1__initial_schema.sql",
+                "V2__drop_unused_api_keys_table.sql",
+                "V9__create_faq_tables.sql",
+                "V10__create_password_reset_tokens.sql",
+                "V10__scheduler_lock.sql",
+                "V11__create_notification_tables.sql",
+                "V25__create_blog.sql",
+                "V100__admin_identity_and_reset_invariants.sql",
+            ]
+        );
+
+        let mut mixed = ["README.md", "package.json", ".env", "App.tsx", "beta.tsx"];
+        mixed.sort_by(|a, b| compare_file_names(a, b));
+        assert_eq!(
+            mixed,
+            [".env", "App.tsx", "beta.tsx", "package.json", "README.md"]
+        );
+
+        let mut paths = [
+            "migration/V10__lock.sql",
+            "migration/V2__drop.sql",
+            "migration/V1__init.sql",
+            "migration/sub/a.sql",
+            "README.md",
+        ];
+        paths.sort_by(|a, b| compare_relative_paths(a, b));
+        assert_eq!(
+            paths,
+            [
+                "migration/sub/a.sql",
+                "migration/V1__init.sql",
+                "migration/V2__drop.sql",
+                "migration/V10__lock.sql",
+                "README.md",
+            ]
+        );
     }
 
     #[test]

@@ -85,9 +85,11 @@ export type TerminalRemotePath =
   | { kind: "directory"; path: string; entries: { name: string; kind: "directory" | "file" }[]; truncated: boolean }
   | { kind: "file"; text: string; truncated: boolean };
 
+export type RemoteTransferConflictPolicy = "fail" | "rename" | "overwrite" | "skip";
+
 export type TerminalRemoteTransferRequest =
-  | { kind: "uploadFiles" | "uploadFolders"; directory: string }
-  | { kind: "uploadDrop"; directory: string; token: string }
+  | { kind: "uploadFiles" | "uploadFolders"; directory: string; conflictPolicy?: RemoteTransferConflictPolicy }
+  | { kind: "uploadDrop"; directory: string; token: string; renameOnConflict?: boolean; conflictPolicy?: RemoteTransferConflictPolicy }
   | { kind: "download"; path: string; expected: TerminalRemotePath["kind"] };
 
 export type TerminalRemoteDrop =
@@ -111,8 +113,10 @@ export interface TerminalRemoteTransferOutcome {
 
 export interface TerminalRemoteTransferPlatform {
   listenForDrop(callback: (event: TerminalRemoteDrop) => void): Promise<() => void>;
+  consumeLocalDrop?(token: string): Promise<string[]>;
   start(sessionId: string, id: string, request: TerminalRemoteTransferRequest,
     onProgress: (progress: TerminalRemoteTransferProgress) => void): Promise<TerminalRemoteTransferOutcome | null>;
+  pause?(sessionId: string, id: string, paused: boolean): Promise<boolean>;
   cancel(sessionId: string, id: string): Promise<void>;
 }
 
@@ -169,6 +173,37 @@ export interface TerminalCommandRiskAssessment {
   reasons: string[];
 }
 
+export interface TerminalInlineAiInput {
+  prompt: string;
+  shell?: string;
+  cwd?: string;
+  isRemote: boolean;
+  isProduction: boolean;
+  recentError?: string;
+  selection?: string;
+}
+
+export interface TerminalInlineAiSuggestion {
+  command: string;
+  explanation: string;
+  model: string;
+  risk: TerminalCommandRiskAssessment;
+}
+
+export interface RemoteListeningPort {
+  port: number;
+  bindAddress: string;
+  process?: string;
+  pid?: number;
+  serviceHint?: string;
+}
+
+export interface SshRttSnapshot {
+  status: "measured" | "timeout" | "unavailable";
+  millis?: number;
+  measuredAtMs: number;
+}
+
 export interface TerminalPlatform {
   listProfiles(): Promise<TerminalShellProfile[]>;
   spawn(
@@ -196,6 +231,9 @@ export interface TerminalPlatform {
   uploadScreenshot?(sessionId: string, bytes: Uint8Array, signal?: AbortSignal): Promise<string>;
   /** Pass null to open the SSH terminal's current working directory. */
   readRemotePath?: (sessionId: string, path: string | null, expectedKind?: TerminalRemotePath["kind"]) => Promise<TerminalRemotePath>;
+  discoverRemotePorts?: (sessionId: string) => Promise<RemoteListeningPort[]>;
+  measureSshRtt?: (sessionId: string) => Promise<SshRttSnapshot>;
+  suggestInlineAiCommand?: (input: TerminalInlineAiInput) => Promise<TerminalInlineAiSuggestion>;
   remoteTransfers?: TerminalRemoteTransferPlatform;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;
