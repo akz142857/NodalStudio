@@ -117,7 +117,13 @@ struct DropSelection {
 pub(crate) struct TransferState {
     dragging_files: AtomicBool,
     drop_selection: Mutex<Option<DropSelection>>,
-    jobs: Mutex<HashMap<Uuid, (Uuid, CancellationToken, watch::Sender<bool>)>>,
+    jobs: Mutex<HashMap<Uuid, ActiveTransfer>>,
+}
+
+struct ActiveTransfer {
+    id: Uuid,
+    cancel: CancellationToken,
+    pause_tx: watch::Sender<bool>,
 }
 
 struct Job<'a> {
@@ -143,7 +149,11 @@ impl TransferState {
         };
         let cancel = CancellationToken::new();
         let (pause_tx, paused) = watch::channel(false);
-        slot.insert((id, cancel.clone(), pause_tx));
+        slot.insert(ActiveTransfer {
+            id,
+            cancel: cancel.clone(),
+            pause_tx,
+        });
         Ok(Job {
             state: self,
             session_id,
@@ -475,10 +485,10 @@ pub(crate) fn terminal_pause_remote_transfer(
     paused: bool,
 ) -> bool {
     if let Ok(jobs) = transfers.jobs.lock()
-        && let Some((active_id, _, pause_tx)) = jobs.get(&session_id)
-        && *active_id == id
+        && let Some(active) = jobs.get(&session_id)
+        && active.id == id
     {
-        let _ = pause_tx.send(paused);
+        let _ = active.pause_tx.send(paused);
         return true;
     }
     false
@@ -492,9 +502,9 @@ pub(crate) fn terminal_cancel_remote_transfer(
     id: Uuid,
 ) {
     if let Ok(jobs) = transfers.jobs.lock()
-        && let Some((active_id, token, _)) = jobs.get(&session_id)
-        && *active_id == id
+        && let Some(active) = jobs.get(&session_id)
+        && active.id == id
     {
-        token.cancel();
+        active.cancel.cancel();
     }
 }

@@ -164,16 +164,18 @@ pub(crate) fn parse_listening_ports(output: &str) -> Vec<RemoteListeningPort> {
 
         let parsed: Option<(String, u16, Option<String>, Option<u32>)> = if cols[0] == "LISTEN" {
             parse_endpoint_host_port(cols[3]).map(|(bind, port)| {
-                let rest = cols.get(5..).map(|slice| slice.join(" ")).unwrap_or_default();
+                let rest = cols
+                    .get(5..)
+                    .map(|slice| slice.join(" "))
+                    .unwrap_or_default();
                 let (proc_name, pid) = extract_ss_process(&rest);
                 (bind, port, proc_name, pid)
             })
-        } else if cols[0].starts_with("tcp") && cols.iter().any(|c| *c == "LISTEN") {
+        } else if cols[0].starts_with("tcp") && cols.contains(&"LISTEN") {
             parse_endpoint_host_port(cols[3]).map(|(bind, port)| {
                 let (proc_name, pid) = cols
                     .get(6)
-                    .map(|field| extract_netstat_process(field))
-                    .unwrap_or((None, None));
+                    .map_or((None, None), |field| extract_netstat_process(field));
                 (bind, port, proc_name, pid)
             })
         } else if cols.len() >= 9 && trimmed.contains("(LISTEN)") {

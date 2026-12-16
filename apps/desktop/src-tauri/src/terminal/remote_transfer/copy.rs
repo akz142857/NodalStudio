@@ -593,6 +593,10 @@ async fn resolve_unique_remote_path(
     Err(Issue::Exists)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep upload conflict handling and cleanup together"
+)]
 async fn upload_items(
     transfer: &mut Transfer<'_>,
     stop: &Stop,
@@ -786,8 +790,7 @@ pub(super) async fn upload(
             for source in &sources {
                 let name = item_name(source)?;
                 outcome.item = Some(name.to_owned());
-                if !source.is_absolute()
-                    || (policy == ConflictPolicy::Fail && !names.insert(name))
+                if !source.is_absolute() || (policy == ConflictPolicy::Fail && !names.insert(name))
                 {
                     return Err(Issue::InvalidPath);
                 }
@@ -972,6 +975,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "run python3 Scripts/fixtures/ssh-screenshot/check.py"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercise transfers and conflicts in one SSH session"
+    )]
     async fn transfers_files_and_folders_over_the_terminal_connection() {
         let fixture = PathBuf::from(std::env::var_os("NODAL_TEST_SCREENSHOT_FIXTURE").unwrap());
         let sftp = open_sftp(&fixture.join("master")).await.unwrap();
@@ -1090,7 +1097,8 @@ mod tests {
         assert_eq!(renamed.issue, None, "{renamed:?}");
         assert_eq!(renamed.completed, 1);
         let expected_renamed = {
-            let (stem, ext) = split_conflict_name(local_file.file_name().unwrap().to_str().unwrap());
+            let (stem, ext) =
+                split_conflict_name(local_file.file_name().unwrap().to_str().unwrap());
             format!("{stem} (1){ext}")
         };
         assert_eq!(renamed.item.as_deref(), Some(expected_renamed.as_str()));
@@ -1135,8 +1143,7 @@ mod tests {
 
         let dir_collision = base.join("dir-collision");
         fs::create_dir(&dir_collision).unwrap();
-        let file_named_like_remote_folder =
-            dir_collision.join(remote_folder.file_name().unwrap());
+        let file_named_like_remote_folder = dir_collision.join(remote_folder.file_name().unwrap());
         fs::write(&file_named_like_remote_folder, b"cannot overwrite dir").unwrap();
         let refused_dir_overwrite = upload(
             client,
