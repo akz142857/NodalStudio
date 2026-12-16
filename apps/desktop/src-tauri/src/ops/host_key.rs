@@ -67,9 +67,9 @@ fn sha256_fingerprint_from_base64_blob(key_b64: &str) -> Option<String> {
 fn valid_key_type(key_type: &str) -> bool {
     !key_type.is_empty()
         && key_type.len() <= 64
-        && key_type
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'@'))
+        && key_type.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'@')
+        })
 }
 
 fn format_known_hosts_host_field(host: &str, port: u16) -> String {
@@ -88,7 +88,8 @@ fn matches_hashed_host_token(token: &str, canonical_host: &str) -> bool {
     let Some((salt_b64, expected_b64)) = rest.split_once('|') else {
         return false;
     };
-    let (Ok(salt), Ok(expected)) = (STANDARD.decode(salt_b64), STANDARD.decode(expected_b64)) else {
+    let (Ok(salt), Ok(expected)) = (STANDARD.decode(salt_b64), STANDARD.decode(expected_b64))
+    else {
         return false;
     };
     let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &salt);
@@ -292,7 +293,8 @@ pub(crate) async fn ops_check_host_key(
     .map_err(|e| format!("Failed to run ssh-keyscan: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&scan_output.stdout);
-    let Some((key_type, actual_fp, host_entry)) = parse_keyscan_entry(&stdout, &host.host, host.port)
+    let Some((key_type, actual_fp, host_entry)) =
+        parse_keyscan_entry(&stdout, &host.host, host.port)
     else {
         return Err("Could not retrieve a public host key from the remote server.".into());
     };
@@ -379,8 +381,7 @@ fn update_known_hosts_file(
         .parent()
         .ok_or_else(|| "known_hosts path has no parent directory.".to_owned())?;
     if !parent.exists() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not prepare .ssh directory: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("Could not prepare .ssh directory: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -388,7 +389,8 @@ fn update_known_hosts_file(
         }
     }
     let existing = fs::read_to_string(path).unwrap_or_default();
-    let output = rewrite_known_hosts_content(&existing, host, port, canonical_entry, replace_existing);
+    let output =
+        rewrite_known_hosts_content(&existing, host, port, canonical_entry, replace_existing);
 
     let mut temp = NamedTempFile::new_in(parent)
         .map_err(|e| format!("Could not create temp known_hosts file: {e}"))?;
@@ -450,7 +452,11 @@ mod tests {
         let salt = b"0123456789abcdef0123";
         let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, salt);
         let digest = hmac::sign(&key, b"hashed.internal");
-        let hashed_token = format!("|1|{}|{}", STANDARD.encode(salt), STANDARD.encode(digest.as_ref()));
+        let hashed_token = format!(
+            "|1|{}|{}",
+            STANDARD.encode(salt),
+            STANDARD.encode(digest.as_ref())
+        );
 
         let content = format!(
             "# comment\nprod.internal,10.0.0.1 ssh-ed25519 {blob}\n[custom.internal]:2222 ssh-ed25519 {blob}\n{hashed_token} ssh-ed25519 {blob}\n"
@@ -477,7 +483,9 @@ mod tests {
 
         // Counterexample 1: Newline injection with evil second line
         let injected = format!("prod.internal ssh-ed25519 {blob}\n* ssh-ed25519 {blob}");
-        assert!(validate_and_canonicalize_trust_entry("prod.internal", 22, &fp, &injected).is_err());
+        assert!(
+            validate_and_canonicalize_trust_entry("prod.internal", 22, &fp, &injected).is_err()
+        );
 
         // Counterexample 2: Forged host column targeting another server
         let forged = format!("other.internal ssh-ed25519 {blob}");
@@ -485,7 +493,9 @@ mod tests {
 
         // Counterexample 3: Trailing tokens / comment injection
         let trailing = format!("prod.internal ssh-ed25519 {blob} extra");
-        assert!(validate_and_canonicalize_trust_entry("prod.internal", 22, &fp, &trailing).is_err());
+        assert!(
+            validate_and_canonicalize_trust_entry("prod.internal", 22, &fp, &trailing).is_err()
+        );
 
         // Valid entry canonicalizes cleanly
         let canonical = validate_and_canonicalize_trust_entry(
@@ -501,7 +511,8 @@ mod tests {
         let existing = format!("prod.internal,10.0.0.1 ssh-ed25519 {blob}\n");
         let new_blob = STANDARD.encode(b"ssh-ed25519-rotated-key");
         let new_entry = format!("prod.internal ssh-ed25519 {new_blob}");
-        let rewritten = rewrite_known_hosts_content(&existing, "prod.internal", 22, &new_entry, true);
+        let rewritten =
+            rewrite_known_hosts_content(&existing, "prod.internal", 22, &new_entry, true);
         assert!(rewritten.contains(&format!("10.0.0.1 ssh-ed25519 {blob}")));
         assert!(rewritten.contains(&new_entry));
         assert!(!rewritten.contains(&format!("prod.internal,10.0.0.1")));

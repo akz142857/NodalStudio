@@ -67,10 +67,7 @@ fn validate_sudo_secret(secret: &str) -> Result<(), String> {
     if secret.len() > MAX_SECRET_BYTES {
         return Err("Secret value exceeds maximum allowed length.".into());
     }
-    if secret
-        .bytes()
-        .any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
-    {
+    if secret.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
         return Err("Password cannot contain newline or NUL control characters.".into());
     }
     Ok(())
@@ -110,8 +107,8 @@ fn decode_base32(raw: &str) -> Result<Zeroizing<Vec<u8>>, String> {
 pub(crate) fn parse_totp_spec(raw: &str) -> Result<TotpConfig, String> {
     let trimmed = raw.trim();
     if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
-        let url = reqwest::Url::parse(trimmed)
-            .map_err(|_| "Invalid otpauth:// TOTP URI.".to_owned())?;
+        let url =
+            reqwest::Url::parse(trimmed).map_err(|_| "Invalid otpauth:// TOTP URI.".to_owned())?;
         if !url
             .host_str()
             .is_some_and(|host| host.eq_ignore_ascii_case("totp"))

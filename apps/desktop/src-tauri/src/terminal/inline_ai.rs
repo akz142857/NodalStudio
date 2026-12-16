@@ -231,11 +231,22 @@ pub(crate) async fn terminal_inline_ai_suggest(
     }
     context_parts.push(format!(
         "Target: {}{}",
-        if input.is_remote { "SSH remote host" } else { "Local machine" },
-        if input.is_production { " (PRODUCTION)" } else { "" }
+        if input.is_remote {
+            "SSH remote host"
+        } else {
+            "Local machine"
+        },
+        if input.is_production {
+            " (PRODUCTION)"
+        } else {
+            ""
+        }
     ));
     if let Some(cwd) = input.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-        context_parts.push(format!("Working directory: {}", sanitize_terminal_context(cwd)));
+        context_parts.push(format!(
+            "Working directory: {}",
+            sanitize_terminal_context(cwd)
+        ));
     }
     if let Some(selection) = input.selection.as_deref().filter(|s| !s.trim().is_empty()) {
         context_parts.push(format!(
@@ -243,7 +254,11 @@ pub(crate) async fn terminal_inline_ai_suggest(
             sanitize_terminal_context(selection)
         ));
     }
-    if let Some(err) = input.recent_error.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(err) = input
+        .recent_error
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         context_parts.push(format!(
             "Recent command failure output:\n{}",
             sanitize_terminal_context(err)
@@ -259,7 +274,13 @@ Prefer safe, read-only or minimal commands. Never wrap the JSON in extra prose. 
         sanitize_terminal_context(prompt)
     );
 
-    let body = ai_chat::request_body(&endpoint, &ai_settings.model, system, &user_prompt, Some(512));
+    let body = ai_chat::request_body(
+        &endpoint,
+        &ai_settings.model,
+        system,
+        &user_prompt,
+        Some(512),
+    );
     let permits = AI_PERMITS / u32::from(ai_settings.max_concurrency.max(1));
     let _permit = Arc::clone(&state.ai_limiter)
         .acquire_many_owned(permits)
@@ -329,10 +350,8 @@ postgres://admin:p4ssw0rd@db.internal:5432/app\n\
         assert_eq!(cmd, "lsof -i :3000");
         assert_eq!(exp, "List process using port 3000.");
 
-        let (cmd2, exp2) = extract_command_response(
-            "Check disk usage:\n```bash\ndf -h\n```",
-        )
-        .unwrap();
+        let (cmd2, exp2) =
+            extract_command_response("Check disk usage:\n```bash\ndf -h\n```").unwrap();
         assert_eq!(cmd2, "df -h");
         assert!(exp2.contains("Check disk usage"));
     }

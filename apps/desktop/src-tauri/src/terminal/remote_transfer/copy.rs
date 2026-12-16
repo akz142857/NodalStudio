@@ -786,8 +786,7 @@ pub(super) async fn upload(
             for source in &sources {
                 let name = item_name(source)?;
                 outcome.item = Some(name.to_owned());
-                if !source.is_absolute()
-                    || (policy == ConflictPolicy::Fail && !names.insert(name))
+                if !source.is_absolute() || (policy == ConflictPolicy::Fail && !names.insert(name))
                 {
                     return Err(Issue::InvalidPath);
                 }
@@ -1090,7 +1089,8 @@ mod tests {
         assert_eq!(renamed.issue, None, "{renamed:?}");
         assert_eq!(renamed.completed, 1);
         let expected_renamed = {
-            let (stem, ext) = split_conflict_name(local_file.file_name().unwrap().to_str().unwrap());
+            let (stem, ext) =
+                split_conflict_name(local_file.file_name().unwrap().to_str().unwrap());
             format!("{stem} (1){ext}")
         };
         assert_eq!(renamed.item.as_deref(), Some(expected_renamed.as_str()));
@@ -1135,8 +1135,7 @@ mod tests {
 
         let dir_collision = base.join("dir-collision");
         fs::create_dir(&dir_collision).unwrap();
-        let file_named_like_remote_folder =
-            dir_collision.join(remote_folder.file_name().unwrap());
+        let file_named_like_remote_folder = dir_collision.join(remote_folder.file_name().unwrap());
         fs::write(&file_named_like_remote_folder, b"cannot overwrite dir").unwrap();
         let refused_dir_overwrite = upload(
             client,
