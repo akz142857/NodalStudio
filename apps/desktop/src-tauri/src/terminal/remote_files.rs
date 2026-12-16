@@ -261,9 +261,10 @@ pub(crate) async fn terminal_read_remote_path(
     let session = state
         .get(session_id)
         .map_err(|_| RemoteFilesError::Connection)?;
-    let (socket, cancelled) = session
-        .ssh_channel()
+    let transport = session
+        .ssh_transport()
         .map_err(|_| RemoteFilesError::Connection)?;
+    let cancelled = transport.cancellation();
     let offline = app.state::<crate::AppState>().subscribe_offline();
     if crate::ops::is_offline_mode(&app)
         .await
@@ -279,7 +280,7 @@ pub(crate) async fn terminal_read_remote_path(
                 .await
                 .map_err(|_| RemoteFilesError::Busy)?
                 .map_err(|_| RemoteFilesError::Unavailable)?;
-            tokio::time::timeout(READ_TIMEOUT, read_path(&socket, path.as_deref(), expected_kind))
+            tokio::time::timeout(READ_TIMEOUT, read_path(transport.socket_path(), path.as_deref(), expected_kind))
                 .await
                 .map_err(|_| RemoteFilesError::Timeout)?
         }) => result,

@@ -29,6 +29,7 @@ export interface OpsTag {
 
 export type OpsSshAuth = "agent" | "privateKey" | "password";
 export type PortForwardKind = "local" | "remote" | "dynamic";
+export type RemoteShellIntegration = "off" | "sessionOnly";
 
 export interface PortForwardRule {
   id: string;
@@ -57,6 +58,7 @@ export interface SshHostProfile {
   autoConnectTunnels: boolean;
   autoReconnect: boolean;
   notifyOnStatusChange: boolean;
+  remoteShellIntegration?: RemoteShellIntegration;
   tunnels: PortForwardRule[];
   hasSavedSecret?: boolean;
   credentialNeedsRebind?: boolean;

@@ -1,4 +1,5 @@
 //! Integrated PTY terminal manager and Tauri IPC commands.
+pub(crate) mod command_policy;
 mod links;
 mod process;
 pub(crate) mod remote_files;
@@ -498,8 +499,16 @@ pub(crate) async fn terminal_spawn(
         if askpass.is_none() {
             args.extend(["-o".to_owned(), "BatchMode=yes".to_owned()]);
         }
+        let remote_integration = host.remote_shell_integration
+            == crate::ops::catalog::RemoteShellIntegration::SessionOnly;
+        if remote_integration {
+            args.push("-t".to_owned());
+        }
         args.push("--".to_owned());
         args.push(format!("{}@{}", host.username, host.host));
+        if remote_integration {
+            args.push(shell::remote_ssh_integration_command());
+        }
         let mut trusted_env = HashMap::new();
         if let Some(helper) = &askpass {
             trusted_env.insert(
@@ -809,6 +818,26 @@ pub(crate) fn terminal_ack(state: State<'_, TerminalState>, session_id: Uuid, by
     if let Ok(session) = state.get(session_id) {
         session.ack(bytes);
     }
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn terminal_get_diagnostics(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+) -> Result<session::TerminalSessionDiagnostics, String> {
+    let session = state.get(session_id)?;
+    Ok(session.diagnostics())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn terminal_classify_command(
+    command: String,
+    is_remote: bool,
+    is_production: bool,
+) -> command_policy::TerminalCommandRiskAssessment {
+    command_policy::classify_terminal_command(&command, is_remote, is_production)
 }
 
 #[tauri::command]
@@ -1465,6 +1494,7 @@ mod tests {
                     Ok(TerminalStreamEvent::Exit { .. }) | Err(_) => {
                         panic!("Missing {needle:?}: {output:?}")
                     }
+                    Ok(TerminalStreamEvent::ConnectionState { .. }) => {}
                     Ok(TerminalStreamEvent::Error { message }) => panic!("PTY error: {message}"),
                 }
             }
@@ -1573,7 +1603,8 @@ mod tests {
                             *flag = true;
                         }
                     }
-                    TerminalStreamEvent::Error { .. } => {}
+                    TerminalStreamEvent::ConnectionState { .. }
+                    | TerminalStreamEvent::Error { .. } => {}
                 }
                 true
             },
@@ -1793,5 +1824,110 @@ mod tests {
                 "unexpected mismatch error for {auth:?}: {mismatch_err}"
             );
         }
+    }
+
+    #[test]
+    fn remote_ssh_integration_command_targets_bash_and_zsh_without_editing_dotfiles() {
+        let cmd = super::shell::remote_ssh_integration_command();
+        assert!(cmd.contains("bash)"));
+        assert!(cmd.contains("zsh)"));
+        assert!(cmd.contains("rm -rf -- \"$__NODAL_RC_DIR\""));
+        assert!(cmd.contains("exec \"${SHELL:-/bin/sh}\" -l"));
+        assert!(cmd.contains("__nodal_pstart"));
+        assert!(cmd.contains("__nodal_pend"));
+        assert!(cmd.contains("%3F"));
+        assert!(cmd.contains("%23"));
+        assert!(cmd.contains("133;A"));
+        assert!(cmd.contains("133;D;"));
+    }
+
+    #[test]
+    fn lock_free_flow_control_stress_never_loses_wakeup() {
+        use super::session::{FlowControl, HIGH_WATERMARK_BYTES};
+        use std::sync::Arc;
+
+        let flow = Arc::new(FlowControl::new());
+        let producer_flow = Arc::clone(&flow);
+        let consumer_flow = Arc::clone(&flow);
+
+        let chunks = 2_000_usize;
+        let chunk_size = 4_096_usize;
+
+        let producer = std::thread::spawn(move || {
+            for _ in 0..chunks {
+                assert!(producer_flow.wait_for_capacity());
+                producer_flow.record_sent(chunk_size);
+            }
+        });
+
+        let consumer = std::thread::spawn(move || {
+            let mut acked = 0_usize;
+            let total = chunks * chunk_size;
+            while acked < total {
+                let pending = consumer_flow.unacked_bytes();
+                if pending > 0 {
+                    let step = pending.min(HIGH_WATERMARK_BYTES);
+                    consumer_flow.acknowledge(step);
+                    acked += step;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        producer.join().expect("producer must not deadlock");
+        consumer.join().expect("consumer must drain all bytes");
+        assert_eq!(flow.unacked_bytes(), 0);
+    }
+
+    #[cfg(all(unix, not(feature = "mac-app-store")))]
+    #[test]
+    fn prepares_bash_and_fish_local_shell_integration() {
+        let mut args = vec!["-l".to_owned()];
+        let mut trusted = std::collections::HashMap::new();
+        let bash_dir = super::shell::prepare_bash_integration(&mut args, &mut trusted)
+            .expect("bash integration preparation should succeed")
+            .expect("expected bash integration tempdir");
+        assert_eq!(args.first().map(String::as_str), Some("--rcfile"));
+        assert_eq!(args.get(2).map(String::as_str), Some("-i"));
+        assert_eq!(
+            trusted.get("NODAL_BASH_LOGIN").map(String::as_str),
+            Some("1")
+        );
+        assert!(bash_dir.path().join("init.bash").is_file());
+
+        let mut fish_cmd = portable_pty::CommandBuilder::new("fish");
+        let fish_dir = super::shell::install_fish_integration(&mut fish_cmd)
+            .expect("fish integration should succeed");
+        assert!(
+            fish_dir
+                .path()
+                .join("fish")
+                .join("vendor_conf.d")
+                .join("nodalstudio.fish")
+                .is_file()
+        );
+        let xdg = fish_cmd
+            .get_env("XDG_DATA_DIRS")
+            .and_then(|value| value.to_str())
+            .expect("XDG_DATA_DIRS should be configured");
+        assert!(xdg.starts_with(&fish_dir.path().to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn ssh_transport_exposes_capabilities_and_cancellation() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let transport = super::ssh_channel::SshSessionTransport::open_ssh(
+            std::path::PathBuf::from("/tmp/ns-test-socket"),
+            cancel.clone(),
+        );
+        assert!(transport.capabilities().exec_channel);
+        assert!(!transport.capabilities().shared_node_pool);
+        assert_eq!(
+            transport.socket_path(),
+            std::path::Path::new("/tmp/ns-test-socket")
+        );
+        cancel.cancel();
+        assert!(transport.cancellation().is_cancelled());
     }
 }

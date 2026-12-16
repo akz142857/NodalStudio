@@ -64,6 +64,7 @@ function emptyHost(sandboxed: boolean, defaultTagId?: string): SshHostProfile {
     autoConnectTunnels: false,
     autoReconnect: true,
     notifyOnStatusChange: false,
+    remoteShellIntegration: "off",
     tunnels: [],
     hasSavedSecret: false,
     credentialNeedsRebind: false,
@@ -966,6 +967,23 @@ export function OpsHostEditorModal({
                         checked={draft.notifyOnStatusChange}
                         onChange={(event) =>
                           updateDraft({ notifyOnStatusChange: event.target.checked })
+                        }
+                      />
+                    </label>
+
+                    <label className="setting-row setting-toggle ops-setting-row">
+                      <span>
+                        <strong>{t("ops.editor.remoteShellIntegration")}</strong>
+                        <small>{t("ops.editor.remoteShellIntegrationDesc")}</small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        className="ds-switch"
+                        checked={draft.remoteShellIntegration === "sessionOnly"}
+                        onChange={(event) =>
+                          updateDraft({
+                            remoteShellIntegration: event.target.checked ? "sessionOnly" : "off",
+                          })
                         }
                       />
                     </label>

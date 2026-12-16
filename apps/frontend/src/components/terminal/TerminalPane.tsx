@@ -240,7 +240,9 @@ export function TerminalPane({
     | { kind: "failed"; detail: string }
   >();
   const [deferredImages, setDeferredImages] = useState<{ sessionId: string; paths: string[] }>();
-  const [pasteReview, setPasteReview] = useState<{ text: string; image: boolean }>();
+  const pasteReviewSeq = useRef(0);
+  const [pasteReview, setPasteReview] = useState<{ id: number; text: string; image: boolean }>();
+  const reconnectButtonRef = useRef<HTMLButtonElement>(null);
   const resolvePasteReview = useRef<((choice?: TerminalPasteChoice) => void) | undefined>(undefined);
   const finishPasteReview = useCallback((choice?: TerminalPasteChoice) => {
     const resolve = resolvePasteReview.current;
@@ -307,7 +309,7 @@ export function TerminalPane({
         return;
       }
       const { text, image } = content;
-      let choice: TerminalPasteChoice | undefined = text ? "text" : "image";
+      let choice: TerminalPasteChoice | undefined = text ? { kind: "text", text } : { kind: "image" };
       if (text && (image || terminalPasteNeedsReview(text, term))) {
         if (inputVersion.current !== version) {
           setImageNotice({ kind: "retryText" });
@@ -315,11 +317,12 @@ export function TerminalPane({
         }
         choice = await new Promise<TerminalPasteChoice | undefined>((resolve) => {
           resolvePasteReview.current = resolve;
-          setPasteReview({ text, image: Boolean(image) });
+          pasteReviewSeq.current += 1;
+          setPasteReview({ id: pasteReviewSeq.current, text, image: Boolean(image) });
         });
         if (!current() || !stillTargeted()) return;
       }
-      if (choice === "text" && text) {
+      if (choice?.kind === "text" && choice.text) {
         if (inputVersion.current !== version) {
           setImageNotice({ kind: "retryText" });
           return;
@@ -328,11 +331,11 @@ export function TerminalPane({
         // outside the queue invalidate the following snapshots.
         lastImageVersion.current = -1;
         promptEdited.current = true;
-        term.paste(text);
+        term.paste(choice.text);
         term.focus();
         return;
       }
-      if (choice !== "image" || !image || !withImages || !api.uploadScreenshot) return;
+      if (choice?.kind !== "image" || !image || !withImages || !api.uploadScreenshot) return;
       if (image.type !== "image/png" && image.type !== "image/jpeg") {
         setImageNotice({ kind: "format" });
         return;
@@ -465,7 +468,22 @@ export function TerminalPane({
     paneIdRef.current = pane.paneId;
   }, [hostActions, settings, onUpdatePane, onPaneAttention, onPaneExit, onFocusPane, onSearchOpenChange, pane.paneId]);
 
+  const isDisconnectedPlaceholder = pane.status === "disconnected";
+
   useEffect(() => {
+    if (!isDisconnectedPlaceholder) return;
+    registerController(pane.paneId, {
+      focus: () => reconnectButtonRef.current?.focus(),
+      fit: () => {},
+      clear: () => {},
+      copySelection: () => false,
+      pasteText: () => {},
+    });
+    return () => registerController(pane.paneId, null);
+  }, [isDisconnectedPlaceholder, pane.paneId, registerController]);
+
+  useEffect(() => {
+    if (isDisconnectedPlaceholder) return;
     const container = hostRef.current;
     if (!container) return;
     promptEdited.current = false;
@@ -1022,9 +1040,19 @@ export function TerminalPane({
     const previewScanner = createLocalPreviewStreamScanner();
     const startupEvents: TerminalStreamEvent[] = [];
     let spawned = false;
+    let sshActivated = false;
+    let backendReportedConnectionState = false;
     const handleStreamEvent = (event: TerminalStreamEvent) => {
       if (event.kind === "data") {
         const bytes = event.bytes instanceof Uint8Array ? event.bytes : new Uint8Array(event.bytes);
+        // Only infer "active" from raw bytes when the transport did not emit authoritative ConnectionState events.
+        if (pane.sshHostId && !sshActivated && !backendReportedConnectionState && bytes.length > 0) {
+          sshActivated = true;
+          onUpdatePaneRef.current(paneIdRef.current, {
+            connectionState: "active",
+            disconnectReason: undefined,
+          });
+        }
         term.write(bytes, () => queueAck(bytes.length));
         if (!pane.sshHostId && sessionKindRef.current !== "ssh" && bytes.length > 0 && bytes.length <= 65536) {
           const decoded = previewTextDecoder.decode(bytes, { stream: true });
@@ -1036,6 +1064,13 @@ export function TerminalPane({
             });
           }
         }
+      } else if (event.kind === "connectionState") {
+        backendReportedConnectionState = true;
+        if (event.state === "active") sshActivated = true;
+        onUpdatePaneRef.current(paneIdRef.current, {
+          connectionState: event.state,
+          disconnectReason: event.reason,
+        });
       } else if (event.kind === "exit") {
         inputWriter.dispose();
         inputWriterRef.current = null;
@@ -1125,6 +1160,12 @@ export function TerminalPane({
         const parsed = parseTerminalError(error);
         onUpdatePaneRef.current(paneIdRef.current, {
           status: "error",
+          connectionState: pane.sshHostId
+            ? (parsed.code === "OFFLINE" ? "linkDown" : "disconnected")
+            : undefined,
+          disconnectReason: pane.sshHostId
+            ? (parsed.code === "OFFLINE" ? "offline" : undefined)
+            : undefined,
           errorCode: parsed.code,
           errorMessage: parsed.message,
         });
@@ -1172,7 +1213,7 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, clearTerminal, copyText, currentProgramCopy, eventT, finishPasteReview, notifyClipboard, offerProgramCopy,
+  }, [api, clearTerminal, copyText, currentProgramCopy, eventT, finishPasteReview, isDisconnectedPlaceholder, notifyClipboard, offerProgramCopy,
     onNotify, pane.paneId, pane.restartNonce,
     pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer,
     markEdit, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
@@ -1820,6 +1861,11 @@ export function TerminalPane({
         <div className="terminal-pane-identity">
           <ActionIcon name={remote ? "server" : "terminal"} />
           <bdi title={targetLabel}>{targetLabel}</bdi>
+          {remote && pane.connectionState && pane.connectionState !== "active" && (
+            <span className="terminal-pane-conn-badge" data-state={pane.connectionState}>
+              {t(`terminal.connectionState.${pane.connectionState}`)}
+            </span>
+          )}
           {isActive && <span className="terminal-pane-current">{t("terminal.identity.current")}</span>}
           {allowProgramClipboard && <span title={t("terminal.clipboard.allowProgramHint")}>{t("terminal.clipboard.allowed")}</span>}
         </div>
@@ -1999,6 +2045,7 @@ export function TerminalPane({
       )}
 
       <div ref={hostRef} className="terminal-xterm-host"
+        hidden={isDisconnectedPlaceholder}
         onFocus={() => { if (visible) onFocusPane(pane.paneId); }}
         onMouseDownCapture={(event) => {
           const tracking = terminalRef.current?.modes?.mouseTrackingMode;
@@ -2018,8 +2065,42 @@ export function TerminalPane({
         }}
       />
 
+      {isDisconnectedPlaceholder && (
+        <div className="terminal-disconnected-placeholder" role="region" aria-label={targetLabel}>
+          <div className="terminal-disconnected-card">
+            <div className="terminal-disconnected-header">
+              <ActionIcon name={remote ? "server" : "terminal"} />
+              <strong><bdi>{targetLabel}</bdi></strong>
+            </div>
+            <p className="terminal-disconnected-detail">
+              {pane.restored
+                ? t("terminal.restore.paneDescription")
+                : t("terminal.connectionState.disconnected")}
+            </p>
+            {!remote && pane.requestedCwd && (
+              <p className="terminal-disconnected-path"><bdi>{pane.requestedCwd}</bdi></p>
+            )}
+            <div className="terminal-disconnected-actions">
+              <Button ref={reconnectButtonRef} type="button" size="small" onClick={() => onRestartPane(pane.paneId)}>
+                {t(remote ? "terminal.reconnect" : "terminal.restore.startLocal")}
+              </Button>
+              <Button type="button" size="small" variant="ghost" onClick={() => onClosePane(pane.paneId)}>
+                {t("terminal.menu.close")}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {pasteReview && visible && isActive && <TerminalPasteReview
-        text={pasteReview.text} image={pasteReview.image} target={target} onChoose={finishPasteReview}
+        key={pasteReview.id}
+        text={pasteReview.text}
+        image={pasteReview.image}
+        target={target}
+        onChoose={finishPasteReview}
+        classifyText={api.classifyCommand
+          ? (value) => api.classifyCommand!(value, remote, false)
+          : undefined}
       />}
 
       {(imageNotice || deferredImages) && (

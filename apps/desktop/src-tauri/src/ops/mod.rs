@@ -660,6 +660,7 @@ mod tests {
             auto_connect_tunnels: false,
             auto_reconnect: true,
             notify_on_status_change: false,
+            remote_shell_integration: super::catalog::RemoteShellIntegration::Off,
             tunnels: vec![
                 PortForwardRule {
                     id: Uuid::new_v4(),

@@ -447,28 +447,47 @@ export function OpsSshSidebar({
         </div>
         <ul id={listId} className="ops-host-session-list" aria-label={t("ops.sessions.forHost", { value0: host.name })}
           hidden={!expanded} onKeyDown={moveSessionFocus}>
-          {sessions.map(({ tabId, paneId, title, status, active, inSplit }) => (
+          {sessions.map(({ tabId, paneId, title, status, connectionState, active, inSplit }) => {
+            const dotState = connectionState === "linkDown"
+              ? "error"
+              : connectionState === "connecting" || connectionState === "reconnecting"
+                ? "connecting"
+                : status === "running"
+                  ? "connected"
+                  : status === "starting"
+                    ? "connecting"
+                    : status;
+            const statusLabel = connectionState === "linkDown"
+              ? t("terminal.connectionState.linkDown")
+              : connectionState === "reconnecting"
+                ? t("terminal.connectionState.reconnecting")
+                : connectionState === "connecting"
+                  ? t("terminal.connectionState.connecting")
+                  : t(`ops.sessions.status.${status}`);
+            const isHealthyRunning = status === "running" && (!connectionState || connectionState === "active");
+            return (
             <li key={paneId} className="ops-host-session" data-current={active || undefined}>
               <button type="button" className="ops-host-session-target" title={title} aria-label={title}
                 aria-describedby={`${listId}-${paneId}-status`} aria-current={active || undefined}
                 onClick={() => onSelectSshSession(tabId, paneId)}>
-                <span className="ops-host-status-dot" data-state={status === "running" ? "connected" : status === "starting" ? "connecting" : status} aria-hidden="true" />
+                <span className="ops-host-status-dot" data-state={dotState} aria-hidden="true" />
                 <span className="ops-host-session-text">
                   <span className="ops-host-session-title">{title}</span>
                   <span id={`${listId}-${paneId}-status`} className="ops-host-session-meta">
                     {inSplit && <span>{t("ops.sessions.inSplit")}{" "}</span>}
-                    <span className={status === "running" ? "visually-hidden" : undefined}>{t(`ops.sessions.status.${status}`)}</span>
+                    <span className={isHealthyRunning ? "visually-hidden" : undefined}>{statusLabel}</span>
                   </span>
                 </span>
               </button>
-              {(status === "error" || status === "exited") && (
+              {(status === "error" || status === "exited" || status === "disconnected") && (
                 <IconButton className="ops-host-action-btn" icon="refresh" label={t("ops.sessions.retryFor", { value0: title })}
                   onClick={() => onRetrySshSession(tabId, paneId)} />
               )}
               <IconButton className="ops-host-action-btn ops-host-session-close" icon="close" label={t("ops.sessions.closeFor", { value0: title })}
                 onClick={() => onCloseSshSession(tabId, paneId)} />
             </li>
-          ))}
+            );
+          })}
         </ul>
       </div>
     );

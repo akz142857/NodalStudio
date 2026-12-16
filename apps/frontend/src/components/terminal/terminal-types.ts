@@ -1,5 +1,7 @@
 import type {
+  TerminalConnectionState,
   TerminalCwdSource,
+  TerminalDisconnectReason,
   TerminalErrorCode,
   TerminalInterruptMode,
   TerminalSessionKind,
@@ -56,7 +58,10 @@ export interface TerminalPaneModel {
   jobControl?: boolean;
   sshChannelAvailable?: boolean;
   fallbackToContainer?: boolean;
-  status: "starting" | "running" | "exited" | "error";
+  status: "starting" | "running" | "exited" | "error" | "disconnected";
+  connectionState?: TerminalConnectionState;
+  disconnectReason?: TerminalDisconnectReason;
+  restored?: boolean;
   exitCode?: number | null;
   exitSignal?: string;
   errorCode?: TerminalErrorCode;
@@ -69,6 +74,7 @@ export interface SshHostSession {
   paneId: string;
   title: string;
   status: TerminalPaneModel["status"];
+  connectionState?: TerminalConnectionState;
   active: boolean;
   inSplit: boolean;
 }

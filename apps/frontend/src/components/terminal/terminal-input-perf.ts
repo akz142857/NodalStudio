@@ -15,7 +15,7 @@ export interface LatencySummary {
 }
 
 type TerminalPerfMetric = "keyToComposeMs" | "commitToIpcDoneMs" | "writeToIpcDoneMs" | "probeToRenderMs";
-type TerminalPerfReport = { enabled: boolean } & Record<TerminalPerfMetric, LatencySummary>;
+export type TerminalPerfReport = { enabled: boolean } & Record<TerminalPerfMetric, LatencySummary>;
 type SampleStart = { time: number; generation: number };
 
 interface TerminalPerfApi {
@@ -40,18 +40,40 @@ function readInitialEnabled(): boolean {
   }
 }
 
-function summarize(samples: number[]): LatencySummary {
-  if (!samples.length) return { count: 0, p50: 0, p95: 0, max: 0 };
-  const sorted = [...samples].sort((a, b) => a - b);
-  const at = (ratio: number) => Number(sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * ratio))].toFixed(2));
-  return { count: sorted.length, p50: at(0.5), p95: at(0.95), max: at(1) };
+interface SampleRing {
+  buf: Float64Array;
+  head: number;
+  size: number;
 }
 
-const samples: Record<TerminalPerfMetric, number[]> = {
-  keyToComposeMs: [],
-  commitToIpcDoneMs: [],
-  writeToIpcDoneMs: [],
-  probeToRenderMs: [],
+function createSampleRing(): SampleRing {
+  return { buf: new Float64Array(MAX_SAMPLES), head: 0, size: 0 };
+}
+
+function pushSample(ring: SampleRing, value: number) {
+  ring.buf[ring.head] = value;
+  ring.head = (ring.head + 1) % MAX_SAMPLES;
+  if (ring.size < MAX_SAMPLES) ring.size += 1;
+}
+
+function clearRing(ring: SampleRing) {
+  ring.head = 0;
+  ring.size = 0;
+}
+
+function summarize(ring: SampleRing): LatencySummary {
+  if (ring.size === 0) return { count: 0, p50: 0, p95: 0, max: 0 };
+  const sorted = ring.buf.slice(0, ring.size).sort();
+  const at = (ratio: number) =>
+    Number(sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * ratio))].toFixed(2));
+  return { count: ring.size, p50: at(0.5), p95: at(0.95), max: at(1) };
+}
+
+const samples: Record<TerminalPerfMetric, SampleRing> = {
+  keyToComposeMs: createSampleRing(),
+  commitToIpcDoneMs: createSampleRing(),
+  writeToIpcDoneMs: createSampleRing(),
+  probeToRenderMs: createSampleRing(),
 };
 const echoProbes = new WeakMap<Element, () => boolean>();
 let enabled = readInitialEnabled();
@@ -67,35 +89,44 @@ function sampleIsCurrent(sample: SampleStart) {
 
 function recordSample(metric: TerminalPerfMetric, sample: SampleStart) {
   if (!sampleIsCurrent(sample)) return;
-  const bucket = samples[metric];
-  bucket.push(performance.now() - sample.time);
-  if (bucket.length > MAX_SAMPLES) bucket.shift();
+  pushSample(samples[metric], performance.now() - sample.time);
 }
 
 function ensureGlobalApi() {
   if (typeof window === "undefined" || window.__nodalTerminalPerf) return;
   window.__nodalTerminalPerf = {
-    enable: () => {
-      enabled = true;
-      try { window.localStorage?.setItem(STORAGE_KEY, "1"); } catch { /* ignore */ }
-    },
-    disable: () => {
-      enabled = false;
-      generation++;
-      try { window.localStorage?.removeItem(STORAGE_KEY); } catch { /* ignore */ }
-    },
-    reset: () => {
-      generation++;
-      Object.values(samples).forEach((bucket) => { bucket.length = 0; });
-    },
-    report: () => ({
-      enabled,
-      keyToComposeMs: summarize(samples.keyToComposeMs),
-      commitToIpcDoneMs: summarize(samples.commitToIpcDoneMs),
-      writeToIpcDoneMs: summarize(samples.writeToIpcDoneMs),
-      probeToRenderMs: summarize(samples.probeToRenderMs),
-    }),
+    enable: () => setTerminalPerfEnabled(true),
+    disable: () => setTerminalPerfEnabled(false),
+    reset: () => resetTerminalPerfSamples(),
+    report: () => readTerminalPerfReport(),
     probeLocalEcho: () => Boolean(document.activeElement && echoProbes.get(document.activeElement)?.()),
+  };
+}
+
+export function setTerminalPerfEnabled(next: boolean): void {
+  if (enabled === next) return;
+  enabled = next;
+  if (!next) generation++;
+  try {
+    if (next) window.localStorage?.setItem(STORAGE_KEY, "1");
+    else window.localStorage?.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function resetTerminalPerfSamples(): void {
+  generation++;
+  Object.values(samples).forEach(clearRing);
+}
+
+export function readTerminalPerfReport(): TerminalPerfReport {
+  return {
+    enabled,
+    keyToComposeMs: summarize(samples.keyToComposeMs),
+    commitToIpcDoneMs: summarize(samples.commitToIpcDoneMs),
+    writeToIpcDoneMs: summarize(samples.writeToIpcDoneMs),
+    probeToRenderMs: summarize(samples.probeToRenderMs),
   };
 }
 

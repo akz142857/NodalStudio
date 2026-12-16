@@ -143,6 +143,8 @@ pub struct TerminalSettings {
     pub custom_home_dir: String,
     #[serde(default)]
     pub use_user_shell_config: bool,
+    #[serde(default = "default_true")]
+    pub restore_workspace_layout: bool,
 }
 
 impl Default for TerminalSettings {
@@ -164,6 +166,7 @@ impl Default for TerminalSettings {
             default_cwd: String::new(),
             custom_home_dir: String::new(),
             use_user_shell_config: false,
+            restore_workspace_layout: true,
         }
     }
 }

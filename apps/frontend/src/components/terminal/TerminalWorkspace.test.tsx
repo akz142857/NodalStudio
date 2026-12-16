@@ -10,6 +10,7 @@ import { AgentSessionTerminal } from "../agents/AgentSessionTerminal";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { TerminalWorkspace } from "./TerminalWorkspace";
 import type { TerminalWorkspaceProps } from "./TerminalWorkspace";
+import { clearSavedTerminalWorkspaceLayout } from "./terminal-persistence";
 
 const terminalOptions = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const terminalInput = vi.hoisted(() => [] as Array<(data: string) => void>);
@@ -175,6 +176,7 @@ function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps,
 
 afterEach(() => {
   cleanup();
+  clearSavedTerminalWorkspaceLayout();
   terminalOptions.length = 0;
   terminalInput.length = 0;
   terminalKey.length = 0;

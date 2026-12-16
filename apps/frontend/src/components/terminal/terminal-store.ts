@@ -66,6 +66,8 @@ export interface TerminalWorkspaceState {
   setSplitRatio: (tabId: string, splitId: string, ratio: number) => void;
   updatePane: (paneId: string, patch: Partial<TerminalPaneModel>) => void;
   restartPane: (paneId: string) => string | undefined;
+  restoreLayout: (snapshot: { tabs: TerminalTabModel[]; activeTabId?: string; panes: Record<string, TerminalPaneModel> }) => boolean;
+  restoreDisconnectedPanesInTab: (tabId: string) => void;
   setRenamingTabId: (tabId: string | undefined) => void;
   setSearchPaneId: (paneId: string | undefined) => void;
 }
@@ -106,6 +108,7 @@ export function createTerminalStore() {
         sshSessionNumber: nextSshSessionNumber(get().panes, options?.sshHostId),
         shellName: options?.sshHostName ?? options?.shell ?? "shell",
         status: "starting",
+        connectionState: options?.sshHostId ? "connecting" : undefined,
         restartNonce: 0,
       };
       const tab: TerminalTabModel = {
@@ -202,6 +205,7 @@ export function createTerminalStore() {
         sshSessionNumber: nextSshSessionNumber(state.panes, inheritedSshHostId),
         shellName: inheritedSshHostName ?? inheritedShell ?? sourcePane?.shellName ?? "shell",
         status: "starting",
+        connectionState: inheritedSshHostId ? "connecting" : undefined,
         restartNonce: 0,
       };
 
@@ -472,6 +476,9 @@ export function createTerminalStore() {
             ...existing,
             sessionId: undefined,
             status: "starting",
+            connectionState: existing.sshHostId ? (existing.restored ? "connecting" : "reconnecting") : undefined,
+            disconnectReason: undefined,
+            restored: false,
             exitCode: undefined,
             exitSignal: undefined,
             errorCode: undefined,
@@ -483,6 +490,48 @@ export function createTerminalStore() {
         },
       }));
       return oldSessionId;
+    },
+
+    restoreLayout(snapshot) {
+      if (get().tabs.length > 0 || snapshot.tabs.length === 0) return false;
+      set({
+        tabs: snapshot.tabs,
+        activeTabId: snapshot.activeTabId ?? snapshot.tabs[0]?.id,
+        panes: snapshot.panes,
+        renamingTabId: undefined,
+        searchPaneId: undefined,
+      });
+      return true;
+    },
+
+    restoreDisconnectedPanesInTab(tabId) {
+      const state = get();
+      const tab = state.tabs.find((item) => item.id === tabId);
+      if (tab?.kind !== "terminal") return;
+      const paneIds = collectPaneIds(tab.root);
+      let changed = false;
+      const nextPanes = { ...state.panes };
+      for (const paneId of paneIds) {
+        const existing = nextPanes[paneId];
+        if (!existing || existing.status !== "disconnected") continue;
+        changed = true;
+        nextPanes[paneId] = {
+          ...existing,
+          sessionId: undefined,
+          status: "starting",
+          connectionState: existing.sshHostId ? "connecting" : undefined,
+          disconnectReason: undefined,
+          restored: false,
+          exitCode: undefined,
+          exitSignal: undefined,
+          errorCode: undefined,
+          errorMessage: undefined,
+          restartNonce: existing.restartNonce + 1,
+        };
+      }
+      if (changed) {
+        set({ panes: nextPanes });
+      }
     },
 
     setRenamingTabId(tabId) {

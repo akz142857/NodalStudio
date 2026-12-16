@@ -792,6 +792,7 @@ pub(super) fn portable_to_ops_host(
         auto_connect_tunnels: host.auto_connect_tunnels,
         auto_reconnect: host.auto_reconnect,
         notify_on_status_change: host.notify_on_status_change,
+        remote_shell_integration: crate::ops::catalog::RemoteShellIntegration::Off,
         tunnels,
         has_saved_secret: false,
         credential_needs_rebind: false,

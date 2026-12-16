@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
@@ -26,12 +27,41 @@ const MIN_DIM: u16 = 2;
 const MAX_COLS: u16 = 1000;
 const MAX_ROWS: u16 = 500;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) enum TerminalConnectionState {
+    Connecting,
+    Active,
+    LinkDown,
+    Reconnecting,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub(crate) enum TerminalDisconnectReason {
+    Offline,
+    Network,
+    Auth,
+    HostKey,
+    ExitCode,
+    Signal,
+    User,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum TerminalStreamEvent {
     Data {
         bytes: Vec<u8>,
         seq: u64,
+    },
+    ConnectionState {
+        state: TerminalConnectionState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<TerminalDisconnectReason>,
     },
     Exit {
         #[serde(rename = "exitCode")]
@@ -43,18 +73,54 @@ pub(crate) enum TerminalStreamEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalSessionDiagnostics {
+    pub unacked_bytes: usize,
+    pub high_watermark_bytes: usize,
+    pub low_watermark_bytes: usize,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub backpressure_waits: u64,
+    pub backpressure_wait_ms: u64,
+    pub closed: bool,
+    pub reaped: bool,
+}
+
+/// Bounded watermark flow controller with a lock-free atomic fast path.
+///
+/// Invariant (No Lost Wakeup):
+/// - `wait_for_capacity` only parks under `wait_mu` after storing `waiting = true` (`SeqCst`)
+///   and re-checking `unacked >= HIGH_WATERMARK_BYTES && !closed` (`SeqCst`).
+/// - `acknowledge` decrements `unacked` (`SeqCst`) before loading `waiting` (`SeqCst`), and
+///   acquires `wait_mu` before `notify_all()` whenever `waiting == true` and `next <= LOW_WATERMARK_BYTES`.
+/// - `close` sets `closed = true` (`SeqCst`) under `wait_mu` and calls `notify_all()`.
+///
+/// Hence normal uncontended reads and ACKs perform zero mutex acquisitions.
 pub(crate) struct FlowControl {
-    unacked: Mutex<usize>,
+    unacked: AtomicUsize,
+    waiting: AtomicBool,
+    wait_mu: Mutex<()>,
     ready: Condvar,
     closed: AtomicBool,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+    backpressure_waits: AtomicU64,
+    backpressure_wait_ms: AtomicU64,
 }
 
 impl FlowControl {
     pub(crate) fn new() -> Self {
         Self {
-            unacked: Mutex::new(0),
+            unacked: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
+            wait_mu: Mutex::new(()),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
+            bytes_read: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            backpressure_waits: AtomicU64::new(0),
+            backpressure_wait_ms: AtomicU64::new(0),
         }
     }
 
@@ -62,47 +128,87 @@ impl FlowControl {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        let Ok(mut guard) = self.unacked.lock() else {
+        // Lock-free fast path: below high watermark, return immediately.
+        if self.unacked.load(Ordering::Acquire) < HIGH_WATERMARK_BYTES {
+            return !self.closed.load(Ordering::Acquire);
+        }
+
+        let Ok(mut guard) = self.wait_mu.lock() else {
             return false;
         };
-        while *guard >= HIGH_WATERMARK_BYTES && !self.closed.load(Ordering::Acquire) {
+        let mut wait_started: Option<Instant> = None;
+        loop {
+            self.waiting.store(true, Ordering::SeqCst);
+            if self.closed.load(Ordering::SeqCst)
+                || self.unacked.load(Ordering::SeqCst) < HIGH_WATERMARK_BYTES
+            {
+                self.waiting.store(false, Ordering::Release);
+                break;
+            }
+            if wait_started.is_none() {
+                wait_started = Some(Instant::now());
+                self.backpressure_waits.fetch_add(1, Ordering::Relaxed);
+            }
             let Ok(next) = self.ready.wait(guard) else {
+                self.waiting.store(false, Ordering::Release);
                 return false;
             };
             guard = next;
+        }
+        drop(guard);
+
+        if let Some(started) = wait_started {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.backpressure_wait_ms
+                .fetch_add(elapsed_ms, Ordering::Relaxed);
         }
         !self.closed.load(Ordering::Acquire)
     }
 
     pub(crate) fn record_sent(&self, bytes: usize) {
-        if let Ok(mut guard) = self.unacked.lock() {
-            *guard = guard.saturating_add(bytes);
-        }
+        self.bytes_read
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+        let _ = self
+            .unacked
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_add(bytes))
+            });
+    }
+
+    pub(crate) fn record_written(&self, bytes: usize) {
+        self.bytes_written
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     pub(crate) fn acknowledge(&self, bytes: usize) {
-        if let Ok(mut guard) = self.unacked.lock() {
-            *guard = guard.saturating_sub(bytes);
-            if *guard <= LOW_WATERMARK_BYTES {
-                self.ready.notify_all();
-            }
+        let mut next_val = 0_usize;
+        let _ = self
+            .unacked
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                next_val = cur.saturating_sub(bytes);
+                Some(next_val)
+            });
+        // Lock-free fast path: only acquire wait_mu when reader is parked and watermark dropped.
+        if next_val <= LOW_WATERMARK_BYTES && self.waiting.load(Ordering::SeqCst) {
+            let _guard = self
+                .wait_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ready.notify_all();
         }
     }
 
     pub(crate) fn close(&self) {
-        // Serialize with the predicate check and the atomic unlock/wait. Otherwise
-        // close can notify in between and the reader may sleep forever without ACKs.
         let _guard = self
-            .unacked
+            .wait_mu
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
         self.ready.notify_all();
     }
 
-    #[cfg(test)]
     pub(crate) fn unacked_bytes(&self) -> usize {
-        self.unacked.lock().map_or(0, |guard| *guard)
+        self.unacked.load(Ordering::Acquire)
     }
 }
 
@@ -130,8 +236,8 @@ pub(crate) struct PtySession {
     reaped: Arc<AtomicBool>,
     ssh_resources: Option<super::SshTerminalResources>,
     pub(super) screenshot_upload: super::screenshot::ScreenshotUploadSlot,
-    #[cfg(all(unix, not(feature = "mac-app-store")))]
-    _zsh_startup: Option<tempfile::TempDir>,
+    #[cfg(any(all(unix, not(feature = "mac-app-store")), windows))]
+    _shell_startup: Option<tempfile::TempDir>,
 }
 
 pub(crate) struct SessionMetadata {
@@ -175,14 +281,47 @@ impl PtySession {
         F: Fn(TerminalStreamEvent) -> bool + Send + 'static,
         C: FnOnce(Uuid) + Send + 'static,
     {
-        let (program, args, shell_name) = resolve_shell(requested_shell)?;
-        let command = build_command(&program, &args, &cwd, app_version, extra_env, trusted_env);
-        Self::spawn_command(
-            session_id, cwd, shell_name, command, cols, rows, None, metadata, emit, on_finish,
+        #[cfg_attr(feature = "mac-app-store", allow(unused_mut))]
+        let (program, mut args, shell_name) = resolve_shell(requested_shell)?;
+        #[cfg_attr(feature = "mac-app-store", allow(unused_mut))]
+        let mut effective_trusted = trusted_env.cloned().unwrap_or_default();
+        #[cfg(all(unix, not(feature = "mac-app-store")))]
+        let prepared_startup = (metadata.session_kind == TerminalSessionKind::Local
+            && shell_name == "bash")
+            .then(|| super::shell::prepare_bash_integration(&mut args, &mut effective_trusted).ok())
+            .flatten()
+            .flatten();
+        #[cfg(windows)]
+        let prepared_startup = (metadata.session_kind == TerminalSessionKind::Local
+            && matches!(shell_name.as_str(), "pwsh" | "powershell"))
+        .then(|| super::shell::prepare_powershell_integration(&mut args).ok())
+        .flatten()
+        .flatten();
+        let command = build_command(
+            &program,
+            &args,
+            &cwd,
+            app_version,
+            extra_env,
+            (!effective_trusted.is_empty()).then_some(&effective_trusted),
+        );
+        Self::spawn_command_with_startup(
+            session_id,
+            cwd,
+            shell_name,
+            command,
+            cols,
+            rows,
+            None,
+            metadata,
+            #[cfg(any(all(unix, not(feature = "mac-app-store")), windows))]
+            prepared_startup,
+            emit,
+            on_finish,
         )
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_command<F, C>(
         session_id: Uuid,
         cwd: PathBuf,
@@ -199,6 +338,42 @@ impl PtySession {
         F: Fn(TerminalStreamEvent) -> bool + Send + 'static,
         C: FnOnce(Uuid) + Send + 'static,
     {
+        Self::spawn_command_with_startup(
+            session_id,
+            cwd,
+            shell_name,
+            command,
+            cols,
+            rows,
+            ssh_resources,
+            metadata,
+            #[cfg(any(all(unix, not(feature = "mac-app-store")), windows))]
+            None,
+            emit,
+            on_finish,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn spawn_command_with_startup<F, C>(
+        session_id: Uuid,
+        cwd: PathBuf,
+        shell_name: String,
+        command: portable_pty::CommandBuilder,
+        cols: u16,
+        rows: u16,
+        ssh_resources: Option<super::SshTerminalResources>,
+        metadata: SessionMetadata,
+        #[cfg(any(all(unix, not(feature = "mac-app-store")), windows))] prepared_startup: Option<
+            tempfile::TempDir,
+        >,
+        emit: F,
+        on_finish: C,
+    ) -> Result<SpawnOutcome, String>
+    where
+        F: Fn(TerminalStreamEvent) -> bool + Send + 'static,
+        C: FnOnce(Uuid) + Send + 'static,
+    {
         let size = clamp_size(cols, rows);
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -206,14 +381,22 @@ impl PtySession {
             .map_err(|error| format!("Failed to open PTY: {error}"))?;
 
         #[cfg(all(unix, not(feature = "mac-app-store")))]
-        let (command, zsh_startup) = {
+        let (command, shell_startup) = {
             let mut command = command;
-            let startup = (metadata.session_kind == TerminalSessionKind::Local
-                && shell_name == "zsh")
-                .then(|| super::shell::install_zsh_integration(&mut command).ok())
-                .flatten();
+            let startup = prepared_startup.or_else(|| {
+                if metadata.session_kind != TerminalSessionKind::Local {
+                    return None;
+                }
+                match shell_name.as_str() {
+                    "zsh" => super::shell::install_zsh_integration(&mut command).ok(),
+                    "fish" => super::shell::install_fish_integration(&mut command).ok(),
+                    _ => None,
+                }
+            });
             (command, startup)
         };
+        #[cfg(windows)]
+        let shell_startup = prepared_startup;
         let mut child = pair
             .slave
             .spawn_command(command)
@@ -255,6 +438,11 @@ impl PtySession {
             access_guards,
         } = metadata;
 
+        let is_ssh = ssh_resources.is_some();
+        let ssh_control_socket = ssh_resources
+            .as_ref()
+            .and_then(|ssh| ssh.control_dir.as_ref())
+            .map(|dir| dir.path().join("s"));
         let session = Arc::new(Self {
             master: Mutex::new(Some(pair.master)),
             writer: Mutex::new(Some(writer)),
@@ -270,8 +458,8 @@ impl PtySession {
             reaped,
             ssh_resources,
             screenshot_upload: super::screenshot::ScreenshotUploadSlot::default(),
-            #[cfg(all(unix, not(feature = "mac-app-store")))]
-            _zsh_startup: zsh_startup,
+            #[cfg(any(all(unix, not(feature = "mac-app-store")), windows))]
+            _shell_startup: shell_startup,
         });
         let session_for_cleanup = Arc::downgrade(&session);
 
@@ -286,6 +474,14 @@ impl PtySession {
                 let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
                 let mut seq: u64 = 0;
                 let mut consumer_dropped = false;
+                let mut ssh_active = false;
+
+                if is_ssh {
+                    let _ = emit(TerminalStreamEvent::ConnectionState {
+                        state: TerminalConnectionState::Connecting,
+                        reason: None,
+                    });
+                }
 
                 loop {
                     let forwarding = !consumer_dropped && flow_for_reader.wait_for_capacity();
@@ -298,6 +494,18 @@ impl PtySession {
                         Ok(0) => break,
                         Ok(_) if !forwarding => {}
                         Ok(count) => {
+                            if is_ssh && !ssh_active {
+                                let connected = ssh_control_socket
+                                    .as_ref()
+                                    .is_none_or(|socket| socket.exists());
+                                if connected {
+                                    ssh_active = true;
+                                    let _ = emit(TerminalStreamEvent::ConnectionState {
+                                        state: TerminalConnectionState::Active,
+                                        reason: None,
+                                    });
+                                }
+                            }
                             seq = seq.saturating_add(1);
                             let chunk = buffer[..count].to_vec();
                             flow_for_reader.record_sent(count);
@@ -339,6 +547,33 @@ impl PtySession {
                 }
 
                 if !consumer_dropped {
+                    if is_ssh {
+                        let (conn_state, reason) = if exit_code == Some(255) {
+                            (
+                                TerminalConnectionState::LinkDown,
+                                Some(TerminalDisconnectReason::Network),
+                            )
+                        } else if signal.is_some() {
+                            (
+                                TerminalConnectionState::LinkDown,
+                                Some(TerminalDisconnectReason::Signal),
+                            )
+                        } else if exit_code.is_some_and(|code| code != 0) {
+                            (
+                                TerminalConnectionState::LinkDown,
+                                Some(TerminalDisconnectReason::ExitCode),
+                            )
+                        } else {
+                            (
+                                TerminalConnectionState::Disconnected,
+                                Some(TerminalDisconnectReason::User),
+                            )
+                        };
+                        let _ = emit(TerminalStreamEvent::ConnectionState {
+                            state: conn_state,
+                            reason,
+                        });
+                    }
                     let _ = emit(TerminalStreamEvent::Exit { exit_code, signal });
                 }
                 on_finish(session_id);
@@ -397,9 +632,7 @@ impl PtySession {
             .is_some_and(|ssh| ssh.control_dir.is_some())
     }
 
-    pub(super) fn ssh_channel(
-        &self,
-    ) -> Result<(PathBuf, tokio_util::sync::CancellationToken), String> {
+    pub(super) fn ssh_transport(&self) -> Result<super::ssh_channel::SshSessionTransport, String> {
         if self.closed.load(Ordering::Acquire) || self.is_reaped() {
             return Err("The SSH session has ended.".into());
         }
@@ -411,7 +644,10 @@ impl PtySession {
             .control_dir
             .as_ref()
             .ok_or("OpenSSH connection sharing is unavailable on this system.")?;
-        Ok((dir.path().join("s"), ssh.cancellation.clone()))
+        Ok(super::ssh_channel::SshSessionTransport::open_ssh(
+            dir.path().join("s"),
+            ssh.cancellation.clone(),
+        ))
     }
 
     fn cancel_ssh_channels(&self) {
@@ -439,7 +675,9 @@ impl PtySession {
             .map_err(|error| format!("Failed to write to terminal: {error}"))?;
         writer
             .flush()
-            .map_err(|error| format!("Failed to flush terminal input: {error}"))
+            .map_err(|error| format!("Failed to flush terminal input: {error}"))?;
+        self.flow.record_written(data.len());
+        Ok(())
     }
 
     pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -460,6 +698,20 @@ impl PtySession {
 
     pub(crate) fn ack(&self, bytes: usize) {
         self.flow.acknowledge(bytes);
+    }
+
+    pub(crate) fn diagnostics(&self) -> TerminalSessionDiagnostics {
+        TerminalSessionDiagnostics {
+            unacked_bytes: self.flow.unacked_bytes(),
+            high_watermark_bytes: HIGH_WATERMARK_BYTES,
+            low_watermark_bytes: LOW_WATERMARK_BYTES,
+            bytes_read: self.flow.bytes_read.load(Ordering::Relaxed),
+            bytes_written: self.flow.bytes_written.load(Ordering::Relaxed),
+            backpressure_waits: self.flow.backpressure_waits.load(Ordering::Relaxed),
+            backpressure_wait_ms: self.flow.backpressure_wait_ms.load(Ordering::Relaxed),
+            closed: self.closed.load(Ordering::Acquire),
+            reaped: self.is_reaped(),
+        }
     }
 
     pub(crate) fn interrupt(&self) -> Result<(), String> {

@@ -268,6 +268,9 @@ export class TauriPlatform implements NodalStudioPlatform {
     },
     resize: (sessionId, cols, rows) => invoke("terminal_resize", { sessionId, cols, rows }),
     ack: (sessionId, bytes) => invoke("terminal_ack", { sessionId, bytes }),
+    getDiagnostics: (sessionId) => invoke("terminal_get_diagnostics", { sessionId }),
+    classifyCommand: (command, isRemote, isProduction) =>
+      invoke("terminal_classify_command", { command, isRemote, isProduction }),
     kill: (sessionId) => invoke("terminal_kill", { sessionId }),
     interrupt: (sessionId) => invoke("terminal_interrupt", { sessionId }),
     getCwd: (sessionId) => invoke("terminal_get_cwd", { sessionId }),

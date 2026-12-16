@@ -181,7 +181,7 @@ pub(crate) fn terminal_prepare_screenshot_upload(
     session_id: Uuid,
 ) -> Result<Uuid, String> {
     let session = state.get(session_id)?;
-    session.ssh_channel()?;
+    session.ssh_transport()?;
     session.screenshot_upload.reserve()
 }
 
@@ -214,7 +214,8 @@ pub(crate) async fn terminal_upload_screenshot(
     let id = header_id("x-nodal-upload-id").ok_or("Missing screenshot upload ID.")?;
     let session = state.get(session_id)?;
     let job = session.screenshot_upload.start(id)?;
-    let (socket, cancelled) = session.ssh_channel()?;
+    let transport = session.ssh_transport()?;
+    let cancelled = transport.cancellation();
     let _permit = UPLOADS
         .try_acquire()
         .map_err(|_| "Another screenshot upload is in progress. Try again shortly.")?;
@@ -239,7 +240,7 @@ pub(crate) async fn terminal_upload_screenshot(
         biased;
         () = cancelled.cancelled() => Err("The SSH session has ended.".into()),
         () = job.cancel.cancelled() => Err("Screenshot upload was cancelled.".into()),
-        result = while_online(offline, OFFLINE.to_owned(), upload(&socket, Uuid::new_v4(), &bytes, extension)) => result,
+        result = while_online(offline, OFFLINE.to_owned(), upload(transport.socket_path(), Uuid::new_v4(), &bytes, extension)) => result,
     }
 }
 
