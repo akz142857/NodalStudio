@@ -593,6 +593,10 @@ async fn resolve_unique_remote_path(
     Err(Issue::Exists)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep upload conflict handling and cleanup together"
+)]
 async fn upload_items(
     transfer: &mut Transfer<'_>,
     stop: &Stop,
@@ -971,6 +975,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "run python3 Scripts/fixtures/ssh-screenshot/check.py"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercise transfers and conflicts in one SSH session"
+    )]
     async fn transfers_files_and_folders_over_the_terminal_connection() {
         let fixture = PathBuf::from(std::env::var_os("NODAL_TEST_SCREENSHOT_FIXTURE").unwrap());
         let sftp = open_sftp(&fixture.join("master")).await.unwrap();

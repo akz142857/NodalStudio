@@ -175,6 +175,10 @@ pub(crate) fn extract_command_response(raw: &str) -> Option<(String, String)> {
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep consent, request, and response handling in order"
+)]
 pub(crate) async fn terminal_inline_ai_suggest(
     input: TerminalInlineAiInput,
     state: State<'_, AppState>,

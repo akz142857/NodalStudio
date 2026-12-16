@@ -515,6 +515,6 @@ mod tests {
             rewrite_known_hosts_content(&existing, "prod.internal", 22, &new_entry, true);
         assert!(rewritten.contains(&format!("10.0.0.1 ssh-ed25519 {blob}")));
         assert!(rewritten.contains(&new_entry));
-        assert!(!rewritten.contains(&format!("prod.internal,10.0.0.1")));
+        assert!(!rewritten.contains("prod.internal,10.0.0.1"));
     }
 }
