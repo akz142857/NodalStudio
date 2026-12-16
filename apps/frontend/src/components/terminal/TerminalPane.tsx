@@ -8,6 +8,7 @@ import type { CodeFileOpenRequest } from "../../platform/code-review";
 import type { TerminalSettings } from "../../platform/settings-types";
 import { parseTerminalError, type TerminalPlatform, type TerminalSessionKind, type TerminalStreamEvent } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { SCOPED_SELECT_ALL_EVENT } from "../editor-selection";
 import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view/code-review-file-types";
 import { stripTerminalControlChars } from "../agents/renderer";
 import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
@@ -974,6 +975,11 @@ export function TerminalPane({
           });
         })
       : undefined;
+    const handleScopedSelectAll = (event: Event) => {
+      event.preventDefault();
+      term.selectAll();
+    };
+    container.addEventListener(SCOPED_SELECT_ALL_EVENT, handleScopedSelectAll);
     resizeObserver?.observe(container);
 
     let cancelled = false;
@@ -1136,6 +1142,7 @@ export function TerminalPane({
       if (resolvePasteReview.current) finishPasteReview();
       startupEvents.length = 0;
       if (resizeFrame) cancelAnimationFrame(resizeFrame);
+      container.removeEventListener(SCOPED_SELECT_ALL_EVENT, handleScopedSelectAll);
       resizeObserver?.disconnect();
       registerController(pane.paneId, null);
       const sid = sessionIdRef.current;

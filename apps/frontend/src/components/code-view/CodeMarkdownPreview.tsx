@@ -58,7 +58,7 @@ export function MarkdownFrame({
 }) {
   return (
     <div className={("code-review-markdown-frame " + className).trim()} ref={frameRef} tabIndex={frameRef ? -1 : undefined}>
-      <article ref={articleRef} className="code-review-markdown-article" aria-label={label}>
+      <article ref={articleRef} className="code-review-markdown-article" aria-label={label} data-select-all-scope="true">
         <MarkdownContent {...content} />
       </article>
     </div>

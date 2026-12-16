@@ -118,6 +118,9 @@ export class TauriPlatform implements NodalStudioPlatform {
   onNativeToggleInspector(callback: () => void): Promise<() => void> {
     return listen("nodalstudio-native-toggle-inspector", callback);
   }
+  onNativeSelectAll(callback: () => void): Promise<() => void> {
+    return listen("nodalstudio-native-select-all", callback);
+  }
 
   onNativeCloseShortcut(callback: (closeWindow: () => void) => void): Promise<() => void> {
     return listen("nodalstudio-native-close", () => callback(() => {

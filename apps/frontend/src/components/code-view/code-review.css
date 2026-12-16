@@ -1846,6 +1846,14 @@
   background-image: linear-gradient(var(--code-current-line-fill), var(--code-current-line-fill));
 }
 
+.code-review-reader-host .cm-editor[data-has-selection="true"] :is(.cm-activeLine, .cm-activeLineGutter) {
+  background-image: none;
+}
+
+.code-review-selection-count {
+  color: var(--ds-secondary);
+}
+
 .code-review-reader-host .cm-editor .cm-lineNumbers .cm-activeLineGutter {
   color: var(--ds-text);
   font-weight: var(--ds-weight-emphasis);
@@ -4613,7 +4621,7 @@
 }
 
 .cm-line-comment-gutter .cm-gutterElement:hover .cm-line-comment-trigger,
-.cm-line-comment-gutter .cm-activeLineGutter .cm-line-comment-trigger,
+.cm-editor:not([data-has-selection="true"]) .cm-line-comment-gutter .cm-activeLineGutter .cm-line-comment-trigger,
 .code-review .cm-line-comment-trigger:hover,
 .code-review .cm-line-comment-trigger:focus-visible,
 .code-review .cm-line-comment-trigger[data-hovered="true"],

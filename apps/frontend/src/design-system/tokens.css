@@ -134,6 +134,8 @@
   --ds-selection-text: #f2f2f2;
   --ds-selection-strong: #535353;
   --ds-selection-strong-text: #fafafa;
+  --ds-editor-selection: color-mix(in srgb, var(--ds-accent) 32%, transparent);
+  --ds-editor-selection-inactive: color-mix(in srgb, var(--ds-text) 16%, transparent);
   --ds-chart-mark: #8e949f;
   --ds-chart-highlight: #efa28a;
   --ds-chart-mark-strong: #b3b6c0;
@@ -225,6 +227,8 @@
   --ds-selection-text: #202020;
   --ds-selection-strong: #d0d0d0;
   --ds-selection-strong-text: #181818;
+  --ds-editor-selection: color-mix(in srgb, var(--ds-accent) 22%, transparent);
+  --ds-editor-selection-inactive: color-mix(in srgb, var(--ds-text) 12%, transparent);
   --ds-chart-mark: #707580;
   --ds-chart-highlight: #a34a32;
   --ds-chart-mark-strong: #555965;
@@ -319,6 +323,8 @@
     --ds-selection-text: #202020;
     --ds-selection-strong: #d0d0d0;
     --ds-selection-strong-text: #181818;
+    --ds-editor-selection: color-mix(in srgb, var(--ds-accent) 22%, transparent);
+    --ds-editor-selection-inactive: color-mix(in srgb, var(--ds-text) 12%, transparent);
     --ds-chart-mark: #707580;
     --ds-chart-highlight: #a34a32;
     --ds-chart-mark-strong: #555965;
@@ -441,6 +447,8 @@
     --ds-selection: var(--ds-selection-strong);
     --ds-agent-roster-selection: var(--ds-selection);
     --ds-selection-text: var(--ds-selection-strong-text);
+    --ds-editor-selection: color-mix(in srgb, var(--ds-accent) 38%, transparent);
+    --ds-editor-selection-inactive: color-mix(in srgb, var(--ds-text) 22%, transparent);
     --ds-accent-fill: var(--ds-accent-fill-strong);
     --ds-accent-hover: var(--ds-accent-hover-strong);
     --ds-chart-mark: var(--ds-chart-mark-strong);
@@ -469,6 +477,6 @@
     --ds-menu-item-danger-hover-bg: Highlight;
     --ds-menu-item-danger-hover-text: HighlightText;
   }
-  :root[data-theme], :root:not([data-theme]) { --ds-focus-color: Highlight; }
+  :root[data-theme], :root:not([data-theme]) { --ds-focus-color: Highlight; --ds-editor-selection: Highlight; --ds-editor-selection-inactive: GrayText; }
   :root[data-theme], :root:not([data-theme]) { --ds-chart-mark: CanvasText; --ds-chart-highlight: CanvasText; }
 }

@@ -21,6 +21,11 @@
   overflow-wrap: anywhere;
 }
 
+.code-review-yaml-content ::selection {
+  background: var(--ds-editor-selection);
+  color: inherit;
+}
+
 .code-yaml-sr-only:where(:not(:focus-within, :active)) {
   position: absolute;
   clip-path: inset(50%);

@@ -2,7 +2,7 @@ import type { CodeEditStore } from "./code-edit-store";
 import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { sql } from "@codemirror/lang-sql";
-import { defaultKeymap, history, historyKeymap, indentWithTab, standardKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, simplifySelection, standardKeymap } from "@codemirror/commands";
 import { Compartment, EditorState, StateEffect, Text, type Extension } from "@codemirror/state";
 import { foldGutter, syntaxHighlighting } from "@codemirror/language";
 import { getChunks, goToNextChunk, goToPreviousChunk, uncollapseUnchanged, unifiedMergeView } from "@codemirror/merge";
@@ -13,6 +13,7 @@ import { sqlHighlightStyle } from "../../design-system/sql-highlight";
 import { useI18n, type Translate } from "../../i18n";
 import type { CodeDefinitionPosition, CodeDocumentHighlightRange, CodeExtension, CodeExtensionPlatform } from "../../platform/code-review";
 import { IconButton } from "../IconButton";
+import { selectAllInCodeMirror } from "../editor-selection";
 import { CODE_SHORTCUTS, formatCommandShortcut } from "../command-shortcuts";
 import { codeDefinitionLinks } from "./code-definition-links";
 import { contentDigest, normalizeReviewText, reviewDiffCollapse, reviewDiffConfig, type CheckRange } from "./code-review-checks";
@@ -28,6 +29,7 @@ import { pythonDebugSourceExtension, type PythonDebugSource } from "./python-deb
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
 import type { ExtensionActivity } from "./CodeReviewExtensions";
 import { useExtensionSyntax } from "./use-extension-syntax";
+import { getSelectionStats, vscodeSelection } from "./vscode-selection";
 export { CodeFileIcon } from "./CodeFileIcon";
 
 export interface CodeReaderHandle {
@@ -95,7 +97,11 @@ function useReaderLanguage(extension: string): Extension | undefined {
   return language?.load === load ? language.support : undefined;
 }
 
-const readerArrowKeys = standardKeymap.filter(({ key }) => key?.startsWith("Arrow"));
+const readerNavigationKeys: readonly KeyBinding[] = [
+  ...standardKeymap.filter(({ key }) => key?.startsWith("Arrow")),
+  { key: "Mod-a", run: selectAll },
+  { key: "Escape", run: simplifySelection },
+];
 
 const sourceTheme = EditorView.theme({
   "&": { height: "100%", color: "var(--ds-text)", background: "var(--ds-surface)" },
@@ -103,10 +109,10 @@ const sourceTheme = EditorView.theme({
   ".cm-gutters": { background: "var(--ds-surface)", color: "var(--ds-tertiary)", border: "none", cursor: "default" },
   ".cm-lineNumbers .cm-gutterElement": { minWidth: "36px", paddingInlineEnd: "9px" },
   ".cm-foldGutter .cm-gutterElement": { paddingInlineEnd: "5px", cursor: "pointer" },
-  ".cm-content": { paddingBlock: "8px" },
+  ".cm-content": { paddingBlock: "8px", minHeight: "100%" },
   ".cm-line": { paddingInline: "10px" },
   ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "transparent" },
-  ".cm-inlineChangedLine, .cm-source-added-line, .cm-source-modified-line": { backgroundColor: "var(--ds-positive-soft)" },
+  ".cm-inlineChangedLine, .cm-source-added-line, .cm-source-modified-line": { backgroundColor: "color-mix(in srgb, var(--ds-positive) 14%, transparent)" },
   ".cm-inlineChangedLineGutter": { backgroundColor: "var(--ds-positive)" },
   ".cm-deletedLineGutter": { backgroundColor: "var(--ds-danger)" },
   ".cm-deletedChunk": { backgroundColor: "var(--ds-danger-soft)" },
@@ -169,7 +175,7 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
       doc: draft.current.text,
       extensions: [
         attrsSlot.of(EditorView.contentAttributes.of({ "aria-label": draft.current.title, role: "textbox", spellcheck: "false" })),
-        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, lineNumbers(), history(),
+        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, vscodeSelection(), lineNumbers(), history(),
         highlightActiveLine(), highlightActiveLineGutter(),
         search({ createPanel: createCodeFindPanel }), keymap.of([...readerSearchKeys, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
@@ -253,7 +259,7 @@ function expandCheckLine(view: EditorView, lineNumber: number) {
 // A caret move should only repaint the position and (when present) the
 // breakpoint button, not the editor, diff overview or sticky scope list.
 function createCaret() {
-  let position = { line: 1, column: 1 };
+  let position = { line: 1, column: 1, selectedChars: 0, selectedLines: 0 };
   const listeners = new Set<() => void>();
   return {
     read: () => position,
@@ -265,8 +271,12 @@ function createCaret() {
       const head = state.selection.main.head;
       const line = state.doc.lineAt(head);
       const column = head - line.from + 1;
-      if (position.line === line.number && position.column === column) return;
-      position = { line: line.number, column };
+      const stats = getSelectionStats(state);
+      const selectedChars = stats?.chars ?? 0;
+      const selectedLines = stats?.lines ?? 0;
+      if (position.line === line.number && position.column === column
+        && position.selectedChars === selectedChars && position.selectedLines === selectedLines) return;
+      position = { line: line.number, column, selectedChars, selectedLines };
       for (const listener of listeners) listener();
     },
   };
@@ -277,9 +287,17 @@ type Caret = ReturnType<typeof createCaret>;
 function ReaderPosition({ caret, onClick }: { caret: Caret; onClick: () => void }) {
   const { t } = useI18n();
   const cursor = useSyncExternalStore(caret.subscribe, caret.read);
+  const selectionSummary = cursor.selectedChars > 0
+    ? cursor.selectedLines > 1
+      ? t("codeReview.selectionLines", { lines: cursor.selectedLines, chars: cursor.selectedChars })
+      : t("codeReview.selectionChars", { chars: cursor.selectedChars })
+    : "";
   return <button type="button" className="code-review-position" data-code-go-to-line="" aria-keyshortcuts="Control+G"
     title={`${t("codeReview.goToLine")} (${formatCommandShortcut(CODE_SHORTCUTS["go-to-line"])})`} aria-label={t("codeReview.goToLine")}
-    onClick={onClick}>{t("codeReview.caret", cursor)}</button>;
+    onClick={onClick}>
+    {t("codeReview.caret", cursor)}
+    {selectionSummary && <span className="code-review-selection-count"> ({selectionSummary})</span>}
+  </button>;
 }
 
 function ReaderBreakpoint({ caret, source }: { caret: Caret; source: PythonDebugSource }) {
@@ -462,7 +480,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
       search({ createPanel: createCodeFindPanel }),
       ...(highlightsAvailable ? [codeReferenceHighlights((position) =>
         location.current.onReferences?.(position, view.state.doc.toString()) ?? Promise.resolve([]))] : []),
-      keymap.of([...readerSearchKeys, ...(editable ? [...historyKeymap, ...defaultKeymap, indentWithTab] : readerArrowKeys)]),
+      keymap.of([...readerSearchKeys, ...(editable ? [...historyKeymap, ...defaultKeymap, indentWithTab] : readerNavigationKeys)]),
       keymap.of([
         { key: "F12", run: (view) => definitionAt(view, view.state.selection.main.head) },
         { key: "Alt-ArrowLeft", run: () => {
@@ -474,6 +492,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
       ]),
       ...(canNavigate ? [codeDefinitionLinks(definitionAt)] : []),
       sourceTheme,
+      vscodeSelection(),
       // CodeMirror caches deleted-line widgets when the merge view is created.
       language,
       syntaxSlot.of([]),
@@ -672,7 +691,8 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
 
   function showContextMenu(event: MouseEvent<HTMLDivElement> | KeyboardEvent<HTMLDivElement>) {
     const view = editor.current;
-    if (!view || !(event.target instanceof Element) || !event.target.closest(".cm-content")) return;
+    if (!view || !(event.target instanceof Element)) return;
+    if (!event.target.closest(".cm-scroller") || event.target.closest(".cm-gutters")) return;
     const { from, to, head } = view.state.selection.main;
     const point = "clientX" in event && (event.clientX !== 0 || event.clientY !== 0)
       ? view.posAtCoords({ x: event.clientX, y: event.clientY }, false) : head;
@@ -680,6 +700,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     const line = offset === null ? undefined : view.state.doc.lineAt(offset);
     contextMenu.show(event, path, [
       { label: t("codeReview.menu.copySelection"), disabled: from === to, run: () => onCopy(view.state.sliceDoc(from, to)) },
+      { label: t("codeReview.menu.selectAll"), disabled: view.state.doc.length === 0, run: () => { selectAllInCodeMirror(view); } },
       ...(line ? [{ label: t("codeReview.menu.copyLocation"), run: () => onCopy(`${path}:${line.number}`) }] : []),
       { label: t("codeReview.menu.findInFile"), separatorBefore: true, run: () => openSearchPanel(view) },
       { label: t("codeReview.goToLine"), run: () => openLinePrompt(view) },

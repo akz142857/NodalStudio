@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useEffectEvent, useRef, useState } from "react";
 import { EditorState, Compartment, Annotation, Transaction } from "@codemirror/state";
 import type { InlineRequest } from "./InlineAgent";
-import { Decoration, WidgetType, EditorView, keymap, drawSelection } from "@codemirror/view";
+import { Decoration, WidgetType, EditorView, keymap } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { tags } from "@lezer/highlight";
@@ -14,6 +14,7 @@ import type { CodeReviewMedia } from "../../platform/code-review";
 import { useMediaObjectUrl } from "../code-view/use-media-object-url";
 import { MarkdownFrame } from "../code-view/CodeMarkdownPreview";
 import { CodeMediaPreview } from "../code-view/CodeMediaPreview";
+import { getSelectionStats, vscodeSelection, type SelectionStats } from "../code-view/vscode-selection";
 import "../code-view/code-review.css";
 import { localPath, wikiLinks } from "./links";
 import { documentMediaKind, leaf, type Tab } from "./session";
@@ -49,6 +50,7 @@ interface Props {
   position?: Position;
   jump?: Tab["jump"];
   onReady?: (editor?: EditorView) => void;
+  onSelectionStats?: (stats: SelectionStats | null) => void;
   onCitation?: (index: number) => void;
   citationCount?: number;
 }
@@ -62,6 +64,7 @@ export function Editor({
   source,
   position,
   onReady,
+  onSelectionStats,
   jump,
   onCitation,
   citationCount = 0,
@@ -73,6 +76,7 @@ export function Editor({
   const cite = useEffectEvent((index: number) => onCitation?.(index));
   const change = useEffectEvent(onChange);
   const ready = useEffectEvent((view?: EditorView) => onReady?.(view));
+  const reportSelection = useEffectEvent((stats: SelectionStats | null) => onSelectionStats?.(stats));
   const initial = useEffectEvent(() => ({ value, position }));
   useLayoutEffect(() => {
     const start = initial();
@@ -111,7 +115,7 @@ export function Editor({
               ]
             : []),
           history(),
-          drawSelection(),
+          vscodeSelection({ gutterLineSelect: false }),
           search({ top: true }),
           keymap.of([...searchKeymap, ...defaultKeymap, ...historyKeymap]),
           markdown(),
@@ -119,6 +123,7 @@ export function Editor({
           EditorView.contentAttributes.of({ "aria-label": label, role: "textbox", "aria-multiline": "true" }),
           EditorView.updateListener.of((update) => {
             if (start.position && update.selectionSet) start.position.cursor = update.state.selection.main.head;
+            if (update.selectionSet || update.docChanged) reportSelection(getSelectionStats(update.state));
             if (update.docChanged && !update.transactions.some((tr) => tr.annotation(externalChange)))
               change(update.state.doc.toString());
           }),
@@ -130,6 +135,7 @@ export function Editor({
     });
     editor.current = view;
     ready(view);
+    reportSelection(getSelectionStats(view.state));
     view.scrollDOM.scrollTop = start.position?.scroll ?? 0;
     const remember = () => {
       if (start.position) start.position.scroll = view.scrollDOM.scrollTop;
@@ -143,6 +149,7 @@ export function Editor({
         start.position.cursor = view.state.selection.main.head;
       }
       view.scrollDOM.removeEventListener("scroll", remember);
+      reportSelection(null);
       ready(undefined);
       view.destroy();
       editor.current = null;
