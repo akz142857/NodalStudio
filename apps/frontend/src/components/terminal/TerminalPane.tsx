@@ -478,6 +478,8 @@ export function TerminalPane({
       clear: () => {},
       copySelection: () => false,
       pasteText: () => {},
+      selectAll: () => {},
+      openSearch: () => {},
     });
     return () => registerController(pane.paneId, null);
   }, [isDisconnectedPlaceholder, pane.paneId, registerController]);

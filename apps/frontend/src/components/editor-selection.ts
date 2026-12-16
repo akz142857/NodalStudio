@@ -104,7 +104,7 @@ export function performScopedSelectAll(options: ScopedSelectAllOptions = {}): bo
 
   // 3. Focused CodeMirror editor (editable or read-only, including virtualized long documents).
   if (active instanceof Element) {
-    const view = EditorView.findFromDOM(active);
+    const view = active instanceof HTMLElement ? EditorView.findFromDOM(active) : null;
     if (view) return selectAllInCodeMirror(view);
 
     // 4. Other contenteditable surfaces.

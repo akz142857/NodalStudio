@@ -283,7 +283,7 @@ impl PtySession {
     {
         #[cfg_attr(feature = "mac-app-store", allow(unused_mut))]
         let (program, mut args, shell_name) = resolve_shell(requested_shell)?;
-        #[cfg_attr(feature = "mac-app-store", allow(unused_mut))]
+        #[cfg_attr(not(all(unix, not(feature = "mac-app-store"))), allow(unused_mut))]
         let mut effective_trusted = trusted_env.cloned().unwrap_or_default();
         #[cfg(all(unix, not(feature = "mac-app-store")))]
         let prepared_startup = (metadata.session_kind == TerminalSessionKind::Local

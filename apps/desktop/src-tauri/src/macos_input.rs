@@ -7,7 +7,7 @@ use objc2_foundation::{NSBundle, NSUserDefaults, ns_string};
 /// Disable macOS press-and-hold accent picker for this app unless the user has
 /// explicitly set `ApplePressAndHoldEnabled` in this app's persistent defaults.
 ///
-/// Must be called early during startup before AppKit / `WKWebView` initializes
+/// Must be called early during startup before `AppKit` / `WKWebView` initializes
 /// its `NSTextInputContext`.
 pub(crate) fn configure_key_repeat() {
     let key = ns_string!("ApplePressAndHoldEnabled");
