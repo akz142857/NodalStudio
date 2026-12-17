@@ -70,7 +70,11 @@ export function ConnectionFolderSettings({
   const [passphrase, setPassphrase] = useState("");
   const [confirmation, setConfirmation] = useState("");
   const [preview, setPreview] = useState<ConnectionFolderPreview>();
-  const [pendingReviews, setPendingReviews] = useState<PendingSyncReviewItem[]>();
+  const [pendingReviews, setPendingReviews] = useState<{
+    items: PendingSyncReviewItem[];
+    pendingId: ConnectionFolderStatus["pendingId"] | undefined;
+    library: ConnectionFolderStatus["library"] | undefined;
+  }>();
   const [securityPanel, setSecurityPanel] = useState<"none" | "changePassphrase" | "rotateKey" | "disconnect">("none");
   const [currentPassphrase, setCurrentPassphrase] = useState("");
   const [newPassphrase, setNewPassphrase] = useState("");
@@ -204,7 +208,7 @@ export function ConnectionFolderSettings({
         try {
           const items = await platform.listSyncPendingReviews();
           if (items.length > 0) {
-            setPendingReviews(items);
+            setPendingReviews({ items, pendingId: status?.pendingId, library: status?.library });
             return;
           }
         } catch {
@@ -325,6 +329,11 @@ export function ConnectionFolderSettings({
   const needsAttention = Boolean(syncProblem || mergeProblem);
   const syncActive = !status?.paused && !offline && !needsAttention;
   const errorMessage = error || (mergeError && !busy ? t(mergeError) : "");
+  const reviewsChanged = pendingReviews && (pendingReviews.pendingId !== status?.pendingId || pendingReviews.library !== status?.library);
+  const reviewBlockedReason = reviewsChanged ? t("connectionSync.stalePreview")
+    : offline ? t("connectionFolder.offline")
+      : status?.paused ? t("connectionFolder.paused")
+        : keyRotationRequired ? t("connectionFolder.keyRotationBadge") : undefined;
   const inReviewView = Boolean(folder || preview || pendingReviews);
   const conflictCount = status?.conflictCount ?? 0;
   const securityCount = status?.securityCount ?? 0;
@@ -480,9 +489,10 @@ export function ConnectionFolderSettings({
     </SettingsGroup> : null}
     {pendingReviews ? (
       <SyncPendingReviewsPanel
-        items={pendingReviews}
+        items={pendingReviews.items}
         defaultStrategy={conflictStrategy}
-        busy={uiLocked}
+        blockedReason={reviewBlockedReason}
+        busy={busy}
         onBack={() => { setPendingReviews(undefined); setError(""); }}
         onConfirm={confirmPerItemResolutions}
       />

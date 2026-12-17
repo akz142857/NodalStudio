@@ -494,6 +494,7 @@ export interface PendingSyncReviewItem {
   detail: string;
   reason: SyncReviewReason;
   warnings: SyncSecurityWarning[];
+  assessment?: { clearSshCredentials: boolean; disableSshAutoConnect: boolean };
   remoteDeviceName: string;
   remoteHlc: { wallMs: number; logical: number; deviceId: string };
   remoteRevId: string;

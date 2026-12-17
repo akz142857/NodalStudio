@@ -4964,11 +4964,85 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 /* SSH Agent */
-.ops-agent .ops-modal-body {
-  gap: 22px;
+.ops-agent {
+  height: min(510px, calc(100vh - 48px));
 }
 
-.ops-agent section,
+.ops-agent .ops-modal-body {
+  container: agent-body / inline-size;
+  gap: var(--ds-space-3);
+}
+
+.ops-agent .ops-modal-body[hidden] {
+  display: none;
+}
+
+.ops-agent .ops-modal-tabbar {
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.ops-agent .ops-modal-tab:focus-visible {
+  outline-offset: var(--ds-focus-inset);
+  border-radius: var(--ds-radius-control);
+}
+
+.ops-agent .ops-sidebar-search-wrap {
+  display: block;
+  min-width: 0;
+  padding: 0;
+}
+
+.ops-agent-toolbar .ops-sidebar-search-wrap {
+  flex: 1 1 190px;
+}
+
+.ops-agent .ops-sidebar-search-wrap > svg {
+  left: 9px;
+  top: 50%;
+}
+
+.ops-agent .ops-sidebar-search {
+  font-size: var(--ds-text-control);
+  padding-inline-start: 29px;
+}
+
+.ops-agent .ops-agent-list {
+  overflow: auto;
+  min-height: 100px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.ops-agent-list > p {
+  text-align: center;
+  margin: 0;
+}
+
+.ops-agent-list:has(> p:only-child) {
+  flex: 1;
+  display: grid;
+  place-items: center;
+}
+
+.ops-agent-list > p > svg {
+  display: block;
+  margin: 0 auto var(--ds-space-3);
+  width: 30px;
+  height: 30px;
+  color: var(--ds-tertiary);
+}
+
+.ops-agent .ops-agent-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 44px;
+  padding-block: var(--ds-space-2);
+}
+
+.ops-agent-add .ops-agent-toolbar {
+  justify-content: flex-end;
+}
+
 .ops-agent-add {
   display: grid;
   gap: 8px;
@@ -5008,6 +5082,20 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 .ops-agent-add,
 .ops-agent-list > p {
   padding: 11px 12px;
+}
+
+@container agent-body (max-width: 460px) {
+  .ops-agent-add .ops-agent-toolbar .ops-section-hint {
+    flex-basis: 100%;
+  }
+
+  .ops-agent-toolbar:has(.ops-sidebar-search-wrap) {
+    justify-content: flex-end;
+  }
+
+  .ops-agent-toolbar .ops-sidebar-search-wrap {
+    flex-basis: 100%;
+  }
 }
 
 .ops-agent-add .ops-field-grow {
