@@ -109,18 +109,22 @@ function measureRangeRects(view: EditorView, rangeFrom: number, rangeTo: number)
   const padRight = lineStyle ? parseFloat(lineStyle.paddingRight) || 0 : 0;
   const contentLeft = contentRect.left + padLeft * view.scaleX;
   const contentRight = Math.max(contentLeft, contentRect.right - padRight * view.scaleX);
-  const newlineWidth = Math.max(6, Math.round(view.defaultCharacterWidth || 7.5)) * view.scaleX;
+  // CodeMirror already measures character widths and line blocks in screen
+  // pixels. Only CSS padding and DOM scroll offsets need scaling.
+  const newlineWidth = Math.max(6, view.defaultCharacterWidth || 7.5);
   const docTop = view.documentTop;
 
   const rects: VisualRect[] = [];
   let pos = visFrom;
   while (pos <= visTo) {
     const block = view.lineBlockAt(pos);
-    const blockTop = docTop + block.top * view.scaleY;
-    const blockBottom = docTop + block.bottom * view.scaleY;
+    const blockTop = docTop + block.top;
+    const blockBottom = docTop + block.bottom;
     const segFrom = Math.max(rangeFrom, block.from);
     const segTo = Math.min(rangeTo, block.to);
     const hasNewline = rangeTo > block.to;
+    // A selection (even just the newline) may cover only one visual row.
+    const wrapped = view.lineWrapping && block.height > view.defaultLineHeight * 1.5;
 
     if (segFrom === segTo) {
       if (hasNewline) {
@@ -128,9 +132,9 @@ function measureRangeRects(view: EditorView, rangeFrom: number, rangeTo: number)
         const left = coords ? coords.left : contentLeft;
         rects.push({
           left,
-          top: blockTop,
+          top: wrapped && coords ? coords.top : blockTop,
           right: left + newlineWidth,
-          bottom: blockBottom,
+          bottom: wrapped && coords ? coords.bottom : blockBottom,
         });
       }
     } else {
@@ -142,9 +146,9 @@ function measureRangeRects(view: EditorView, rangeFrom: number, rangeTo: number)
           const right = Math.max(startCoords.right, endCoords.right) + (hasNewline ? newlineWidth : 0);
           rects.push({
             left,
-            top: blockTop,
+            top: wrapped ? startCoords.top : blockTop,
             right: Math.max(left + newlineWidth, right),
-            bottom: blockBottom,
+            bottom: wrapped ? endCoords.bottom : blockBottom,
           });
         } else {
           // Wrapped logical line: draw seamless top, optional middle, and tight bottom segments.
@@ -234,7 +238,7 @@ function lineSelectionRange(state: EditorState, anchorLineNumber: number, headLi
 }
 
 function lineNumberAtClientY(view: EditorView, clientY: number): number {
-  const height = Math.max(0, Math.min(view.contentHeight, (clientY - view.documentTop) / (view.scaleY || 1)));
+  const height = Math.max(0, Math.min(view.contentHeight, clientY - view.documentTop));
   const block = view.lineBlockAtHeight(height);
   return view.state.doc.lineAt(block.from).number;
 }

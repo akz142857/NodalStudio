@@ -1,3 +1,4 @@
+import { useNumberShortcuts } from "./components/use-number-shortcuts";
 import { useCompactInspector } from "./components/use-compact-inspector";
 import { createHandoffInbox, type Receipt } from "./components/agents/agent-handoff";
 import { tableNodeId } from "./graph/table-identity";
@@ -2580,60 +2581,17 @@ export function App() {
   }, [translate]);
   useEffect(() => { codeChord.current = 0; }, [mode]);
 
-  const [workspaceShortcutBadgesVisible, setWorkspaceShortcutBadgesVisible] = useState(false);
-  const canShowWorkspaceShortcutBadges = desktopShortcuts && !ddlPreviewOpen && !commandPaletteOpen;
-  useEffect(() => {
-    if (!canShowWorkspaceShortcutBadges) {
-      return;
-    }
-    const modifierKey = appleKeyboard ? "Meta" : "Control";
-    let revealTimer: number | undefined;
-    const hide = () => {
-      if (revealTimer !== undefined) {
-        window.clearTimeout(revealTimer);
-        revealTimer = undefined;
-      }
-      setWorkspaceShortcutBadgesVisible(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (isKeyboardComposing(event) || document.querySelector("dialog[open], [aria-modal='true']")) {
-        hide();
-        return;
-      }
-      const soloModifier = appleKeyboard
-        ? event.key === "Meta" && !event.ctrlKey && !event.altKey && !event.shiftKey
-        : event.key === "Control" && !event.metaKey && !event.altKey && !event.shiftKey;
-      if (soloModifier) {
-        if (!event.repeat && revealTimer === undefined) {
-          revealTimer = window.setTimeout(() => {
-            revealTimer = undefined;
-            setWorkspaceShortcutBadgesVisible(true);
-          }, 120);
-        }
-        return;
-      }
-      if (!/^[1-6]$/.test(event.key)) hide();
-    };
-    const handleKeyUp = (event: KeyboardEvent) => {
-      if (isKeyboardComposing(event) || event.key === modifierKey || (appleKeyboard ? !event.metaKey : !event.ctrlKey)) hide();
-    };
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== "visible") hide();
-    };
-    window.addEventListener("keydown", handleKeyDown, true);
-    window.addEventListener("keyup", handleKeyUp, true);
-    window.addEventListener("blur", hide);
-    document.addEventListener("compositionstart", hide, true);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
-      hide();
-      window.removeEventListener("keydown", handleKeyDown, true);
-      window.removeEventListener("keyup", handleKeyUp, true);
-      window.removeEventListener("blur", hide);
-      document.removeEventListener("compositionstart", hide, true);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
-  }, [appleKeyboard, canShowWorkspaceShortcutBadges]);
+  const terminalTabSelector = useRef<((index: number, lastIfFewer: boolean) => void) | null>(null);
+  const numberBadges = useNumberShortcuts({
+    enabled: desktopShortcuts && !ddlPreviewOpen && !commandPaletteOpen,
+    apple: appleKeyboard,
+    terminalVisible,
+    switchWorkspace: (index) => {
+      const option = orderedModes[index];
+      if (option) runWorkspaceCommand(option.command);
+    },
+    selectTerminalTab: (index, lastIfFewer) => terminalTabSelector.current?.(index, lastIfFewer),
+  });
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
@@ -2710,7 +2668,8 @@ export function App() {
         return;
       }
       const platformModifier = appleKeyboard ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-      const workspaceAction = platformModifier && workspaceBindings.find(([, binding]) => binding && matchesShortcut(event, binding));
+      const workspaceAction = platformModifier && !(appleKeyboard && terminalVisible && desktopShortcuts)
+        && workspaceBindings.find(([, binding]) => binding && matchesShortcut(event, binding));
       if (workspaceAction) {
         event.preventDefault();
         if (!event.repeat) runWorkspaceCommand(workspaceAction[0]);
@@ -2938,7 +2897,7 @@ export function App() {
             label={t("navigation.viewMode")}
             value={viewMode}
             reorderProps={modeNavigation.reorderProps}
-            showShortcutBadges={canShowWorkspaceShortcutBadges && workspaceShortcutBadgesVisible}
+            showShortcutBadges={numberBadges === "workspace"}
             onChange={selectWorkspace}
             onOptionContextMenu={(option, event) => {
               event.preventDefault();
@@ -3518,6 +3477,8 @@ export function App() {
           {terminalMounted && platform.terminal ? (
             <Suspense fallback={terminalVisible ? <div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div> : null}>
               <TerminalWorkspace
+                tabSelectorRef={terminalTabSelector}
+                showShortcutBadges={numberBadges === "terminal"}
                 api={platform.terminal}
                 opsApi={terminalOps}
                 opsMode={runtime.data?.opsSsh}

@@ -1,6 +1,6 @@
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { EditorView, lineNumbers } from "@codemirror/view";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { computeCornerRadii, getSelectionStats, vscodeSelection } from "./vscode-selection";
 
 const views: EditorView[] = [];
@@ -73,6 +73,48 @@ describe("computeCornerRadii", () => {
 });
 
 describe("vscodeSelection extension", () => {
+  it.each([0.9, 1.1, 1.25])("keeps the upward selection aligned with measured lines at scale %s", (scale) => {
+    // jsdom has no text measurements.
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [new DOMRect(0, 0, 24, 16)] });
+    onTestFinished(() => { Reflect.deleteProperty(Range.prototype, "getClientRects"); });
+    const view = mountView("one\ntwo\nthree\nfour\nfive");
+    vi.spyOn(view, "scaleY", "get").mockReturnValue(scale);
+    vi.spyOn(view.contentDOM, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 500, 100));
+    view.contentDOM.querySelectorAll(".cm-line").forEach((line, index) => {
+      vi.spyOn(line, "getBoundingClientRect").mockReturnValue(new DOMRect(0, index * 20, 500, 20));
+    });
+    vi.spyOn(view, "coordsAtPos").mockImplementation((pos) => {
+      const block = view.lineBlockAt(pos);
+      const x = (pos - block.from) * 8;
+      return { left: x, right: x, top: block.top, bottom: block.bottom };
+    });
+    const { doc } = view.state;
+    view.dispatch({ selection: { anchor: doc.line(5).to, head: doc.line(3).from } });
+    // Reading layout flushes CodeMirror’s pending selection measurement.
+    view.lineBlockAtHeight(0);
+    const markers = view.dom.querySelectorAll<HTMLElement>(".cm-vscode-selection-rect");
+    expect(markers).toHaveLength(3);
+    markers.forEach((marker, index) => {
+      const block = view.lineBlockAt(doc.line(3 + index).from);
+      expect(parseFloat(marker.style.top)).toBeCloseTo(view.documentTop + block.top);
+      expect(parseFloat(marker.style.height)).toBeCloseTo(block.height);
+    });
+  });
+
+  it("uses the same screen coordinates for gutter dragging after scrolling and zooming", () => {
+    const view = mountView("server {\n  listen 80;\n  root /www;\n}\n");
+    vi.spyOn(view, "scaleY", "get").mockReturnValue(1.25);
+    vi.spyOn(view, "documentTop", "get").mockReturnValue(-12);
+    const { doc } = view.state;
+    const y = (line: number) => view.documentTop + view.lineBlockAt(doc.line(line).from).top + 1;
+    const gutter = view.dom.querySelector(".cm-lineNumbers")!;
+    gutter.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientY: y(4) }));
+    window.dispatchEvent(new MouseEvent("mousemove", { clientY: y(2) }));
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    expect(view.state.selection.main.head).toBe(doc.line(2).from);
+    expect(view.state.selection.main.anchor).toBe(doc.line(5).from);
+  });
+
   it("tracks data-has-selection on the editor root for both editable and read-only views", () => {
     const view = mountView("alpha\nbeta\ngamma", { readOnly: true });
     expect(view.dom.dataset.hasSelection).toBeUndefined();

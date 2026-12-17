@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useRef } from "react";
+import { useNumberShortcuts } from "../use-number-shortcuts";
 import { I18nProvider, useI18n } from "../../i18n";
 import * as agentDriver from "../../platform/agent-cli-driver";
 import type { OpsPlatform } from "../../platform/ops";
@@ -165,13 +167,24 @@ function createMockTerminalApi() {
   return { api, listeners, mocks: { spawn, kill, getCwd, write, ack } };
 }
 
-function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "opsApi" | "detailsOpen" | "detailsId" | "onCloseDetails" | "settings" | "onOpenTerminalSettings"> & { visible?: boolean }) {
+function Harness({ api, visible = true, ...props }: Pick<TerminalWorkspaceProps, "api" | "opsApi" | "detailsOpen" | "detailsId" | "onCloseDetails" | "settings" | "onOpenTerminalSettings" | "tabSelectorRef" | "showShortcutBadges"> & { visible?: boolean }) {
   const i18n = useI18n("en");
   return (
     <I18nProvider value={i18n}>
       <TerminalWorkspace api={api} visible={visible} activeProjectName="NodalStudio" {...props} />
     </I18nProvider>
   );
+}
+
+function ShortcutHarness({ switchWorkspace, ...props }: Pick<TerminalWorkspaceProps, "api" | "opsApi"> & {
+  switchWorkspace: (index: number) => void;
+}) {
+  const ref = useRef<((index: number, last: boolean) => void) | null>(null);
+  const badges = useNumberShortcuts({
+    enabled: true, apple: true, terminalVisible: true, switchWorkspace,
+    selectTerminalTab: (index, last) => ref.current?.(index, last),
+  });
+  return <Harness {...props} tabSelectorRef={ref} showShortcutBadges={badges === "terminal"} />;
 }
 
 afterEach(() => {
@@ -487,6 +500,40 @@ describe("TerminalWorkspace", () => {
     }
   });
 
+  it("routes Command numbers only to focused terminal tabs, with matching badges and no fallback", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    const switchWorkspace = vi.fn();
+    const { container } = render(<ShortcutHarness api={api} switchWorkspace={switchWorkspace} />);
+    await screen.findByRole("tab");
+    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+    const [first, second] = screen.getAllByRole("tab");
+    const host = container.querySelector(".terminal-tab-panel:not([hidden]) .terminal-xterm-host")!;
+    const input = document.createElement("textarea");
+    const xterm = document.createElement("div");
+    xterm.className = "xterm";
+    xterm.append(input);
+    host.append(xterm);
+    input.focus();
+    fireEvent.keyDown(input, { key: "Meta", metaKey: true });
+    await waitFor(() => expect(first.querySelector("kbd")).toHaveTextContent("⌘1"));
+    expect(second.querySelector("kbd")).toHaveTextContent("⌘2");
+    expect(fireEvent.keyDown(input, { key: "Unidentified", code: "Digit1", keyCode: 229, metaKey: true })).toBe(false);
+    expect(first).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(first, { key: "2", metaKey: true, repeat: true });
+    fireEvent.keyDown(first, { key: "9", metaKey: true });
+    expect(first).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyUp(window, { key: "Meta" });
+    expect(first.querySelector("kbd")).toBeNull();
+    fireEvent.keyDown(first, { key: "2", metaKey: true });
+    expect(second).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(document.body, { key: "¡", code: "Digit1", altKey: true, metaKey: true });
+    expect(first).toHaveAttribute("aria-selected", "true");
+    expect(switchWorkspace).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.body, { key: "3", metaKey: true });
+    expect(switchWorkspace).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
   it("cycles macOS tabs with shifted brackets and closes only one pane per key press", async () => {
     const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
     try {
@@ -519,6 +566,10 @@ describe("TerminalWorkspace", () => {
       expect(leakedKeypress.defaultPrevented).toBe(true);
       sendKey(0, "ª", { code: "Digit9", altKey: true });
       expect(secondTab).toHaveAttribute("aria-selected", "true");
+
+      const digit = new KeyboardEvent("keypress", { key: "9", code: "Digit9", metaKey: true, cancelable: true });
+      expect(keyboardHandlers[1](digit)).toBe(false);
+      expect(digit.defaultPrevented).toBe(true);
 
       sendKey(1, "w");
       sendKey(0, "w", { repeat: true });
@@ -837,7 +888,7 @@ describe("TerminalWorkspace", () => {
     expect(mocks.write).not.toHaveBeenCalled();
   });
 
-  it("moves a host into Connected and manages independent SSH sessions from its card", async () => {
+  function createSshFixture() {
     const { api, mocks, listeners } = createMockTerminalApi();
     const launchLocal = mocks.spawn.getMockImplementation()!;
     let sshSessions = 0;
@@ -859,6 +910,46 @@ describe("TerminalWorkspace", () => {
       scanSshConfig: vi.fn(), pickPrivateKey: vi.fn(), connectTunnel: vi.fn(), disconnectTunnel: vi.fn(),
       disconnectAllTunnels: vi.fn(), getTunnelStatuses: vi.fn(), buildSshCommand: vi.fn(), testHost: vi.fn(),
     };
+    return { api, mocks, opsApi, listeners };
+  }
+
+  it("filters with inline host groups and numbers only the visible sessions", async () => {
+    const { api, opsApi, mocks } = createSshFixture();
+    const switchWorkspace = vi.fn();
+    render(<ShortcutHarness api={api} opsApi={opsApi} switchWorkspace={switchWorkspace} />);
+    await screen.findByRole("tab");
+    expect(screen.queryByRole("group", { name: "Terminal tab groups" })).toBeNull();
+    const sidebar = within(screen.getByRole("complementary", { name: "SSH Hosts and Tunnels" }));
+    fireEvent.click(await sidebar.findByRole("button", { name: "New SSH session for HomeMini" }));
+    const groups = within(await screen.findByRole("group", { name: "Terminal tab groups" }));
+    expect(groups.queryByRole("combobox")).toBeNull();
+    const local = groups.getByRole("button", { name: "Local" });
+    const remote = groups.getByRole("button", { name: "SSH · HomeMini" });
+    expect(groups.getAllByRole("button")).toHaveLength(2);
+    const connected = within(await sidebar.findByRole("region", { name: "Connected" }));
+    fireEvent.click(connected.getByRole("button", { name: "New SSH session for HomeMini" }));
+    await screen.findByRole("tab", { name: "HomeMini 2" });
+    fireEvent.click(remote);
+    expect(remote).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(remote).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "1", metaKey: true });
+    expect(screen.getByRole("tab", { name: "HomeMini" })).toHaveAttribute("aria-selected", "true");
+    expect(switchWorkspace).not.toHaveBeenCalled();
+    fireEvent.click(local);
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(local).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(local);
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    fireEvent.click(remote);
+    fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+    expect(screen.getAllByRole("tab")).toHaveLength(4);
+    expect(remote).toHaveAttribute("aria-pressed", "false");
+    expect(mocks.kill).not.toHaveBeenCalled();
+  });
+
+  it("moves a host into Connected and manages independent SSH sessions from its card", async () => {
+    const { api, mocks, opsApi, listeners } = createSshFixture();
     render(<Harness api={api} opsApi={opsApi} />);
 
     const sidebar = within(screen.getByRole("complementary", { name: "SSH Hosts and Tunnels" }));
@@ -904,10 +995,10 @@ describe("TerminalWorkspace", () => {
     expect(screen.getByRole("tab", { selected: true })).toBe(firstTab);
     expect(sessions.getByRole("button", { name: "HomeMini" })).toHaveAttribute("aria-current", "true");
 
-    await waitFor(() => expect(sshSessions).toBe(3));
+    await waitFor(() => expect(listeners.has("ssh-home-3")).toBe(true));
     act(() => listeners.get("ssh-home-3")?.({ kind: "exit", exitCode: 255 }));
     fireEvent.click(await sessions.findByRole("button", { name: "Retry SSH session HomeMini 2" }));
-    await waitFor(() => expect(sshSessions).toBe(4));
+    await waitFor(() => expect(listeners.has("ssh-home-4")).toBe(true));
     expect(connected.getByRole("button", { name: "2 sessions" })).toBeVisible();
     expect(sessions.getByRole("button", { name: "HomeMini 2" })).toHaveAttribute("aria-current", "true");
 

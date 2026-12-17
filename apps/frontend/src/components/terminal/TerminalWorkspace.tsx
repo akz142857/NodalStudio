@@ -1,7 +1,7 @@
 import { restoreMenuFocus } from "../popup-layout";
 import { commandDestination, type PendingCommand } from "./command-delivery";
 import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
@@ -100,6 +100,8 @@ export interface TerminalWorkspaceProps {
   inlineAiOffline?: boolean;
   onOpenAiSettings?: () => void;
   visible: boolean;
+  tabSelectorRef?: Ref<(index: number, lastIfFewer: boolean) => void>;
+  showShortcutBadges?: boolean;
   settings?: TerminalSettings;
   browserBridgeSettings?: BrowserBridgeSettings;
   activeProjectName?: string;
@@ -135,6 +137,8 @@ export function TerminalWorkspace({
   inlineAiOffline,
   onOpenAiSettings,
   visible,
+  tabSelectorRef,
+  showShortcutBadges,
   settings = DEFAULT_TERMINAL_SETTINGS,
   browserBridgeSettings,
   activeProjectName,
@@ -949,48 +953,39 @@ export function TerminalWorkspace({
   }, [activePrivilegeScopeId, opsApi, visible]);
 
   const tabScopeOptions = useMemo(() => {
-    const options: { value: string; label: string }[] = [
-      { value: "all", label: t("terminal.scope.all") },
-    ];
-    let hasLocal = false;
-    const sshHostsSeen = new Map<string, string>();
+    const local = { value: "local", label: t("terminal.scope.local"), tabs: [] as TerminalTabModel[] };
+    const hosts = new Map<string, typeof local>();
     for (const tab of tabs) {
-      if (tab.kind !== "terminal") continue;
-      for (const pid of collectPaneIds(tab.root)) {
-        const p = panes[pid];
-        if (!p) continue;
-        if (p.sshHostId) {
-          sshHostsSeen.set(p.sshHostId, p.sshHostName ?? "SSH");
-        } else {
-          hasLocal = true;
+      if (tab.kind !== "terminal") {
+        local.tabs.push(tab);
+        continue;
+      }
+      for (const id of collectPaneIds(tab.root)) {
+        const pane = panes[id];
+        if (!pane) continue;
+        let group = local;
+        if (pane.sshHostId) {
+          const host = hosts.get(pane.sshHostId);
+          group = host ?? {
+            value: `ssh:${pane.sshHostId}`,
+            label: pane.sshHostName ? `SSH · ${pane.sshHostName}` : "SSH",
+            tabs: [],
+          };
+          if (!host) hosts.set(pane.sshHostId, group);
         }
+        // Several splits in this tab may point at the same host.
+        if (group.tabs.at(-1) !== tab) group.tabs.push(tab);
       }
     }
-    if (hasLocal) {
-      options.push({ value: "local", label: t("terminal.scope.local") });
-    }
-    for (const [hostId, hostName] of sshHostsSeen) {
-      options.push({ value: `ssh:${hostId}`, label: `SSH · ${hostName}` });
-    }
-    return options;
+    return local.tabs.length ? [local, ...hosts.values()] : [...hosts.values()];
   }, [panes, t, tabs]);
 
-  const effectiveTabScope = tabScopeOptions.some((o) => o.value === tabScope) ? tabScope : "all";
-  const scopedTabs = useMemo(() => {
-    if (effectiveTabScope === "all") return tabs;
-    return tabs.filter((tab) => {
-      if (tab.kind !== "terminal") return effectiveTabScope === "local";
-      const tabPanes = collectPaneIds(tab.root).map((id) => panes[id]).filter(Boolean);
-      if (effectiveTabScope === "local") {
-        return tabPanes.some((p) => !p.sshHostId);
-      }
-      if (effectiveTabScope.startsWith("ssh:")) {
-        const targetHostId = effectiveTabScope.slice(4);
-        return tabPanes.some((p) => p.sshHostId === targetHostId);
-      }
-      return true;
-    });
-  }, [effectiveTabScope, panes, tabs]);
+  const activeGroup = tabScopeOptions.find((group) => group.value === tabScope);
+  // A new session or an external tab selection must never leave the active tab hidden.
+  if (tabScope !== "all" && (tabScopeOptions.length < 2 || !activeGroup?.tabs.some((tab) => tab.id === activeTabId))) {
+    setTabScope("all");
+  }
+  const scopedTabs = activeGroup?.tabs ?? tabs;
 
   const handleTileOpenTerminals = useCallback(() => {
     const terminalTabs = scopedTabs.filter((tab) => tab.kind === "terminal");
@@ -1092,15 +1087,13 @@ export function TerminalWorkspace({
 
   const selectTabByIndex = useCallback(
     (index: number, selectLastIfFewer = false) => {
-      const state = store.getState();
-      if (!state.tabs.length) return;
-      const target = selectLastIfFewer && state.tabs.length < 9
-        ? state.tabs[state.tabs.length - 1]
-        : state.tabs[index];
-      if (target) state.selectTab(target.id);
+      if (!visible || renamingTabId || paletteOpen) return;
+      const target = selectLastIfFewer && scopedTabs.length < 9 ? scopedTabs.at(-1) : scopedTabs[index];
+      if (target) store.getState().selectTab(target.id);
     },
-    [store],
+    [paletteOpen, renamingTabId, scopedTabs, store, visible],
   );
+  useImperativeHandle(tabSelectorRef, () => selectTabByIndex, [selectTabByIndex]);
 
   // Listen for Cmd+W routed from App.tsx / desktop_menu.rs and external open-at-cwd requests
   useEffect(() => {
@@ -1282,20 +1275,15 @@ export function TerminalWorkspace({
       <div className="terminal-main-column" ref={mainColumn}>
       <TerminalTabBar
         tabs={scopedTabs}
-        totalTabCount={tabs.length}
-        tabScope={effectiveTabScope}
+        showShortcutBadges={showShortcutBadges && !renamingTabId && !paletteOpen}
+        tabScope={tabScope}
         tabScopeOptions={tabScopeOptions}
         onChangeTabScope={(nextScope) => {
-          setTabScope(nextScope);
-          if (nextScope !== "all") {
-            const firstMatch = tabs.find((tab) => {
-              if (tab.kind !== "terminal") return nextScope === "local";
-              const tabPanes = collectPaneIds(tab.root).map((id) => panes[id]).filter(Boolean);
-              if (nextScope === "local") return tabPanes.some((p) => !p.sshHostId);
-              return tabPanes.some((p) => p.sshHostId === nextScope.slice(4));
-            });
-            if (firstMatch) store.getState().selectTab(firstMatch.id);
+          const group = tabScopeOptions.find((option) => option.value === nextScope);
+          if (group && !group.tabs.some((tab) => tab.id === activeTabId)) {
+            store.getState().selectTab(group.tabs[0].id);
           }
+          setTabScope(nextScope);
         }}
         onTileOpenTerminals={scopedTabs.filter((tab) => tab.kind === "terminal").length >= 2 ? handleTileOpenTerminals : undefined}
         activeTabId={activeTabId}

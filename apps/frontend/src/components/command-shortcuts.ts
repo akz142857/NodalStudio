@@ -87,7 +87,10 @@ export function tabIndexShortcutDigit(event: KeyboardEvent, apple = usesAppleKey
   const matchesModifier = apple
     ? event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey
     : event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
-  if (!matchesModifier) return null;
+  return matchesModifier ? shortcutDigit(event) : null;
+}
+
+export function shortcutDigit(event: KeyboardEvent): number | null {
   if (/^[1-9]$/.test(event.key)) return Number(event.key);
   const match = /^Digit([1-9])$/.exec(event.code);
   return match ? Number(match[1]) : null;

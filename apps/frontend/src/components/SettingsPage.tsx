@@ -1228,6 +1228,10 @@ function SettingsContent({
               {terminalAvailable && <SettingsGroup title={t("settings.terminalShortcuts")}>
                 {([
                   ["settings.terminalShortcut.newTab", terminalNewTabShortcut(usesAppleKeyboard())],
+                  ...(usesAppleKeyboard() ? [
+                    ["settings.terminalShortcut.focusedTab", "Mod+1–9"] as const,
+                    ["settings.terminalShortcut.workspace", "Ctrl+Mod+1–9"] as const,
+                  ] : []),
                   ["settings.terminalShortcut.closePaneOrTab", usesAppleKeyboard() ? "Mod+W" : "Ctrl+Shift+W"],
                   ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+["] : [])],
                   ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+]"] : [])],
