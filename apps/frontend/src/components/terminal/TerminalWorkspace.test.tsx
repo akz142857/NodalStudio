@@ -517,20 +517,31 @@ describe("TerminalWorkspace", () => {
     fireEvent.keyDown(input, { key: "Meta", metaKey: true });
     await waitFor(() => expect(first.querySelector("kbd")).toHaveTextContent("⌘1"));
     expect(second.querySelector("kbd")).toHaveTextContent("⌘2");
+    // Repeated modifier keydown events must keep the badges visible.
+    fireEvent.keyDown(input, { key: "Meta", metaKey: true, repeat: true });
+    expect(first.querySelector("kbd")).toHaveTextContent("⌘1");
     expect(fireEvent.keyDown(input, { key: "Unidentified", code: "Digit1", keyCode: 229, metaKey: true })).toBe(false);
     expect(first).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(first, { key: "2", metaKey: true, repeat: true });
     fireEvent.keyDown(first, { key: "9", metaKey: true });
     expect(first).toHaveAttribute("aria-selected", "true");
+    // Ctrl+Cmd+digit forces workspace navigation and unlocks terminal scope for the rest of the hold.
+    fireEvent.keyDown(input, { key: "1", ctrlKey: true, metaKey: true });
+    expect(first.querySelector("kbd")).toBeNull();
+    expect(switchWorkspace).toHaveBeenCalledTimes(1);
+    expect(switchWorkspace).toHaveBeenLastCalledWith(0);
+    fireEvent.keyDown(input, { key: "2", metaKey: true });
+    expect(switchWorkspace).toHaveBeenCalledTimes(2);
+    expect(switchWorkspace).toHaveBeenLastCalledWith(1);
     fireEvent.keyUp(window, { key: "Meta" });
     expect(first.querySelector("kbd")).toBeNull();
     fireEvent.keyDown(first, { key: "2", metaKey: true });
     expect(second).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(document.body, { key: "¡", code: "Digit1", altKey: true, metaKey: true });
     expect(first).toHaveAttribute("aria-selected", "true");
-    expect(switchWorkspace).not.toHaveBeenCalled();
     fireEvent.keyDown(document.body, { key: "3", metaKey: true });
-    expect(switchWorkspace).toHaveBeenCalledExactlyOnceWith(2);
+    expect(switchWorkspace).toHaveBeenCalledTimes(3);
+    expect(switchWorkspace).toHaveBeenLastCalledWith(2);
     expect(mocks.write).not.toHaveBeenCalled();
   });
 

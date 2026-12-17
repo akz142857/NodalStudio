@@ -413,6 +413,37 @@ describe("OpsSidebarRegion", () => {
     expect(await screen.findByText("No active tunnels")).toBeTruthy();
   });
 
+  it("keeps wrapped tunnel fields single-line when editing and saving", async () => {
+    const { api, mocks } = createMockOpsApi();
+    render(<Harness api={api} />);
+    await screen.findByText("Dragonfly Prod");
+    fireEvent.click(screen.getByRole("button", { name: "New SSH Host" }));
+    fireEvent.change(screen.getByLabelText("Display Name"), { target: { value: "Tunnel test" } });
+    fireEvent.change(screen.getByLabelText("Host / IP"), { target: { value: "example.org" } });
+    fireEvent.click(screen.getByRole("tab", { name: /Tunnels/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Local \(-L\)/ }));
+    const target = screen.getByRole("textbox", { name: "Target host" });
+    const host = "production-cluster.abcdefghijk.example.org";
+    target.focus();
+    fireEvent.change(target, { target: { value: "production-cluster.\r\nabcdefghijk.example.org" } });
+    expect(target).toHaveFocus();
+    expect(target).toHaveValue(host);
+    expect(target).toHaveAttribute("title", host);
+    expect(fireEvent.keyDown(target, { key: "Enter" })).toBe(false);
+    expect(fireEvent.keyDown(target, { key: "Enter", isComposing: true })).toBe(true);
+    expect(mocks.saveHost).not.toHaveBeenCalled();
+    const label = screen.getByPlaceholderText("Label (e.g. Postgres)");
+    label.focus();
+    fireEvent.change(label, { target: { value: "Test\n HTTPS" } });
+    fireEvent.change(screen.getByLabelText("Bind host"), { target: { value: "127.0.\n0.1" } });
+    expect(screen.getByRole("spinbutton", { name: "Target port" })).toHaveValue(6002);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mocks.saveHost).toHaveBeenCalledOnce());
+    expect(mocks.saveHost.mock.calls[0][0].profile.tunnels[0]).toMatchObject({
+      name: "Test HTTPS", bindHost: "127.0.0.1", targetHost: host, targetPort: 6002,
+    });
+  });
+
   it("shows connected green status dot when an interactive SSH terminal session is running", async () => {
     const { api } = createMockOpsApi();
     render(

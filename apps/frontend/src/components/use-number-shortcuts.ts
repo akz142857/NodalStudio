@@ -24,19 +24,20 @@ interface NumberShortcuts {
 export function useNumberShortcuts({ enabled, apple, terminalVisible, switchWorkspace, selectTerminalTab }: NumberShortcuts) {
   const [badges, setBadges] = useState<Scope>();
   const currentScope = useEffectEvent((target: Element | null) => focusScope(target, apple && terminalVisible));
-  const dispatch = useEffectEvent((event: KeyboardEvent, digit: number, scope: Scope) => {
+  const dispatch = useEffectEvent((event: KeyboardEvent, digit: number, scope: Scope): Scope | undefined => {
     if (!apple || !event.metaKey || event.shiftKey || (event.ctrlKey && event.altKey)
-      || event.getModifierState("AltGraph")) return;
+      || event.getModifierState?.("AltGraph")) return undefined;
     const forcedWorkspace = event.ctrlKey;
-    if (!forcedWorkspace && !terminalVisible) return;
+    if (!forcedWorkspace && !terminalVisible) return undefined;
     event.preventDefault();
     event.stopPropagation();
-    if (event.repeat) return;
+    if (event.repeat) return undefined;
     if (!forcedWorkspace && (event.altKey || scope === "terminal")) {
       selectTerminalTab(digit - 1, event.altKey && digit === 9);
-    } else {
-      switchWorkspace(digit - 1);
+      return "terminal";
     }
+    switchWorkspace(digit - 1);
+    return "workspace";
   });
 
   useEffect(() => {
@@ -64,21 +65,33 @@ export function useNumberShortcuts({ enabled, apple, terminalVisible, switchWork
         || (event.keyCode === 229 && !target?.closest(".xterm"))
         || target?.closest(".global-note-panel, .terminal-tab-rename-input")
         || document.querySelector("dialog[open], [aria-modal=true]")) {
-        hide();
+        release();
         return;
       }
-      if (event.key === modifier && !event.repeat) {
-        // Keep the same scope even when switching modes moves focus to xterm.
-        held = currentScope(target);
-        if (!event.altKey && !event.shiftKey && !(apple ? event.ctrlKey : event.metaKey)) {
-          window.clearTimeout(timer);
-          timer = window.setTimeout(() => setBadges(held), 120);
+      const otherPrimary = apple ? event.ctrlKey : event.metaKey;
+      if (event.key === modifier) {
+        if (!event.repeat) {
+          if (!event.altKey && !event.shiftKey && !otherPrimary) {
+            // Keep the same scope even when switching modes moves focus to xterm.
+            held ??= currentScope(target);
+            if (timer === undefined) {
+              timer = window.setTimeout(() => {
+                timer = undefined;
+                setBadges(held);
+              }, 120);
+            }
+          } else {
+            hide();
+          }
         }
         return;
       }
       const digit = shortcutDigit(event);
-      if (!digit || event.altKey || event.shiftKey || (apple && event.ctrlKey)) hide();
-      if (digit) dispatch(event, digit, held ?? currentScope(target));
+      if (!digit || event.altKey || event.shiftKey || otherPrimary) hide();
+      if (digit) {
+        const routed = dispatch(event, digit, held ?? currentScope(target));
+        if (routed === "workspace" && event.ctrlKey && held !== undefined) held = "workspace";
+      }
     };
     const keyUp = (event: KeyboardEvent) => {
       if (held && (event.key === modifier || !(apple ? event.metaKey : event.ctrlKey))) release();

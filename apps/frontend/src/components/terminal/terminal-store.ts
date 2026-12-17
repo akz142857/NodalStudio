@@ -516,9 +516,10 @@ export function createTerminalStore() {
 
     restoreLayout(snapshot) {
       if (get().tabs.length > 0 || snapshot.tabs.length === 0) return false;
+      const tabs = sortPinnedFirst(snapshot.tabs);
       set({
-        tabs: snapshot.tabs,
-        activeTabId: snapshot.activeTabId ?? snapshot.tabs[0]?.id,
+        tabs,
+        activeTabId: snapshot.activeTabId ?? tabs[0]?.id,
         panes: snapshot.panes,
         renamingTabId: undefined,
         searchPaneId: undefined,

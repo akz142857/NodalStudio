@@ -2574,6 +2574,10 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   border-inline-end: 1px solid var(--ds-separator);
 }
 
+.terminal-tab-groups::-webkit-scrollbar {
+  display: none;
+}
+
 .terminal-tab-group {
   flex: none;
   max-width: 144px;
@@ -4398,11 +4402,80 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   border: 1px solid var(--ds-separator);
 }
 
+/* Reserve one line in the rule. The preview sizes a grid track that can
+   overflow downwards, with the same textarea covering it throughout editing. */
+.ops-tunnel-field {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: max-content;
+  height: var(--ds-control-height-small);
+  min-width: 0;
+  font-size: var(--ds-text-caption);
+  line-height: var(--ds-leading);
+}
+
+.ops-tunnel-field:focus-within {
+  z-index: 2;
+}
+
+.ops-tunnel-field > span,
+.ops-tunnel-field > textarea {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: calc((var(--ds-control-height-small) - 1lh - 2px) / 2) 6px;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.ops-tunnel-field > span {
+  position: relative;
+  z-index: 1;
+  min-height: var(--ds-control-height-small);
+  max-height: calc(var(--ds-control-height-small) + 3lh);
+  border: 1px solid transparent;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  color: var(--ds-text);
+}
+
+.ops-tunnel-field:not(:focus-within) > span {
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+
+.ops-tunnel-field:focus-within > span {
+  visibility: hidden;
+}
+
+.ops-tunnel-field > textarea {
+  position: absolute;
+  grid-area: 1 / 1 / 2 / 2;
+  inset: 0;
+  min-height: 0;
+  height: 100%;
+  resize: none;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.ops-tunnel-field > textarea:focus {
+  box-shadow: var(--ds-shadow-raised);
+}
+
+.ops-tunnel-field > textarea:not(:focus) {
+  color: transparent;
+  overflow: hidden;
+  white-space: pre;
+}
+
 .ops-tunnel-name-input {
   width: 120px;
-  min-height: 0;
-  height: var(--ds-control-height-small);
-  font-size: var(--ds-text-caption);
 }
 
 .ops-tunnel-mapping {
@@ -4423,10 +4496,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 .ops-tunnel-host-input {
   width: 94px;
-  min-height: 0;
-  height: var(--ds-control-height-small);
   font-family: var(--ds-font-mono);
-  font-size: var(--ds-text-caption);
 }
 
 .ops-tunnel-port-input {
