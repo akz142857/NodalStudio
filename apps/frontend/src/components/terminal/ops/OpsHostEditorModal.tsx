@@ -34,6 +34,45 @@ export interface OpsHostEditorModalProps {
   onClose: () => void;
 }
 
+function TunnelTextField({ label, value, name = false, onChange }: {
+  label: string;
+  value: string;
+  name?: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <span className={name ? "ops-tunnel-field ops-tunnel-name-input" : "ops-tunnel-field ops-tunnel-host-input"}>
+      <span aria-hidden="true">{value}</span>
+      <textarea
+        rows={1}
+        aria-label={label}
+        placeholder={name ? label : undefined}
+        title={value || undefined}
+        value={value}
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+            event.preventDefault();
+          }
+        }}
+        onChange={(event) => {
+          // Wrapping is visual only. Keep pasted and dropped text single-line too.
+          const field = event.currentTarget;
+          const text = field.value.replace(/[\r\n\u2028\u2029]/g, "");
+          if (text !== field.value) {
+            const caret = field.selectionStart - (field.value.length - text.length);
+            field.value = text;
+            field.setSelectionRange(caret, caret);
+          }
+          onChange(text);
+        }}
+      />
+    </span>
+  );
+}
+
 function translateOptional(t: Translate, key: string, fallback: string): string {
   const translated = (t as (k: string) => string)(key);
   return translated === key ? fallback : translated;
@@ -831,14 +870,11 @@ export function OpsHostEditorModal({
                                     updateRule(rule.id, { enabled: event.target.checked })
                                   }
                                 />
-                                <input
-                                  type="text"
-                                  className="ops-tunnel-name-input"
-                                  placeholder={t("ops.editor.ruleNamePlaceholder")}
+                                <TunnelTextField
+                                  label={t("ops.editor.ruleNamePlaceholder")}
+                                  name
                                   value={rule.name}
-                                  onChange={(event) =>
-                                    updateRule(rule.id, { name: event.target.value })
-                                  }
+                                  onChange={(value) => updateRule(rule.id, { name: value })}
                                 />
                                 <div className="ops-tunnel-mapping">
                                   <span className="ops-tunnel-endpoint-tag">
@@ -848,14 +884,10 @@ export function OpsHostEditorModal({
                                         : "ops.editor.fromLocal",
                                     )}
                                   </span>
-                                  <input
-                                    type="text"
-                                    className="ops-tunnel-host-input"
-                                    aria-label={t("ops.editor.bindHost")}
+                                  <TunnelTextField
+                                    label={t("ops.editor.bindHost")}
                                     value={rule.bindHost}
-                                    onChange={(event) =>
-                                      updateRule(rule.id, { bindHost: event.target.value })
-                                    }
+                                    onChange={(value) => updateRule(rule.id, { bindHost: value })}
                                   />
                                   <span className="ops-tunnel-colon">:</span>
                                   <input
@@ -884,14 +916,10 @@ export function OpsHostEditorModal({
                                             : "ops.editor.toTarget",
                                         )}
                                       </span>
-                                      <input
-                                        type="text"
-                                        className="ops-tunnel-host-input"
-                                        aria-label={t("ops.editor.targetHost")}
+                                      <TunnelTextField
+                                        label={t("ops.editor.targetHost")}
                                         value={rule.targetHost ?? "127.0.0.1"}
-                                        onChange={(event) =>
-                                          updateRule(rule.id, { targetHost: event.target.value })
-                                        }
+                                        onChange={(value) => updateRule(rule.id, { targetHost: value })}
                                       />
                                       <span className="ops-tunnel-colon">:</span>
                                       <input
