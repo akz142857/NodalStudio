@@ -3132,6 +3132,8 @@ pub fn run() {
                 ops::ops_disconnect_tunnel,
                 ops::ops_disconnect_all_tunnels,
                 ops::ops_get_tunnel_statuses,
+                ops::tunnel::inspect::ops_probe_tunnel,
+                ops::tunnel::inspect::ops_tunnel_logs,
                 ops::ops_build_ssh_command,
                 ops::ops_test_host,
                 ops::host_key::ops_check_host_key,

@@ -45,6 +45,7 @@ reqwest.workspace = true
 ring = "0.17"
 safetensors = "0.8"
 rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 schema-diff = { path = "../../../crates/schema-diff" }
 schema-model = { path = "../../../crates/schema-model" }
 semver.workspace = true

@@ -337,8 +337,11 @@ export class TauriPlatform implements NodalStudioPlatform {
     disconnectTunnel: (hostId) => invoke("ops_disconnect_tunnel", { hostId }),
     disconnectAllTunnels: () => invoke("ops_disconnect_all_tunnels"),
     getTunnelStatuses: () => invoke("ops_get_tunnel_statuses"),
-    buildSshCommand: (hostId, includeTunnels) =>
-      invoke("ops_build_ssh_command", { hostId, includeTunnels }),
+    probeTunnel: (hostId, sessionId, ruleId, tls) =>
+      invoke("ops_probe_tunnel", { hostId, sessionId, ruleId, tls }),
+    tunnelLogs: (hostId, sessionId) => invoke("ops_tunnel_logs", { hostId, sessionId }),
+    buildSshCommand: (hostId, includeTunnels, ruleId) =>
+      invoke("ops_build_ssh_command", { hostId, includeTunnels, ruleId }),
     testHost: (input) => invoke("ops_test_host", { input }),
     onTunnelStatus: (callback) =>
       listen<HostTunnelRuntime>("nodalstudio-ops-tunnel-status", (event) =>

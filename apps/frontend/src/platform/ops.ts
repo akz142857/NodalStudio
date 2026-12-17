@@ -71,7 +71,20 @@ export type TunnelConnectionState =
   | "reconnecting"
   | "error";
 
+export interface TunnelSession {
+  id: string;
+  ruleIds: string[];
+  state: TunnelConnectionState;
+  connectedAt?: number | null;
+  authenticatedKey?: string | null;
+}
+
+export type TunnelProbeResult =
+  | "tlsVerified" | "tlsFailed" | "greeting" | "silent" | "closed"
+  | "unavailable" | "unsupported" | "socksReady" | "socksFailed" | "timedOut";
+
 export interface HostTunnelRuntime {
+  sessions?: TunnelSession[];
   hostId: string;
   state: TunnelConnectionState;
   activeRuleIds: string[];
@@ -164,7 +177,9 @@ export interface OpsPlatform {
   disconnectTunnel(hostId: string): Promise<void>;
   disconnectAllTunnels(): Promise<void>;
   getTunnelStatuses(): Promise<HostTunnelRuntime[]>;
-  buildSshCommand(hostId: string, includeTunnels: boolean): Promise<string>;
+  probeTunnel?: (hostId: string, sessionId: string, ruleId: string, tls: boolean) => Promise<TunnelProbeResult>;
+  tunnelLogs?: (hostId: string, sessionId: string) => Promise<string[]>;
+  buildSshCommand(hostId: string, includeTunnels: boolean, ruleId?: string): Promise<string>;
   testHost(input: SaveSshHostInput): Promise<SshTestResult>;
   onTunnelStatus(callback: (runtime: HostTunnelRuntime) => void): Promise<() => void>;
   checkHostKey?(hostId: string): Promise<HostKeyCheckResult>;
