@@ -21,7 +21,7 @@ import { buildTerminalAttachment, formatAttachmentsForPrompt, MAX_TERMINAL_EVIDE
 import { IconButton } from "../IconButton";
 import { SidebarRail } from "../SidebarRail";
 import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
-import { formatCommandShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
+import { formatCommandShortcut, commandBracketDirection, tabIndexShortcutDigit, usesAppleKeyboard } from "../command-shortcuts";
 import { writeTerminalClipboard } from "./terminal-clipboard";
 import { TerminalPane, type TerminalCodeNavigation, type TerminalHostActions } from "./TerminalPane";
 import { TerminalCommandPalette } from "./TerminalCommandPalette";
@@ -1096,6 +1096,11 @@ export function TerminalWorkspace({
     },
     [paletteOpen, renamingTabId, scopedTabs, store, visible],
   );
+  const cycleTab = useCallback((delta: -1 | 1) => {
+    if (!visible || renamingTabId || paletteOpen) return;
+    store.getState().cycleTab(delta, scopedTabs);
+  }, [paletteOpen, renamingTabId, scopedTabs, store, visible]);
+
   useImperativeHandle(tabSelectorRef, () => selectTabByIndex, [selectTabByIndex]);
 
   // Listen for Cmd+W routed from App.tsx / desktop_menu.rs and external open-at-cwd requests
@@ -1123,16 +1128,16 @@ export function TerminalWorkspace({
         if (!event.repeat) selectTabByIndex(tabDigit - 1, tabDigit === 9);
         return;
       }
-      const bracketDir = tabCycleBracketDirection(event, apple);
+      const bracketDir = commandBracketDirection(event, apple);
       if (bracketDir !== null) {
         event.preventDefault();
-        if (!event.repeat) store.getState().cycleTab(bracketDir);
+        if (!event.repeat) cycleTab(bracketDir);
         return;
       }
       if (event.keyCode === 229) return;
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
         event.preventDefault();
-        if (!event.repeat) store.getState().cycleTab(event.shiftKey ? -1 : 1);
+        if (!event.repeat) cycleTab(event.shiftKey ? -1 : 1);
         return;
       }
       if ((apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
@@ -1151,7 +1156,7 @@ export function TerminalWorkspace({
       window.removeEventListener("nodalstudio:terminal-open-at", onOpenAtEvent);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [handleCloseActive, handleCreateTab, selectTabByIndex, store, visible]);
+  }, [cycleTab, handleCloseActive, handleCreateTab, selectTabByIndex, store, visible]);
 
   const hostActions = useMemo<TerminalHostActions>(
     () => ({
@@ -1166,7 +1171,7 @@ export function TerminalWorkspace({
         const currentTabId = store.getState().activeTabId;
         if (currentTabId) store.getState().setRenamingTabId(currentTabId);
       },
-      onCycleTab: (delta) => store.getState().cycleTab(delta),
+      onCycleTab: cycleTab,
       onSelectTabByIndex: selectTabByIndex,
       onFocusAdjacent: (direction: FocusDirection) => {
         const nextPaneId = store.getState().focusAdjacentPane(direction);
@@ -1182,7 +1187,7 @@ export function TerminalWorkspace({
       },
       onOpenCommandPalette: () => setPaletteOpen(true),
     }),
-    [handleCloseActive, handleSplitPane, selectTabByIndex, store],
+    [cycleTab, handleCloseActive, handleSplitPane, selectTabByIndex, store],
   );
 
   const openTabMenu = useCallback(

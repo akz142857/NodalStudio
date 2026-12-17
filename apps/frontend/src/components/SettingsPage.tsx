@@ -1190,8 +1190,8 @@ function SettingsContent({
                 {[
                   ...codeShortcutRows,
                   ...(usesAppleKeyboard() ? [
-                    ["settings.codeShortcut.previous", "Mod+Shift+["] as const,
-                    ["settings.codeShortcut.next", "Mod+Shift+]"] as const,
+                    ["settings.codeShortcut.previous", "Mod+[", "Mod+Shift+["] as const,
+                    ["settings.codeShortcut.next", "Mod+]", "Mod+Shift+]"] as const,
                   ] : []),
                   ["settings.shortcut.switchTabByIndex", tabIndexShortcutBinding()] as const,
                   ["codeReview.definitionBack", usesAppleKeyboard() ? CODE_SHORTCUTS["definition-back"] : "Alt+ArrowLeft"] as const,
@@ -1233,8 +1233,8 @@ function SettingsContent({
                     ["settings.terminalShortcut.workspace", "Ctrl+Mod+1–9"] as const,
                   ] : []),
                   ["settings.terminalShortcut.closePaneOrTab", usesAppleKeyboard() ? "Mod+W" : "Ctrl+Shift+W"],
-                  ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+["] : [])],
-                  ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+Shift+]"] : [])],
+                  ["settings.codeShortcut.previous", "Ctrl+Shift+Tab", ...(usesAppleKeyboard() ? ["Mod+[", "Mod+Shift+["] : [])],
+                  ["settings.codeShortcut.next", "Ctrl+Tab", ...(usesAppleKeyboard() ? ["Mod+]", "Mod+Shift+]"] : [])],
                   ["settings.shortcut.switchTabByIndex", tabIndexShortcutBinding()],
                   ["settings.terminalShortcut.splitRight", usesAppleKeyboard() ? "Mod+D" : "Ctrl+Shift+D"],
                   ["settings.terminalShortcut.splitDown", usesAppleKeyboard() ? "Mod+Shift+D" : "Ctrl+Shift+E"],

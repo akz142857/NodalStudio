@@ -860,6 +860,43 @@ it("refreshes external staging and commits while keeping the current Source read
   expect(refresh).toBeEnabled();
 }, 12_000);
 
+it("cycles Code file tabs with Command brackets before the editor can change indentation", async () => {
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  try {
+    const project = { id: "brackets", key: "brackets", name: "Brackets", git: "folder", baseline: null } as const;
+    renderWorkspace({
+      current: () => Promise.resolve(project),
+      choose: () => Promise.resolve(null),
+      changes: () => Promise.resolve({ files: [], limited: false }),
+      directory: () => Promise.resolve({ entries: [{ name: "main.py", path: "main.py", directory: false }], limited: false }),
+      file: () => Promise.resolve({ before: null, after: { state: "text", text: "pass" }, evidence: null, indexOnly: false }),
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "main.py" }));
+    await screen.findByRole("textbox", { name: "main.py" });
+    const newDraft = screen.getByRole("button", { name: "New code draft" });
+    fireEvent.click(newDraft);
+    fireEvent.click(newDraft);
+    const draft = screen.getByRole("textbox", { name: "Untitled-2" });
+    const editor = EditorView.findFromDOM(draft)!;
+    act(() => editor.dispatch({ changes: { from: 0, insert: "  keep this" } }));
+    const tabs = within(screen.getByRole("navigation", { name: "Open files" }));
+    const right = { key: "]", code: "BracketRight", metaKey: true };
+    const left = { key: "[", code: "BracketLeft", metaKey: true };
+    expect(fireEvent.keyDown(draft, { ...right, repeat: true })).toBe(false);
+    expect(tabs.getByRole("button", { name: "Untitled-2" })).toHaveAttribute("aria-current", "true");
+    expect(fireEvent.keyDown(draft, right)).toBe(false);
+    const first = tabs.getByRole("button", { name: "main.py" });
+    expect(first).toHaveAttribute("aria-current", "true");
+    fireEvent.keyDown(first, left);
+    const restored = screen.getByRole("textbox", { name: "Untitled-2" });
+    expect(EditorView.findFromDOM(restored)!.state.doc.toString()).toBe("  keep this");
+    fireEvent.keyDown(restored, left);
+    expect(tabs.getByRole("button", { name: "Untitled-1" })).toHaveAttribute("aria-current", "true");
+  } finally {
+    platform.mockRestore();
+  }
+});
+
 it("uses Code shortcuts for navigation and keeps untitled text out of project file reads", async () => {
   const project = { id: "shortcuts", key: "shortcuts", name: "Keyboard project", git: "folder", baseline: null } as const;
   const file = vi.fn<CodeReviewPlatform["file"]>().mockResolvedValue({

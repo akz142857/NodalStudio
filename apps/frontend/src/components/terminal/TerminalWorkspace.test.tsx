@@ -545,6 +545,36 @@ describe("TerminalWorkspace", () => {
     expect(mocks.write).not.toHaveBeenCalled();
   });
 
+  it("cycles visible tabs once per Command bracket press without sending brackets to the shell", async () => {
+    const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      render(<Harness api={api} />);
+      await screen.findByRole("tab");
+      for (const count of [2, 3]) {
+        fireEvent.click(screen.getByRole("button", { name: "New Terminal" }));
+        await waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(count));
+      }
+      const [first, second, third] = screen.getAllByRole("tab");
+      const right = { key: "]", code: "BracketRight", metaKey: true, cancelable: true };
+      for (const type of ["keydown", "keypress", "keyup"]) {
+        const event = new KeyboardEvent(type, right);
+        act(() => { expect(keyboardHandlers[2](event)).toBe(false); });
+        expect(event.defaultPrevented).toBe(true);
+      }
+      expect(first).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(first, { ...right, repeat: true });
+      expect(first).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(first, { key: "[", metaKey: true });
+      expect(third).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(third, { key: "[", metaKey: true });
+      expect(second).toHaveAttribute("aria-selected", "true");
+      expect(mocks.write).not.toHaveBeenCalled();
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("cycles macOS tabs with shifted brackets and closes only one pane per key press", async () => {
     const platform = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
     try {
@@ -947,6 +977,14 @@ describe("TerminalWorkspace", () => {
     fireEvent.keyDown(document.activeElement!, { key: "1", metaKey: true });
     expect(screen.getByRole("tab", { name: "HomeMini" })).toHaveAttribute("aria-selected", "true");
     expect(switchWorkspace).not.toHaveBeenCalled();
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      fireEvent.keyDown(remote, { key: "[", metaKey: true });
+      expect(screen.getByRole("tab", { name: "HomeMini 2" })).toHaveAttribute("aria-selected", "true");
+      expect(remote).toHaveAttribute("aria-pressed", "true");
+    } finally {
+      platform.mockRestore();
+    }
     fireEvent.click(local);
     expect(screen.getAllByRole("tab")).toHaveLength(1);
     expect(local).toHaveAttribute("aria-pressed", "true");
