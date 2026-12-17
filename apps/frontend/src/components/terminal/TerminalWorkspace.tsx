@@ -17,7 +17,7 @@ import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/set
 import type { TerminalCommandRiskAssessment, TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
 import { stripTerminalControlChars } from "../agents/renderer";
-import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
+import { buildTerminalAttachment, formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { IconButton } from "../IconButton";
 import { SidebarRail } from "../SidebarRail";
 import { QUIT_CONFIRM_MS } from "../ConfirmQuitShortcut";
@@ -97,14 +97,16 @@ export interface TerminalWorkspaceProps {
   detailsOpen?: boolean;
   onCloseDetails?: () => void;
   onOpenTerminalSettings?: () => void;
+  inlineAiOffline?: boolean;
+  onOpenAiSettings?: () => void;
   visible: boolean;
   settings?: TerminalSettings;
   browserBridgeSettings?: BrowserBridgeSettings;
   activeProjectName?: string;
   codeNavigation?: TerminalCodeNavigation;
   codeReview?: Pick<CodeReviewPlatform, "file">;
-  onSendToAgent?: (prompt: string, notice?: string) => void;
-  onSendAttachmentToAgent?: (payload: TerminalAgentHandoffPayload) => void;
+  onSendToAgent?: (prompt: string, notice?: string) => boolean | void;
+  onSendAttachmentToAgent?: (payload: TerminalAgentHandoffPayload) => boolean | void;
   openRequest?: TerminalOpenRequest;
   onConsumeOpenRequest?: (id: number) => void;
 }
@@ -130,6 +132,8 @@ export function TerminalWorkspace({
   detailsOpen,
   onCloseDetails,
   onOpenTerminalSettings,
+  inlineAiOffline,
+  onOpenAiSettings,
   visible,
   settings = DEFAULT_TERMINAL_SETTINGS,
   browserBridgeSettings,
@@ -217,6 +221,7 @@ export function TerminalWorkspace({
   const [hostKeyModalHost, setHostKeyModalHost] = useState<SshHostProfile | null>(null);
   const [privilegeModalTarget, setPrivilegeModalTarget] = useState<{ scopeId: string; label: string } | null>(null);
   const [privilegeStatusByScope, setPrivilegeStatusByScope] = useState<Record<string, PrivilegeSecretStatus>>({});
+  const privilegeStatusReads = useRef(new Map<string, object>());
   const [tabScope, setTabScope] = useState<string>("all");
   const [syncGroupsStore] = useState(createTerminalSyncGroupsStore);
   const syncGroups = useTerminalSyncGroupsStore(syncGroupsStore, (state) => state.groups);
@@ -321,7 +326,7 @@ export function TerminalWorkspace({
     switchToWorkspace: boolean,
   ) => {
     const ctrl = controllersRef.current.get(pane.paneId);
-    const read = ctrl?.readCommandOutput?.(cmd.id);
+    const read = ctrl?.readCommandOutput?.(cmd.id, { maxChars: MAX_TERMINAL_EVIDENCE_CHARS });
     if (!read?.ok) {
       showToast(t("terminal.history.outputEvicted"));
       return;
@@ -336,28 +341,23 @@ export function TerminalWorkspace({
       cwd: cmd.cwd ?? pane.cwd,
       isRemote,
       exitCode: cmd.exitCode,
+      preTruncated: Boolean(read.omittedLines),
       titleFallback: `#${cmd.seq}`,
     });
-    const meta = [
-      attachment.meta.commandText ? `\`${attachment.meta.commandText}\`` : "",
-      (cmd.cwd ?? pane.cwd) ? `${t("terminal.detailsDirectory")}: \`${cmd.cwd ?? pane.cwd}\`` : "",
-      cmd.exitCode !== undefined ? `${t("terminal.detailsCommandExitCode")}: \`${cmd.exitCode}\`` : "",
-    ].filter(Boolean).join(" · ");
-    const prompt = `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}\n\n\`\`\`text\n${attachment.excerpt}\n\`\`\``;
     const notice = switchToWorkspace
       ? t("terminal.paneMenu.sentToAgent")
       : t("terminal.paneMenu.addedToAgentDraft");
     if (onSendAttachmentToAgent) {
       onSendAttachmentToAgent({
         attachment,
-        prompt,
+        prompt: "",
         notice,
         switchToWorkspace,
         cwd: isRemote ? undefined : (cmd.cwd ?? pane.cwd),
       });
       if (!switchToWorkspace) showToast(notice);
     } else {
-      onSendToAgent?.(prompt, notice);
+      onSendToAgent?.(t("terminal.paneMenu.agentCommandLead") + formatAttachmentsForPrompt([attachment]), notice);
     }
   }, [onSendAttachmentToAgent, onSendToAgent, showToast, t]);
 
@@ -927,14 +927,25 @@ export function TerminalWorkspace({
   const activePrivilegeScopeId = activePane?.sshHostId ?? "local";
   useEffect(() => {
     if (!visible || !opsApi || typeof opsApi.hasPrivilegeSecret !== "function") return;
-    let active = true;
     const scopeId = activePrivilegeScopeId;
+    const read = {};
+    const reads = privilegeStatusReads.current;
+    reads.set(scopeId, read);
     void opsApi.hasPrivilegeSecret(scopeId).then((status) => {
-      if (active) {
+      if (reads.get(scopeId) === read) {
         setPrivilegeStatusByScope((prev) => ({ ...prev, [scopeId]: status }));
       }
-    }).catch(() => {});
-    return () => { active = false; };
+    }).catch(() => {
+      if (reads.get(scopeId) !== read) return;
+      setPrivilegeStatusByScope((prev) => {
+        const next = { ...prev };
+        delete next[scopeId];
+        return next;
+      });
+    });
+    return () => {
+      if (reads.get(scopeId) === read) reads.delete(scopeId);
+    };
   }, [activePrivilegeScopeId, opsApi, visible]);
 
   const tabScopeOptions = useMemo(() => {
@@ -1512,6 +1523,8 @@ export function TerminalWorkspace({
                         onOpenMarkdown={codeReview ? (document) => store.getState().openMarkdownTab(tab.id, pane.paneId, document) : undefined}
                         onSendToAgent={onSendToAgent}
                         onSendAttachmentToAgent={onSendAttachmentToAgent}
+                        inlineAiOffline={inlineAiOffline}
+                        onOpenAiSettings={onOpenAiSettings}
                         onCommandHistoryChange={syncPaneCommandHistory}
                         hostActions={hostActions}
                         registerController={registerController}
@@ -1803,14 +1816,13 @@ export function TerminalWorkspace({
           <TerminalPrivilegeModal
             scopeId={privilegeModalTarget.scopeId}
             targetLabel={privilegeModalTarget.label}
-            hasPrivilegeSecret={(scopeId) => opsApi.hasPrivilegeSecret!(scopeId)}
-            savePrivilegeSecret={(scopeId, kind, secret) => opsApi.savePrivilegeSecret!(scopeId, kind, secret)}
-            deletePrivilegeSecret={(scopeId, kind) => opsApi.deletePrivilegeSecret!(scopeId, kind)}
-            onUpdated={() => {
+            hasPrivilegeSecret={opsApi.hasPrivilegeSecret}
+            savePrivilegeSecret={opsApi.savePrivilegeSecret}
+            deletePrivilegeSecret={opsApi.deletePrivilegeSecret}
+            onUpdated={(status) => {
               const scopeId = privilegeModalTarget.scopeId;
-              void opsApi.hasPrivilegeSecret?.(scopeId).then((st) => {
-                setPrivilegeStatusByScope((prev) => ({ ...prev, [scopeId]: st }));
-              }).catch(() => {});
+              privilegeStatusReads.current.delete(scopeId);
+              setPrivilegeStatusByScope((prev) => ({ ...prev, [scopeId]: status }));
             }}
             onClose={() => setPrivilegeModalTarget(null)}
           />
@@ -1862,7 +1874,7 @@ export function TerminalWorkspace({
               onClick={() => {
                 const ctrl = controllersRef.current.get(activePane.paneId);
                 const latestCmd = ctrl?.listCommands?.().at(-1);
-                const readResult = latestCmd ? ctrl?.readCommandOutput?.(latestCmd.id) : undefined;
+                const readResult = latestCmd ? ctrl?.readCommandOutput?.(latestCmd.id, { maxChars: MAX_TERMINAL_EVIDENCE_CHARS }) : undefined;
                 const raw = readResult?.ok
                   ? readResult.text.trim()
                   : (ctrl?.getLastCommandOutput?.()?.trim() ?? "");
@@ -1877,26 +1889,19 @@ export function TerminalWorkspace({
                   cwd: effectiveCwd,
                   isRemote: remotePane,
                   exitCode: effectiveExit,
+                  preTruncated: Boolean(readResult?.ok && readResult.omittedLines),
                   titleFallback: latestCmd ? `#${latestCmd.seq}` : t("terminal.history.commandFallback"),
                 });
-                const meta = [
-                  latestCmd?.commandText ? `\`${latestCmd.commandText}\`` : "",
-                  effectiveCwd ? `${t("terminal.detailsDirectory")}: \`${effectiveCwd}\`` : "",
-                  `${t("terminal.detailsCommandExitCode")}: \`${effectiveExit}\``,
-                ].filter(Boolean).join(" · ");
-                const prompt = raw
-                  ? `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}\n\n\`\`\`text\n${attachment.excerpt}\n\`\`\``
-                  : `${t("terminal.paneMenu.agentCommandLead")}\n\n${meta}`;
                 if (onSendAttachmentToAgent) {
                   onSendAttachmentToAgent({
                     attachment,
-                    prompt,
+                    prompt: "",
                     notice: t("terminal.paneMenu.sentToAgent"),
                     switchToWorkspace: true,
                     cwd: remotePane ? undefined : effectiveCwd,
                   });
                 } else {
-                  onSendToAgent?.(prompt, t("terminal.paneMenu.sentToAgent"));
+                  onSendToAgent?.(t("terminal.paneMenu.agentCommandLead") + formatAttachmentsForPrompt([attachment]), t("terminal.paneMenu.sentToAgent"));
                 }
               }}
             >

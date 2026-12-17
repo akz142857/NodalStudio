@@ -137,5 +137,5 @@ export interface TerminalPaneController {
   getLastCommandOutput?(): string | undefined;
   listCommands?(): TerminalCommandSummary[];
   selectCommand?(id: string): boolean;
-  readCommandOutput?(id: string): TerminalCommandOutputResult;
+  readCommandOutput?(id: string, options?: { maxChars?: number }): TerminalCommandOutputResult;
 }

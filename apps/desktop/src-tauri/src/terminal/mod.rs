@@ -73,7 +73,7 @@ pub(crate) struct TerminalRevokeFolderResult {
 pub(crate) struct SshTerminalResources {
     control_dir: Option<tempfile::TempDir>,
     cancellation: tokio_util::sync::CancellationToken,
-    _host: PreparedSshHost,
+    host: PreparedSshHost,
     _askpass: Option<crate::connection_security::OpsAskpass>,
 }
 
@@ -567,7 +567,7 @@ pub(crate) async fn terminal_spawn(
                 Some(SshTerminalResources {
                     control_dir,
                     cancellation: tokio_util::sync::CancellationToken::new(),
-                    _host: prepared,
+                    host: prepared,
                     _askpass: askpass,
                 }),
                 metadata,

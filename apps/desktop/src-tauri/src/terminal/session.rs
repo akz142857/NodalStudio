@@ -626,6 +626,10 @@ impl PtySession {
         self.reaped.load(Ordering::Acquire)
     }
 
+    pub(crate) fn ssh_host_id(&self) -> Option<Uuid> {
+        self.ssh_resources.as_ref().map(|ssh| ssh.host.profile.id)
+    }
+
     pub(super) fn can_open_ssh_channel(&self) -> bool {
         self.ssh_resources
             .as_ref()

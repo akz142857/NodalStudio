@@ -76,7 +76,7 @@ export type AgentDraftAttachment =
     };
 
 export interface TerminalAgentHandoffPayload {
-  attachment: Extract<AgentDraftAttachment, { kind: "terminal_command" | "terminal_selection" }>;
+  attachment?: Extract<AgentDraftAttachment, { kind: "terminal_command" | "terminal_selection" }>;
   prompt: string;
   notice?: string;
   switchToWorkspace?: boolean;
@@ -91,46 +91,74 @@ export interface CodeReviewAgentHandoffPayload {
   worktreePath?: string | null;
 }
 
-const MAX_TERMINAL_EVIDENCE_CHARS = 8000;
+export const MAX_TERMINAL_EVIDENCE_CHARS = 8000;
 const HEAD_SLICE_CHARS = 1500;
 
 interface RedactionRule {
+  guard?: (text: string) => boolean;
   pattern: RegExp;
-  replace: (...args: string[]) => string;
+  replace: (match: string, p1?: string, p2?: string, p3?: string) => string;
 }
+
+const hasPrivateKey = (text: string) => text.includes("PRIVATE KEY");
+const hasUrlCreds = (text: string) => text.includes("://") && text.includes("@");
+const hasColon = (text: string) => text.includes(":");
+const hasKvDelimiter = (text: string) => text.includes("=") || text.includes(":");
 
 const SECRET_REDACTION_RULES: readonly RedactionRule[] = [
   {
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,16384}?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    guard: hasPrivateKey,
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,16384}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g,
     replace: () => "[REDACTED:PRIVATE_KEY]",
   },
   {
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g,
+    guard: hasPrivateKey,
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*$/g,
     replace: () => "[REDACTED:PRIVATE_KEY]",
   },
   {
-    pattern: /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
-    replace: () => "[REDACTED:GITHUB_TOKEN]",
+    guard: (text) => text.includes("-----END ") && hasPrivateKey(text),
+    pattern: /^[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/,
+    replace: (match) => {
+      const markerIdx = match.lastIndexOf("\n… [");
+      if (markerIdx >= 0) {
+        const markerEnd = match.indexOf("] …\n", markerIdx);
+        if (markerEnd >= 0) return `${match.slice(0, markerEnd + 4)}[REDACTED:PRIVATE_KEY]`;
+      }
+      return "[REDACTED:PRIVATE_KEY]";
+    },
   },
   {
-    pattern: /\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
-    replace: () => "[REDACTED:API_KEY]",
+    guard: hasColon,
+    pattern: /((?:(?:proxy-)?authorization\s*:\s*(?:bearer|basic|token|apikey|digest)[ \t]+|(?:x-api-key|x-auth-token|(?:set-)?cookie)\s*:[ \t]*))(?![ \t]*\[REDACTED:)[^\s\r\n][^\r\n]*/gim,
+    replace: (_match, prefix = "") => `${prefix}[REDACTED:TOKEN]`,
   },
   {
-    pattern: /\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g,
-    replace: () => "[REDACTED:AWS_KEY]",
+    guard: (text) => text.includes("_") || text.includes("-") || text.includes("AIza") || text.includes("AKIA") || text.includes("ASIA") || text.includes("eyJ"),
+    pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g,
+    replace: (match) => {
+      if (match.startsWith("gh") || match.startsWith("github_pat_")) return "[REDACTED:GITHUB_TOKEN]";
+      if (match.startsWith("AKIA") || match.startsWith("ASIA")) return "[REDACTED:AWS_KEY]";
+      return "[REDACTED:API_KEY]";
+    },
   },
   {
-    pattern: /\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{12,}(?=$|[\s"'`,;])/gi,
-    replace: (_match, prefix) => `${prefix}[REDACTED:TOKEN]`,
+    guard: (text) => text.includes(" "),
+    pattern: /\b((?:Bearer|Basic)[ \t]+)(?![ \t]*\[REDACTED:)[A-Za-z0-9._~+/=-]{12,}(?=$|[\s"'`,;])/gi,
+    replace: (_match, prefix = "") => `${prefix}[REDACTED:TOKEN]`,
   },
   {
-    pattern: /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{1,15}:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
-    replace: (_match, prefix, _secret, at) => `${prefix}[REDACTED:PASSWORD]${at}`,
+    guard: hasUrlCreds,
+    pattern: /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{1,15}:\/\/[^/\s:@]*:)(?!\[REDACTED:)([^/\s@]+)(@)/gi,
+    replace: (_match, prefix = "", _secret, at = "@") => `${prefix}[REDACTED:PASSWORD]${at}`,
   },
   {
-    pattern: /((?:^|[\s"'`,;(])(?:[A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET(?:_KEY)?|API_?KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET)\b\s*[:=]\s*["']?)([^\s"'`,;]{6,})(["']?)/gi,
-    replace: (_match, prefix, _secret, suffix) => `${prefix}[REDACTED:SECRET]${suffix}`,
+    guard: hasKvDelimiter,
+    pattern: /((?:^|[\s"'`,;({[?&])(?:[A-Z0-9_-]*)?(?:PASSWORD|PASSWD|SECRET(?:_KEY)?|API[-_]?KEY|ACCESS[-_]?TOKEN|REFRESH[-_]?TOKEN|AUTH[-_]?TOKEN|SESSION[-_]?TOKEN|BEARER[-_]?TOKEN|PRIVATE[-_]?KEY|CLIENT[-_]?SECRET|_TOKEN)\b["']?[ \t]*[:=][ \t]*)(?![ \t]*["']?\[REDACTED:)("(?:\\[^\r\n]|[^"\\\r\n])*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s"'`,;&}\]]+)/gim,
+    replace: (_match, prefix = "", value = "") => {
+      const quote = value[0] === '"' || value[0] === "'" ? value[0] : "";
+      return `${prefix}${quote}[REDACTED:SECRET]${quote}`;
+    },
   },
 ];
 
@@ -139,11 +167,11 @@ export function redactSensitiveEvidence(raw: string): { text: string; redactedCo
   let text = raw;
   let redactedCount = 0;
   for (const rule of SECRET_REDACTION_RULES) {
+    if (rule.guard && !rule.guard(text)) continue;
     rule.pattern.lastIndex = 0;
-    text = text.replace(rule.pattern, (...args: unknown[]) => {
+    text = text.replace(rule.pattern, (match, p1?: string, p2?: string, p3?: string) => {
       redactedCount += 1;
-      const stringArgs = args.filter((item): item is string => typeof item === "string");
-      return rule.replace(...stringArgs);
+      return rule.replace(match, p1, p2, p3);
     });
   }
   return { text, redactedCount };
@@ -155,7 +183,10 @@ export function clipTerminalEvidence(
   maxChars = MAX_TERMINAL_EVIDENCE_CHARS,
 ): { text: string; truncated: boolean } {
   const budget = Math.max(0, Math.floor(maxChars));
-  const cleaned = stripTerminalControlChars(raw).trim();
+  return clipCleanTerminalEvidence(stripTerminalControlChars(raw).trim(), budget);
+}
+
+function clipCleanTerminalEvidence(cleaned: string, budget: number): { text: string; truncated: boolean } {
   if (cleaned.length <= budget) {
     return { text: cleaned, truncated: false };
   }
@@ -178,10 +209,16 @@ export function clipTerminalEvidence(
   };
 }
 
-function safeMarkdownFence(body: string): string {
-  const matches = body.match(/`{3,}/g);
-  const longest = matches ? Math.max(...matches.map((run) => run.length)) : 2;
-  return "`".repeat(Math.max(3, longest + 1));
+function safeMarkdownFence(body: string, minLength = 3): string {
+  let longest = minLength - 1;
+  for (const run of body.matchAll(/`+/g)) longest = Math.max(longest, run[0].length);
+  return "`".repeat(longest + 1);
+}
+
+function inlineEvidence(text: string) {
+  const value = text.replace(/[\r\n]+/g, " ");
+  const fence = safeMarkdownFence(value, 1);
+  return value.includes("`") ? `${fence} ${value} ${fence}` : `${fence}${value}${fence}`;
 }
 
 export function buildTerminalAttachment(input: {
@@ -194,12 +231,13 @@ export function buildTerminalAttachment(input: {
   isRemote?: boolean;
   exitCode?: number;
   titleFallback: string;
+  preTruncated?: boolean;
 }): Extract<AgentDraftAttachment, { kind: "terminal_command" | "terminal_selection" }> {
   // Always strip control chars and redact secrets BEFORE clipping so keys/tokens
   // spanning the omitted middle can never escape redaction.
   const cleanedRaw = stripTerminalControlChars(input.rawText);
   const redactedBody = redactSensitiveEvidence(cleanedRaw);
-  const clipped = clipTerminalEvidence(redactedBody.text);
+  const clipped = clipCleanTerminalEvidence(redactedBody.text.trim(), MAX_TERMINAL_EVIDENCE_CHARS);
 
   const cleanedCmd = input.commandText
     ? stripTerminalControlChars(input.commandText).trim().replace(/\s+/g, " ")
@@ -209,6 +247,7 @@ export function buildTerminalAttachment(input: {
   const compactCmd = safeCommandText?.slice(0, 64);
   const totalRedacted = redactedBody.redactedCount + (redactedCmd?.redactedCount ?? 0);
 
+  const redactedCwd = input.cwd ? redactSensitiveEvidence(stripTerminalControlChars(input.cwd).trim()) : null;
   const titleParts = [
     compactCmd || input.titleFallback,
     input.kind === "terminal_command" && input.exitCode !== undefined
@@ -222,13 +261,13 @@ export function buildTerminalAttachment(input: {
     kind: input.kind,
     title: titleParts.join(" · "),
     excerpt: clipped.text,
-    truncated: clipped.truncated,
-    redactedCount: totalRedacted,
+    truncated: clipped.truncated || Boolean(input.preTruncated),
+    redactedCount: totalRedacted + (redactedCwd?.redactedCount ?? 0),
     meta: {
       paneId: input.paneId,
       commandId: input.commandId,
       commandText: safeCommandText,
-      cwd: input.cwd,
+      cwd: redactedCwd?.text,
       isRemote: input.isRemote,
       exitCode: input.exitCode,
       capturedAt: new Date().toISOString(),
@@ -242,9 +281,9 @@ export function formatAttachmentsForPrompt(attachments: readonly AgentDraftAttac
   for (const item of attachments) {
     if (item.kind === "terminal_command" || item.kind === "terminal_selection") {
       const metaParts: string[] = [];
-      if (item.meta.commandText) metaParts.push(`Command: \`${item.meta.commandText.replace(/`/g, "\\`")}\``);
+      if (item.meta.commandText) metaParts.push(`Command: ${inlineEvidence(item.meta.commandText)}`);
       if (item.meta.cwd) {
-        metaParts.push(`${item.meta.isRemote ? "Remote Directory" : "Directory"}: \`${item.meta.cwd}\``);
+        metaParts.push(`${item.meta.isRemote ? "Remote Directory" : "Directory"}: ${inlineEvidence(item.meta.cwd)}`);
       }
       if (item.meta.exitCode !== undefined) metaParts.push(`Exit code: \`${item.meta.exitCode}\``);
       if (item.redactedCount > 0) metaParts.push(`Redacted secrets: ${item.redactedCount}`);

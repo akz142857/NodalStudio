@@ -5,16 +5,22 @@ import { useI18n } from "../../i18n";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import type { TerminalSettings } from "../../platform/settings-types";
 import type { TerminalPlatform } from "../../platform/terminal";
+import type { TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { ActionIcon } from "../ActionIcon";
 import { TerminalPane, type TerminalHostActions } from "./TerminalPane";
 import type { TerminalPaneModel } from "./terminal-types";
 
 const DEFAULT_DRAWER_SETTINGS: TerminalSettings = defaultAppSettings().terminal!;
 const NOOP = () => {};
+const MIN_DRAWER_HEIGHT = 160;
 
 export interface TerminalQuickDrawerProps {
   api: TerminalPlatform;
   settings?: TerminalSettings;
+  inlineAiOffline?: boolean;
+  onOpenAiSettings?: () => void;
+  onSendToAgent?: (prompt: string, notice?: string) => boolean | void;
+  onSendAttachmentToAgent?: (payload: TerminalAgentHandoffPayload) => boolean | void;
   visible: boolean;
   onExpandToTerminalMode: () => void;
   onClose: () => void;
@@ -23,6 +29,10 @@ export interface TerminalQuickDrawerProps {
 export function TerminalQuickDrawer({
   api,
   settings = DEFAULT_DRAWER_SETTINGS,
+  inlineAiOffline,
+  onOpenAiSettings,
+  onSendToAgent,
+  onSendAttachmentToAgent,
   visible,
   onExpandToTerminalMode,
   onClose,
@@ -30,6 +40,7 @@ export function TerminalQuickDrawer({
   const { t } = useI18n();
   const colorMode = useResolvedTheme();
   const [height, setHeight] = useState(260);
+  const drawerRef = useRef<HTMLElement>(null);
   const cleanupDragRef = useRef<(() => void) | undefined>(undefined);
   const [pane, setPane] = useState<TerminalPaneModel>(() => ({
     paneId: "quick-drawer-pane",
@@ -72,8 +83,12 @@ export function TerminalQuickDrawer({
     }));
   }, []);
 
+  const maxDrawerHeight = () => Math.max(220, Math.min(540, Math.floor(window.innerHeight * 0.7)));
+  const clampDrawerHeight = (value: number) => Math.max(MIN_DRAWER_HEIGHT, Math.min(maxDrawerHeight(), Math.round(value)));
+
   return (
     <section
+      ref={drawerRef}
       className="terminal-quick-drawer ds-surface"
       aria-label={t("terminal.quickDrawer.title")}
       hidden={!visible}
@@ -82,23 +97,55 @@ export function TerminalQuickDrawer({
       <div
         className="terminal-quick-drawer-resizer"
         role="separator"
+        tabIndex={0}
         aria-orientation="horizontal"
+        aria-valuemin={MIN_DRAWER_HEIGHT}
+        aria-valuemax={540}
+        aria-valuenow={height}
         aria-label={t("terminal.quickDrawer.resize")}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setHeight((prev) => clampDrawerHeight(prev + 16));
+          } else if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setHeight((prev) => clampDrawerHeight(prev - 16));
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            setHeight(MIN_DRAWER_HEIGHT);
+          } else if (event.key === "End") {
+            event.preventDefault();
+            setHeight(maxDrawerHeight());
+          }
+        }}
         onPointerDown={(event) => {
+          if (event.button !== 0) return;
           event.preventDefault();
           cleanupDragRef.current?.();
           const startY = event.clientY;
           const startHeight = height;
-          const maxHeight = Math.max(220, Math.min(540, Math.floor(window.innerHeight * 0.7)));
+          const maxHeight = maxDrawerHeight();
+          let pendingHeight = startHeight;
+          let frame = 0;
           const onMove = (move: PointerEvent) => {
-            const delta = startY - move.clientY;
-            setHeight(Math.max(160, Math.min(maxHeight, startHeight + delta)));
+            pendingHeight = Math.max(MIN_DRAWER_HEIGHT, Math.min(maxHeight, Math.round(startHeight + (startY - move.clientY))));
+            if (!frame) {
+              frame = requestAnimationFrame(() => {
+                frame = 0;
+                if (drawerRef.current) drawerRef.current.style.height = `${pendingHeight}px`;
+              });
+            }
           };
           const finish = () => {
+            if (frame) {
+              cancelAnimationFrame(frame);
+              frame = 0;
+            }
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", finish);
             window.removeEventListener("pointercancel", finish);
             cleanupDragRef.current = undefined;
+            setHeight(pendingHeight);
           };
           cleanupDragRef.current = finish;
           window.addEventListener("pointermove", onMove);
@@ -120,7 +167,7 @@ export function TerminalQuickDrawer({
             type="button"
             size="small"
             variant="ghost"
-            aria-label={t("terminal.findClose")}
+            aria-label={t("docs.close")}
             onClick={onClose}
           >
             <ActionIcon name="close" />
@@ -138,6 +185,10 @@ export function TerminalQuickDrawer({
           isSplit={false}
           isZoomed={false}
           searchOpen={false}
+          inlineAiOffline={inlineAiOffline}
+          onOpenAiSettings={onOpenAiSettings}
+          onSendToAgent={onSendToAgent}
+          onSendAttachmentToAgent={onSendAttachmentToAgent}
           hostActions={hostActions}
           registerController={NOOP}
           onFocusPane={NOOP}

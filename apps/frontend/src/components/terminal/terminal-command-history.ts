@@ -41,12 +41,19 @@ export interface TerminalCommandSummary {
 }
 
 export type TerminalCommandOutputResult =
-  | { ok: true; text: string; summary: TerminalCommandSummary }
+  | { ok: true; text: string; summary: TerminalCommandSummary; omittedLines?: number }
   | { ok: false; reason: "evicted" | "discarded" | "not_found"; summary?: TerminalCommandSummary };
+
+export interface TerminalCommandOutputOptions {
+  /** When set, reads only bounded head + tail windows directly from xterm scrollback in O(maxChars). */
+  maxChars?: number;
+}
 
 const maxCommands = 128;
 const maxWrappedRows = 128;
 const maxOscPayloadLen = 640;
+const pemExtensionBudget = 16_384;
+const pemBase64LineRe = /^[A-Za-z0-9+/=]{32,76}$/;
 
 function sanitizeSingleLine(raw: string): string {
   let out = "";
@@ -98,6 +105,7 @@ export function createTerminalCommandHistory(
   let running: Running | undefined;
   let candidate: { path: string; point: Point } | undefined;
   const completed: Completed[] = [];
+  let firstLiveIndex = 0;
   let lastCompleted: Completed | undefined;
   let selection: { id: string; viewportY: number } | undefined;
   let highlight: IDecoration | undefined;
@@ -155,7 +163,8 @@ export function createTerminalCommandHistory(
   }
 
   function prune() {
-    for (const command of completed) {
+    for (let index = firstLiveIndex; index < completed.length; index += 1) {
+      const command = completed[index];
       if (!command.evicted && (!command.start || !command.end || command.start.marker.isDisposed || command.end.marker.isDisposed)) {
         disposeMarkers(command, command.end);
         command.start = undefined;
@@ -166,8 +175,12 @@ export function createTerminalCommandHistory(
         if (selection?.id === command.id) resetNavigation();
       }
     }
+    while (firstLiveIndex < completed.length && completed[firstLiveIndex].evicted) {
+      firstLiveIndex += 1;
+    }
     while (completed.length > maxCommands) {
       const removed = completed.shift()!;
+      if (firstLiveIndex > 0) firstLiveIndex -= 1;
       disposeMarkers(removed, removed.end);
       if (selection?.id === removed.id) resetNavigation();
       if (lastCompleted?.id === removed.id) lastCompleted = undefined;
@@ -188,19 +201,136 @@ export function createTerminalCommandHistory(
     selection = undefined;
   }
 
+  function extractRowSlice(
+    buffer: Terminal["buffer"]["normal"],
+    line: NonNullable<ReturnType<Terminal["buffer"]["normal"]["getLine"]>>,
+    nextLine: ReturnType<Terminal["buffer"]["normal"]["getLine"]>,
+    row: number,
+    start: Point,
+    end: Point,
+  ): string {
+    const from = row === start.row ? start.column : 0;
+    let to: number;
+    let trimRight: boolean;
+    if (row === end.row) {
+      to = end.column;
+      trimRight = true;
+    } else if (nextLine?.isWrapped) {
+      trimRight = false;
+      to = nextLine.getCell(0)?.getWidth() === 2 && !line.getCell(term.cols - 1)?.getChars()
+        ? term.cols - 1
+        : term.cols;
+    } else {
+      trimRight = true;
+      to = term.cols;
+    }
+    return to > from ? line.translateToString(trimRight, from, to) : "";
+  }
+
   function extractTextBetween(start: Point, end: Point): string | undefined {
     const buffer = term.buffer.normal;
     const output: string[] = [];
+    let line = buffer.getLine(start.row);
+    let nextLine = start.row < end.row ? buffer.getLine(start.row + 1) : undefined;
     for (let row = start.row; row <= end.row; row += 1) {
-      const line = buffer.getLine(row);
       if (!line) return;
       if (row !== start.row && !line.isWrapped) output.push("\n");
-      const from = row === start.row ? start.column : 0;
-      const to = row === end.row ? end.column : terminalWrappedRowWidth(buffer, row, term.cols);
-      const trimRight = !(row < end.row && Boolean(buffer.getLine(row + 1)?.isWrapped));
-      if (to > from) output.push(line.translateToString(trimRight, from, to));
+      const chunk = extractRowSlice(buffer, line, nextLine, row, start, end);
+      if (chunk) output.push(chunk);
+      line = nextLine;
+      nextLine = row + 1 < end.row ? buffer.getLine(row + 2) : undefined;
     }
     return output.join("");
+  }
+
+  /**
+   * Extracts a bounded head + tail excerpt directly from xterm scrollback in O(maxChars) time,
+   * skipping middle rows without allocating strings or scanning them. Finishes complete logical
+   * lines and extends into the middle only when a PEM private key boundary is detected.
+   */
+  function extractBoundedTextBetween(
+    start: Point,
+    end: Point,
+    maxChars: number,
+  ): { text: string; omittedLines?: number } | undefined {
+    const buffer = term.buffer.normal;
+    const headBudget = Math.min(1400, Math.floor(maxChars * 0.22));
+    const tailBudget = Math.max(512, maxChars - headBudget - 120);
+
+    const headParts: string[] = [];
+    let headChars = 0;
+    let headEndRow = start.row - 1;
+    let headLimit = headBudget;
+    let headExtendedForPem = false;
+    let line = buffer.getLine(start.row);
+    let nextLine = start.row < end.row ? buffer.getLine(start.row + 1) : undefined;
+    for (let row = start.row; row <= end.row; row += 1) {
+      if (!line) return;
+      if (row !== start.row && !line.isWrapped) {
+        headParts.push("\n");
+        headChars += 1;
+      }
+      const chunk = extractRowSlice(buffer, line, nextLine, row, start, end);
+      if (chunk) {
+        headParts.push(chunk);
+        headChars += chunk.length;
+        if (!headExtendedForPem && chunk.includes("PRIVATE KEY")) {
+          headExtendedForPem = true;
+          headLimit = Math.max(headLimit, headChars + pemExtensionBudget);
+        }
+      }
+      headEndRow = row;
+      const endsLogicalLine = row === end.row || !nextLine?.isWrapped;
+      line = nextLine;
+      nextLine = row + 1 < end.row ? buffer.getLine(row + 2) : undefined;
+      if (headChars >= headLimit && endsLogicalLine) break;
+    }
+
+    if (headEndRow >= end.row) return { text: headParts.join("") };
+
+    const tailRows: { text: string; isWrapped: boolean }[] = [];
+    let tailChars = 0;
+    let tailStartRow = end.row + 1;
+    let tailLimit = tailBudget;
+    let tailExtendedForPem = false;
+    let curLine = buffer.getLine(end.row);
+    let afterLine: ReturnType<Terminal["buffer"]["normal"]["getLine"]> = undefined;
+    for (let row = end.row; row > headEndRow; row -= 1) {
+      if (!curLine) return;
+      const chunk = extractRowSlice(buffer, curLine, afterLine, row, start, end);
+      tailRows.push({ text: chunk, isWrapped: curLine.isWrapped });
+      tailChars += chunk.length + (curLine.isWrapped ? 0 : 1);
+      tailStartRow = row;
+      const startsLogicalLine = !curLine.isWrapped;
+      if (tailChars >= tailLimit && startsLogicalLine) {
+        if (!tailExtendedForPem && (pemBase64LineRe.test(chunk.trim()) || chunk.includes("PRIVATE KEY"))) {
+          tailExtendedForPem = true;
+          tailLimit = Math.max(tailLimit, tailChars + pemExtensionBudget);
+        } else {
+          break;
+        }
+      }
+      afterLine = curLine;
+      curLine = row - 1 > headEndRow ? buffer.getLine(row - 1) : undefined;
+    }
+
+    tailRows.reverse();
+    const tailParts: string[] = [];
+    for (let i = 0; i < tailRows.length; i += 1) {
+      const entry = tailRows[i];
+      if (i > 0 && !entry.isWrapped) tailParts.push("\n");
+      if (entry.text) tailParts.push(entry.text);
+    }
+
+    const omittedRows = tailStartRow - headEndRow - 1;
+    if (omittedRows <= 0) {
+      const joinSep = tailRows.length > 0 && !tailRows[0].isWrapped ? "\n" : "";
+      return { text: `${headParts.join("")}${joinSep}${tailParts.join("")}` };
+    }
+    return {
+      text: `${headParts.join("")}\n… [${omittedRows.toLocaleString()} lines omitted] …\n${tailParts.join("")}`,
+      omittedLines: omittedRows,
+    };
   }
 
   function fallbackCommandText(promptMarker: IMarker | undefined, startAnchor: Anchor | undefined): string | undefined {
@@ -410,7 +540,7 @@ export function createTerminalCommandHistory(
     if (lastCompleted && term.buffer.active.type === "normal") return range(lastCompleted);
   }
 
-  function readCommandOutput(id: string): TerminalCommandOutputResult {
+  function readCommandOutput(id: string, options?: TerminalCommandOutputOptions): TerminalCommandOutputResult {
     prune();
     const command = completed.find((entry) => entry.id === id);
     if (!command) return { ok: false, reason: "not_found" };
@@ -421,6 +551,11 @@ export function createTerminalCommandHistory(
     }
     const boundaries = range(command);
     if (!boundaries) return { ok: false, reason: "evicted", summary };
+    if (options?.maxChars !== undefined) {
+      const bounded = extractBoundedTextBetween(boundaries.start, boundaries.end, Math.max(0, options.maxChars));
+      if (!bounded) return { ok: false, reason: "evicted", summary };
+      return { ok: true, text: bounded.text, summary, omittedLines: bounded.omittedLines };
+    }
     const text = extractTextBetween(boundaries.start, boundaries.end);
     if (text === undefined) return { ok: false, reason: "evicted", summary };
     return { ok: true, text, summary };
@@ -457,6 +592,7 @@ export function createTerminalCommandHistory(
     clear(options?: { silent?: boolean }) {
       discardInFlight();
       for (const command of completed.splice(0)) disposeMarkers(command, command.end);
+      firstLiveIndex = 0;
       lastCompleted = undefined;
       generation += 1;
       resetNavigation();
@@ -486,6 +622,15 @@ export function createTerminalCommandHistory(
       prune();
       const latest = completed.at(-1);
       return latest ? summarize(latest) : undefined;
+    },
+    latestFailedCommand(): TerminalCommandSummary | undefined {
+      prune();
+      for (let index = completed.length - 1; index >= 0; index -= 1) {
+        const command = completed[index];
+        if (command.exitCode === undefined || command.exitCode === 0) continue;
+        const summary = summarize(command);
+        if (summary.hasLiveOutput) return summary;
+      }
     },
     listCommands(): TerminalCommandSummary[] {
       prune();

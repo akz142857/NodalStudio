@@ -11,6 +11,7 @@ import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/reac
 import { startTransition, useCallback, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { Button } from "../../design-system/Button";
+import { CodePanelDivider } from "../code-view/CodePanelDivider";
 import { useResolvedTheme } from "../../design-system/theme";
 import { PipelineDocumentHost } from "./pipeline-document-host";
 import { finishDrawerClose } from "./drawer-motion";
@@ -370,6 +371,9 @@ function buildContextPromptSuffix(params: {
 const PROVIDER_SESSIONS_STORAGE_KEY = "nodalstudio.agents.providerSessions.v1";
 const MAX_STORED_PROVIDER_SESSIONS = 120;
 const MAX_KEPT_TERMINALS = 8;
+const CONVERSATION_WIDTH_KEY = "nodalstudio:agents:conversation-width";
+const CONVERSATION_MIN_WIDTH = 440;
+const CONVERSATION_MAX_WIDTH = 2400;
 
 interface MountedTerminalEntry {
   key: string;
@@ -662,7 +666,7 @@ export function AgentsWorkspace({
 
   // Chat input, live streaming & lazy keep-alive terminal sessions
   const [handoffBySession, setHandoffBySession] = useState<Record<string, DraftOrigin[]>>({});
-  const [sendReview, setSendReview] = useState<{ target?: string; key: string; mode: "queue" | "interrupt" | "send" }>();
+  const [sendReview, setSendReview] = useState<{ target: string; key: string; mode: "queue" | "interrupt" | "send" }>();
   const [draftBySession, setDraftBySession] = useState<Record<string, string>>({});
   const [mentionsBySession, setMentionsBySession] = useState<Record<string, { text: string; mentions: readonly ComposerMention[] }>>({});
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>(
@@ -689,15 +693,23 @@ export function AgentsWorkspace({
   const [conversationCanvasRepoKey, setConversationCanvasRepoKey] = useState<string | null>(null);
   const [taskConversation, setTaskConversation] = useState<{ repoKey: string; roleId: string; activity: PipelineRoleActivity } | null>(null);
   const drawerRef = useRef<HTMLElement>(null);
+  const conversationLayout = useRef<HTMLDivElement>(null);
   const [drawerClosing, setDrawerClosing] = useState(false);
+  const [drawerExpanded, setDrawerExpanded] = useState(false);
+  const [drawerHiddenOn, setDrawerHiddenOn] = useState<"lead" | "board" | null>(null);
+  const [drawerWidth, setDrawerWidth] = useState(() =>
+    readPanelWidth(CONVERSATION_WIDTH_KEY, 740, CONVERSATION_MIN_WIDTH, CONVERSATION_MAX_WIDTH));
   const showConversationCanvas = useCallback((key: string | null) => {
     setDrawerClosing(false);
+    setDrawerHiddenOn(null);
+    if (!key) setDrawerExpanded(false);
     setDetailsTab(null);
     setTaskConversation(null);
     setConversationCanvasRepoKey(key);
   }, []);
   const drawerTrigger = useRef<HTMLElement | null>(null);
   const drawerClose = useRef<HTMLButtonElement | null>(null);
+  const restoreDrawerFocus = useRef(false);
   const [pipelineLocation, setPipelineLocation] = useState<{ repoKey: string; taskId: string } | null>(null);
   const conversationCanvasId = useId();
   const [locatedConversation, setLocatedConversation] = useState<{ repoKey: string; session: LocalAgentSession } | null>(null);
@@ -944,31 +956,6 @@ export function AgentsWorkspace({
   if (locatedConversation && (!visible || locatedConversation.repoKey !== repoKey)) setLocatedConversation(null);
   const showPipeline = pipelineSupported || (nativeSessionsEnabled && pipelineRuntime.isLoading);
   const pipelineOpen = showPipeline && conversationCanvasRepoKey !== repoKey;
-  const drawerOpen = showPipeline && (!pipelineOpen || taskConversation !== null);
-  useLayoutEffect(() => {
-    if (!drawerOpen) return;
-    const drawer = drawerRef.current;
-    if (drawerClosing) {
-      return finishDrawerClose(drawer, () => showConversationCanvas(null));
-    }
-    if (!drawer?.contains(document.activeElement)) drawerClose.current?.focus({ preventScroll: true });
-  }, [drawerOpen, drawerClosing, showConversationCanvas]);
-
-  useEffect(() => {
-    if (!drawerOpen || drawerClosing) return;
-    function dismissOutside(event: MouseEvent) {
-      const target = event.target;
-      if (!(target instanceof Element) || drawerRef.current?.contains(target)) return;
-      // Menus, pickers and modal sheets can be portaled outside the drawer.
-      if (target.closest('[role="dialog"], [role="alertdialog"], [role="listbox"], .schema-menu-surface, .agents-canvas-overlay')) return;
-      // Let the target handle its click first. A synchronous capture update
-      // can reset a controlled radio in WebKit before React sees its change.
-      // Opening another agent during this click supersedes the transition.
-      startTransition(() => setDrawerClosing(true));
-    }
-    document.addEventListener("click", dismissOutside, true);
-    return () => document.removeEventListener("click", dismissOutside, true);
-  }, [drawerOpen, drawerClosing]);
   const pipelineTask = pipelineAvailable && pipelineLocation?.repoKey === repoKey
     ? activeRepoTasks.find(task => task.repoKey === repoKey && task.id === pipelineLocation.taskId) : undefined;
   const discussionInputId = useId();
@@ -978,10 +965,57 @@ export function AgentsWorkspace({
   const discussionEnabled = canDiscuss && (discussionPref?.key === discussionKey
     ? discussionPref.enabled : localStorage.getItem(discussionKey) !== "0");
   const discussionOpen = discussionEnabled && !pipelineTask;
-  const discussion = useLeadDiscussion(repoKey, sessionProjectRoot, discussionEnabled);
+  const canvas = discussionOpen ? "lead" : "board";
+  const hasOpenConversation = showPipeline && (!pipelineOpen || taskConversation !== null);
+  const drawerOpen = hasOpenConversation && drawerHiddenOn !== canvas;
+  const drawerCoversStage = drawerOpen && drawerExpanded && !drawerClosing;
+  function previewDrawerWidth(width: number) {
+    conversationLayout.current?.style.setProperty("--agents-conversation-width", `${width}px`);
+  }
+  useLayoutEffect(() => {
+    previewDrawerWidth(drawerWidth);
+  }, [drawerWidth, drawerOpen, drawerExpanded]);
+
+  useLayoutEffect(() => {
+    if (!drawerOpen) return;
+    const drawer = drawerRef.current;
+    if (drawerClosing) {
+      if (restoreDrawerFocus.current) {
+        restoreDrawerFocus.current = false;
+        const trigger = drawerTrigger.current;
+        if (trigger?.isConnected && workspaceRef.current?.contains(trigger)) trigger.focus({ preventScroll: true });
+        else workspaceRef.current?.querySelector<HTMLElement>(".agents-workspace-main > header")?.focus({ preventScroll: true });
+      }
+      return finishDrawerClose(drawer, () => showConversationCanvas(null));
+    }
+    const focused = document.activeElement;
+    if (!drawer?.contains(focused) && !focused?.closest(".lead-mode-switch")) drawerClose.current?.focus({ preventScroll: true });
+  }, [drawerOpen, drawerClosing, showConversationCanvas]);
+
+  useEffect(() => {
+    if (!drawerOpen || drawerClosing || drawerExpanded) return;
+    function dismissOutside(event: MouseEvent) {
+      const target = event.target;
+      if (!(target instanceof Element) || drawerRef.current?.contains(target)) return;
+      // Menus, pickers and modal sheets can be portaled outside the drawer.
+      if (target.closest('[role="dialog"], [role="alertdialog"], [role="listbox"], .schema-menu-surface, .agents-canvas-overlay, .agents-workspace-main > .code-panel-divider, .agents-workspace-left, .lead-mode-switch')) return;
+      // Let the target handle its click first. A synchronous capture update
+      // can reset a controlled radio in WebKit before React sees its change.
+      // Opening another agent during this click supersedes the transition.
+      startTransition(() => setDrawerClosing(true));
+    }
+    document.addEventListener("click", dismissOutside, true);
+    return () => document.removeEventListener("click", dismissOutside, true);
+  }, [drawerOpen, drawerClosing, drawerExpanded]);
+  const discussion = useLeadDiscussion(repoKey, sessionProjectRoot, canDiscuss && visible);
   const discussionStatus = useDiscussionStatus(discussion.data);
-  function switchDiscussion(enabled: boolean) {
-    showConversationCanvas(null);
+  function switchDiscussion(enabled: boolean, openTopic = false) {
+    const nextCanvas = enabled ? "lead" : "board";
+    if (openTopic) showConversationCanvas(null);
+    else if (hasOpenConversation && !drawerClosing && canvas !== nextCanvas) {
+      // Keep the conversation mounted while the other canvas is in front.
+      setDrawerHiddenOn(drawerOpen ? nextCanvas : null);
+    }
     setPipelineLocation(null);
     setDiscussionPref({ key: discussionKey, enabled });
     localStorage.setItem(discussionKey, enabled ? "1" : "0");
@@ -1044,6 +1078,8 @@ export function AgentsWorkspace({
   });
   const selectedConversationTitle = selectedLocalSession && isUntitledConversation(selectedLocalSession)
     ? selectedTask?.title ?? t("agentsWorkspace.sessions.untitled") : selectedLocalSession?.title;
+  const visibleConversationTitle = selectedConversationTitle === t("agentsWorkspace.attachments.defaultPromptLead")
+    ? t("agentsWorkspace.attachments.reviewTitle") : selectedConversationTitle;
   const selectedConversationEngineLabel = selectedLocalSession && (selectedLocalSession.engine === "model_api"
     ? "API" : NATIVE_TOOL_LABELS[selectedLocalSession.engine]);
   useEffect(() => {
@@ -1058,6 +1094,8 @@ export function AgentsWorkspace({
   const readonlyConversation = selectedLocalSession && (!selection?.writable || historicalOnly || offlineMode || !remoteAiAllowed
     || selectedLocalSession.engine === "model_api" || !installedTools.includes(selectedLocalSession.engine));
   const nativeTurns = useMemo(() => collectNativeTurns(nativeHistory.data?.pages ?? []), [nativeHistory.data]);
+  const canRefreshConversation = Boolean(selectedLocalSession?.providerSessionId && readerAvailable);
+  const canCopyResumeCommand = Boolean(!historicalOnly && selectedLocalSession?.providerSessionId && selectedLocalSession.engine !== "model_api");
   const pendingWorktreeInspect = worktreeInspectRequest?.repoKey === repoKey ? worktreeInspectRequest : null;
   const worktreeItems = useMemo(() => managedWorktrees
     ?? buildManagedWorktreeItems(worktreeHygieneQuery.data?.entries ?? [], repoKey),
@@ -2879,7 +2917,8 @@ export function AgentsWorkspace({
 
       if (merged) {
         setAttachmentsBySession((prev) => ({ ...prev, [targetSessionKey]: merged }));
-      } else {
+      }
+      if (!merged || (source === "terminal-output" && prompt.trim())) {
         setDraftBySession((prev) => {
           const draft = prev[targetSessionKey];
           if (source !== "github-task" && deliveryMode !== "replace_draft") {
@@ -3152,6 +3191,7 @@ export function AgentsWorkspace({
 
   function showTaskConversation(roleId: string, activity: PipelineRoleActivity) {
     setDrawerClosing(false);
+    setDrawerHiddenOn(null);
     setDetailsTab(null);
     setConversationCanvasRepoKey(null);
     setEditingRole(null);
@@ -3160,7 +3200,8 @@ export function AgentsWorkspace({
 
   function openRoleConversation(roleId: string) {
     if (discussionEnabled && roleId === leadSession?.id) {
-      switchDiscussion(true);
+      discussion.data?.select("all");
+      switchDiscussion(true, true);
       requestAnimationFrame(() => document.getElementById(discussionInputId)?.focus());
       return;
     }
@@ -3188,10 +3229,8 @@ export function AgentsWorkspace({
 
   function closeConversationDrawer() {
     setEditingRole(null);
+    restoreDrawerFocus.current = true;
     setDrawerClosing(true);
-    const trigger = drawerTrigger.current;
-    if (trigger?.isConnected && workspaceRef.current?.contains(trigger)) trigger.focus({ preventScroll: true });
-    else workspaceRef.current?.querySelector<HTMLElement>(".agents-workspace-toolbar")?.focus({ preventScroll: true });
   }
 
   async function continueConversation() {
@@ -3869,13 +3908,15 @@ Task: `
     if (!cleanPrompt || liveTurnForSession(liveId)) return;
     if (!queued && keptTerminals.some((entry) => entry.repoKey === repoKey
       && (conversation ? entry.localSessionId === liveId : !entry.localSessionId && entry.sessionId === params.session.id))) {
-      const scopedKey = `${repoKey}:${effectiveWorktreePath}:${params.session.id}`;
-      const activeScopedKey = sessionScopeKey(params.session.id);
-      setDraftBySession((prev) => ({
-        ...prev,
-        [scopedKey]: prev[scopedKey] || retryText,
-        ...(activeScopedKey !== scopedKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
-      }));
+      if (!params.consumeComposerDraft) {
+        const scopedKey = `${repoKey}:${effectiveWorktreePath}:${params.session.id}`;
+        const activeScopedKey = sessionScopeKey(params.session.id);
+        setDraftBySession((prev) => ({
+          ...prev,
+          [scopedKey]: prev[scopedKey] || retryText,
+          ...(activeScopedKey !== scopedKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
+        }));
+      }
       showToast(t("agentsWorkspace.progress.terminalOwns"), "error");
       return;
     }
@@ -4017,15 +4058,14 @@ Task: `
       });
     }
     if (!queued && !params.handoffId && !params.backgroundProjectPath) {
-      updateSessionGitHubTaskMeta(scopedSessionKey, null);
-      if (activeScopedKey !== scopedSessionKey) updateSessionGitHubTaskMeta(activeScopedKey, null);
+      updateSessionGitHubTaskMeta(submittedDraftKey, null);
+      if (!params.consumeComposerDraft && activeScopedKey !== scopedSessionKey) updateSessionGitHubTaskMeta(activeScopedKey, null);
       setHandoffBySession((prev) => ({ ...prev, [submittedDraftKey]: [] }));
-      setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "", [scopedSessionKey]: "" }));
+      setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "" }));
       if (submittedReferences.length) {
         setMentionsBySession(previous => {
           const next = { ...previous };
           delete next[submittedDraftKey];
-          delete next[scopedSessionKey];
           return next;
         });
       }
@@ -4033,22 +4073,19 @@ Task: `
         const submittedIds = new Set(submittedAttachments.map((item) => item.id));
         setAttachmentsBySession((prev) => {
           const next: Record<string, AgentDraftAttachment[]> = { ...prev };
-          for (const key of [submittedDraftKey, scopedSessionKey]) {
-            const remaining = (prev[key] ?? []).filter((entry) => !submittedIds.has(entry.id));
-            if (remaining.length > 0) next[key] = remaining;
-            else delete next[key];
-          }
+          const remaining = (prev[submittedDraftKey] ?? []).filter((entry) => !submittedIds.has(entry.id));
+          if (remaining.length > 0) next[submittedDraftKey] = remaining;
+          else delete next[submittedDraftKey];
           return next;
         });
       }
       setForwardedQuoteBySession((prev) => {
-        if (!prev[scopedSessionKey] && !prev[submittedDraftKey]) return prev;
+        if (!prev[submittedDraftKey]) return prev;
         const next = { ...prev };
-        delete next[scopedSessionKey];
         delete next[submittedDraftKey];
         return next;
       });
-      setQuotePreviewSessionKey((prev) => (prev === scopedSessionKey || prev === submittedDraftKey ? null : prev));
+      setQuotePreviewSessionKey((prev) => (prev === submittedDraftKey ? null : prev));
     }
     turnsStore.getState().startTurn({
       requestId,
@@ -4071,8 +4108,9 @@ Task: `
     let turnResult: QueuedTurnResult = "failed";
     let preflightFailure: QueuePauseReason | undefined;
     let providerCompleted = false;
+    const recoveryDraftKey = () => newDraftKey && runBindings.current.has(runId) ? `${repoKey}:session:${liveId}` : submittedDraftKey;
     function restoreHandoff() {
-      const key = newDraftKey && runBindings.current.has(runId) ? `${repoKey}:session:${liveId}` : submittedDraftKey;
+      const key = recoveryDraftKey();
       if (submittedOrigins?.length) setHandoffBySession(prev => ({
         ...prev, [key]: [...submittedOrigins, ...(prev[key] ?? [])],
       }));
@@ -4083,10 +4121,22 @@ Task: `
     function restoreReferences() {
       const draft = params.composerDraft;
       if (queued || !draft?.mentions?.length) return;
-      const key = newDraftKey && runBindings.current.has(runId) ? `${repoKey}:session:${liveId}` : submittedDraftKey;
+      const key = recoveryDraftKey();
       const entry = { text: draft.text, mentions: draft.mentions };
       setMentionsBySession(previous => previous[key] ? previous : { ...previous, [key]: entry });
       setDraftBySession(previous => previous[key] ? previous : { ...previous, [key]: draft.text });
+    }
+    function restoreDraft() {
+      const key = recoveryDraftKey();
+      setDraftBySession(previous => {
+        const next = { ...previous };
+        for (const scope of params.consumeComposerDraft ? [key] : [scopedSessionKey, activeScopedKey]) {
+          next[scope] = previous[scope] || (preflightFailure === "review" && draftBySession[scope]) || retryText;
+        }
+        return next;
+      });
+      const quote = params.composerDraft?.quote;
+      if (quote) setForwardedQuoteBySession(previous => previous[key] ? previous : { ...previous, [key]: quote });
     }
     async function persistResult(run: AgentRunRecord) {
       params.onPlanningResult?.(run);
@@ -4184,7 +4234,9 @@ Task: `
         cliSandbox: effectiveCliSandbox,
       };
       if (useIndex) {
-        const newTitle = params.reviewHandoff ? t("taskEvidence.reviewConversation") : extractRosterSnippet(cleanPrompt, 80);
+        const newTitle = params.reviewHandoff ? t("taskEvidence.reviewConversation")
+          : cleanPrompt === t("agentsWorkspace.attachments.defaultPromptLead") ? t("agentsWorkspace.attachments.reviewTitle")
+          : extractRosterSnippet(cleanPrompt, 80);
         const input: LocalAgentSessionInput = {
           localSessionId: liveId, engine: effectiveTurnTool, profile: conversation?.profile,
           providerSessionId: conversation?.providerSessionId, source: conversation?.source === "codex" ? "codex" : "nodal",
@@ -4395,11 +4447,7 @@ Task: `
         });
         if (!queued && !params.compareBaseCommit && !params.handoffId && !params.backgroundProjectPath && !interruptedForSend) {
           restoreReferences();
-          setDraftBySession((prev) => ({
-            ...prev,
-            [scopedSessionKey]: prev[scopedSessionKey] || retryText,
-            ...(activeScopedKey !== scopedSessionKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
-          }));
+          restoreDraft();
           restoreHandoff();
         }
         if (!params.onPlanningResult && !queued && !interruptedForSend && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(message, "error");
@@ -4486,27 +4534,18 @@ Task: `
       });
       if (!queued && !params.compareBaseCommit && !params.handoffId && !params.backgroundProjectPath && !interruptedForSend) {
         restoreReferences();
-        if (preflightFailure === "review") {
-          if (turnGitHubMeta) {
-            setGithubTaskMetaBySession(previous => ({
-              ...previous,
-              [scopedSessionKey]: previous[scopedSessionKey] ?? turnGitHubMeta,
-              [activeScopedKey]: previous[activeScopedKey] ?? turnGitHubMeta,
-            }));
-          }
-          const quote = forwardedQuoteBySession[submittedDraftKey] ?? forwardedQuoteBySession[scopedSessionKey];
-          if (quote) {
-            setForwardedQuoteBySession(previous => previous[submittedDraftKey] ? previous : { ...previous, [submittedDraftKey]: quote });
-          }
+        if (preflightFailure === "review" && turnGitHubMeta) {
+          const key = recoveryDraftKey();
+          setGithubTaskMetaBySession(previous => {
+            const next = { ...previous };
+            for (const scope of params.consumeComposerDraft ? [key] : [scopedSessionKey, activeScopedKey]) {
+              next[scope] = previous[scope] ?? turnGitHubMeta;
+            }
+            return next;
+          });
         }
         restoreHandoff();
-        setDraftBySession((prev) => ({
-          ...prev,
-          [scopedSessionKey]: prev[scopedSessionKey] || (preflightFailure === "review" && draftBySession[scopedSessionKey]) || retryText,
-          ...(activeScopedKey !== scopedSessionKey ? {
-            [activeScopedKey]: prev[activeScopedKey] || (preflightFailure === "review" && draftBySession[activeScopedKey]) || retryText,
-          } : {}),
-        }));
+        restoreDraft();
       }
       if (!params.onPlanningResult && !queued && !interruptedForSend && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(errorMessage, "error");
       return turnResult;
@@ -5621,7 +5660,15 @@ Task: `
       },
     });
   }
+  if (sendReview && sendReview.key !== activeSessionKey) {
+    setSendReview(undefined);
+  }
   const docsPrompt = currentDocs.length && sendReview ? previewDocsPrompt() : undefined;
+  const reviewContext = sendReview && !docsPrompt ? buildContextPromptSuffix({
+    changedPaths: changedContextPaths, includeChanged: includeChangedSummary,
+    databaseContextMarkdown: includeDatabaseContext ? compiledDbContext.markdown : "",
+    databaseSourceLabel: compiledDbContext.logicalDatabaseName,
+  }).trim() : "";
   const reviewKey = currentDocs.length && sendReview ? JSON.stringify([
     docTarget, docsPrompt, attachmentsBySession[activeSessionKey]?.map(item => [item.id, item.excerpt]),
     activeDraft, activeReferences, forwardedQuoteBySession[activeSessionKey], compiledContextPayload,
@@ -5656,6 +5703,8 @@ Task: `
       setSendReview({ target:docTarget, key: activeSessionKey, mode: composerQueues ? mode ?? (prefersInterruptOnEnter ? "interrupt" : "queue") : "send" });
       return;
     }
+    if (reviewed && (sendReview?.key !== activeSessionKey || sendReview.target !== docTarget
+      || composerQueues !== (sendReview.mode !== "send") || (composerQueues && mode !== sendReview.mode))) return;
     if (reviewed && (attachmentsBySession[activeSessionKey]?.length ?? 0) > 8) return;
     if (reviewed && includeDatabaseContext && pinned && staleSnapshot) return;
     setSendReview(undefined);
@@ -5874,6 +5923,18 @@ Task: `
       .finally(clearHandoffStatus);
   }
 
+  const conversationFullscreenLabel = t(drawerExpanded ? "agentPipeline.drawer.restore" : "agentPipeline.drawer.fullscreen");
+  const conversationWindowControls = showPipeline && <div className="agents-conversation-window-controls">
+    <Button size="small" variant="ghost" aria-label={conversationFullscreenLabel} title={conversationFullscreenLabel}
+      aria-controls={conversationCanvasId} onClick={() => setDrawerExpanded(expanded => !expanded)}>
+      <ActionIcon name={drawerExpanded ? "collapse" : "expand"} />
+    </Button>
+    <Button ref={drawerClose} size="small" variant="ghost" aria-label={t("agentPipeline.drawer.close")}
+      title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
+      <ActionIcon name="close" />
+    </Button>
+  </div>;
+
   return (
     <section
       ref={workspaceRef}
@@ -5974,7 +6035,7 @@ Task: `
               </header>
 
               <div className="agents-workspace-sessions-body">
-                {discussionOpen && discussion.data && <LeadTopics store={discussion.data} />}
+                {canDiscuss && discussion.data && <LeadTopics store={discussion.data} onOpenTopic={() => switchDiscussion(true, true)} />}
                 {useSessionList ? (
                   <ConversationList key={repoKey} root={sessionProjectRoot} excludedEngines={legacyEngines.data} roles={teamRoles}
                     renderRole={renderRoleCard}
@@ -6049,9 +6110,9 @@ Task: `
         )}
       </div>
 
-      {/* Center Main Stage: Clean Single-Row Header + Streaming Native Chat / Terminal */}
+      {/* Center workspace with project activity and the conversation drawer. */}
       <PipelineDocumentHost.Provider value={visible ? workspaceRef : null}>
-      <div className="agents-workspace-main">
+      <div ref={conversationLayout} className="agents-workspace-main" data-conversation-expanded={drawerOpen && drawerExpanded || undefined}>
         {visible && docOffer?.kind === "task" && pipelineAvailable && docOffer.source.repo === repoKey && docsBridge &&
           <NewPipelineTaskSheet teamChoices={teamChoices} key={docOffer.source.id} repoKey={repoKey} documentSource={docOffer.source}
             canPlan={!pipelineStartBlockedReason} ceiling={projectLevel} autoRework={policy?.rollout === "auto"}
@@ -6082,7 +6143,7 @@ Task: `
           </div>}
         </header>}
         {/* Session Canvas */}
-        {showPipeline && <div className="agents-pipeline-slot">
+        {showPipeline && <div className="agents-pipeline-slot" inert={drawerCoversStage}>
           <LeadExecution.Provider value={pipelineAvailable && projectPipeline.data && policy ? {
             repo: repoKey, root: sessionProjectRoot, pipeline: projectPipeline.data, level: pipelineLevel,
             current: () => repoKeyRef.current === repoKey, tasks: pipelineTasksById, open: openPipelineTask,
@@ -6165,8 +6226,16 @@ Task: `
             />
           )}
         </div>
+        {drawerOpen && !drawerExpanded && !drawerClosing && <CodePanelDivider orientation="vertical"
+          panelId={conversationCanvasId} label={t("agentPipeline.drawer.conversation")} size={drawerWidth}
+          min={CONVERSATION_MIN_WIDTH} max={CONVERSATION_MAX_WIDTH} ratio={1} growToward="end"
+          onResize={previewDrawerWidth} onResizeCommit={width => {
+            setDrawerWidth(width);
+            writePanelWidth(CONVERSATION_WIDTH_KEY, width);
+          }} />}
         <section ref={drawerRef} id={conversationCanvasId}
           data-closing={drawerClosing || undefined}
+          data-expanded={drawerOpen && drawerExpanded || undefined}
           inert={drawerClosing}
           className={showPipeline ? "agents-conversation-drawer" : "agents-legacy-conversation"}
           aria-label={t(taskConversation ? "agentPipeline.drawer.taskTitle" : "agentPipeline.drawer.chatTitle")}
@@ -6174,8 +6243,10 @@ Task: `
           onKeyDown={event => {
             if (!showPipeline || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
               || editingRole || capabilityPickerOpen || compareModalOpen || submitMenuAnchor || suggestionsOpen) return;
+            event.preventDefault();
             event.stopPropagation();
-            closeConversationDrawer();
+            if (drawerExpanded) setDrawerExpanded(false);
+            else closeConversationDrawer();
           }}>
           {taskConversation && drawerActivity ? <>
             <header className="agents-workspace-toolbar agents-task-conversation-toolbar">
@@ -6186,10 +6257,7 @@ Task: `
               <div className="agents-workspace-toolbar-actions">
                 <AgentConversationTabs id={conversationCanvasId} activeTab={conversationTab}
                   sessionPanelId={`${conversationCanvasId}-session`} onSelect={selectConversationTab} />
-                <Button ref={drawerClose} size="small" variant="ghost" className="agents-conversation-dismiss"
-                  aria-label={t("agentPipeline.drawer.close")} title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
-                  <ActionIcon name="close" />
-                </Button>
+                {conversationWindowControls}
               </div>
             </header>
             <div className="agents-workspace-session-canvas" hidden={detailsTab !== null} role="tabpanel"
@@ -6239,7 +6307,7 @@ Task: `
           </> : <>
         <header className="agents-workspace-toolbar">
           <div className="agents-workspace-toolbar-source">
-            {selectedLocalSession && <strong>{selectedConversationTitle}</strong>}
+            {selectedLocalSession && <strong className="agents-workspace-toolbar-title" title={selectedConversationTitle}>{visibleConversationTitle}</strong>}
             {hasActiveAgent && !selectedLocalSession && <button
               type="button"
               className="agents-workspace-identity-trigger"
@@ -6304,11 +6372,7 @@ Task: `
                 ? `${conversationCanvasId}-terminal-status` : undefined}
               taskAttention={useSessionList ? 0 : pendingDecisionCount + missionDelegations.filter(item => item.status === "running").length}
             />
-            {showPipeline && <Button ref={drawerClose} size="small" variant="ghost"
-              className="agents-conversation-dismiss" aria-label={t("agentPipeline.drawer.close")}
-              title={t("agentPipeline.drawer.close")} onClick={closeConversationDrawer}>
-              <ActionIcon name="close" />
-            </Button>}
+            {conversationWindowControls}
           </div>
         </header>
 
@@ -6479,16 +6543,23 @@ Task: `
                             {nativeHistory.isError && ` ${t("agentsWorkspace.sessions.historyUnavailable")}`}
                           </p>}
                           <div className="agents-conversation-actions">
-                            {selectedLocalSession.providerSessionId && readerAvailable && <Button size="small" disabled={nativeHistory.isFetching}
-                              onClick={() => void nativeHistory.refreshLatest()}>{t("agentsWorkspace.sessions.refresh")}</Button>}
                             {readonlyConversation && !historicalOnly && <Button size="small" variant="primary"
                               disabled={remoteAiBlocked || selectedLocalSession.engine === "model_api" || !installedTools.includes(selectedLocalSession.engine)}
                               onClick={() => void continueConversation()}>{t("agentsWorkspace.sessions.resume")}</Button>}
-                            {!historicalOnly && selectedLocalSession.providerSessionId && selectedLocalSession.engine !== "model_api" && <Button size="small" variant="ghost"
-                              onClick={() => { if (selectedLocalSession.engine !== "model_api") handleCopy(buildInteractiveCliCommand(selectedLocalSession.engine, selectedLocalSession.providerSessionId)); }}>
-                              {t("agentsWorkspace.sessions.copy")}</Button>}
-                            {!historicalOnly && selectedLocalSession.worktreePath && (nativeTurns.length > 0 || sessionRuns.length > 0)
-                              && <Button size="small" variant="ghost" onClick={openWorktreeReview}>{t("taskEvidence.crossReview")}</Button>}
+                            {(canRefreshConversation || canCopyResumeCommand
+                              || (!historicalOnly && selectedLocalSession.worktreePath && (nativeTurns.length > 0 || sessionRuns.length > 0))) && (
+                              <details className="agents-conversation-more">
+                                <summary>{t("agentsWorkspace.sessions.actions")}</summary>
+                                <div className="agents-conversation-actions">
+                                  {canRefreshConversation && <Button size="small" disabled={nativeHistory.isFetching}
+                                    onClick={() => void nativeHistory.refreshLatest()}>{t("agentsWorkspace.sessions.refresh")}</Button>}
+                                  {canCopyResumeCommand && <Button size="small" variant="ghost"
+                                    onClick={() => { if (selectedLocalSession.engine !== "model_api") handleCopy(buildInteractiveCliCommand(selectedLocalSession.engine, selectedLocalSession.providerSessionId)); }}>
+                                    {t("agentsWorkspace.sessions.copy")}</Button>}
+                                  {!historicalOnly && selectedLocalSession.worktreePath && (nativeTurns.length > 0 || sessionRuns.length > 0)
+                                    && <Button size="small" variant="ghost" onClick={openWorktreeReview}>{t("taskEvidence.crossReview")}</Button>}
+                                </div>
+                              </details>)}
                           </div>
                         </div>}
                         {!selectedLocalSession && sessionRuns.length === 0 && !isLiveActiveSession ? (
@@ -6733,15 +6804,15 @@ Task: `
 
                       {sendReview?.key === activeSessionKey && visible && <HandoffReview
                         origins={origins}
-                        target={[`#${activeConversationId}`, selectedLocalSession?.title ?? activeSession.label,
-                          NATIVE_TOOL_LABELS[activeTool], activeSessionWorktreePath].filter(Boolean).join(" · ")}
+                        target={{ label: [selectedLocalSession?.title ?? activeSession.label, NATIVE_TOOL_LABELS[activeTool]].join(" · "),
+                          worktree: activeSessionWorktreePath }}
                         action={sendReview.mode}
                         finalPrompt={docsPrompt}
                         message={composerMessage(composerDraft(), t) + formatComposerReferences(activeReferences)}
                         attachments={attachmentsBySession[activeSessionKey] ?? []}
                         onRemove={(id) => setAttachmentsBySession((prev) => ({ ...prev,
                           [activeSessionKey]: (prev[activeSessionKey] ?? []).filter((item) => item.id !== id) }))}
-                        context={compiledContextPayload}
+                        context={reviewContext}
                         changes={includeChangedSummary && changedContextPaths.length > 0}
                         onExcludeChanges={() => setIncludeChangedSummary(false)}
                         database={includeDatabaseContext && (canIncludeDatabaseContext || pinned) ? {
@@ -6756,6 +6827,7 @@ Task: `
                         onRefresh={() => snapshot && updateAgentDatabase((current) => ({ ...current,
                           handoffSnapshot: { id: snapshot.id, fingerprint: snapshot.fingerprint } }))}
                         disabled={validatingDocs || !canSubmitComposer || composerQueues !== (sendReview.mode !== "send")}
+                        targetChanged={sendReview.target !== docTarget || composerQueues !== (sendReview.mode !== "send")}
                         onDismiss={() => setSendReview(undefined)}
                         onConfirm={() => currentDocs.length ? void confirmDocs() : submitComposer(sendReview.mode === "send" ? undefined : sendReview.mode, true)}
                       />}
@@ -6839,7 +6911,7 @@ Task: `
                                       <button
                                         type="button"
                                         className="agents-composer-quote-remove"
-                                        aria-label={t("agentsWorkspace.rosterClose")}
+                                        aria-label={t("handoff.removeEvidence", { name: item.title })}
                                         onClick={() => {
                                           setAttachmentsBySession((prev) => ({
                                             ...prev,
@@ -6856,7 +6928,8 @@ Task: `
                                     <div className="agents-composer-attachment-preview">
                                       <textarea
                                         className="agents-composer-attachment-editor"
-                                        rows={6}
+                                        rows={Math.min(5, Math.max(2, item.excerpt.split("\n", 5).length))}
+                                        aria-label={item.title}
                                         value={item.excerpt}
                                         readOnly={item.kind === "docs"}
                                         onChange={(event) => {

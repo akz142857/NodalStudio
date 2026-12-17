@@ -325,6 +325,12 @@ describe("project-native Codex conversations", () => {
     expect(message()).toHaveValue("");
     fireEvent.click(topics.getByRole("button", { name: /支付回调/ }));
     expect(message()).toHaveValue("What if the event repeats?");
+    expect(topics.queryByRole("button", { name: "All conversations" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    expect(screen.getByText("Home answer")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Lead chat" })).toHaveTextContent("All conversations");
+    fireEvent.click(topics.getByRole("button", { name: /支付回调/ }));
+    expect(message()).toHaveValue("What if the event repeats?");
     fireEvent.click(screen.getByRole("button", { name: "Task board" }));
     expect(await screen.findByRole("heading", { name: "Task pipeline" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
@@ -959,6 +965,98 @@ describe("project-native Codex conversations", () => {
     expect(drawer).not.toHaveAttribute("inert");
     fireEvent.keyDown(drawer, { key: "Escape" });
     await waitFor(() => expect(drawer).not.toBeVisible());
+  });
+
+  it.each([false, true])("changes only the right canvas and restores the open agent conversation (expanded %s)", async expanded => {
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead" }];
+    const view = render(workspace(project(tree), boardClient()));
+    const mainChat = await screen.findByRole("button", { name: "Lead chat" });
+    const board = screen.getByRole("button", { name: "Task board" });
+    fireEvent.click(mainChat);
+    const topics = await screen.findByRole("navigation", { name: "Topics" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Message the Lead" }), { target: { value: "Lead draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Expand conversations for Taoist Brows" }));
+    const row = await screen.findByRole("tab", { name: /Migration conversation/ });
+    fireEvent.click(row);
+    const drawer = screen.getByRole("region", { name: "Temporary conversation" });
+    const chat = within(drawer);
+    const editor = await chat.findByPlaceholderText(/Message Codex/);
+    fireEvent.change(editor, { target: { value: "Unsent agent draft" } });
+    if (expanded) fireEvent.click(chat.getByRole("button", { name: "Fill the conversation area" }));
+    fireEvent.click(chat.getByRole("tab", { name: "Context" }));
+    const sidebar = view.container.querySelector<HTMLElement>(".agents-workspace-sessions-body")!;
+    sidebar.scrollTop = 35;
+
+    expect(board.closest("[inert]")).toBeNull();
+    board.focus();
+    fireEvent.click(board);
+    expect(await screen.findByRole("heading", { name: "Task pipeline" })).toBeVisible();
+    expect(drawer).not.toBeVisible();
+    expect(board).toHaveFocus();
+    expect(row).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /Migration conversation/ })).toBe(row);
+    expect(screen.getByRole("navigation", { name: "Topics" })).toBe(topics);
+    expect(sidebar.scrollTop).toBe(35);
+
+    mainChat.focus();
+    fireEvent.click(mainChat);
+    expect(screen.getByRole("region", { name: "Temporary conversation" })).toBe(drawer);
+    expect(mainChat).toHaveFocus();
+    expect(chat.getByRole("tab", { name: "Context" })).toHaveAttribute("aria-selected", "true");
+    expect(drawer.hasAttribute("data-expanded")).toBe(expanded);
+    fireEvent.click(chat.getByRole("tab", { name: "Chat" }));
+    expect(chat.getByPlaceholderText(/Message Codex/)).toBe(editor);
+    expect(editor).toHaveValue("Unsent agent draft");
+    fireEvent.click(chat.getByRole("button", { name: "Close conversation" }));
+    expect(screen.getByRole("textbox", { name: "Message the Lead" })).toHaveValue("Lead draft");
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("shortens an evidence-only title and restores a resized conversation with its draft intact", async () => {
+    const fullTitle = "Please investigate and address the attached evidence in the active repository.";
+    discoverable = [];
+    rows = [{ ...summary, source: "nodal", roleId: "lead", title: fullTitle },
+      { ...unviewed, source: "nodal", roleId: "lead" }];
+    const view = render(workspace(project(tree), boardClient()));
+    fireEvent.click(await screen.findByRole("button", { name: "Expand conversations for Taoist Brows" }));
+    const conversation = await screen.findByRole("tab", { name: /Please investigate.*attached evidence/ });
+    fireEvent.click(conversation);
+    const drawer = screen.getByRole("region", { name: "Temporary conversation" });
+    expect(within(drawer).getByTitle(fullTitle)).toHaveTextContent("Review attached evidence");
+    const input = await within(drawer).findByPlaceholderText(/Message Codex/);
+    fireEvent.change(input, { target: { value: "Keep this draft" } });
+    const divider = screen.getByRole("separator", { name: /Resize conversation/i });
+    fireEvent.click(divider);
+    expect(drawer).toBeVisible();
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    expect(divider).toHaveAttribute("aria-valuenow", "756");
+    expect(localStorage.getItem("nodalstudio:agents:conversation-width")).toBe("756");
+
+    const expand = within(drawer).getByRole("button", { name: "Fill the conversation area" });
+    fireEvent.click(expand);
+    expect(drawer).toHaveAttribute("data-expanded", "true");
+    expect(screen.queryByRole("separator", { name: /Resize conversation/i })).toBeNull();
+    expect(conversation.closest("[inert]")).toBeNull();
+    expect(view.container.querySelector(".agents-pipeline-slot")).toHaveAttribute("inert");
+    expect(within(drawer).getByPlaceholderText(/Message Codex/)).toBe(input);
+    expect(input).toHaveValue("Keep this draft");
+    fireEvent.click(within(drawer).getByRole("button", { name: "Restore conversation size" }));
+    expect(screen.getByRole("separator", { name: /Resize conversation/i })).toHaveAttribute("aria-valuenow", "756");
+    fireEvent.click(within(drawer).getByRole("button", { name: "Fill the conversation area" }));
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(drawer).not.toHaveAttribute("data-expanded");
+    expect(view.container.querySelector(".agents-pipeline-slot")).not.toHaveAttribute("inert");
+    expect(screen.getByRole("separator", { name: /Resize conversation/i })).toHaveAttribute("aria-valuenow", "756");
+    expect(input).toHaveValue("Keep this draft");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Fill the conversation area" }));
+    fireEvent.click(screen.getByRole("tab", { name: /Unviewed conversation/ }));
+    expect(within(drawer).getByTitle("Unviewed conversation")).toBeVisible();
+    expect(drawer).toHaveAttribute("data-expanded");
+    fireEvent.click(conversation);
+    expect(within(drawer).getByPlaceholderText(/Message Codex/)).toHaveValue("Keep this draft");
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
   });
 
   it("keeps recent project activity in the right sidebar across board, workers and task views", async () => {

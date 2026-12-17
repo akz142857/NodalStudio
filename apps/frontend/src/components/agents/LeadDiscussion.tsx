@@ -16,25 +16,29 @@ import { nextDiscussion, nextProposal, type Discussion } from "./lead-discussion
 import { useChatExecution } from "./use-chat-execution";
 import "./lead-discussion.css";
 
-export function LeadTopics({ store }: { store: Discussion }) {
+export function LeadTopics({ store, onOpenTopic }: { store: Discussion; onOpenTopic?: () => void }) {
   const { t } = useI18n();
   const state = useSyncExternalStore(store.subscribe, store.snapshot);
   const working = new Set(state.turns.filter(turn => turn.status === "running" || turn.status === "queued").map(turn => turn.topic));
   const unread = new Set(state.turns.filter(turn => turn.unread).map(turn => turn.topic));
+  function openTopic(id: string) {
+    store.select(id);
+    onOpenTopic?.();
+  }
   return <nav className="lead-topics" aria-label={t("lead.topics")}>
     {state.proposals.filter(plan => busyProposal(plan) || queuedProposal(plan)).map(plan =>
-      <button type="button" className="lead-topic" key={plan.id} onClick={() => store.select(plan.topic)}>
+      <button type="button" className="lead-topic" key={plan.id} onClick={() => openTopic(plan.topic)}>
         <span>{t(plan.status.startsWith("review") ? "proposal.reviewer" : "lead.chat")} · {agentLabel(proposalAgent(plan))}</span>
         <small>{t(`proposal.${plan.status}`)}</small>
       </button>)}
     <header><strong>{t("lead.topics")}</strong>
-      <Button variant="ghost" size="small" onClick={() => store.select("new")} aria-pressed={state.view === "new"}>
+      <Button variant="ghost" size="small" onClick={() => openTopic("new")} aria-pressed={state.view === "new"}>
         <ActionIcon name="add" />{t("lead.new")}
       </Button>
     </header>
-    {[{ id: "all", title: t("lead.all") }, ...state.topics].map(topic =>
+    {state.topics.map(topic =>
       <button type="button" key={topic.id} className="lead-topic" aria-current={state.view === topic.id}
-        title={topic.title} onClick={() => store.select(topic.id)}>
+        title={topic.title} onClick={() => openTopic(topic.id)}>
         <span>{topic.title}</span>
         {working.has(topic.id) && <small>{t("lead.pending")}</small>}
         {unread.has(topic.id) && <i aria-label={t("lead.unread")} />}

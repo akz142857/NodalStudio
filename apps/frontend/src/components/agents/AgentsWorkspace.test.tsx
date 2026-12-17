@@ -29,6 +29,7 @@ import {
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import { ALL_AVATAR_PORTRAIT_REGISTRY, HIDDEN_AVATAR_PORTRAIT_REGISTRY } from "./avatar";
 import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
+import { buildTerminalAttachment } from "./agent-draft-attachments";
 import type { ManagedWorktreeItem, WorktreeInspectRequest } from "./managed-worktree-items";
 
 const driverMocks = vi.hoisted(() => ({
@@ -615,6 +616,35 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
   });
 
+  it("requires confirmation for a terminal question and sends its selected excerpt once", async () => {
+    const consume = vi.fn();
+    const question = "Count the project folders";
+    const output = "fixture terminal output";
+    driverMocks.runAgentCliTurn.mockResolvedValue({ content: "done", exitCode: 0 });
+    renderWorkspace({
+      codeReview: reviewProject("noBaseline"),
+      promptRequest: { id: 12, source: "terminal-output", prompt: question, deliveryMode: "attach",
+        attachments: [buildTerminalAttachment({ kind: "terminal_selection", paneId: "fixture",
+          cwd: "/tmp/shell", rawText: output, titleFallback: "Terminal selection" })] },
+      onConsumePromptRequest: consume,
+    });
+    const input = await screen.findByRole("textbox", { name: "Message" });
+    await waitFor(() => expect(input).toHaveValue(question));
+    expect(consume).toHaveBeenCalledExactlyOnceWith(12);
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const review = within(await screen.findByRole("dialog", { name: "Review before sending" }));
+    expect(review.getByText(question)).toBeVisible();
+    expect(review.getByText(output)).toBeVisible();
+    expect(review.getByText("/tmp/review")).toBeVisible();
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+    fireEvent.click(review.getByRole("button", { name: "Confirm and send" }));
+    await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1));
+    const sent = driverMocks.runAgentCliTurn.mock.calls[0][0] as RunAgentCliTurnInput;
+    expect(sent.prompt.split(question)).toHaveLength(2);
+    expect(sent.prompt.split(output)).toHaveLength(2);
+  });
+
   it.each([false, true])("Docs handoff requires review, blocks changed files and sends only the selected excerpt (inline %s)", async (inline) => {
     const session = new Session();
     session.root = { id: "docs1", key: "folder", path: "/private", git: null, watching: true, name: null };
@@ -645,7 +675,7 @@ describe("AgentsWorkspace Agent Roster", () => {
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       const review = await screen.findByRole("dialog", { name: "Review before sending" });
       expect(review).toHaveTextContent("Full prompt to send");
-      const reviewed = review.querySelector("pre")?.textContent;
+      const reviewed = review.querySelector("details pre")?.textContent;
       expect(review).toHaveTextContent("Share only this");
       expect(review).not.toHaveTextContent("PRIVATE-APPENDIX");
       const confirm = within(review).getByRole("button", { name: "Confirm and send" });

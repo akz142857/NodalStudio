@@ -153,8 +153,8 @@ export interface OpsPlatform {
   onTunnelStatus(callback: (runtime: HostTunnelRuntime) => void): Promise<() => void>;
   checkHostKey?(hostId: string): Promise<HostKeyCheckResult>;
   trustHostKey?(hostId: string, expectedFingerprint: string, hostEntry: string, replaceExisting: boolean): Promise<boolean>;
-  savePrivilegeSecret?(scopeId: string, kind: PrivilegeSecretKind, secret: string): Promise<boolean>;
-  hasPrivilegeSecret?(scopeId: string): Promise<PrivilegeSecretStatus>;
+  savePrivilegeSecret?(this: void, scopeId: string, kind: PrivilegeSecretKind, secret: string): Promise<boolean>;
+  hasPrivilegeSecret?(this: void, scopeId: string): Promise<PrivilegeSecretStatus>;
   fillPrivilegeSecret?(sessionId: string, scopeId: string, kind: PrivilegeSecretKind): Promise<PrivilegeFillResult>;
-  deletePrivilegeSecret?(scopeId: string, kind: PrivilegeSecretKind): Promise<boolean>;
+  deletePrivilegeSecret?(this: void, scopeId: string, kind: PrivilegeSecretKind): Promise<boolean>;
 }
