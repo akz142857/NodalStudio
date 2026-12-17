@@ -53,6 +53,7 @@ export interface OpsSshSidebarProps {
   onDuplicateHost: (host: SshHostProfile) => void;
   onTogglePinHost: (host: SshHostProfile) => void;
   onDeleteHost: (host: SshHostProfile) => void;
+  onManageKeys?: () => void;
   onImportSshConfig?: () => void;
   onCreateTag: () => void;
   onEditTag: (tag: OpsTag) => void;
@@ -140,6 +141,7 @@ export function OpsSshSidebar({
   onDuplicateHost,
   onTogglePinHost,
   onDeleteHost,
+  onManageKeys,
   onImportSshConfig,
   onCreateTag,
   onEditTag,
@@ -773,6 +775,9 @@ export function OpsSshSidebar({
           <h2>{headerTitle}</h2>
         </div>
         <div className="ops-sidebar-header-actions">
+          {onManageKeys && (
+            <IconButton className="terminal-header-tool" icon="key" label={t("ops.keys.title")} onClick={onManageKeys} />
+          )}
           <IconButton
             className="terminal-header-tool"
             icon="add"

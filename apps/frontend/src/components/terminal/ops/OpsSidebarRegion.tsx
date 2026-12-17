@@ -12,6 +12,7 @@ import type {
 import { SchemaObjectMenu } from "../../SchemaObjectMenu";
 import { SidebarRail } from "../../SidebarRail";
 import { OpsActivityRail } from "./OpsActivityRail";
+import { OpsAgentModal } from "./OpsAgentModal";
 import { OpsHostEditorModal } from "./OpsHostEditorModal";
 import { OpsSshImportModal } from "./OpsSshImportModal";
 import { OpsSshSidebar } from "./OpsSshSidebar";
@@ -83,6 +84,9 @@ export function OpsSidebarRegion({
     initialTab?: "config" | "details";
   } | null>(null);
   const [tagModal, setTagModal] = useState<{ tag?: OpsTag } | null>(null);
+  const [canManageKeys, setCanManageKeys] = useState(false);
+  const [keysOpen, setKeysOpen] = useState(false);
+  const manageKeys = canManageKeys && api.agent && !sandboxed ? () => setKeysOpen(true) : undefined;
   const [importOpen, setImportOpen] = useState(false);
   const [pendingDeleteHost, setPendingDeleteHost] = useState<SshHostProfile | null>(null);
   const [tagMenu, setTagMenu] = useState<{
@@ -111,7 +115,9 @@ export function OpsSidebarRegion({
       void api
         .getCatalog()
         .then((snapshot) => {
-          if (active) store.getState().hydrate(snapshot);
+          if (!active) return;
+          setCanManageKeys(Boolean(snapshot.agentManagement));
+          store.getState().hydrate(snapshot);
         })
         .catch(() => {});
     };
@@ -365,6 +371,7 @@ export function OpsSidebarRegion({
         onDuplicateHost={(host) => void handleDuplicateHost(host)}
         onTogglePinHost={(host) => void handleTogglePinHost(host)}
         onDeleteHost={(host) => void handleDeleteHost(host)}
+        onManageKeys={manageKeys}
         onImportSshConfig={sandboxed ? undefined : () => setImportOpen(true)}
         onCreateTag={() => setTagModal({})}
         onEditTag={(tag) => setTagModal({ tag })}
@@ -390,6 +397,7 @@ export function OpsSidebarRegion({
           tags={tags}
           allHosts={hosts}
           runtime={hostModal.host ? runtimes[hostModal.host.id] : undefined}
+          onManageKeys={manageKeys}
           onPickPrivateKey={() => api.pickPrivateKey()}
           onSave={handleSaveHost}
           onTestHost={(input) => api.testHost(input)}
@@ -402,6 +410,11 @@ export function OpsSidebarRegion({
           }
           onClose={() => setHostModal(null)}
         />
+      )}
+
+      {keysOpen && manageKeys && api.agent && (
+        <OpsAgentModal agent={api.agent} hosts={hosts} runtimes={runtimes}
+          testHost={(input) => api.testHost(input)} onClose={() => setKeysOpen(false)} />
       )}
 
       {tagModal && (

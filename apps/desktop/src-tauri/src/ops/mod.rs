@@ -1,4 +1,6 @@
 //! Ops SSH host and tunnel management.
+#[cfg(all(unix, not(feature = "sandboxed-ops-ssh")))]
+pub(crate) mod agent;
 pub(crate) mod catalog;
 pub(crate) mod credentials;
 pub(crate) mod host_key;
@@ -276,6 +278,7 @@ pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OpsCatalogSnapshot {
+    pub agent_management: bool,
     pub tags: Vec<OpsTag>,
     pub hosts: Vec<SshHostProfile>,
     pub runtimes: Vec<HostTunnelRuntime>,
@@ -307,6 +310,7 @@ pub(crate) async fn ops_get_catalog(
     .await
     .map_err(|error| format!("Could not load Ops catalog: {error}"))??;
     Ok(OpsCatalogSnapshot {
+        agent_management: cfg!(all(unix, not(feature = "sandboxed-ops-ssh"))),
         tags: catalog.tags,
         hosts: catalog.hosts,
         runtimes: state.tunnels.list_statuses(),
@@ -622,6 +626,7 @@ pub(crate) async fn ops_test_host(
                 latency_ms: 0,
                 message,
                 remote_info: None,
+                authenticated_key: None,
             });
         }
         match lookup {

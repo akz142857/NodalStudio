@@ -4725,3 +4725,100 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 .terminal-command-review .terminal-pane-status-actions {
   flex-wrap: wrap;
 }
+
+/* SSH Agent */
+.ops-agent .ops-modal-body {
+  gap: 22px;
+}
+
+.ops-agent section,
+.ops-agent-add {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ops-agent h3 {
+  font-size: var(--ds-text-body);
+  margin: 0;
+}
+
+.ops-agent-toolbar,
+.ops-agent-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ops-agent-toolbar {
+  flex-wrap: wrap;
+}
+
+.ops-agent-toolbar h3,
+.ops-agent-toolbar .ops-section-hint {
+  flex: 1 1 185px;
+}
+
+.ops-agent-list,
+.ops-agent-add {
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-group);
+}
+
+.ops-agent-row,
+.ops-agent-add,
+.ops-agent-list > p {
+  padding: 11px 12px;
+}
+
+.ops-agent-add .ops-field-grow {
+  flex-basis: 180px;
+}
+
+.ops-agent-row + .ops-agent-row {
+  border-top: 1px solid var(--ds-separator);
+}
+
+.ops-agent-content,
+.ops-agent-fingerprints {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  font-size: var(--ds-text-caption);
+}
+
+.ops-agent-content {
+  color: var(--ds-secondary);
+}
+
+.ops-agent-content strong {
+  color: var(--ds-text);
+  font-size: var(--ds-text-body);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.ops-agent code,
+.ops-agent-fingerprints code {
+  font-family: var(--ds-font-mono);
+  user-select: text;
+  cursor: text;
+  direction: ltr;
+}
+
+.ops-agent-error,
+.ops-agent-success {
+  font-size: var(--ds-text-caption);
+  overflow-wrap: anywhere;
+}
+
+.ops-agent-error {
+  color: var(--ds-danger);
+}
+
+.ops-agent-success {
+  color: var(--ds-positive);
+}

@@ -80,6 +80,7 @@ const INITIAL_HOSTS: SshHostProfile[] = [
 function createMockOpsApi(snapshot?: Partial<OpsCatalogSnapshot>) {
   let statusHandler: ((runtime: HostTunnelRuntime) => void) | undefined;
   const catalog: OpsCatalogSnapshot = {
+    agentManagement: snapshot?.agentManagement,
     tags: snapshot?.tags ?? DEFAULT_TAGS,
     hosts: snapshot?.hosts ?? INITIAL_HOSTS,
     runtimes: snapshot?.runtimes ?? [],
@@ -252,6 +253,79 @@ afterEach(() => {
 });
 
 describe("OpsSidebarRegion", () => {
+  it("loads SSH Agent only on request and removes one fingerprint after native confirmation", async () => {
+    const { api, mocks } = createMockOpsApi({ agentManagement: true });
+    const key = { algorithm: "ED25519", bits: 256, fingerprint: "SHA256:" + "B".repeat(43) };
+    const list = vi.fn().mockResolvedValue([key]);
+    const remove = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    api.agent = { list, add: vi.fn(), remove };
+    render(<Harness api={api} />);
+    const open = await screen.findByRole("button", { name: "SSH Key Manager" });
+    expect(list).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    expect(await screen.findByText(key.fingerprint)).toBeTruthy();
+    expect(mocks.testHost).not.toHaveBeenCalled();
+    const button = screen.getByRole("button", { name: /Remove SHA256/ });
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(remove).toHaveBeenCalledWith(key.fingerprint, false);
+    expect(list).toHaveBeenCalledOnce();
+    list.mockResolvedValue([]);
+    fireEvent.click(button);
+    expect(await screen.findByText("No keys loaded in this agent.")).toBeTruthy();
+    expect(mocks.saveHost).not.toHaveBeenCalled();
+  });
+
+  it("clears the passphrase on cancellation and retries a failed agent read without showing raw output", async () => {
+    const { api } = createMockOpsApi({ agentManagement: true });
+    const list = vi.fn().mockRejectedValueOnce("private diagnostic text").mockResolvedValue([]);
+    const add = vi.fn().mockResolvedValue(false);
+    api.agent = { list, add, remove: vi.fn() };
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "SSH Key Manager" }));
+    expect(await screen.findByText(/Could not complete the operation/)).toBeTruthy();
+    expect(screen.queryByText("private diagnostic text")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh keys" }));
+    await screen.findByText("No keys loaded in this agent.");
+    fireEvent.click(screen.getByRole("button", { name: "Add key" }));
+    const phrase = screen.getByLabelText("Key Passphrase (Optional)");
+    expect(phrase).toHaveAttribute("type", "password");
+    fireEvent.change(phrase, { target: { value: "temporary" } });
+    fireEvent.click(screen.getByRole("button", { name: /Choose private key/ }));
+    expect(add).toHaveBeenCalledWith(3600, "temporary");
+    expect(phrase).toHaveValue("");
+    await waitFor(() => expect(phrase).toBeEnabled());
+  });
+
+  it("distinguishes a live tunnel from a new host test and explains a failed public key login", async () => {
+    const { api, mocks } = createMockOpsApi({ agentManagement: true, runtimes: [{
+      hostId: "host-prod", state: "connected", activeRuleIds: ["rule-1"], recentLogs: [],
+      authenticatedKeys: ["SHA256:live"],
+    }] });
+    api.agent = { list: vi.fn().mockResolvedValue([]), add: vi.fn(), remove: vi.fn() };
+    mocks.testHost.mockResolvedValueOnce({ ok: true, latencyMs: 42, message: "ok", authenticatedKey: "SHA256:new" })
+      .mockResolvedValueOnce({ ok: false, latencyMs: 23, message: "Permission denied (publickey)." });
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "SSH Key Manager" }));
+    expect(await screen.findByText("SHA256:live")).toBeTruthy();
+    const test = screen.getByRole("button", { name: "Test connection to Dragonfly Prod" });
+    fireEvent.click(test);
+    expect(await screen.findByText("SHA256:new")).toBeTruthy();
+    fireEvent.click(test);
+    expect(await screen.findByText(/compare the loaded fingerprints/)).toBeTruthy();
+    expect(screen.queryByText("SHA256:new")).toBeNull();
+    expect(screen.getByText("SHA256:live")).toBeTruthy();
+    expect(mocks.connectTunnel).not.toHaveBeenCalled();
+  });
+
+  it("keeps agent management out of sandboxed builds", async () => {
+    const { api } = createMockOpsApi({ agentManagement: true });
+    api.agent = { list: vi.fn(), add: vi.fn(), remove: vi.fn() };
+    render(<Harness api={api} sandboxed />);
+    await screen.findByText("Dragonfly Prod");
+    expect(screen.queryByRole("button", { name: "SSH Key Manager" })).toBeNull();
+  });
+
   it("renders environment tag icons in the activity rail, filters by tag, and toggles sidebar collapse", async () => {
     const { api } = createMockOpsApi();
     render(<Harness api={api} />);

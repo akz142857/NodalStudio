@@ -79,9 +79,23 @@ export interface HostTunnelRuntime {
   connectedAt?: number | null;
   lastError?: string | null;
   recentLogs: string[];
+  authenticatedKeys?: string[];
+}
+
+export interface SshAgentKey {
+  algorithm: string;
+  bits: number;
+  fingerprint: string;
+}
+
+export interface SshAgentApi {
+  list(): Promise<SshAgentKey[]>;
+  add(seconds: number, passphrase: string): Promise<boolean>;
+  remove(fingerprint: string, chinese: boolean): Promise<boolean>;
 }
 
 export interface OpsCatalogSnapshot {
+  agentManagement?: boolean;
   tags: OpsTag[];
   hosts: SshHostProfile[];
   runtimes: HostTunnelRuntime[];
@@ -98,6 +112,7 @@ export interface SshTestResult {
   latencyMs: number;
   message: string;
   remoteInfo?: string | null;
+  authenticatedKey?: string | null;
 }
 
 export interface SshConfigCandidate {
@@ -136,6 +151,7 @@ export interface PrivilegeFillResult {
 }
 
 export interface OpsPlatform {
+  agent?: SshAgentApi;
   getCatalog(): Promise<OpsCatalogSnapshot>;
   saveHost(input: SaveSshHostInput): Promise<SshHostProfile>;
   deleteHost(hostId: string): Promise<boolean>;
