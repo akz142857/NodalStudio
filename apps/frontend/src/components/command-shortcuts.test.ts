@@ -10,6 +10,7 @@ import {
   matchesDatabaseNewSqlShortcut,
   matchesGlobalNoteShortcut,
   shortcutBindingId,
+  commandBracketDirection,
   tabCycleBracketDirection,
   tabIndexShortcutBinding,
   tabIndexShortcutDigit,
@@ -83,6 +84,17 @@ describe("command-shortcuts", () => {
     expect(tabCycleBracketDirection(prevBracket, true)).toBe(-1);
     expect(tabCycleBracketDirection(nextBracket, true)).toBe(1);
     expect(matchesCodeShortcut(new KeyboardEvent("keydown", { key: "t", metaKey: true, shiftKey: true }), "Mod+Shift+T", true)).toBe(true);
+  });
+
+  it("opts in to plain Command brackets only on Apple keyboards", () => {
+    const left = new KeyboardEvent("keydown", { key: "[", metaKey: true });
+    expect(commandBracketDirection(left, true)).toBe(-1);
+    expect(commandBracketDirection(left, false)).toBeNull();
+    expect(tabCycleBracketDirection(left, true)).toBeNull();
+    expect(commandBracketDirection(new KeyboardEvent("keydown", { code: "BracketRight", key: "】", metaKey: true }), true)).toBe(1);
+    for (const extra of [{ ctrlKey: true }, { altKey: true }, { metaKey: false }, { isComposing: true }]) {
+      expect(commandBracketDirection(new KeyboardEvent("keydown", { key: "]", metaKey: true, ...extra }), true)).toBeNull();
+    }
   });
 
   it("recognizes the note shortcut across platforms without consuming IME or AltGr", () => {

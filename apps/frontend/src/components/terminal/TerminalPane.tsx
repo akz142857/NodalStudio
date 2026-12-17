@@ -18,7 +18,7 @@ import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view
 import { stripTerminalControlChars } from "../agents/renderer";
 import { buildTerminalAttachment, formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
-import { formatCommandShortcut, matchesCodeShortcut, shortcutDigit, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
+import { formatCommandShortcut, matchesCodeShortcut, shortcutDigit, commandBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory, type TerminalCommandSummary } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeMotion } from "./terminal-copy-mode";
 import { formatDroppedLocalPaths, subscribeTerminalDrop } from "./terminal-drop";
@@ -1175,7 +1175,7 @@ export function TerminalPane({
         if (event.type !== "keydown") event.preventDefault();
         return false;
       }
-      const bracketDir = tabCycleBracketDirection(event, apple);
+      const bracketDir = commandBracketDirection(event, apple);
       if (bracketDir !== null) {
         event.preventDefault();
         if (event.type === "keydown" && !event.repeat) {
@@ -1235,8 +1235,6 @@ export function TerminalPane({
           if (key === "p" && actions.onOpenCommandPalette) return runOnce(() => actions.onOpenCommandPalette?.());
           if (event.key === "ArrowUp") { event.preventDefault(); commandHistoryRef.current?.navigate(-1); return false; }
           if (event.key === "ArrowDown") { event.preventDefault(); commandHistoryRef.current?.navigate(1); return false; }
-          if (key === "[" || key === "{") { event.preventDefault(); actions.onCycleTab(-1); return false; }
-          if (key === "]" || key === "}") { event.preventDefault(); actions.onCycleTab(1); return false; }
           if (event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
         }
         if (!event.shiftKey && !event.altKey && !event.ctrlKey) {

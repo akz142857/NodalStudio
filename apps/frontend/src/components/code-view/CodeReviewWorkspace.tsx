@@ -30,7 +30,8 @@ import { SidebarRail } from "../SidebarRail";
 import { Segmented } from "../Segmented";
 import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { useNavigationReorder } from "../use-navigation-reorder";
-import { CODE_SHORTCUTS, codeShortcutEvent, formatCommandShortcut, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
+import { isKeyboardComposing } from "../keyboard-composition";
+import { CODE_SHORTCUTS, codeShortcutEvent, commandBracketDirection, formatCommandShortcut, matchesCodeShortcut, usesAppleKeyboard, type CodeShortcut } from "../command-shortcuts";
 import { CodeFileIcon, CodeReviewDraft, CodeReviewReader, type CodeReaderHandle, type DefinitionArrival, type ReadingPosition } from "./CodeReviewReader";
 import { readCodePreviewPreference, saveCodePreviewPreference } from "./code-preview-preferences";
 import { CodeProjectsPanel, CodeProjectSwitcher, type ProjectAction } from "./CodeProjectsPanel";
@@ -852,6 +853,27 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
   </section>;
 }
 
+function useFileTabBrackets(enabled: boolean, selectRelativeTab: (offset: number) => boolean) {
+  const selectTab = useEffectEvent(selectRelativeTab);
+  useEffect(() => {
+    if (!enabled || !usesAppleKeyboard()) return;
+    // Capture before CodeMirror handles Command+[ and Command+] as indentation.
+    const cycle = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.shiftKey) return;
+      const direction = commandBracketDirection(event, true);
+      if (!direction || isKeyboardComposing(event)) return;
+      const target = event.target instanceof Element ? event.target : document.activeElement;
+      if (target && target !== document.body && !target.closest(".code-review")) return;
+      if (target?.closest("input, textarea, select, [role=menu]") || document.querySelector("dialog[open], [aria-modal=true]")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) selectTab(direction);
+    };
+    window.addEventListener("keydown", cycle, true);
+    return () => window.removeEventListener("keydown", cycle, true);
+  }, [enabled]);
+}
+
 function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, focusProjectsFilter, layoutStore, renderOutline, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   panel?: React.ReactNode;
@@ -945,6 +967,8 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     open(next);
     return true;
   };
+
+  useFileTabBrackets(visible && openTabs.length > 1, selectRelativeTab);
 
   useEffect(() => {
     if (!visible) return;
@@ -2731,6 +2755,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     open(next);
     return true;
   };
+  useFileTabBrackets(visible && !quickOpen && openTabs.length > 1, selectRelativeTab);
   const selectTabByIndexRef = useRef<(index: number, selectLastIfFewer?: boolean) => boolean>(() => false);
   const shortcutActions = useRef<Partial<Record<CodeShortcut, () => void | boolean>>>({});
   useLayoutEffect(() => {

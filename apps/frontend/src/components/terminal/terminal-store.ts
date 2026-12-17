@@ -47,7 +47,7 @@ export interface TerminalWorkspaceState {
   createTab: (options?: CreateTabOptions) => { tabId: string; paneId: string };
   openMarkdownTab: (fromTabId: string, paneId: string, document: CodeFileOpenRequest) => void;
   selectTab: (tabId: string) => void;
-  cycleTab: (delta: 1 | -1) => void;
+  cycleTab: (delta: 1 | -1, tabs?: readonly TerminalTabModel[]) => void;
   splitPane: (
     tabId: string,
     targetPaneId: string,
@@ -174,21 +174,12 @@ export function createTerminalStore() {
       });
     },
 
-    cycleTab(delta) {
-      const { tabs, activeTabId } = get();
+    cycleTab(delta, tabs = get().tabs) {
       if (tabs.length <= 1) return;
+      const { activeTabId, selectTab } = get();
       const index = tabs.findIndex((tab) => tab.id === activeTabId);
-      const nextIndex = ((index < 0 ? 0 : index) + delta + tabs.length) % tabs.length;
-      const nextTabId = tabs[nextIndex]?.id;
-      set({
-        tabs: tabs.map((tab) =>
-          tab.id === nextTabId && (tab.attention || tab.unreadOutput)
-            ? { ...tab, attention: false, unreadOutput: false }
-            : tab,
-        ),
-        activeTabId: nextTabId,
-        searchPaneId: undefined,
-      });
+      if (index < 0) return;
+      selectTab(tabs[(index + delta + tabs.length) % tabs.length].id);
     },
 
     splitPane(tabId, targetPaneId, side, options) {

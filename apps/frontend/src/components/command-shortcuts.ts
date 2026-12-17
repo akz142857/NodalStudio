@@ -97,7 +97,11 @@ export function shortcutDigit(event: KeyboardEvent): number | null {
 }
 
 export function tabCycleBracketDirection(event: KeyboardEvent, apple = usesAppleKeyboard()): -1 | 1 | null {
-  if (!apple || !event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey) return null;
+  return event.shiftKey ? commandBracketDirection(event, apple) : null;
+}
+
+export function commandBracketDirection(event: KeyboardEvent, apple = usesAppleKeyboard()): -1 | 1 | null {
+  if (!apple || !event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.getModifierState?.("AltGraph")) return null;
   if (event.code === "BracketLeft" || event.key === "[" || event.key === "{") return -1;
   if (event.code === "BracketRight" || event.key === "]" || event.key === "}") return 1;
   return null;
