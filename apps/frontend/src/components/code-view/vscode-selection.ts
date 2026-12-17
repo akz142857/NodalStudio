@@ -128,13 +128,13 @@ function measureRangeRects(view: EditorView, rangeFrom: number, rangeTo: number)
 
     if (segFrom === segTo) {
       if (hasNewline) {
-        const coords = view.coordsAtPos(segFrom, 1);
+        const coords = view.coordsAtPos(segFrom, segFrom === block.to && block.from < block.to ? -1 : 1);
         const left = coords ? coords.left : contentLeft;
         rects.push({
           left,
           top: wrapped && coords ? coords.top : blockTop,
           right: left + newlineWidth,
-          bottom: wrapped && coords ? coords.bottom : blockBottom,
+          bottom: blockBottom,
         });
       }
     } else {
@@ -146,9 +146,9 @@ function measureRangeRects(view: EditorView, rangeFrom: number, rangeTo: number)
           const right = Math.max(startCoords.right, endCoords.right) + (hasNewline ? newlineWidth : 0);
           rects.push({
             left,
-            top: wrapped ? startCoords.top : blockTop,
+            top: wrapped && rangeFrom >= block.from ? Math.min(startCoords.top, endCoords.top) : blockTop,
             right: Math.max(left + newlineWidth, right),
-            bottom: wrapped ? endCoords.bottom : blockBottom,
+            bottom: wrapped && !hasNewline ? Math.max(startCoords.bottom, endCoords.bottom) : blockBottom,
           });
         } else {
           // Wrapped logical line: draw seamless top, optional middle, and tight bottom segments.

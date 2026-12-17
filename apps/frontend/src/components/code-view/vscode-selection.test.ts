@@ -101,7 +101,78 @@ describe("vscodeSelection extension", () => {
     });
   });
 
+  it("covers only the selected visual row inside a wrapped line while joining seamlessly across adjacent lines", () => {
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [new DOMRect(0, 0, 24, 16)] });
+    onTestFinished(() => { Reflect.deleteProperty(Range.prototype, "getClientRects"); });
+    const host = document.createElement("div");
+    document.body.append(host);
+    const view = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: "top\nfirst visual row then second visual row\nbottom",
+        extensions: [EditorView.lineWrapping, lineNumbers(), vscodeSelection()],
+      }),
+    });
+    views.push(view);
+    const { doc } = view.state;
+    const line1 = doc.line(1);
+    const line2 = doc.line(2);
+    const line3 = doc.line(3);
+    const wrapSplit = line2.from + "first visual row ".length;
+    vi.spyOn(view, "defaultLineHeight", "get").mockReturnValue(20);
+    vi.spyOn(view, "documentTop", "get").mockReturnValue(0);
+    vi.spyOn(view.contentDOM, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 500, 80));
+    vi.spyOn(view, "lineBlockAt").mockImplementation((pos) => {
+      if (pos <= line1.to) return { from: line1.from, to: line1.to, top: 0, bottom: 20, height: 20, length: line1.length, type: 0 } as ReturnType<EditorView["lineBlockAt"]>;
+      if (pos <= line2.to) return { from: line2.from, to: line2.to, top: 20, bottom: 60, height: 40, length: line2.length, type: 0 } as ReturnType<EditorView["lineBlockAt"]>;
+      return { from: line3.from, to: line3.to, top: 60, bottom: 80, height: 20, length: line3.length, type: 0 } as ReturnType<EditorView["lineBlockAt"]>;
+    });
+    vi.spyOn(view, "coordsAtPos").mockImplementation((pos) => {
+      if (pos <= line1.to) {
+        const x = (pos - line1.from) * 8;
+        return { left: x, right: x, top: 2, bottom: 18 };
+      }
+      if (pos <= line2.to) {
+        const secondRow = pos >= wrapSplit;
+        const x = (pos - (secondRow ? wrapSplit : line2.from)) * 8;
+        return { left: x, right: x, top: secondRow ? 42 : 22, bottom: secondRow ? 58 : 38 };
+      }
+      const x = (pos - line3.from) * 8;
+      return { left: x, right: x, top: 62, bottom: 78 };
+    });
+
+    // Mid-line selection on the second visual row only.
+    view.dispatch({ selection: { anchor: wrapSplit + 2, head: wrapSplit + 8 } });
+    view.lineBlockAtHeight(0);
+    let markers = view.dom.querySelectorAll<HTMLElement>(".cm-vscode-selection-rect");
+    expect(markers).toHaveLength(1);
+    expect(parseFloat(markers[0].style.top)).toBeCloseTo(42);
+    expect(parseFloat(markers[0].style.height)).toBeCloseTo(16);
+
+    // Selection from previous line into row 1 of wrapped line joins at blockTop (20).
+    view.dispatch({ selection: { anchor: line1.from, head: line2.from + 5 } });
+    view.lineBlockAtHeight(0);
+    markers = view.dom.querySelectorAll<HTMLElement>(".cm-vscode-selection-rect");
+    expect(markers).toHaveLength(2);
+    expect(parseFloat(markers[0].style.top)).toBeCloseTo(0);
+    expect(parseFloat(markers[0].style.height)).toBeCloseTo(20);
+    expect(parseFloat(markers[1].style.top)).toBeCloseTo(20);
+    expect(parseFloat(markers[1].style.height)).toBeCloseTo(18);
+
+    // Selection from row 2 of wrapped line into next line joins at blockBottom (60).
+    view.dispatch({ selection: { anchor: wrapSplit + 2, head: line3.from + 4 } });
+    view.lineBlockAtHeight(0);
+    markers = view.dom.querySelectorAll<HTMLElement>(".cm-vscode-selection-rect");
+    expect(markers).toHaveLength(2);
+    expect(parseFloat(markers[0].style.top)).toBeCloseTo(42);
+    expect(parseFloat(markers[0].style.height)).toBeCloseTo(18);
+    expect(parseFloat(markers[1].style.top)).toBeCloseTo(60);
+    expect(parseFloat(markers[1].style.height)).toBeCloseTo(20);
+  });
+
   it("uses the same screen coordinates for gutter dragging after scrolling and zooming", () => {
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [new DOMRect(0, 0, 24, 16)] });
+    onTestFinished(() => { Reflect.deleteProperty(Range.prototype, "getClientRects"); });
     const view = mountView("server {\n  listen 80;\n  root /www;\n}\n");
     vi.spyOn(view, "scaleY", "get").mockReturnValue(1.25);
     vi.spyOn(view, "documentTop", "get").mockReturnValue(-12);
