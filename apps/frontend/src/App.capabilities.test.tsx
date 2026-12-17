@@ -256,6 +256,8 @@ describe("App capability integration", () => {
       expect(terminal).toHaveAttribute("aria-pressed", "true");
       const input = await screen.findByRole("textbox", { name: "Terminal input" });
       input.focus();
+      // A second Meta keydown while already held must not overwrite the locked workspace scope.
+      fireEvent.keyDown(input, { key: "Meta", metaKey: true });
       fireEvent.keyDown(input, { key: "1", metaKey: true });
       expect(agents).toHaveAttribute("aria-pressed", "true");
       fireEvent.keyUp(window, { key: "Meta" });

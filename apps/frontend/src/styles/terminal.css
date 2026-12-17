@@ -2574,6 +2574,10 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   border-inline-end: 1px solid var(--ds-separator);
 }
 
+.terminal-tab-groups::-webkit-scrollbar {
+  display: none;
+}
+
 .terminal-tab-group {
   flex: none;
   max-width: 144px;

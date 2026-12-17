@@ -980,12 +980,15 @@ export function TerminalWorkspace({
     return local.tabs.length ? [local, ...hosts.values()] : [...hosts.values()];
   }, [panes, t, tabs]);
 
-  const activeGroup = tabScopeOptions.find((group) => group.value === tabScope);
+  const activeGroup = tabScopeOptions.length >= 2
+    ? tabScopeOptions.find((group) => group.value === tabScope && group.tabs.some((tab) => tab.id === activeTabId))
+    : undefined;
+  const effectiveTabScope = activeGroup ? tabScope : "all";
+  const scopedTabs = activeGroup?.tabs ?? tabs;
   // A new session or an external tab selection must never leave the active tab hidden.
-  if (tabScope !== "all" && (tabScopeOptions.length < 2 || !activeGroup?.tabs.some((tab) => tab.id === activeTabId))) {
+  if (tabScope !== effectiveTabScope) {
     setTabScope("all");
   }
-  const scopedTabs = activeGroup?.tabs ?? tabs;
 
   const handleTileOpenTerminals = useCallback(() => {
     const terminalTabs = scopedTabs.filter((tab) => tab.kind === "terminal");
@@ -1276,11 +1279,11 @@ export function TerminalWorkspace({
       <TerminalTabBar
         tabs={scopedTabs}
         showShortcutBadges={showShortcutBadges && !renamingTabId && !paletteOpen}
-        tabScope={tabScope}
+        tabScope={effectiveTabScope}
         tabScopeOptions={tabScopeOptions}
         onChangeTabScope={(nextScope) => {
           const group = tabScopeOptions.find((option) => option.value === nextScope);
-          if (group && !group.tabs.some((tab) => tab.id === activeTabId)) {
+          if (group?.tabs[0] && !group.tabs.some((tab) => tab.id === activeTabId)) {
             store.getState().selectTab(group.tabs[0].id);
           }
           setTabScope(nextScope);
