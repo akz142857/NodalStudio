@@ -40,6 +40,25 @@ describe("agent-draft-attachments & evidence redaction", () => {
     expect(text).toContain("chars omitted");
   });
 
+  it("redacts the entire quoted value before clipping and scrubs credentials in metadata", () => {
+    const attachment = buildTerminalAttachment({
+      kind: "terminal_selection",
+      rawText: [
+        String.raw`{"password": "fixture secret \"quoted\" tail"}`,
+        "PASSWORD='another multiword value",
+        "output".repeat(1600),
+        "status: complete",
+      ].join("\n"),
+      cwd: "/sessions?secret=fixture_directory_value&tab=1",
+      paneId: "fixture",
+      titleFallback: "Terminal selection",
+    });
+    expect(attachment.truncated).toBe(true);
+    expect(attachment.excerpt).toContain("status: complete");
+    expect(attachment.excerpt).not.toMatch(/fixture secret|quoted|another multiword value/);
+    expect(formatAttachmentsForPrompt([attachment])).not.toContain("fixture_directory_value");
+  });
+
   it("builds terminal attachments and formats them for prompt delivery", () => {
     const fakeGithubToken = ["ghp", "1234567890abcdefghij1234567890"].join("_");
     const attachment = buildTerminalAttachment({
@@ -98,6 +117,48 @@ describe("agent-draft-attachments & evidence redaction", () => {
     const formatted = formatAttachmentsForPrompt([attachment]);
     expect(formatted).toContain("````text");
     expect(clipTerminalEvidence("hello world", 0)).toEqual({ text: "", truncated: true });
+  });
+
+  it("redacts empty-user URLs, HTTP headers, camelCase keys, JWTs, PGP blocks, orphan PEM tails, and is idempotent", () => {
+    const raw = [
+      "HEADER_ERROR: build failed",
+      "redis://:redisSecretPass@127.0.0.1:6379/0",
+      "https://oauth2:gitSecretToken@git.internal/org/repo.git",
+      "X-API-Key: headerSecretKey99",
+      "Cookie: sid=cookieSecretVal",
+      `{"accessToken": "camelSecretTok", "privateKey": "camelPrivKey"}`,
+      "{password:\"jsObjSecret\"}",
+      "GITHUB_TOKEN=custom_token_value_123",
+      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureSecret12345",
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nsecretPgpBody\n-----END PGP PRIVATE KEY BLOCK-----",
+      "… [9,000 lines omitted] …",
+      "orphanBase64KeyBodyLine==",
+      "-----END RSA PRIVATE KEY-----",
+      "TAIL_FATAL: exit 1",
+    ].join("\n");
+    const first = redactSensitiveEvidence(raw);
+    for (const leaked of [
+      "redisSecretPass",
+      "gitSecretToken",
+      "headerSecretKey99",
+      "cookieSecretVal",
+      "camelSecretTok",
+      "camelPrivKey",
+      "jsObjSecret",
+      "custom_token_value_123",
+      "signatureSecret12345",
+      "secretPgpBody",
+      "orphanBase64KeyBodyLine",
+    ]) {
+      expect(first.text).not.toContain(leaked);
+    }
+    expect(first.text).toContain("HEADER_ERROR: build failed");
+    expect(first.text).toContain("TAIL_FATAL: exit 1");
+    expect(first.text).toContain("redis://:[REDACTED:PASSWORD]@127.0.0.1:6379/0");
+    // Formal idempotence invariant: re-redacting already redacted output produces 0 further matches.
+    const second = redactSensitiveEvidence(first.text);
+    expect(second.redactedCount).toBe(0);
+    expect(second.text).toBe(first.text);
   });
 
   it("relocates line comments when surrounding lines shift, handles >240 char lines, and marks ambiguous/removed lines stale", () => {

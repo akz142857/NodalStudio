@@ -3528,6 +3528,8 @@ export function App() {
                 detailsOpen={terminalDetailsExpanded}
                 onCloseDetails={() => setTerminalDetailsExpanded(false)}
                 onOpenTerminalSettings={() => openSettings("terminal")}
+                inlineAiOffline={settings.app.privacy.offlineMode}
+                onOpenAiSettings={() => openSettings("ai")}
                 visible={terminalVisible}
                 settings={settings.app.terminal}
                 browserBridgeSettings={settings.app.browserBridge}
@@ -3542,7 +3544,7 @@ export function App() {
                   notice: payload.notice,
                   switchToWorkspace: payload.switchToWorkspace,
                   sourceCwd: payload.cwd ?? null,
-                  attachments: [payload.attachment],
+                  attachments: payload.attachment ? [payload.attachment] : undefined,
                 }) : undefined}
                 openRequest={terminalOpenRequest}
                 onConsumeOpenRequest={(id) =>
@@ -3556,6 +3558,24 @@ export function App() {
               <TerminalQuickDrawer
                 api={platform.terminal}
                 settings={settings.app.terminal}
+                inlineAiOffline={settings.app.privacy.offlineMode}
+                onOpenAiSettings={() => openSettings("ai")}
+                onSendToAgent={desktopShortcuts ? (prompt, notice) => {
+                  setQuickTerminalDrawerOpen(false);
+                  return sendPromptToAgent({ source: "terminal-output", prompt, notice });
+                } : undefined}
+                onSendAttachmentToAgent={desktopShortcuts ? (payload) => {
+                  if (payload.switchToWorkspace !== false) setQuickTerminalDrawerOpen(false);
+                  return sendPromptToAgent({
+                    source: "terminal-output",
+                    deliveryMode: "attach",
+                    prompt: payload.prompt,
+                    notice: payload.notice,
+                    switchToWorkspace: payload.switchToWorkspace,
+                    sourceCwd: payload.cwd ?? null,
+                    attachments: payload.attachment ? [payload.attachment] : undefined,
+                  });
+                } : undefined}
                 visible={quickTerminalDrawerOpen && !terminalVisible}
                 onExpandToTerminalMode={() => {
                   setQuickTerminalDrawerOpen(false);

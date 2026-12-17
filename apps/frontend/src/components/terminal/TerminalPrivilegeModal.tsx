@@ -1,11 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
-import type {
-  PrivilegeSecretKind,
-  PrivilegeSecretStatus,
-} from "../../platform/ops";
+import type { PrivilegeSecretKind, PrivilegeSecretStatus } from "../../platform/ops";
+import { ActionIcon } from "../ActionIcon";
 
 export interface TerminalPrivilegeModalProps {
   scopeId: string;
@@ -13,155 +11,157 @@ export interface TerminalPrivilegeModalProps {
   hasPrivilegeSecret: (scopeId: string) => Promise<PrivilegeSecretStatus>;
   savePrivilegeSecret: (scopeId: string, kind: PrivilegeSecretKind, secret: string) => Promise<boolean>;
   deletePrivilegeSecret: (scopeId: string, kind: PrivilegeSecretKind) => Promise<boolean>;
-  onUpdated?: () => void;
+  onUpdated?: (status: PrivilegeSecretStatus) => void;
   onClose: () => void;
 }
 
-export function TerminalPrivilegeModal({
-  scopeId,
-  targetLabel,
-  hasPrivilegeSecret,
-  savePrivilegeSecret,
-  deletePrivilegeSecret,
-  onUpdated,
-  onClose,
+const kinds = ["sudo", "totp"] as const;
+const emptyDraft = { sudo: "", totp: "" };
+
+export function TerminalPrivilegeModal(props: TerminalPrivilegeModalProps) {
+  // Credentials and their pending operations belong to one keychain scope.
+  return <PrivilegeCredentials key={props.scopeId} {...props} />;
+}
+
+function PrivilegeCredentials({
+  scopeId, targetLabel, hasPrivilegeSecret, savePrivilegeSecret, deletePrivilegeSecret, onUpdated, onClose,
 }: TerminalPrivilegeModalProps) {
   const { t } = useI18n();
-  const [status, setStatus] = useState<PrivilegeSecretStatus>({ hasSudo: false, hasTotp: false });
-  const [sudoDraft, setSudoDraft] = useState("");
-  const [totpDraft, setTotpDraft] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const id = useId();
+  const [status, setStatus] = useState<PrivilegeSecretStatus>();
+  const [draft, setDraft] = useState(emptyDraft);
+  const [loadAttempt, retryLoad] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [error, setError] = useState<{ kind: PrivilegeSecretKind; detail?: string }>();
+  const [working, setWorking] = useState<PrivilegeSecretKind>();
+  const [confirmRemoval, setConfirmRemoval] = useState<PrivilegeSecretKind>();
+  const pending = useRef(false);
+  const mounted = useRef(true);
 
   useEffect(() => {
-    let active = true;
-    void hasPrivilegeSecret(scopeId).then((res) => {
-      if (active) setStatus(res);
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [hasPrivilegeSecret, scopeId]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
-  const handleSave = async (kind: PrivilegeSecretKind, value: string) => {
-    if (!value.trim()) return;
-    setSaving(true);
-    setError(null);
+  useEffect(() => {
+    let current = true;
+    void hasPrivilegeSecret(scopeId).then(
+      (next) => { if (current) setStatus(next); },
+      () => { if (current) setLoadFailed(true); },
+    );
+    return () => { current = false; };
+  }, [hasPrivilegeSecret, loadAttempt, scopeId]);
+
+  const isSaved = (kind: PrivilegeSecretKind) => kind === "sudo" ? status?.hasSudo : status?.hasTotp;
+  const change = async (kind: PrivilegeSecretKind, action: "save" | "delete") => {
+    if (!status || pending.current) return;
+    const value = draft[kind];
+    if (action === "save" && !value.trim()) return;
+    pending.current = true;
+    setWorking(kind);
+    setError(undefined);
     try {
-      await savePrivilegeSecret(scopeId, kind, value);
-      if (kind === "sudo") setSudoDraft("");
-      else setTotpDraft("");
-      const next = await hasPrivilegeSecret(scopeId);
+      const saved = action === "save";
+      const ok = saved
+        ? await savePrivilegeSecret(scopeId, kind, value)
+        : await deletePrivilegeSecret(scopeId, kind);
+      if (!mounted.current) return;
+      if (!ok) {
+        setError({ kind });
+        return;
+      }
+      const next = { ...status, [kind === "sudo" ? "hasSudo" : "hasTotp"]: saved };
       setStatus(next);
-      onUpdated?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setDraft(previous => ({ ...previous, [kind]: "" }));
+      setConfirmRemoval(undefined);
+      onUpdated?.(next);
+    } catch (reason) {
+      if (!mounted.current) return;
+      const detail = reason instanceof Error && reason.message.trim()
+        ? reason.message.trim()
+        : typeof reason === "string" && reason.trim()
+          ? reason.trim()
+          : undefined;
+      setError({ kind, detail });
     } finally {
-      setSaving(false);
+      pending.current = false;
+      if (mounted.current) setWorking(undefined);
     }
   };
-
-  const handleDelete = async (kind: PrivilegeSecretKind) => {
-    setSaving(true);
-    setError(null);
-    try {
-      await deletePrivilegeSecret(scopeId, kind);
-      const next = await hasPrivilegeSecret(scopeId);
-      setStatus(next);
-      onUpdated?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
+  const close = () => {
+    if (!pending.current) onClose();
   };
 
   return (
-    <ModalSurface label={t("terminal.privilege.title")} onDismiss={onClose}>
+    <ModalSurface labelledBy={id} describedBy={`${id}-description`} onDismiss={close}>
       <div className="terminal-dialog-backdrop">
-        <div className="ds-surface terminal-dialog">
-          <h2>{t("terminal.privilege.title")} · {targetLabel}</h2>
-          <p className="terminal-paste-meta">{t("terminal.privilege.description")}</p>
-          {error && <div className="terminal-risk-callout" role="alert"><p>{error}</p></div>}
-
-          <div className="terminal-qc-param-list">
-            <div className="terminal-qc-field">
-              <span>
-                {t("terminal.privilege.sudoLabel")}
-                {status.hasSudo ? ` · ${t("terminal.privilege.saved")}` : ""}
-              </span>
-              <div className="terminal-inline-ai-form">
-                <input
-                  type="password"
-                  className="terminal-qc-input"
-                  placeholder={t("terminal.privilege.sudoPlaceholder")}
-                  value={sudoDraft}
-                  onChange={(e) => setSudoDraft(e.target.value)}
-                />
-                <Button
-                  type="button"
-                  size="small"
-                  variant="primary"
-                  disabled={saving || !sudoDraft}
-                  onClick={() => void handleSave("sudo", sudoDraft)}
-                >
-                  {t("ops.save")}
-                </Button>
-                {status.hasSudo && (
-                  <Button
-                    type="button"
-                    size="small"
-                    variant="ghost"
-                    disabled={saving}
-                    onClick={() => void handleDelete("sudo")}
-                  >
-                    {t("ops.delete")}
-                  </Button>
-                )}
-              </div>
+        <section className="ds-surface terminal-dialog terminal-credentials">
+          <header className="terminal-credentials-header">
+            <div>
+              <h2 id={id}>{t("terminal.privilege.title")}</h2>
+              <p className="terminal-credentials-target" title={targetLabel}>{targetLabel}</p>
             </div>
-
-            <div className="terminal-qc-field">
-              <span>
-                {t("terminal.privilege.totpLabel")}
-                {status.hasTotp ? ` · ${t("terminal.privilege.saved")}` : ""}
-              </span>
-              <div className="terminal-inline-ai-form">
-                <input
-                  type="password"
-                  className="terminal-qc-input"
-                  placeholder="Base32 secret or otpauth://totp/..."
-                  value={totpDraft}
-                  onChange={(e) => setTotpDraft(e.target.value)}
-                />
-                <Button
-                  type="button"
-                  size="small"
-                  variant="primary"
-                  disabled={saving || !totpDraft.trim()}
-                  onClick={() => void handleSave("totp", totpDraft)}
-                >
-                  {t("ops.save")}
-                </Button>
-                {status.hasTotp && (
-                  <Button
-                    type="button"
-                    size="small"
-                    variant="ghost"
-                    disabled={saving}
-                    onClick={() => void handleDelete("totp")}
-                  >
-                    {t("ops.delete")}
+            <ActionIcon name="lock" />
+          </header>
+          <div className="terminal-credentials-content">
+            <p id={`${id}-description`} className="terminal-paste-meta">{t("terminal.privilege.description")}</p>
+            {!status && (loadFailed ? <div className="terminal-credentials-feedback" role="alert">
+              <span>{t("terminal.privilege.loadFailed")}</span>
+              <Button type="button" size="small" onClick={() => {
+                setLoadFailed(false);
+                retryLoad(value => value + 1);
+              }}>{t("terminal.inlineAi.retry")}</Button>
+            </div> : <p role="status">{t("terminal.privilege.loading")}</p>)}
+            {status && <div className="terminal-credentials-list">
+              {kinds.map(kind => <form key={kind} className="terminal-credential" onSubmit={(event: FormEvent) => {
+                event.preventDefault();
+                void change(kind, "save");
+              }}>
+                <div className="terminal-credential-label">
+                  <label htmlFor={`${id}-${kind}`}>{t(`terminal.privilege.${kind}Label`)}</label>
+                  <span role="status" data-saved={isSaved(kind) || undefined}>
+                    {t(isSaved(kind) ? "terminal.privilege.saved" : "terminal.privilege.notSaved")}
+                  </span>
+                </div>
+                <div className="terminal-credential-controls">
+                  <input id={`${id}-${kind}`} className="terminal-qc-input" type="password"
+                    autoComplete="off" spellCheck={false} disabled={Boolean(working)}
+                    placeholder={t(`terminal.privilege.${kind}Placeholder`)}
+                    value={draft[kind]} onChange={(event) => {
+                      const value = event.currentTarget.value;
+                      setDraft(previous => ({ ...previous, [kind]: value }));
+                      if (error?.kind === kind) setError(undefined);
+                      if (confirmRemoval === kind) setConfirmRemoval(undefined);
+                    }} />
+                  <Button type="submit" size="small" variant="secondary" busy={working === kind}
+                    disabled={Boolean(working) || !draft[kind].trim()}>
+                    {t(isSaved(kind) ? "terminal.privilege.replace" : "ops.save")}
                   </Button>
-                )}
-              </div>
-            </div>
+                  {isSaved(kind) && confirmRemoval !== kind && <Button type="button" size="small" variant="ghost"
+                    disabled={Boolean(working)} onClick={() => {
+                      setError(undefined);
+                      setConfirmRemoval(kind);
+                    }}>{t("handoff.remove")}</Button>}
+                </div>
+                {confirmRemoval === kind && <div className="terminal-credentials-feedback">
+                  <span>{t("terminal.privilege.confirmRemoval")}</span>
+                  <Button type="button" size="small" variant="ghost" disabled={Boolean(working)}
+                    onClick={() => setConfirmRemoval(undefined)}>{t("docs.cancel")}</Button>
+                  <Button type="button" size="small" variant="danger" disabled={Boolean(working)}
+                    onClick={() => void change(kind, "delete")}>{t("handoff.remove")}</Button>
+                </div>}
+                {error?.kind === kind && <p role="alert" className="terminal-inline-ai-error">
+                  {error.detail ?? t("terminal.privilege.changeFailed")}
+                </p>}
+              </form>)}
+            </div>}
           </div>
-
-          <div className="terminal-dialog-actions">
-            <Button type="button" variant="ghost" data-modal-focus onClick={onClose}>
-              {t("terminal.findClose")}
+          <footer className="terminal-dialog-actions">
+            <Button type="button" variant="primary" data-modal-focus disabled={Boolean(working)} onClick={close}>
+              {t("terminal.privilege.done")}
             </Button>
-          </div>
-        </div>
+          </footer>
+        </section>
       </div>
     </ModalSurface>
   );

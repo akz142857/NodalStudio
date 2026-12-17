@@ -4,8 +4,9 @@
 //! - INV-SEC-1 (Zero-Plaintext IPC): Stored sudo passwords and raw TOTP seeds NEVER cross Tauri IPC
 //!   into the `WebView` JS heap. `ops_fill_privilege_secret` writes directly into the live `PtySession`
 //!   inside Rust using a `Zeroizing<Vec<u8>>` buffer and returns only non-secret metadata.
-//! - INV-SEC-2 (No Command Injection): Control characters (`\r`, `\n`, `\0`) are forbidden in stored
-//!   sudo secrets so a credential fill can never inject a second shell line after submission.
+//! - INV-SEC-2 (No Command Injection): Control characters (`char::is_control`, including `\r`,
+//!   `\n`, `\0`, `\x03` SIGINT, `\x04` EOF, `\x1a` SIGTSTP, `\x1b` ESC, C1 controls) are forbidden
+//!   in stored sudo secrets so a credential fill can never abort `sudo` or inject a shell command.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,8 +68,8 @@ fn validate_sudo_secret(secret: &str) -> Result<(), String> {
     if secret.len() > MAX_SECRET_BYTES {
         return Err("Secret value exceeds maximum allowed length.".into());
     }
-    if secret.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
-        return Err("Password cannot contain newline or NUL control characters.".into());
+    if secret.chars().any(char::is_control) {
+        return Err("Password cannot contain control characters.".into());
     }
     Ok(())
 }
@@ -78,9 +79,17 @@ fn decode_base32(raw: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut buffer: u32 = 0;
     let mut bits_left: u32 = 0;
     let mut seen_chars: usize = 0;
+    let mut seen_padding = false;
     for ch in raw.chars() {
-        if ch.is_whitespace() || ch == '-' || ch == '=' {
+        if ch.is_whitespace() || ch == '-' {
             continue;
+        }
+        if ch == '=' {
+            seen_padding = true;
+            continue;
+        }
+        if seen_padding {
+            return Err("Invalid Base32 padding in TOTP secret.".into());
         }
         let upper = ch.to_ascii_uppercase();
         let val: u32 = match upper {
@@ -123,24 +132,29 @@ pub(crate) fn parse_totp_spec(raw: &str) -> Result<TotpConfig, String> {
             match k.to_ascii_lowercase().as_str() {
                 "secret" => secret_str = Some(Zeroizing::new(v.into_owned())),
                 "digits" => {
-                    if let Ok(parsed) = v.parse::<u32>()
-                        && matches!(parsed, 6 | 8)
-                    {
-                        digits = parsed;
+                    let parsed = v
+                        .parse::<u32>()
+                        .map_err(|_| "Unsupported TOTP digits parameter.".to_owned())?;
+                    if !(6..=8).contains(&parsed) {
+                        return Err("TOTP digits must be 6, 7, or 8.".into());
                     }
+                    digits = parsed;
                 }
                 "period" => {
-                    if let Ok(parsed) = v.parse::<u64>()
-                        && (1..=300).contains(&parsed)
-                    {
-                        period = parsed;
+                    let parsed = v
+                        .parse::<u64>()
+                        .map_err(|_| "Unsupported TOTP period parameter.".to_owned())?;
+                    if !(1..=300).contains(&parsed) {
+                        return Err("TOTP period must be between 1 and 300 seconds.".into());
                     }
+                    period = parsed;
                 }
                 "algorithm" => {
                     algorithm = match v.to_ascii_uppercase().as_str() {
+                        "SHA1" => TotpAlgorithm::Sha1,
                         "SHA256" => TotpAlgorithm::Sha256,
                         "SHA512" => TotpAlgorithm::Sha512,
-                        _ => TotpAlgorithm::Sha1,
+                        _ => return Err("Unsupported TOTP algorithm.".into()),
                     };
                 }
                 _ => {}
@@ -253,14 +267,20 @@ pub(crate) async fn ops_has_privilege_secret(
     let sudo_acc = keyring_account(&scope_id, PrivilegeSecretKind::Sudo)?;
     let totp_acc = keyring_account(&scope_id, PrivilegeSecretKind::Totp)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let has_sudo = keyring::Entry::new(PRIVILEGE_KEYRING_SERVICE, &sudo_acc)
-            .ok()
-            .and_then(|e| e.get_password().ok().map(Zeroizing::new))
-            .is_some();
-        let has_totp = keyring::Entry::new(PRIVILEGE_KEYRING_SERVICE, &totp_acc)
-            .ok()
-            .and_then(|e| e.get_password().ok().map(Zeroizing::new))
-            .is_some();
+        let exists = |account: &str| {
+            let entry = keyring::Entry::new(PRIVILEGE_KEYRING_SERVICE, account)
+                .map_err(|_| "Unable to access system keychain.")?;
+            match entry.get_password() {
+                Ok(value) => {
+                    let _secret = Zeroizing::new(value);
+                    Ok(true)
+                }
+                Err(keyring::Error::NoEntry) => Ok(false),
+                Err(_) => Err("Unable to read credential status from system keychain."),
+            }
+        };
+        let has_sudo = exists(&sudo_acc)?;
+        let has_totp = exists(&totp_acc)?;
         Ok(PrivilegeSecretStatus { has_sudo, has_totp })
     })
     .await
@@ -281,14 +301,23 @@ pub(crate) async fn ops_fill_privilege_secret(
     if session.is_reaped() {
         return Err("Terminal session is no longer active.".into());
     }
+    let session_scope = session
+        .ssh_host_id()
+        .map_or_else(|| "local".to_owned(), |host| host.to_string());
+    if scope_id.trim() != session_scope {
+        return Err("The saved credential belongs to a different terminal target.".into());
+    }
     let account = keyring_account(&scope_id, kind)?;
     let stored = tauri::async_runtime::spawn_blocking(move || {
         let entry = keyring::Entry::new(PRIVILEGE_KEYRING_SERVICE, &account)
             .map_err(|_| "Unable to access system keychain.".to_owned())?;
-        entry
-            .get_password()
-            .map(Zeroizing::new)
-            .map_err(|_| "No saved credential found for this target.".to_owned())
+        match entry.get_password() {
+            Ok(value) => Ok(Zeroizing::new(value)),
+            Err(keyring::Error::NoEntry) => {
+                Err("No saved credential found for this target.".to_owned())
+            }
+            Err(_) => Err("Unable to read credential from system keychain.".to_owned()),
+        }
     })
     .await
     .map_err(|_| "Keychain task failed.".to_owned())??;
@@ -335,8 +364,10 @@ pub(crate) async fn ops_delete_privilege_secret(
     tauri::async_runtime::spawn_blocking(move || {
         let entry = keyring::Entry::new(PRIVILEGE_KEYRING_SERVICE, &account)
             .map_err(|_| "Unable to access system keychain.".to_owned())?;
-        let _ = entry.delete_credential();
-        Ok(true)
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(true),
+            Err(_) => Err("Unable to remove credential from system keychain.".to_owned()),
+        }
     })
     .await
     .map_err(|_| "Keychain task failed.".to_owned())?
@@ -362,9 +393,26 @@ mod tests {
     #[test]
     fn rejects_hotp_uri_and_multiline_sudo_secret_injection() {
         assert!(parse_totp_spec("otpauth://hotp/Ops:prod?secret=GEZDGNBVGY3TQOJQ").is_err());
+        assert!(
+            parse_totp_spec("otpauth://totp/Ops:prod?secret=GEZDGNBVGY3TQOJQ&algorithm=MD5")
+                .is_err()
+        );
+        assert!(
+            parse_totp_spec("otpauth://totp/Ops:prod?secret=GEZDGNBVGY3TQOJQ&digits=4").is_err()
+        );
+        assert!(
+            parse_totp_spec("otpauth://totp/Ops:prod?secret=GEZDGNBVGY3TQOJQ&period=0").is_err()
+        );
+        assert!(parse_totp_spec("GEZD=GNBV").is_err());
         assert!(validate_sudo_secret("good-pass\nrm -rf /").is_err());
         assert!(validate_sudo_secret("good-pass\rwhoami").is_err());
         assert!(validate_sudo_secret("good\0pass").is_err());
+        // SIGINT / EOF / SIGTSTP / ESC / C1 controls must be rejected to prevent abort-and-exec.
+        assert!(validate_sudo_secret("\x03id").is_err());
+        assert!(validate_sudo_secret("\x04id").is_err());
+        assert!(validate_sudo_secret("\x1aid").is_err());
+        assert!(validate_sudo_secret("\x1b[2J").is_err());
+        assert!(validate_sudo_secret("bad\u{0085}pass").is_err());
         assert!(validate_sudo_secret("s3cr3t!@#").is_ok());
     }
 }

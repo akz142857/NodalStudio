@@ -442,7 +442,8 @@ function TerminalWorkspaceHarness(props: TerminalWorkspaceProps) {
   return createElement(I18nProvider, { value: useI18n("en"), children: createElement(TerminalWorkspace, props) });
 }
 
-async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verifyCursor = false) {
+async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verifyCursor = false,
+  suggestInlineAiCommand?: TerminalPlatform["suggestInlineAiCommand"]) {
   configureTerminalTestEnvironment(true);
   vi.stubGlobal("OffscreenCanvas", undefined);
   vi.spyOn(FitAddon.prototype, "fit").mockImplementation(() => {});
@@ -478,6 +479,7 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verif
     openUrl,
     openLocalPath,
     resolveLocalPath,
+    suggestInlineAiCommand,
     getCwd: vi.fn<TerminalPlatform["getCwd"]>().mockResolvedValue("/project"),
   };
   const openInCode = vi.fn();
@@ -544,6 +546,28 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verif
 
   return { term, element, write, pointAt, click, hover, release, openUrl, openLocalPath, resolveLocalPath, openInCode, file, spawn, kill, writeToPty };
 }
+
+it("runs an inline AI command only into the original terminal at a confirmed empty prompt", async () => {
+  const suggest = vi.fn<NonNullable<TerminalPlatform["suggestInlineAiCommand"]>>().mockResolvedValue({
+    command: "pwd", explanation: "Print the working directory", model: "fixture",
+    risk: { level: "readOnly", requiresExplicitConfirmation: false, reasons: [], categories: [] },
+  });
+  const { term, write, writeToPty } = await openLiveTerminal("normal", false, suggest);
+  act(() => key(term.textarea!, "keydown", "i", 73, { metaKey: true }));
+  const prompt = await ui.findByRole("textbox", { name: /Describe a command/ });
+  fireEvent.change(prompt, { target: { value: "Show my directory" } });
+  fireEvent.click(ui.getByRole("button", { name: "Generate" }));
+  const run = await ui.findByRole("button", { name: "Run" });
+  const writes = writeToPty.mock.calls.length;
+  fireEvent.click(run);
+  expect(ui.getByRole("alert")).toHaveTextContent("requires an empty shell prompt");
+  expect(writeToPty).toHaveBeenCalledTimes(writes);
+  await write(`\x1b[?1000l\x1b[?1006l${osc133("D;0")}${osc133("A")}project> `);
+  fireEvent.click(run);
+  await waitFor(() => expect(writeToPty.mock.calls.slice(writes).map(([session, data]) =>
+    [session, typeof data === "string" ? data : new TextDecoder().decode(Uint8Array.from(data))])).toEqual([["running-cli", "pwd\r"]]));
+  expect(ui.queryByRole("dialog", { name: "Inline Terminal AI" })).toBeNull();
+});
 
 it.each([
   {
@@ -690,6 +714,7 @@ it("retains per-command IDs, commandText, exitCode, and row-based lookup after n
 
     const list = history.listCommands();
     expect(list).toHaveLength(2);
+    expect(history.latestFailedCommand()?.id).toBe(list[0].id);
     expect(list[0]).toMatchObject({
       commandText: "pnpm test",
       cwd: "/repo/wt-a",
@@ -710,6 +735,29 @@ it("retains per-command IDs, commandText, exitCode, and row-based lookup after n
     if (outFirst.ok) {
       expect(outFirst.text).toContain("FAIL src/app.test.ts");
       expect(outFirst.text).not.toContain("nothing to commit");
+    }
+  } finally { term.dispose(); }
+});
+
+it("extracts bounded head+tail command output in O(maxChars) while omitting middle rows", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    term.options.scrollback = 5000;
+    const middle = Array.from({ length: 1200 }, (_, i) => `middle noise line ${i}`).join("\r\n");
+    await write(
+      `${osc133("A")}shell> build\r\n${osc133("C;cmd=build")}` +
+      `HEADER_BUILD_START\r\n${middle}\r\nTAIL_FATAL_ERROR: exit 2\r\n${osc133("D;2")}`,
+    );
+    const failed = history.latestFailedCommand();
+    expect(failed).toBeDefined();
+    const bounded = history.readCommandOutput(failed!.id, { maxChars: 2000 });
+    expect(bounded.ok).toBe(true);
+    if (bounded.ok) {
+      expect(bounded.omittedLines).toBeGreaterThan(900);
+      expect(bounded.text).toContain("HEADER_BUILD_START");
+      expect(bounded.text).toContain("TAIL_FATAL_ERROR: exit 2");
+      expect(bounded.text).toContain("lines omitted");
+      expect(bounded.text).not.toContain("middle noise line 600");
     }
   } finally { term.dispose(); }
 });

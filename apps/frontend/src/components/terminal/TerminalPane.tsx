@@ -16,7 +16,7 @@ import { ActionIcon } from "../ActionIcon";
 import { SCOPED_SELECT_ALL_EVENT } from "../editor-selection";
 import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view/code-review-file-types";
 import { stripTerminalControlChars } from "../agents/renderer";
-import { buildTerminalAttachment, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
+import { buildTerminalAttachment, formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory, type TerminalCommandSummary } from "./terminal-command-history";
@@ -72,6 +72,13 @@ function isCodeFile(path: string) {
     || /(?:^|[/\\])(?:Dockerfile|Makefile)(?:\.[^/\\]+)?$/iu.test(path));
 }
 
+function currentPrivilegePrompt(term: Terminal) {
+  const buffer = term.buffer.active;
+  if (buffer.type === "normal") {
+    return detectPrivilegePromptKind(buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true));
+  }
+}
+
 export interface TerminalPaneProps {
   api: TerminalPlatform;
   pane: TerminalPaneModel;
@@ -90,8 +97,10 @@ export interface TerminalPaneProps {
   searchOpen: boolean;
   codeNavigation?: TerminalCodeNavigation;
   onOpenMarkdown?: (target: CodeFileOpenRequest) => void;
-  onSendToAgent?: (prompt: string, notice?: string) => void;
-  onSendAttachmentToAgent?: (payload: TerminalAgentHandoffPayload) => void;
+  onSendToAgent?: (prompt: string, notice?: string) => boolean | void;
+  onSendAttachmentToAgent?: (payload: TerminalAgentHandoffPayload) => boolean | void;
+  inlineAiOffline?: boolean;
+  onOpenAiSettings?: () => void;
   onCommandHistoryChange?: (paneId: string) => void;
   hostActions: TerminalHostActions;
   registerController: (paneId: string, controller: TerminalPaneController | null) => void;
@@ -133,6 +142,8 @@ export function TerminalPane({
   onOpenMarkdown,
   onSendToAgent,
   onSendAttachmentToAgent,
+  inlineAiOffline,
+  onOpenAiSettings,
   onCommandHistoryChange,
   hostActions,
   registerController,
@@ -276,10 +287,16 @@ export function TerminalPane({
   const [deferredImages, setDeferredImages] = useState<{ sessionId: string; paths: string[] }>();
   const pasteReviewSeq = useRef(0);
   const [pasteReview, setPasteReview] = useState<{ id: number; text: string; image: boolean }>();
-  const [inlineAiOpen, setInlineAiOpen] = useState(false);
-  const [inlineAiContext, setInlineAiContext] = useState<{ recentError?: string; selection?: string }>({});
+  const [inlineAiContext, setInlineAiContext] = useState<{
+    sessionId?: string;
+    cwd?: string;
+    readRecentError?: () => string | undefined;
+    selection?: string;
+  }>();
   const [sshRtt, setSshRtt] = useState<SshRttSnapshot | null>(null);
   const [privilegePromptKind, setPrivilegePromptKind] = useState<"sudo" | "totp" | null>(null);
+  const privilegeFillPending = useRef<string | undefined>(undefined);
+  const [privilegeFill, setPrivilegeFill] = useState<{ sessionId: string; kind: PrivilegeSecretKind; loading: boolean }>();
   const [graceReconnect, setGraceReconnect] = useState<{ secondsLeft: number; attempt: number } | null>(null);
   const graceCancelRef = useRef(false);
   const consecutiveDropsRef = useRef(0);
@@ -328,6 +345,7 @@ export function TerminalPane({
     promptEdited.current = true;
     linePasteCancelRef.current?.(true);
     setPrivilegePromptKind((prev) => (prev ? null : prev));
+    setPrivilegeFill((prev) => (prev && !prev.loading ? undefined : prev));
   }, []);
 
   const startLineByLinePaste = useCallback((term: Terminal, rawText: string) => {
@@ -609,20 +627,27 @@ export function TerminalPane({
     const term = terminalRef.current;
     const history = commandHistoryRef.current;
     const selection = term?.hasSelection() ? term.getSelection().trim() : undefined;
-    const commands = history?.listCommands() ?? [];
-    const failed = [...commands].reverse().find((c) => c.exitCode !== undefined && c.exitCode !== 0 && c.hasLiveOutput);
-    let recentError: string | undefined;
-    if (failed) {
-      const read = history?.readCommandOutput(failed.id);
-      if (read?.ok) recentError = read.text;
-    }
-    setInlineAiContext({ recentError, selection });
-    setInlineAiOpen(true);
-  }, []);
+    const failed = history?.latestFailedCommand();
+    const sessionId = sessionIdRef.current;
+    setInlineAiContext({
+      sessionId,
+      cwd: pane.cwd,
+      selection,
+      readRecentError: failed && history ? () => {
+        if (sessionIdRef.current !== sessionId || commandHistoryRef.current !== history) return undefined;
+        const read = history.readCommandOutput(failed.id, { maxChars: MAX_TERMINAL_EVIDENCE_CHARS });
+        return read.ok ? read.text : undefined;
+      } : undefined,
+    });
+  }, [pane.cwd]);
   const openInlineAiRef = useRef(openInlineAi);
   useLayoutEffect(() => {
     openInlineAiRef.current = openInlineAi;
   }, [openInlineAi]);
+
+  if (inlineAiContext && (!visible || !isActive || inlineAiContext.sessionId !== pane.sessionId || inlineAiContext.cwd !== pane.cwd)) {
+    setInlineAiContext(undefined);
+  }
 
   // Live SSH RTT sampler (10s interval when visible & running; paused when hidden)
   const rttEligible = Boolean(
@@ -896,14 +921,11 @@ export function TerminalPane({
       if (privilegeCheckTimer !== undefined) return;
       privilegeCheckTimer = setTimeout(() => {
         privilegeCheckTimer = undefined;
-        const activeBuf = term.buffer.active;
-        if (activeBuf.type === "alternate") {
-          setPrivilegePromptKind((prev) => (prev ? null : prev));
-          return;
-        }
-        const line = activeBuf.getLine(activeBuf.baseY + activeBuf.cursorY)?.translateToString(true);
-        const kind = detectPrivilegePromptKind(line);
-        setPrivilegePromptKind((prev) => (prev === kind ? prev : kind));
+        const kind = currentPrivilegePrompt(term) ?? null;
+        setPrivilegePromptKind((prev) => {
+          if (prev !== kind) setPrivilegeFill((fill) => (fill && !fill.loading ? undefined : fill));
+          return prev === kind ? prev : kind;
+        });
       }, 150);
     }));
     disposables.push({
@@ -1358,8 +1380,8 @@ export function TerminalPane({
       getLastCommandOutput: () => commandHistoryRef.current?.copyLastOutput(),
       listCommands: () => commandHistoryRef.current?.listCommands() ?? [],
       selectCommand: (id: string) => Boolean(commandHistoryRef.current?.selectCommand(id)),
-      readCommandOutput: (id: string) =>
-        commandHistoryRef.current?.readCommandOutput(id) ?? { ok: false, reason: "not_found" },
+      readCommandOutput: (id: string, options?: { maxChars?: number }) =>
+        commandHistoryRef.current?.readCommandOutput(id, options) ?? { ok: false, reason: "not_found" },
     };
     registerController(pane.paneId, controller);
 
@@ -2014,6 +2036,7 @@ export function TerminalPane({
     options?: {
       command?: TerminalCommandSummary;
       switchToWorkspace?: boolean;
+      preTruncated?: boolean;
     },
   ) => {
     if (!canSendAgent) return;
@@ -2032,37 +2055,30 @@ export function TerminalPane({
       cwd: effectiveCwd,
       isRemote,
       exitCode: effectiveExitCode,
+      preTruncated: options?.preTruncated,
       titleFallback: kind === "command"
         ? (cmd ? `#${cmd.seq}` : t("terminal.history.commandFallback"))
         : t("terminal.history.selectionFallback"),
     });
-    const metaParts: string[] = [];
-    if (cmd?.commandText) metaParts.push(`\`${cmd.commandText}\``);
-    if (effectiveCwd) metaParts.push(`${t("terminal.detailsDirectory")}: \`${effectiveCwd}\``);
-    if (effectiveExitCode !== undefined) {
-      metaParts.push(`${t("terminal.detailsCommandExitCode")}: \`${effectiveExitCode}\``);
-    }
     const lead = t(
       kind === "command"
         ? "terminal.paneMenu.agentCommandLead"
         : "terminal.paneMenu.agentSelectionLead",
     );
-    const metaBlock = metaParts.length > 0 ? `\n\n${metaParts.join(" · ")}` : "";
-    const prompt = `${lead}${metaBlock}\n\n\`\`\`text\n${attachment.excerpt}\n\`\`\``;
     const notice = options?.switchToWorkspace === false
       ? t("terminal.paneMenu.addedToAgentDraft")
       : t("terminal.paneMenu.sentToAgent");
     if (onSendAttachmentToAgent) {
       onSendAttachmentToAgent({
         attachment,
-        prompt,
+        prompt: "",
         notice,
         switchToWorkspace: options?.switchToWorkspace ?? true,
         cwd: isRemote ? undefined : effectiveCwd,
       });
       return;
     }
-    onSendToAgent?.(prompt, notice);
+    onSendToAgent?.(lead + formatAttachmentsForPrompt([attachment]), notice);
   };
   const menuPath = paneMenu?.path;
   const menuCodeFile = paneMenu?.codeFile;
@@ -2237,8 +2253,8 @@ export function TerminalPane({
           run: () => {
             const target = commandActions.targetCommand;
             if (target) {
-              const read = commandHistoryRef.current?.readCommandOutput(target.id);
-              if (read?.ok) sendOutputToAgent(read.text, "command", { command: read.summary, switchToWorkspace: true });
+              const read = commandHistoryRef.current?.readCommandOutput(target.id, { maxChars: MAX_TERMINAL_EVIDENCE_CHARS });
+              if (read?.ok) sendOutputToAgent(read.text, "command", { command: read.summary, switchToWorkspace: true, preTruncated: Boolean(read.omittedLines) });
             } else {
               const out = commandHistoryRef.current?.copyLastOutput();
               if (out) sendOutputToAgent(out, "command", { switchToWorkspace: true });
@@ -2252,8 +2268,8 @@ export function TerminalPane({
           run: () => {
             const target = commandActions.targetCommand;
             if (target) {
-              const read = commandHistoryRef.current?.readCommandOutput(target.id);
-              if (read?.ok) sendOutputToAgent(read.text, "command", { command: read.summary, switchToWorkspace: false });
+              const read = commandHistoryRef.current?.readCommandOutput(target.id, { maxChars: MAX_TERMINAL_EVIDENCE_CHARS });
+              if (read?.ok) sendOutputToAgent(read.text, "command", { command: read.summary, switchToWorkspace: false, preTruncated: Boolean(read.omittedLines) });
             } else {
               const out = commandHistoryRef.current?.copyLastOutput();
               if (out) sendOutputToAgent(out, "command", { switchToWorkspace: false });
@@ -2312,6 +2328,36 @@ export function TerminalPane({
       run: () => onClosePane(pane.paneId),
     },
   ];
+
+  async function fillPrivilegePrompt(kind: PrivilegeSecretKind | null) {
+    if (!kind || !onFillPrivilegeSecret) return;
+    const sessionId = sessionIdRef.current;
+    const term = terminalRef.current;
+    if (!sessionId || sessionId !== pane.sessionId || !term || !activeRef.current
+      || privilegeFillPending.current === sessionId) return;
+    if (currentPrivilegePrompt(term) !== kind) {
+      setPrivilegePromptKind(null);
+      setPrivilegeFill(undefined);
+      return;
+    }
+    privilegeFillPending.current = sessionId;
+    setPrivilegeFill({ sessionId, kind, loading: true });
+    try {
+      const result = await onFillPrivilegeSecret(sessionId, kind);
+      if (sessionIdRef.current !== sessionId) return;
+      if (result?.filled) {
+        setPrivilegePromptKind(null);
+        setPrivilegeFill(undefined);
+        if (activeRef.current) term.focus();
+      } else {
+        setPrivilegeFill({ sessionId, kind, loading: false });
+      }
+    } catch {
+      if (sessionIdRef.current === sessionId) setPrivilegeFill({ sessionId, kind, loading: false });
+    } finally {
+      if (privilegeFillPending.current === sessionId) privilegeFillPending.current = undefined;
+    }
+  }
 
   return (
     <div
@@ -2703,35 +2749,49 @@ export function TerminalPane({
         </div>
       )}
 
-      {inlineAiOpen && visible && isActive && (
+      {inlineAiContext && visible && isActive && inlineAiContext.sessionId === pane.sessionId && inlineAiContext.cwd === pane.cwd && (
         <TerminalInlineAiOverlay
           shell={pane.shellName}
-          cwd={pane.cwd}
+          cwd={inlineAiContext.cwd}
           isRemote={remote}
           isProduction={Boolean(isProduction)}
-          recentError={inlineAiContext.recentError}
+          offline={inlineAiOffline}
+          readRecentError={inlineAiContext.readRecentError}
           selection={inlineAiContext.selection}
           onSuggest={api.suggestInlineAiCommand}
+          onOpenSettings={onOpenAiSettings}
           onInsertCommand={(command, execute) => {
             const term = terminalRef.current;
             const writer = inputWriterRef.current;
-            if (!term || !writer || writer.paused) return;
+            if (!term || !writer || writer.paused || pane.status !== "running" || !activeRef.current
+              || !sessionIdRef.current || sessionIdRef.current !== inlineAiContext.sessionId) return false;
+            if (execute && (!writer.idle || term.buffer.active.type !== "normal"
+              || !commandHistoryRef.current?.isAtPrompt() || promptEdited.current || pasteQueue.current.pending)) return false;
+            if (!execute && pasteQueue.current.pending >= 8) return false;
             markEdit();
             if (execute) {
               writer.write(`${command}\r`);
             } else {
-              term.paste(command);
+              pasteFromClipboard({ text: command });
             }
-            term.focus();
+            return true;
           }}
           onCopyCommand={(command) => copyText(command)}
-          onSendToAgent={canSendAgent ? (prompt) => {
-            const excerpt = inlineAiContext.recentError ?? inlineAiContext.selection ?? prompt;
-            sendOutputToAgent(`${prompt}\n\n${excerpt}`, "selection", { switchToWorkspace: true });
+          onSendToAgent={canSendAgent ? (prompt, { recentError, selection }) => {
+            const evidence = [...new Set([selection, recentError].filter(Boolean))].join("\n\n");
+            const attachment = evidence ? buildTerminalAttachment({
+              kind: "terminal_selection", rawText: evidence, paneId: pane.paneId,
+              cwd: inlineAiContext.cwd, isRemote: remote, titleFallback: t("terminal.inlineAi.context"),
+            }) : undefined;
+            const notice = t("terminal.paneMenu.sentToAgent");
+            if (onSendAttachmentToAgent) return onSendAttachmentToAgent({
+              attachment, prompt, notice, switchToWorkspace: true, cwd: remote ? undefined : inlineAiContext.cwd,
+            });
+            return onSendToAgent?.(prompt + (attachment ? formatAttachmentsForPrompt([attachment]) : ""), notice);
           } : undefined}
-          onClose={() => {
-            setInlineAiOpen(false);
-            terminalRef.current?.focus();
+          onClose={(restoreFocus = true) => {
+            setInlineAiContext(undefined);
+            if (restoreFocus) terminalRef.current?.focus();
           }}
         />
       )}
@@ -2814,23 +2874,16 @@ export function TerminalPane({
               ? t("terminal.privilege.totpPromptDetected")
               : t("terminal.privilege.sudoPromptDetected")}
           </span>
+          {privilegeFill?.sessionId === pane.sessionId && privilegeFill.kind === privilegePromptKind && !privilegeFill.loading && (
+            <span role="alert">{t("terminal.privilege.fillFailed")}</span>
+          )}
           <div className="terminal-pane-status-actions">
             <Button
               type="button"
               size="small"
               variant="primary"
-              onClick={() => {
-                const kind = privilegePromptKind;
-                const sid = pane.sessionId;
-                if (!sid) return;
-                // Credential is written directly into PTY inside Rust (never crosses IPC to JS).
-                void onFillPrivilegeSecret(sid, kind).then((res) => {
-                  if (res?.filled) {
-                    setPrivilegePromptKind(null);
-                    terminalRef.current?.focus();
-                  }
-                }).catch(() => {});
-              }}
+              busy={privilegeFill?.sessionId === pane.sessionId && privilegeFill.loading}
+              onClick={() => void fillPrivilegePrompt(privilegePromptKind)}
             >
               {privilegePromptKind === "totp"
                 ? t("terminal.privilege.fillTotp")
@@ -2840,7 +2893,8 @@ export function TerminalPane({
               type="button"
               size="small"
               variant="ghost"
-              onClick={() => setPrivilegePromptKind(null)}
+              disabled={privilegeFill?.sessionId === pane.sessionId && privilegeFill.loading}
+              onClick={() => { setPrivilegePromptKind(null); setPrivilegeFill(undefined); }}
             >
               {t("ops.cancel")}
             </Button>
