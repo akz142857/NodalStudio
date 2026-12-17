@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { skipToken, useQuery } from "@tanstack/react-query";
@@ -201,6 +202,7 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss, on
             <MarkdownContent headingPrefix={id} text={text} onCopy={value => void copy(value)} />
           </MarkdownImageLoadingProvider> : <p role="status">{t(artifact.isPending ? "business.loading" : "agentPipeline.reportUnavailable")}</p>}
         </div>
+        <DialogGrip windowKey="pipeline-documents" minWidth={440} contained />
       </section>
     </div>
   );

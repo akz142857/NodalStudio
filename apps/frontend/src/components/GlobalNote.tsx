@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
+import { readDialogSize, saveDialogSize } from "../design-system/dialog-geometry";
 import { Button } from "../design-system/Button";
 import "../design-system/pass-card.css";
 import { useI18n } from "../i18n";
@@ -75,7 +76,7 @@ export function GlobalNote({ note }: {
   const [anchorPosition, setAnchorPosition] = useState<{ top: number; right: number }>();
   const [floatingPosition, setFloatingPosition] = useState<{ top: number | null; right: number }>();
   const [moving, setMoving] = useState(false);
-  const [size, setSize] = useState<{ width: number; height: number }>();
+  const [size, setSize] = useState(() => readDialogSize("global-note"));
   const [rename, setRename] = useState<{ id: GlobalNoteId; value: string; failed?: boolean }>();
   const [tabMenu, setTabMenu] = useState<{ id: GlobalNoteId; name: string; origin: HTMLButtonElement }>();
   const [actionsAnchor, setActionsAnchor] = useState<HTMLButtonElement>();
@@ -383,10 +384,12 @@ export function GlobalNote({ note }: {
     if (floatingPosition) {
       setFloatingPosition({ top: docked ? null : bounds.top / scale, right: (window.innerWidth - bounds.right) / scale });
     }
-    setSize({
+    const next = {
       width: Math.min(availableWidth, Math.max(minWidth, Math.round(width))),
       height: Math.min(availableHeight, Math.max(minHeight, Math.round(height))),
-    });
+    };
+    setSize(next);
+    if (!resizeDrag.current) saveDialogSize("global-note", next);
   }
 
   function moveNote(left: number, attemptedY: number, bounds: DOMRect, scale: number, drag?: NoteDrag) {
@@ -689,7 +692,7 @@ export function GlobalNote({ note }: {
       {note.saving && <footer className="global-note-footer pass-card-footer ds-surface">
         <span role="status">{t("globalNote.saving")}</span>
       </footer>}
-      {!fullscreen && <button type="button" className="global-note-resize" aria-label={t("globalNote.resize")} title={t("globalNote.resizeHint")}
+      {!fullscreen && <button type="button" className="global-note-resize ds-resize-grip" aria-label={t("globalNote.resize")} title={t("globalNote.resizeHint")}
         aria-description={t("globalNote.resizeHint")}
         onDoubleClick={() => changeFullscreen(true)}
         onPointerDown={(event) => {
@@ -706,6 +709,7 @@ export function GlobalNote({ note }: {
           resize(start.width + (start.x - event.clientX) / start.scale,
             start.height + (event.clientY - start.y) / start.scale, start.scale);
         }}
+        onPointerUp={() => { if (resizeDrag.current && size) saveDialogSize("global-note", size); }}
         onLostPointerCapture={() => { resizeDrag.current = null; }}
         onKeyDown={(event) => {
           const direction = arrowOffsets[event.key];

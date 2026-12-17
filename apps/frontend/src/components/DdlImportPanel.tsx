@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useI18n } from "../i18n";
 import { useUpdateBlocker } from "../platform/update-guard";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -168,6 +169,7 @@ export function DdlImportPanel({ canvasSettings, runtimeKind, onClose, onReturn 
         <Button onClick={() => { if(busy) {controller.current?.abort(); clearResult(); setNotice({phase:"info", summary:bt("business.previewCancelledTheSQLBufferRemainsAvailable")});} else if(preview) setEditing(false); else requestClose(); }}>{busy ? bt("business.cancelPreview") : bt("business.cancel")}</Button>
         <Button variant="primary" disabled={busy || !text.trim()} onClick={run}>{bt("business.previewDDL")}</Button>
       </footer>
+      <DialogGrip windowKey="ddl-import" minWidth={480} />
     </dialog>
     <dialog ref={confirmation} className="ddl-discard-dialog ds-surface" aria-labelledby="ddl-discard-title" onCancel={event => {event.preventDefault(); setConfirmClose(false);}}><h2 id="ddl-discard-title">{bt("ddl.discardTitle")}</h2><p>{bt("ddl.discardDescription")}</p><footer><Button onClick={() => setConfirmClose(false)}>{bt("ddl.keep")}</Button><Button variant="danger" onClick={() => {controller.current?.abort(); onClose();}}>{bt("ddl.discard")}</Button></footer></dialog>
   </section>;

@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -99,6 +100,7 @@ export function QueryOntologySheet({ platform, scope, entries, loading, initialP
           {selected && needsReview ? <Button variant="primary" onClick={() => onReview(selected.id)}>{t("ontology.viewChanges")}</Button>
             : <Button type="submit" variant="primary" disabled={!selected || pending}>{t(draft ? "ontology.insertQuery" : "ontology.previewQuery")}</Button>}
         </footer>
+        <DialogGrip windowKey="query-ontology" minWidth={420} />
       </form>
     </div>
   </ModalSurface>;

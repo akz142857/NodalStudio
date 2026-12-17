@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { Button } from "../../design-system/Button";
@@ -292,6 +293,7 @@ export function FileDialog({
                     : title}
             </Button>
           </footer>
+          {kind !== "trash" && kind !== "discard" && <DialogGrip windowKey={"docs-" + kind} />}
         </section>
       </div>
     </ModalSurface>

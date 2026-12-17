@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useId, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -86,6 +87,7 @@ export function ProjectMemoryDialog({ projectRoot, sourceSessionId, paths, entri
         <Button type="button" variant="ghost" disabled={busy} onClick={onDismiss}>{t("codeReview.cancel")}</Button>
         <Button type="submit" variant="primary" busy={busy} disabled={!text.trim()}>{t(editing ? "taskEvidence.memorySaveRevision" : "taskEvidence.memoryConfirm")}</Button>
       </div>
+      <DialogGrip windowKey="project-memory" />
     </form>
   </ModalSurface>;
 }

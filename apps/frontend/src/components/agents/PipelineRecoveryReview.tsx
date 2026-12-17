@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useId } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
@@ -81,6 +82,7 @@ export function PipelineRecoveryReview({ projectPath, repoKey, runId, title, bus
               {t(preview.requiresReapproval ? "agentPipeline.reviewed" : "agentPipeline.resumeStep")}
             </Button>}
         </footer>
+        <DialogGrip windowKey="pipeline-recovery" minWidth={440} />
       </section>
     </ModalSurface>}
   </>;

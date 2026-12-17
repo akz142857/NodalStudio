@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -331,6 +332,7 @@ export function CodeProjectsPanel({ projects, groups, currentId, failedId, busy,
           <Button disabled={busy} onClick={() => setEditing(undefined)}>{t("codeReview.cancel")}</Button>
           <Button type="submit" variant="primary" busy={busy} disabled={!editing.value.trim()}>{t("settings.save")}</Button>
         </div>
+        <DialogGrip windowKey="code-project-group" />
       </form>
     </ModalSurface>}
   </div>;

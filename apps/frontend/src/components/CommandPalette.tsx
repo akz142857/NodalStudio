@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { recordAdaptation, textMatchTier, useAdaptation, type AdaptationScope } from "../platform/local-adaptation";
 import { useI18n } from "../i18n";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -143,6 +144,7 @@ export function CommandPalette<Id extends string>({ commands, onClose, onRun }: 
           {items.length ? <><span><kbd>↑ ↓</kbd>{t("commands.move")}</span><span><kbd>{formatCommandShortcut("Enter")}</kbd>{t("commands.run")}</span></> : null}
           <span><kbd>{formatCommandShortcut("Escape")}</kbd>{t("commands.close")}</span>
         </footer>
+        <DialogGrip windowKey="command-palette" titleSelector=".command-search" />
       </section>
     </div>
     </ModalSurface>

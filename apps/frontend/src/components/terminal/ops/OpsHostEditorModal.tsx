@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useRef, useState, type FormEvent } from "react";
 import "../../../design-system/forms.css";
 import { Button } from "../../../design-system/Button";
@@ -1084,6 +1085,7 @@ export function OpsHostEditorModal({
               </footer>
             </form>
           )}
+          <DialogGrip windowKey="ssh-host" minWidth={480} />
         </div>
       </div>
     </ModalSurface>

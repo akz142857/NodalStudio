@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useId, useMemo, useState } from "react";
 import { Button } from "../design-system/Button";
 import { ModalSurface } from "../design-system/ModalSurface";
@@ -63,6 +64,7 @@ export function PersonalAliasDialog({ snapshot, term = "", table, includeComment
         <Button variant="ghost" disabled={saving} onClick={onClose}>{t("searchAlias.cancel")}</Button>
         <Button type="submit" disabled={saving || !target || !alias.trim()}>{t("settings.save")}</Button>
       </div>
+      <DialogGrip windowKey="personal-alias" />
     </form>
     </div>
   </ModalSurface>;

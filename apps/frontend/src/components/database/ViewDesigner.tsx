@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -292,6 +293,7 @@ export function ViewConfirmDialog({
               </button>
             </div>
           </form>
+          <DialogGrip windowKey="view-sql" />
         </section>
       </div>
     </ModalSurface>

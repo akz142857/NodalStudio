@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useId } from "react";
 import type { DraftOrigin } from "./agent-handoff";
 import { Button } from "../../design-system/Button";
@@ -102,6 +103,7 @@ export function HandoffReview({
             {t(action === "queue" ? "handoff.queue" : action === "interrupt" ? "handoff.interrupt" : "handoff.confirm")}
           </Button>
         </footer>
+        <DialogGrip windowKey="handoff-review" minWidth={480} />
       </section>
     </div>
   </ModalSurface>;

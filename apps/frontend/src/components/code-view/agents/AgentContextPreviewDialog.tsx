@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -93,6 +94,7 @@ export function AgentContextPreviewDialog({
             {sending ? t("codeReview.agents.sending") : t("codeReview.agents.confirmSend")}
           </Button>
         </div>
+        <DialogGrip windowKey="agent-context" />
       </div>
     </ModalSurface>
   );
