@@ -55,6 +55,31 @@ const makeHost = (overrides: Partial<SshHostProfile> = {}): SshHostProfile => ({
 });
 
 describe("ops-store helpers", () => {
+  it("retains checks on refresh but rejects late results from a previous connection", () => {
+    const store = createOpsStore();
+    const runtime: HostTunnelRuntime = {
+      hostId: "host-1", state: "connected", activeRuleIds: ["rule-1"], recentLogs: [],
+      sessions: [{ id: "before", state: "connected", ruleIds: ["rule-1"] }],
+    };
+    const probe = {
+      hostId: "host-1", sessionId: "before", ruleId: "rule-1", tls: true,
+      completed: { result: "tlsFailed" as const, at: 12345 },
+    };
+    const { hydrate, setRuntime, setProbe, removeHost } = store.getState();
+    setRuntime(runtime);
+    setProbe(probe);
+    hydrate({ hosts: [makeHost()], tags: [], runtimes: [{ ...runtime }] });
+    expect(Object.values(store.getState().probes)).toEqual([probe]);
+    setRuntime({ ...runtime, sessions: [{ id: "after", state: "connected", ruleIds: ["rule-1"] }] });
+    expect(store.getState().probes).toEqual({});
+    const next = { ...probe, sessionId: "after" };
+    setProbe(next);
+    setProbe(probe);
+    expect(Object.values(store.getState().probes)).toEqual([next]);
+    removeHost("host-1");
+    expect(store.getState().probes).toEqual({});
+  });
+
   it("resolves host color from the first colored tag", () => {
     const tags = [prodTag, testTag, devTag];
     expect(resolveHostColor(makeHost({ tagIds: ["tag-prod"] }), tags)).toBe("red");

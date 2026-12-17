@@ -3,15 +3,17 @@ import { createPortal } from "react-dom";
 import { Button } from "../../../design-system/Button";
 import { WorkspaceVisibleContext } from "../../../design-system/workspace-visibility";
 import { useI18n } from "../../../i18n";
-import type { OpsPlatform, PortForwardRule, SshHostProfile, TunnelProbeResult, TunnelSession } from "../../../platform/ops";
+import type { OpsPlatform, PortForwardRule, SshHostProfile, TunnelSession } from "../../../platform/ops";
 import { ActionIcon } from "../../ActionIcon";
 import { IconButton } from "../../IconButton";
 import { anchorMoved, appUiScale, placeViewportMenu, restoreMenuFocus } from "../../popup-layout";
+import { probeKey, useOpsStore, type OpsStore, type ProbeOutcome } from "./ops-store";
 
 interface DetailsProps {
   host: SshHostProfile;
   rule: PortForwardRule;
   session: TunnelSession;
+  store: OpsStore;
   name: string;
   probeTunnel?: OpsPlatform["probeTunnel"];
   tunnelLogs?: OpsPlatform["tunnelLogs"];
@@ -35,39 +37,42 @@ function Duration({ since }: { since: number }) {
   </time>;
 }
 
-type Result = TunnelProbeResult | "busy" | "offline" | "failed";
-
-function ConnectionTest({ host, rule, session, probeTunnel }: DetailsProps) {
-  const { t } = useI18n();
-  const [tls, setTls] = useState(rule.kind === "local" && rule.targetPort === 443);
-  const [pending, setPending] = useState(false);
-  const [last, setLast] = useState<{ result: Result; time: string }>();
+function ConnectionTest({ host, rule, session, store, probeTunnel }: DetailsProps) {
+  const { t, locale } = useI18n();
+  const probe = useOpsStore(store, (state) => state.probes[probeKey(session.id, rule.id)]);
+  const [tls, setTls] = useState(probe?.tls ?? (rule.kind === "local" && rule.targetPort === 443));
+  const pending = !!probe && !probe.completed;
+  const last = probe?.completed;
+  const checkedAt = last && new Date(last.at);
   if (!probeTunnel) return null;
   if (rule.kind === "remote") return <div>{t("ops.inspect.unsupported")}</div>;
 
   const test = async () => {
-    setPending(true);
-    let result: Result;
+    const request = { hostId: host.id, sessionId: session.id, ruleId: rule.id, tls };
+    store.getState().setProbe(request);
+    let result: ProbeOutcome;
     try {
       result = await probeTunnel(host.id, session.id, rule.id, tls);
     } catch (error) {
       result = error === "busy" || error === "offline" ? error : "failed";
     }
-    setLast({ result, time: new Date().toLocaleTimeString() });
-    setPending(false);
+    store.getState().setProbe({ ...request, completed: { result, at: Date.now() } });
   };
 
   return <div className="ops-inspect-test">
     <div className="ops-inspect-line">
       {!last && !pending && <span>{t(rule.kind === "dynamic" ? "ops.inspect.dynamic" : "ops.inspect.pending")}</span>}
       {rule.kind === "local" && <label>
-        <input type="checkbox" disabled={pending} checked={tls} onChange={(e) => { setTls(e.target.checked); setLast(undefined); }} />
+        <input type="checkbox" disabled={pending} checked={tls} onChange={(e) => setTls(e.target.checked)} />
         {t("ops.inspect.tls")}
       </label>}
       <Button size="small" busy={pending} onClick={() => void test()}>{t(pending ? "ops.inspect.testing" : "ops.inspect.check")}</Button>
     </div>
     <div role="status" data-ok={!pending && last && ["tlsVerified", "greeting", "socksReady"].includes(last.result)}>
-      {!pending && last && `${last.time} · ${t(`ops.inspect.${last.result}`)}`}
+      {last && checkedAt && <>
+        <time dateTime={checkedAt.toISOString()} title={checkedAt.toLocaleString(locale)}>{checkedAt.toLocaleTimeString(locale)}</time>
+        {rule.kind === "local" && !probe.tls && " · TCP"} · {t(`ops.inspect.${last.result}`)}
+      </>}
     </div>
   </div>;
 }
