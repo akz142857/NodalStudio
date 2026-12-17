@@ -5,6 +5,7 @@ import type {
   OpsCatalogSnapshot,
   OpsTag,
   SshHostProfile,
+  TunnelProbeResult,
 } from "../../../platform/ops";
 import type { TerminalTabColor } from "../terminal-types";
 import { readPanelWidth, WORKSPACE_DETAIL_WIDTH, writePanelWidth } from "../../../design-system/workspace-layout";
@@ -19,11 +20,39 @@ export const OPS_SIDEBAR_DEFAULT_WIDTH = WORKSPACE_DETAIL_WIDTH;
 export const OPS_SIDEBAR_MIN_WIDTH = 216;
 export const OPS_SIDEBAR_MAX_WIDTH = 420;
 
+export type ProbeOutcome = TunnelProbeResult | "busy" | "offline" | "failed";
+
+export interface TunnelProbe {
+  hostId: string;
+  sessionId: string;
+  ruleId: string;
+  tls: boolean;
+  completed?: { result: ProbeOutcome; at: number };
+}
+
+type Probes = Record<string, TunnelProbe | undefined>;
+
+export function probeKey(hostId: string, sessionId: string, ruleId: string) {
+  return `${hostId}\0${sessionId}\0${ruleId}`;
+}
+
+function isCurrentProbe(runtime: HostTunnelRuntime | undefined, probe: TunnelProbe) {
+  return runtime?.sessions?.some((session) =>
+    session.id === probe.sessionId && session.state === "connected" && session.ruleIds.includes(probe.ruleId));
+}
+
+function activeProbes(probes: Probes, runtimes: Record<string, HostTunnelRuntime>): Probes {
+  const entries = Object.entries(probes);
+  const kept = entries.filter(([, probe]) => probe && isCurrentProbe(runtimes[probe.hostId], probe));
+  return kept.length === entries.length ? probes : Object.fromEntries(kept);
+}
+
 export interface OpsStoreState {
   loaded: boolean;
   tags: OpsTag[];
   hosts: SshHostProfile[];
   runtimes: Record<string, HostTunnelRuntime>;
+  probes: Probes;
   filter: OpsFilter;
   search: string;
   sidebarWidth: number;
@@ -34,6 +63,12 @@ export interface OpsStoreState {
   upsertTag: (tag: OpsTag) => void;
   removeTag: (tagId: string) => void;
   setRuntime: (runtime: HostTunnelRuntime) => void;
+  setProbe: (probe: TunnelProbe) => void;
+  finishProbe: (
+    pending: TunnelProbe,
+    completed?: { result: ProbeOutcome; at: number },
+    fallback?: TunnelProbe,
+  ) => void;
   setFilter: (filter: OpsFilter) => void;
   setSearch: (search: string) => void;
   setSidebarWidth: (width: number) => void;
@@ -46,6 +81,7 @@ export function createOpsStore() {
     tags: [],
     hosts: [],
     runtimes: {},
+    probes: {},
     filter: { kind: "all" },
     search: "",
     sidebarWidth: readPanelWidth(SIDEBAR_WIDTH_KEY, OPS_SIDEBAR_DEFAULT_WIDTH, OPS_SIDEBAR_MIN_WIDTH, OPS_SIDEBAR_MAX_WIDTH),
@@ -56,12 +92,13 @@ export function createOpsStore() {
       for (const runtime of snapshot.runtimes) {
         runtimeMap[runtime.hostId] = runtime;
       }
-      set({
+      set((state) => ({
         loaded: true,
         tags: snapshot.tags,
         hosts: snapshot.hosts,
         runtimes: runtimeMap,
-      });
+        probes: activeProbes(state.probes, runtimeMap),
+      }));
     },
 
     upsertHost(host) {
@@ -86,6 +123,7 @@ export function createOpsStore() {
               item.proxyJumpHostId === hostId ? { ...item, proxyJumpHostId: null } : item,
             ),
           runtimes: nextRuntimes,
+          probes: activeProbes(state.probes, nextRuntimes),
         };
       });
     },
@@ -116,9 +154,37 @@ export function createOpsStore() {
     },
 
     setRuntime(runtime) {
-      set((state) => ({
-        runtimes: { ...state.runtimes, [runtime.hostId]: runtime },
-      }));
+      set((state) => {
+        const runtimes = { ...state.runtimes, [runtime.hostId]: runtime };
+        return { runtimes, probes: activeProbes(state.probes, runtimes) };
+      });
+    },
+
+    setProbe(probe) {
+      set((state) => {
+        // A probe may finish after its dialog closes or its SSH process is replaced.
+        if (!isCurrentProbe(state.runtimes[probe.hostId], probe)) return state;
+        return { probes: { ...state.probes, [probeKey(probe.hostId, probe.sessionId, probe.ruleId)]: probe } };
+      });
+    },
+
+    finishProbe(pending, completed, fallback) {
+      set((state) => {
+        const key = probeKey(pending.hostId, pending.sessionId, pending.ruleId);
+        // Ignore replies from probes that were cleared on reconnect or superseded.
+        if (state.probes[key] !== pending || !isCurrentProbe(state.runtimes[pending.hostId], pending)) {
+          return state;
+        }
+        if (completed) {
+          return { probes: { ...state.probes, [key]: { ...pending, completed } } };
+        }
+        if (fallback && isCurrentProbe(state.runtimes[fallback.hostId], fallback)) {
+          return { probes: { ...state.probes, [key]: fallback } };
+        }
+        const nextProbes = { ...state.probes };
+        delete nextProbes[key];
+        return { probes: nextProbes };
+      });
     },
 
     setFilter(filter) {

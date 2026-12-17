@@ -11,7 +11,6 @@ import { Button } from "../../../design-system/Button";
 import { EmptyState } from "../../../design-system/EmptyState";
 import { useI18n, type Translate } from "../../../i18n";
 import type {
-  HostTunnelRuntime,
   OpsPlatform,
   OpsTag,
   PortForwardRule,
@@ -26,7 +25,9 @@ import {
   filterOpsHosts,
   isTunnelActive,
   resolveHostColor,
+  useOpsStore,
   type OpsFilter,
+  type OpsStore,
 } from "./ops-store";
 
 export interface OpsSshSidebarProps {
@@ -35,7 +36,7 @@ export interface OpsSshSidebarProps {
   width: number;
   tags: OpsTag[];
   hosts: SshHostProfile[];
-  runtimes: Record<string, HostTunnelRuntime>;
+  store: OpsStore;
   sshHostSessions?: Record<string, SshHostSession[]>;
   filter: OpsFilter;
   search: string;
@@ -125,7 +126,7 @@ export function OpsSshSidebar({
   width,
   tags,
   hosts,
-  runtimes,
+  store,
   sshHostSessions,
   filter,
   search,
@@ -154,6 +155,7 @@ export function OpsSshSidebar({
   onDisconnectAll,
 }: OpsSshSidebarProps) {
   const { t } = useI18n();
+  const runtimes = useOpsStore(store, (state) => state.runtimes);
   const windowFocused = useSyncExternalStore(subscribeToWindowFocus, () => document.hasFocus(), () => false);
   const savedHostsListId = useId();
   const [savedHostsCollapsed, setSavedHostsCollapsed] = useState(false);
@@ -754,6 +756,7 @@ export function OpsSshSidebar({
                             rule={rule}
                             name={ruleName}
                             session={session}
+                            store={store}
                             probeTunnel={probeTunnel}
                             tunnelLogs={tunnelLogs}
                             onCopyText={onCopyText}

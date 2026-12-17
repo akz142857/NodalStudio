@@ -344,7 +344,7 @@ export function OpsSidebarRegion({
         width={sidebarWidth}
         tags={tags}
         hosts={hosts}
-        runtimes={runtimes}
+        store={store}
         sshHostSessions={sshHostSessions}
         filter={filter}
         search={search}

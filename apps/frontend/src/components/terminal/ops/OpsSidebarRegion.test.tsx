@@ -454,7 +454,9 @@ describe("OpsSidebarRegion", () => {
     expect(logs).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByText("Test connection"));
     expect(probe).toHaveBeenCalledWith("host-prod", "second", "rule-1", false);
-    expect(await within(dialog).findByText(/Local port accepted/)).toBeTruthy();
+    const result = await within(dialog).findByText(/Local port accepted/);
+    const checkedAt = result.querySelector("time")?.textContent;
+    expect(checkedAt).toBeTruthy();
     fireEvent.click(within(dialog).getByText("SSH logs"));
     expect(await within(dialog).findByText("OpenSSH test log")).toBeTruthy();
     expect(logs).toHaveBeenCalledWith("host-prod", "second");
@@ -463,9 +465,86 @@ describe("OpsSidebarRegion", () => {
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(trigger).toHaveFocus();
     fireEvent.click(trigger);
-    expect(screen.getByRole("dialog")).toBeTruthy();
+    const reopened = screen.getByRole("dialog");
+    const cached = within(reopened).getByText(/Local port accepted/);
+    expect(cached.querySelector("time")?.textContent).toBe(checkedAt);
+    expect(cached).toHaveTextContent("TCP");
+    expect(probe).toHaveBeenCalledTimes(1);
     emitRuntime({ ...runtime, sessions: [{ id: "next", ruleIds: ["rule-1", "rule-2"], state: "connected" }] });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Tunnel details for Admin Web" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Target untested");
+    expect(screen.queryByText(/Local port accepted/)).toBeNull();
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a pending check across closing and reopening, scoped to one rule in a shared SSH connection", async () => {
+    const { api } = createMockOpsApi({ runtimes: [{
+      hostId: "host-prod", state: "connected", activeRuleIds: ["rule-1", "rule-2"], recentLogs: [],
+      sessions: [{ id: "shared", ruleIds: ["rule-1", "rule-2"], state: "connected" }],
+    }] });
+    let finish!: () => void;
+    const probe = vi.fn<NonNullable<OpsPlatform["probeTunnel"]>>(() =>
+      new Promise((resolve) => { finish = () => resolve("tlsVerified"); }));
+    api.probeTunnel = probe;
+    render(<Harness api={api} />);
+    const group = await screen.findByRole("button", { name: "2/2 active" });
+    if (group.getAttribute("aria-expanded") !== "true") fireEvent.click(group);
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "Tunnel details for Admin Web" }));
+    open();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Verify TLS" }));
+    fireEvent.click(screen.getByText("Test connection"));
+    fireEvent.keyDown(document, { key: "Escape" });
+    open();
+    expect(screen.getByRole("button", { name: "Testing…" })).toBeDisabled();
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(group);
+    finish();
+    fireEvent.click(group);
+    fireEvent.click(screen.getByRole("button", { name: "Tunnel details for SOCKS5" }));
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(/certificate verified/);
+    fireEvent.keyDown(document, { key: "Escape" });
+    open();
+    expect(await screen.findByText(/certificate verified/)).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "Verify TLS" })).toBeChecked();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledWith("host-prod", "shared", "rule-1", true);
+  });
+
+  it("shows a transient busy notice without TCP label and preserves the previous result on reopen", async () => {
+    const { api } = createMockOpsApi({ runtimes: [{
+      hostId: "host-prod", state: "connected", activeRuleIds: ["rule-1", "rule-2"], recentLogs: [],
+      sessions: [{ id: "shared", ruleIds: ["rule-1", "rule-2"], state: "connected" }],
+    }] });
+    const probe = vi.fn<NonNullable<OpsPlatform["probeTunnel"]>>()
+      .mockResolvedValueOnce("silent")
+      .mockRejectedValueOnce("busy")
+      .mockRejectedValueOnce("offline");
+    api.probeTunnel = probe;
+    render(<Harness api={api} />);
+    const group = await screen.findByRole("button", { name: "2/2 active" });
+    if (group.getAttribute("aria-expanded") !== "true") fireEvent.click(group);
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "Tunnel details for Admin Web" }));
+
+    open();
+    fireEvent.click(screen.getByText("Test connection"));
+    expect(await screen.findByText(/Local port accepted/)).toHaveTextContent("TCP");
+
+    // Second check gets rejected as busy: shown transiently without TCP, not persisted.
+    fireEvent.click(screen.getByText("Test connection"));
+    const busyStatus = await screen.findByText(/already being tested/);
+    expect(busyStatus).not.toHaveTextContent("TCP");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Reopening restores the valid previous check instead of stale busy text.
+    open();
+    expect(screen.getByText(/Local port accepted/)).toHaveTextContent("TCP");
+    expect(screen.queryByText(/already being tested/)).toBeNull();
+
+    // Real failure (offline) replaces the previous check without adding a TCP label.
+    fireEvent.click(screen.getByText("Test connection"));
+    const offlineStatus = await screen.findByText(/unavailable in offline mode/);
+    expect(offlineStatus).not.toHaveTextContent("TCP");
   });
 
   it("starts a single tunnel from its row and keeps other forwards running", async () => {
