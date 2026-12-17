@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import "./sync-review.css";
+import { useId, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { idForGlobalNoteEntity, isGlobalNoteAliasEntity } from "../../platform/global-note";
@@ -11,6 +12,7 @@ import type {
   SyncSecurityWarning,
 } from "../../platform/types";
 import { ActionIcon } from "../ActionIcon";
+import { SyncReviewDiff } from "./SyncReviewDiff";
 import { SettingsGroup } from "./SettingsControls";
 
 const entityKindLabels = {
@@ -33,18 +35,6 @@ const warningLabels = {
   agentProviderChanged: "connectionFolder.warnAgentProvider",
 } as const satisfies Record<SyncSecurityWarning, string>;
 
-function formatDiffValue(value: unknown): string {
-  if (value === undefined || value === null) return "—";
-  if (typeof value === "string") return value === "" ? "—" : value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  try {
-    const raw = JSON.stringify(value);
-    return raw.length > 96 ? `${raw.slice(0, 93)}…` : raw;
-  } catch {
-    return "…";
-  }
-}
-
 function canKeepBoth(item: PendingSyncReviewItem): boolean {
   return (
     item.reason !== "securityBoundary"
@@ -55,204 +45,114 @@ function canKeepBoth(item: PendingSyncReviewItem): boolean {
   );
 }
 
-function defaultDecisionForItem(
-  item: PendingSyncReviewItem,
-  defaultStrategy: ConnectionSyncConflictStrategy,
-): SyncReviewDecision {
-  // Security-boundary items are ALWAYS fail-closed (`keepLocal`) until explicitly approved per item.
-  if (item.reason === "securityBoundary") return "keepLocal";
-  if (defaultStrategy === "keepBoth" && !canKeepBoth(item)) return "keepLocal";
-  return defaultStrategy;
-}
-
 export function SyncPendingReviewsPanel({
   items,
   defaultStrategy,
   busy,
+  blockedReason,
   onBack,
   onConfirm,
 }: {
   items: PendingSyncReviewItem[];
   defaultStrategy: ConnectionSyncConflictStrategy;
   busy: boolean;
+  blockedReason?: string;
   onBack: () => void;
   onConfirm: (resolutions: SyncReviewResolution[]) => void;
 }) {
   const { t, formatDate } = useI18n();
-  const itemsSignature = useMemo(() => items.map((item) => item.reviewId).join("|"), [items]);
-  const [panelState, setPanelState] = useState<{
-    sig: string;
-    overrides: Record<string, SyncReviewDecision>;
-    expandedDiffs: Record<string, boolean>;
-  }>({ sig: itemsSignature, overrides: {}, expandedDiffs: {} });
-  const overrides = useMemo(
-    () => (panelState.sig === itemsSignature ? panelState.overrides : {}),
-    [itemsSignature, panelState.overrides, panelState.sig],
-  );
-  const expandedDiffs = panelState.sig === itemsSignature ? panelState.expandedDiffs : {};
-
-  function setItemDecision(reviewId: string, decision: SyncReviewDecision) {
-    setPanelState((prev) => ({
-      sig: itemsSignature,
-      overrides: { ...(prev.sig === itemsSignature ? prev.overrides : {}), [reviewId]: decision },
-      expandedDiffs: prev.sig === itemsSignature ? prev.expandedDiffs : {},
-    }));
-  }
-
-  function expandItemDiffs(reviewId: string) {
-    setPanelState((prev) => ({
-      sig: itemsSignature,
-      overrides: prev.sig === itemsSignature ? prev.overrides : {},
-      expandedDiffs: { ...(prev.sig === itemsSignature ? prev.expandedDiffs : {}), [reviewId]: true },
-    }));
-  }
-
-  const resolvedMap = useMemo(() => {
-    const map: Record<string, SyncReviewDecision> = {};
-    for (const item of items) {
-      const candidate = overrides[item.reviewId] ?? defaultDecisionForItem(item, defaultStrategy);
-      map[item.reviewId] = candidate === "keepBoth" && !canKeepBoth(item) ? "keepLocal" : candidate;
-    }
-    return map;
-  }, [defaultStrategy, items, overrides]);
-
-  function applyDefaultToAll() {
-    const next: Record<string, SyncReviewDecision> = {};
-    for (const item of items) {
-      // Never auto-trust security-boundary items; keep them fail-closed at `keepLocal`.
-      next[item.reviewId] = defaultDecisionForItem(item, defaultStrategy);
-    }
-    setPanelState((prev) => ({
-      sig: itemsSignature,
-      overrides: next,
-      expandedDiffs: prev.sig === itemsSignature ? prev.expandedDiffs : {},
-    }));
-  }
-
-  function submit() {
-    onConfirm(
-      items.map((item) => ({
-        reviewId: item.reviewId,
-        decision: resolvedMap[item.reviewId],
-      })),
-    );
+  const id = useId();
+  const locked = busy || Boolean(blockedReason);
+  // Explicit deferrals are not eligible for bulk selection.
+  const [choices, setChoices] = useState<Partial<Record<string, SyncReviewDecision | "later">>>({});
+  const resolutions = items.flatMap(({ reviewId }) => {
+    const decision = choices[reviewId];
+    return decision && decision !== "later" ? [{ reviewId, decision }] : [];
+  });
+  const bulk = items.filter((item) => item.reason === "conflict" && !item.warnings.length
+    && !item.localDeleted && !item.remoteDeleted && !choices[item.reviewId]
+    && (defaultStrategy !== "keepBoth" || canKeepBoth(item)));
+  function fillDefaults() {
+    const next = { ...choices };
+    for (const item of bulk) next[item.reviewId] = defaultStrategy;
+    setChoices(next);
   }
 
   return (
     <SettingsGroup title={t("connectionFolder.reviewTitle")}>
-      <p className="setting-inline-note">{t("connectionFolder.reviewDescription")}</p>
-      <div className="setting-action-row connection-folder-actions">
-        <Button disabled={busy} onClick={applyDefaultToAll}>
-          {t("connectionFolder.applyDefaultAll")}
-        </Button>
-      </div>
-      <ul className="connection-sync-preview">
+      {items.length > 1 && <div className="sync-review-summary">
+        <span>{t("connectionFolder.reviewDescription")}</span>
+        {bulk.length > 1 && <Button size="small" disabled={locked} onClick={fillDefaults}>
+          {t("connectionFolder.applyDefaultAll", {
+            count: bulk.length,
+            strategy: t(defaultStrategy === "keepBoth" ? "connectionSync.keepBoth" :
+              defaultStrategy === "keepLocal" ? "connectionFolder.decisionKeepLocal" : "connectionFolder.decisionKeepRemote"),
+          })}
+        </Button>}
+      </div>}
+      <ul className="sync-review-list">
         {items.map((item) => {
-          const decision = resolvedMap[item.reviewId];
-          const noteId = item.entityKind === "workspaceRecord" ? idForGlobalNoteEntity(item.entityId) : undefined;
-          const isNote = noteId !== undefined;
-          const isNoteAlias = item.entityKind === "workspaceRecord" && isGlobalNoteAliasEntity(item.entityId);
-          const title = isNoteAlias ? t("globalNote.name") : isNote ? t("globalNote.editor") : item.title;
-          const isSecurity = item.reason === "securityBoundary";
-          const allowKeepBoth = canKeepBoth(item);
-          const showAllDiffs = Boolean(expandedDiffs[item.reviewId]);
-          const visibleDiffs = showAllDiffs ? item.diffs : item.diffs.slice(0, 6);
-          const remainingDiffs = item.diffs.length - visibleDiffs.length;
-          const remoteTime = item.remoteHlc?.wallMs
-            ? formatDate(new Date(item.remoteHlc.wallMs).toISOString(), "local")
-            : null;
-          const keepLocalLabel = item.localDeleted
-            ? "connectionFolder.decisionKeepDeleted"
-            : "connectionFolder.decisionKeepLocal";
-          const keepRemoteLabel = isSecurity
-            ? "connectionFolder.decisionTrustRemote"
-            : item.remoteDeleted
-              ? "connectionFolder.decisionDeleteLocally"
-              : item.localDeleted
-                ? "connectionFolder.decisionRestoreRemote"
-                : "connectionFolder.decisionKeepRemote";
-          return (
-            <li key={item.reviewId}>
-              <div className="connection-sync-preview-heading">
-                {isSecurity ? <ActionIcon name="warning" /> : null}
-                <span>
-                  {t(isSecurity ? "connectionFolder.reasonSecurity" : "connectionFolder.reasonConflict")}
-                  {" · "}
-                  {t(isNote ? "globalNote.editor" : entityKindLabels[item.entityKind])}
-                  {" · "}
-                  {t("connectionFolder.fromDevice", { device: item.remoteDeviceName })}
-                  {remoteTime ? ` · ${remoteTime}` : ""}
-                </span>
-              </div>
-              <div className="connection-sync-details">
-                <strong>{title}</strong>
-                {item.detail ? <span>{item.detail}</span> : null}
-                {item.localDeleted ? <span>{t("connectionFolder.localDeleted")}</span> : null}
-                {item.remoteDeleted ? (
-                  <span>{t("connectionFolder.remoteDeleted", { device: item.remoteDeviceName })}</span>
-                ) : null}
-                {item.warnings.map((warning) => (
-                  <span key={warning} className="setting-inline-note">
-                    {t(warningLabels[warning])}
-                  </span>
-                ))}
-                {visibleDiffs.map((diff) => (
-                  <span key={diff.field}>
-                    {t("connectionFolder.fieldDiff", {
-                      field: diff.field,
-                      local: formatDiffValue(diff.local),
-                      remote: formatDiffValue(diff.remote),
-                    })}
-                  </span>
-                ))}
-                {remainingDiffs > 0 ? (
-                  <Button
-                    size="small"
-                    variant="ghost"
-                    disabled={busy}
-                    onClick={() => expandItemDiffs(item.reviewId)}
-                  >
-                    {t("connectionFolder.showMoreDiffs", { count: remainingDiffs })}
-                  </Button>
-                ) : null}
-              </div>
-              <div className="setting-action-row connection-folder-actions" role="group" aria-label={title}>
-                <Button
-                  variant={decision === "keepLocal" ? "primary" : "secondary"}
-                  aria-pressed={decision === "keepLocal"}
-                  disabled={busy}
-                  onClick={() => setItemDecision(item.reviewId, "keepLocal")}
-                >
-                  {t(keepLocalLabel)}
-                </Button>
-                <Button
-                  variant={decision === "keepRemote" ? "primary" : "secondary"}
-                  aria-pressed={decision === "keepRemote"}
-                  disabled={busy}
-                  onClick={() => setItemDecision(item.reviewId, "keepRemote")}
-                >
-                  {t(keepRemoteLabel)}
-                </Button>
-                {allowKeepBoth ? (
-                  <Button
-                    variant={decision === "keepBoth" ? "primary" : "secondary"}
-                    aria-pressed={decision === "keepBoth"}
-                    disabled={busy}
-                    onClick={() => setItemDecision(item.reviewId, "keepBoth")}
-                  >
-                    {t(isNote ? "globalNote.keepBoth" : "connectionFolder.decisionKeepBoth")}
-                  </Button>
-                ) : null}
-              </div>
-            </li>
-          );
+          const { reviewId, warnings } = item;
+          const decision = choices[reviewId];
+          const isNote = item.entityKind === "workspaceRecord" && idForGlobalNoteEntity(item.entityId) !== undefined;
+          const isAlias = item.entityKind === "workspaceRecord" && isGlobalNoteAliasEntity(item.entityId);
+          const title = isAlias ? t("globalNote.name") : isNote ? t("globalNote.editor") : item.title;
+          const security = item.reason === "securityBoundary" || warnings.length > 0;
+          const remoteLabel = item.remoteDeleted ? t("connectionFolder.decisionDeleteLocally")
+            : item.localDeleted ? t("connectionFolder.decisionRestoreRemote")
+              : t("connectionFolder.useDevice", { device: item.remoteDeviceName });
+          const localLabel = t(item.localDeleted ? "connectionFolder.decisionKeepDeleted" : "connectionFolder.decisionKeepLocal");
+          const effects = new Set(warnings.map((warning) => warningLabels[warning]));
+          if (item.assessment?.clearSshCredentials) effects.add("connectionFolder.warnSshEndpoint");
+          if (item.assessment?.disableSshAutoConnect || warnings.includes("sshHostEndpointChanged")) {
+            effects.add("connectionFolder.warnSshTunnels");
+          }
+          if (warnings.includes("sshAutoConnectRequested")) effects.delete("connectionFolder.warnSshTunnels");
+
+          function option(value: SyncReviewDecision | "later", label: string) {
+            return <label>
+              <input type="radio" name={id + reviewId} checked={decision === value}
+                onChange={() => setChoices((prev) => ({ ...prev, [reviewId]: value }))} />
+              {label}
+            </label>;
+          }
+          return <li key={reviewId}>
+            <header>
+              <h3>{title}</h3>
+              <span className="sync-review-badge" data-security={security}>
+                {security && <ActionIcon name="warning" />}
+                {t(security ? "connectionFolder.reasonSecurity" : "connectionFolder.reasonConflict")}
+              </span>
+            </header>
+            <div className="sync-review-meta">
+              {t(isNote ? "globalNote.editor" : entityKindLabels[item.entityKind])}
+              {item.detail && " · " + item.detail}
+              {" · "}{t("connectionFolder.fromDevice", { device: item.remoteDeviceName })}
+              {item.remoteHlc?.wallMs ? " · " + formatDate(new Date(item.remoteHlc.wallMs), "local", { dateStyle: "medium", timeStyle: "short" }) : ""}
+            </div>
+            {item.localDeleted && <strong>{t("connectionFolder.localDeleted")}</strong>}
+            {item.remoteDeleted && <strong>{t("connectionFolder.remoteDeleted", { device: item.remoteDeviceName })}</strong>}
+            <SyncReviewDiff item={item} />
+            {effects.size > 0 && <div className="sync-review-effects">
+              <strong>{t("connectionFolder.remoteEffects", { device: item.remoteDeviceName })}</strong>
+              {Array.from(effects, (effect) => <span key={effect}>{t(effect)}</span>)}
+            </div>}
+            <fieldset className="sync-review-options" aria-label={title} disabled={locked}>
+              {option("keepLocal", localLabel)}
+              {option("keepRemote", remoteLabel)}
+              {canKeepBoth(item) && option("keepBoth", t(isNote ? "globalNote.keepBoth" : "connectionFolder.decisionKeepBoth"))}
+              {items.length > 1 && option("later", t("connectionFolder.later"))}
+            </fieldset>
+            {decision === "keepLocal" && <p className="setting-inline-note">{t("connectionFolder.localEffect")}</p>}
+          </li>;
         })}
       </ul>
-      <div className="setting-action-row connection-folder-actions">
-        <Button disabled={busy} onClick={onBack}>
-          {t("connectionSync.back")}
-        </Button>
-        <Button variant="primary" disabled={busy || items.length === 0} onClick={submit}>
+      <div className="setting-action-row connection-folder-actions sync-review-footer">
+        <span role="status">{blockedReason ?? (resolutions.length
+          ? t("connectionFolder.selected", { count: resolutions.length, total: items.length })
+          : t("connectionFolder.selectHint"))}</span>
+        <Button disabled={busy} onClick={onBack}>{t("connectionSync.back")}</Button>
+        <Button variant="primary" disabled={locked || !resolutions.length} onClick={() => onConfirm(resolutions)}>
           {t("connectionFolder.confirmDecisions")}
         </Button>
       </div>

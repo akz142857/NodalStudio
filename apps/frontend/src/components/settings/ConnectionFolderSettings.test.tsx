@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionFolderStatus, NodalStudioPlatform, PendingSyncReviewItem } from "../../platform/types";
+import { SyncPendingReviewsPanel } from "./SyncPendingReviewsPanel";
 import { ConnectionFolderSettings } from "./ConnectionFolderSettings";
 
 afterEach(cleanup);
@@ -117,11 +118,12 @@ describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
 
     await waitFor(() => expect(screen.getByText("Production")).toBeVisible());
     expect(screen.getByText("Prod Bastion")).toBeVisible();
-    expect(screen.getByText(/SSH host, port, username, or auth changed/)).toBeVisible();
-
-    // Change security item decision to "Trust & update" while conflict stays default "Keep both".
-    fireEvent.click(screen.getByRole("button", { name: "Trust & update" }));
-    fireEvent.click(screen.getByRole("button", { name: "Apply Decisions" }));
+    expect(screen.getByText(/The saved key path and password/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Apply Selection" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: "Keep both (renamed copy)" }));
+    const security = within(screen.getByRole("group", { name: "Prod Bastion" }));
+    fireEvent.click(security.getByRole("radio", { name: "Use version from Mac-Studio" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Selection" }));
 
     await waitFor(() => expect(resolveSyncPendingReviews).toHaveBeenCalledOnce());
     expect(resolveSyncPendingReviews).toHaveBeenCalledWith([
@@ -183,7 +185,7 @@ describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
     expect(onStatus).toHaveBeenCalledWith(disconnectedStatus);
   });
 
-  it("keeps securityBoundary items fail-closed on Apply Default Strategy and hides Keep Both on deletes", async () => {
+  it("leaves deferred security changes pending and hides Keep Both on deletes", async () => {
     const reviews: PendingSyncReviewItem[] = [
       {
         ...sampleReviews[0],
@@ -215,21 +217,87 @@ describe("ConnectionFolderSettings per-item review and key lifecycle", () => {
     await waitFor(() => expect(screen.getByText("Deleted Locally")).toBeVisible());
 
     // Keep Both must not be offered when an item is deleted locally or is a security boundary.
-    expect(screen.queryByRole("button", { name: "Keep both (renamed copy)" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Keep deleted" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Restore remote" })).toBeVisible();
+    expect(screen.queryByRole("radio", { name: "Keep both (renamed copy)" })).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Keep deleted" })).toBeVisible();
+    expect(screen.getByRole("radio", { name: "Restore remote" })).toBeVisible();
 
-    // First manually trust the security item, then click "Apply Default Strategy to Conflicts":
-    // security item MUST revert to fail-closed keepLocal!
-    fireEvent.click(screen.getByRole("button", { name: "Trust & update" }));
-    fireEvent.click(screen.getByRole("button", { name: "Apply Default Strategy to Conflicts" }));
-    fireEvent.click(screen.getByRole("button", { name: "Apply Decisions" }));
-
-    await waitFor(() => expect(resolveSyncPendingReviews).toHaveBeenCalledOnce());
-    expect(resolveSyncPendingReviews).toHaveBeenCalledWith([
+    fireEvent.click(screen.getByRole("radio", { name: "Keep deleted" }));
+    expect(screen.getByText("1 of 2 selected")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Selection" }));
+    await waitFor(() => expect(resolveSyncPendingReviews).toHaveBeenCalledExactlyOnceWith([
       { reviewId: "rev-del-conflict", decision: "keepLocal" },
-      { reviewId: "rev-security", decision: "keepLocal" },
+    ]));
+  });
+
+  it("blocks stale or offline reviews while still allowing a return to sync settings", async () => {
+    const resolveSyncPendingReviews = vi.fn();
+    const platform = { listSyncPendingReviews: vi.fn().mockResolvedValue(sampleReviews), resolveSyncPendingReviews } as unknown as NodalStudioPlatform;
+    const view = (status: ConnectionFolderStatus, offline = false) => <ConnectionFolderSettings
+      platform={platform} status={status} offline={offline} onStatus={vi.fn()} onDataSourcesChanged={vi.fn()} />;
+    const { rerender } = render(view(baseStatus));
+    fireEvent.click(screen.getByRole("button", { name: "Review Items (2)" }));
+    fireEvent.click(await screen.findByRole("radio", { name: "Keep both (renamed copy)" }));
+    const apply = screen.getByRole("button", { name: "Apply Selection" });
+    expect(apply).toBeEnabled();
+    rerender(view(baseStatus, true));
+    expect(apply).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Back" })).toBeEnabled();
+    rerender(view({ ...baseStatus, pendingId: "updated" }));
+    expect(apply).toBeDisabled();
+    expect(screen.getByText(/Preview the merge again/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("button", { name: "Review Items (2)" })).toBeEnabled();
+    expect(resolveSyncPendingReviews).not.toHaveBeenCalled();
+  });
+
+  it("only fills unresolved ordinary conflicts without trusting warnings, resolving deletes or overwriting choices", () => {
+    const [normal, security] = sampleReviews;
+    const onConfirm = vi.fn();
+    render(<SyncPendingReviewsPanel items={[
+      normal, { ...normal, reviewId: "second" }, security,
+      { ...security, reason: "conflict", reviewId: "also-risky", title: "Changed endpoint" },
+      { ...normal, reviewId: "deleted", remoteDeleted: true },
+      { ...normal, reviewId: "manual", title: "Local edit" },
+      { ...normal, reviewId: "deferred", title: "Needs investigation" },
+    ]} defaultStrategy="keepRemote" busy={false} onBack={vi.fn()} onConfirm={onConfirm} />);
+    fireEvent.click(within(screen.getByRole("group", { name: "Prod Bastion" })).getByLabelText("Use version from Mac-Studio"));
+    fireEvent.click(within(screen.getByRole("group", { name: "Local edit" })).getByLabelText("Keep local"));
+    const deferred = within(screen.getByRole("group", { name: "Needs investigation" }));
+    fireEvent.click(deferred.getByLabelText("Keep local"));
+    fireEvent.click(deferred.getByLabelText("Decide later"));
+    fireEvent.click(screen.getByRole("button", { name: /for 2 conflicts/ }));
+    expect(deferred.getByLabelText("Decide later")).toBeChecked();
+    expect(screen.queryByRole("button", { name: /for .* conflicts/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Selection" }));
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith([
+      { reviewId: "rev-conflict", decision: "keepRemote" },
+      { reviewId: "second", decision: "keepRemote" },
+      { reviewId: "rev-security", decision: "keepRemote" },
+      { reviewId: "manual", decision: "keepLocal" },
     ]);
+  });
+
+  it("shows complete SSH routes and credential impact without a default approval or raw tunnel JSON", () => {
+    const rule = { id: "a-long-internal-id", kind: "local", name: "Web", bindHost: "127.0.0.1", bindPort: 18443,
+      targetHost: "internal.example", targetPort: 443, enabled: true };
+    const item: PendingSyncReviewItem = {
+      ...sampleReviews[1], warnings: ["sshProxyOrTunnelsChanged"],
+      assessment: { clearSshCredentials: true, disableSshAutoConnect: true },
+      diffs: [
+        { field: "auth", local: "privateKey", remote: "agent" },
+        { field: "tunnels", local: [], remote: [rule, { ...rule, kind: "dynamic", bindHost: "::1", bindPort: 1080 }] },
+      ],
+    };
+    render(<SyncPendingReviewsPanel items={[item]} defaultStrategy="keepRemote" busy={false} onConfirm={vi.fn()} onBack={vi.fn()} />);
+    expect(screen.getByText("Private Key File")).toBeVisible();
+    expect(screen.getByText("SSH Agent")).toBeVisible();
+    expect(screen.getByText("127.0.0.1:18443 → internal.example:443")).toBeVisible();
+    expect(screen.getByText("[::1]:1080")).toBeVisible();
+    expect(screen.queryByText(/a-long-internal-id/)).toBeNull();
+    expect(screen.getByText(/saved key path/)).toBeVisible();
+    expect(screen.queryByRole("radio", { checked: true })).toBeNull();
+    expect(screen.queryByRole("button", { name: /for .* conflicts/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Apply Selection" })).toBeDisabled();
   });
 
   it("disables key-management mutations and review when keyRotationRequired while keeping unlock & disconnect enabled", () => {

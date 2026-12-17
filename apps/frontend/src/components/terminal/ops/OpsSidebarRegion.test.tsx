@@ -307,6 +307,7 @@ describe("OpsSidebarRegion", () => {
       .mockResolvedValueOnce({ ok: false, latencyMs: 23, message: "Permission denied (publickey)." });
     render(<Harness api={api} />);
     fireEvent.click(await screen.findByRole("button", { name: "SSH Key Manager" }));
+    fireEvent.click(screen.getByRole("tab", { name: /Host authentication/ }));
     expect(await screen.findByText("SHA256:live")).toBeTruthy();
     const test = screen.getByRole("button", { name: "Test connection to Dragonfly Prod" });
     fireEvent.click(test);
@@ -316,6 +317,67 @@ describe("OpsSidebarRegion", () => {
     expect(screen.queryByText("SHA256:new")).toBeNull();
     expect(screen.getByText("SHA256:live")).toBeTruthy();
     expect(mocks.connectTunnel).not.toHaveBeenCalled();
+  });
+
+  it("filters keys and hosts independently and retains host test results across searches and tabs", async () => {
+    const { api, mocks } = createMockOpsApi({ agentManagement: true });
+    const keys = Array.from({ length: 20 }, (_, i) => ({ algorithm: "ED25519", bits: 256, fingerprint: "SHA256:demo-" + i }));
+    const add = vi.fn();
+    api.agent = { list: vi.fn().mockResolvedValue(keys), add, remove: vi.fn() };
+    mocks.testHost.mockResolvedValue({ ok: true, latencyMs: 11, message: "ok", authenticatedKey: "SHA256:test" });
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "SSH Key Manager" }));
+    const dialog = within(screen.getByRole("dialog", { name: "SSH Key Manager" }));
+    const search = await dialog.findByRole("searchbox");
+    fireEvent.change(search, { target: { value: "demo-19" } });
+    expect(dialog.getAllByRole("button", { name: /Remove SHA256/ })).toHaveLength(1);
+    fireEvent.keyDown(dialog.getByRole("tab", { name: /System SSH Agent/ }), { key: "ArrowRight" });
+    expect(dialog.getByRole("tab", { name: /Host authentication/ })).toHaveFocus();
+    const hosts = dialog.getByRole("searchbox");
+    fireEvent.change(hosts, { target: { value: "DEPLOY" } });
+    expect(dialog.queryByText("Dragonfly Prod")).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Test connection to QA Cluster" }));
+    await dialog.findByText("SHA256:test");
+    fireEvent.change(hosts, { target: { value: "missing" } });
+    expect(dialog.getByText(/No matches/)).toBeVisible();
+    fireEvent.keyDown(hosts, { key: "Escape" });
+    expect(dialog.getByText("SHA256:test")).toBeVisible();
+    fireEvent.click(dialog.getByRole("tab", { name: /System SSH Agent/ }));
+    expect(search).toHaveValue("demo-19");
+    fireEvent.click(dialog.getByRole("button", { name: "Add key" }));
+    fireEvent.change(dialog.getByLabelText("Key Passphrase (Optional)"), { target: { value: "temporary" } });
+    fireEvent.click(dialog.getByRole("tab", { name: /Host authentication/ }));
+    expect(dialog.getByText("SHA256:test")).toBeVisible();
+    expect(dialog.getByRole("button", { name: "Test connection to QA Cluster" })).toBeEnabled();
+    fireEvent.click(dialog.getByRole("tab", { name: /System SSH Agent/ }));
+    fireEvent.click(dialog.getByRole("button", { name: "Add key" }));
+    expect(dialog.getByLabelText("Key Passphrase (Optional)")).toHaveValue("");
+    expect(add).not.toHaveBeenCalled();
+    expect(mocks.testHost).toHaveBeenCalledOnce();
+  });
+
+  it("invalidates previous agent tests after a key is removed but keeps live tunnel fingerprints", async () => {
+    const { api, mocks } = createMockOpsApi({ agentManagement: true, runtimes: [{
+      hostId: "host-prod", state: "connected", activeRuleIds: ["rule-1"], recentLogs: [],
+      authenticatedKeys: ["SHA256:tunnel"],
+    }] });
+    const key = { algorithm: "ED25519", bits: 256, fingerprint: "SHA256:removed" };
+    api.agent = { list: vi.fn().mockResolvedValueOnce([key]).mockResolvedValue([]), add: vi.fn(), remove: vi.fn().mockResolvedValue(true) };
+    mocks.testHost.mockResolvedValue({ ok: true, latencyMs: 3, message: "ok", authenticatedKey: key.fingerprint });
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "SSH Key Manager" }));
+    const dialog = within(screen.getByRole("dialog", { name: "SSH Key Manager" }));
+    const remove = await dialog.findByRole("button", { name: /Remove SHA256/ });
+    const hosts = dialog.getByRole("tab", { name: /Host authentication/ });
+    fireEvent.click(hosts);
+    fireEvent.click(dialog.getByRole("button", { name: "Test connection to Dragonfly Prod" }));
+    await dialog.findByText("Key used in test");
+    fireEvent.click(dialog.getByRole("tab", { name: /System SSH Agent/ }));
+    fireEvent.click(remove);
+    await dialog.findByText("No keys loaded in this agent.");
+    fireEvent.click(hosts);
+    expect(dialog.queryByText(key.fingerprint)).toBeNull();
+    expect(dialog.getByText("SHA256:tunnel")).toBeVisible();
   });
 
   it("keeps agent management out of sandboxed builds", async () => {
