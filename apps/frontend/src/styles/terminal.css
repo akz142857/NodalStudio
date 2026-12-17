@@ -3166,6 +3166,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .ops-host-card {
+  cursor: pointer;
   border: 1px solid transparent;
   border-radius: var(--ds-radius-menu);
   background: color-mix(in srgb, var(--ds-surface) 72%, transparent);
@@ -3181,7 +3182,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .ops-host-card[data-state="connected"] {
-  border-color: color-mix(in srgb, var(--ds-positive) 40%, var(--ds-border));
+  border-color: var(--ds-separator);
 }
 
 .ops-host-card[data-state="error"] {
@@ -3403,14 +3404,25 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
     gap: 2px;
   }
 
-  .ops-host-new-session-label {
+  .ops-host-new-session-label,
+  .ops-tunnel-action-full {
+    display: none;
+  }
+}
+
+@container ops-sidebar (width > 20rem) {
+  .ops-tunnel-action-short {
     display: none;
   }
 }
 
 .ops-host-group-action.ops-tunnel-stop-btn {
-  color: var(--ds-positive);
-  background: var(--ds-positive-soft);
+  color: var(--ds-secondary);
+}
+
+.ops-host-group-action.ops-tunnel-stop-btn:hover:not(:disabled) {
+  color: var(--ds-danger);
+  background: var(--ds-danger-soft);
 }
 
 .ops-host-error-line {
@@ -3686,7 +3698,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 .ops-tunnel-list-row + .ops-tunnel-list-row::before {
   position: absolute;
   inset-block-start: -1px;
-  inset-inline: 50px var(--ds-space-1);
+  inset-inline: 33px var(--ds-space-1);
   border-block-start: 1px solid var(--ds-separator);
   content: "";
   pointer-events: none;
@@ -3716,7 +3728,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .ops-tunnel-list-row:hover:not([data-selected]) {
+  .ops-tunnel-list-row:hover:not([data-selected], :has(.ops-inspect-trigger[aria-expanded="true"])) {
     background: var(--ds-hover);
   }
 
@@ -3739,14 +3751,19 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   align-self: stretch;
   flex: 1 1 auto;
   min-width: 0;
-  gap: var(--ds-space-1);
+  padding-inline-start: 3px;
+  gap: 8px;
 }
 
-.ops-tunnel-selection:has(input:not(:disabled)) {
+.ops-tunnel-list-row,
+.ops-tunnel-selection,
+.ops-tunnel-selection input,
+.ops-tunnel-selection input:disabled {
   cursor: pointer;
 }
 
-.ops-tunnel-checkbox {
+.ops-tunnel-checkbox:not([hidden]) {
+  order: 1;
   display: grid;
   place-items: center;
   align-self: stretch;
@@ -3766,8 +3783,228 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   padding: 0;
 }
 
-.ops-tunnel-kind-marker {
+.ops-tunnel-list-row .ops-inspect-trigger {
+  position: static;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+/* Keep the status dot compact while giving the entire running row a hit area. */
+.ops-inspect-trigger::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.ops-inspect {
+  position: fixed;
+  z-index: var(--ds-layer-popover);
+  box-sizing: border-box;
+  width: 368px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px 16px 10px;
+  border-radius: var(--ds-radius-dialog);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-floating);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  outline: none;
+}
+
+.ops-inspect[role="tooltip"] {
+  pointer-events: none;
+  width: min(320px, 90vw);
+  padding: 12px 14px;
+  gap: 6px;
+}
+
+.ops-inspect-line,
+.ops-inspect label,
+.ops-inspect dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ops-inspect strong {
+  flex: 1;
+  color: var(--ds-text);
+  font-size: var(--ds-text-heading);
+}
+
+.ops-inspect-summary {
+  margin-top: -6px;
+}
+
+.ops-inspect-summary > span:last-child {
+  margin-inline-start: auto;
+}
+
+.ops-inspect time {
+  font-variant-numeric: tabular-nums;
+}
+
+.ops-inspect dl {
+  display: grid;
+  grid-template-columns: max(6.5em, 76px) minmax(0, 1fr);
+  align-items: center;
+  gap: 7px 10px;
+  margin: 0;
+  padding-inline: 10px 6px;
+}
+
+.ops-inspect dl.ops-inspect-route {
+  background: color-mix(in srgb, var(--ds-secondary) 7%, var(--ds-surface));
+  border-radius: var(--ds-radius-control);
+  padding-block: 8px;
+  gap: 6px 10px;
+}
+
+.ops-inspect-route dt {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  position: relative;
+}
+
+.ops-inspect-route dt::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ds-secondary);
+}
+
+.ops-inspect-route dt:first-child::before {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--ds-secondary);
+}
+
+.ops-inspect-route dt:not(:only-of-type)::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 3px;
+  top: calc(50% + 6px);
+  bottom: -3px;
+  width: 1px;
+  background: var(--ds-border);
+}
+
+.ops-inspect-route dt:nth-of-type(2)::after {
+  top: -3px;
+  bottom: calc(50% + 6px);
+}
+
+.ops-inspect dd {
+  justify-content: space-between;
+  margin: 0;
+  color: var(--ds-text);
+}
+
+.ops-inspect code,
+.ops-inspect pre {
+  font: inherit;
+  font-family: var(--ds-font-mono);
+  user-select: text;
+}
+
+.ops-inspect pre {
+  max-height: 170px;
+  overflow: auto;
+  margin: 0;
+  padding: 8px;
+  background: var(--ds-sidebar);
+  white-space: pre-wrap;
+}
+
+.ops-inspect-key {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  min-width: 0;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.ops-inspect-key:hover {
+  color: var(--ds-accent);
+}
+
+.ops-inspect-key svg,
+.ops-inspect-footer svg {
   width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.ops-inspect-test {
+  border-top: 1px solid var(--ds-separator);
+  padding-top: 12px;
+}
+
+.ops-inspect-test .ops-inspect-line {
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.ops-inspect-test [role="status"]:not(:empty) {
+  margin-top: 8px;
+}
+
+.ops-inspect-footer {
+  margin-inline: -6px;
+  justify-content: space-between;
+}
+
+.ops-inspect-footer .ds-button {
+  gap: 5px;
+  padding-inline: 6px;
+  color: var(--ds-secondary);
+  font-size: inherit;
+}
+
+.ops-inspect label {
+  margin-inline-start: auto;
+  cursor: pointer;
+}
+
+.ops-inspect [data-ok="true"] {
+  color: var(--ds-positive);
+}
+
+.ops-tunnel-list-row:has(.ops-inspect-trigger[aria-expanded="true"]) {
+  background: color-mix(in srgb, var(--ds-accent) 9%, var(--ds-surface));
+}
+
+.ops-tunnel-list-row:has(.ops-inspect-trigger[aria-expanded="true"]) .ops-tunnel-kind-marker {
+  color: var(--ds-accent);
+  background: var(--ds-accent-soft);
+}
+
+.ops-tunnel-kind-marker {
+  width: 18px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: var(--ds-radius-small);
+  background: color-mix(in srgb, var(--ds-secondary) 10%, transparent);
   color: var(--ds-secondary);
   font-family: var(--ds-font-mono);
   text-align: center;

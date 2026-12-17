@@ -12,6 +12,7 @@ import { EmptyState } from "../../../design-system/EmptyState";
 import { useI18n, type Translate } from "../../../i18n";
 import type {
   HostTunnelRuntime,
+  OpsPlatform,
   OpsTag,
   PortForwardRule,
   SshHostProfile,
@@ -19,6 +20,7 @@ import type {
 import { ActionIcon } from "../../ActionIcon";
 import { IconButton } from "../../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../../SchemaObjectMenu";
+import { OpsTunnelDetails } from "./OpsTunnelDetails";
 import type { SshHostSession } from "../terminal-types";
 import {
   filterOpsHosts,
@@ -47,7 +49,9 @@ export interface OpsSshSidebarProps {
   onStartTunnels: (hostId: string, ruleIds: string[]) => Promise<boolean>;
   onStopTunnels: (hostId: string) => void;
   onCopyText: (text: string, label: string) => void;
-  onCopySshCommand: (host: SshHostProfile, includeTunnels: boolean) => void;
+  onCopySshCommand: (host: SshHostProfile, includeTunnels: boolean, ruleId?: string) => void;
+  probeTunnel?: OpsPlatform["probeTunnel"];
+  tunnelLogs?: OpsPlatform["tunnelLogs"];
   onCreateHost: () => void;
   onEditHost: (host: SshHostProfile, initialTab?: "config" | "details") => void;
   onDuplicateHost: (host: SshHostProfile) => void;
@@ -136,6 +140,8 @@ export function OpsSshSidebar({
   onStopTunnels,
   onCopyText,
   onCopySshCommand,
+  probeTunnel,
+  tunnelLogs,
   onCreateHost,
   onEditHost,
   onDuplicateHost,
@@ -674,7 +680,9 @@ export function OpsSshSidebar({
                   else void startTunnels(host.id, selectedRuleIds);
                 }}
               >
-                <ActionIcon name="bolt" />{t(canStopTunnels ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels")}
+                <ActionIcon name="bolt" />
+                <span className="ops-tunnel-action-full">{t(canStopTunnels ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels")}</span>
+                <span className="ops-tunnel-action-short">{t(canStopTunnels ? "ops.inspect.stop" : "ops.inspect.start")}</span>
               </Button>
             </div>
 
@@ -684,6 +692,7 @@ export function OpsSshSidebar({
                   const formatted = formatRuleShort(rule);
                   const ruleActive = activeRuleIds.includes(rule.id);
                   const ruleConnected = connectedRuleIds.includes(rule.id);
+                  const session = runtime?.sessions?.find((item) => item.ruleIds.includes(rule.id));
                   const ruleName = rule.name || formatted.localEndpoint;
                   const kindLabel = t(tunnelKindLabels[rule.kind]);
                   const selected = selectedRuleIds.includes(rule.id);
@@ -696,7 +705,7 @@ export function OpsSshSidebar({
                       key={rule.id}
                       className="ops-tunnel-list-row"
                       data-selected={selected || undefined}
-                      tabIndex={selectionDisabled ? 0 : undefined}
+                      tabIndex={session ? -1 : selectionDisabled ? 0 : undefined}
                       aria-label={selectionDisabled ? ruleName : undefined}
                       onContextMenu={(event) => showTunnelContextMenu(event, ruleName, formatted.localEndpoint)}
                       onKeyDown={(event) => {
@@ -715,7 +724,7 @@ export function OpsSshSidebar({
                           event.preventDefault();
                         }}
                       >
-                        <span className="ops-tunnel-checkbox">
+                        <span className="ops-tunnel-checkbox" hidden={!!session}>
                           <input
                             type="checkbox"
                             className="ops-tunnel-chip-check"
@@ -738,7 +747,19 @@ export function OpsSshSidebar({
                         </span>
                       </label>
                       <span className="ops-tunnel-row-action">
-                        {ruleActive ? (
+                        {session ? (
+                          <OpsTunnelDetails
+                            key={session.id + session.state}
+                            host={host}
+                            rule={rule}
+                            name={ruleName}
+                            session={session}
+                            probeTunnel={probeTunnel}
+                            tunnelLogs={tunnelLogs}
+                            onCopyText={onCopyText}
+                            onCopyCommand={() => onCopySshCommand(host, true, rule.id)}
+                          />
+                        ) : ruleActive ? (
                           <span className="ops-host-status-dot" data-state={ruleConnected ? "connected" : "connecting"}
                             role="img" aria-label={t(ruleConnected ? "ops.status.connected" : "ops.status.connecting")} />
                         ) : !hasSelection && (

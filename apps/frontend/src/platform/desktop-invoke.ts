@@ -78,6 +78,8 @@ const NON_BLOCKING_COMMANDS = new Set<string>([
   "ops_get_tunnel_statuses",
   "ops_scan_ssh_config",
   "ops_build_ssh_command",
+  "ops_probe_tunnel",
+  "ops_tunnel_logs",
   "ops_test_host",
   // Transient terminal controls. Input writes, transfers, and screenshot uploads stay protected.
   "terminal_list_profiles",

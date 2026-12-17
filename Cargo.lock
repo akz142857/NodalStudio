@@ -3360,6 +3360,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "trash",
  "unicode-normalization",

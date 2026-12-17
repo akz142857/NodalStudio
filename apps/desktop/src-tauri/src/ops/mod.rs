@@ -576,8 +576,17 @@ pub(crate) async fn ops_build_ssh_command(
     state: State<'_, OpsState>,
     host_id: Uuid,
     include_tunnels: bool,
+    rule_id: Option<Uuid>,
 ) -> Result<String, String> {
-    let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
+    let (mut host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
+    if let Some(id) = rule_id {
+        host.tunnels.retain(|rule| rule.id == id);
+        let [rule] = host.tunnels.as_mut_slice() else {
+            return Err("Tunnel rule not found.".to_owned());
+        };
+        // A one-off launch can include a rule disabled for automatic startup.
+        rule.enabled = true;
+    }
     Ok(build_copyable_ssh_command(
         &host,
         &all_hosts,

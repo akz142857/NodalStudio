@@ -421,6 +421,53 @@ describe("OpsSidebarRegion", () => {
     await waitFor(() => expect(mocks.disconnectTunnel).toHaveBeenCalledWith("host-prod"));
   });
 
+  it("inspects the selected SSH process on demand and clears details on reconnect", async () => {
+    const fingerprint = "SHA256:test1234567890abcdefghijklmnopqrstuvwxyz123456";
+    const runtime: HostTunnelRuntime = {
+      hostId: "host-prod", state: "connected", activeRuleIds: ["rule-1", "rule-2"], recentLogs: [],
+      sessions: [
+        { id: "first", ruleIds: ["rule-2"], state: "connected", authenticatedKey: "SHA256:other" },
+        { id: "second", ruleIds: ["rule-1"], state: "connected", authenticatedKey: fingerprint },
+      ],
+    };
+    const { api, mocks, emitRuntime } = createMockOpsApi({ runtimes: [runtime] });
+    const probe = vi.fn<NonNullable<OpsPlatform["probeTunnel"]>>().mockResolvedValue("silent");
+    const logs = vi.fn<NonNullable<OpsPlatform["tunnelLogs"]>>().mockResolvedValue(["OpenSSH test log"]);
+    api.probeTunnel = probe;
+    api.tunnelLogs = logs;
+    render(<Harness api={api} />);
+    const group = await screen.findByRole("button", { name: "2/2 active" });
+    if (group.getAttribute("aria-expanded") !== "true") fireEvent.click(group);
+    const trigger = screen.getByRole("button", { name: "Tunnel details for Admin Web" });
+    fireEvent.mouseEnter(trigger);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Click for details");
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).not.toHaveTextContent(fingerprint);
+    const key = within(dialog).getByRole("button", { name: /SHA256:test/ });
+    fireEvent.click(key);
+    expect(dialog).toHaveTextContent(fingerprint);
+    fireEvent.click(key);
+    expect(dialog).not.toHaveTextContent(fingerprint);
+    expect(dialog).not.toHaveTextContent("SHA256:other");
+    expect(probe).not.toHaveBeenCalled();
+    expect(logs).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByText("Test connection"));
+    expect(probe).toHaveBeenCalledWith("host-prod", "second", "rule-1", false);
+    expect(await within(dialog).findByText(/Local port accepted/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByText("SSH logs"));
+    expect(await within(dialog).findByText("OpenSSH test log")).toBeTruthy();
+    expect(logs).toHaveBeenCalledWith("host-prod", "second");
+    fireEvent.click(within(dialog).getByText("Copy Tunnel Command"));
+    expect(mocks.buildSshCommand).toHaveBeenCalledWith("host-prod", true, "rule-1");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(trigger).toHaveFocus();
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    emitRuntime({ ...runtime, sessions: [{ id: "next", ruleIds: ["rule-1", "rule-2"], state: "connected" }] });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
   it("starts a single tunnel from its row and keeps other forwards running", async () => {
     const { api, mocks } = createMockOpsApi();
     render(<Harness api={api} />);

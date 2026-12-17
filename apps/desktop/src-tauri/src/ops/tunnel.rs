@@ -20,6 +20,9 @@ use super::catalog::{
 };
 use super::credentials;
 
+pub(crate) mod inspect;
+use inspect::{SessionAccess, SessionInfo};
+
 pub(crate) struct PreparedSshHost {
     pub(crate) profile: SshHostProfile,
     #[cfg(feature = "sandboxed-ops-ssh")]
@@ -155,7 +158,6 @@ pub(crate) const TUNNEL_STATUS_EVENT: &str = "nodalstudio-ops-tunnel-status";
 const MAX_LOG_LINES: usize = 120;
 const MAX_LOG_LINE_CHARS: usize = 1024;
 const BACKOFF_SECONDS: &[u64] = &[1, 2, 5, 10, 15];
-const READY_FALLBACK_SECONDS: u64 = 8;
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -172,6 +174,7 @@ pub(crate) enum TunnelConnectionState {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostTunnelRuntime {
     pub host_id: Uuid,
+    pub sessions: Vec<SessionInfo>,
     pub state: TunnelConnectionState,
     pub active_rule_ids: Vec<Uuid>,
     pub connected_rule_ids: Vec<Uuid>,
@@ -185,6 +188,7 @@ impl HostTunnelRuntime {
     pub(crate) fn disconnected(host_id: Uuid) -> Self {
         Self {
             host_id,
+            sessions: Vec::new(),
             state: TunnelConnectionState::Disconnected,
             active_rule_ids: Vec::new(),
             connected_rule_ids: Vec::new(),
@@ -197,6 +201,7 @@ impl HostTunnelRuntime {
 }
 
 struct RunningTunnel {
+    access: SessionAccess,
     authenticated_key: Option<String>,
     explicit: bool,
     rule_ids: Vec<Uuid>,
@@ -252,6 +257,7 @@ impl HostTunnels {
         };
         self.runtime = HostTunnelRuntime {
             host_id: self.runtime.host_id,
+            sessions: self.runs.values().map(SessionInfo::from).collect(),
             state,
             active_rule_ids: self
                 .runs
@@ -572,11 +578,11 @@ fn authenticated_key<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String>
 }
 
 fn is_ready_log_line(line: &str) -> bool {
-    line.contains("Entering interactive session")
-        || line.contains("Authenticated to ")
-        || line.contains("Local forwarding listening on")
-        || line.contains("Allocated port")
-        || line.contains("forwarding success")
+    line.starts_with("debug1: Entering interactive session")
+        || line.starts_with("Authenticated to ")
+        || line.starts_with("debug1: Local forwarding listening on")
+        || line.starts_with("Allocated port")
+        || line.starts_with("debug1: remote forward success")
 }
 
 fn update_run(
@@ -592,6 +598,9 @@ fn update_run(
         && let Some(host) = guard.get_mut(&host_id)
         && let Some(run) = host.runs.get_mut(&run_id)
     {
+        if state == TunnelConnectionState::Reconnecting {
+            run.access.id = Uuid::new_v4();
+        }
         run.state = state;
         if state == TunnelConnectionState::Connected {
             run.connected_at.get_or_insert_with(now_epoch_ms);
@@ -699,6 +708,8 @@ impl OpsTunnelManager {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
         let cancel = CancellationToken::new();
         let done = CancellationToken::new();
+        let (log_sender, mut log_requests) =
+            tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Vec<String>>>(1);
         let (stopping, initial) = {
             let mut hosts = self.hosts.lock().map_err(|error| error.to_string())?;
             let tunnels = hosts
@@ -713,6 +724,7 @@ impl OpsTunnelManager {
             tunnels.runs.insert(
                 run_id,
                 RunningTunnel {
+                    access: SessionAccess::new(&rules, log_sender),
                     authenticated_key: None,
                     explicit: rule_ids.is_some(),
                     rule_ids: rules.iter().map(|rule| rule.id).collect(),
@@ -862,6 +874,10 @@ impl OpsTunnelManager {
                     None => None,
                 };
 
+                // Keep the log snapshot and accepted fingerprint scoped to this attempt.
+                if attempt > 0 {
+                    logs.clear();
+                }
                 let mut cmd = Command::new(ssh_binary());
                 #[cfg(feature = "sandboxed-ops-ssh")]
                 if askpass.is_none() {
@@ -894,8 +910,6 @@ impl OpsTunnelManager {
 
                 let mut stderr_lines = child.stderr.take().map(|err| BufReader::new(err).lines());
                 let mut marked_connected = false;
-                let ready_timer = tokio::time::sleep(Duration::from_secs(READY_FALLBACK_SECONDS));
-                tokio::pin!(ready_timer);
 
                 let exit_status = loop {
                     tokio::select! {
@@ -904,10 +918,8 @@ impl OpsTunnelManager {
                             let _ = child.wait().await;
                             break None;
                         }
-                        () = &mut ready_timer, if !marked_connected => {
-                            marked_connected = true;
-                            attempt = 0;
-                            report(TunnelConnectionState::Connected, &logs, None);
+                        Some(reply) = log_requests.recv() => {
+                            let _ = reply.send(logs.iter().cloned().collect());
                         }
                         line = async {
                             match &mut stderr_lines {

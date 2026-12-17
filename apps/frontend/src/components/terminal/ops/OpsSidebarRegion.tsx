@@ -260,9 +260,11 @@ export function OpsSidebarRegion({
   );
 
   const handleCopySshCommand = useCallback(
-    async (host: SshHostProfile, includeTunnels: boolean) => {
+    async (host: SshHostProfile, includeTunnels: boolean, ruleId?: string) => {
       try {
-        const cmd = await api.buildSshCommand(host.id, includeTunnels);
+        const cmd = ruleId
+          ? await api.buildSshCommand(host.id, includeTunnels, ruleId)
+          : await api.buildSshCommand(host.id, includeTunnels);
         handleCopyText(cmd, t("ops.toast.commandCopied"));
       } catch (err) {
         onNotify(err instanceof Error ? err.message : String(err));
@@ -363,9 +365,9 @@ export function OpsSidebarRegion({
         onStartTunnels={handleStartTunnels}
         onStopTunnels={(hostId) => void handleStopTunnels(hostId)}
         onCopyText={handleCopyText}
-        onCopySshCommand={(host, includeTunnels) =>
-          void handleCopySshCommand(host, includeTunnels)
-        }
+        onCopySshCommand={(host, includeTunnels, ruleId) => void handleCopySshCommand(host, includeTunnels, ruleId)}
+        probeTunnel={api.probeTunnel}
+        tunnelLogs={api.tunnelLogs}
         onCreateHost={() => setHostModal({ initialTab: "config" })}
         onEditHost={(host, initialTab = "config") => setHostModal({ host, initialTab })}
         onDuplicateHost={(host) => void handleDuplicateHost(host)}
