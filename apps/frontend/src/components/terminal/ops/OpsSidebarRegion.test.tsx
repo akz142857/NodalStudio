@@ -511,6 +511,42 @@ describe("OpsSidebarRegion", () => {
     expect(probe).toHaveBeenCalledWith("host-prod", "shared", "rule-1", true);
   });
 
+  it("shows a transient busy notice without TCP label and preserves the previous result on reopen", async () => {
+    const { api } = createMockOpsApi({ runtimes: [{
+      hostId: "host-prod", state: "connected", activeRuleIds: ["rule-1", "rule-2"], recentLogs: [],
+      sessions: [{ id: "shared", ruleIds: ["rule-1", "rule-2"], state: "connected" }],
+    }] });
+    const probe = vi.fn<NonNullable<OpsPlatform["probeTunnel"]>>()
+      .mockResolvedValueOnce("silent")
+      .mockRejectedValueOnce("busy")
+      .mockRejectedValueOnce("offline");
+    api.probeTunnel = probe;
+    render(<Harness api={api} />);
+    const group = await screen.findByRole("button", { name: "2/2 active" });
+    if (group.getAttribute("aria-expanded") !== "true") fireEvent.click(group);
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "Tunnel details for Admin Web" }));
+
+    open();
+    fireEvent.click(screen.getByText("Test connection"));
+    expect(await screen.findByText(/Local port accepted/)).toHaveTextContent("TCP");
+
+    // Second check gets rejected as busy: shown transiently without TCP, not persisted.
+    fireEvent.click(screen.getByText("Test connection"));
+    const busyStatus = await screen.findByText(/already being tested/);
+    expect(busyStatus).not.toHaveTextContent("TCP");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // Reopening restores the valid previous check instead of stale busy text.
+    open();
+    expect(screen.getByText(/Local port accepted/)).toHaveTextContent("TCP");
+    expect(screen.queryByText(/already being tested/)).toBeNull();
+
+    // Real failure (offline) replaces the previous check without adding a TCP label.
+    fireEvent.click(screen.getByText("Test connection"));
+    const offlineStatus = await screen.findByText(/unavailable in offline mode/);
+    expect(offlineStatus).not.toHaveTextContent("TCP");
+  });
+
   it("starts a single tunnel from its row and keeps other forwards running", async () => {
     const { api, mocks } = createMockOpsApi();
     render(<Harness api={api} />);

@@ -22,7 +22,7 @@ export const OPS_SIDEBAR_MAX_WIDTH = 420;
 
 export type ProbeOutcome = TunnelProbeResult | "busy" | "offline" | "failed";
 
-interface TunnelProbe {
+export interface TunnelProbe {
   hostId: string;
   sessionId: string;
   ruleId: string;
@@ -32,8 +32,8 @@ interface TunnelProbe {
 
 type Probes = Record<string, TunnelProbe | undefined>;
 
-export function probeKey(sessionId: string, ruleId: string) {
-  return `${sessionId}:${ruleId}`;
+export function probeKey(hostId: string, sessionId: string, ruleId: string) {
+  return `${hostId}\0${sessionId}\0${ruleId}`;
 }
 
 function isCurrentProbe(runtime: HostTunnelRuntime | undefined, probe: TunnelProbe) {
@@ -42,8 +42,9 @@ function isCurrentProbe(runtime: HostTunnelRuntime | undefined, probe: TunnelPro
 }
 
 function activeProbes(probes: Probes, runtimes: Record<string, HostTunnelRuntime>): Probes {
-  return Object.fromEntries(Object.entries(probes).filter(([, probe]) =>
-    probe && isCurrentProbe(runtimes[probe.hostId], probe)));
+  const entries = Object.entries(probes);
+  const kept = entries.filter(([, probe]) => probe && isCurrentProbe(runtimes[probe.hostId], probe));
+  return kept.length === entries.length ? probes : Object.fromEntries(kept);
 }
 
 export interface OpsStoreState {
@@ -63,6 +64,11 @@ export interface OpsStoreState {
   removeTag: (tagId: string) => void;
   setRuntime: (runtime: HostTunnelRuntime) => void;
   setProbe: (probe: TunnelProbe) => void;
+  finishProbe: (
+    pending: TunnelProbe,
+    completed?: { result: ProbeOutcome; at: number },
+    fallback?: TunnelProbe,
+  ) => void;
   setFilter: (filter: OpsFilter) => void;
   setSearch: (search: string) => void;
   setSidebarWidth: (width: number) => void;
@@ -158,7 +164,26 @@ export function createOpsStore() {
       set((state) => {
         // A probe may finish after its dialog closes or its SSH process is replaced.
         if (!isCurrentProbe(state.runtimes[probe.hostId], probe)) return state;
-        return { probes: { ...state.probes, [probeKey(probe.sessionId, probe.ruleId)]: probe } };
+        return { probes: { ...state.probes, [probeKey(probe.hostId, probe.sessionId, probe.ruleId)]: probe } };
+      });
+    },
+
+    finishProbe(pending, completed, fallback) {
+      set((state) => {
+        const key = probeKey(pending.hostId, pending.sessionId, pending.ruleId);
+        // Ignore replies from probes that were cleared on reconnect or superseded.
+        if (state.probes[key] !== pending || !isCurrentProbe(state.runtimes[pending.hostId], pending)) {
+          return state;
+        }
+        if (completed) {
+          return { probes: { ...state.probes, [key]: { ...pending, completed } } };
+        }
+        if (fallback && isCurrentProbe(state.runtimes[fallback.hostId], fallback)) {
+          return { probes: { ...state.probes, [key]: fallback } };
+        }
+        const nextProbes = { ...state.probes };
+        delete nextProbes[key];
+        return { probes: nextProbes };
       });
     },
 

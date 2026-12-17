@@ -80,6 +80,40 @@ describe("ops-store helpers", () => {
     expect(store.getState().probes).toEqual({});
   });
 
+  it("isolates probes across hosts and ignores completions for superseded or cleared requests", () => {
+    const store = createOpsStore();
+    const { setRuntime, setProbe, finishProbe } = store.getState();
+    const host1: HostTunnelRuntime = {
+      hostId: "host-1", state: "connected", activeRuleIds: ["rule-1"], recentLogs: [],
+      sessions: [{ id: "shared", state: "connected", ruleIds: ["rule-1"] }],
+    };
+    const host2: HostTunnelRuntime = {
+      hostId: "host-2", state: "connected", activeRuleIds: ["rule-1"], recentLogs: [],
+      sessions: [{ id: "shared", state: "connected", ruleIds: ["rule-1"] }],
+    };
+    setRuntime(host1);
+    setRuntime(host2);
+    const req1 = { hostId: "host-1", sessionId: "shared", ruleId: "rule-1", tls: false };
+    const req2 = { hostId: "host-2", sessionId: "shared", ruleId: "rule-1", tls: true };
+    setProbe(req1);
+    setProbe(req2);
+    expect(Object.values(store.getState().probes)).toHaveLength(2);
+
+    // Clearing via disconnect then reconnecting with the same session id still rejects the old pending request.
+    setRuntime({ ...host1, state: "disconnected", sessions: [] });
+    setRuntime(host1);
+    finishProbe(req1, { result: "greeting", at: 100 });
+    expect(Object.values(store.getState().probes)).toEqual([req2]);
+
+    // A transient cancel restores the previous completed check when provided.
+    const completed = { ...req2, completed: { result: "tlsVerified" as const, at: 200 } };
+    finishProbe(req2, completed.completed);
+    const retry = { ...req2, tls: false };
+    setProbe(retry);
+    finishProbe(retry, undefined, completed);
+    expect(Object.values(store.getState().probes)).toEqual([completed]);
+  });
+
   it("resolves host color from the first colored tag", () => {
     const tags = [prodTag, testTag, devTag];
     expect(resolveHostColor(makeHost({ tagIds: ["tag-prod"] }), tags)).toBe("red");

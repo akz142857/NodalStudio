@@ -37,17 +37,24 @@ function Duration({ since }: { since: number }) {
   </time>;
 }
 
+const TCP_OUTCOMES = new Set<ProbeOutcome>(["greeting", "silent", "closed", "unavailable", "timedOut"]);
+
 function ConnectionTest({ host, rule, session, store, probeTunnel }: DetailsProps) {
   const { t, locale } = useI18n();
-  const probe = useOpsStore(store, (state) => state.probes[probeKey(session.id, rule.id)]);
+  const key = probeKey(host.id, session.id, rule.id);
+  const probe = useOpsStore(store, (state) => state.probes[key]);
   const [tls, setTls] = useState(probe?.tls ?? (rule.kind === "local" && rule.targetPort === 443));
+  const [transientBusy, setTransientBusy] = useState<{ result: "busy"; at: number }>();
   const pending = !!probe && !probe.completed;
-  const last = probe?.completed;
-  const checkedAt = last && new Date(last.at);
+  const shown = pending ? undefined : (transientBusy ?? probe?.completed);
+  const checkedAt = shown && new Date(shown.at);
   if (!probeTunnel) return null;
   if (rule.kind === "remote") return <div>{t("ops.inspect.unsupported")}</div>;
 
   const test = async () => {
+    const previous = store.getState().probes[key];
+    if (previous && !previous.completed) return;
+    setTransientBusy(undefined);
     const request = { hostId: host.id, sessionId: session.id, ruleId: rule.id, tls };
     store.getState().setProbe(request);
     let result: ProbeOutcome;
@@ -56,22 +63,29 @@ function ConnectionTest({ host, rule, session, store, probeTunnel }: DetailsProp
     } catch (error) {
       result = error === "busy" || error === "offline" ? error : "failed";
     }
-    store.getState().setProbe({ ...request, completed: { result, at: Date.now() } });
+    const at = Date.now();
+    if (result === "busy") {
+      // Do not persist a transient session-busy rejection or discard a prior check.
+      store.getState().finishProbe(request, undefined, previous);
+      setTransientBusy({ result: "busy", at });
+      return;
+    }
+    store.getState().finishProbe(request, { result, at });
   };
 
   return <div className="ops-inspect-test">
     <div className="ops-inspect-line">
-      {!last && !pending && <span>{t(rule.kind === "dynamic" ? "ops.inspect.dynamic" : "ops.inspect.pending")}</span>}
+      {!shown && !pending && <span>{t(rule.kind === "dynamic" ? "ops.inspect.dynamic" : "ops.inspect.pending")}</span>}
       {rule.kind === "local" && <label>
         <input type="checkbox" disabled={pending} checked={tls} onChange={(e) => setTls(e.target.checked)} />
         {t("ops.inspect.tls")}
       </label>}
       <Button size="small" busy={pending} onClick={() => void test()}>{t(pending ? "ops.inspect.testing" : "ops.inspect.check")}</Button>
     </div>
-    <div role="status" data-ok={!pending && last && ["tlsVerified", "greeting", "socksReady"].includes(last.result)}>
-      {last && checkedAt && <>
+    <div role="status" data-ok={shown && ["tlsVerified", "greeting", "socksReady"].includes(shown.result)}>
+      {shown && checkedAt && <>
         <time dateTime={checkedAt.toISOString()} title={checkedAt.toLocaleString(locale)}>{checkedAt.toLocaleTimeString(locale)}</time>
-        {rule.kind === "local" && !probe.tls && " · TCP"} · {t(`ops.inspect.${last.result}`)}
+        {rule.kind === "local" && !transientBusy && probe && !probe.tls && TCP_OUTCOMES.has(shown.result) && " · TCP"} · {t(`ops.inspect.${shown.result}`)}
       </>}
     </div>
   </div>;
