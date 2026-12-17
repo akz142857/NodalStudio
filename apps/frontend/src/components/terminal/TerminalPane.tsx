@@ -18,7 +18,7 @@ import { codeFileType, fileExtension, isMarkdownPreviewable } from "../code-view
 import { stripTerminalControlChars } from "../agents/renderer";
 import { buildTerminalAttachment, formatAttachmentsForPrompt, MAX_TERMINAL_EVIDENCE_CHARS, type TerminalAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
-import { formatCommandShortcut, matchesCodeShortcut, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
+import { formatCommandShortcut, matchesCodeShortcut, shortcutDigit, tabCycleBracketDirection, tabIndexShortcutDigit, terminalNewTabShortcut, usesAppleKeyboard } from "../command-shortcuts";
 import { createTerminalCommandHistory, type TerminalCommandSummary } from "./terminal-command-history";
 import { createTerminalCopyMode, type CopyModeMotion } from "./terminal-copy-mode";
 import { formatDroppedLocalPaths, subscribeTerminalDrop } from "./terminal-drop";
@@ -1169,6 +1169,12 @@ export function TerminalPane({
         }
         return false;
       }
+      // The app routes Command numbers on capture. Keep any trailing WebKit
+      // keypress/keyup out of the shell, including idle IME Digit codes.
+      if (apple && event.metaKey && !event.shiftKey && !event.altKey && shortcutDigit(event) !== null) {
+        if (event.type !== "keydown") event.preventDefault();
+        return false;
+      }
       const bracketDir = tabCycleBracketDirection(event, apple);
       if (bracketDir !== null) {
         event.preventDefault();
@@ -1262,8 +1268,8 @@ export function TerminalPane({
           if (key === "v") {
             return true;
           }
-          // Let workspace shortcuts Mod+1..6, Mod+B (sidebar), and settings Mod+, bubble up to App
-          if (/^[1-6,b]$/.test(key)) return false;
+          // Let sidebar and settings shortcuts bubble up to App.
+          if (key === "," || key === "b") return false;
         }
         return true;
       }

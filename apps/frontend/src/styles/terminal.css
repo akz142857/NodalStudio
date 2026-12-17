@@ -203,6 +203,28 @@
   color: var(--ds-text);
 }
 
+/* Cover the icon without resizing or moving the tab under the pointer. */
+.terminal-tab-shortcut {
+  position: absolute;
+  left: 2px;
+  width: 24px;
+  line-height: 16px;
+  text-align: center;
+  pointer-events: none;
+  color: var(--ds-text);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-control);
+  font-family: var(--ds-font-ui);
+  font-size: var(--ds-text-badge);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-tab-shortcut + .terminal-tab-icon {
+  visibility: hidden;
+}
+
 .terminal-tab-icon svg {
   width: 14px;
   height: 14px;
@@ -2539,35 +2561,51 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   color: var(--ds-danger);
 }
 
-.terminal-scope-filter {
-  display: inline-flex;
+.terminal-tab-groups {
+  display: flex;
   align-items: center;
-  gap: 4px;
-  margin-right: var(--ds-space-1);
+  gap: var(--ds-space-2);
+  max-width: 34%;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-inline-end: var(--ds-space-2);
+  border-inline-end: 1px solid var(--ds-separator);
+}
+
+.terminal-tab-group {
   flex: none;
-}
-
-.terminal-scope-select {
-  height: 24px;
-  max-width: 150px;
-  padding: 0 6px;
+  max-width: 144px;
+  min-height: 0;
+  height: 21px;
+  line-height: 1.2;
+  padding: 0 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-small);
-  background: var(--ds-field);
-  color: var(--ds-text);
-  font-size: var(--ds-text-badge);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-surface);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
 }
 
-.terminal-scope-reset {
-  height: 22px;
-  padding: 0 6px;
-  border: 1px solid color-mix(in srgb, var(--ds-accent) 40%, var(--ds-border));
-  border-radius: var(--ds-radius-pill);
-  background: color-mix(in srgb, var(--ds-accent) 12%, var(--ds-surface));
+.terminal-tab-group:hover,
+.terminal-tab-group[aria-pressed="true"] {
+  background: var(--ds-hover);
   color: var(--ds-text);
-  font-size: var(--ds-text-badge);
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
+}
+
+.terminal-tab-group[aria-pressed="true"] {
+  border-color: currentColor;
+}
+
+.terminal-tab-group:focus-visible {
+  outline: var(--ds-focus-ring);
+  outline-offset: -2px;
 }
 
 .terminal-hostkey-box {

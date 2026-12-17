@@ -26,7 +26,7 @@ export interface TabScopeOption {
 
 export interface TerminalTabBarProps {
   tabs: TerminalTabModel[];
-  totalTabCount?: number;
+  showShortcutBadges?: boolean;
   tabScope?: string;
   tabScopeOptions?: TabScopeOption[];
   onChangeTabScope?: (scope: string) => void;
@@ -118,7 +118,7 @@ interface DragGhostState {
 
 export function TerminalTabBar({
   tabs,
-  totalTabCount,
+  showShortcutBadges,
   tabScope = "all",
   tabScopeOptions = [],
   onChangeTabScope,
@@ -269,7 +269,8 @@ export function TerminalTabBar({
   const regularTabs = tabs.filter((tab) => !tab.pinned);
   const activeSession = tabs.some((tab) => tab.id === activeTabId && tab.kind === "terminal");
 
-  function renderTab(tab: TerminalTabModel) {
+  function renderTab(tab: TerminalTabModel, index: number) {
+    const digit = index + 1;
     const selected = tab.id === activeTabId;
     const title = formatTabTitle(tab, panes);
     const paneIds = tab.kind === "terminal" ? collectPaneIds(tab.root) : [];
@@ -291,6 +292,7 @@ export function TerminalTabBar({
         aria-controls={`terminal-panel-${tab.id}`}
         tabIndex={selected ? 0 : -1}
         aria-selected={selected}
+        aria-keyshortcuts={showShortcutBadges && digit <= 9 ? "Meta+" + digit : undefined}
         className="terminal-tab"
         data-terminal-tab-id={tab.id}
         data-active={selected || undefined}
@@ -340,6 +342,7 @@ export function TerminalTabBar({
           }
         }}
       >
+        {showShortcutBadges && digit <= 9 && <kbd className="terminal-tab-shortcut" aria-hidden="true">⌘{digit}</kbd>}
         <span className="terminal-tab-icon" aria-hidden="true">
           <ActionIcon name={tab.kind === "markdown" ? "document" : activePane?.sshHostId ? "server" : "terminal"} />
         </span>
@@ -420,28 +423,27 @@ export function TerminalTabBar({
       role={tabs.length ? "tablist" : undefined}
       aria-label={tabs.length ? t("terminal.tabsLabel") : undefined}
     >
-      {onChangeTabScope && tabScopeOptions.length > 2 && (
-        <div className="terminal-scope-filter">
-          <select
-            className="terminal-scope-select"
-            aria-label={t("terminal.scope.label")}
-            value={tabScope}
-            onChange={(event) => onChangeTabScope(event.target.value)}
-          >
-            {tabScopeOptions.map((opt) => (
-              <option key={opt.value} value={opt.value}>{opt.label}</option>
-            ))}
-          </select>
-          {tabScope !== "all" && totalTabCount !== undefined && (
-            <button
-              type="button"
-              className="terminal-scope-reset"
-              title={t("terminal.scope.showAll")}
-              onClick={() => onChangeTabScope("all")}
-            >
-              {tabs.length}/{totalTabCount} ×
-            </button>
-          )}
+      {onChangeTabScope && tabScopeOptions.length > 1 && (
+        <div className="terminal-tab-groups" role="group" aria-label={t("terminal.scope.label")}>
+          {tabScopeOptions.map(({ value, label }) => {
+            const selected = tabScope === value;
+            return (
+              <button
+                type="button"
+                key={value}
+                className="terminal-tab-group"
+                aria-pressed={selected}
+                title={selected ? t("terminal.scope.showAll") : label}
+                onClick={(event) => {
+                  // WebKit does not focus buttons on a mouse click.
+                  event.currentTarget.focus({ preventScroll: true });
+                  onChangeTabScope(selected ? "all" : value);
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
       )}
       {pinnedTabs.length > 0 && (
@@ -454,7 +456,7 @@ export function TerminalTabBar({
           if (event.target === event.currentTarget) onCreateTab();
         }}
       >
-        {regularTabs.map(renderTab)}
+        {regularTabs.map((tab, index) => renderTab(tab, pinnedTabs.length + index))}
       </div>
 
       <div className="terminal-tabbar-actions">

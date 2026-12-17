@@ -17,9 +17,9 @@ vi.mock("./components/ConnectionPanel", () => ({ ConnectionPanel: ({ onSnapshot 
 vi.mock("./components/SchemaCanvas", () => ({ SchemaCanvas: ({ snapshot, onOpenQuery }: SchemaCanvasProps) => <button type="button" disabled={!onOpenQuery} onClick={() => onOpenQuery?.(snapshot.schemas[0].tables[0])}>Canvas query shortcut</button> }));
 vi.mock("./components/terminal/TerminalWorkspace", () => ({
   TerminalWorkspace: ({ opsApi, opsMode, visible, detailsId, detailsOpen }: TerminalWorkspaceProps) => (
-    <div hidden={!visible}>
+    <div className="terminal-workspace" hidden={!visible}>
       <output aria-label="Terminal capability">{opsApi ? opsMode : "local shell"}</output>
-      <div className="xterm"><textarea aria-label="Terminal input" /></div>
+      <div className="terminal-xterm-host"><div className="xterm"><textarea aria-label="Terminal input" /></div></div>
       {detailsOpen && <aside id={detailsId} aria-label="Session details" />}
     </div>
   ),
@@ -208,6 +208,8 @@ describe("App capability integration", () => {
       expect(detailsToggle).toHaveAttribute("aria-controls", details.id);
       expect(detailsToggle).toHaveAccessibleName("Hide Terminal details");
       expect(fireEvent.keyDown(terminalInput, { key: "1", metaKey: true })).toBe(false);
+      expect(terminal).toHaveAttribute("aria-pressed", "true");
+      expect(fireEvent.keyDown(terminalInput, { key: "1", ctrlKey: true, metaKey: true })).toBe(false);
       expect(code).toHaveAttribute("aria-pressed", "true");
       expect(screen.getByRole("button", { name: "Show Code sidebar" })).toHaveAttribute("aria-expanded", "false");
       expect(fireEvent.keyDown(document.body, { key: "2", metaKey: true })).toBe(false);
@@ -240,6 +242,29 @@ describe("App capability integration", () => {
     expect(settings.getByRole("button", { name: "Cloud Sync" })).toHaveAttribute("aria-current", "page");
     expect(settings.getByRole("heading", { name: "Personal Connection Sync" })).toBeVisible();
     expect(window.location.hash).toBe("#/settings/cloud");
+  });
+  it("keeps a held Command in navigation even when switching into the terminal moves focus", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const platform = getPlatform();
+    Object.defineProperty(platform, "terminal", { configurable: true, value: {} });
+    try {
+      await mount("desktop", "community", { terminalAvailable: true });
+      const terminal = screen.getByRole("button", { name: "Terminal" });
+      const agents = screen.getByRole("button", { name: "Agents" });
+      fireEvent.keyDown(document.body, { key: "Meta", metaKey: true });
+      fireEvent.keyDown(document.body, { key: "2", metaKey: true });
+      expect(terminal).toHaveAttribute("aria-pressed", "true");
+      const input = await screen.findByRole("textbox", { name: "Terminal input" });
+      input.focus();
+      fireEvent.keyDown(input, { key: "1", metaKey: true });
+      expect(agents).toHaveAttribute("aria-pressed", "true");
+      fireEvent.keyUp(window, { key: "Meta" });
+      fireEvent.click(terminal);
+      fireEvent.keyDown(input, { key: "1", metaKey: true });
+      expect(terminal).toHaveAttribute("aria-pressed", "true");
+    } finally {
+      Reflect.deleteProperty(platform, "terminal");
+    }
   });
   it("routes Cmd+T from Terminal and Database modes via keyboard and native New Tab menu", async () => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
