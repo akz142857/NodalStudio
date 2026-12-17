@@ -320,6 +320,11 @@ export class TauriPlatform implements NodalStudioPlatform {
   };
 
   readonly ops: OpsPlatform = {
+    agent: {
+      list: () => invoke("ops_list_agent_keys"),
+      add: (seconds, passphrase) => invoke("ops_add_agent_key", { seconds, passphrase }),
+      remove: (fingerprint, chinese) => invoke("ops_remove_agent_key", { fingerprint, chinese }),
+    },
     getCatalog: () => invoke("ops_get_catalog"),
     saveHost: (input) => invoke("ops_save_host", { input }),
     deleteHost: (hostId) => invoke("ops_delete_host", { hostId }),

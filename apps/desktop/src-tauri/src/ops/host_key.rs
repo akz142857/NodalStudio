@@ -51,7 +51,7 @@ pub(crate) enum HostKeyCheckResult {
     },
 }
 
-fn sha256_fingerprint_from_base64_blob(key_b64: &str) -> Option<String> {
+pub(super) fn sha256_fingerprint_from_base64_blob(key_b64: &str) -> Option<String> {
     let trimmed = key_b64.trim();
     if trimmed.is_empty() || trimmed.len() > 16_384 {
         return None;

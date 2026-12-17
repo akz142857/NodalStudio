@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import "../../../design-system/forms.css";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -14,6 +14,7 @@ import type {
   SshTestResult,
 } from "../../../platform/ops";
 import { ActionIcon } from "../../ActionIcon";
+import { AuthHint, VerifiedKeys } from "./OpsAgentModal";
 import { isTunnelActive, resolveHostColor } from "./ops-store";
 
 export type OpsHostEditorTab = "connection" | "tunnels" | "behavior" | "details";
@@ -28,6 +29,7 @@ export interface OpsHostEditorModalProps {
   runtime?: HostTunnelRuntime;
   onPickPrivateKey: () => Promise<string | null>;
   onSave: (input: SaveSshHostInput) => Promise<void>;
+  onManageKeys?: () => void;
   onTestHost?: (input: SaveSshHostInput) => Promise<SshTestResult>;
   onToggleTunnel?: (host: SshHostProfile) => void;
   onCopySshCommand?: (host: SshHostProfile, includeTunnels: boolean) => void;
@@ -184,6 +186,7 @@ export function OpsHostEditorModal({
   runtime,
   onPickPrivateKey,
   onSave,
+  onManageKeys,
   onTestHost,
   onToggleTunnel,
   onCopySshCommand,
@@ -208,6 +211,12 @@ export function OpsHostEditorModal({
   const [testResult, setTestResult] = useState<SshTestResult | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
 
+  const testRevision = useRef(0);
+  function resetTest() {
+    testRevision.current += 1;
+    setTestResult(undefined);
+  }
+
   const jumpCandidates = allHosts.filter((item) => item.id !== draft.id);
   const running = isTunnelActive(runtime);
   const state = runtime?.state ?? "disconnected";
@@ -221,7 +230,7 @@ export function OpsHostEditorModal({
 
   function updateDraft(patch: Partial<SshHostProfile>, clearTest = false) {
     setDraft((prev) => ({ ...prev, ...patch }));
-    if (clearTest) setTestResult(undefined);
+    if (clearTest) resetTest();
   }
 
   function buildNormalizedInput():
@@ -294,11 +303,13 @@ export function OpsHostEditorModal({
       return;
     }
     setTesting(true);
-    setTestResult(undefined);
+    resetTest();
+    const revision = testRevision.current;
     try {
       const result = await onTestHost(built);
-      setTestResult(result);
+      if (revision === testRevision.current) setTestResult(result);
     } catch (err) {
+      if (revision !== testRevision.current) return;
       setTestResult({
         ok: false,
         latencyMs: 0,
@@ -513,9 +524,10 @@ export function OpsHostEditorModal({
                   </div>
                 </div>
 
+                {running && <VerifiedKeys tunnel fingerprints={runtime?.authenticatedKeys} />}
                 {runtime?.lastError && (
                   <div className="ops-modal-error" role="alert">
-                    {runtime.lastError}
+                    {runtime.lastError} <AuthHint auth={initialHost.auth} message={runtime.lastError} />
                   </div>
                 )}
 
@@ -610,7 +622,7 @@ export function OpsHostEditorModal({
                           value={portText}
                           onChange={(event) => {
                             setPortText(event.target.value);
-                            setTestResult(undefined);
+                            resetTest();
                           }}
                         />
                       </label>
@@ -643,6 +655,14 @@ export function OpsHostEditorModal({
                         </select>
                       </label>
                     </div>
+
+                    {onManageKeys && draft.auth !== "password" && (
+                      <div>
+                        <Button size="small" onClick={onManageKeys}>
+                          <ActionIcon name="key" />{t("ops.keys.title")}
+                        </Button>
+                      </div>
+                    )}
 
                     {draft.auth === "privateKey" && (
                       <div className="ops-key-row">
@@ -722,7 +742,7 @@ export function OpsHostEditorModal({
                             value={secret}
                             onChange={(event) => {
                               setSecret(event.target.value);
-                              setTestResult(undefined);
+                              resetTest();
                               if (event.target.value) setClearSecret(false);
                             }}
                           />
@@ -734,7 +754,7 @@ export function OpsHostEditorModal({
                             onClick={() => {
                               setSecret("");
                               setClearSecret(true);
-                              setTestResult(undefined);
+                              resetTest();
                             }}
                           >
                             {t("ops.editor.clearSecret")}
@@ -1034,7 +1054,10 @@ export function OpsHostEditorModal({
                             value1: testResult.remoteInfo,
                           })
                         : t("ops.editor.testSuccess", { value0: testResult.latencyMs })
-                      : t("ops.editor.testFailed", { value0: testResult.message })}
+                      : t("ops.editor.testFailed", { value0: testResult.message })}{" "}
+                    {testResult.ok
+                      ? testResult.authenticatedKey && <VerifiedKeys fingerprints={[testResult.authenticatedKey]} />
+                      : <AuthHint auth={draft.auth} message={testResult.message} />}
                   </span>
                 </div>
               )}

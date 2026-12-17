@@ -178,6 +178,7 @@ pub(crate) struct HostTunnelRuntime {
     pub connected_at: Option<u64>,
     pub last_error: Option<String>,
     pub recent_logs: Vec<String>,
+    pub authenticated_keys: Vec<String>,
 }
 
 impl HostTunnelRuntime {
@@ -190,11 +191,13 @@ impl HostTunnelRuntime {
             connected_at: None,
             last_error: None,
             recent_logs: Vec::new(),
+            authenticated_keys: Vec::new(),
         }
     }
 }
 
 struct RunningTunnel {
+    authenticated_key: Option<String>,
     explicit: bool,
     rule_ids: Vec<Uuid>,
     state: TunnelConnectionState,
@@ -256,6 +259,13 @@ impl HostTunnels {
                 .flat_map(|run| run.rule_ids.iter().copied())
                 .collect(),
             connected_rule_ids,
+            authenticated_keys: self
+                .runs
+                .values()
+                .filter_map(|run| run.authenticated_key.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             connected_at,
             last_error,
             recent_logs,
@@ -529,6 +539,38 @@ pub(crate) fn ssh_binary() -> &'static str {
     }
 }
 
+// "Offering" or even "Server accepts key" alone does not prove that
+// signing succeeded. Discard earlier candidates on retries and other methods.
+fn authenticated_key<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut candidate = None;
+    let mut verified = None;
+    for line in lines {
+        if line.starts_with("debug1: Offering public key:")
+            || line.starts_with("Reconnecting in ")
+            || line.starts_with("debug1: Authentications that can continue:")
+            || line.starts_with("sign_and_send_pubkey:")
+        {
+            candidate = None;
+            verified = None;
+        } else if let Some(key) = line.strip_prefix("debug1: Server accepts key: ") {
+            candidate = key.split_ascii_whitespace().rev().find(|part| {
+                part.strip_prefix("SHA256:").is_some_and(|s| {
+                    s.len() == 43
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b))
+                })
+            });
+        } else if line.starts_with("Authenticated to ") {
+            verified = if line.ends_with(" using \"publickey\".") {
+                candidate.take()
+            } else {
+                None
+            };
+        }
+    }
+    verified.map(str::to_owned)
+}
+
 fn is_ready_log_line(line: &str) -> bool {
     line.contains("Entering interactive session")
         || line.contains("Authenticated to ")
@@ -551,7 +593,13 @@ fn update_run(
         && let Some(run) = host.runs.get_mut(&run_id)
     {
         run.state = state;
-        run.connected_at = (state == TunnelConnectionState::Connected).then(now_epoch_ms);
+        if state == TunnelConnectionState::Connected {
+            run.connected_at.get_or_insert_with(now_epoch_ms);
+            run.authenticated_key = authenticated_key(recent_logs.iter().map(String::as_str));
+        } else {
+            run.connected_at = None;
+            run.authenticated_key = None;
+        }
         if matches!(
             state,
             TunnelConnectionState::Disconnected | TunnelConnectionState::Error
@@ -665,6 +713,7 @@ impl OpsTunnelManager {
             tunnels.runs.insert(
                 run_id,
                 RunningTunnel {
+                    authenticated_key: None,
                     explicit: rule_ids.is_some(),
                     rule_ids: rules.iter().map(|rule| rule.id).collect(),
                     state: TunnelConnectionState::Connecting,
@@ -868,8 +917,9 @@ impl OpsTunnelManager {
                         } => {
                             if let Some(text) = line {
                                 let ready = is_ready_log_line(&text);
+                                let authenticated = text.starts_with("Authenticated to ");
                                 push_log(&mut logs, text);
-                                if ready && !marked_connected {
+                                if ready && (!marked_connected || authenticated) {
                                     marked_connected = true;
                                     attempt = 0;
                                     report(TunnelConnectionState::Connected, &logs, None);
@@ -1008,6 +1058,7 @@ pub(crate) struct SshTestResult {
     pub latency_ms: u64,
     pub message: String,
     pub remote_info: Option<String>,
+    pub authenticated_key: Option<String>,
 }
 
 pub(crate) fn build_test_args(
@@ -1019,6 +1070,7 @@ pub(crate) fn build_test_args(
         "-p".to_owned(),
         host.port.to_string(),
         "-T".to_owned(),
+        "-v".to_owned(),
         "-o".to_owned(),
         "ConnectTimeout=8".to_owned(),
         "-o".to_owned(),
@@ -1134,6 +1186,7 @@ pub(crate) async fn test_ssh_connection(
                 latency_ms: 0,
                 message,
                 remote_info: None,
+                authenticated_key: None,
             };
         }
     };
@@ -1144,6 +1197,7 @@ pub(crate) async fn test_ssh_connection(
             latency_ms: 0,
             message,
             remote_info: None,
+            authenticated_key: None,
         };
     }
 
@@ -1157,6 +1211,7 @@ pub(crate) async fn test_ssh_connection(
                     latency_ms: elapsed_ms(started),
                     message: error,
                     remote_info: None,
+                    authenticated_key: None,
                 };
             }
         },
@@ -1188,6 +1243,7 @@ pub(crate) async fn test_ssh_connection(
                 latency_ms: elapsed_ms(started),
                 message: format!("Could not launch ssh: {error}"),
                 remote_info: None,
+                authenticated_key: None,
             };
         }
     };
@@ -1214,6 +1270,9 @@ fn interpret_test_output(
                 latency_ms,
                 message: "SSH connection succeeded.".to_owned(),
                 remote_info,
+                authenticated_key: authenticated_key(
+                    String::from_utf8_lossy(&result.stderr).lines(),
+                ),
             }
         }
         Ok(Ok(result)) => {
@@ -1232,6 +1291,7 @@ fn interpret_test_output(
                 latency_ms,
                 message,
                 remote_info: None,
+                authenticated_key: None,
             }
         }
         Ok(Err(error)) => SshTestResult {
@@ -1239,12 +1299,41 @@ fn interpret_test_output(
             latency_ms,
             message: format!("SSH connection test failed: {error}"),
             remote_info: None,
+            authenticated_key: None,
         },
         Err(_) => SshTestResult {
             ok: false,
             latency_ms,
             message: "Connection timed out after 12s.".to_owned(),
             remote_info: None,
+            authenticated_key: None,
         },
     }
+}
+
+#[test]
+fn authentication_requires_final_public_key_success_in_the_same_attempt() {
+    let fp = format!("SHA256:{}", "A".repeat(43));
+    let accepted = format!("debug1: Server accepts key: /a b ED25519 {fp} agent");
+    let success = "Authenticated to host ([127.0.0.1]:22) using \"publickey\".";
+    let check = |lines: &[&str]| authenticated_key(lines.iter().copied());
+    assert_eq!(check(&[&accepted, success]), Some(fp));
+    assert_eq!(check(&[&accepted]), None);
+    assert_eq!(
+        check(&[
+            &accepted,
+            "debug1: Authentications that can continue: publickey",
+            success
+        ]),
+        None
+    );
+    assert_eq!(check(&[&accepted, success, "Reconnecting in 3s…"]), None);
+    assert_eq!(
+        check(&[&accepted, "Authenticated to host using \"password\"."]),
+        None
+    );
+    assert_eq!(
+        check(&["debug1: Server accepts key: /a RSA SHA256:fake", success]),
+        None
+    );
 }

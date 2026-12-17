@@ -3121,6 +3121,12 @@ pub fn run() {
                 ops::ops_delete_tag,
                 #[cfg(not(feature = "sandboxed-ops-ssh"))]
                 ops::ops_scan_ssh_config,
+                #[cfg(all(unix, not(feature = "sandboxed-ops-ssh")))]
+                ops::agent::ops_list_agent_keys,
+                #[cfg(all(unix, not(feature = "sandboxed-ops-ssh")))]
+                ops::agent::ops_add_agent_key,
+                #[cfg(all(unix, not(feature = "sandboxed-ops-ssh")))]
+                ops::agent::ops_remove_agent_key,
                 ops::ops_pick_private_key,
                 ops::ops_connect_tunnel,
                 ops::ops_disconnect_tunnel,

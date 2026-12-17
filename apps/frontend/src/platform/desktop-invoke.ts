@@ -74,6 +74,7 @@ const NON_BLOCKING_COMMANDS = new Set<string>([
   "github_list_tasks",
   // Read-only Ops catalog/status/probe helpers.
   "ops_get_catalog",
+  "ops_list_agent_keys",
   "ops_get_tunnel_statuses",
   "ops_scan_ssh_config",
   "ops_build_ssh_command",
