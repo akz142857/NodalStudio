@@ -779,6 +779,9 @@ async fn enqueue_confirmed(
         snapshot: &p,
         proof: &proof,
         ticket,
+        request_id: None,
+        request_hash: None,
+        intent_id: None,
     };
     let ticket = store.authorize_lead(request(None)).await.unwrap();
     assert!(!path_buf.exists());

@@ -203,8 +203,20 @@ export function getAgentPipeline(projectPath: string, repoKey: string, after: nu
   return invoke("get_agent_pipeline", { projectPath, repoKey, after });
 }
 
+// Single-flight deduplication prevents N concurrent callers from triggering
+// duplicate Git worktree scans for the same (projectPath, repoKey, taskId).
+const inFlightHandoffs = new Map<string, Promise<PipelineHandoff | null>>();
+
 export function getAgentPipelineHandoff(projectPath: string, repoKey: string, taskId: string): Promise<PipelineHandoff | null> {
-  return invoke("get_agent_pipeline_handoff", { projectPath, repoKey, taskId });
+  const key = JSON.stringify([projectPath, repoKey, taskId]);
+  const existing = inFlightHandoffs.get(key);
+  if (existing) return existing;
+  const promise = invoke<PipelineHandoff | null>("get_agent_pipeline_handoff", { projectPath, repoKey, taskId })
+    .finally(() => {
+      if (inFlightHandoffs.get(key) === promise) inFlightHandoffs.delete(key);
+    });
+  inFlightHandoffs.set(key, promise);
+  return promise;
 }
 
 export function openAgentPipelineConversation(projectPath: string, repoKey: string, runId: string): Promise<LocalAgentSession> {

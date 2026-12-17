@@ -13,6 +13,7 @@ import type { ResolvedAgentRuntime } from "./model-picker/engine-capabilities";
 import { ProposalCard } from "./LeadProposal";
 import { agentLabel, busyProposal, proposalAgent, queuedProposal } from "./lead-proposal";
 import { nextDiscussion, nextProposal, type Discussion } from "./lead-discussion";
+import { formatCollaborationSummary } from "./pipeline-team";
 import { useChatExecution } from "./use-chat-execution";
 import "./lead-discussion.css";
 
@@ -119,7 +120,12 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const titles = new Map(topics.map(topic => [topic.id, topic.title]));
   const follow = useRef(true);
   const input = useRef<HTMLTextAreaElement>(null);
-  const standalone = useRef<HTMLInputElement>(null);
+  // Keep standalone sticky per topic view so follow-ups do not silently lose the flag.
+  const [standaloneByView, setStandaloneByView] = useState<Record<string, boolean>>({});
+  const activeTopicId = view === "all" ? state.current : view === "new" ? "new" : view;
+  const topicHasStandalone = activeTopicId !== "new"
+    && turns.some(turn => turn.topic === activeTopicId && turn.standalone);
+  const standaloneChecked = standaloneByView[activeTopicId] ?? topicHasStandalone;
   // Older WebKit versions lack field-sizing. Refit restored drafts and
   // wrapped lines when the sidebar changes the available width.
   useLayoutEffect(() => {
@@ -157,8 +163,10 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   function submit() {
     if (!tool || disabled || !draft.trim()) return;
     follow.current = true;
-    const emptySite = standalone.current?.checked === true;
-    if (standalone.current) standalone.current.checked = false;
+    const emptySite = !git && !!pipeline && !baseline.data?.headCommit && standaloneChecked;
+    if (view === "new" && emptySite) {
+      setStandaloneByView(prev => ({ ...prev, new: false }));
+    }
     store.send(tool, lead?.model ?? null, emptySite);
     input.current?.focus();
   }
@@ -224,6 +232,46 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
             </Button>}
           </div>
           {turn.notice && <p role="status">{turn.notice}</p>}
+          {recent.get(turn.topic) === turn.id && (() => {
+            const pendingConfirmation = chat.confirmationForTopic(turn.topic);
+            if (!pendingConfirmation) return null;
+            return <section className="lead-confirm" aria-label={t("lead.confirmCard.title")}>
+              <strong>{t("lead.confirmCard.title")}</strong>
+              <small>{t("lead.confirmCard.scope", {
+                root: pendingConfirmation.projectRoot,
+                revision: pendingConfirmation.plan.revision,
+                level: pendingConfirmation.terms.level,
+              })}</small>
+              {pendingConfirmation.terms.collaboration ? (
+                <small>{formatCollaborationSummary(pendingConfirmation.terms.collaboration)}</small>
+              ) : (
+                <small>{t("agentPipeline.pair.auto")}</small>
+              )}
+              {pendingConfirmation.terms.budget != null && (
+                <small>{t("agentPipeline.settings.budget")}: {pendingConfirmation.terms.budget}</small>
+              )}
+              <small>{t(pendingConfirmation.terms.standalone ? "lead.standalone" : "execution.scope")}</small>
+              {pendingConfirmation.reasons.length > 0 && (
+                <small>{pendingConfirmation.reasons.map(reason => t(`lead.confirmCard.reason.${reason}`)).join(" · ")}</small>
+              )}
+              {!!pendingConfirmation.files?.length && (
+                <div>{t("execution.keep")}<pre>{pendingConfirmation.files.join("\n")}</pre></div>
+              )}
+              {pendingConfirmation.error === "cancel_failed" && (
+                <small role="alert">{t("lead.cancelFailed")}</small>
+              )}
+              <div className="proposal-actions">
+                <Button size="small" variant="primary" disabled={pendingConfirmation.submitting}
+                  onClick={() => void chat.confirmPending(turn.topic)}>
+                  {t(pendingConfirmation.submitting ? "execution.pending" : "lead.confirmCard.confirm")}
+                </Button>
+                <Button size="small" variant="ghost" disabled={pendingConfirmation.submitting}
+                  onClick={() => void chat.cancelConfirmation(turn.topic)}>
+                  {t("lead.confirmCard.cancel")}
+                </Button>
+              </div>
+            </section>;
+          })()}
           {recent.get(turn.topic) === turn.id && <ProposalCard topic={turn.topic} store={store}
             starting={chat.pending(turn.topic)} choice={choices[turn.topic]} onChoose={engine => setChoices(old => ({ ...old, [turn.topic]: engine }))}
             plans={state.proposals.filter(plan => plan.topic === turn.topic)} author={author} engines={reviewers}
@@ -270,8 +318,12 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
         </span>
         {gitStatus && <span title={gitStatus}><ActionIcon name="git" /><span>{gitStatus}</span></span>}
         {!git && pipeline && !baseline.data?.headCommit && !pipeline.leadRequests?.some(row => row.topic === current?.id) &&
-          <label key={view} className="lead-standalone" title={t("lead.standaloneHelp")}>
-            <input type="checkbox" ref={standalone} disabled={disabled} />
+          <label key={activeTopicId} className="lead-standalone" title={t("lead.standaloneHelp")}>
+            <input type="checkbox" checked={standaloneChecked} disabled={disabled}
+              onChange={event => {
+                const checked = event.target.checked;
+                setStandaloneByView(prev => ({ ...prev, [activeTopicId]: checked }));
+              }} />
             {t("lead.standalone")}
           </label>}
       </small>

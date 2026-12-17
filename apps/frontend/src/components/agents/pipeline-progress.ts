@@ -79,8 +79,11 @@ export function matchesPipelineSubmission(
   });
 }
 
+export type ProgressSource = "db_recorded" | "worktree_verified";
+
 export function pipelineProgress({
   submission, runs, handoff, planning, planApproval, humanQuestion, planningBlocked, linkedPr, done, loading, unavailable,
+  waitingConfirm, reworkCount,
 }: {
   submission?: PipelinePlan;
   runs: readonly PipelineRun[];
@@ -93,6 +96,9 @@ export function pipelineProgress({
   done?: boolean;
   loading?: boolean;
   unavailable?: boolean;
+  waitingConfirm?: boolean;
+  testConfigured?: boolean;
+  reworkCount?: number;
 }) {
   const active = runs.filter(run => run.state === "running" || run.state === "claimed");
   const approval = runs.find(run => run.state === "awaiting_approval");
@@ -102,43 +108,79 @@ export function pipelineProgress({
   const work = approval ?? interrupted ?? problem ?? active.find(isPipelineImplementation) ?? active[0]
     ?? runs.find(run => isPipelineImplementation(run) && run.state === "queued") ?? runs.find(run => run.state === "queued");
   const stage: PipelineStage = work && isPipelineImplementation(work) ? "build" : "check";
-  if (done) return { stage: "deliver", status: "finished", tone: "success" } as const;
-  if (planApproval) return { stage: "plan", status: "planApproval", tone: "warning" } as const;
-  if (humanQuestion) return { stage: "plan", status: "question", tone: "warning" } as const;
-  if (planning && (!submission || (problem && problem.state !== "cancelled"))) return { stage: "plan", status: "planning", tone: "active" } as const;
-  if (planningBlocked) return { stage: "plan", status: "planningBlocked", tone: "danger" } as const;
-  if (unavailable) return { stage: "plan", status: "unavailable", tone: "warning" } as const;
-  if (!submission && linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
+  const hasFailedCheckOrRework = (reworkCount ?? 0) > 0
+    || runs.some(run => !isPipelineImplementation(run) && run.state === "failed");
+  const returnedToDeveloper = hasFailedCheckOrRework
+    && (active.some(run => isPipelineImplementation(run) && run.attempt > 1)
+      || runs.some(run => isPipelineImplementation(run) && run.attempt > 1 && run.state === "queued"));
+
+  if (done) return { stage: "deliver", status: "finished", tone: "success", source: "db_recorded" } as const;
+  if (waitingConfirm) return { stage: "plan", status: "waitingConfirm", tone: "warning", source: "db_recorded" } as const;
+  if (planApproval) return { stage: "plan", status: "planApproval", tone: "warning", source: "db_recorded" } as const;
+  if (humanQuestion) return { stage: "plan", status: "question", tone: "warning", source: "db_recorded" } as const;
+  if (planning && (!submission || (problem && problem.state !== "cancelled"))) return { stage: "plan", status: "planning", tone: "active", source: "db_recorded" } as const;
+  if (planningBlocked) return { stage: "plan", status: "planningBlocked", tone: "danger", source: "db_recorded" } as const;
+  if (unavailable) return { stage: "plan", status: "unavailable", tone: "warning", source: "db_recorded" } as const;
+  if (!submission && linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active", source: "db_recorded" } as const;
   if (!submission) return loading
-    ? { stage: "plan", status: "loading", tone: "neutral" } as const
-    : { stage: "plan", status: "new", tone: "neutral" } as const;
-  if (approval) return { stage: isPipelineImplementation(approval) ? "plan" : stage, status: "approval", tone: "warning" } as const;
-  if (interrupted) return { stage, status: "interrupted", tone: "warning" } as const;
+    ? { stage: "plan", status: "loading", tone: "neutral", source: "db_recorded" } as const
+    : { stage: "plan", status: "new", tone: "neutral", source: "db_recorded" } as const;
+  if (approval) return { stage: isPipelineImplementation(approval) ? "plan" : stage, status: "approval", tone: "warning", source: "db_recorded" } as const;
+  if (interrupted) return { stage, status: "interrupted", tone: "warning", source: "db_recorded" } as const;
+  if (returnedToDeveloper && (!problem || problem.state === "failed")) {
+    return { stage: "build", status: "failedReturned", tone: "warning", source: "db_recorded" } as const;
+  }
   if (problem) {
     if (problem.state === "failed") {
+      const failedClassification = problem.engine === "local_test"
+        ? (readPipelineResult(problem)?.verification?.classification
+          ?? (handoff?.projectStatus === "regression" ? "regression" : undefined))
+        : undefined;
+      if (failedClassification === "regression") {
+        return {
+          stage: "check",
+          status: "regression",
+          tone: "danger",
+          source: handoff?.projectStatus === "regression" ? "worktree_verified" : "db_recorded",
+        } as const;
+      }
       const verdict = handoff?.steps.find(step => step.runId === problem.id)?.verdict;
-      return { stage, status: "rework", tone: reviewChangesRequested(problem, verdict) ? "warning" : "danger" } as const;
+      return { stage, status: "rework", tone: reviewChangesRequested(problem, verdict) ? "warning" : "danger", source: "db_recorded" } as const;
     }
-    if (problem.state === "cancelled") return { stage, status: "cancelled", tone: "neutral" } as const;
-    if (problem.state === "interrupted") return { stage, status: "recovered", tone: "warning" } as const;
-    return { stage, status: "blocked", tone: "danger" } as const;
+    if (problem.state === "cancelled") return { stage, status: "cancelled", tone: "neutral", source: "db_recorded" } as const;
+    if (problem.state === "interrupted") return { stage, status: "recovered", tone: "warning", source: "db_recorded" } as const;
+    return { stage, status: "blocked", tone: "danger", source: "db_recorded" } as const;
   }
-  if (active.some(run => run.stepId === "project-baseline")) return { stage: "check", status: "baseline", tone: "active" } as const;
-  if (active.length) return { stage, status: stage === "build" ? "building" : "checking", tone: "active" } as const;
+  if (active.some(run => run.stepId === "project-baseline")) return { stage: "check", status: "baseline", tone: "active", source: "db_recorded" } as const;
+  if (active.length) return { stage, status: stage === "build" ? "building" : "checking", tone: "active", source: "db_recorded" } as const;
   if (submission.paused && runs.some(run => run.state === "queued")) {
-    return { stage, status: "paused", tone: "warning" } as const;
+    return { stage, status: "paused", tone: "warning", source: "db_recorded" } as const;
   }
-  if (work) return { stage, status: "queued", tone: "neutral" } as const;
-  if (handoff?.phase === "stale") return { stage: "check", status: "stale", tone: "warning" } as const;
-  if (runs.some(run => readPipelineResult(run)?.verification?.classification === "existing")) return { stage: "check", status: "existing", tone: "warning" } as const;
-  if (handoff?.phase === "blocked") return { stage: "check", status: "blocked", tone: "warning" } as const;
-  if (linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active" } as const;
-  if (handoff?.phase === "ready_for_pr") return { stage: "deliver", status: "draft", tone: "success" } as const;
-  if (handoff?.phase === "verified") return { stage: "deliver", status: "verified", tone: "success" } as const;
+  if (work) return { stage, status: "queued", tone: "neutral", source: "db_recorded" } as const;
+  if (handoff?.phase === "stale") return { stage: "check", status: "stale", tone: "warning", source: "worktree_verified" } as const;
+  if (runs.some(run => readPipelineResult(run)?.verification?.classification === "existing")) return { stage: "check", status: "existing", tone: "warning", source: "db_recorded" } as const;
+  if (handoff?.phase === "blocked") return { stage: "check", status: "blocked", tone: "warning", source: "worktree_verified" } as const;
+  if (linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active", source: "db_recorded" } as const;
+  if (handoff?.phase === "ready_for_pr") return { stage: "deliver", status: "draft", tone: "success", source: "worktree_verified" } as const;
+  if (handoff?.phase === "verified") {
+    // Always follow the task's runtime test configuration rather than later project-level setting edits.
+    const testsUnconfigured = handoff.projectStatus === "unconfigured" || !handoff.localTestRequired;
+    if (testsUnconfigured) {
+      return { stage: "deliver", status: "verifiedNoTests", tone: "success", source: "worktree_verified" } as const;
+    }
+    return { stage: "deliver", status: "verified", tone: "success", source: "worktree_verified" } as const;
+  }
   if (runs.length && runs.every(run => run.state === "completed")) {
-    return { stage: "deliver", status: "results", tone: "neutral" } as const;
+    const reviewApproved = runs.some(
+      run => !run.writes && run.engine !== "local_test" && readPipelineResult(run)?.specialistVerdict === "APPROVE",
+    );
+    const hasLocalTest = runs.some(run => run.engine === "local_test");
+    if (reviewApproved && !hasLocalTest) {
+      return { stage: "deliver", status: "verifiedNoTests", tone: "success", source: "db_recorded" } as const;
+    }
+    return { stage: "deliver", status: "results", tone: "neutral", source: "db_recorded" } as const;
   }
-  return { stage: "plan", status: "queued", tone: "neutral" } as const;
+  return { stage: "plan", status: "queued", tone: "neutral", source: "db_recorded" } as const;
 }
 
 // The scheduler may append a prerequisite (such as project-tests) after its reviewer.

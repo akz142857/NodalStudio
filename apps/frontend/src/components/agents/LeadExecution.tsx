@@ -1,18 +1,18 @@
 import { useContext, useLayoutEffect, useRef, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { LeadExecution, type Project } from "./lead-execution-context";
-import { getAgentPipelineHandoff } from "../../platform/agent-pipeline";
 import { execution, type LeadRequest, type Terms, type Ticket } from "../../platform/lead-execution";
 import { notifyAgentRecordsChanged } from "../code-view/agents/agent-storage";
 import { DocsContext } from "../docs/handoff";
 import type { Discussion } from "./lead-discussion";
-import type { Proposal } from "./lead-proposal";
+import { deleteLocalRequirementSnapshot, ensureLocalRequirementSnapshot, getLocalRequirementSnapshot, type Proposal } from "./lead-proposal";
 import { checkProposalDocument, firstChange, proposalText } from "./proposal-document";
 import { acceptanceRows } from "./task-acceptance";
-import { currentPipelineRuns, matchesPipelineSubmission, pipelineProgress } from "./pipeline-progress";
+import { currentPipelineRuns } from "./pipeline-progress";
 import { PipelineStepDocuments } from "./PipelineStepDocuments";
+import { usePipelineProgress } from "./usePipelineProgress";
 
 export function ConfirmProposal({ store, plan, plans, disabled }: {
   store: Discussion; plan: Proposal; plans: Proposal[]; disabled: boolean;
@@ -26,9 +26,12 @@ export function ConfirmProposal({ store, plan, plans, disabled }: {
   const previous = project?.pipeline.leadRequests?.find(row => row.topic === plan.topic);
   const old = plans.find(item => item.id === previous?.proposal);
   const level = project?.level;
+  const localSnapshot = getLocalRequirementSnapshot(plan.id);
   const terms: Terms | undefined = policy && level && plan.display && plan.digest && plan.document ? {
     display: plan.display.id, document: plan.document.digest, digest: plan.digest, policy: policy.revision,
     level, cross: level === "L4" && policy.rollout === "auto" && cross, online: level === "L4" && policy.rollout === "auto" && online, previous: previous?.proposal ?? null,
+    ...(plan.requirementDigest ? { requirementDigest: plan.requirementDigest } : {}),
+    ...(localSnapshot ? { requirementSnapshot: localSnapshot } : {}),
   } : undefined;
   const signature = JSON.stringify(terms);
   const live = useRef({ signature, disabled });
@@ -45,8 +48,14 @@ export function ConfirmProposal({ store, plan, plans, disabled }: {
       if (!store.isCurrent(plan) || store.snapshot().saveFailed || !project.current()
         || live.current.signature !== signature || live.current.disabled) throw new Error("lead_changed");
       const api = execution(project.root, project.repo, plan.id);
-      if (!ticket) return { signature, view: await api.review(terms) };
-      await api.confirm(terms, ticket.ticket);
+      const resolvedSnapshot = terms.requirementSnapshot
+        ?? await ensureLocalRequirementSnapshot(plan, store.snapshot().turns);
+      const resolvedTerms: Terms = resolvedSnapshot
+        ? { ...terms, requirementSnapshot: resolvedSnapshot }
+        : terms;
+      if (!ticket) return { signature, view: await api.review(resolvedTerms) };
+      await api.confirm(resolvedTerms, ticket.ticket);
+      deleteLocalRequirementSnapshot(plan.id);
       notifyAgentRecordsChanged();
       project.refresh();
       return { signature, view: null };
@@ -99,6 +108,7 @@ export function TopicExecution({ topic, visible }: { topic: string; visible: boo
 
 function ExecutionStatus({ project, row, visible }: { project: Project; row: LeadRequest; visible: boolean }) {
   const { t } = useI18n();
+  const [worktreeCheckRequested, setWorktreeCheckRequested] = useState(false);
   const { root, repo, pipeline } = project;
   const task = project.tasks.get(row.taskId);
   const submission = pipeline.plans.find(p => p.taskId === row.taskId && p.planId === row.plan && p.planVersion === row.version);
@@ -108,15 +118,20 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
   const stop = events.find(event => (event.kind === "rework_exhausted" || event.kind === "rework_stalled")
     && runs.some(run => run.id === event.runId));
   const draining = runs.some(r => r.state === "running");
-  const handoff = useQuery({
-    queryKey: ["agent-pipeline-handoff", root, repo, row.taskId],
-    queryFn: () => getAgentPipelineHandoff(root, repo, row.taskId),
-    enabled: visible && !!submission && row.state === "queued" && !draining,
-    refetchInterval: 10000, retry: false, networkMode: "always",
+  // Default to Layer 1 DB projection in chat cards; worktree Git verification runs only on explicit user demand.
+  const { progress, proof, verifying, verifyNow } = usePipelineProgress({
+    root,
+    repo,
+    taskId: row.taskId,
+    taskRevision: task?.revision,
+    expectedTaskRevision: row.taskRevision,
+    submission,
+    runs,
+    verifyWorktree: visible && worktreeCheckRequested && !!submission && row.state === "queued" && !draining,
+    planApproval: project.approvals.has(row.taskId),
+    testConfigured: Boolean(pipeline.testCommand),
+    reworkCount: repairs,
   });
-  const proof = row.state === "queued" && !draining && !handoff.isError && handoff.data && task?.revision === row.taskRevision
-    && handoff.data.taskRevision === row.taskRevision && matchesPipelineSubmission(submission, runs, handoff.data)
-    ? handoff.data : undefined;
   const checks = task && task.revision === row.taskRevision ? acceptanceRows(task, proof, runs) : [];
   // A narrative review is evidence for the task as a whole. Do not infer
   // per-criterion verdicts by parsing prose or display a misleading zero.
@@ -124,10 +139,12 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
     && checks.every(check => check.state === "unverified") && !proof.steps.some(step => step.review);
   const report = proof?.steps.find(step => step.state === "completed" && step.verdict === "APPROVE" && step.artifactId);
   const reviewer = report && runs.find(run => run.id === report.runId && !run.writes && run.engine !== "local_test");
-  const progress = pipelineProgress({ submission, runs, handoff: proof, planApproval: project.approvals.has(row.taskId) });
   const status = row.state === "planning" && project.approvals.has(row.taskId) ? t("execution.waiting")
     : row.state === "queued" ? t(`agentPipeline.progress.${submission ? progress.status : "loading"}`)
     : t(`execution.${row.state === "frozen" && draining ? "draining" : row.state}`);
+  const sourceLabel = row.state === "queued" && submission
+    ? t(progress.source === "worktree_verified" ? "agentPipeline.progress.worktreeVerified" : "agentPipeline.progress.dbRecorded")
+    : null;
   const freeze = useMutation({
     networkMode: "always", retry: false,
     mutationFn: () => execution(root, repo, row.proposal).freeze(),
@@ -135,6 +152,7 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
   });
   return <section className="lead-confirm">
     <strong role="status">v{row.revision} · {status}</strong>
+    {sourceLabel && <small>{sourceLabel}</small>}
     {row.state === "queued" && stop && <small>{t(stop.kind === "rework_exhausted" ? "lead.repairLimit" : "agentPipeline.l4.stalled")}</small>}
     {row.state === "queued" && !stop && repairs > 0 && <small>{t("lead.repairCount", { count: repairs })}</small>}
     {row.state === "blocked" && <small>{project.errors[repo + ":" + row.taskId]}</small>}
@@ -148,6 +166,14 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
       report={{ artifactId: report.artifactId, worktreePath: submission.worktreePath }} />}
     <div className="proposal-actions">
       {task && <Button size="small" variant="ghost" onClick={() => project.open(task)}>{t("execution.task")}</Button>}
+      {row.state === "queued" && submission && !draining && (
+        <Button size="small" variant="ghost" disabled={verifying} onClick={() => {
+          setWorktreeCheckRequested(true);
+          void verifyNow();
+        }}>
+          {t(verifying ? "agentPipeline.progress.verifyingWorktree" : "agentPipeline.progress.verifyWorktree")}
+        </Button>
+      )}
       {task?.deviceWorktreePath && project.changes && <Button size="small" variant="ghost"
         onClick={() => project.changes?.(task.deviceWorktreePath!)}>{t("execution.changes")}</Button>}
       {row.state === "blocked" && <Button size="small" onClick={() => project.retry(row)}>{t("execution.retry")}</Button>}

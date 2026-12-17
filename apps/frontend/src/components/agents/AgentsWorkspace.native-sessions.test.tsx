@@ -483,18 +483,39 @@ describe("project-native Codex conversations", () => {
     };
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command !== "lead_execution") return original(command, args);
-      const { action, proposal } = args as { action: { kind: string; ticket?: string }; proposal: string };
-      if (action.kind === "review" && !action.ticket) {
+      const { action, proposal } = args as {
+        action: { kind: string; ticket?: string; preview?: boolean; chat?: string; intentId?: string; desktopConfirmed?: boolean; evidenceSpan?: { startByte: number; endByte: number } };
+        proposal: string;
+      };
+      if (action.kind === "listIntents") return [];
+      if (action.kind === "saveIntent") return null;
+      if (action.kind === "saveRequirementSnapshot") return null;
+      if (action.kind === "cancelIntent") return { revoked: 1 };
+      if (action.kind === "review" && action.preview) {
         if (stale) throw new Error("baseline");
         if (mode === "changed") {
           const input = screen.getByRole("textbox", { name: "Message the Lead" });
           fireEvent.change(input, { target: { value: "Hold on" } });
           fireEvent.keyDown(input, { key: "Enter" });
         }
+        return { ticket: null, files: null };
+      }
+      if (action.kind === "review" && !action.ticket) {
+        if (stale) throw new Error("baseline");
+        if (action.chat) {
+          expect(action.desktopConfirmed).toBe(true);
+          expect(action.intentId).toBeTruthy();
+          expect(action.evidenceSpan).toBeDefined();
+        }
         return { ticket: "native", files: null };
       }
       if (action.kind === "review") {
         expect(action).toMatchObject({ ticket: "native", policy: 4, level: "L4", online: false, cross: false });
+        if (action.chat) {
+          expect(action.desktopConfirmed).toBe(true);
+          expect(action.intentId).toBeTruthy();
+          expect(action.evidenceSpan).toBeDefined();
+        }
         await saveAgentTask(task);
         const topic = query.getQueryData<Awaited<ReturnType<typeof loadDiscussion>>>(["agent-discussion", "repo", main])!.snapshot().current;
         pipelineFixture = { ...pipeline, leadRequests: [{ proposal, topic,
@@ -541,7 +562,7 @@ describe("project-native Codex conversations", () => {
         }) : input.prompt.includes("independent reviewer")
           ? JSON.stringify(needsDecision ? { verdict: "decision", evidence: "Missing scope", issues: [
             { severity: "choice", problem: "Choose site", evidence: "No files", recommendation: "Clarify" },
-          ] } : { verdict: "pass", evidence: "Login anchor exists", issues: [] }) : "Keep the login link";
+          ] } : { verdict: "pass", evidence: "Login anchor exists", issues: [], checkedCriteria: [{ id: "AC-01", status: "pass" }] }) : "Keep the login link";
         const response = { requestId: input.requestId, content, exitCode: 0, providerSessionId: null, completedAt: "now" };
         return mode === "switch-view" && input.prompt.includes("independent reviewer")
           ? held.then(() => response) : Promise.resolve(response);
@@ -607,7 +628,8 @@ describe("project-native Codex conversations", () => {
           expect(option).not.toBeChecked();
           fireEvent.click(option);
           start();
-          expect(option).not.toBeChecked();
+          // Standalone stays sticky per topic view so follow-ups preserve isolation.
+          expect(option).toBeChecked();
         } else start();
         if (mode === "discuss" || mode === "review-only") {
           await screen.findByText(mode === "discuss" ? "Discussing the words only." : "Review passed");
@@ -645,10 +667,38 @@ describe("project-native Codex conversations", () => {
           expect(await listAgentTasks("repo")).toHaveLength(0);
           return;
         }
+        // Desktop confirmation card MUST appear before any ticket issuance or task execution.
+        const confirmCard = await screen.findByRole("region", { name: "Confirm execution" });
+        expect(await listAgentTasks("repo")).toHaveLength(0);
+        const preClickTickets = vi.mocked(invoke).mock.calls.filter(([name, arg]) => {
+          if (name !== "lead_execution") return false;
+          const act = (arg as { action: { kind: string; preview?: boolean } }).action;
+          return act.kind === "review" && !act.preview;
+        });
+        expect(preClickTickets).toHaveLength(0);
+        if (mode === "chat") {
+          // Verify cancelling the confirmation card prevents execution and cannot be replayed.
+          fireEvent.click(within(confirmCard).getByRole("button", { name: "Cancel" }));
+          await waitFor(() => expect(screen.queryByRole("region", { name: "Confirm execution" })).toBeNull());
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          start();
+          const reconfirmedCard = await screen.findByRole("region", { name: "Confirm execution" });
+          expect(await listAgentTasks("repo")).toHaveLength(0);
+          fireEvent.click(within(reconfirmedCard).getByRole("button", { name: "Confirm and execute" }));
+        } else {
+          fireEvent.click(within(confirmCard).getByRole("button", { name: "Confirm and execute" }));
+        }
         await waitFor(() => {
-          const calls = vi.mocked(invoke).mock.calls.filter(([name]) => name === "lead_execution");
-          const confirmation = calls[mode === "baseline" ? 2 : 1]?.[1];
-          expect(confirmation).toMatchObject({ action: { kind: "review", ticket: "native", document: null, standalone: mode === "standalone" } });
+          const confirmations = vi.mocked(invoke).mock.calls.filter(([name, arg]) => {
+            if (name !== "lead_execution") return false;
+            const act = (arg as { action: { kind: string; ticket?: string } }).action;
+            return act.kind === "review" && Boolean(act.ticket);
+          });
+          expect(confirmations).toHaveLength(1);
+          const confirmation = confirmations[0][1];
+          expect(confirmation).toMatchObject({
+            action: { kind: "review", ticket: "native", document: null, standalone: mode === "standalone", desktopConfirmed: true },
+          });
           if (mode === "standalone") {
             for (const [request] of vi.mocked(runAgentCliTurn).mock.calls.slice(1, 4)) {
               expect(request.prompt).toContain("selected a standalone site");
@@ -661,7 +711,7 @@ describe("project-native Codex conversations", () => {
         expect(docs.save).not.toHaveBeenCalled();
       }
       const count = mode === "manual" || mode === "conflict" ? 4
-        : mode === "empty" || mode === "baseline" ? 8 : mode === "chat" ? 6 : 5;
+        : mode === "empty" || mode === "baseline" ? 8 : mode === "chat" ? 9 : 5;
       await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(count));
       expect(screen.queryByText(/Run v1 · L4/)).toBeNull();
       expect(screen.queryByRole("button", { name: "Check execution settings" })).toBeNull();

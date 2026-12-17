@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection};
 
 use crate::{LocalSnapshotStore, SnapshotStoreError};
 
@@ -73,7 +73,7 @@ fn supersedes_plan_snapshot(
 }
 
 pub(crate) async fn ensure_orchestrator_tables(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
 ) -> Result<(), SnapshotStoreError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS local_orchestrator_plans (
@@ -86,14 +86,14 @@ pub(crate) async fn ensure_orchestrator_tables(
             updated_at TEXT NOT NULL
         )",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_local_orch_plans_repo_updated
          ON local_orchestrator_plans (repo_key, updated_at DESC)",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -108,21 +108,21 @@ pub(crate) async fn ensure_orchestrator_tables(
             created_at TEXT NOT NULL
         )",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_local_orch_artifacts_repo_created
          ON local_orchestrator_artifacts (repo_key, created_at DESC)",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_local_orch_artifacts_created
          ON local_orchestrator_artifacts (created_at DESC)",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     Ok(())

@@ -430,6 +430,43 @@ pub(crate) async fn get_agent_pipeline_handoff(
     }))
 }
 
+fn failed_project_classification(
+    step: &super::super::OrchestratorPlanStep,
+    runs: &HashMap<&str, &PipelineRun>,
+    checkout: &WorkspaceFingerprint,
+    fresh: bool,
+) -> Option<&'static str> {
+    let run = runs.get(step.id.as_str())?;
+    let proof = result(run)?;
+    let failed_or_blocked = matches!(
+        (run.state, step.state.as_str()),
+        (PipelineRunState::Failed, "failed") | (PipelineRunState::Blocked, "blocked")
+    );
+    if !(fresh
+        && failed_or_blocked
+        && !step.stale
+        && !step.contract_violation
+        && step.artifact_id.is_some()
+        && proof.artifact_id == step.artifact_id
+        && bound_to_checkout(&proof, checkout))
+    {
+        return None;
+    }
+    // Only surface explicit non-passing failure classifications; a failed/blocked run
+    // can never grant "passed".
+    match proof.verification["classification"].as_str()? {
+        "regression" => Some("regression"),
+        "mixed" => Some("mixed"),
+        "existing" => Some("existing"),
+        "unstable" => Some("unstable"),
+        "baseline_failure" => Some("baseline_failure"),
+        "environment" => Some("environment"),
+        "incomplete" => Some("incomplete"),
+        "uncertain" => Some("uncertain"),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_current(
     plan: &OrchestratorPlan,
@@ -487,15 +524,16 @@ fn verify_current(
                                 })))
                 })
         });
-    let project = plan
-        .steps
-        .iter()
-        .find(|s| s.id == TEST_STEP_ID)
-        .and_then(current);
+    let project_step = plan.steps.iter().find(|s| s.id == TEST_STEP_ID);
+    let project = project_step.and_then(current);
     let project_status = if local_test_required {
         project
             .as_ref()
             .and_then(|check| check.verification["classification"].as_str())
+            .or_else(|| {
+                project_step
+                    .and_then(|step| failed_project_classification(step, runs, checkout, fresh))
+            })
             .unwrap_or("unknown")
             .to_owned()
     } else {
@@ -739,6 +777,7 @@ mod tests {
             started_at_ms: Some(1),
             start_json: None,
             process_id: None,
+            process_identity: None,
             updated_at_ms: 1,
             recovered_at_ms: None,
             result_json: Some(data.to_string()),
@@ -838,5 +877,114 @@ mod tests {
         assert_eq!(test.depends_on, ["write"]);
         assert!(test.goal.contains("\"argument with spaces\""));
         assert!(plan.steps[1].depends_on.iter().any(|id| id == TEST_STEP_ID));
+    }
+
+    fn fixture_execution_config() -> ExecutionConfig {
+        serde_json::from_value(json!({
+            "projectPath": "/worktrees/task", "taskRevision": 1, "planningContextId": "ctx",
+            "leadTool": "codex",
+            "testCommand": { "program": "python3", "args": ["-m", "unittest"] },
+            "turn": {
+                "repoKey": "repo", "taskId": "task", "leadSessionId": "ctx",
+                "leadRoleId": "lead", "leadLabel": "Lead", "autonomyLevel": "L2", "roster": []
+            },
+            "attachedDatabaseSourceId": null,
+            "allowDynamicDbTools": false,
+            "allowFullSchemaDbMcp": false,
+            "selectedDbTableKeys": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn failed_project_test_reports_explicit_regression_without_granting_pass_or_stale_evidence() {
+        let (mut plan, submission) = fixture_plan();
+        plan.worktree_path = "/worktrees/task".into();
+        plan.steps[1].state = "failed".into();
+        plan.steps[1].artifact_id = Some("art-test".into());
+        plan.steps[2].state = "pending".into();
+        plan.approved_snapshot = Some(super::super::build_plan_snapshot(
+            &plan.repo_key,
+            &plan.worktree_path,
+            &plan.acceptance_criteria,
+            &plan.constraints,
+            &plan.steps,
+        ));
+        let config = fixture_execution_config();
+        let checkout = WorkspaceFingerprint {
+            issue: None,
+            head_commit: Some("first-head".into()),
+            fingerprint: "verified".into(),
+            dirty_files: vec![],
+        };
+        let mut failed_test = completed(
+            TEST_STEP_ID,
+            &json!({
+                "headCommit": "first-head", "afterFingerprint": "verified", "artifactId": "art-test",
+                "specialistVerdict": "FAIL", "localTest": { "exitCode": 1, "passed": false },
+                "verification": { "classification": "regression" }
+            }),
+        );
+        failed_test.state = PipelineRunState::Failed;
+        let runs = vec![completed("write", &json!({})), failed_test.clone()];
+        let latest = latest_runs(&runs, &submission);
+        let initial_phase =
+            assess_delivery(&plan, &submission, &latest, &checkout, false, true, false);
+        let (phase, goal_verified, project_status) = verify_current(
+            &plan,
+            &submission,
+            &config,
+            &checkout,
+            &latest,
+            1,
+            initial_phase,
+            false,
+        );
+        assert_eq!(phase, Phase::NeedsChanges);
+        assert!(!goal_verified);
+        assert_eq!(project_status, "regression");
+
+        // A failed test run claiming "passed" MUST NEVER surface as "passed" or Verified.
+        let mut forged_pass = failed_test;
+        forged_pass.result_json = Some(
+            json!({
+                "headCommit": "first-head", "afterFingerprint": "verified", "artifactId": "art-test",
+                "specialistVerdict": "FAIL", "localTest": { "exitCode": 1, "passed": false },
+                "verification": { "classification": "passed" }
+            })
+            .to_string(),
+        );
+        let forged_runs = vec![completed("write", &json!({})), forged_pass];
+        let forged_latest = latest_runs(&forged_runs, &submission);
+        let (forged_phase, forged_goal, forged_status) = verify_current(
+            &plan,
+            &submission,
+            &config,
+            &checkout,
+            &forged_latest,
+            1,
+            Phase::NeedsChanges,
+            false,
+        );
+        assert_eq!(forged_phase, Phase::NeedsChanges);
+        assert!(!forged_goal);
+        assert_eq!(forged_status, "unknown");
+
+        // Stale checkout fingerprint MUST reject failed classification as "unknown".
+        let stale_checkout = WorkspaceFingerprint {
+            fingerprint: "changed".into(),
+            ..checkout
+        };
+        let (_, _, stale_status) = verify_current(
+            &plan,
+            &submission,
+            &config,
+            &stale_checkout,
+            &latest,
+            1,
+            Phase::NeedsChanges,
+            false,
+        );
+        assert_eq!(stale_status, "unknown");
     }
 }

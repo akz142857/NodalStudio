@@ -36,11 +36,12 @@ impl Assignment {
 }
 
 impl Collaboration {
-    pub(crate) fn validate(
-        &self,
-        turn: &OrchestratorTurnConfig,
-        steps: &[OrchestratorPlanStep],
-    ) -> Result<(), String> {
+    /// Validate engine roles and model IDs independent of a specific plan's step graph.
+    /// Used at authorization time (`lead.rs`) and before worker launch (`pipeline.rs`).
+    pub(crate) fn validate_assignment_only(&self) -> Result<(), String> {
+        if !self.developer.engine.supports_pipeline() {
+            return Err("Choose a supported developer engine.".into());
+        }
         let same_engine = self.developer.engine == self.reviewer.engine;
         if !supports_enforced_read_only(self.reviewer.engine)
             || (same_engine
@@ -51,6 +52,43 @@ impl Collaboration {
                 "Choose distinct assignments and a reviewer with enforced read-only access.".into(),
             );
         }
+        if let Some(id) = self.developer.model.as_deref() {
+            validate_cli_model_id(id)?;
+        }
+        if let Some(id) = self.reviewer.model.as_deref() {
+            validate_cli_model_id(id)?;
+        }
+        Ok(())
+    }
+
+    /// Verify that the actual worker engine + model being launched matches the bound role.
+    pub(crate) fn verify_launch_identity(
+        &self,
+        writes: bool,
+        engine: AgentNativeToolKind,
+        model: Option<&str>,
+    ) -> Result<(), String> {
+        self.validate_assignment_only()?;
+        let expected = if writes {
+            &self.developer
+        } else {
+            &self.reviewer
+        };
+        if !writes && !supports_enforced_read_only(engine) {
+            return Err("Reviewer engine must support enforced read-only execution.".into());
+        }
+        if expected.engine != engine || expected.model.as_deref() != model {
+            return Err("Launch worker identity does not match the bound task team.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(
+        &self,
+        turn: &OrchestratorTurnConfig,
+        steps: &[OrchestratorPlanStep],
+    ) -> Result<(), String> {
+        self.validate_assignment_only()?;
         let mut developer = None;
         let mut reviewer = None;
         let mut writes = Vec::new();

@@ -79,12 +79,18 @@ export function ProjectPipelineBoard({
     const latestPlan = plansByTask?.get(task.id);
     const blockedPlan = latestPlan?.status === "blocked" && (latestPlan.id !== submission?.planId
       || latestPlan.version !== submission?.planVersion);
+    const reworkCount = submission
+      ? (pipeline.data?.events ?? []).filter(event => event.kind === "rework"
+        && event.planId === submission.planId && event.planVersion === submission.planVersion).length
+      : 0;
     const progress = pipelineProgress({
       submission, runs, planApproval: decisions?.some(decision => decision.kind === "plan_approval"),
       humanQuestion: decisions?.some(decision => decision.kind === "human_question"),
       done: task.stage === "done", planning,
       planningBlocked: blockedPlan || (!submission && Boolean(planningErrors?.[`${repoKey}:${task.id}`])),
       linkedPr: Boolean(task.externalRef?.linkedPrNumber),
+      testConfigured: Boolean(pipeline.data?.testCommand),
+      reworkCount,
     });
     const engines = [...new Set(runs.map(run => run.engine).filter(engine => engine !== "local_test"))];
     const stepsDone = runs.filter(run => run.state === "completed").length;

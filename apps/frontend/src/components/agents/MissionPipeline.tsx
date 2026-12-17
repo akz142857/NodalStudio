@@ -168,6 +168,7 @@ export function MissionPipeline({
     planApproval: planApprovalPending, humanQuestion, linkedPr: Boolean(task?.externalRef?.linkedPrNumber),
     planningBlocked: Boolean(blockedPlan || (!submission && planningError)),
     done: task?.stage === "done", loading: pipeline.isPending && !pipelineFailed, unavailable: pipelineFailed && !pipeline.data,
+    testConfigured: Boolean(pipeline.data?.testCommand), reworkCount: correction,
   });
   const verified = progress.status === "verified" || progress.status === "draft";
   const dirty = evidence?.checkout.dirtyFiles.length ?? 0;

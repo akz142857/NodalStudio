@@ -423,9 +423,15 @@ impl ProcessLaunch<'_> {
     pub(crate) async fn record_process(&self, process_id: Option<u32>) -> Result<(), String> {
         let process_id = process_id.ok_or("launch_failed::The process ID is unavailable.")?;
         let execution = self.execution;
+        let identity = read_os_process_identity(i64::from(process_id)).await;
         if execution
             .store
-            .set_pipeline_process(&execution.run_id, &execution.lease, process_id)
+            .set_pipeline_process_with_identity(
+                &execution.run_id,
+                &execution.lease,
+                process_id,
+                identity.as_deref(),
+            )
             .await
             .map_err(safe_store_error)?
         {
@@ -1025,7 +1031,7 @@ async fn run_claim(
     let (mut outcome, mut details) = summarize_result(result);
     if let Ok(Some(active)) = store.get_pipeline_run(&submission.repo_key, &run.id).await
         && let Some(pid) = active.process_id
-        && !wait_for_process_exit(pid, PROCESS_EXIT_GRACE).await
+        && !wait_for_process_exit(pid, active.process_identity.as_deref(), PROCESS_EXIT_GRACE).await
     {
         outcome = PipelineOutcome::Interrupted;
         details["recoveryReason"] =
@@ -1460,6 +1466,16 @@ fn checked_worker(
             "approval_required::The role or step approval cannot authorize this run.".into(),
         );
     }
+    if !local_test
+        && alternate.is_none()
+        && let Some(team) = execution.collaboration.as_ref()
+    {
+        team.verify_launch_identity(
+            step.mode == StepExecutionMode::Write,
+            target_tool,
+            member.model.as_deref(),
+        )?;
+    }
     member.cli_sandbox = Some(
         if step.mode == StepExecutionMode::Write {
             "workspace_write"
@@ -1773,45 +1789,198 @@ pub(crate) async fn update_agent_pipeline(
     Ok(changed)
 }
 
-#[cfg(unix)]
-#[allow(clippy::unused_async)]
-async fn process_has_exited(pid: i64) -> bool {
-    use rustix::{
-        io::Errno,
-        process::{Pid, test_kill_process, test_kill_process_group},
-    };
-    i32::try_from(pid)
+#[cfg(target_os = "linux")]
+async fn read_os_process_identity(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let stat = tokio::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .await
+        .ok()?;
+    let close_paren = stat.rfind(')')?;
+    let after_comm = stat.get(close_paren + 2..)?;
+    let starttime = after_comm.split_whitespace().nth(19)?;
+    let comm = tokio::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .await
         .ok()
-        .and_then(Pid::from_raw)
-        .is_some_and(|pid| {
-            test_kill_process(pid) == Err(Errno::SRCH)
-                && test_kill_process_group(pid) == Err(Errno::SRCH)
-        })
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    Some(format!("linux:{starttime}:{comm}"))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn read_os_process_identity(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let output = tokio::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart=,comm="])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let info = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!info.is_empty()).then(|| format!("unix:{info}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessLiveness {
+    Exited,
+    Alive,
+    Unknown,
+}
+
+#[cfg(any(windows, test))]
+fn evaluate_windows_probe(
+    stdout: &str,
+    success: bool,
+    expected_identity: Option<&str>,
+) -> ProcessLiveness {
+    if !success {
+        return ProcessLiveness::Unknown;
+    }
+    let trimmed = stdout.trim();
+    if trimmed == "MISSING" {
+        return ProcessLiveness::Exited;
+    }
+    let Some(rest) = trimmed.strip_prefix("ALIVE|") else {
+        return ProcessLiveness::Unknown;
+    };
+    if rest.is_empty() {
+        return ProcessLiveness::Unknown;
+    }
+    let actual = format!("win:{rest}");
+    match expected_identity {
+        Some(expected) if actual != expected => ProcessLiveness::Exited,
+        _ => ProcessLiveness::Alive,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn evaluate_unix_liveness(
+    main_gone: bool,
+    group_gone: bool,
+    expected_identity: Option<&str>,
+    actual_identity: Option<&str>,
+) -> ProcessLiveness {
+    if main_gone && group_gone {
+        return ProcessLiveness::Exited;
+    }
+    if main_gone {
+        return ProcessLiveness::Alive;
+    }
+    match expected_identity {
+        Some(expected) => match actual_identity {
+            Some(actual) if actual != expected => {
+                // Only treat a reused PID as exited if the original process group is also gone.
+                if group_gone {
+                    ProcessLiveness::Exited
+                } else {
+                    ProcessLiveness::Unknown
+                }
+            }
+            Some(_) => ProcessLiveness::Alive,
+            None => ProcessLiveness::Unknown,
+        },
+        None => ProcessLiveness::Alive,
+    }
 }
 
 #[cfg(windows)]
-async fn process_has_exited(pid: i64) -> bool {
+async fn read_os_process_identity(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
     let script = format!(
-        "$ErrorActionPreference='Stop'; if (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}') {{ exit 1 }}; exit 0"
+        "$ErrorActionPreference='Stop'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; if ($p) {{ Write-Output \"ALIVE|$($p.CreationDate)|$($p.Name)\" }} else {{ Write-Output 'MISSING' }}"
     );
-    tokio::process::Command::new("powershell.exe")
+    let output = tokio::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .kill_on_drop(true)
-        .status()
+        .output()
         .await
-        .is_ok_and(|status| status.success())
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .trim()
+        .strip_prefix("ALIVE|")
+        .filter(|rest| !rest.is_empty())
+        .map(|rest| format!("win:{rest}"))
 }
 
 #[cfg(not(any(unix, windows)))]
 #[allow(clippy::unused_async)]
-async fn process_has_exited(_pid: i64) -> bool {
-    false
+async fn read_os_process_identity(_pid: i64) -> Option<String> {
+    None
 }
 
-async fn wait_for_process_exit(pid: i64, grace: Duration) -> bool {
+#[cfg(unix)]
+async fn check_process_liveness(pid: i64, expected_identity: Option<&str>) -> ProcessLiveness {
+    use rustix::{
+        io::Errno,
+        process::{Pid, test_kill_process, test_kill_process_group},
+    };
+    let Some(raw_pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return ProcessLiveness::Unknown;
+    };
+    let main_gone = test_kill_process(raw_pid) == Err(Errno::SRCH);
+    let group_gone = test_kill_process_group(raw_pid) == Err(Errno::SRCH);
+    if main_gone {
+        return evaluate_unix_liveness(main_gone, group_gone, expected_identity, None);
+    }
+    let actual_identity = if expected_identity.is_some() {
+        read_os_process_identity(pid).await
+    } else {
+        None
+    };
+    evaluate_unix_liveness(
+        main_gone,
+        group_gone,
+        expected_identity,
+        actual_identity.as_deref(),
+    )
+}
+
+#[cfg(windows)]
+async fn check_process_liveness(pid: i64, expected_identity: Option<&str>) -> ProcessLiveness {
+    if pid <= 0 {
+        return ProcessLiveness::Unknown;
+    }
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; if ($p) {{ Write-Output \"ALIVE|$($p.CreationDate)|$($p.Name)\" }} else {{ Write-Output 'MISSING' }}"
+    );
+    let Ok(output) = tokio::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .kill_on_drop(true)
+        .output()
+        .await
+    else {
+        return ProcessLiveness::Unknown;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    evaluate_windows_probe(&stdout, output.status.success(), expected_identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+#[allow(clippy::unused_async)]
+async fn check_process_liveness(_pid: i64, _expected_identity: Option<&str>) -> ProcessLiveness {
+    ProcessLiveness::Unknown
+}
+
+async fn process_has_exited(pid: i64, expected_identity: Option<&str>) -> bool {
+    check_process_liveness(pid, expected_identity).await == ProcessLiveness::Exited
+}
+
+async fn wait_for_process_exit(pid: i64, expected_identity: Option<&str>, grace: Duration) -> bool {
     // Native CLIs can reap their main process before helpers in its group finish shutting down.
     tokio::time::timeout(grace, async {
-        while !process_has_exited(pid).await {
+        while !process_has_exited(pid, expected_identity).await {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -1863,7 +2032,7 @@ async fn verify_recoverable_run(
         })
         .ok_or("The run is no longer awaiting recovery.")?;
     match run.process_id {
-        Some(pid) if process_has_exited(pid).await => {}
+        Some(pid) if process_has_exited(pid, run.process_identity.as_deref()).await => {}
         None if run.started_at_ms.is_none() || run.state == PipelineRunState::Cancelled => {}
         _ => return Err("The previous CLI process could not be confirmed stopped.".into()),
     }
@@ -2236,9 +2405,46 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = i64::from(child.id().unwrap());
-        assert!(!process_has_exited(pid).await);
+        let identity = read_os_process_identity(pid).await;
+        assert!(identity.is_some());
+        assert!(!process_has_exited(pid, identity.as_deref()).await);
+        // While the original process group is still alive, a mismatched stored identity MUST stay
+        // Unknown and block recovery rather than treating the writer as exited.
+        assert_eq!(
+            check_process_liveness(pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other")).await,
+            ProcessLiveness::Unknown
+        );
+        assert!(!process_has_exited(pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other")).await);
         child.kill().await.unwrap();
-        assert!(process_has_exited(pid).await);
+        assert_eq!(
+            check_process_liveness(pid, identity.as_deref()).await,
+            ProcessLiveness::Exited
+        );
+        assert!(process_has_exited(pid, identity.as_deref()).await);
+
+        // Simulate OS PID reuse after the original process group is gone: a child inheriting the
+        // parent's PGID has no live process group matching its own PID (`group_gone == true`).
+        let mut reused = tokio::process::Command::new("/bin/sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let reused_pid = i64::from(reused.id().unwrap());
+        let reused_identity = read_os_process_identity(reused_pid).await;
+        assert!(reused_identity.is_some());
+        assert_eq!(
+            check_process_liveness(reused_pid, reused_identity.as_deref()).await,
+            ProcessLiveness::Alive
+        );
+        assert_eq!(
+            check_process_liveness(reused_pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other"))
+                .await,
+            ProcessLiveness::Exited
+        );
+        assert!(
+            process_has_exited(reused_pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other")).await
+        );
+        reused.kill().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -2252,6 +2458,102 @@ mod tests {
             .unwrap();
         let pid = i64::from(child.id().unwrap());
         assert!(child.wait().await.unwrap().success());
-        assert!(wait_for_process_exit(pid, PROCESS_EXIT_GRACE).await);
+        assert!(wait_for_process_exit(pid, None, PROCESS_EXIT_GRACE).await);
+    }
+
+    #[test]
+    fn collaboration_launch_identity_blocks_antigravity_reviewer_and_model_mismatch() {
+        let invalid: Collaboration = serde_json::from_value(json!({
+            "developer": { "engine": "codex", "model": null },
+            "reviewer": { "engine": "antigravity", "model": null }
+        }))
+        .unwrap();
+        assert!(invalid.validate_assignment_only().is_err());
+        assert!(
+            invalid
+                .verify_launch_identity(false, AgentNativeToolKind::Antigravity, None)
+                .is_err()
+        );
+
+        let valid: Collaboration = serde_json::from_value(json!({
+            "developer": { "engine": "antigravity", "model": null },
+            "reviewer": { "engine": "codex", "model": "gpt-5.4" }
+        }))
+        .unwrap();
+        assert!(valid.validate_assignment_only().is_ok());
+        assert!(
+            valid
+                .verify_launch_identity(true, AgentNativeToolKind::Antigravity, None)
+                .is_ok()
+        );
+        assert!(
+            valid
+                .verify_launch_identity(false, AgentNativeToolKind::Codex, Some("gpt-5.4"))
+                .is_ok()
+        );
+        assert!(
+            valid
+                .verify_launch_identity(false, AgentNativeToolKind::Codex, Some("o3"))
+                .is_err()
+        );
+        assert!(
+            valid
+                .verify_launch_identity(false, AgentNativeToolKind::ClaudeCode, Some("gpt-5.4"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn three_state_os_liveness_blocks_restart_on_probe_failure_or_live_process_group() {
+        // Windows: PowerShell / CIM failure or empty output must be Unknown, NEVER Exited.
+        assert_eq!(
+            evaluate_windows_probe("", false, Some("win:2026|codex.exe")),
+            ProcessLiveness::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_probe("", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_probe("unexpected error output", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_probe("MISSING\r\n", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Exited
+        );
+        assert_eq!(
+            evaluate_windows_probe("ALIVE|2026|codex.exe\r\n", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Alive
+        );
+        assert_eq!(
+            evaluate_windows_probe("ALIVE|2027|other.exe\r\n", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Exited
+        );
+
+        // Unix: main+group both gone -> Exited; residual group -> Alive.
+        assert_eq!(
+            evaluate_unix_liveness(true, true, Some("unix:1"), None),
+            ProcessLiveness::Exited
+        );
+        assert_eq!(
+            evaluate_unix_liveness(true, false, Some("unix:1"), None),
+            ProcessLiveness::Alive
+        );
+        // Unix: PID reused while original process group still alive -> Unknown (blocks restart).
+        assert_eq!(
+            evaluate_unix_liveness(false, false, Some("unix:old"), Some("unix:new")),
+            ProcessLiveness::Unknown
+        );
+        // Unix: PID reused AND process group gone -> Exited.
+        assert_eq!(
+            evaluate_unix_liveness(false, true, Some("unix:old"), Some("unix:new")),
+            ProcessLiveness::Exited
+        );
+        // Unix: OS identity read failed -> Unknown (blocks restart).
+        assert_eq!(
+            evaluate_unix_liveness(false, true, Some("unix:old"), None),
+            ProcessLiveness::Unknown
+        );
     }
 }

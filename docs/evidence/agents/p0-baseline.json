@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "baselineCommit": "00baa9f3",
+  "branch": "codex/agent-project-lead-p0",
+  "recordedAt": "2026-12-18T00:40:00+08:00",
+  "scope": "P0-01 baseline inventory (static audit + regression fixture definition; runtime measurements pending Codex command verification)",
+  "environment": {
+    "edition": "Community Desktop",
+    "localSchemaVersion": 14,
+    "sqlxDefaultBusyTimeoutMs": 5000,
+    "snapshotStorePoolMaxConnections": 1
+  },
+  "entrypoints": {
+    "leadMainChat": {
+      "files": [
+        "apps/frontend/src/components/agents/lead-action.ts",
+        "apps/frontend/src/components/agents/lead-discussion.ts",
+        "apps/frontend/src/components/agents/lead-proposal.ts",
+        "apps/frontend/src/components/agents/use-chat-execution.ts",
+        "apps/frontend/src/components/agents/LeadProposal.tsx",
+        "apps/frontend/src/components/agents/LeadDiscussion.tsx"
+      ],
+      "baselineTaskFields": [
+        "id (lead-<uuid>)",
+        "repoKey",
+        "title",
+        "goal",
+        "acceptanceCriteria",
+        "stage (plan)",
+        "revision",
+        "deviceWorktreePath",
+        "baseCommit",
+        "options.priority",
+        "options.autonomy",
+        "options.confirmEach",
+        "options.autonomousRecovery",
+        "options.onlineDependencies",
+        "options.crossEngineRecovery"
+      ],
+      "missingInBaseline": [
+        "options.collaboration (forced null in bind_submission)",
+        "options.budget (forced null in bind_submission)",
+        "requirementSnapshotDigest / structured RequirementSnapshot"
+      ],
+      "observedDefects": [
+        "parseLeadCall uses raw turn.prompt.includes(evidence) without stripping blockquotes, code blocks, Chinese inline quotes, examples, or negation",
+        "confirmChat silently chains api.review + api.confirm without desktop confirmation card on high-risk paths and forces previous=null",
+        "useChatExecution stores Intent in frontend useRef and filters out local_test steps and reuses stale steps snapshot after await",
+        "AgentsWorkspace pipelineTasksById filters out task.stage === 'done', breaking done-task state visibility in LeadContext",
+        "LeadProposal auto-writes proposal markdown to disk via useEffect when folder is remembered without explicit per-turn save intent",
+        "LeadDiscussion resets standalone checkbox immediately on send and lead-proposal only inspects the last turn",
+        "lead-discussion truncates history to 8 turns (1200/2400 chars) and previous proposal/review JSON to 16000 chars",
+        "lead-proposal truncates authorPrompt to 12 turns (3000/1600 chars) and filters by same tool, causing propose() to silently return undefined after engine switch",
+        "reviewerFor silently defaults to same engine + same model without marking downgrade",
+        "publicText regex triggers false positives on legitimate technical descriptions mentioning token: or password:"
+      ]
+    },
+    "pipelineBoard": {
+      "files": [
+        "apps/frontend/src/components/agents/ProjectPipelineBoard.tsx",
+        "apps/frontend/src/components/agents/NewPipelineTaskSheet.tsx",
+        "apps/frontend/src/components/agents/PipelineAssignments.tsx",
+        "apps/frontend/src/components/agents/pipeline-progress.ts",
+        "apps/frontend/src/components/agents/pipeline-team.ts"
+      ],
+      "baselineTaskFields": [
+        "id (task-<uuid>)",
+        "repoKey",
+        "title",
+        "goal",
+        "acceptanceCriteria",
+        "stage",
+        "revision",
+        "deviceWorktreePath",
+        "baseCommit",
+        "options.collaboration",
+        "options.budget",
+        "options.priority",
+        "options.confirmEach",
+        "options.autonomy",
+        "options.verification",
+        "options.autonomousRecovery",
+        "options.crossEngineRecovery",
+        "options.onlineDependencies"
+      ],
+      "observedDefects": [
+        "ProjectPipelineBoard does not read handoff or projectStatus, diverging from LeadExecution and PipelineDetail",
+        "useProjectPipeline invalidates all agent-pipeline-handoff queries on every agent-pipeline-changed event, amplifying Git scans",
+        "LeadExecution polls getAgentPipelineHandoff every 10s independently of board/detail"
+      ]
+    },
+    "docsInlineProposal": {
+      "files": [
+        "apps/frontend/src/components/docs/InlineProposal.tsx",
+        "apps/frontend/src/components/agents/pipeline-task-draft.ts"
+      ],
+      "observedDefects": [
+        "InlineProposal creates tasks directly via pipelineTaskDraft + saveAgentTask without team/collaboration capability validation"
+      ]
+    },
+    "codePanelAndAutoArchive": {
+      "files": [
+        "apps/frontend/src/components/agents/pipeline-archive.ts",
+        "apps/frontend/src/components/code-view/github/CodeTasksPanel.tsx"
+      ],
+      "observedDefects": [
+        "Auto-archive remains frontend-evaluated (deferred to P3 backend gate; inventoried here as baseline)"
+      ]
+    },
+    "rustStorageAndOrchestrator": {
+      "files": [
+        "crates/snapshot-store/src/lib.rs",
+        "crates/snapshot-store/src/lead_requests.rs",
+        "crates/snapshot-store/src/pipeline_store.rs",
+        "crates/sync-engine/src/sanitize.rs",
+        "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/fingerprint.rs",
+        "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline.rs",
+        "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/lead.rs",
+        "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/collaboration.rs"
+      ],
+      "observedDefects": [
+        "LocalSnapshotStore::open_path uses std::fs::copy instead of WAL-safe VACUUM INTO with integrity check",
+        "LocalSnapshotStore does not enable PRAGMA journal_mode=WAL on local file databases",
+        "LocalSnapshotStore::initialize runs non-transactionally across sub-initializers, while pipeline_store and local_agent_sessions open nested transactions on pool(max=1)",
+        "factory_reset and storage_usage omit local_pipeline_policy",
+        "sanitize.rs preserves only deviceWorktreePath on agent_task and canonicalize_json reorders keys which can break raw JSON text comparisons in local_lead_permits",
+        "fingerprint.rs does not verify git rev-parse --show-toplevel == canonicalized root, misclassifying subdirectories of a parent Git repo",
+        "lead_requests::bind_submission rejects non-null collaboration and budget on lead-* tasks",
+        "lead_requests::authorize_lead counts all non-stopped messages in topic, so ordinary progress queries invalidate passed proposals",
+        "set_pipeline_process stores only PID without OS process identity verification against PID reuse"
+      ]
+    }
+  },
+  "metricsStatus": {
+    "gitScanCountPerEvent": "not_measured_in_non_interactive_env",
+    "modelCallCount": "not_measured_in_non_interactive_env",
+    "writeCount": "not_measured_in_non_interactive_env",
+    "latencyMs": "not_measured_in_non_interactive_env"
+  },
+  "regressionMatrix": [
+    "P0-01-R1: Negated/quoted execution instruction (Markdown blockquote, code fence, Chinese inline quotes)",
+    "P0-01-R2: Tail restriction beyond 3000 chars preserved in RequirementSnapshot",
+    "P0-01-R3: History truncation beyond 1200/2400/16000 chars and constraints before turn 13",
+    "P0-01-R4: Switching Lead engine preserves structured constraints and does not silently return undefined from propose()",
+    "P0-01-R5: Main chat supports collaboration + budget parity with pipeline board and rejects invalid Antigravity reviewer",
+    "P0-01-R6: Controlled previous revision replacement from chat requires frozen prior + desktop confirmation",
+    "P0-01-R7: Done tasks stay visible to LeadContext and hide freeze_task",
+    "P0-01-R8: Parent Git repository subdirectory is not misclassified as its own Git root",
+    "P0-01-R9: Missing project tests is explicitly reported instead of displaying unverified pass",
+    "P0-01-R10: Progress queries do not invalidate passed proposals or dispatch mutation tools"
+  ]
+}

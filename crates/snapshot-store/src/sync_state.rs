@@ -4,7 +4,7 @@ use chrono::Utc;
 use schema_model::{DataSourceProfile, LogicalRelationship};
 use semantic_model::SavedView;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
 use crate::{LocalSnapshotStore, SnapshotStoreError, WorkspaceRecord};
@@ -65,7 +65,9 @@ pub struct SyncTransactionBatch {
     pub delete_pending_review_ids: Vec<String>,
 }
 
-pub(crate) async fn ensure_sync_state_schema(pool: &SqlitePool) -> Result<(), SnapshotStoreError> {
+pub(crate) async fn ensure_sync_state_schema(
+    conn: &mut SqliteConnection,
+) -> Result<(), SnapshotStoreError> {
     sqlx::query(
         r"
         CREATE TABLE IF NOT EXISTS sync_folder_binding (
@@ -75,7 +77,7 @@ pub(crate) async fn ensure_sync_state_schema(pool: &SqlitePool) -> Result<(), Sn
         )
         ",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -96,7 +98,7 @@ pub(crate) async fn ensure_sync_state_schema(pool: &SqlitePool) -> Result<(), Sn
         )
         ",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -110,7 +112,7 @@ pub(crate) async fn ensure_sync_state_schema(pool: &SqlitePool) -> Result<(), Sn
         )
         ",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -125,7 +127,7 @@ pub(crate) async fn ensure_sync_state_schema(pool: &SqlitePool) -> Result<(), Sn
         )
         ",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     Ok(())

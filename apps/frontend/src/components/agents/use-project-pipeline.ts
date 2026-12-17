@@ -35,9 +35,10 @@ export function useProjectPipeline(projectPath: string, repoKey: string, enabled
     if (!enabled) return;
     let closed = false;
     let unlisten: (() => void) | undefined;
+    // Layer 1 (DB projection): refresh SQLite pipeline state without triggering
+    // blanket worktree Git handoff scans across every open task card.
     const refresh = () => {
       void queryClient.invalidateQueries({ queryKey: ["agent-pipeline", projectPath, repoKey] });
-      void queryClient.invalidateQueries({ queryKey: ["agent-pipeline-handoff", projectPath, repoKey] });
     };
     void onAgentPipelineChange(changedRepo => {
       if (!changedRepo || changedRepo === repoKey) refresh();

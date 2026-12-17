@@ -1,0 +1,82 @@
+import { useMemo, type ReactNode } from "react";
+import type { AutonomyLevel } from "../../platform/agent-cli-driver";
+import type { PipelineEngine } from "../../platform/agent-engine-registry";
+import type { PipelinePolicy, ProjectPipeline } from "../../platform/agent-pipeline";
+import type { LeadRequest } from "../../platform/lead-execution";
+import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
+import { LeadExecution, type Project } from "./lead-execution-context";
+
+export interface LeadExecutionBridgeProps {
+  enabled: boolean;
+  repoKey: string;
+  root: string;
+  pipeline?: ProjectPipeline;
+  policy?: PipelinePolicy;
+  level: AutonomyLevel;
+  allRepoTasks: readonly AgentTaskRecord[];
+  approvals: Set<string>;
+  availableEngines?: readonly PipelineEngine[];
+  defaultCollaboration?: PipelineCollaboration | null;
+  isCurrentRepo: () => boolean;
+  onOpenTask: (task: AgentTaskRecord) => void;
+  onRetryRequest: (request: LeadRequest) => void;
+  onRefresh: () => void;
+  errors: Record<string, string>;
+  onOpenChanges?: (path: string) => void;
+  children: ReactNode;
+}
+
+/**
+ * Provides LeadExecution context with a full task map that INCLUDES stage === "done" tasks
+ * (unlike the active-only board map) so LeadContext accurately hides freeze_task for
+ * completed tasks, and supplies available pipeline engines for P0-04 team validation.
+ */
+export function LeadExecutionBridge({
+  enabled,
+  repoKey,
+  root,
+  pipeline,
+  policy,
+  level,
+  allRepoTasks,
+  approvals,
+  availableEngines,
+  defaultCollaboration,
+  isCurrentRepo,
+  onOpenTask,
+  onRetryRequest,
+  onRefresh,
+  errors,
+  onOpenChanges,
+  children,
+}: LeadExecutionBridgeProps) {
+  const leadTasksById = useMemo(
+    () => new Map(
+      allRepoTasks
+        .filter(task => task.repoKey === repoKey && !task.isWorktreeSnapshot)
+        .map(task => [task.id, task]),
+    ),
+    [allRepoTasks, repoKey],
+  );
+
+  const value: Project | null = enabled && pipeline && policy
+    ? {
+      repo: repoKey,
+      root,
+      pipeline,
+      level,
+      current: isCurrentRepo,
+      tasks: leadTasksById,
+      approvals,
+      availableEngines,
+      defaultCollaboration,
+      open: onOpenTask,
+      retry: onRetryRequest,
+      refresh: onRefresh,
+      errors,
+      changes: onOpenChanges,
+    }
+    : null;
+
+  return <LeadExecution.Provider value={value}>{children}</LeadExecution.Provider>;
+}

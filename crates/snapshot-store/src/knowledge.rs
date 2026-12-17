@@ -18,7 +18,7 @@ fn conflict(message: &str) -> SnapshotStoreError {
 }
 
 impl LocalSnapshotStore {
-    pub(super) async fn initialize_knowledge(&self) -> Result<()> {
+    pub(super) async fn initialize_knowledge_in(conn: &mut sqlx::SqliteConnection) -> Result<()> {
         for statement in [
             "CREATE TABLE IF NOT EXISTS annotation_confirmations (source_id TEXT NOT NULL, object_key TEXT NOT NULL, payload_json TEXT NOT NULL, invalid_reason TEXT, PRIMARY KEY(source_id,object_key))",
             "CREATE TRIGGER IF NOT EXISTS annotation_text_changed AFTER UPDATE ON object_annotations WHEN json_extract(OLD.payload_json,'$.description') IS NOT json_extract(NEW.payload_json,'$.description') BEGIN UPDATE annotation_confirmations SET invalid_reason='Description changed; review the final text on this device.' WHERE source_id=NEW.source_id AND object_key=NEW.object_key; END",
@@ -27,7 +27,7 @@ impl LocalSnapshotStore {
             "CREATE TRIGGER IF NOT EXISTS knowledge_relation_changed AFTER UPDATE ON logical_relationships WHEN json_extract(OLD.payload_json,'$.sourceId','$.source','$.target','$.cardinality','$.status') IS NOT json_extract(NEW.payload_json,'$.sourceId','$.source','$.target','$.cardinality','$.status') BEGIN UPDATE annotation_confirmations SET invalid_reason='A supporting logical relationship changed.' WHERE source_id=OLD.source_id AND EXISTS (SELECT 1 FROM json_each(annotation_confirmations.payload_json,'$.basis.relationships') WHERE json_extract(value,'$[0]')=OLD.id); END",
             "CREATE TRIGGER IF NOT EXISTS knowledge_relation_removed AFTER DELETE ON logical_relationships BEGIN UPDATE annotation_confirmations SET invalid_reason='A supporting logical relationship was removed.' WHERE source_id=OLD.source_id AND EXISTS (SELECT 1 FROM json_each(annotation_confirmations.payload_json,'$.basis.relationships') WHERE json_extract(value,'$[0]')=OLD.id); END",
         ] {
-            sqlx::query(statement).execute(&self.pool).await?;
+            sqlx::query(statement).execute(&mut *conn).await?;
         }
         Ok(())
     }

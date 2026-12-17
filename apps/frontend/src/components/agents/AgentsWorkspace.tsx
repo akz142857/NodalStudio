@@ -210,7 +210,7 @@ import { TaskMission } from "./TaskMission";
 import { PipelineAutonomyMenu, PipelineSettings } from "./PipelineSettings";
 import { LeadDiscussion, LeadTopics } from "./LeadDiscussion";
 import { execution, type LeadRequest } from "../../platform/lead-execution";
-import { LeadExecution } from "./lead-execution-context";
+import { LeadExecutionBridge } from "./LeadExecutionBridge";
 import { additionalTurns, plannerSlots, applyDiscussionEvent, useDiscussionStatus, useLeadDiscussion } from "./lead-discussion";
 import { confirmedPlanningPrompt } from "./lead-proposal";
 import { ProjectPipelineActivity } from "./PipelineActivity";
@@ -6144,13 +6144,23 @@ Task: `
         </header>}
         {/* Session Canvas */}
         {showPipeline && <div className="agents-pipeline-slot" inert={drawerCoversStage}>
-          <LeadExecution.Provider value={pipelineAvailable && projectPipeline.data && policy ? {
-            repo: repoKey, root: sessionProjectRoot, pipeline: projectPipeline.data, level: pipelineLevel,
-            current: () => repoKeyRef.current === repoKey, tasks: pipelineTasksById, open: openPipelineTask,
-            approvals: new Set([...pipelineDecisions].filter(([, decisions]) => decisions.some(d => d.kind === "plan_approval")).map(([id]) => id)),
-            retry: row => void launchConfirmed(row, true), refresh: () => void projectPipeline.refetch(),
-            errors: pipelineStartErrors, changes: onOpenWorktreeChanges ? path => onOpenWorktreeChanges(path, "auto") : undefined,
-          } : null}>
+          <LeadExecutionBridge
+            enabled={pipelineAvailable}
+            repoKey={repoKey}
+            root={sessionProjectRoot}
+            pipeline={projectPipeline.data}
+            policy={policy}
+            level={pipelineLevel}
+            allRepoTasks={activeRepoTasks}
+            approvals={new Set([...pipelineDecisions].filter(([, decisions]) => decisions.some(d => d.kind === "plan_approval")).map(([id]) => id))}
+            availableEngines={teamChoices.engines}
+            isCurrentRepo={() => repoKeyRef.current === repoKey}
+            onOpenTask={openPipelineTask}
+            onRetryRequest={row => void launchConfirmed(row, true)}
+            onRefresh={() => void projectPipeline.refetch()}
+            errors={pipelineStartErrors}
+            onOpenChanges={onOpenWorktreeChanges ? path => onOpenWorktreeChanges(path, "auto") : undefined}
+          >
           {canDiscuss && discussion.data && <LeadDiscussion key={discussionKey} store={discussion.data} open={discussionOpen}
             repoKey={repoKey} engines={installedTools.filter(tool => !legacyEngines.data?.includes(tool))}
             inputId={discussionInputId} name={leadSession?.label ?? t("lead.chat")} lead={pipelineLeadAvailable && legacyEngines.isSuccess ? teamChoices.lead : undefined}
@@ -6159,7 +6169,7 @@ Task: `
             blocked={remoteAiBlocked} visible={visible && !drawerOpen} root={sessionProjectRoot}
             pipeline={pipelineAvailable ? projectPipeline.data : undefined} loading={pipelineAvailable && !projectPipeline.data}
             onCopy={text => handleCopy(text, t("codeReview.copied"))} />}
-          </LeadExecution.Provider>
+          </LeadExecutionBridge>
           {pipelineRuntime.isLoading || projectLoading || waitingForProjectRoot
             ? <div className="agents-pipeline-page"><div className="agents-pipeline-content" role="status">
               {t("agentPipeline.progress.loading")}

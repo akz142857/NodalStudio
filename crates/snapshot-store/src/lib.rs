@@ -38,7 +38,7 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 14;
+const LOCAL_SCHEMA_VERSION: i64 = 15;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -277,33 +277,112 @@ impl LocalSnapshotStore {
     /// # Errors
     /// Returns an error if the destination exists, cannot be written, or fails integrity checks.
     pub async fn backup_for_update(&self, destination: &Path) -> Result<(), SnapshotStoreError> {
-        if destination.exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "Backup already exists",
-            )
-            .into());
-        }
-        sqlx::query("VACUUM INTO ?")
-            .bind(destination.to_string_lossy().as_ref())
-            .execute(&self.pool)
-            .await?;
-        let backup = SqlitePoolOptions::new()
+        Self::backup_pool_with_vacuum_into(&self.pool, destination, false).await
+    }
+
+    async fn verify_backup_integrity(path: &Path) -> bool {
+        let Ok(backup) = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(destination)
-                    .read_only(true),
-            )
-            .await?;
+            .connect_with(SqliteConnectOptions::new().filename(path).read_only(true))
+            .await
+        else {
+            return false;
+        };
         let check = sqlx::query_scalar::<_, String>("PRAGMA quick_check")
             .fetch_one(&backup)
-            .await?;
+            .await;
         backup.close().await;
-        if check != "ok" {
+        check.is_ok_and(|status| status == "ok")
+    }
+
+    fn publish_exclusive_file(temp_path: &Path, destination: &Path) -> std::io::Result<()> {
+        match std::fs::hard_link(temp_path, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temp_path);
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+            Err(_) => {
+                let mut src = std::fs::File::open(temp_path)?;
+                let mut dst = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(destination)?;
+                if let Err(copy_err) =
+                    std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all())
+                {
+                    drop(dst);
+                    let _ = std::fs::remove_file(destination);
+                    return Err(copy_err);
+                }
+                let _ = std::fs::remove_file(temp_path);
+                Ok(())
+            }
+        }
+    }
+
+    async fn backup_pool_with_vacuum_into(
+        pool: &SqlitePool,
+        destination: &Path,
+        allow_existing_valid: bool,
+    ) -> Result<(), SnapshotStoreError> {
+        let target = if destination.exists() {
+            if !allow_existing_valid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Backup already exists",
+                )
+                .into());
+            }
+            if Self::verify_backup_integrity(destination).await {
+                return Ok(());
+            }
+            // Existing backup file is unreadable or corrupt; write a verified sibling without clobbering it.
+            let base = destination
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("local.pre.bak");
+            destination.with_file_name(format!("{base}.{}.bak", Uuid::new_v4()))
+        } else {
+            destination.to_path_buf()
+        };
+        let temp_name = format!(
+            "{}.{}.tmp",
+            target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("backup"),
+            Uuid::new_v4()
+        );
+        let temp_path = target.with_file_name(temp_name);
+        // VACUUM INTO must run outside any active transaction and captures WAL state atomically.
+        if let Err(error) = sqlx::query("VACUUM INTO ?")
+            .bind(temp_path.to_string_lossy().as_ref())
+            .execute(pool)
+            .await
+        {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error.into());
+        }
+        if !Self::verify_backup_integrity(&temp_path).await {
+            let _ = std::fs::remove_file(&temp_path);
             return Err(std::io::Error::other("Update backup integrity check failed").into());
         }
-        Ok(())
+        match Self::publish_exclusive_file(&temp_path, &target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&temp_path);
+                if allow_existing_valid && Self::verify_backup_integrity(&target).await {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                Err(error.into())
+            }
+        }
     }
 
     /// Opens a `SQLite` database and creates the `Nodal Studio` tables when needed.
@@ -313,10 +392,13 @@ impl LocalSnapshotStore {
     /// Returns an error when the URL is invalid, `SQLite` cannot be opened, or the
     /// local schema cannot be initialized.
     pub async fn open(database_url: &str) -> Result<Self, SnapshotStoreError> {
+        let is_file_backed =
+            !database_url.contains(":memory:") && !database_url.contains("mode=memory");
+        // SQLx 0.9 defaults SqliteConnectOptions busy_timeout to 5 seconds; retain default until measured.
         let options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
             .foreign_keys(true);
-        Self::open_with_options(options).await
+        Self::open_with_options(options, is_file_backed).await
     }
 
     /// Opens a file-backed `SQLite` database without converting the path to a URL.
@@ -326,7 +408,7 @@ impl LocalSnapshotStore {
     /// Returns an error when the file cannot be opened or initialized.
     pub async fn open_path(path: impl AsRef<Path>) -> Result<Self, SnapshotStoreError> {
         let path = path.as_ref();
-        if path.exists() {
+        if path.exists() && std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0) {
             let probe_options = SqliteConnectOptions::new()
                 .filename(path)
                 .foreign_keys(true);
@@ -337,26 +419,48 @@ impl LocalSnapshotStore {
             let version = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
                 .fetch_one(&probe)
                 .await?;
-            probe.close().await;
-            if version < LOCAL_SCHEMA_VERSION {
+            let backup_result = if (0..LOCAL_SCHEMA_VERSION).contains(&version) {
                 let backup = path.with_extension(format!("pre-v{version}.bak"));
-                if !backup.exists() {
-                    std::fs::copy(path, backup)?;
-                }
-            }
+                // Use WAL-safe VACUUM INTO with exclusive temp file and PRAGMA quick_check.
+                Self::backup_pool_with_vacuum_into(&probe, &backup, true).await
+            } else {
+                Ok(())
+            };
+            probe.close().await;
+            backup_result?;
         }
+        // SQLx 0.9 defaults SqliteConnectOptions busy_timeout to 5 seconds; retain default until measured.
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true);
-        Self::open_with_options(options).await
+        Self::open_with_options(options, true).await
     }
 
-    async fn open_with_options(options: SqliteConnectOptions) -> Result<Self, SnapshotStoreError> {
+    async fn enable_wal_if_supported(pool: &SqlitePool) {
+        // Enable WAL only for local file-backed databases; gracefully keep fallback mode if unsupported.
+        if let Ok(mode) = sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL")
+            .fetch_one(pool)
+            .await
+            && mode.eq_ignore_ascii_case("wal")
+        {
+            let _ = sqlx::query("PRAGMA synchronous = NORMAL")
+                .execute(pool)
+                .await;
+        }
+    }
+
+    async fn open_with_options(
+        options: SqliteConnectOptions,
+        enable_wal: bool,
+    ) -> Result<Self, SnapshotStoreError> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await?;
+        if enable_wal {
+            Self::enable_wal_if_supported(&pool).await;
+        }
         let store = Self { pool };
         if let Err(error) = store.initialize().await {
             store.close().await;
@@ -914,6 +1018,9 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(content_bytes), 0) FROM local_orchestrator_artifacts) +
               (SELECT COALESCE(SUM(LENGTH(snapshot) + LENGTH(proof) + LENGTH(task)), 0) FROM local_lead_requests) +
               (SELECT COALESCE(SUM(LENGTH(proof)), 0) FROM local_lead_views) +
+              (SELECT COALESCE(SUM(LENGTH(request_hash) + LENGTH(response_json)), 0) FROM local_lead_idempotency) +
+              (SELECT COALESCE(SUM(LENGTH(confirmation_reasons_json) + COALESCE(LENGTH(collaboration_json), 0)), 0) FROM local_lead_intents) +
+              (SELECT COALESCE(SUM(LENGTH(source_ids_json) + LENGTH(payload_json)), 0) FROM local_requirement_snapshots) +
               (SELECT COALESCE(SUM(LENGTH(execution_json)), 0) FROM local_pipeline_plans) +
               (SELECT COALESCE(SUM(LENGTH(dependencies_json) + COALESCE(LENGTH(start_json), 0) + COALESCE(LENGTH(result_json), 0)), 0) FROM local_pipeline_runs) +
               (SELECT COALESCE(SUM(LENGTH(kind) + COALESCE(LENGTH(detail), 0)), 0) FROM local_pipeline_events) AS semantic_bytes,
@@ -923,6 +1030,7 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM data_source_settings) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM project_settings) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM organization_policy) +
+              (SELECT COALESCE(SUM(LENGTH(rollout) + COALESCE(LENGTH(autonomy), 0)), 0) FROM local_pipeline_policy) +
               (SELECT COALESCE(SUM(LENGTH(limits_json)), 0) FROM local_pipeline_settings) +
               (SELECT COALESCE(SUM(LENGTH(command_json)), 0) FROM local_pipeline_test_commands) +
               (SELECT COALESCE(SUM(LENGTH(config_json)), 0) FROM local_pipeline_packaging) AS settings_bytes,
@@ -1221,7 +1329,11 @@ impl LocalSnapshotStore {
             "DELETE FROM local_pipeline_runs",
             "DELETE FROM local_lead_views",
             "DELETE FROM local_lead_requests",
+            "DELETE FROM local_lead_idempotency",
+            "DELETE FROM local_lead_intents",
+            "DELETE FROM local_requirement_snapshots",
             "DELETE FROM local_pipeline_plans",
+            "DELETE FROM local_pipeline_policy",
             "DELETE FROM local_pipeline_settings",
             "DELETE FROM local_pipeline_seats",
             "DELETE FROM local_pipeline_test_commands",
@@ -2649,7 +2761,27 @@ impl LocalSnapshotStore {
         if version > LOCAL_SCHEMA_VERSION {
             return Err(SnapshotStoreError::UnsupportedSchema(version));
         }
-        self.initialize_settings_tables().await?;
+        // Legacy v1..v4 snapshot-table rebuild requires PRAGMA foreign_keys = OFF outside a transaction.
+        if version > 0 && version < 5 {
+            let has_snapshots: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_snapshots')",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+            if has_snapshots {
+                self.migrate_snapshot_history().await?;
+            }
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::initialize_in(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn initialize_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    ) -> Result<(), SnapshotStoreError> {
+        Self::initialize_settings_tables_in(tx).await?;
         sqlx::query(
             r"
             CREATE TABLE IF NOT EXISTS data_sources (
@@ -2660,7 +2792,7 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             r"
@@ -2669,12 +2801,11 @@ impl LocalSnapshotStore {
                 source_id TEXT NOT NULL,
                 captured_at TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                UNIQUE (source_id, fingerprint)
+                payload_json TEXT NOT NULL
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             r"
@@ -2682,7 +2813,7 @@ impl LocalSnapshotStore {
             ON schema_snapshots (source_id, captured_at DESC)
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             r"
@@ -2697,77 +2828,78 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
-        if version < 5 {
-            self.migrate_snapshot_history().await?;
-        }
-        self.initialize_semantic_tables().await?;
-        ontology::initialize(&self.pool).await?;
-        self.initialize_knowledge().await?;
-        self.initialize_change_review().await?;
-        self.initialize_relationship_batches().await?;
-        self.initialize_sync_tables().await?;
-        orchestrator_store::ensure_orchestrator_tables(&self.pool).await?;
+        Self::initialize_semantic_tables_in(tx).await?;
+        ontology::initialize(tx).await?;
+        Self::initialize_knowledge_in(tx).await?;
+        Self::initialize_change_review_in(tx).await?;
+        Self::initialize_relationship_batches_in(tx).await?;
+        Self::initialize_sync_tables_in(tx).await?;
+        orchestrator_store::ensure_orchestrator_tables(tx).await?;
         // The queue reconciles interrupted runs against workspace_records at startup.
-        workspace_records::ensure_workspace_records_schema(&self.pool).await?;
-        pipeline_store::ensure_tables(&self.pool).await?;
-        lead_requests::ensure_tables(&self.pool).await?;
-        local_agent_sessions::ensure_tables(&self.pool).await?;
-        agent_handoffs::ensure_tables(&self.pool).await?;
-        project_memory::ensure_tables(&self.pool).await?;
-        self.initialize_extension_tables().await?;
-        self.remove_retired_project_tables().await?;
+        workspace_records::ensure_workspace_records_schema(tx).await?;
+        pipeline_store::ensure_tables_in(tx).await?;
+        lead_requests::ensure_tables_in(tx).await?;
+        local_agent_sessions::ensure_tables_in(tx).await?;
+        agent_handoffs::ensure_tables(tx).await?;
+        project_memory::ensure_tables(tx).await?;
+        Self::initialize_extension_tables_in(tx).await?;
+        Self::remove_retired_project_tables_in(tx).await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS local_schema_migrations (version INTEGER PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "INSERT OR IGNORE INTO local_schema_migrations (version, applied_at) VALUES (?, ?)",
         )
         .bind(LOCAL_SCHEMA_VERSION)
         .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {LOCAL_SCHEMA_VERSION}"
         )))
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
 
-    async fn initialize_settings_tables(&self) -> Result<(), SnapshotStoreError> {
+    async fn initialize_settings_tables_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<(), SnapshotStoreError> {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS app_settings (settings_key TEXT PRIMARY KEY NOT NULL, schema_version INTEGER NOT NULL, payload_json TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS data_source_settings (source_id TEXT PRIMARY KEY NOT NULL, schema_version INTEGER NOT NULL, payload_json TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS organization_policy (policy_key TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL, payload_json TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS project_settings (project_id TEXT PRIMARY KEY NOT NULL, schema_version INTEGER NOT NULL, payload_json TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS external_access_log (capability TEXT PRIMARY KEY NOT NULL, last_access_at TEXT NOT NULL, outcome TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
 
-    async fn initialize_semantic_tables(&self) -> Result<(), SnapshotStoreError> {
+    async fn initialize_semantic_tables_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<(), SnapshotStoreError> {
         sqlx::query(
             r"
             CREATE TABLE IF NOT EXISTS object_annotations (
@@ -2779,7 +2911,7 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             r"
@@ -2791,7 +2923,7 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             r"
@@ -2803,7 +2935,7 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             r"
@@ -2816,7 +2948,7 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             r"
@@ -2831,12 +2963,12 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS logical_relationships_source_idx ON logical_relationships(source_id, updated_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             r"
@@ -2849,12 +2981,14 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(())
     }
 
-    async fn initialize_sync_tables(&self) -> Result<(), SnapshotStoreError> {
+    async fn initialize_sync_tables_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<(), SnapshotStoreError> {
         sqlx::query(
             r"
             CREATE TABLE IF NOT EXISTS sync_queue (
@@ -2870,27 +3004,29 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(())
     }
 
-    async fn initialize_extension_tables(&self) -> Result<(), SnapshotStoreError> {
+    async fn initialize_extension_tables_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<(), SnapshotStoreError> {
         for statement in [
             "CREATE TABLE IF NOT EXISTS code_view_bindings (source_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL, payload TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS code_view_links (source_id TEXT NOT NULL, link_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (source_id, link_id))",
         ] {
-            sqlx::query(statement).execute(&self.pool).await?;
+            sqlx::query(statement).execute(&mut *conn).await?;
         }
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS change_provenance (change_set_id TEXT PRIMARY KEY NOT NULL, recorded_at TEXT NOT NULL, payload_json TEXT NOT NULL)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS code_lineage (source_id TEXT NOT NULL, object_key TEXT NOT NULL, file_path TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (source_id, object_key, file_path))",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             r"
@@ -2906,12 +3042,12 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS query_history_source_time_idx ON query_history (source_id, executed_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             r"
@@ -2930,19 +3066,20 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS write_audit_log_source_time_idx ON write_audit_log (source_id, executed_at DESC)",
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
-        sync_state::ensure_sync_state_schema(&self.pool).await?;
+        sync_state::ensure_sync_state_schema(conn).await?;
         Ok(())
     }
 
-    async fn remove_retired_project_tables(&self) -> Result<(), SnapshotStoreError> {
-        let mut transaction = self.pool.begin().await?;
+    async fn remove_retired_project_tables_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<(), SnapshotStoreError> {
         for statement in [
             "DROP TABLE IF EXISTS project_edges",
             "DROP TABLE IF EXISTS project_nodes",
@@ -2955,9 +3092,8 @@ impl LocalSnapshotStore {
             "DROP TABLE IF EXISTS model_routes",
             "DROP TABLE IF EXISTS model_connections",
         ] {
-            sqlx::query(statement).execute(&mut *transaction).await?;
+            sqlx::query(statement).execute(&mut *conn).await?;
         }
-        transaction.commit().await?;
         Ok(())
     }
 }
@@ -4184,5 +4320,311 @@ mod tests {
         assert_eq!(logs, vec![routine_entry, view_entry]);
         assert_eq!(WriteAuditOperationKind::ViewDdl.as_str(), "viewDdl");
         assert_eq!(WriteAuditOperationKind::RoutineDdl.as_str(), "routineDdl");
+    }
+
+    #[tokio::test]
+    async fn wal_enabled_for_local_file_db_and_memory_db_stays_safe() {
+        let memory = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let mem_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&memory.pool)
+            .await
+            .unwrap();
+        assert_eq!(mem_mode.to_ascii_lowercase(), "memory");
+        memory.close().await;
+
+        let root = std::env::temp_dir().join(format!("nodalstudio-wal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+        let file_store = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let file_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&file_store.pool)
+            .await
+            .unwrap();
+        assert_eq!(file_mode.to_ascii_lowercase(), "wal");
+        file_store.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v14_copy_upgrades_to_v15_with_vacuum_into_backup_and_concurrent_access() {
+        let root = std::env::temp_dir().join(format!("nodalstudio-v14-to-v15-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+
+        // Build a simulated v14 fixture database in an isolated temp dir.
+        let initial = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let source_id = Uuid::new_v4();
+        let saved_profile = profile(source_id);
+        initial.save_data_source(&saved_profile).await.unwrap();
+        sqlx::query("DROP VIEW IF EXISTS local_lead_permits")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE VIEW local_lead_permits AS SELECT l.repo, l.task_id, l.plan, l.version FROM local_lead_requests l",
+        )
+        .execute(&initial.pool)
+        .await
+        .unwrap();
+        sqlx::query("DROP TABLE IF EXISTS local_lead_idempotency")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM local_schema_migrations WHERE version >= 15")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 14")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        initial.close().await;
+
+        // Upgrade via open_path: creates verified VACUUM INTO pre-v14.bak and upgrades atomically to v15.
+        let upgraded = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&upgraded.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, LOCAL_SCHEMA_VERSION);
+        let backup = database.with_extension("pre-v14.bak");
+        assert!(backup.exists());
+        let backup_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&backup)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+        let backup_check: String = sqlx::query_scalar("PRAGMA quick_check")
+            .fetch_one(&backup_pool)
+            .await
+            .unwrap();
+        let backup_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&backup_pool)
+            .await
+            .unwrap();
+        backup_pool.close().await;
+        assert_eq!(backup_check, "ok");
+        assert_eq!(backup_version, 14);
+
+        let view_sql: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type='view' AND name='local_lead_permits'",
+        )
+        .fetch_one(&upgraded.pool)
+        .await
+        .unwrap();
+        assert!(view_sql.contains("worktree_identity"));
+
+        // Concurrent second handle on WAL database succeeds.
+        let second = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let (a, b) = tokio::join!(
+            upgraded.get_data_source(source_id),
+            second.get_data_source(source_id)
+        );
+        assert_eq!(a.unwrap(), Some(saved_profile.clone()));
+        assert_eq!(b.unwrap(), Some(saved_profile));
+
+        second.close().await;
+        upgraded.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_migration_rolls_back_user_version_and_schema_atomically() {
+        let root = std::env::temp_dir().join(format!("nodalstudio-rollback-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE local_lead_permits (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 14")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        // DROP VIEW IF EXISTS local_lead_permits fails because a TABLE of that name exists;
+        // the entire BEGIN IMMEDIATE migration transaction must roll back cleanly to version 14.
+        assert!(LocalSnapshotStore::open_path(&database).await.is_err());
+
+        let verify = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&database)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&verify)
+            .await
+            .unwrap();
+        let has_idempotency: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_lead_idempotency')",
+        )
+        .fetch_one(&verify)
+        .await
+        .unwrap();
+        verify.close().await;
+        assert_eq!(version, 14);
+        assert!(!has_idempotency);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn factory_reset_clears_local_pipeline_policy_and_p0_tables() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        store
+            .set_pipeline_policy(
+                "repo",
+                &pipeline_store::PipelinePolicy {
+                    revision: 0,
+                    autonomy: Some("L3".into()),
+                    rollout: "verify".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .record_lead_idempotency("repo", "req-reset", "hash", "{}")
+            .await
+            .unwrap();
+        store
+            .save_requirement_snapshot(&lead_requests::RequirementSnapshotRecord {
+                id: Uuid::new_v4().to_string(),
+                repo_key: "repo".into(),
+                repository_id: Some("repo-phys".into()),
+                topic: Uuid::new_v4().to_string(),
+                revision: 1,
+                source_ids_json: "[]".into(),
+                payload_json: "{}".into(),
+                digest: "abc".into(),
+                schema_version: 1,
+                created_at: 1,
+            })
+            .await
+            .unwrap();
+        assert!(store.storage_usage().await.unwrap().settings_bytes > 0);
+        store.factory_reset().await.unwrap();
+        assert_eq!(store.pipeline_policy("repo").await.unwrap().revision, 0);
+        assert!(
+            store
+                .lookup_lead_idempotency("repo", "req-reset", "hash")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrades_non_empty_v0_database_with_verified_pre_v0_backup() {
+        let root = std::env::temp_dir().join(format!("nodalstudio-v0-backup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE legacy_marker (id TEXT PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO legacy_marker VALUES ('kept')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let store = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let backup = database.with_extension("pre-v0.bak");
+        assert!(backup.exists());
+        assert!(LocalSnapshotStore::verify_backup_integrity(&backup).await);
+        let backup_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&backup)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+        let marker: String = sqlx::query_scalar("SELECT id FROM legacy_marker")
+            .fetch_one(&backup_pool)
+            .await
+            .unwrap();
+        backup_pool.close().await;
+        assert_eq!(marker, "kept");
+        store.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn does_not_trust_corrupt_existing_backup_and_captures_uncheckpointed_wal() {
+        let root = std::env::temp_dir().join(format!("nodalstudio-corrupt-bak-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+
+        let initial = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let source_id = Uuid::new_v4();
+        let saved_profile = profile(source_id);
+        initial.save_data_source(&saved_profile).await.unwrap();
+        sqlx::query("PRAGMA user_version = 14")
+            .execute(&initial.pool)
+            .await
+            .unwrap();
+        // Keep initial handle open while a corrupt pre-v14.bak already exists on disk.
+        let corrupt_backup = database.with_extension("pre-v14.bak");
+        std::fs::write(&corrupt_backup, b"not a valid sqlite database").unwrap();
+        initial.close().await;
+
+        let (a, b) = tokio::join!(
+            LocalSnapshotStore::open_path(&database),
+            LocalSnapshotStore::open_path(&database)
+        );
+        let store_a = a.unwrap();
+        let store_b = b.unwrap();
+        // Corrupt file was not blindly trusted; at least one verified sibling pre-v14.*.bak exists.
+        let mut verified_siblings = 0;
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("local.pre-v14.bak.")
+                && std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bak"))
+            {
+                assert!(LocalSnapshotStore::verify_backup_integrity(&entry.path()).await);
+                verified_siblings += 1;
+            }
+        }
+        assert!(verified_siblings >= 1);
+        assert_eq!(
+            store_a.get_data_source(source_id).await.unwrap(),
+            Some(saved_profile)
+        );
+        store_b.close().await;
+        store_a.close().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

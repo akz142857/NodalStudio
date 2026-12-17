@@ -164,13 +164,28 @@ pub fn canonicalize_json(value: &Value) -> Value {
     }
 }
 
+/// Device-bound fields on `agent_task` that must remain local without dropping syncable task semantics.
+const AGENT_TASK_DEVICE_BINDING_KEYS: &[&str] = &[
+    "worktreeIdentity",
+    "localWorktreeIdentity",
+    "leadTicket",
+    "leadRunId",
+    "localPermit",
+    "deviceBinding",
+];
+
+/// Deterministic compact canonical JSON string (keys sorted lexicographically by UTF-8 byte order,
+/// matching TypeScript `canonicalJsonString` for cross-language digest parity).
+pub fn canonical_json_string(value: &Value) -> String {
+    let canonical = canonicalize_json(value);
+    serde_json::to_string(&canonical).unwrap_or_else(|_| "null".to_owned())
+}
+
 /// Deterministic SHA-256 hex digest of a canonicalized JSON value.
 pub fn canonical_digest(value: &Value) -> String {
-    let canonical = canonicalize_json(value);
+    let canonical = canonical_json_string(value);
     let mut hasher = Sha256::new();
-    if let Ok(bytes) = serde_json::to_vec(&canonical) {
-        hasher.update(&bytes);
-    }
+    hasher.update(canonical.as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
@@ -227,6 +242,9 @@ pub fn sanitize_workspace_payload_outbound(
         "agent_task" => {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("deviceWorktreePath".into(), Value::Null);
+                for key in AGENT_TASK_DEVICE_BINDING_KEYS {
+                    obj.remove(*key);
+                }
             }
         }
         "agent_run" => {
@@ -240,6 +258,13 @@ pub fn sanitize_workspace_payload_outbound(
                 obj.remove("nativeMessages");
                 obj.remove("nativeApprovals");
                 retain_portable_tool_names(obj);
+            }
+        }
+        "agent_proposal" => {
+            // Never sync device-local requirement snapshots containing raw user prompt segments.
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("requirementSnapshot");
+                obj.remove("sameEngineSegments");
             }
         }
         _ => {}
@@ -291,6 +316,13 @@ pub fn sanitize_workspace_payload_inbound(
                     .and_then(Value::as_str)
                     .map_or(Value::Null, |path| Value::String(path.to_owned()));
                 obj.insert("deviceWorktreePath".into(), local_path);
+                // Isolate device-only execution bindings while retaining syncable task semantics.
+                for key in AGENT_TASK_DEVICE_BINDING_KEYS {
+                    obj.remove(*key);
+                    if let Some(local_val) = local_payload.and_then(|loc| loc.get(*key)) {
+                        obj.insert((*key).to_owned(), local_val.clone());
+                    }
+                }
             }
         }
         "agent_run" => {
@@ -338,6 +370,12 @@ pub fn sanitize_workspace_payload_inbound(
                         Value::String(truncate_chars(remote_thinking, MAX_SYNC_THINKING_CHARS)),
                     );
                 }
+            }
+        }
+        "agent_proposal" => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("requirementSnapshot");
+                obj.remove("sameEngineSegments");
             }
         }
         _ => {}
@@ -545,5 +583,161 @@ mod tests {
         let capped_str = inbound_capped["thinkingText"].as_str().unwrap();
         assert!(capped_str.chars().count() <= MAX_SYNC_THINKING_CHARS + 1);
         assert!(capped_str.ends_with('…'));
+    }
+
+    #[test]
+    fn agent_task_isolates_device_bindings_while_preserving_syncable_semantics() {
+        let local_task = json!({
+            "id": "lead-123",
+            "repoKey": "repo-1",
+            "title": "CSV export",
+            "goal": "Export filtered rows to CSV without committing",
+            "acceptanceCriteria": "[AC-01] Keep filters — Run unit tests",
+            "stage": "plan",
+            "revision": 2,
+            "deviceWorktreePath": "/Users/dev/worktrees/lead-123",
+            "worktreeIdentity": "wt-local-id",
+            "leadTicket": "ticket-local",
+            "leadRunId": "run-local",
+            "localPermit": "permit-local",
+            "deviceBinding": { "host": "mac-mini" },
+            "options": {
+                "priority": 0,
+                "autonomy": "L3",
+                "confirmEach": false,
+                "budget": 2,
+                "collaboration": {
+                    "developer": { "engine": "antigravity", "model": null },
+                    "reviewer": { "engine": "codex", "model": "gpt-5.4" }
+                }
+            }
+        });
+
+        let outbound =
+            sanitize_workspace_payload_outbound("agent_task", "lead-123", &local_task.to_string())
+                .unwrap();
+        assert_eq!(outbound["deviceWorktreePath"], Value::Null);
+        for key in AGENT_TASK_DEVICE_BINDING_KEYS {
+            assert!(outbound.get(*key).is_none(), "outbound should strip {key}");
+        }
+        // Valid syncable task semantics remain intact.
+        assert_eq!(outbound["title"], "CSV export");
+        assert_eq!(outbound["goal"], local_task["goal"]);
+        assert_eq!(outbound["options"]["budget"], 2);
+        assert_eq!(
+            outbound["options"]["collaboration"]["developer"]["engine"],
+            "antigravity"
+        );
+
+        let forged_remote = json!({
+            "id": "lead-123",
+            "repoKey": "repo-1",
+            "title": "CSV export updated",
+            "goal": "Export filtered rows to CSV without committing",
+            "stage": "develop",
+            "revision": 3,
+            "deviceWorktreePath": "/forged/path",
+            "worktreeIdentity": "wt-forged",
+            "leadTicket": "ticket-forged",
+            "leadRunId": "run-forged",
+            "localPermit": "permit-forged",
+            "deviceBinding": { "host": "attacker" },
+            "options": local_task["options"]
+        });
+
+        let imported_fresh = sanitize_workspace_payload_inbound(
+            "agent_task",
+            "lead-123",
+            &forged_remote,
+            None,
+            false,
+        );
+        assert_eq!(imported_fresh["deviceWorktreePath"], Value::Null);
+        for key in AGENT_TASK_DEVICE_BINDING_KEYS {
+            assert!(imported_fresh.get(*key).is_none());
+        }
+        assert_eq!(imported_fresh["title"], "CSV export updated");
+        assert_eq!(imported_fresh["stage"], "develop");
+
+        let merged_local = sanitize_workspace_payload_inbound(
+            "agent_task",
+            "lead-123",
+            &forged_remote,
+            Some(&local_task),
+            false,
+        );
+        assert_eq!(
+            merged_local["deviceWorktreePath"],
+            "/Users/dev/worktrees/lead-123"
+        );
+        assert_eq!(merged_local["worktreeIdentity"], "wt-local-id");
+        assert_eq!(merged_local["leadTicket"], "ticket-local");
+        assert_eq!(merged_local["title"], "CSV export updated");
+    }
+
+    #[test]
+    fn shared_canonical_json_vector_is_deterministic_across_languages() {
+        let unordered = json!({
+            "topic": "e5f2f615-9db4-40db-aed2-3c4b4b147f9b",
+            "revision": 1,
+            "options": {
+                "collaboration": {
+                    "reviewer": { "model": "gpt-5.4", "engine": "codex" },
+                    "developer": { "model": null, "engine": "antigravity" }
+                },
+                "budget": 2
+            },
+            "notes": "保留筛选\n不提交"
+        });
+        let expected_wire = r#"{"notes":"保留筛选\n不提交","options":{"budget":2,"collaboration":{"developer":{"engine":"antigravity","model":null},"reviewer":{"engine":"codex","model":"gpt-5.4"}}},"revision":1,"topic":"e5f2f615-9db4-40db-aed2-3c4b4b147f9b"}"#;
+        assert_eq!(canonical_json_string(&unordered), expected_wire);
+        assert_eq!(
+            canonical_digest(&unordered),
+            format!("{:x}", Sha256::digest(expected_wire.as_bytes()))
+        );
+
+        // Numeric-looking keys ("10" < "2" in UTF-8) and non-BMP emoji vs U+E000 must match JS canonicalJsonString.
+        let edge_keys = json!({
+            "2": "two",
+            "10": "ten",
+            "0": "zero",
+            "😀": "emoji",
+            "\u{E000}": "pua",
+            "a": "alpha"
+        });
+        let expected_edge = "{\"0\":\"zero\",\"10\":\"ten\",\"2\":\"two\",\"a\":\"alpha\",\"\u{E000}\":\"pua\",\"😀\":\"emoji\"}";
+        assert_eq!(canonical_json_string(&edge_keys), expected_edge);
+        assert_eq!(
+            canonical_digest(&edge_keys),
+            format!("{:x}", Sha256::digest(expected_edge.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn proposal_sanitization_strips_raw_requirement_snapshot_while_keeping_digest() {
+        let proposal = json!({
+            "id": "p-1",
+            "topic": "e5f2f615-9db4-40db-aed2-3c4b4b147f9b",
+            "revision": 1,
+            "requirementDigest": "abcd1234",
+            "requirementSnapshot": {
+                "id": "snap-1",
+                "payload": {
+                    "sameEngineSegments": [{ "head": "private raw user prompt" }]
+                }
+            },
+            "candidate": { "title": "Export CSV" }
+        });
+        let outbound =
+            sanitize_workspace_payload_outbound("agent_proposal", "p-1", &proposal.to_string())
+                .unwrap();
+        assert_eq!(outbound["requirementDigest"], "abcd1234");
+        assert!(outbound.get("requirementSnapshot").is_none());
+        assert_eq!(outbound["candidate"]["title"], "Export CSV");
+
+        let inbound =
+            sanitize_workspace_payload_inbound("agent_proposal", "p-1", &proposal, None, false);
+        assert_eq!(inbound["requirementDigest"], "abcd1234");
+        assert!(inbound.get("requirementSnapshot").is_none());
     }
 }

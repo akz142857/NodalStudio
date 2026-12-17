@@ -1,7 +1,7 @@
 //! Explicitly confirmed project knowledge. No provider or synchronization jobs write here.
 
 use serde::Serialize;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::{LocalSnapshotStore, SnapshotStoreError};
 
@@ -22,7 +22,7 @@ pub struct ProjectMemoryEntry {
     pub confirmed_at: i64,
 }
 
-pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStoreError> {
+pub(crate) async fn ensure_tables(conn: &mut SqliteConnection) -> Result<(), SnapshotStoreError> {
     sqlx::raw_sql("CREATE TABLE IF NOT EXISTS local_project_memory (
         id TEXT NOT NULL PRIMARY KEY, repository_id TEXT NOT NULL, kind TEXT NOT NULL,
         text TEXT NOT NULL, scope_path TEXT NOT NULL, tags TEXT NOT NULL, source_session_id TEXT NOT NULL,
@@ -30,7 +30,8 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
         status TEXT NOT NULL CHECK(status IN ('active', 'superseded', 'revoked'))
     );
     CREATE INDEX IF NOT EXISTS local_project_memory_scope ON local_project_memory(repository_id, status, scope_path);")
-        .execute(pool).await?;
+        .execute(conn)
+        .await?;
     Ok(())
 }
 

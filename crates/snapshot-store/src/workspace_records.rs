@@ -45,7 +45,7 @@ pub struct UpsertWorkspaceRecord {
 }
 
 pub(crate) async fn ensure_workspace_records_schema(
-    pool: &sqlx::SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
 ) -> Result<(), SnapshotStoreError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS workspace_records (
@@ -66,21 +66,21 @@ pub(crate) async fn ensure_workspace_records_schema(
             UNIQUE(entity_type, scope_key, record_key, workspace_id)
         )",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_workspace_records_lookup
          ON workspace_records (entity_type, scope_key, deleted_at)",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_workspace_records_sync
          ON workspace_records (workspace_id, updated_at)",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     Ok(())

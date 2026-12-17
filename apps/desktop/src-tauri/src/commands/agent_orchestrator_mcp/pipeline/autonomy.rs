@@ -548,6 +548,7 @@ mod tests {
             started_at_ms: Some(1),
             start_json: None,
             process_id: None,
+            process_identity: None,
             updated_at_ms: 2,
             recovered_at_ms: None,
             result_json: None,

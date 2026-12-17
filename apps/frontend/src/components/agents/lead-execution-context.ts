@@ -1,8 +1,9 @@
 import { createContext } from "react";
 import type { AutonomyLevel } from "../../platform/agent-cli-driver";
+import type { PipelineEngine } from "../../platform/agent-engine-registry";
 import type { ProjectPipeline } from "../../platform/agent-pipeline";
 import type { LeadRequest } from "../../platform/lead-execution";
-import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
 
 export interface Project {
   root: string;
@@ -11,6 +12,8 @@ export interface Project {
   pipeline: ProjectPipeline;
   tasks: Map<string, AgentTaskRecord>;
   approvals: Set<string>;
+  availableEngines?: readonly PipelineEngine[];
+  defaultCollaboration?: PipelineCollaboration | null;
   current: () => boolean;
   refresh: () => void;
   open: (task: AgentTaskRecord) => void;

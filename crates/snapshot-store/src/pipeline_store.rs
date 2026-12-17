@@ -2,7 +2,9 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+#[cfg(test)]
+use sqlx::SqlitePool;
+use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::{LocalSnapshotStore, SnapshotStoreError};
@@ -94,6 +96,8 @@ pub struct PipelineRun {
     pub start_json: Option<String>,
     #[serde(skip)]
     pub process_id: Option<i64>,
+    #[serde(skip)]
+    pub process_identity: Option<String>,
     pub updated_at_ms: i64,
     pub recovered_at_ms: Option<i64>,
     pub result_json: Option<String>,
@@ -223,8 +227,17 @@ impl PipelineOutcome {
     }
 }
 
-pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStoreError> {
+#[cfg(test)]
+async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStoreError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    ensure_tables_in(&mut tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn ensure_tables_in(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<(), SnapshotStoreError> {
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS local_pipeline_plans (
             plan_id TEXT NOT NULL,
@@ -262,6 +275,7 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
             started_at_ms INTEGER,
             start_json TEXT,
             process_id INTEGER,
+            process_identity TEXT,
             updated_at_ms INTEGER NOT NULL,
             recovered_at_ms INTEGER,
             result_json TEXT,
@@ -308,11 +322,20 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
             config_json TEXT NOT NULL
         );",
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
+    let has_process_identity: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_pipeline_runs') WHERE name='process_identity')",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if !has_process_identity {
+        sqlx::query("ALTER TABLE local_pipeline_runs ADD COLUMN process_identity TEXT")
+            .execute(&mut **tx)
+            .await?;
+    }
     // Repair history left behind by an older desktop that missed the terminal event.
-    reconcile_run_receipts(&mut tx, None).await?;
-    tx.commit().await?;
+    reconcile_run_receipts(tx, None).await?;
     Ok(())
 }
 
@@ -1274,9 +1297,24 @@ impl LocalSnapshotStore {
         lease: &str,
         process_id: u32,
     ) -> Result<bool, SnapshotStoreError> {
+        self.set_pipeline_process_with_identity(id, lease, process_id, None)
+            .await
+    }
+
+    /// Records the native child process and its OS-verified start identity for an owned running step.
+    ///
+    /// # Errors
+    /// Returns an error if the launch cannot be associated with its claim.
+    pub async fn set_pipeline_process_with_identity(
+        &self,
+        id: &str,
+        lease: &str,
+        process_id: u32,
+        process_identity: Option<&str>,
+    ) -> Result<bool, SnapshotStoreError> {
         let now = Utc::now().timestamp_millis();
         let result = sqlx::query(
-            "UPDATE local_pipeline_runs SET process_id = ?1
+            "UPDATE local_pipeline_runs SET process_id = ?1, process_identity = ?5
              WHERE id = ?2 AND lease_token = ?3 AND lease_until_ms > ?4
                AND state = 'running' AND process_id IS NULL AND cancel_requested = 0",
         )
@@ -1284,6 +1322,7 @@ impl LocalSnapshotStore {
         .bind(id)
         .bind(lease)
         .bind(now)
+        .bind(process_identity)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -1301,7 +1340,7 @@ impl LocalSnapshotStore {
         pid: u32,
     ) -> Result<bool, SnapshotStoreError> {
         let result = sqlx::query(
-            "UPDATE local_pipeline_runs SET process_id = NULL
+            "UPDATE local_pipeline_runs SET process_id = NULL, process_identity = NULL
              WHERE id = ? AND lease_token = ? AND process_id = ?
                AND state = 'running' AND cancel_requested = 0 AND lease_until_ms > ?",
         )
@@ -3633,7 +3672,7 @@ mod tests {
         let store = l4_store_with_test_and_review().await;
         let policy = store.pipeline_policy("repo").await.unwrap();
         assert!(policy.default_lead_rework());
-        let config = serde_json::json!({"policy":policy,"options":{"confirmEach":false},
+        let config = serde_json::json!({"policy":policy,"taskRevision":1,"options":{"confirmEach":false},
             "turnV2":{"leadRunId":"lead-run"},"approvedPlanRework":false});
         sqlx::query("UPDATE local_pipeline_plans SET task_id='lead-1', execution_json=?")
             .bind(config.to_string())

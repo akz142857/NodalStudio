@@ -151,7 +151,9 @@ impl LocalSnapshotStore {
     }
 }
 
-pub(super) async fn initialize(pool: &sqlx::SqlitePool) -> Result<(), SnapshotStoreError> {
+pub(super) async fn initialize(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<(), SnapshotStoreError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS ontology_definitions (
              source_id TEXT NOT NULL,
@@ -160,7 +162,7 @@ pub(super) async fn initialize(pool: &sqlx::SqlitePool) -> Result<(), SnapshotSt
              PRIMARY KEY (source_id, id)
          )",
     )
-    .execute(pool)
+    .execute(conn)
     .await?;
     Ok(())
 }

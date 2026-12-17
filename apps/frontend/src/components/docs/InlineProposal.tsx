@@ -4,9 +4,12 @@ import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { projectMutationScope } from "../code-view/use-startup-project";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
+import { NATIVE_TOOL_LABELS } from "../../platform/agent-engine-registry";
 import { listLocalAgentSessions } from "../../platform/local-agent-sessions";
 import { listAgentTasks, saveAgentTask } from "../code-view/agents/agent-storage";
+import { segmentUserMessage } from "../agents/lead-action";
 import { pipelineTaskDraft } from "../agents/pipeline-task-draft";
+import { formatCollaborationSummary, parseBudgetFromInstruction, parseTeamAssignmentFromInstruction } from "../agents/pipeline-team";
 import { ActionIcon } from "../ActionIcon";
 import { hasActiveKeyboardComposition } from "../keyboard-composition";
 import { checkDocs, DocsContext, snapshotDoc, taskLink, useDocLinks, type DocSource } from "./handoff";
@@ -119,9 +122,36 @@ export function InlineProposal({ value, change, source, session, pending, setPen
         return;
       }
       await verify();
+      const instructionText = segmentUserMessage(value.goal.trim()).instructionText;
+      const teamCheck = parseTeamAssignmentFromInstruction(instructionText, ["codex", "claude_code", "antigravity"]);
+      if (teamCheck.source === "invalid") {
+        const engineName = teamCheck.invalidEngine ? NATIVE_TOOL_LABELS[teamCheck.invalidEngine] : "";
+        const alternatives = teamCheck.alternatives.map(formatCollaborationSummary).join(" / ");
+        fail(teamCheck.reason === "reviewer_unsupported"
+          ? t("agentPipeline.pair.invalidReviewer", {
+            engine: engineName,
+            alternatives: alternatives || t("agentPipeline.pair.chooseOther"),
+          })
+          : t("agentPipeline.pair.chooseOther"));
+        return;
+      }
+      const budgetCheck = parseBudgetFromInstruction(instructionText);
+      if (budgetCheck.specified && !budgetCheck.valid) {
+        fail(t("agentPipeline.settings.budgetHelp"));
+        return;
+      }
+      const draftOptions = (teamCheck.source === "explicit" || budgetCheck.specified)
+        ? {
+          priority: 0,
+          confirmEach: false,
+          ...(teamCheck.source === "explicit" ? { collaboration: teamCheck.pair } : {}),
+          ...(budgetCheck.specified && budgetCheck.valid ? { budget: budgetCheck.budget } : {}),
+        }
+        : undefined;
       const draft = saved ?? pipelineTaskDraft({
         repoKey: repo, title: value.title.trim(), goal: value.goal.trim(),
         acceptanceCriteria: value.criteria.map(c => c.trim()).filter(Boolean).join("\n"),
+        ...(draftOptions ? { options: draftOptions } : {}),
       });
       if (!saved) await saveAgentTask(draft);
       if (keep) {

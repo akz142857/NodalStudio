@@ -1,7 +1,7 @@
 //! Device-local handoff records. These tables are outside the workspace record sync path.
 
 use serde::Serialize;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection};
 
 use crate::{LocalSnapshotStore, SnapshotStoreError, local_agent_sessions::LocalAgentSession};
 
@@ -35,7 +35,7 @@ pub struct LocalAgentHandoff {
     pub created_at: i64,
 }
 
-pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStoreError> {
+pub(crate) async fn ensure_tables(conn: &mut SqliteConnection) -> Result<(), SnapshotStoreError> {
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS local_agent_handoffs (
             id TEXT PRIMARY KEY NOT NULL, repository_id TEXT NOT NULL,
@@ -51,7 +51,7 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
         CREATE INDEX IF NOT EXISTS local_agent_handoffs_source
           ON local_agent_handoffs(repository_id, source_session_id, created_at DESC);",
     )
-    .execute(pool)
+    .execute(conn)
     .await?;
     Ok(())
 }
