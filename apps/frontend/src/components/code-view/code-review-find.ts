@@ -53,7 +53,13 @@ export function createCodeFindPanel(view: EditorView): Panel {
   const previous = button("↑", "Previous match", () => findPrevious(view));
   const next = button("↓", "Next match", () => findNext(view));
   const close = button("×", "Close find", () => closeSearchPanel(view));
-  dom.append(field, options, status, previous, next, close);
+  function actions(...controls: HTMLElement[]) {
+    const group = document.createElement("div");
+    group.className = "code-review-find-actions";
+    group.append(...controls);
+    return group;
+  }
+  dom.append(field, actions(options, status, previous, next, close));
 
   function replace(inSelection: boolean) {
     if (view.state.readOnly || !query.valid) return;
@@ -88,15 +94,14 @@ export function createCodeFindPanel(view: EditorView): Panel {
     replaceField.placeholder = phrase("Replace with");
     replaceField.setAttribute("aria-label", replaceField.placeholder);
     replaceField.spellcheck = false;
-    const toggle = button("›", "Toggle replace", () => {
+    const toggle = button("", "Toggle replace", () => {
       row.hidden = !row.hidden;
-      toggle.textContent = row.hidden ? "›" : "⌄";
       toggle.setAttribute("aria-expanded", String(!row.hidden));
       (row.hidden ? field : replaceField).focus({ preventScroll: true });
     });
     toggle.setAttribute("aria-expanded", "false");
     dom.prepend(toggle);
-    row.append(replaceField, all, scoped);
+    row.append(replaceField, actions(all, scoped));
     dom.append(row);
   }
 
