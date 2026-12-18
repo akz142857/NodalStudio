@@ -5292,6 +5292,8 @@ export const en = {
   "codeReview.edit.displaced": "Another application wrote to this file during save. Check the file and the .nodal-doc backup in its folder before continuing.",
   "codeReview.editor.toggleReplace": "Toggle replace",
   "codeReview.editor.replaceWith": "Replace with",
+  "codeReview.editor.replace": "Replace",
+  "codeReview.editor.replacedMatch": "replaced match on line $",
   "codeReview.editor.replaceAll": "Replace all",
   "codeReview.editor.replaceInSelection": "Replace in selection",
   "codeReview.editor.replacedMatches": "replaced $ matches",

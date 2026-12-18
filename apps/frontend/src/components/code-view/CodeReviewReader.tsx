@@ -21,7 +21,7 @@ import { codeDefinitionLinks } from "./code-definition-links";
 import { contentDigest, normalizeReviewText, reviewDiffCollapse, reviewDiffConfig, type CheckRange } from "./code-review-checks";
 import type { CheckedFile } from "./use-code-review-checks";
 import { codeFileType, fileExtension } from "./code-review-file-types";
-import { createCodeFindPanel } from "./code-review-find";
+import { createCodeFindPanel, replaceKeys } from "./code-review-find";
 import { codeReferenceHighlights } from "./code-review-references";
 import { diffHunkNavigationExtension, diskUpdateDecorations, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
 import { addLineComment, deleteLineComment, LINE_COMMENTS_CHANGED_EVENT, loadLineComments, type LineComment } from "./code-review-line-comments";
@@ -55,6 +55,7 @@ const vsixMarks: Record<string, Decoration> = {
 const sourcePairing = [closeBrackets(), keymap.of(closeBracketsKeymap)];
 const readerSearchKeys: readonly KeyBinding[] = [
   { key: "Ctrl-g", scope: "editor search-panel", run: openLinePrompt },
+  ...replaceKeys,
   ...searchKeymap,
 ];
 
@@ -127,6 +128,8 @@ function readerPhrases(t: Translate) {
   return EditorState.phrases.of({
     "Toggle replace": t("codeReview.editor.toggleReplace"),
     "Replace with": t("codeReview.editor.replaceWith"),
+    "Replace": t("codeReview.editor.replace"),
+    "replaced match on line $": t("codeReview.editor.replacedMatch"),
     "Replace all": t("codeReview.editor.replaceAll"),
     "Replace in selection": t("codeReview.editor.replaceInSelection"),
     "replaced $ matches": t("codeReview.editor.replacedMatches"),

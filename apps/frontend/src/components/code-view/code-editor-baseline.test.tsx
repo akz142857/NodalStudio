@@ -417,6 +417,86 @@ it("replaces only complete matches in disjoint selections and restores whole-fil
   expect(view.state.doc.toString()).toBe("bar bar bar bar");
 });
 
+async function replaceEditor(text: string, readOnly = false) {
+  const { view } = await mountEditor({
+    mode: "auto", id: "replace-one", area: "find-replace", title: "", reference: "", text, readOnly, steps: [],
+  });
+  return view;
+}
+
+it("replaces one regex match at a time, advances after a length change and undoes one step", async () => {
+  const view = await replaceEditor("foo1 foo2 foo3");
+  openFind(view, { search: "foo(\\d)", regexp: true });
+  const panel = within(findPanel(view)!);
+  fireEvent.click(panel.getByRole("button", { name: "Toggle replace" }));
+  const input = panel.getByRole("textbox", { name: "Replace with" });
+  const one = panel.getByRole("button", { name: "Replace" });
+  fireEvent.input(input, { target: { value: "x$1" } });
+  expect(panel.getByRole("status")).toHaveTextContent("Match 1 of 3");
+  fireEvent.click(one);
+  expect(view.state.doc.toString()).toBe("x1 foo2 foo3");
+  expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe("foo2");
+  expect(input).toHaveFocus();
+  expect(panel.getByRole("status")).toHaveTextContent("Match 1 of 2");
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(view.state.doc.toString()).toBe("x1 foo2 foo3");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(view.state.doc.toString()).toBe("x1 x2 foo3");
+  key(view, { key: "z", ctrlKey: true });
+  expect(view.state.doc.toString()).toBe("x1 foo2 foo3");
+});
+
+it("opens replace with Ctrl+H, previews the first match, wraps and deletes only one occurrence", async () => {
+  const view = await replaceEditor("foo a foo");
+  key(view, { key: "h", ctrlKey: true });
+  const panel = within(findPanel(view)!);
+  const field = panel.getByRole("searchbox");
+  const input = panel.getByRole("textbox", { name: "Replace with" });
+  const one = panel.getByRole("button", { name: "Replace" });
+  expect(field).toHaveFocus();
+  expect(one).toBeDisabled();
+  for (const value of ["f", "fo", "foo"]) fireEvent.input(field, { target: { value } });
+  expect(panel.getByRole("status")).toHaveTextContent("Match 1 of 2");
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(view.state.doc.toString()).toBe("foo a foo");
+  expect(panel.getByRole("status")).toHaveTextContent("Match 2 of 2");
+  fireEvent.keyDown(field, { key: "h", ctrlKey: true });
+  expect(input).toHaveFocus();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(view.state.doc.toString()).toBe("foo a ");
+  expect(view.state.selection.main.from).toBe(0);
+  expect(view.state.selection.main.to).toBe(3);
+  fireEvent.keyDown(input, { key: "!", keyCode: 49, ctrlKey: true, shiftKey: true });
+  expect(view.state.doc.toString()).toBe(" a ");
+  expect(one).toBeDisabled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(view.state.doc.toString()).toBe(" a ");
+});
+
+it("locates a match before replacing an unrelated selection and respects invalid queries", async () => {
+  const view = await replaceEditor("abc foo foo");
+  act(() => view.dispatch({ selection: { anchor: 0, head: 3 } }));
+  openFind(view, { search: "foo" });
+  const panel = within(findPanel(view)!);
+  fireEvent.click(panel.getByRole("button", { name: "Toggle replace" }));
+  const one = panel.getByRole("button", { name: "Replace" });
+  fireEvent.click(one);
+  expect(view.state.doc.toString()).toBe("abc foo foo");
+  expect(view.state.selection.main.from).toBe(4);
+  openFind(view, { search: "(", regexp: true });
+  expect(one).toBeDisabled();
+});
+
+it("does not expose replace shortcuts in read-only views", async () => {
+  const view = await replaceEditor("foo", true);
+  key(view, { key: "h", ctrlKey: true });
+  expect(findPanel(view)).toBeNull();
+  openFind(view, { search: "foo" });
+  expect(within(findPanel(view)!).queryByRole("button", { name: "Replace" })).toBeNull();
+  key(view, { key: "!", keyCode: 49, ctrlKey: true, shiftKey: true });
+  expect(view.state.doc.toString()).toBe("foo");
+});
+
 it("pairs and removes brackets across cursors and leaves pasted brackets alone", async () => {
   const { view } = await mountEditor({
     mode: "auto", id: "pair", area: "input", title: "", reference: "", text: "\n", path: "pair.json", steps: [],

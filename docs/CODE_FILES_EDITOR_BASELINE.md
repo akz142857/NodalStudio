@@ -143,6 +143,7 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 2. ⌘[ / ⌘]：记录是切换标签还是缩进（[command-shortcuts.ts](../apps/frontend/src/components/command-shortcuts.ts)）。
 3. ⌘F / Ctrl+F：期望打开文件内查找，而不是全局搜索（`focusSearch` 默认 `Mod+F`）。
 4. Esc：查找面板打开时先关闭面板，再收起多选区。
+5. 在 `config-23.json` 中用 ⌥⌘F / Ctrl+H 打开替换。查找 `CONFIG`，替换为 `HOST`。依次点击“替换”、在替换框按 Enter、按 ⇧⌘1 / Ctrl+Shift+1。每次只改一处，焦点留在替换框，编辑区选中下一处。按 Esc 后连续撤销三次，确认每次恢复一处。
 
 ### M6 导航与恢复
 

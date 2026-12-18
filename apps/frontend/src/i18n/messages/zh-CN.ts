@@ -5294,6 +5294,8 @@ export const zhCN = {
   "codeReview.edit.displaced": "保存时有其他程序写入了该文件。请先检查原文件和同目录下以 .nodal-doc 开头的备份。",
   "codeReview.editor.toggleReplace": "展开或收起替换",
   "codeReview.editor.replaceWith": "替换为",
+  "codeReview.editor.replace": "替换",
+  "codeReview.editor.replacedMatch": "已替换第 $ 行的匹配项",
   "codeReview.editor.replaceAll": "全部替换",
   "codeReview.editor.replaceInSelection": "选区内替换",
   "codeReview.editor.replacedMatches": "已替换 $ 处匹配",

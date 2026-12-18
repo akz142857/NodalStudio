@@ -2156,7 +2156,8 @@
 
 .code-review-reader-host .cm-editor .code-review-find {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  /* Reserve the action column even while the replacement row is hidden. */
+  grid-template-columns: auto minmax(0, 1fr) minmax(20rem, max-content);
   width: 36rem;
   max-width: calc(100% - 20px);
   margin-inline-end: 14px;
@@ -2193,6 +2194,7 @@
 .code-review-find-options { display: flex; align-items: center; gap: 1px; }
 .code-review-find-word { text-decoration: underline; text-underline-offset: 2px; }
 .code-review-find-status {
+  flex-grow: 1;
   min-width: 68px;
   padding-inline: 4px;
   color: var(--ds-secondary);

@@ -20,6 +20,8 @@
 | 在上下行加光标 | ⌥⌘↑ / ↓ | Ctrl+Alt+↑ / ↓ | 可编辑源文件和草稿使用 CodeMirror 默认键位 |
 | 逐个选中相同文本 | ⌘D | Ctrl+D | 没有选区时先选当前词，再选下一处 |
 | 一次选中相同文本 | ⇧⌘L | Ctrl+Shift+L | 从一个非空选区开始，受 CodeMirror 匹配数量限制 |
+| 打开替换 | ⌥⌘F | Ctrl+H | 在可编辑文件或草稿展开替换行。查找框中按 Enter 前进，Shift+Enter 后退 |
+| 替换当前匹配 | ⇧⌘1 | Ctrl+Shift+1 | 展开替换后可用，也可在替换框按 Enter。每次替换一处并选中下一处，单次可撤销 |
 | 退出多选 | Esc | Esc | 先保留主选区，再按一次折叠为光标。查找面板打开时先关闭面板 |
 
 - 在配置键等长且对齐时用矩形。前缀长短不同，或只想改某些行时，用逐个匹配或分散光标。选中所有相同文本会同时匹配字符串值，不能当成语义重命名。
@@ -44,7 +46,7 @@
 
 | 优先级 | 能力及参考 | Files 现状 | 下一步与验收条件 |
 | --- | --- | --- | --- |
-| P1 | [查找与替换](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/find/browser/findController.ts) | [查找框](../apps/frontend/src/components/code-view/code-review-find.ts)支持大小写、全词、正则和匹配计数。可写时可用捕获组全部替换或仅替换选区内的完整匹配 | 可写时支持单个替换、全部替换、捕获组、选区内查找和 Alt+Enter 多选。选区外字节不变，一次撤销全部替换，读模式隐藏写入动作 |
+| P1 | [查找与替换](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/find/browser/findController.ts) | [查找框](../apps/frontend/src/components/code-view/code-review-find.ts)支持大小写、全词、正则和匹配计数。可写时支持单次、全部、选区内替换及正则捕获组。参照 [VS Code 单次替换](https://github.com/microsoft/vscode/blob/main/src/vs/editor/contrib/find/browser/findModel.ts#L445-L468)，手动选区未命中时先定位，保留原文 | 补充选区内查找和 Alt+Enter 多选 |
 | P1 | [输入、括号和缩进](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorTypeOperations.ts) | 按语言规则配对括号和包裹选区，支持越过自动补齐的右括号及成对删除 | 继续验证括号匹配、缩进识别和中文输入法合成 |
 | P1 | [行操作](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/linesOperations/browser/linesOperations.ts)和[结构选区](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/smartSelect/browser/smartSelect.ts) | 默认键位已有移动、复制、删除行与注释，macOS ⌘[ 和 ⌘] 被标签切换提前消费 | 给整行选择、行末光标、扩缩语法选区和缩进明确入口。编辑器、文件树、搜索框分别测键位优先级，保留原标签导航入口 |
 | P1 | 选择反馈与布局 | 自绘选区、活动行、行号拖选、折叠、固定作用域和换行已存在 | 补常驻列选开关和状态提示。换行时按可见行选择，折叠时不误改隐藏文字。加入横向滚动、缩放、跨视口自动滚动测试 |
