@@ -180,12 +180,36 @@ impl LocalSnapshotStore {
         handoff: &LocalAgentHandoff,
         target: &str,
     ) -> Result<bool, SnapshotStoreError> {
-        let result = sqlx::query("UPDATE local_agent_handoffs SET state='uncertain' WHERE id=? AND repository_id=? AND target_session_id=? AND state='draft'
-          AND NOT EXISTS (SELECT 1 FROM json_each(local_agent_handoffs.memory_ids) AS entry
-            WHERE NOT EXISTS (SELECT 1 FROM local_project_memory AS m INNER JOIN local_agent_sessions AS source
-              ON source.local_session_id=m.source_session_id AND source.repository_id=m.repository_id AND source.state<>2
-              WHERE m.id=entry.value AND m.repository_id=local_agent_handoffs.repository_id AND m.status='active'))")
-            .bind(&handoff.id).bind(&handoff.repository_id).bind(target).execute(&self.pool).await?;
+        let result = sqlx::query(
+            "UPDATE local_agent_handoffs SET state='uncertain'
+             WHERE id=? AND repository_id=? AND target_session_id=? AND state='draft'
+               AND NOT EXISTS (
+                 SELECT 1 FROM json_each(local_agent_handoffs.memory_ids) AS entry
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM local_project_memory AS m
+                   LEFT JOIN local_project_memory_sources AS ms
+                     ON ms.memory_id = m.id AND ms.repository_id = m.repository_id
+                   LEFT JOIN local_agent_sessions AS source
+                     ON source.local_session_id = m.source_session_id
+                     AND source.repository_id = m.repository_id
+                     AND source.state <> 2
+                   WHERE m.id = entry.value
+                     AND m.repository_id = local_agent_handoffs.repository_id
+                     AND m.status = 'active'
+                     AND COALESCE(ms.origin_kind, 'user_decision') <> 'model_suggestion'
+                     AND COALESCE(ms.verification_status, 'verified') = 'verified'
+                     AND (
+                       COALESCE(ms.source_kind, 'session') <> 'session'
+                       OR source.local_session_id IS NOT NULL
+                     )
+                 )
+               )",
+        )
+        .bind(&handoff.id)
+        .bind(&handoff.repository_id)
+        .bind(target)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -218,11 +242,33 @@ impl LocalSnapshotStore {
         &self,
         handoff: &LocalAgentHandoff,
     ) -> Result<bool, SnapshotStoreError> {
-        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM json_each(?) AS entry WHERE NOT EXISTS (
-          SELECT 1 FROM local_project_memory AS m INNER JOIN local_agent_sessions AS source
-            ON source.local_session_id=m.source_session_id AND source.repository_id=m.repository_id AND source.state<>2
-          WHERE m.id=entry.value AND m.repository_id=? AND m.status='active'))")
-            .bind(&handoff.memory_ids).bind(&handoff.repository_id).fetch_one(&self.pool).await?)
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM json_each(?) AS entry
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM local_project_memory AS m
+                 LEFT JOIN local_project_memory_sources AS ms
+                   ON ms.memory_id = m.id AND ms.repository_id = m.repository_id
+                 LEFT JOIN local_agent_sessions AS source
+                   ON source.local_session_id = m.source_session_id
+                   AND source.repository_id = m.repository_id
+                   AND source.state <> 2
+                 WHERE m.id = entry.value
+                   AND m.repository_id = ?
+                   AND m.status = 'active'
+                   AND COALESCE(ms.origin_kind, 'user_decision') <> 'model_suggestion'
+                   AND COALESCE(ms.verification_status, 'verified') = 'verified'
+                   AND (
+                     COALESCE(ms.source_kind, 'session') <> 'session'
+                     OR source.local_session_id IS NOT NULL
+                   )
+               )
+             )",
+        )
+        .bind(&handoff.memory_ids)
+        .bind(&handoff.repository_id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Records that the provider reported a completed turn.

@@ -392,7 +392,7 @@ describe("project-native Codex conversations", () => {
     const topics = document.querySelectorAll<HTMLButtonElement>(".lead-topics button[title]");
     for (let i = 1; i <= 40; i++) {
       const start = performance.now();
-      fireEvent.click(topics[i + 1]);
+      fireEvent.click(topics[i]);
       switches.push(performance.now() - start);
       expect(store.snapshot().view).toBe(state.topics[i].id);
       fireEvent.change(input, { target: { value: "Message " + i } });

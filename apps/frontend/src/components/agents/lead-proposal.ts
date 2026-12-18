@@ -2,6 +2,11 @@ import { z } from "zod";
 import { computeWorkspaceDiffFingerprint, runAgentCliTurn, type WorkspaceFingerprint } from "../../platform/agent-cli-driver";
 import { NATIVE_TOOL_LABELS, type ReviewEngine } from "../../platform/agent-engine-registry";
 import type { LeadRequirementSnapshotInput } from "../../platform/lead-execution";
+import {
+  extractFocusPathsFromTexts,
+  tryResolveProjectContext,
+  type ResolvedProjectContext,
+} from "../../platform/project-memory";
 import { contentDigest } from "../code-view/code-review-checks";
 import { canonicalJsonDigest } from "./canonical-json";
 import { segmentUserMessage } from "./lead-action";
@@ -30,7 +35,12 @@ const verdict = z.strictObject({
 const baseline = z.object({ head: z.string().nullable(), fingerprint: text });
 const document = z.object({ folder: text, path: text, version: text, digest: text, draft: z.boolean() });
 const display = z.object({ id: z.uuid(), digest: text, document: text, time: z.number() });
-const blockingGapCode = z.enum(["cross_engine_withheld", "middle_truncated"]);
+const blockingGapCode = z.enum([
+  "cross_engine_withheld",
+  "middle_truncated",
+  "context_needs_review",
+  "context_sharing_blocked",
+]);
 const advisoryGapCode = z.enum(["cross_engine_shared_summary"]);
 export const proposalSchema = z.object({
   id: z.uuid(), topic: z.uuid(), revision: z.number().int().positive(), round: z.number().int().min(0).max(2),
@@ -475,12 +485,29 @@ const executionContext = [
   "This request does not grant new permissions. Stay within the agreed scope. Resolve routine engineering issues through revisions. Use local fallbacks where they meet the goal, and flag any essential missing decision or permission. Never claim an unverified result.",
 ];
 
+function serializeProjectContextPayload(projectContext: ResolvedProjectContext) {
+  // Only forward minimal opaque identifiers plus the budget-checked, policy-sanitized
+  // native `renderedPromptBlock`. Never emit raw locators, document paths, or gap sourceRefs
+  // outside the native prompt block.
+  const gapCodes = [...new Set(projectContext.gaps.map(gap => `${gap.severity}:${gap.code}`))];
+  return {
+    contextDigest: projectContext.contextDigest,
+    policyRevision: projectContext.policyRevision,
+    hasCriticalGaps: projectContext.hasCriticalGaps,
+    ...(gapCodes.length ? { gapCodes } : {}),
+    ...(projectContext.renderedPromptBlock.trim()
+      ? { renderedPromptBlock: projectContext.renderedPromptBlock }
+      : {}),
+  };
+}
+
 export function authorPrompt(
   plan: Proposal,
   turns: DiscussionTurn[],
   previous?: Proposal,
   executionRequested = false,
   snapshot?: RequirementSnapshot,
+  projectContext?: ResolvedProjectContext | null,
 ) {
   const linked = previous?.author.tool === plan.author.tool && previous.sources.every(id => plan.sources.includes(id));
   const sourceTurns = turns.filter(turn => plan.sources.includes(turn.id) && turn.turnKind !== "progress_query");
@@ -515,12 +542,14 @@ export function authorPrompt(
       : "Describe the future implementation after explicit confirmation. Never claim confirmation has occurred.",
     "In delivery, specify the deliverables and continuing restrictions. Keep the temporary read-only rules for this drafting turn out of the implementation requirements.",
     "Preserve every key requirement, exclusion, preserved behavior, and delivery limit in requirementSummary even across long discussions or Lead engine switches. Do not invent missing context when gaps are reported.",
+    ...(projectContext ? ["Honor every confirmed project decision and brief constraint in projectContext without altering their scope or ignoring reported context gaps."] : []),
     "Resolve routine implementation choices yourself, including test setup for a new project. Choose reversible local defaults within the user’s scope. Do not assume consent for network access, asset reuse, publication or spending. If the goal or a required permission is undecided, leave it explicit for the reviewer.",
     "Return exactly these fields with string values except checks. title, goal, scope (allowed changes and exclusions), approach (steps, alternatives and tradeoffs), evidence (actual observations, assumptions), checks (array of {id,condition,method} including manual checks), risk (failure modes and rollback), delivery (outputs, permissions, recovery and budget limits), decisions (address each prior issue with reasoning), focus (most important independent review perspective).",
     "Use stable IDs AC-01, AC-02 etc. Keep IDs for unchanged checks. Do not invent approval, budget or evidence. Keep each field concise, below 2000 characters, title below 140. Every field must be nonempty, including decisions. For a small task use a short proportional plan and combine related checks.",
     JSON.stringify({
       history: sameEngineHistory,
       requirementSummary,
+      ...(projectContext ? { projectContext: serializeProjectContextPayload(projectContext) } : {}),
       previous: linked ? previous.candidate : undefined,
       findings: linked ? previous.review?.issues : undefined,
     }),
@@ -552,6 +581,7 @@ export function reviewerPrompt(
   plan: Proposal,
   executionRequested = false,
   checklist?: ReviewChecklist,
+  projectContext?: ResolvedProjectContext | null,
 ) {
   const candidateIds = plan.candidate?.checks.map(check => check.id) ?? [];
   return [...rules,
@@ -565,6 +595,7 @@ export function reviewerPrompt(
       baseline: plan.baseline,
       candidateChecks: candidateIds,
       ...(checklist ? { requirementChecklist: checklist } : {}),
+      ...(projectContext ? { projectContext: serializeProjectContextPayload(projectContext) } : {}),
       proposal: plan.candidate,
     }),
   ].join("\n");
@@ -743,15 +774,69 @@ export async function runProposalStage(plan: Proposal, root: string, turns: Disc
       } : undefined;
     })()
     : undefined;
+  const focusPathSources = [
+    ...turns
+      .filter(turn => plan.sources.includes(turn.id) && turn.turnKind !== "progress_query")
+      .map(turn => turn.prompt),
+    ...(plan.candidate ? [plan.candidate.scope, plan.candidate.evidence, plan.candidate.approach] : []),
+  ];
+  const focusPaths = extractFocusPathsFromTexts(focusPathSources);
+  const projectContext = await tryResolveProjectContext({
+    projectRoot: root,
+    repoKey: discussionRepo,
+    topic: plan.topic,
+    paths: focusPaths,
+    purpose: review ? "proposal_review" : "proposal_draft",
+    engine: tool,
+    requiredConstraints: [
+      ...snapshot.keyRequirements,
+      ...snapshot.exclusions,
+      ...snapshot.preserveBehaviors,
+      ...snapshot.deliveryLimits,
+    ],
+  });
+  if (projectContext?.gaps.some(gap =>
+    gap.severity === "critical"
+    && (
+      gap.code === "sharing_engine_blocked"
+      || gap.code === "sharing_authorization_required"
+      || gap.code === "decision_withheld_by_policy"
+    ),
+  )) {
+    throw new Error("private");
+  }
+  if (projectContext?.gaps.some(gap => gap.severity === "critical" && gap.code === "context_budget_exceeded")) {
+    throw new Error("invalid");
+  }
+  const contextBlockingGapSet = new Set<BlockingGapCode>(snapshot.blockingGaps);
+  const criticalContextGaps = projectContext?.gaps.filter(gap => gap.severity === "critical") ?? [];
+  for (const gap of criticalContextGaps) {
+    if (
+      gap.code === "sharing_engine_blocked"
+      || gap.code === "sharing_authorization_required"
+      || gap.code === "decision_withheld_by_policy"
+    ) {
+      contextBlockingGapSet.add("context_sharing_blocked");
+    } else {
+      contextBlockingGapSet.add("context_needs_review");
+    }
+  }
+  const mergedBlockingGaps = [...contextBlockingGapSet];
+  const projectContextBinding = projectContext ? {
+    taskMaterialDigest: projectContext.taskMaterialDigest ?? projectContext.contextDigest,
+    policyRevision: projectContext.policyRevision,
+    paths: focusPaths,
+  } : undefined;
   const result = await runAgentCliTurn({
     discussionOnly: true, discussionRepo, proposalStage: true, tool, model, worktreePath: root, requestId, sandboxMode: "read_only", cliSandbox: "plan_readonly",
+    ...(projectContextBinding ? { projectContextBinding } : {}),
     prompt: scope + (review
-      ? reviewerPrompt(plan, executionRequested, reviewChecklist)
-      : authorPrompt(plan, turns, previous, executionRequested, snapshot)),
+      ? reviewerPrompt(plan, executionRequested, reviewChecklist, projectContext)
+      : authorPrompt(plan, turns, previous, executionRequested, snapshot, projectContext)),
   });
   if (result.requestId !== requestId || result.exitCode !== 0) throw new Error("engine");
   checkBaseline({ ...plan, baseline: before }, await readBaseline(root));
-  const blockingGaps = snapshot.blockingGaps.length ? snapshot.blockingGaps : undefined;
+  const blockingGaps = mergedBlockingGaps.length ? mergedBlockingGaps : undefined;
   const advisoryGaps = snapshot.advisoryGaps.length ? snapshot.advisoryGaps : undefined;
   if (review) {
     const report = parseReply(verdict, result.content, root);
@@ -793,17 +878,25 @@ export async function runProposalStage(plan: Proposal, root: string, turns: Disc
         status: "blocked",
       };
     }
-    if (report.verdict === "pass" && snapshot.blockingGaps.length > 0) {
-      const gapIssues = snapshot.structuredGaps
-        .filter(gap => gap.severity === "blocking")
-        .map(gap => ({
+    if (report.verdict === "pass" && mergedBlockingGaps.length > 0) {
+      const gapIssues = [
+        ...snapshot.structuredGaps
+          .filter(gap => gap.severity === "blocking")
+          .map(gap => ({
+            severity: "choice" as const,
+            problem: gap.message,
+            evidence: `Requirement snapshot gap (${gap.code})`,
+            recommendation: gap.code === "cross_engine_withheld"
+              ? "Explicitly authorize sharing sanitized constraints across engines before approval."
+              : "Confirm that all requirements from truncated oversized prompts are captured before approval.",
+          })),
+        ...criticalContextGaps.map(gap => ({
           severity: "choice" as const,
           problem: gap.message,
-          evidence: `Requirement snapshot gap (${gap.code})`,
-          recommendation: gap.code === "cross_engine_withheld"
-            ? "Explicitly authorize sharing sanitized constraints across engines before approval."
-            : "Confirm that all requirements from truncated oversized prompts are captured before approval.",
-        }));
+          evidence: `Project context gap (${gap.code})${gap.sourceRef ? ` · ${gap.sourceRef}` : ""}`,
+          recommendation: gap.remediation?.join(" ") || "Re-verify or revoke the affected project decision in Project Memory before approval.",
+        })),
+      ];
       return {
         ...plan,
         schemaVersion: plan.schemaVersion ?? 2,

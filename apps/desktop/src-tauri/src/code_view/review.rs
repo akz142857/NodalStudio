@@ -56,24 +56,24 @@ pub(crate) struct ReviewState(Mutex<ReviewSession>);
 
 impl ReviewState {
     pub(crate) fn matches_agent_project(&self, app: &AppHandle, root: &Path, key: &str) -> bool {
+        self.agent_project_repo_key(app, root).as_deref() == Some(key)
+    }
+
+    pub(crate) fn agent_project_repo_key(&self, app: &AppHandle, root: &Path) -> Option<String> {
+        let normalized = crate::file_access::normalize_path(root);
         if let Ok(Some(project)) = self.current()
-            && crate::file_access::normalize_path(&project.root) == root
-            && project.info.repo_key == key
+            && crate::file_access::normalize_path(&project.root) == normalized
         {
-            return true;
+            return Some(project.info.repo_key.clone());
         }
-        let Ok((dir, identity)) = Repository::open_directory(root, None) else {
-            return false;
-        };
+        let (dir, identity) = Repository::open_directory(&normalized, None).ok()?;
         let folder = ProjectFolderIdentity::from_directory(&dir, identity);
-        let Ok(_lock) = CATALOG_LOCK.lock() else {
-            return false;
-        };
+        let _lock = CATALOG_LOCK.lock().ok()?;
         app.path()
             .app_data_dir()
             .ok()
             .and_then(|dir| ProjectCatalog::load(&dir.join("code-review-projects.json")).ok())
-            .is_some_and(|catalog| catalog.review_key(root, &folder) == Some(key))
+            .and_then(|catalog| catalog.review_key(&normalized, &folder).map(str::to_owned))
     }
 
     #[cfg(not(feature = "mac-app-store"))]

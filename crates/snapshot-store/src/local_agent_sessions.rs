@@ -816,8 +816,53 @@ async fn replace_observed_session(
         .await?;
     sqlx::query("UPDATE local_agent_handoffs SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
         .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
-    sqlx::query("UPDATE local_project_memory SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
-        .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE local_project_memory SET source_session_id=?
+         WHERE repository_id=? AND source_session_id=? AND source_session_id<>''
+           AND NOT EXISTS (
+             SELECT 1 FROM local_project_memory_sources AS ms
+             WHERE ms.memory_id = local_project_memory.id
+               AND ms.repository_id = local_project_memory.repository_id
+               AND ms.source_kind <> 'session'
+           )",
+    )
+    .bind(to)
+    .bind(&retained.repository_id)
+    .bind(from)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE local_project_memory_sources SET source_ref=?
+         WHERE repository_id=? AND source_kind='session' AND source_ref=?",
+    )
+    .bind(to)
+    .bind(&retained.repository_id)
+    .bind(from)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM local_project_context_sessions
+         WHERE repository_id=? AND local_session_id=?
+           AND EXISTS (
+             SELECT 1 FROM local_project_context_sessions
+             WHERE repository_id=? AND local_session_id=?
+           )",
+    )
+    .bind(&retained.repository_id)
+    .bind(from)
+    .bind(&retained.repository_id)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE local_project_context_sessions SET local_session_id=?
+         WHERE repository_id=? AND local_session_id=?",
+    )
+    .bind(to)
+    .bind(&retained.repository_id)
+    .bind(from)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("DELETE FROM local_agent_sessions WHERE local_session_id=?")
         .bind(from)
         .execute(&mut **tx)

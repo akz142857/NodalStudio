@@ -11,6 +11,11 @@ import type { ProjectPipeline } from "../../platform/agent-pipeline";
 import type { AgentNativeTool, ReviewEngine, PipelineEngine } from "../../platform/agent-engine-registry";
 import type { LiveTurnStream } from "./state/agent-turns-store";
 import { parseAgentError } from "../../platform/agent-models";
+import {
+  extractFocusPathsFromTexts,
+  tryResolveProjectContext,
+  type ResolvedProjectContext,
+} from "../../platform/project-memory";
 import { batchUpsertWorkspaceRecords, listWorkspaceRecords, type UpsertWorkspaceRecordInput } from "../../platform/workspace-records";
 
 type Topic = { id: string; title: string };
@@ -88,7 +93,19 @@ function historyEntry(item: DiscussionTurn) {
   return entry;
 }
 
-export function discussionPrompt(turn: DiscussionTurn, turns: DiscussionTurn[], plans: Proposal[] = [], host: LeadContext = { canExecute: false }) {
+function formatProjectContextForPrompt(projectContext?: ResolvedProjectContext | null): string {
+  // Never re-serialize raw brief/decision/document structs in the renderer; rely strictly on the
+  // policy-sanitized prompt block assembled by the native resolver.
+  return projectContext?.renderedPromptBlock.trim() ?? "";
+}
+
+export function discussionPrompt(
+  turn: DiscussionTurn,
+  turns: DiscussionTurn[],
+  plans: Proposal[] = [],
+  host: LeadContext = { canExecute: false },
+  projectContext?: ResolvedProjectContext | null,
+) {
   const plan = latestProposal(plans, turn.topic);
   const sources = new Set(plan?.candidate && plan.author.tool === turn.tool ? plan.sources : []);
   const recent: string[] = [];
@@ -105,6 +122,10 @@ export function discussionPrompt(turn: DiscussionTurn, turns: DiscussionTurn[], 
     }
   }
   const history = ["History (question, reply, host status)", "[" + recent.reverse().join(",") + "]"];
+  const contextBlock = formatProjectContextForPrompt(projectContext);
+  if (contextBlock) {
+    history.push("Project context (confirmed decisions, brief, scoped docs, gaps)", contextBlock);
+  }
   if (earlierSameEngine.length) {
     const summary = extractStructuredConstraints(earlierSameEngine.reverse(), turn.topic, turn.tool);
     if (
@@ -447,9 +468,45 @@ export async function loadDiscussion(repoKey: string, root: string) {
       update(id, { answer: output });
     });
     try {
+      const topicTexts = state.turns
+        .filter(item => item.topic === turn.topic && item.status !== "stopped")
+        .map(item => item.prompt);
+      const focusPaths = extractFocusPathsFromTexts([...topicTexts, turn.prompt]);
+      const projectContext = await tryResolveProjectContext({
+        projectRoot: root,
+        repoKey,
+        topic: turn.topic,
+        paths: focusPaths,
+        purpose: "discussion",
+        engine: turn.tool,
+        currentInstruction: turn.prompt,
+      });
+      const sharingBlock = projectContext?.gaps.find(gap =>
+        gap.severity === "critical"
+        && (
+          gap.code === "sharing_engine_blocked"
+          || gap.code === "sharing_authorization_required"
+          || gap.code === "decision_withheld_by_policy"
+        ),
+      );
+      if (sharingBlock) {
+        throw new Error(`sharing_blocked::${sharingBlock.message}`);
+      }
+      const budgetBlock = projectContext?.gaps.find(gap =>
+        gap.severity === "critical" && gap.code === "context_budget_exceeded",
+      );
+      if (budgetBlock) {
+        throw new Error(`context_blocked::${budgetBlock.message}`);
+      }
+      const projectContextBinding = projectContext ? {
+        taskMaterialDigest: projectContext.taskMaterialDigest ?? projectContext.contextDigest,
+        policyRevision: projectContext.policyRevision,
+        paths: focusPaths,
+      } : undefined;
       const result = await runAgentCliTurn({
         discussionOnly: true, discussionRepo: repoKey, requestId: id, tool: turn.tool, model: turn.model, worktreePath: root,
-        prompt: discussionPrompt(turn, state.turns, state.proposals, host), sandboxMode: "read_only", cliSandbox: "plan_readonly",
+        prompt: discussionPrompt(turn, state.turns, state.proposals, host, projectContext), sandboxMode: "read_only", cliSandbox: "plan_readonly",
+        ...(projectContextBinding ? { projectContextBinding } : {}),
       });
       if (result.requestId !== id || result.exitCode || !result.content.trim()) throw new Error("empty_reply");
       if (stopping.has(id)) {

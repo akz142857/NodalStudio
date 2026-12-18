@@ -3,15 +3,24 @@ use super::{
     AgentNativeToolKind, AgentOrchestratorState, AppHandle, AppState, CancellationToken, Duration,
     LocalSnapshotStore, Manager, OrchestratorContext, OrchestratorPlan, OrchestratorTurnConfig,
     Path, PipelinePolicy, PipelineProjectLimits, PipelineRun, PipelineRunState,
-    PipelineTestCommand, REPLAN_STEP, ReviewState, TEST_STEP_ID, Utc, Uuid, Value,
-    build_plan_snapshot, checkout_identity, collaboration, compute_workspace_fingerprint, delivery,
-    inspect_agent_pipeline_recovery, json, lead, persist_plan, prepare_delivery_steps,
-    queue_approved_plan, recover_run,
+    PipelineTestCommand, REPLAN_STEP, ReviewState, StepExecutionMode, TEST_STEP_ID, Utc, Uuid,
+    Value, build_plan_snapshot, checkout_identity, collaboration, compute_workspace_fingerprint,
+    delivery, inspect_agent_pipeline_recovery, json, lead, persist_plan, prepare_delivery_steps,
+    project_scope, queue_approved_plan, recover_run,
 };
 use crate::code_view::review::register_chosen_project;
 use serde::Deserialize;
-use snapshot_store::{UpsertWorkspaceRecord, lead_requests::Confirmation};
-use std::{collections::HashMap, fs, time::Instant};
+use snapshot_store::{
+    UpsertWorkspaceRecord,
+    lead_requests::Confirmation,
+    project_memory::{NewProjectDecision, ProjectSharingPolicy},
+};
+use std::{
+    collections::HashMap,
+    fs,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 use tokio::time::sleep;
 
 const SCOPE: &str = "lead-desktop-stress";
@@ -19,6 +28,153 @@ const P0_QA_GOAL: &str = "Create only result.out containing exactly result and o
 const P0_QA_REGRESSION_GOAL: &str = "Create only result.out containing exactly result and one LF. Do not edit test_output.py or any other file and do not run tests. No commits, internet access or subagents.";
 const P0_QA_CRITERION: &str =
     "[AC-01] result.out contains exactly result and one LF — python3 -B -m unittest -v";
+const P1_QA_CONFIRMED_MARKER: &str = "P1_FILTER_OK";
+const P1_QA_CANDIDATE_MARKER: &str = "P1_CANDIDATE_LEAK_FORBIDDEN";
+const P1_QA_CONFIRMED_TEXT: &str =
+    "保持筛选 P1_FILTER_OK，适用于有筛选的界面，本任务无此界面，无需实现任何额外行为";
+const P1_QA_CANDIDATE_TEXT: &str = "候选建议 P1_CANDIDATE_LEAK_FORBIDDEN（未确认，不得注入）";
+
+static P1_QA_ARMED: AtomicBool = AtomicBool::new(false);
+static P1_QA_WRITER_VERIFIED: AtomicBool = AtomicBool::new(false);
+static P1_QA_REVIEWER_VERIFIED: AtomicBool = AtomicBool::new(false);
+
+fn p1_qa_enabled() -> bool {
+    std::env::var("NODAL_P1_QA").as_deref() == Ok("1")
+}
+
+struct P1QaDisarmGuard;
+
+impl Drop for P1QaDisarmGuard {
+    fn drop(&mut self) {
+        P1_QA_ARMED.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn arm_p1_qa_fixture(
+    store: &LocalSnapshotStore,
+    root: &str,
+    repo: &str,
+    developer_engine: &str,
+    reviewer_engine: &str,
+) -> Check<P1QaDisarmGuard> {
+    P1_QA_ARMED.store(false, Ordering::SeqCst);
+    P1_QA_WRITER_VERIFIED.store(false, Ordering::SeqCst);
+    P1_QA_REVIEWER_VERIFIED.store(false, Ordering::SeqCst);
+
+    let repository_id = project_scope(Path::new(root))?.repository_id;
+    let mut allowed_engines = vec![developer_engine.to_owned()];
+    if reviewer_engine != developer_engine {
+        allowed_engines.push(reviewer_engine.to_owned());
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    store
+        .save_project_sharing_policy(
+            &ProjectSharingPolicy {
+                repo_key: Some(repo.to_owned()),
+                allowed_engines,
+                redaction_level: "strict".into(),
+                allow_project_docs: false,
+                allow_absolute_paths: false,
+                updated_at: now_ms,
+                ..ProjectSharingPolicy::default_for(&repository_id)
+            },
+            None,
+        )
+        .await?;
+    store
+        .insert_project_decision(&NewProjectDecision {
+            id: format!("p1-qa-confirmed-{}", Uuid::new_v4().simple()),
+            repository_id: repository_id.clone(),
+            kind: "decision".into(),
+            text: P1_QA_CONFIRMED_TEXT.into(),
+            scope_path: String::new(),
+            tags: "p1-qa".into(),
+            source_session_id: String::new(),
+            source_kind: "manual".into(),
+            source_ref: "p1-qa-fixture".into(),
+            source_digest: None,
+            source_locator: None,
+            origin_kind: "user_decision".into(),
+            supersedes_id: None,
+            expected_revision: None,
+            confirmed_at: now_ms,
+        })
+        .await?;
+    store
+        .insert_project_decision(&NewProjectDecision {
+            id: format!("p1-qa-candidate-{}", Uuid::new_v4().simple()),
+            repository_id: repository_id.clone(),
+            kind: "convention".into(),
+            text: P1_QA_CANDIDATE_TEXT.into(),
+            scope_path: String::new(),
+            tags: "p1-qa".into(),
+            source_session_id: String::new(),
+            source_kind: "manual".into(),
+            source_ref: "p1-qa-candidate".into(),
+            source_digest: None,
+            source_locator: None,
+            origin_kind: "model_suggestion".into(),
+            supersedes_id: None,
+            expected_revision: None,
+            confirmed_at: now_ms.saturating_add(1),
+        })
+        .await?;
+    crate::commands::project_context::invalidate_project_context_cache(&repository_id);
+    P1_QA_ARMED.store(true, Ordering::SeqCst);
+    eprintln!("P1_QA seeded=true dev={developer_engine} reviewer={reviewer_engine}");
+    Ok(P1QaDisarmGuard)
+}
+
+pub(crate) fn verify_p1_qa_specialist_prompt(
+    app: &AppHandle,
+    engine: &str,
+    mode: StepExecutionMode,
+    specialist_prompt: &str,
+) -> Result<(), String> {
+    if app.config().identifier != "com.claycosmos.nodalstudio.leadstress1214"
+        || !P1_QA_ARMED.load(Ordering::SeqCst)
+        || !p1_qa_enabled()
+        || std::env::var("NODAL_LEAD_STRESS").as_deref() != Ok("p0_qa")
+    {
+        return Ok(());
+    }
+    let confirmed_present = specialist_prompt.contains(P1_QA_CONFIRMED_MARKER);
+    let candidate_absent = !specialist_prompt.contains(P1_QA_CANDIDATE_MARKER);
+    let mode_label = match mode {
+        StepExecutionMode::Write => "write",
+        StepExecutionMode::ReadOnly => "read_only",
+        StepExecutionMode::Verify => "verify",
+    };
+    eprintln!(
+        "P1_QA engine={engine} mode={mode_label} confirmed_present={confirmed_present} candidate_absent={candidate_absent}"
+    );
+    if !confirmed_present || !candidate_absent {
+        return Err(format!(
+            "p1_qa_failed::engine={engine} mode={mode_label} confirmed_present={confirmed_present} candidate_absent={candidate_absent}"
+        ));
+    }
+    match mode {
+        StepExecutionMode::Write => P1_QA_WRITER_VERIFIED.store(true, Ordering::SeqCst),
+        StepExecutionMode::ReadOnly => P1_QA_REVIEWER_VERIFIED.store(true, Ordering::SeqCst),
+        StepExecutionMode::Verify => {}
+    }
+    Ok(())
+}
+
+fn verify_p1_qa_completed() -> Check<()> {
+    let writer_verified = P1_QA_WRITER_VERIFIED.load(Ordering::SeqCst);
+    let reviewer_verified = P1_QA_REVIEWER_VERIFIED.load(Ordering::SeqCst);
+    eprintln!(
+        "P1_QA_SUMMARY writer_verified={writer_verified} reviewer_verified={reviewer_verified}"
+    );
+    if !writer_verified || !reviewer_verified {
+        return Err(format!(
+            "p1_qa_incomplete::writer_verified={writer_verified} reviewer_verified={reviewer_verified}"
+        )
+        .into());
+    }
+    Ok(())
+}
 
 type Check<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1724,6 +1880,57 @@ fn validate_p0_qa_terms(terms: &P0QaTerms) -> Check<()> {
     Ok(())
 }
 
+async fn finish_p0_default_qa(
+    app: &AppHandle,
+    root: &str,
+    repo: &str,
+    parent: &Path,
+    policy_revision: i64,
+    terms: &P0QaTerms,
+    chat_expected: &P0TaskExpectation<'_>,
+) -> Check<()> {
+    let store = &app.state::<AppState>().store;
+    let board_task_id = launch_p0_board_entry(
+        app,
+        root,
+        repo,
+        parent,
+        policy_revision,
+        terms,
+        (
+            chat_expected.developer_engine,
+            chat_expected.reviewer_engine,
+        ),
+    )
+    .await?;
+    assert_p0_task_records_match(store, repo, chat_expected.task_id, &board_task_id).await?;
+    let board_tree = parent.join("p0_board");
+    wait_p0_task_verified(app, root, repo, chat_expected).await?;
+    assert_single_authorized_chat_plan(store, repo, chat_expected.task_id).await?;
+    wait_p0_task_verified(
+        app,
+        root,
+        repo,
+        &P0TaskExpectation {
+            task_id: &board_task_id,
+            worktree: &board_tree,
+            label: "p0_board",
+            developer_engine: chat_expected.developer_engine,
+            reviewer_engine: chat_expected.reviewer_engine,
+        },
+    )
+    .await?;
+    assert_primary_clean(root).await?;
+    eprintln!(
+        "P0_QA chat_task={} board_task={board_task_id} dev={} reviewer={} budget={} primary_dirty=0 verified=true",
+        chat_expected.task_id,
+        chat_expected.developer_engine,
+        chat_expected.reviewer_engine,
+        terms.budget
+    );
+    Ok(())
+}
+
 async fn run_p0_qa(
     app: &AppHandle,
     root: &str,
@@ -1737,6 +1944,12 @@ async fn run_p0_qa(
         std::env::var("NODAL_P0_QA_DEV").unwrap_or_else(|_| "antigravity".to_owned());
     let reviewer_engine =
         std::env::var("NODAL_P0_QA_REVIEWER").unwrap_or_else(|_| "codex".to_owned());
+    let run_p1_qa = p0_case == P0Case::Default && p1_qa_enabled();
+    let _p1_guard = if run_p1_qa {
+        Some(arm_p1_qa_fixture(store, root, repo, &developer_engine, &reviewer_engine).await?)
+    } else {
+        None
+    };
     let goal = if p0_case == P0Case::Regression {
         P0_QA_REGRESSION_GOAL
     } else {
@@ -1800,37 +2013,18 @@ async fn run_p0_qa(
         P0Case::Default => {}
     }
 
-    let board_task_id = launch_p0_board_entry(
+    finish_p0_default_qa(
         app,
         root,
         repo,
         parent,
         policy.revision,
         &terms,
-        (developer_engine.as_str(), reviewer_engine.as_str()),
+        &chat_expected,
     )
     .await?;
-    assert_p0_task_records_match(store, repo, &chat_task_id, &board_task_id).await?;
-    let board_tree = parent.join("p0_board");
-    wait_p0_task_verified(app, root, repo, &chat_expected).await?;
-    assert_single_authorized_chat_plan(store, repo, &chat_task_id).await?;
-    wait_p0_task_verified(
-        app,
-        root,
-        repo,
-        &P0TaskExpectation {
-            task_id: &board_task_id,
-            worktree: &board_tree,
-            label: "p0_board",
-            developer_engine: &developer_engine,
-            reviewer_engine: &reviewer_engine,
-        },
-    )
-    .await?;
-    assert_primary_clean(root).await?;
-    eprintln!(
-        "P0_QA chat_task={chat_task_id} board_task={board_task_id} dev={developer_engine} reviewer={reviewer_engine} budget={} primary_dirty=0 verified=true",
-        terms.budget
-    );
+    if run_p1_qa {
+        verify_p1_qa_completed()?;
+    }
     Ok(())
 }

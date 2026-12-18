@@ -62,6 +62,7 @@ const NON_BLOCKING_COMMANDS = new Set<string>([
   "code_review_pr_diff_files",
   "code_review_read_pr_template",
   "resolve_code_review_file_path",
+  "resolve_agent_project_context",
   "stream_code_review_search",
   "run_code_eslint",
   // Read-only GitHub queries.

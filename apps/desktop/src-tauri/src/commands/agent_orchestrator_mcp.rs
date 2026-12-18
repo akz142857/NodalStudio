@@ -2410,7 +2410,7 @@ async fn process_single_jsonrpc(
                     biased;
                     () = lifecycle.cancelled() => Err("Agent session closed for factory reset.".into()),
                     () = ctx.cancel_token.cancelled() => Err("Lead agent session was cancelled.".into()),
-                    result = execute_mcp_tool(state, ctx, tool_name, args) => result,
+                    result = Box::pin(execute_mcp_tool(state, ctx, tool_name, args)) => result,
                 }
             } else {
                 Err("Orchestrator context not found or expired.".into())
@@ -2684,8 +2684,8 @@ async fn execute_mcp_tool(
 ) -> Result<Value, String> {
     match tool_name {
         "nodal_roster_list" => handle_tool_roster_list(state, ctx).await,
-        "nodal_plan_upsert" => handle_tool_plan_upsert(state, ctx, args).await,
-        "nodal_step_dispatch" => handle_tool_step_dispatch(state, ctx, args).await,
+        "nodal_plan_upsert" => Box::pin(handle_tool_plan_upsert(state, ctx, args)).await,
+        "nodal_step_dispatch" => Box::pin(handle_tool_step_dispatch(state, ctx, args)).await,
         "nodal_artifact_read" => handle_tool_artifact_read(state, ctx, args).await,
         "nodal_ask_human" => handle_tool_ask_human(state, ctx, args).await,
         "nodal_task_verdict" => handle_tool_task_verdict(state, ctx, args).await,
@@ -3616,9 +3616,8 @@ async fn handle_tool_plan_upsert(
     }))
 }
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(feature = "mac-app-store", allow(dead_code))]
 fn build_specialist_prompt(
     member: &OrchestratorRosterMember,
     lead_label: &str,
@@ -3629,6 +3628,35 @@ fn build_specialist_prompt(
     constraints: &[String],
     focus_paths: &[String],
     fp: &WorkspaceFingerprint,
+) -> String {
+    build_specialist_prompt_with_context(
+        member,
+        lead_label,
+        mode,
+        title,
+        goal,
+        acceptance_criteria,
+        constraints,
+        focus_paths,
+        fp,
+        None,
+    )
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "mac-app-store", allow(dead_code))]
+pub(crate) fn build_specialist_prompt_with_context(
+    member: &OrchestratorRosterMember,
+    lead_label: &str,
+    mode: StepExecutionMode,
+    title: &str,
+    goal: &str,
+    acceptance_criteria: &[String],
+    constraints: &[String],
+    focus_paths: &[String],
+    fp: &WorkspaceFingerprint,
+    project_context: Option<&str>,
 ) -> String {
     let mut sections = vec![super::agent_cli_driver::OWNERSHIP.to_owned()];
     sections.push(format!(
@@ -3723,6 +3751,10 @@ fn build_specialist_prompt(
             .collect::<Vec<_>>()
             .join("\n");
         sections.push(format!("### Focus Files / Scope\n{list}"));
+    }
+
+    if let Some(context_block) = project_context.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("### Project Context & Decisions\n{context_block}"));
     }
 
     sections.join("\n\n")
@@ -3891,6 +3923,7 @@ struct PreparedStepDispatch<'a> {
     acceptance_criteria: Vec<String>,
     constraints: Vec<String>,
     focus_paths: Vec<String>,
+    project_context: Option<String>,
     compare_engine: AgentNativeToolKind,
     #[cfg(not(feature = "mac-app-store"))]
     pipeline: Option<&'a pipeline::Execution>,
@@ -4166,6 +4199,89 @@ async fn handle_tool_step_dispatch(
         emit_orchestrator_event(state, resolved).await;
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    let resolved_project_context = {
+        let store = state.store.read().await.clone();
+        let root_path = Path::new(&ctx.worktree_path);
+        if let Some(store) = store
+            && root_path.is_dir()
+        {
+            let repo_id = super::local_agent_sessions::project_scope(root_path)?.repository_id;
+            let engine_name = target_tool.id();
+            super::project_context::ensure_engine_sharing_allowed(
+                &store,
+                &repo_id,
+                engine_name,
+                ctx.attached_database_source_id,
+            )
+            .await?;
+            let purpose = match mode {
+                StepExecutionMode::Write => super::project_context::ContextPurpose::Implementation,
+                StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
+                    super::project_context::ContextPurpose::CodeReview
+                }
+            };
+            let session_binding_key = member
+                .provider_session_id
+                .as_deref()
+                .filter(|sid| !sid.is_empty())
+                .map(|sid| format!("provider:{engine_name}:{sid}"));
+            let task_rev_opt = dispatch_plan_version.and_then(|v| i64::try_from(v).ok());
+            let resolved = super::project_context::resolve_project_context_core(
+                &store,
+                &repo_id,
+                root_path,
+                &super::project_context::ResolveProjectContextInput {
+                    project_root: ctx.worktree_path.clone(),
+                    repo_key: Some(ctx.config.repo_key.clone()),
+                    topic: None,
+                    task_id: plan_id.clone(),
+                    task_revision: task_rev_opt,
+                    paths: focus_paths.clone(),
+                    purpose,
+                    engine: engine_name.to_owned(),
+                    budget_bytes: None,
+                    local_session_id: session_binding_key,
+                    current_instruction: Some(goal.clone()),
+                    required_constraints: constraints.clone(),
+                },
+            )
+            .await?;
+            if resolved.has_critical_gaps {
+                let summary = resolved
+                    .gaps
+                    .iter()
+                    .filter(|gap| gap.severity == "critical")
+                    .map(|gap| format!("{}: {}", gap.code, gap.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!("context_blocked::{summary}"));
+            }
+            if let (Some(pid), Some(rev)) = (plan_id.as_deref(), task_rev_opt) {
+                super::project_context::pin_or_verify_task_context(&store, pid, rev, &resolved)
+                    .await?;
+            }
+            if member.provider_session_id.is_some() && !resolved.session_reusable {
+                return Err(format!(
+                    "session_context_invalidated::Cannot reuse specialist session because project context changed ({}).",
+                    resolved
+                        .session_invalidation_reason
+                        .as_deref()
+                        .unwrap_or("context_changed")
+                ));
+            }
+            if resolved.rendered_prompt_block.trim().is_empty() {
+                None
+            } else {
+                Some(resolved.rendered_prompt_block)
+            }
+        } else {
+            None
+        }
+    };
+    #[cfg(feature = "mac-app-store")]
+    let resolved_project_context: Option<String> = None;
+
     execute_prepared_step(
         state,
         ctx,
@@ -4181,6 +4297,7 @@ async fn handle_tool_step_dispatch(
             acceptance_criteria,
             constraints,
             focus_paths,
+            project_context: resolved_project_context,
             compare_engine,
             #[cfg(not(feature = "mac-app-store"))]
             pipeline: None,
@@ -4231,6 +4348,7 @@ async fn execute_prepared_step(
         acceptance_criteria,
         constraints,
         focus_paths,
+        project_context,
         compare_engine,
         #[cfg(not(feature = "mac-app-store"))]
         pipeline,
@@ -4374,6 +4492,23 @@ async fn execute_prepared_step(
     let target_tool = pipeline
         .and_then(|p| p.fallback.as_ref()?.engine)
         .unwrap_or(target_tool);
+    #[cfg(not(feature = "mac-app-store"))]
+    if !local_test {
+        let store = state.store.read().await.clone();
+        let root_path = Path::new(&ctx.worktree_path);
+        if let Some(store) = store
+            && root_path.is_dir()
+        {
+            let repo_id = super::local_agent_sessions::project_scope(root_path)?.repository_id;
+            let _ = super::project_context::ensure_engine_sharing_allowed(
+                &store,
+                &repo_id,
+                target_tool.id(),
+                ctx.attached_database_source_id,
+            )
+            .await?;
+        }
+    }
     let cross_engine = target_tool != compare_engine;
 
     let delegation_id = format!("dlg_{}", Uuid::new_v4().simple());
@@ -4429,7 +4564,7 @@ async fn execute_prepared_step(
         ))
         .await
     } else {
-        let mut specialist_prompt = build_specialist_prompt(
+        let mut specialist_prompt = build_specialist_prompt_with_context(
             member,
             &ctx.config.lead_label,
             mode,
@@ -4439,6 +4574,7 @@ async fn execute_prepared_step(
             &constraints,
             &focus_paths,
             &before_fp,
+            project_context.as_deref(),
         );
         let sandbox_mode = match mode {
             StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
@@ -4463,6 +4599,17 @@ async fn execute_prepared_step(
                  {specialist_prompt}"
             );
         }
+        #[cfg(all(
+            debug_assertions,
+            feature = "lead-desktop-qa",
+            not(feature = "mac-app-store")
+        ))]
+        pipeline::stress::verify_p1_qa_specialist_prompt(
+            &app,
+            target_tool.id(),
+            mode,
+            &specialist_prompt,
+        )?;
         let mut specialist_drop_guard = SpecialistCancelDropGuard {
             app: app.clone(),
             inner: state.clone(),

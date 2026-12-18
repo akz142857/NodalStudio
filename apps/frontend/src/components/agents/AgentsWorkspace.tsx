@@ -7483,6 +7483,7 @@ Task: `
 
       {visible && memorySessionId && selectedLocalSession?.localSessionId === memorySessionId && (
         <ProjectMemoryDialog projectRoot={sessionProjectRoot} sourceSessionId={memorySessionId}
+          engine={selectedLocalSession.engine} repoKey={repoKey || undefined}
           paths={selectedTask?.contextPaths ?? []} entries={projectMemory.data ?? []}
           onChange={async () => { clearHandoffStatus(); await projectMemory.refetch(); }} onDismiss={() => setMemorySessionId(undefined)} />
       )}

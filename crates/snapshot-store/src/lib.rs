@@ -38,7 +38,7 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 15;
+const LOCAL_SCHEMA_VERSION: i64 = 16;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -1023,7 +1023,12 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(source_ids_json) + LENGTH(payload_json)), 0) FROM local_requirement_snapshots) +
               (SELECT COALESCE(SUM(LENGTH(execution_json)), 0) FROM local_pipeline_plans) +
               (SELECT COALESCE(SUM(LENGTH(dependencies_json) + COALESCE(LENGTH(start_json), 0) + COALESCE(LENGTH(result_json), 0)), 0) FROM local_pipeline_runs) +
-              (SELECT COALESCE(SUM(LENGTH(kind) + COALESCE(LENGTH(detail), 0)), 0) FROM local_pipeline_events) AS semantic_bytes,
+              (SELECT COALESCE(SUM(LENGTH(kind) + COALESCE(LENGTH(detail), 0)), 0) FROM local_pipeline_events) +
+              (SELECT COALESCE(SUM(LENGTH(text) + LENGTH(scope_path) + LENGTH(tags)), 0) FROM local_project_memory) +
+              (SELECT COALESCE(SUM(LENGTH(source_ref) + COALESCE(LENGTH(source_digest), 0) + COALESCE(LENGTH(source_locator), 0) + COALESCE(LENGTH(verification_note), 0)), 0) FROM local_project_memory_sources) +
+              (SELECT COALESCE(SUM(LENGTH(goal) + LENGTH(principles) + LENGTH(scope_summary) + LENGTH(exclusions)), 0) FROM local_project_briefs) +
+              (SELECT COALESCE(SUM(LENGTH(scope_key) + LENGTH(context_digest) + LENGTH(memory_ids_json)), 0) FROM local_project_context_sessions) +
+              (SELECT COALESCE(SUM(LENGTH(decision_revisions_json) + LENGTH(context_digest)), 0) FROM local_project_task_context_pins) AS semantic_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM canvas_layouts) AS layout_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM sync_queue) AS sync_queue_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM app_settings) +
@@ -1033,7 +1038,8 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(rollout) + COALESCE(LENGTH(autonomy), 0)), 0) FROM local_pipeline_policy) +
               (SELECT COALESCE(SUM(LENGTH(limits_json)), 0) FROM local_pipeline_settings) +
               (SELECT COALESCE(SUM(LENGTH(command_json)), 0) FROM local_pipeline_test_commands) +
-              (SELECT COALESCE(SUM(LENGTH(config_json)), 0) FROM local_pipeline_packaging) AS settings_bytes,
+              (SELECT COALESCE(SUM(LENGTH(config_json)), 0) FROM local_pipeline_packaging) +
+              (SELECT COALESCE(SUM(LENGTH(allowed_engines_json) + LENGTH(redaction_level)), 0) FROM local_project_sharing_policy) AS settings_bytes,
               (SELECT COUNT(*) FROM schema_snapshots) AS snapshot_count,
               (SELECT COUNT(*) FROM sync_queue WHERE state IN ('pending', 'conflict')) AS pending_sync_count
             ",
@@ -1320,6 +1326,11 @@ impl LocalSnapshotStore {
             "DELETE FROM local_agent_session_cursors",
             "DELETE FROM local_agent_sessions",
             "DELETE FROM local_agent_handoffs",
+            "DELETE FROM local_project_task_context_pins",
+            "DELETE FROM local_project_context_sessions",
+            "DELETE FROM local_project_memory_sources",
+            "DELETE FROM local_project_briefs",
+            "DELETE FROM local_project_sharing_policy",
             "DELETE FROM local_project_memory",
             "DELETE FROM local_agent_legacy_claims",
             "DELETE FROM local_agent_legacy_snapshot WHERE raw_json != '{}'",

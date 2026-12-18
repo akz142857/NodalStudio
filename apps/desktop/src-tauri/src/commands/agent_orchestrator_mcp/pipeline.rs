@@ -752,6 +752,53 @@ async fn resolve_policy(
     Ok((policy, criteria))
 }
 
+fn validate_approved_plan(
+    ctx: &OrchestratorContext,
+    plan: &OrchestratorPlan,
+) -> Result<(), String> {
+    if !ctx.lead_tool.supports_pipeline()
+        || !supports_enforced_read_only(ctx.lead_tool)
+        || !plan.approved
+        || plan.approved_version != Some(plan.version)
+        || plan.approved_snapshot.as_ref()
+            != Some(&build_plan_snapshot(
+                &plan.repo_key,
+                &plan.worktree_path,
+                &plan.acceptance_criteria,
+                &plan.constraints,
+                &plan.steps,
+            ))
+    {
+        return Err(
+            "approval_required::A supported Lead and the current approved plan are required."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+async fn pin_approved_plan_context(
+    store: &LocalSnapshotStore,
+    project_path: &str,
+    checkout: &Path,
+    repo_key: &str,
+    task_id: &str,
+    config: &ExecutionConfig,
+) -> Result<(), String> {
+    let root_path = Path::new(project_path);
+    let scope = project_scope(root_path).or_else(|_| project_scope(checkout))?;
+    crate::commands::project_context::pin_approved_task_context(
+        store,
+        &scope.repository_id,
+        Some(repo_key),
+        root_path,
+        task_id,
+        i64::try_from(config.task_revision).unwrap_or(0),
+        &config.turn.context_files,
+    )
+    .await
+}
+
 pub(super) async fn queue_approved_plan(
     state: &McpInner,
     ctx: &OrchestratorContext,
@@ -776,24 +823,7 @@ pub(super) async fn queue_approved_plan(
         .ok_or("No project was selected.")?;
     let task_id = plan.task_id.clone().ok_or("A project task is required.")?;
     let plan_version = i64::try_from(plan.version).map_err(|_| "The plan version is invalid.")?;
-    if !ctx.lead_tool.supports_pipeline()
-        || !supports_enforced_read_only(ctx.lead_tool)
-        || !plan.approved
-        || plan.approved_version != Some(plan.version)
-        || plan.approved_snapshot.as_ref()
-            != Some(&build_plan_snapshot(
-                &plan.repo_key,
-                &plan.worktree_path,
-                &plan.acceptance_criteria,
-                &plan.constraints,
-                &plan.steps,
-            ))
-    {
-        return Err(
-            "approval_required::A supported Lead and the current approved plan are required."
-                .into(),
-        );
-    }
+    validate_approved_plan(ctx, plan)?;
     let checkout = normalize_path(Path::new(&plan.worktree_path));
     let identity = checkout_identity(&app, project_path, &plan.repo_key, &checkout).await?;
     if ctx.background_worktree_identity.as_deref() != Some(&identity) {
@@ -849,6 +879,15 @@ pub(super) async fn queue_approved_plan(
     submission.execution_json = serde_json::to_string(&config)
         .map_err(|_| "The queue configuration could not be saved.")?;
     let steps = approved_steps(plan, &config)?;
+    pin_approved_plan_context(
+        &store,
+        project_path,
+        &checkout,
+        &submission.repo_key,
+        &submission.task_id,
+        &config,
+    )
+    .await?;
     store
         .enqueue_pipeline(&submission, &steps)
         .await
@@ -1325,7 +1364,7 @@ async fn prepare_execution(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_step(
     app: &AppHandle,
     state: &McpInner,
@@ -1406,6 +1445,97 @@ async fn run_step(
         None
     };
     execution.prepare_fallback(step, &mut member, &mut context)?;
+    let resolved_project_context = if test_command.is_none() {
+        let context_purpose = match step.mode {
+            StepExecutionMode::Write if run.attempt > 1 => {
+                crate::commands::project_context::ContextPurpose::Rework
+            }
+            StepExecutionMode::Write => {
+                crate::commands::project_context::ContextPurpose::Implementation
+            }
+            StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
+                crate::commands::project_context::ContextPurpose::CodeReview
+            }
+        };
+        let actual_tool = execution
+            .fallback
+            .as_ref()
+            .and_then(|f| f.engine)
+            .unwrap_or(target_tool);
+        let actual_engine = engine_name(actual_tool);
+        let root_path = Path::new(&config.project_path);
+        let scope =
+            project_scope(root_path).or_else(|_| project_scope(Path::new(&plan.worktree_path)))?;
+        let _ = crate::commands::project_context::ensure_engine_sharing_allowed(
+            store,
+            &scope.repository_id,
+            actual_engine,
+            ctx.attached_database_source_id,
+        )
+        .await?;
+        let session_binding_key = member
+            .provider_session_id
+            .as_deref()
+            .filter(|sid| !sid.is_empty())
+            .map(|sid| format!("provider:{actual_engine}:{sid}"));
+        let task_rev_i64 = i64::try_from(config.task_revision).unwrap_or(0);
+        let resolved = crate::commands::project_context::resolve_project_context_core(
+            store,
+            &scope.repository_id,
+            root_path,
+            &crate::commands::project_context::ResolveProjectContextInput {
+                project_root: config.project_path.clone(),
+                repo_key: Some(submission.repo_key.clone()),
+                topic: None,
+                task_id: Some(submission.task_id.clone()),
+                task_revision: Some(task_rev_i64),
+                paths: ctx.config.context_files.clone(),
+                purpose: context_purpose,
+                engine: actual_engine.to_owned(),
+                budget_bytes: None,
+                local_session_id: session_binding_key,
+                current_instruction: Some(goal.clone()),
+                required_constraints: plan.constraints.clone(),
+            },
+        )
+        .await?;
+        if resolved.has_critical_gaps {
+            return Err(
+                "context_blocked::Project context has unresolved critical gaps (decisions needing review, budget overflow, or sharing policy restriction)."
+                    .into(),
+            );
+        }
+        // Verify the stable task material fingerprint pinned at approval time (catching drift
+        // between approval and first dispatch or mid-flight) while allowing same-revision
+        // implementation -> review -> rework transitions across engines.
+        crate::commands::project_context::pin_or_verify_task_context(
+            store,
+            &submission.task_id,
+            task_rev_i64,
+            &resolved,
+        )
+        .await?;
+        if member.provider_session_id.is_some() && !resolved.session_reusable {
+            member.provider_session_id = None;
+            if let Some(ctx_val) = context.as_mut() {
+                ctx_val["resumed"] = Value::Null;
+                ctx_val["sessionInvalidatedReason"] = json!(resolved.session_invalidation_reason);
+            }
+        }
+        if let Some(ctx_val) = context.as_mut() {
+            ctx_val["projectContextDigest"] = json!(resolved.context_digest);
+            ctx_val["projectContextDecisionIds"] = json!(
+                resolved
+                    .decisions
+                    .iter()
+                    .map(|d| d.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        Some(resolved)
+    } else {
+        None
+    };
     let mut result = execute_prepared_step(
         state,
         &ctx,
@@ -1421,11 +1551,29 @@ async fn run_step(
             acceptance_criteria: worker_criteria(&plan, step, strict, &config.criteria),
             constraints: plan.constraints.clone(),
             focus_paths: ctx.config.context_files.clone(),
+            project_context: resolved_project_context
+                .as_ref()
+                .map(|item| item.rendered_prompt_block.clone())
+                .filter(|block| !block.is_empty()),
             compare_engine: ctx.lead_tool,
             pipeline: Some(&execution),
         },
     )
     .await?;
+    if let Some(resolved) = resolved_project_context.as_ref()
+        && let Some(provider_sid) = result["providerSessionId"]
+            .as_str()
+            .filter(|sid| !sid.is_empty())
+    {
+        let binding_key = format!("provider:{}:{provider_sid}", resolved.engine);
+        crate::commands::project_context::record_session_context_binding(
+            store,
+            &binding_key,
+            &ctx.config.context_files,
+            resolved,
+        )
+        .await?;
+    }
     if let Some(context) = context {
         result["context"] = context;
     }
