@@ -127,12 +127,13 @@ export function loadQuickCommands(): QuickCommand[] {
   }
 }
 
-export function saveQuickCommands(commands: readonly QuickCommand[]): void {
-  if (typeof window === "undefined") return;
+export function saveQuickCommands(commands: readonly QuickCommand[]): boolean {
+  if (typeof window === "undefined") return false;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(commands));
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -212,6 +213,14 @@ export function isQuickCommandAvailable(
 }
 
 const TEMPLATE_TOKEN_RE = /\\?\{\{\s*(param|ctx)\.([A-Za-z0-9_]+)(\|sh)?\s*\}\}/gu;
+
+export function quickCommandParameterNames(command: string): string[] {
+  const names = new Set<string>();
+  for (const [token, scope, name] of command.matchAll(TEMPLATE_TOKEN_RE)) {
+    if (scope === "param" && !token.startsWith("\\")) names.add(name);
+  }
+  return [...names];
+}
 
 export interface ExpandedQuickCommand {
   command: string;

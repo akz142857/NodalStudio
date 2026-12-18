@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Button } from "../../design-system/Button";
 import "../../design-system/pass-card.css";
@@ -411,6 +412,7 @@ export function AgentProfileSheet({
             </div>
           </footer>
         </form>
+        <DialogGrip windowKey="agent-profile" titleSelector=".agent-badge-header" contained />
       </div>
     </div>
   );

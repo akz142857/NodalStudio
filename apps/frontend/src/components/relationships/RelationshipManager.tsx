@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { translateUiLabel } from "../../i18n/business-labels";
 import { useI18n } from "../../i18n";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -148,5 +149,6 @@ export function RelationshipManager({ open = true, snapshot, relationships, igno
         {message && relationships.some((item) => item.id === selectedId) ? <p className="relationship-manager-message" role="status">{message}</p> : null}
       </div>
     </div>}
+    <DialogGrip windowKey="relationships" minWidth={480} />
   </dialog>, document.body);
 }

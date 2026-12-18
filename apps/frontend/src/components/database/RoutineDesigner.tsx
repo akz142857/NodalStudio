@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -290,6 +291,7 @@ export function RoutineConfirmDialog({
               </button>
             </div>
           </form>
+          <DialogGrip windowKey="routine-sql" />
         </section>
       </div>
     </ModalSurface>

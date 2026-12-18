@@ -1,11 +1,13 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import type { SavedView } from "../platform";
 import "./saved-views.css";
 
-export function SavedViewDialog({ children, label, busy, onClose, returnFocus }: {
+export function SavedViewDialog({ children, deleting, label, busy, onClose, returnFocus }: {
   children: ReactNode;
+  deleting?: boolean;
   label: string;
   busy: boolean;
   onClose: () => void;
@@ -26,7 +28,7 @@ export function SavedViewDialog({ children, label, busy, onClose, returnFocus }:
     };
   }, []);
   return createPortal(<dialog ref={dialog} className="saved-view-dialog" aria-label={label} aria-busy={busy}
-    onKeyDown={(event) => event.stopPropagation()} onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}>{children}</dialog>, document.body);
+    onKeyDown={(event) => event.stopPropagation()} onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}>{children}{!deleting && <DialogGrip windowKey="saved-view" titleSelector=".saved-view-editor>h2" />}</dialog>, document.body);
 }
 
 export function DeleteSavedViewDialog({ view, disabled, onDelete, onClose, returnFocus }: {
@@ -58,7 +60,7 @@ export function DeleteSavedViewDialog({ view, disabled, onDelete, onClose, retur
     }
   }
 
-  return <SavedViewDialog label={title} busy={busy} onClose={onClose} returnFocus={returnFocus}>
+  return <SavedViewDialog deleting label={title} busy={busy} onClose={onClose} returnFocus={returnFocus}>
     <div className="saved-view-editor">
       <h2>{title}</h2>
       <p>{t("business.deleteSavedViewDescription")}</p>

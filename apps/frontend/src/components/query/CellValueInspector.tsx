@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -407,6 +408,7 @@ export function CellValueInspector({
             </div>
           </footer>
           <WorkspaceNotification message={feedback} onDismiss={() => setFeedback(undefined)} />
+          <DialogGrip windowKey="cell-inspector" />
         </section>
       </div>
     </ModalSurface>

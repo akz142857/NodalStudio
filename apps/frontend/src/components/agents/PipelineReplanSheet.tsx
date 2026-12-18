@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { PipelineAssignments, type PipelineTeamChoices } from "./PipelineAssignments";
 import { validCollaboration } from "./pipeline-team";
 import type { PipelineCollaboration } from "../code-view/agents/agent-types";
@@ -113,6 +114,7 @@ export function PipelineReplanSheet({ initial, teamChoices, collaboration, editO
           {t(initial ? "agentPipeline.start" : editOnly || revision ? "taskEvidence.saveRevision" : "agentPipeline.l4.confirmReplan")}
         </Button>
       </footer>
+      <DialogGrip windowKey="pipeline-replan" minWidth={440} />
     </div>
   </ModalSurface>;
 }

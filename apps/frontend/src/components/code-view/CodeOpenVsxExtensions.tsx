@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useState } from "react";
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
@@ -129,6 +130,7 @@ export function CodeOpenVsxDetails({ market, projectId, id, initialVersion, inst
           {t(upgrade ? "codeReview.extensions.marketUpdateVersion" : "codeReview.extensions.marketInstallVersion", { version: release.version })}
         </Button>}
       </div>
+      <DialogGrip windowKey="code-vsx-extension" />
     </div>
   </ModalSurface>;
 }

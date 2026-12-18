@@ -409,32 +409,3 @@ html[data-macos-titlebar="overlay"] .global-note-panel[data-fullscreen] .global-
   font-size: var(--ds-text-caption);
 }
 .global-note-panel:not([data-fullscreen]) .global-note-footer { padding-inline-start: 34px; }
-.global-note-panel .global-note-resize {
-  position: absolute;
-  bottom: 6px;
-  left: 6px;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  min-height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--ds-radius-small);
-  color: var(--ds-tertiary);
-  background: transparent;
-  cursor: nesw-resize;
-  touch-action: none;
-}
-.global-note-resize::before {
-  width: 12px;
-  height: 12px;
-  background: linear-gradient(45deg, transparent 20%, currentColor 22% 29%, transparent 31% 45%, currentColor 47% 54%, transparent 56%);
-  content: "";
-}
-.global-note-panel .global-note-resize:is(:hover, :active):not(:disabled) { color: var(--ds-text); background: transparent; }
-.global-note-resize:focus-visible { outline-offset: var(--ds-focus-inset); }
-
-@media (forced-colors: active) {
-  .global-note-resize::before { background: none; border-inline-start: 1px solid; border-block-end: 1px solid; }
-}

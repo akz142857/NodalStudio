@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useQuery } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { ModalSurface } from "../design-system/ModalSurface";
@@ -56,6 +57,7 @@ export function TableDdlDialog({ platform, profile, table, onClose }: {
           {profile.databaseType === "postgreSql" && <p className="table-ddl-note">{t("tableDdl.postgresCatalog")}</p>}
           <DefinitionReader value={sql} wrap={false} dialect={profile.databaseType} />
         </> : <div className="table-ddl-feedback"><p role="status">{t("tableDdl.loading")}</p></div>}
+        <DialogGrip windowKey="table-ddl" />
       </section>
     </div>
   </ModalSurface>;

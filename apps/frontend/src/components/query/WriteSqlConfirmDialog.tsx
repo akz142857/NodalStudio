@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useId, useState, type FormEvent } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -326,6 +327,7 @@ export function WriteSqlConfirmDialog({
                 : t(isHighRisk ? "writeSql.confirm.executeHigh" : "writeSql.confirm.execute")}
             </button>
           </footer>
+          <DialogGrip windowKey="write-sql" minWidth={440} />
         </form>
       </div>
     </ModalSurface>

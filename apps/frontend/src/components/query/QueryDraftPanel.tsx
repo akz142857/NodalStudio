@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { databaseAdaptation, LocalAdaptationEnabled, useAdaptation } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
 import { matchingPersonalAliases, redactPersonalAliasText, useAliasesStateFor, type PersonalAlias } from "../../platform/search-aliases";
@@ -1084,6 +1085,7 @@ export function QueryDraftPanel({
                         );
                       })}
                     </div>
+                    <DialogGrip windowKey="query-context" />
                   </section>
                 ) : null}
               </div>

@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../design-system/Button";
 import { WorkspaceVisibleContext } from "../design-system/workspace-visibility";
@@ -163,5 +164,6 @@ export function DatabaseExportDialog({ platform, snapshot, target, onClose }: {
       {!done ? <Button type="button" className="result-primary" disabled={busy || (target.kind === "tableData" && !selected.size)}
         onClick={() => void save()}>{t("databaseExport.save")}</Button> : null}
     </footer>
+    <DialogGrip windowKey="database-export" minWidth={460} />
   </dialog>;
 }

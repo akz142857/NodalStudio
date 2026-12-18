@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { Button } from "../../design-system/Button";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
@@ -60,5 +61,6 @@ export function ResultExportDialog({ result, selected, platform, dialect, tableN
     <details className="result-format-details"><summary>{bt("business.formatDetails")}</summary><p>{format === "csv" ? bt("business.uTF8WithBOMAndHeadersNULLUnquotedN") : format === "json" ? bt("business.columnOrderAndDuplicateNamesArePreservedNULLRemains") : format === "xlsx" ? bt("business.includesResultsAndExportInfoSheetsNULLCellsAre") : format === "sql" ? bt("resultExport.sqlInsertDetails") : bt("resultExport.markdownDetails")}</p></details>
     {message ? <p role={failed ? "alert" : "status"} className="result-export-message">{message}</p> : null}
     <footer><Button type="button" disabled={busy} onClick={onClose}>{saved ? bt("business.done") : bt("business.cancel")}</Button><Button type="button" className="result-primary" disabled={busy || Boolean(incomplete && !acknowledged)} onClick={() => void save()}>{busy ? bt("business.exporting") : bt("business.export")}</Button></footer>
+    <DialogGrip windowKey="result-export" minWidth={460} />
   </dialog>;
 }

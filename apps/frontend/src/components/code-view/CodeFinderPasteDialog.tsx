@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useId, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -29,6 +30,7 @@ export function CodeFinderPasteDialog({ names, destination, onCancel, onPaste }:
         <Button data-modal-focus onClick={onCancel}>{t("codeReview.cancel")}</Button>
         <Button variant="primary" onClick={() => onPaste(dontAskAgain)}>{t("codeReview.files.pasteItem")}</Button>
       </div>
+      <DialogGrip windowKey="finder-paste" />
     </div>
   </ModalSurface>;
 }

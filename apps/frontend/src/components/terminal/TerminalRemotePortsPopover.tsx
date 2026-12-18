@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -211,6 +212,7 @@ export function TerminalRemotePortsPopover({
               {t("terminal.findClose")}
             </Button>
           </div>
+          <DialogGrip windowKey="terminal-ports" titleSelector=".terminal-inline-ai-header" />
         </div>
       </div>
     </ModalSurface>

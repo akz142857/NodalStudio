@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
@@ -255,6 +256,7 @@ function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRe
           </Button>
         </footer>
       </form> : preview ? <><h3>{labels[preview.action]}{preview.action === "seenBatch" ? ` (${previewNames.length})` : ""}</h3><p>{tr("This changes local review records only. It does not modify your database schema.", "此操作仅修改本机复核记录，不修改数据库表结构。")}</p>{preview.action === "complete" ? <p>{tr("All items in this observed scope have been handled. Accepted limitations remain documented; this is not proof of business correctness.", "本次观测范围内的事项已处理。已接受限制仍保留记录；这不代表业务正确性已被证明。")}</p> : null}{preview.action === "archive" ? <p>{tr("The original statement is preserved in decision history and removed from current AI and export context. Tags and owner are retained.", "原说明保存在处理记录中，不再进入当前 AI 和导出上下文；标签与负责人保留。")}</p> : null}{preview.action === "restore" ? <p>{tr("Restore the original text for review. Existing tags and owner are preserved. Old confirmation is not restored; missing objects remain unavailable.", "恢复原文并重新待复核，保留当前标签和负责人；不会恢复旧确认资格，对象缺失时仍不可确认。")}</p> : null}{previewNames.length ? <ul>{previewNames.map(name => <li key={name}>{name}</li>)}</ul> : null}<p className="review-preview-text">{preview.action === "restore" ? restoreText : preview.text}</p>{preview.revision !== data?.revision ? <p role="alert">{tr("Evidence changed. Cancel and prepare again; your draft is retained.", "依据已变化，请取消并重新准备；草稿仍保留。")}</p> : null}{error ? <p role="alert">{error}</p> : null}<div className="review-actions"><button autoFocus disabled={busy} onClick={() => { dialog.current?.close(); setPreview(undefined); }}>{tr("Cancel", "取消")}</button><button disabled={busy || preview.revision !== data?.revision} onClick={() => void apply()}>{busy ? tr("Saving…", "保存中…") : tr("Confirm decision", "确认决定")}</button></div></> : null}
+    {preview && preview.action !== "confirmOntology" && <DialogGrip windowKey="review-preview" />}
     </dialog>
   </section>;
 }

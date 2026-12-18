@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -97,6 +98,7 @@ export function RelatedDocuments({
             <Button onClick={close}>{t("docs.cancel")}</Button>
             <Button onClick={manual}>{t("docs.choose")}</Button>
           </footer>
+          <DialogGrip windowKey="docs-related" />
         </section>
       </div>
     </ModalSurface>

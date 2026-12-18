@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useId, useRef } from "react";
 import { useI18n } from "../../i18n";
 import type { ConnectionEnvironment } from "../../platform";
@@ -72,6 +73,7 @@ export function SchemaDdlDialog({ request, environment, onConfirm, onCancel }: {
           {t("schemaDdl.apply")}
         </Button>
       </footer>
+      <DialogGrip windowKey="query-ddl" />
     </dialog>
   );
 }

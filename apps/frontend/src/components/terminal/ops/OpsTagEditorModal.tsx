@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useState, type FormEvent } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -183,6 +184,7 @@ export function OpsTagEditorModal({
               </Button>
             </footer>
           </form>
+          <DialogGrip windowKey="ssh-tag" />
         </div>
       </div>
     </ModalSurface>

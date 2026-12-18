@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { EmptyState } from "../design-system/EmptyState";
 import { Button } from "../design-system/Button";
 import { useI18n } from "../i18n";
@@ -109,5 +110,6 @@ export function ConnectionManager({ profiles, activeConnectionId, pending, platf
         <Button disabled={pending} onClick={dismiss}>{bt("business.close")}</Button>
       </footer>
     </>}
+    <DialogGrip windowKey={syncOpen ? "connection-sync" : "connection-manager"} />
   </dialog>, document.body);
 }
