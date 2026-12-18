@@ -44,7 +44,7 @@
 
 | 优先级 | 能力及参考 | Files 现状 | 下一步与验收条件 |
 | --- | --- | --- | --- |
-| P1 | [查找与替换](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/find/browser/findController.ts) | [查找框](../apps/frontend/src/components/code-view/code-review-find.ts)已有大小写、全词、正则和匹配计数，缺少替换输入和选区范围 | 可写时支持单个替换、全部替换、捕获组、选区内查找和 Alt+Enter 多选。选区外字节不变，一次撤销全部替换，读模式隐藏写入动作 |
+| P1 | [查找与替换](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/find/browser/findController.ts) | [查找框](../apps/frontend/src/components/code-view/code-review-find.ts)支持大小写、全词、正则和匹配计数。可写时可用捕获组全部替换或仅替换选区内的完整匹配 | 可写时支持单个替换、全部替换、捕获组、选区内查找和 Alt+Enter 多选。选区外字节不变，一次撤销全部替换，读模式隐藏写入动作 |
 | P1 | [输入、括号和缩进](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorTypeOperations.ts) | 已有语言解析、换行和文件 Tab 缩进。缺少成对输入、选区包裹、括号匹配和缩进识别的一致配置 | 按语言开启配对，输入右括号可越过已有字符。验证 JSON 字符串、Python 缩进、中文输入法合成及多光标撤销 |
 | P1 | [行操作](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/linesOperations/browser/linesOperations.ts)和[结构选区](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/smartSelect/browser/smartSelect.ts) | 默认键位已有移动、复制、删除行与注释，macOS ⌘[ 和 ⌘] 被标签切换提前消费 | 给整行选择、行末光标、扩缩语法选区和缩进明确入口。编辑器、文件树、搜索框分别测键位优先级，保留原标签导航入口 |
 | P1 | 选择反馈与布局 | 自绘选区、活动行、行号拖选、折叠、固定作用域和换行已存在 | 补常驻列选开关和状态提示。换行时按可见行选择，折叠时不误改隐藏文字。加入横向滚动、缩放、跨视口自动滚动测试 |

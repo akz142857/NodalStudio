@@ -2158,6 +2158,13 @@
 .code-review-find-field::-webkit-search-cancel-button { -webkit-appearance: none; }
 .code-review-find-field[aria-invalid="true"] { border-color: var(--ds-danger); }
 .code-review-find:has([aria-invalid="true"]) .code-review-find-status { color: var(--ds-danger); }
+.code-review-replace:not([hidden]) {
+  display: flex;
+  flex: 1 0 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 3px;
+}
 .code-review-find-options { display: flex; align-items: center; gap: 1px; }
 .code-review-find-word { text-decoration: underline; text-underline-offset: 2px; }
 .code-review-find-status {

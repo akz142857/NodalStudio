@@ -2,7 +2,7 @@ import { foldEffect } from "@codemirror/language";
 import { getSearchQuery } from "@codemirror/search";
 import { EditorSelection, type EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   EDITOR_SCENARIOS, type AutoScenario, type DragPoint, type EditorAction, type Expectation, type FindQuery,
@@ -48,8 +48,8 @@ const BASELINE: Record<string, "pass" | "fail" | "jsdom"> = {
   "paste-multiline-single-cursor": "pass",
   "block-paste-single-cursor": "fail", // no column-block clipboard type: plain multi-line insert at the cursor
   "find-options": "pass",
-  "replace-all-capture": "fail", // Files find panel has no replace input
-  "replace-in-selection": "fail", // Files find panel has no replace input or in-selection toggle
+  "replace-all-capture": "pass",
+  "replace-in-selection": "pass",
   "readonly-no-write": "pass",
   "backspace-multi": "pass",
   "auto-close-bracket": "fail", // Files editor does not enable closeBrackets
@@ -162,11 +162,6 @@ function findPanel(view: EditorView) {
   return view.dom.querySelector<HTMLElement>(".code-review-find");
 }
 
-function replaceField(view: EditorView) {
-  const panel = findPanel(view);
-  return panel ? [...panel.querySelectorAll("input")].find((input) => !input.classList.contains("code-review-find-field")) : undefined;
-}
-
 function checkExpectation(view: EditorView, expected: Expectation, clipboard: string | null): string | undefined {
   const { state } = view;
   const problems: string[] = [];
@@ -191,7 +186,7 @@ function checkExpectation(view: EditorView, expected: Expectation, clipboard: st
   if (expected.matches !== undefined && matchCount(state) !== expected.matches) {
     problems.push(`matches ${matchCount(state)} != ${expected.matches}`);
   }
-  if (expected.replaceAvailable !== undefined && Boolean(replaceField(view)) !== expected.replaceAvailable) {
+  if (expected.replaceAvailable !== undefined && Boolean(findPanel(view)?.querySelector("[aria-expanded]")) !== expected.replaceAvailable) {
     problems.push(`replace entry ${!expected.replaceAvailable} != ${expected.replaceAvailable}`);
   }
   return problems.length ? problems.join("; ") : undefined;
@@ -323,10 +318,15 @@ async function perform(session: Session, action: EditorAction) {
       fireEvent.keyDown(field, { key: "Enter" });
       return;
     }
-    case "replaceAll":
+    case "replaceAll": {
       openFind(view, action.query);
-      if (!replaceField(view)) throw new Unsupported("the Files find panel has no replace input");
-      throw new Unsupported("replace UI appeared; implement the runner step before recording");
+      const panel = within(findPanel(view)!);
+      const toggle = panel.getByRole("button", { name: "Toggle replace" });
+      if (toggle.getAttribute("aria-expanded") === "false") fireEvent.click(toggle);
+      fireEvent.input(panel.getByRole("textbox", { name: "Replace with" }), { target: { value: action.replace } });
+      fireEvent.click(panel.getByRole("button", { name: action.inSelection ? "Replace in selection" : "Replace all" }));
+      return;
+    }
     case "goToLine": {
       key(view, { key: "g", ctrlKey: true });
       const field = view.dom.querySelector<HTMLInputElement>(".cm-goto-line input[name=line]");
@@ -387,6 +387,31 @@ describe("CodeMirror Files editor baseline", () => {
       expect(outcome.status, line).toBe(BASELINE[scenario.id]);
     }, 30_000);
   }
+});
+
+it("replaces only complete matches in disjoint selections and restores whole-file search", async () => {
+  const { view } = await mountEditor({
+    mode: "auto", id: "replace-scope", area: "find-replace", title: "", reference: "", text: "foo foo foo foo", steps: [],
+  });
+  openFind(view, { search: "foo" });
+  const panel = within(findPanel(view)!);
+  fireEvent.click(panel.getByRole("button", { name: "Toggle replace" }));
+  const scoped = panel.getByRole("button", { name: "Replace in selection" });
+  const all = panel.getByRole("button", { name: "Replace all" });
+  expect(scoped).toBeDisabled();
+  act(() => view.dispatch({ selection: EditorSelection.create([
+    EditorSelection.range(0, 3), EditorSelection.range(5, 7), EditorSelection.range(15, 12),
+  ]) }));
+  openFind(view, { search: "(", regexp: true });
+  expect(scoped).toBeDisabled();
+  expect(all).toBeDisabled();
+  openFind(view, { search: "(foo)", regexp: true });
+  fireEvent.input(panel.getByRole("textbox", { name: "Replace with" }), { target: { value: "bar" } });
+  fireEvent.click(scoped);
+  expect(view.state.doc.toString()).toBe("bar foo foo bar");
+  expect(matchCount(view.state)).toBe(2);
+  fireEvent.click(all);
+  expect(view.state.doc.toString()).toBe("bar bar bar bar");
 });
 
 // Opt-in. Synchronous jsdom dispatch through the React commit only: no paint,

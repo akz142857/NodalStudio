@@ -123,6 +123,11 @@ const sourceTheme = EditorView.theme({
 
 function readerPhrases(t: Translate) {
   return EditorState.phrases.of({
+    "Toggle replace": t("codeReview.editor.toggleReplace"),
+    "Replace with": t("codeReview.editor.replaceWith"),
+    "Replace all": t("codeReview.editor.replaceAll"),
+    "Replace in selection": t("codeReview.editor.replaceInSelection"),
+    "replaced $ matches": t("codeReview.editor.replacedMatches"),
     "Find in file": t("codeReview.editor.findInFile"),
     "Search options": t("codeReview.editor.searchOptions"),
     "Match case": t("codeReview.editor.matchCase"),

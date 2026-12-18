@@ -1,4 +1,4 @@
-import { closeSearchPanel, findNext, findPrevious, getSearchQuery, SearchQuery, setSearchQuery } from "@codemirror/search";
+import { closeSearchPanel, findNext, findPrevious, getSearchQuery, replaceAll, SearchQuery, setSearchQuery } from "@codemirror/search";
 import { runScopeHandlers, type EditorView, type Panel } from "@codemirror/view";
 
 const matchLimit = 1000;
@@ -55,6 +55,51 @@ export function createCodeFindPanel(view: EditorView): Panel {
   const close = button("×", "Close find", () => closeSearchPanel(view));
   dom.append(field, options, status, previous, next, close);
 
+  function replace(inSelection: boolean) {
+    if (view.state.readOnly || !query.valid) return;
+    const original = query;
+    const ranges = view.state.selection.ranges.filter((range) => !range.empty);
+    if (inSelection && !ranges.length) return;
+    // Scope only this command. Keep the normal search count and navigation
+    // across the whole document, including after undo.
+    const replacement = new SearchQuery({
+      ...original,
+      replace: replaceField.value,
+      test: inSelection
+        ? (_, _state, from, to) => ranges.some((range) => range.from <= from && to <= range.to)
+        : original.test,
+    });
+    view.dispatch({ effects: setSearchQuery.of(replacement) });
+    try {
+      replaceAll(view);
+    } finally {
+      view.dispatch({ effects: setSearchQuery.of(original) });
+    }
+  }
+
+  const replaceField = document.createElement("input");
+  const all = button(phrase("Replace all"), "Replace all", () => replace(false));
+  const scoped = button(phrase("Replace in selection"), "Replace in selection", () => replace(true));
+  if (!view.state.readOnly) {
+    const row = document.createElement("div");
+    row.className = "code-review-replace";
+    row.hidden = true;
+    replaceField.className = "code-review-find-field";
+    replaceField.placeholder = phrase("Replace with");
+    replaceField.setAttribute("aria-label", replaceField.placeholder);
+    replaceField.spellcheck = false;
+    const toggle = button("›", "Toggle replace", () => {
+      row.hidden = !row.hidden;
+      toggle.textContent = row.hidden ? "›" : "⌄";
+      toggle.setAttribute("aria-expanded", String(!row.hidden));
+      (row.hidden ? field : replaceField).focus({ preventScroll: true });
+    });
+    toggle.setAttribute("aria-expanded", "false");
+    dom.prepend(toggle);
+    row.append(replaceField, all, scoped);
+    dom.append(row);
+  }
+
   function showMatchCount() {
     const invalid = Boolean(query.search && !query.valid);
     const selected = view.state.selection.main;
@@ -67,7 +112,8 @@ export function createCodeFindPanel(view: EditorView): Panel {
       : total === 1 ? phrase("1 match") : phrase("$ matches", total);
     if (status.textContent !== message) status.textContent = message;
     field.setAttribute("aria-invalid", String(invalid));
-    previous.disabled = next.disabled = !matches.length;
+    previous.disabled = next.disabled = all.disabled = !matches.length;
+    scoped.disabled = !matches.length || !view.state.selection.ranges.some((range) => !range.empty);
   }
 
   function syncQuery() {

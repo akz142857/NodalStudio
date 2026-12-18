@@ -50,35 +50,48 @@ function pointerCorner(view: EditorView, event: MouseEvent): Corner {
   return corner;
 }
 
-function rectangle(state: EditorState, anchor: Corner, head: Corner) {
-  const { doc, tabSize } = state;
+// A fold joins its closing line to the header, even if it ends exactly
+// at column zero. Only the prefix before the placeholder is safe to edit.
+function* columnRows(view: EditorView, anchor: Corner, head: Corner) {
+  const { doc } = view.state;
   const first = Math.min(anchor.line, head.line);
   const last = Math.max(anchor.line, head.line);
+  const folds = foldedRanges(view.state).iter(doc.line(first).from);
+  for (let n = first; n <= last; n++) {
+    const line = doc.line(n);
+    while (folds.value && folds.to < line.from) folds.next();
+    if (folds.value && folds.from <= line.to) {
+      n = doc.lineAt(view.lineBlockAt(line.from).to).number;
+      if (folds.from >= line.from) yield { from: line.from, text: line.text.slice(0, folds.from - line.from) };
+    } else {
+      yield line;
+    }
+  }
+}
+
+function rectangle(view: EditorView, anchor: Corner, head: Corner) {
+  const { state } = view;
+  const { tabSize } = state;
   const left = Math.min(anchor.column, head.column);
   const right = Math.max(anchor.column, head.column);
   const ranges: SelectionRange[] = [];
-  const lineEnds: SelectionRange[] = [];
-  const folds = foldedRanges(state).iter(doc.line(first).from);
-  for (let n = first; n <= last; n++) {
-    const line = doc.line(n);
-    while (folds.value && folds.to <= line.from) folds.next();
-    if (folds.value && folds.from < line.from) continue;
+  const carets: SelectionRange[] = [];
+  for (const line of columnRows(view, anchor, head)) {
     const from = measure(line.text, tabSize, left);
     const to = left === right ? from : measure(line.text, tabSize, right);
     const start = line.from + from.offset;
     const end = line.from + to.offset;
-    if (folds.value && end > folds.from) continue;
-
-    // Only a zero-width box or a box entirely beyond the text should
-    // place cursors at the ends of shorter lines.
-    if (left !== right && (to.column < left || from.column > right)) {
-      lineEnds.push(EditorSelection.cursor(line.to));
+    // Never mix empty carets with real ranges. Backspace and Delete at
+    // an empty caret would remove an unselected character or newline.
+    // Keep them for vertical drags and boxes beyond every line end.
+    if (start === end) {
+      carets.push(EditorSelection.cursor(start));
       continue;
     }
     ranges.push(anchor.column <= head.column
       ? EditorSelection.range(start, end) : EditorSelection.range(end, start));
   }
-  const rows = ranges.length ? ranges : lineEnds;
+  const rows = ranges.length ? ranges : carets;
   if (!rows.length) return state.selection;
   const selection = EditorSelection.create(rows, head.line >= anchor.line ? rows.length - 1 : 0);
   rectangles.set(selection, { anchor, head });
@@ -95,17 +108,22 @@ function extendColumn(dx: number, dy: number): Command {
     // Stop at the longest row, so reversing direction reacts immediately.
     if (dx > 0) {
       let atEnd = true;
-      for (let n = Math.min(anchor.line, head.line); n <= Math.max(anchor.line, head.line); n++) {
-        const line = doc.line(n);
-        if (measure(line.text, state.tabSize, head.column).offset < line.length) {
+      for (const line of columnRows(view, anchor, head)) {
+        if (measure(line.text, state.tabSize, head.column).offset < line.text.length) {
           atEnd = false;
           break;
         }
       }
       if (atEnd) return true;
     }
-    const next = rectangle(state, anchor, {
-      line: Math.max(1, Math.min(doc.lines, head.line + dy)),
+    let line = head.line;
+    if (dy) {
+      const block = view.lineBlockAt(doc.line(line).from);
+      if (dy > 0 && block.to < doc.length) line = doc.lineAt(block.to + 1).number;
+      if (dy < 0 && block.from > 0) line = doc.lineAt(view.lineBlockAt(block.from - 1).from).number;
+    }
+    const next = rectangle(view, anchor, {
+      line,
       column: Math.max(0, head.column + dx),
     });
     view.dispatch({ selection: next, scrollIntoView: true, userEvent: "select" });
@@ -122,7 +140,7 @@ export const codeColumnSelection: Extension = [
     if (event.button !== 0 || !event.altKey || !event.shiftKey || event.metaKey || event.ctrlKey) return null;
     const anchor = pointerCorner(view, event);
     return {
-      get: (move) => rectangle(view.state, anchor, pointerCorner(view, move)),
+      get: (move) => rectangle(view, anchor, pointerCorner(view, move)),
       update(update) {
         if (update.docChanged) {
           const pos = update.startState.doc.line(anchor.line).from;

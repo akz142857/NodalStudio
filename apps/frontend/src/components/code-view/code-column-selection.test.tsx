@@ -1,5 +1,6 @@
-import { foldEffect } from "@codemirror/language";
-import { EditorSelection } from "@codemirror/state";
+import { javascript } from "@codemirror/lang-javascript";
+import { foldCode, foldEffect, foldedRanges } from "@codemirror/language";
+import { EditorSelection, StateEffect } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -82,6 +83,33 @@ it("skips short rows outside a box, including a drag ending after the closing br
   expect(view.state.doc.toString()).toBe("  _NAME\n\n  _PORT\n}");
 });
 
+it.each(["Backspace", "Delete"])("keeps the short row and its newline when pressing %s at the box edge", (key) => {
+  const text = "abABC!\nxy\ncdDEF!";
+  const { view, drag } = editor(text);
+  if (key === "Backspace") drag(2, 1, 5, 3);
+  else drag(5, 3, 2, 1);
+  expect(view.state.selection.ranges).toHaveLength(2);
+  fireEvent.keyDown(view.contentDOM, { key });
+  expect(view.state.doc.toString()).toBe("ab!\nxy\ncd!");
+  fireEvent.keyDown(view.contentDOM, { key: "z", ctrlKey: true });
+  expect(view.state.doc.toString()).toBe(text);
+  expect(selectedText(view.state)).toBe("ABC\nDEF");
+});
+
+it("does not insert into rows with no selected character at a tab or line boundary", () => {
+  const { view, drag } = editor("abc\n\tX\na\ndef");
+  drag(1, 1, 2, 4);
+  act(() => view.dispatch(view.state.replaceSelection("!")));
+  expect(view.state.doc.toString()).toBe("a!c\n\tX\na\nd!f");
+});
+
+it("skips an empty line when deleting a box starting at column zero", () => {
+  const { view, drag } = editor("ABC\n\nDEF");
+  drag(0, 1, 1, 3);
+  fireEvent.keyDown(view.contentDOM, { key: "Backspace" });
+  expect(view.state.doc.toString()).toBe("BC\n\nEF");
+});
+
 it("preserves the keyboard anchor past short lines and spreads pasted rows over cursors", () => {
   const { view, extend } = editor("abcd\nx\n1234");
   act(() => view.dispatch({ selection: { anchor: 3 } }));
@@ -125,6 +153,47 @@ it("does not change folded lines during a column edit", () => {
   expect(selectedText(view.state)).toBe("ab\nde");
   act(() => view.dispatch(view.state.replaceSelection("X")));
   expect(view.state.doc.toString()).toBe("Xc {\nhidden\n}\nXf");
+});
+
+function foldedJavaScript() {
+  const text = "alpha();\nfunction b() {\n  x();\n  y();\n}\nomega();";
+  const instance = editor(text);
+  const { view } = instance;
+  act(() => {
+    view.dispatch({
+      effects: StateEffect.appendConfig.of(javascript()),
+      selection: { anchor: view.state.doc.line(2).from },
+    });
+    expect(foldCode(view)).toBe(true);
+  });
+  // The parser leaves the closing brace on the same display row as the header.
+  expect(foldedRanges(view.state).iter().to).toBe(view.state.doc.line(5).from);
+  return { ...instance, text };
+}
+
+it.each(["forward", "backward"])("uses one selection per displayed row across a JavaScript fold (%s)", (direction) => {
+  const { view, drag, text } = foldedJavaScript();
+  if (direction === "forward") drag(0, 1, 1, 6);
+  else drag(1, 6, 0, 1);
+  expect(selectedText(view.state)).toBe("a\nf\no");
+  fireEvent.keyDown(view.contentDOM, { key: "Backspace" });
+  expect(view.state.doc.toString()).toBe("lpha();\nunction b() {\n  x();\n  y();\n}\nmega();");
+  fireEvent.keyDown(view.contentDOM, { key: "z", ctrlKey: true });
+  expect(view.state.doc.toString()).toBe(text);
+});
+
+it("extends and shrinks by a visible row in either direction across a fold", () => {
+  const { view, extend } = foldedJavaScript();
+  extend("ArrowRight");
+  extend("ArrowDown");
+  expect(selectedText(view.state)).toBe("f\no");
+  extend("ArrowUp");
+  expect(selectedText(view.state)).toBe("f");
+  act(() => view.dispatch({ selection: { anchor: view.state.doc.line(6).from } }));
+  extend("ArrowRight");
+  extend("ArrowUp");
+  expect(selectedText(view.state)).toBe("f\no");
+  expect(view.state.doc.lineAt(view.state.selection.main.head).number).toBe(2);
 });
 
 it("continues at the requested column after a short row and handles long lines without selecting newlines", () => {

@@ -10,7 +10,7 @@
 - 代码：`apps/frontend/src/experiments/monaco/`。`lab-gate.ts` 在 `main.tsx` 中先判断开关，命中时才动态导入 `mount.tsx`，并替代主应用渲染。
 - 打开方式：仅开发服务器（`pnpm dev` / `pnpm dev:desktop`）识别 `/?monaco-lab=1`，生产构建忽略该参数；安装包需以 `VITE_MONACO_LAB=1` 构建（Tauri 中无法直接带查询参数）。控制台可用 `__nodalMonacoLab.getText()` 取 LF 快照。
 - 配置：缩略图关闭、粘性滚动关闭、`multiCursorModifier: "alt"`、`columnSelection: false`（普通拖动保持线性，Shift+Option 拖动列选）、模型创建后 `setEOL(LF)`、取文本用 `EndOfLinePreference.LF`、`links: false`。主题从当前 `--ds-*` 令牌换算为十六进制后定义（明暗随 `data-theme` 和系统切换）。字体取 `--ds-font-mono` 与 `--monospace-font-size`，行高 1.55。
-- 样例：23 个 `CONFIG_` 键的 JSON（含 `{` 与单独的 `}`，部分值也含 `CONFIG_`）、Tab/中英混排/长行、TypeScript、约 1 万行文本。模型 URI 为 `inmemory://monaco-lab/<id>`，切换样例用 `saveViewState`/`restoreViewState`，修改状态先比较 `getAlternativeVersionId()`，不等时再比较文本，避免输入后删除仍显示已修改。卸载时释放监听、编辑器和全部模型。
+- 样例：与 [M0](./CODE_FILES_EDITOR_BASELINE.md) 共用 5 份文本，分别为 23 键 JSON、Tab 与中英混排、10,000 行文本、10 万字符单行和 1,000 行列选。另有独立的 TypeScript 样例。模型 URI 为 `inmemory://monaco-lab/<id>`，切换样例用 `saveViewState`/`restoreViewState`，修改状态先比较 `getAlternativeVersionId()`，不等时再比较文本，避免输入后删除仍显示已修改。卸载时释放监听、编辑器和全部模型。
 
 ## 构建体积（`pnpm build:web`，2026-12-18，同机）
 
@@ -36,7 +36,8 @@ Monaco 资源全部位于懒加载分包，`index.html` 未预加载任何一项
 
 - Worker 通过 `self.MonacoEnvironment.getWorker` 用 `new Worker(new URL("./*.worker.ts", import.meta.url), { type: "module" })` 创建，与 `code-extension-runtime.ts` 一致。未知标签直接抛错，不返回 `undefined`，避免 Monaco 回退到 `blob:` 引导 Worker。`editor.api` 分包中仍包含该回退代码，但此路径不会执行。CSP 未改动。
 - 构建产物中没有 jsdelivr、unpkg、cdnjs、esm.sh、skypack 或 Google Fonts 地址。Monaco 分包里的 http(s) 字符串只有 w3.org、json-schema.org、github.com、code.visualstudio.com 和 microsoft.com 的文档或命名空间标识。JSON 默认 `enableSchemaRequest: false`，不会主动请求。
-- 冒烟检查（仅浏览器，非桌面）：用本地静态服务器托管构建产物，在 `index.html` 注入与 `tauri.conf.json` 相同的 CSP，以 headless Chrome 打开 `/?monaco-lab=1`。编辑器渲染出 `inmemory://monaco-lab/config-json`，状态为 26 行、LF、1 个模型，`json.worker` 与 `codicon` 字体均从同源加载。本次未触发 `editor.worker`，它按需启动，尚未验证。不带开关打开时共 18 个请求，没有 Monaco 资源。
+- 样例统一后，在开发服务器用无头 WebKit 复测。JSON 模型为 25 行，切换到 10,000 行样例后读回 449,999 字节，低于 512 KiB 编辑上限。切回 JSON 仍为 25 行。
+- 初版样例的冒烟检查（仅浏览器，非桌面）：用本地静态服务器托管构建产物，在 `index.html` 注入与 `tauri.conf.json` 相同的 CSP，以 headless Chrome 打开 `/?monaco-lab=1`。编辑器渲染出 `inmemory://monaco-lab/config-json`，状态为 26 行、LF、1 个模型，`json.worker` 与 `codicon` 字体均从同源加载。本次未触发 `editor.worker`，它按需启动，尚未验证。不带开关打开时共 18 个请求，没有 Monaco 资源。
 - 测试：`src/experiments/monaco/lab-gate.test.ts` 验证开关关闭时不调用加载器、不导入 `./mount`，且 `src` 中只有试验目录引用 `monaco-editor`。
 
 ## 需要人工在真实桌面端验证（均未验证，不代表通过）

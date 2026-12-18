@@ -2,7 +2,7 @@
 
 **状态**　2026-12-18 记录。对应 [Monaco 试点与迁移方案](./CODE_FILES_MONACO_MIGRATION_PLAN.md) 的 M0。本文只记录当前 CodeMirror 6 的实测结果，没有引入 Monaco。自动结果与数值均来自本次实际运行，未测项单列在第 6 节。
 
-**范围**　被测对象是 Files 源码编辑器（[CodeReviewReader.tsx](../apps/frontend/src/components/code-view/CodeReviewReader.tsx) 的可编辑路径，含 [列选扩展](../apps/frontend/src/components/code-view/code-column-selection.ts)、[查找面板](../apps/frontend/src/components/code-view/code-review-find.ts)、工具栏、右键菜单和 `CodeEditStore`）。基线代码为 `fb312b2e` 加上工作区中尚未提交的列选改动。背景见 [编辑体验对照](./CODE_FILES_EDITOR_REVIEW.md)。
+**范围**　被测对象是 Files 源码编辑器（[CodeReviewReader.tsx](../apps/frontend/src/components/code-view/CodeReviewReader.tsx) 的可编辑路径，含 [列选扩展](../apps/frontend/src/components/code-view/code-column-selection.ts)、[查找面板](../apps/frontend/src/components/code-view/code-review-find.ts)、工具栏、右键菜单和 `CodeEditStore`）。初始计时沿用 `fb312b2e` 加列选改动的记录。第 3 节的功能结果在 #60 的 `c42c2685` 加本次修复后重新验证。背景见 [编辑体验对照](./CODE_FILES_EDITOR_REVIEW.md)。
 
 ## 1. 环境信息
 
@@ -53,7 +53,7 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 
 记录表写在测试文件的 `BASELINE` 中。测试断言实际结果等于记录，失败项不会让 CI 变红；任何修复或回退都会让测试失败，须同步更新记录和本表。
 
-**结果**　35 个自动场景：28 项通过，6 项失败，1 项无法在 jsdom 判定。
+**结果**　35 个自动场景：30 项通过，4 项失败，1 项无法在 jsdom 判定。
 
 | 区域 | 场景 ID | 结果 | 实测说明 |
 | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 | 列选与多光标 | `column-keyboard-extend` | 通过 | Ctrl+Shift+Alt 加方向键扩到 23 行后再缩回 12 行、左缩 2 列 |
 | 列选与多光标 | `alt-click-toggle` | 通过 | Alt 单击添加光标，再次单击移除 |
 | 列选与多光标 | `linear-drag` | 通过 | 无修饰键拖动保持单个线性选区 |
-| 列选与多光标 | `add-cursor-below` | 无法判定 | `addCursorBelow` 依赖真实行几何，模拟布局下结果不可信。转手工 M6 |
+| 列选与多光标 | `add-cursor-below` | 无法判定 | `addCursorBelow` 依赖真实行几何，模拟布局下结果不可信。另用无头 WebKit 在 `abcd\nx\n1234` 首行第 3 列连续按两次 ⌘⌥↓，三个光标的列偏移为 3、1、3，符合预期。桌面端仍需按 M6 复测 |
 | 列选与多光标 | `select-next-occurrence` | 通过 | Ctrl+D 三次选中 3 处 `APP`，跳过 `API` |
 | 列选与多光标 | `select-all-occurrences` | 通过 | Ctrl+Shift+L 在单独的编辑器内生效。与侧栏快捷键的冲突见手工 M5 |
 | 列选与多光标 | `escape-collapse` | 通过 | 第一次 Esc 保留一个选区，第二次折叠为光标 |
@@ -76,8 +76,8 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 | 复制与粘贴 | `paste-multiline-single-cursor` | 通过 | 普通多行文本在单光标处正常粘贴，没有被拆散 |
 | 复制与粘贴 | `block-paste-single-cursor` | **失败** | 列块 `ab\ncd` 在单光标处作为普通多行文本插入，得到 `wxab\ncdyz`，未跨行分发，也未补齐短行 |
 | 查找和替换 | `find-options` | 通过 | 大小写、全词、正则的匹配数分别为 5、3、1、1，回车跳到正确位置 |
-| 查找和替换 | `replace-all-capture` | **失败** | Files 查找面板没有替换输入框 |
-| 查找和替换 | `replace-in-selection` | **失败** | 同上，也没有“限定选区”开关 |
+| 查找和替换 | `replace-all-capture` | 通过 | 在查找面板用正则捕获组批量改名，保留值，一次撤销恢复原文 |
+| 查找和替换 | `replace-in-selection` | 通过 | “选区内替换”只修改选区中完整的匹配，一次撤销恢复原文 |
 | 查找和替换 | `readonly-no-write` | 通过 | 只读视图不接受粘贴和删除，查找面板没有写入入口 |
 | 连续输入 | `backspace-multi` | 通过 | 3 个光标各删一个字符 |
 | 连续输入 | `auto-close-bracket` | **失败** | JSON 中输入 `[` 只得到 `[`。Files 编辑器未启用 `closeBrackets` |
@@ -93,7 +93,7 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 | 大样例 | `long-line-100k` | 通过 | 行尾输入后全选，键盘复制得到 100,001 字符 |
 | 大样例 | `column-1000` | 通过 | 1000 行列选、输入、一次撤销均正确 |
 
-**对方案“新增收益”的影响**　已确认可复现的基线缺口有 6 项：替换全部（含捕获组）、选区内替换、括号自动配对、引号包裹、末尾换行的多光标分发、列块粘贴到单光标。方案列出的候选中，“选区内替换”已确认失败；“软换行列选”在 jsdom 中无法判定，须按 M2 实测。其中替换、配对和包裹可用 `@codemirror/search` 与 `closeBrackets` 低成本补齐，按方案第 1 节，这类差距本身不足以支持迁移。
+**对方案“新增收益”的影响**　基线仍有 4 项缺口，分别是括号自动配对、引号包裹、末尾换行的多光标分发和列块粘贴到单光标。Files 已支持正则全部替换和选区内替换，两项均通过真实面板按钮验证，不计入迁移收益。软换行列选须按 M2 实测。
 
 ## 4. 手工 WebView 脚本
 
@@ -205,7 +205,7 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 ## 6. 尚待人工测量
 
 - 第 4 节 M1–M6 的全部手工项，macOS WKWebView 与 Windows WebView2 各一轮，开发版与安装包分别记录。
-- `add-cursor-below`（M6-4）与软换行列选（M2-2）的结论。
+- 桌面 WebView 中 `add-cursor-below`（M6-4）与软换行列选（M2-2）的结论。
 - 安装包中从点击文件到可输入的冷启动中位数（R-1）。
 - 真实 WebView 中输入到绘制的 P95，尤其是 1000 个光标场景（R-2），以及标签切换 P95（R-3）。
 - 20 个标签开关 3 轮的内存与释放情况（R-4）。
