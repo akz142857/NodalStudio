@@ -4,12 +4,14 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { isMonacoLabRequested, startMonacoLabIfRequested } from "./experiments/monaco/lab-gate";
 import { snapshotLegacyAgentSessions } from "./platform/local-agent-sessions";
+import { installTextInputDefaults } from "./platform/text-input";
 import "./styles.css";
 import "./components/inspector.css";
 
 // Suppress WebView commands (including Reload), but let application context
 // menus receive the event through React.
 document.addEventListener("contextmenu", (event) => { event.preventDefault(); }, true);
+installTextInputDefaults();
 
 const queryClient = new QueryClient({
   defaultOptions: {
