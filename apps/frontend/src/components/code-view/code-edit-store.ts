@@ -1,7 +1,7 @@
 import type { EditorState, Text } from "@codemirror/state";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 
-const maxBytes = 512 * 1024;
+export const maxCodeEditBytes = 512 * 1024;
 
 function requiresRecovery(error?: string) {
   return error === "conflict" || error === "displaced";
@@ -111,9 +111,9 @@ export class CodeEditStore {
     file.error = undefined;
     this.publish();
     try {
-      if (snapshot.length > maxBytes) throw new Error("large");
+      if (snapshot.length > maxCodeEditBytes) throw new Error("large");
       const text = snapshot.toString();
-      if (new TextEncoder().encode(text).length > maxBytes) throw new Error("large");
+      if (new TextEncoder().encode(text).length > maxCodeEditBytes) throw new Error("large");
       file.version = await api.saveEdit(projectId, path, text, file.version);
       file.base = snapshot;
       file.dirty = !snapshot.eq(file.state.doc);

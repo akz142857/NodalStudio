@@ -1,6 +1,7 @@
 import { foldedRanges } from "@codemirror/language";
-import { EditorSelection, EditorState, findClusterBreak, type Extension, type SelectionRange } from "@codemirror/state";
+import { EditorSelection, EditorState, findClusterBreak, type ChangeSpec, type Extension, type SelectionRange } from "@codemirror/state";
 import { EditorView, keymap, type Command } from "@codemirror/view";
+import { maxCodeEditBytes } from "./code-edit-store";
 import { fastMultiCursorEditing } from "./code-multi-cursor";
 
 interface Corner {
@@ -52,10 +53,10 @@ function pointerCorner(view: EditorView, event: MouseEvent): Corner {
 
 // A fold joins its closing line to the header, even if it ends exactly
 // at column zero. Only the prefix before the placeholder is safe to edit.
-function* columnRows(view: EditorView, anchor: Corner, head: Corner) {
+function* columnRows(view: EditorView, start: number, end: number) {
   const { doc } = view.state;
-  const first = Math.min(anchor.line, head.line);
-  const last = Math.max(anchor.line, head.line);
+  const first = Math.min(start, end);
+  const last = Math.max(start, end);
   const folds = foldedRanges(view.state).iter(doc.line(first).from);
   for (let n = first; n <= last; n++) {
     const line = doc.line(n);
@@ -76,7 +77,7 @@ function rectangle(view: EditorView, anchor: Corner, head: Corner) {
   const right = Math.max(anchor.column, head.column);
   const ranges: SelectionRange[] = [];
   const carets: SelectionRange[] = [];
-  for (const line of columnRows(view, anchor, head)) {
+  for (const line of columnRows(view, anchor.line, head.line)) {
     const from = measure(line.text, tabSize, left);
     const to = left === right ? from : measure(line.text, tabSize, right);
     const start = line.from + from.offset;
@@ -108,7 +109,7 @@ function extendColumn(dx: number, dy: number): Command {
     // Stop at the longest row, so reversing direction reacts immediately.
     if (dx > 0) {
       let atEnd = true;
-      for (const line of columnRows(view, anchor, head)) {
+      for (const line of columnRows(view, anchor.line, head.line)) {
         if (measure(line.text, state.tabSize, head.column).offset < line.text.length) {
           atEnd = false;
           break;
@@ -131,10 +132,95 @@ function extendColumn(dx: number, dy: number): Command {
   };
 }
 
+const columnFormat = "application/x-nodal-column-selection";
+
+function isColumnBlock(state: EditorState) {
+  const { selection } = state;
+  return rectangles.has(selection) && selection.ranges.length > 1 && !selection.main.empty;
+}
+
+// Toolbar and context-menu copies need the same DataTransfer as Cmd/Ctrl+C.
+// A text-only clipboard API loses the block marker. Let the caller fall back
+// to its regular writeText path when the browser denies native copy.
+export function copyColumnBlock(view: EditorView) {
+  if (!isColumnBlock(view.state)) return false;
+  const document = view.dom.ownerDocument;
+  if (!document.execCommand) return false;
+  try {
+    view.focus();
+    return view.hasFocus && document.execCommand("copy");
+  } catch {
+    return false;
+  }
+}
+
+function copyBlock(event: ClipboardEvent, view: EditorView) {
+  const { state } = view;
+  const data = event.clipboardData;
+  if (!data || !view.hasFocus || !isColumnBlock(state)) return false;
+  data.clearData();
+  data.setData("text/plain", selectedText(state));
+  try {
+    data.setData(columnFormat, "1");
+  } catch {
+    // Some WebViews only accept standard formats. Keep the plain text.
+  }
+  if (event.type === "cut" && !state.readOnly) {
+    view.dispatch({ changes: state.selection.ranges, userEvent: "delete.cut", scrollIntoView: true });
+  }
+  return true;
+}
+
+function pasteBlock(event: ClipboardEvent, view: EditorView) {
+  const { state } = view;
+  const { selection, doc } = state;
+  const data = event.clipboardData;
+  if (state.readOnly || selection.ranges.length !== 1 || !selection.main.empty ||
+      data?.getData(columnFormat) !== "1") return false;
+  const rows = data.getData("text/plain").split(/\r\n?|\n/);
+  if (rows.length < 2) return false;
+
+  const { line, column } = cornerAt(state, selection.main.head);
+  // Use the exact cursor for the first insertion, including a cursor just
+  // after a fold placeholder. Only subsequent lines need column mapping.
+  const changes: ChangeSpec[] = [{ from: selection.main.head, insert: rows[0] }];
+  let index = 1;
+  let padding = 0;
+  for (const target of columnRows(view, line, doc.lines)) {
+    if (target.from <= selection.main.head) continue;
+    const at = measure(target.text, state.tabSize, column);
+    const spaces = at.offset === target.text.length ? Math.max(0, column - at.column) : 0;
+    // A tall block pasted far to the right can multiply into gigabytes of
+    // synthetic whitespace. Fall back to plain paste before allocating it.
+    padding += spaces;
+    if (padding > maxCodeEditBytes) return false;
+    changes.push({ from: target.from + at.offset, insert: " ".repeat(spaces) + rows[index++] });
+    if (index === rows.length) break;
+  }
+  if (index < rows.length) {
+    if (padding + column * (rows.length - index) > maxCodeEditBytes) return false;
+    const indent = " ".repeat(column);
+    changes.push({ from: doc.length, insert: rows.slice(index).map((row) => "\n" + indent + row).join("") });
+  }
+  view.dispatch({
+    changes, selection: EditorSelection.single(selection.main.head + rows[0].length),
+    userEvent: "input.paste", scrollIntoView: true,
+  });
+  return true;
+}
+
 // Only source editors opt in. Keep Cmd/Ctrl-click free for definition links.
 export const codeColumnSelection: Extension = [
   EditorState.allowMultipleSelections.of(true),
   fastMultiCursorEditing,
+  EditorView.domEventHandlers({ copy: copyBlock, cut: copyBlock, paste: pasteBlock }),
+  EditorView.clipboardInputFilter.of((text, state) => {
+    // Strip exactly one line terminator only when it enables 1:1 distribution.
+    const count = state.selection.ranges.length;
+    if (count < 2 || !/[\r\n]$/.test(text)) return text;
+    const trimmed = text.replace(/(?:\r\n?|\n)$/, "");
+    return state.toText(trimmed).lines === count ? trimmed : text;
+  }),
   EditorView.clickAddsSelectionRange.of((event) => event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey),
   EditorView.mouseSelectionStyle.of((view, event) => {
     if (event.button !== 0 || !event.altKey || !event.shiftKey || event.metaKey || event.ctrlKey) return null;

@@ -314,7 +314,11 @@ export const EDITOR_SCENARIOS: readonly EditorScenario[] = [
     mode: "auto", id: "paste-trailing-newline", area: "clipboard", reference: VS_CODE,
     title: "A trailing newline does not stop N lines being distributed to N cursors",
     text: "abcd\nx\n1234", initial: cursors(pos(0, 3), pos(1, 1), pos(2, 3)),
-    steps: [{ action: { kind: "paste", text: "A\nB\nC\n" }, expect: { text: "abcAd\nxB\n123C4" } }],
+    steps: [
+      { action: { kind: "paste", text: "A\nB\nC\n" }, expect: { text: "abcAd\nxB\n123C4" } },
+      { action: { kind: "undo" }, expect: { text: "abcd\nx\n1234", selections: cursors(pos(0, 3), pos(1, 1), pos(2, 3)) } },
+      { action: { kind: "paste", text: "A\r\nB\r\nC\r\n" }, expect: { text: "abcAd\nxB\n123C4" } },
+    ],
   },
   {
     mode: "auto", id: "paste-multiline-single-cursor", area: "clipboard", reference: PLAN,
@@ -331,6 +335,8 @@ export const EDITOR_SCENARIOS: readonly EditorScenario[] = [
       { action: { kind: "copy", via: "keyboard" }, expect: { clipboard: "ab\ncd" } },
       { action: { kind: "setSelections", selections: cursors(pos(3, 2)) } },
       { action: { kind: "pasteClipboard" }, expect: { text: "ab\ncd\n\nwxabyz\nq cd" } },
+      { action: { kind: "undo" }, expect: { text: "ab\ncd\n\nwxyz\nq", selections: cursors(pos(3, 2)) } },
+      { action: { kind: "paste", text: "ab\ncd" }, expect: { text: "ab\ncd\n\nwxab\ncdyz\nq" } },
     ],
   },
   // Find and replace

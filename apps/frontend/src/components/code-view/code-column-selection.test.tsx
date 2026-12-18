@@ -48,7 +48,7 @@ function editor(text: string, readOnly = false) {
   function extend(key: string) {
     fireEvent.keyDown(view.contentDOM, { key, ctrlKey: true, altKey: true, shiftKey: true });
   }
-  return { copy, view, drag, extend, remount: () => { unmount(); mount(); return getView(); } };
+  return { copy, view, drag, extend, unmount, remount: () => { unmount(); mount(); return getView(); } };
 }
 
 it("selects prefixes upward and left, copies in file order and undoes all replacements at once", () => {
@@ -232,4 +232,101 @@ it("restores a multi-range selection only onto the same text, not onto equal-len
   second.unmount();
   mount("xy\nzw\nef");
   expect(view().state.selection.ranges.map(({ from, to }) => [from, to])).toEqual([[0, 1], [3, 4]]);
+});
+
+function testClipboard() {
+  const data = new Map<string, string>();
+  return {
+    clearData: () => data.clear(),
+    setData: (type: string, value: string) => data.set(type, value),
+    getData: (type: string) => data.get(type) ?? "",
+  };
+}
+
+function blockClipboard(view: EditorView, cut = false) {
+  const clipboardData = testClipboard();
+  act(() => view.focus());
+  if (cut) fireEvent.cut(view.contentDOM, { clipboardData });
+  else fireEvent.copy(view.contentDOM, { clipboardData });
+  return clipboardData;
+}
+
+it("pastes a block across editors at the visual column and extends past EOF in one edit", () => {
+  const source = editor("A\nB\nC\nD", true);
+  source.drag(1, 4, 0, 1);
+  const clipboardData = blockClipboard(source.view);
+  expect(clipboardData.getData("text/plain")).toBe("A\nB\nC\nD");
+  source.unmount();
+  const text = "中文!\n\tx\ny";
+  const { view } = editor(text);
+  act(() => view.dispatch({ selection: { anchor: 2 } }));
+  fireEvent.paste(view.contentDOM, { clipboardData });
+  expect(view.state.doc.toString()).toBe("中文A!\n\tBx\ny   C\n    D");
+  fireEvent.keyDown(view.contentDOM, { key: "z", ctrlKey: true });
+  expect(view.state.doc.toString()).toBe(text);
+  expect(view.state.selection.main.head).toBe(2);
+});
+
+it("skips hidden lines when pasting a column block across a fold", () => {
+  const { view, drag } = foldedJavaScript();
+  drag(0, 1, 1, 6);
+  const clipboardData = blockClipboard(view);
+  act(() => view.dispatch({ selection: { anchor: 1 } }));
+  fireEvent.paste(view.contentDOM, { clipboardData });
+  expect(view.state.doc.toString()).toBe("aalpha();\nffunction b() {\n  x();\n  y();\n}\noomega();");
+});
+
+it("cuts a column block, preserves its marker and cannot paste into a read-only file", () => {
+  const source = editor("AX\nBY");
+  source.drag(0, 1, 1, 2);
+  const clipboardData = blockClipboard(source.view, true);
+  expect(source.view.state.doc.toString()).toBe("X\nY");
+  fireEvent.paste(source.view.contentDOM, { clipboardData });
+  expect(source.view.state.doc.toString()).toBe("AX\nBY");
+  source.unmount();
+  const { view } = editor("read\nonly", true);
+  fireEvent.paste(view.contentDOM, { clipboardData });
+  expect(view.state.doc.toString()).toBe("read\nonly");
+});
+
+it("does not mark a plain multi-selection as a column block", () => {
+  const { view } = editor("ab\ncd");
+  act(() => view.dispatch({ selection: EditorSelection.create([EditorSelection.range(0, 1), EditorSelection.range(3, 4)]) }));
+  const clipboardData = blockClipboard(view);
+  act(() => view.dispatch({ selection: { anchor: 1 } }));
+  fireEvent.paste(view.contentDOM, { clipboardData });
+  expect(view.state.doc.toString()).toBe("aa\ncb\ncd");
+});
+
+it("keeps trailing newlines for single-cursor and mismatched multi-cursor pastes", () => {
+  const { view } = editor("a\nb");
+  const clipboardData = { getData: (type: string) => type === "text/plain" ? "1\n2\n3\n" : "" };
+  fireEvent.paste(view.contentDOM, { clipboardData });
+  expect(view.state.doc.toString()).toBe("1\n2\n3\na\nb");
+  fireEvent.keyDown(view.contentDOM, { key: "z", ctrlKey: true });
+  act(() => view.dispatch({ selection: EditorSelection.create([EditorSelection.cursor(0), EditorSelection.cursor(2)]) }));
+  fireEvent.paste(view.contentDOM, { clipboardData });
+  expect(view.state.doc.toString()).toBe("1\n2\n3\na\n1\n2\n3\nb");
+});
+
+it.each(["toolbar", "menu"])("retains column data when the %s can invoke native copy", (via) => {
+  const { view, drag, copy } = editor("ab\ncd\nxy\nz");
+  drag(0, 1, 2, 2);
+  const clipboardData = testClipboard();
+  // jsdom has no native clipboard. Dispatch the copy event synchronously.
+  Object.defineProperty(document, "execCommand", { configurable: true, value: (command: string) =>
+    command === "copy" && !fireEvent.copy(view.contentDOM, { clipboardData }) });
+  try {
+    if (via === "toolbar") fireEvent.click(screen.getByRole("button", { name: "Copy text" }));
+    else {
+      fireEvent.contextMenu(view.contentDOM);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy Selection" }));
+    }
+  } finally {
+    Reflect.deleteProperty(document, "execCommand");
+  }
+  expect(copy).not.toHaveBeenCalled();
+  act(() => view.dispatch({ selection: { anchor: 8 } }));
+  fireEvent.paste(view.contentDOM, { clipboardData });
+  expect(view.state.doc.toString()).toBe("ab\ncd\nxyab\nz cd");
 });

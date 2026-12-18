@@ -2,7 +2,7 @@
 
 **状态**　2026-12-18 记录。对应 [Monaco 试点与迁移方案](./CODE_FILES_MONACO_MIGRATION_PLAN.md) 的 M0。本文只记录当前 CodeMirror 6 的实测结果，没有引入 Monaco。自动结果与数值均来自本次实际运行，未测项单列在第 6 节。
 
-**范围**　被测对象是 Files 源码编辑器（[CodeReviewReader.tsx](../apps/frontend/src/components/code-view/CodeReviewReader.tsx) 的可编辑路径，含 [列选扩展](../apps/frontend/src/components/code-view/code-column-selection.ts)、[查找面板](../apps/frontend/src/components/code-view/code-review-find.ts)、工具栏、右键菜单和 `CodeEditStore`）。初始计时沿用 `fb312b2e` 加列选改动的记录。第 3 节的功能结果在 #60 的 `c42c2685` 加本次修复后重新验证。背景见 [编辑体验对照](./CODE_FILES_EDITOR_REVIEW.md)。
+**范围**　被测对象是 Files 源码编辑器（[CodeReviewReader.tsx](../apps/frontend/src/components/code-view/CodeReviewReader.tsx) 的可编辑路径，含 [列选扩展](../apps/frontend/src/components/code-view/code-column-selection.ts)、[查找面板](../apps/frontend/src/components/code-view/code-review-find.ts)、工具栏、右键菜单和 `CodeEditStore`）。初始计时沿用 `fb312b2e` 加列选改动的记录。第 3 节的功能结果基于 #60 的 `8c21dd58` 和本次剪贴板、配对输入修复重新验证。背景见 [编辑体验对照](./CODE_FILES_EDITOR_REVIEW.md)。
 
 ## 1. 环境信息
 
@@ -49,11 +49,11 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 
 ## 3. CodeMirror 自动基线结果
 
-运行器挂载真实的 `CodeReviewReader`，只模拟布局：x 为行内 UTF-16 偏移加虚拟列，y 为行号，字符宽 1。按键、鼠标、剪贴板事件和输入处理都走 CodeMirror 原有路径。jsdom 平台不是 macOS，`Mod` 解析为 Ctrl，所以这里验证的是 Windows/Linux 键位。
+运行器挂载真实的 `CodeReviewReader`，用按类型存取的内存剪贴板模拟复制与粘贴，布局按以下方式模拟。x 为行内 UTF-16 偏移加虚拟列，y 为行号，字符宽 1。按键、鼠标、剪贴板事件和输入处理都走 CodeMirror 原有路径。jsdom 平台不是 macOS，`Mod` 解析为 Ctrl，所以这里验证的是 Windows/Linux 键位。
 
-记录表写在测试文件的 `BASELINE` 中。测试断言实际结果等于记录，失败项不会让 CI 变红；任何修复或回退都会让测试失败，须同步更新记录和本表。
+记录表写在测试文件的 `BASELINE` 中。当前可在 jsdom 中判定的场景均要求通过，任一回退都会使 CI 失败。
 
-**结果**　35 个自动场景：30 项通过，4 项失败，1 项无法在 jsdom 判定。
+**结果**　35 个自动场景中，34 项通过，0 项失败。另 1 项依赖真实布局，已在无头 WebKit 中单独验证通过。
 
 | 区域 | 场景 ID | 结果 | 实测说明 |
 | --- | --- | --- | --- |
@@ -72,16 +72,16 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 | 复制与粘贴 | `copy-three-ways` | 通过 | 键盘、工具栏、右键复制都得到 23 行 `CONFIG` |
 | 复制与粘贴 | `paste-distribute` | 通过 | 3 行粘贴到 3 个光标时逐行分发 |
 | 复制与粘贴 | `paste-unequal` | 通过 | 行数不等时每个光标粘贴全文 |
-| 复制与粘贴 | `paste-trailing-newline` | **失败** | 剪贴板 `A\nB\nC\n` 被当作 4 行，与 3 个光标不等，每处粘贴了全文。VS Code 会先去掉末尾换行再分发 |
+| 复制与粘贴 | `paste-trailing-newline` | 通过 | 末尾多一个 LF 或 CRLF 时，3 行内容仍分给 3 个光标，一次撤销恢复原文和光标 |
 | 复制与粘贴 | `paste-multiline-single-cursor` | 通过 | 普通多行文本在单光标处正常粘贴，没有被拆散 |
-| 复制与粘贴 | `block-paste-single-cursor` | **失败** | 列块 `ab\ncd` 在单光标处作为普通多行文本插入，得到 `wxab\ncdyz`，未跨行分发，也未补齐短行 |
+| 复制与粘贴 | `block-paste-single-cursor` | 通过 | 列块 `ab\ncd` 粘贴为 `wxabyz\nq cd`。撤销后用相同的纯文本重试，按普通换行插入 |
 | 查找和替换 | `find-options` | 通过 | 大小写、全词、正则的匹配数分别为 5、3、1、1，回车跳到正确位置 |
 | 查找和替换 | `replace-all-capture` | 通过 | 在查找面板用正则捕获组批量改名，保留值，一次撤销恢复原文 |
 | 查找和替换 | `replace-in-selection` | 通过 | “选区内替换”只修改选区中完整的匹配，一次撤销恢复原文 |
 | 查找和替换 | `readonly-no-write` | 通过 | 只读视图不接受粘贴和删除，查找面板没有写入入口 |
 | 连续输入 | `backspace-multi` | 通过 | 3 个光标各删一个字符 |
-| 连续输入 | `auto-close-bracket` | **失败** | JSON 中输入 `[` 只得到 `[`。Files 编辑器未启用 `closeBrackets` |
-| 连续输入 | `quote-wrap` | **失败** | 选中 `abc` 后输入 `"`，选区被替换成 `"`，没有包裹 |
+| 连续输入 | `auto-close-bracket` | 通过 | JSON 中输入 `[` 自动得到 `[]`，再输入 `]` 时光标越过右括号 |
+| 连续输入 | `quote-wrap` | 通过 | 选中 `abc` 后输入 `"` 得到 `"abc"`，原文仍被选中 |
 | 连续输入 | `enter-indent-json` | 通过 | 在 `{}` 之间回车，展开为缩进 4 格的空行，右括号缩进 2 格 |
 | 连续输入 | `enter-indent-plain` | 通过 | 纯文本回车继承上一行缩进 |
 | 连续输入 | `move-line` | 通过 | Alt+↓/↑ 移动行，光标跟随 |
@@ -93,7 +93,9 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 | 大样例 | `long-line-100k` | 通过 | 行尾输入后全选，键盘复制得到 100,001 字符 |
 | 大样例 | `column-1000` | 通过 | 1000 行列选、输入、一次撤销均正确 |
 
-**对方案“新增收益”的影响**　基线仍有 4 项缺口，分别是括号自动配对、引号包裹、末尾换行的多光标分发和列块粘贴到单光标。Files 已支持正则全部替换和选区内替换，两项均通过真实面板按钮验证，不计入迁移收益。软换行列选须按 M2 实测。
+**剪贴板边界**　多行列选复制时保留 `text/plain`，另写入 `application/x-nodal-column-selection` 标记。只有单个空光标收到带标记的内容才按列插入。短行补空格，行数不足时追加新行，折叠区域内的行跳过。标记丢失或补齐所需空格超过 512 KiB 时按普通文本粘贴。无头 WebKit 和 Chromium 均复测了括号配对、引号包裹和撤销。复制及 CRLF 分发使用隔离的剪贴板事件，覆盖键盘复制事件、工具栏和右键菜单。系统剪贴板的格式保留情况仍需执行 M3。
+
+**对方案“新增收益”的影响**　原有 6 项差距均已在 Files 中补齐，不计入引擎迁移收益。软换行列选、系统输入法和真实桌面性能仍需按下文实测。
 
 ## 4. 手工 WebView 脚本
 
@@ -120,7 +122,7 @@ VITE_EDITOR_FIXTURES_OUT=/tmp/nodal-editor-fixtures pnpm --filter @nodalstudio/f
 
 1. 在 `config-23.json` 列选 23 个 `CONFIG`，分别用 ⌘C / Ctrl+C、工具栏复制、右键复制，粘贴到系统文本编辑器（TextEdit / 记事本）。期望三者一致，为 23 行 `CONFIG`。
 2. 从系统文本编辑器复制 `A`、`B`、`C` 三行（末尾带换行与不带换行各一次），在 3 个光标处粘贴。记录是否逐行分发。Windows 额外用 CRLF 文本测试，确认文件保存后仍为原有行尾。
-3. 在编辑器内复制 2 行列块，单光标粘贴到较短行附近，记录结果。
+3. 从编辑器中分别用快捷键、工具栏、右键复制 2 行列块。单光标粘贴到较短行附近和文件末尾，检查短行补齐、追加行和一次撤销。记录系统是否保留列块标记。
 4. 从其他应用复制普通多行代码到单光标处，确认没有被拆散到多行。
 
 ### M4 中文输入法

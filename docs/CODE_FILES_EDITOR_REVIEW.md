@@ -23,7 +23,7 @@
 | 退出多选 | Esc | Esc | 先保留主选区，再按一次折叠为光标。查找面板打开时先关闭面板 |
 
 - 在配置键等长且对齐时用矩形。前缀长短不同，或只想改某些行时，用逐个匹配或分散光标。选中所有相同文本会同时匹配字符串值，不能当成语义重命名。
-- 选区文本按文件顺序复制，用换行分隔。键盘、[工具栏](../apps/frontend/src/components/code-view/FileReaderToolbar.tsx)和右键复制非空选区的结果一致。粘贴行数恰好等于光标数时逐行分发，否则每处粘贴全文。单光标粘贴保留普通多行文本行为。
+- 选区文本按文件顺序复制，用换行分隔。键盘、[工具栏](../apps/frontend/src/components/code-view/FileReaderToolbar.tsx)和右键复制非空选区的结果一致。多光标粘贴按行数分发，允许末尾多一个换行。单光标收到带列块标记的文本时跨行插入并补齐短行，普通多行粘贴保留原有换行。
 - 状态栏显示光标数量并统计选中文字。同一行里选两处不会重复统计行数。文件切换保留多选区，文档长度改变时，未编辑文件只恢复经过边界检查的主选区。
 - 只读源码可以选取和复制。Diff、Markdown/YAML 等预览、Docs 和 SQL 工作区未启用新手势。可写条件、版本校验、保存与冲突处理保持原样。
 
@@ -36,7 +36,7 @@
 | [cursorColumns.ts](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/core/cursorColumns.ts) | 在屏幕列、字素和文本偏移之间转换，Tab 取下一个制表位，宽字符按两列近似 | 以制表宽度、常见中日韩字符和 emoji 估算列宽，落点靠近哪一边就选哪一边。软换行仍按文件逻辑行，双向文字、字体回退和复杂字素需额外验证 |
 | [cursorColumnSelection.ts](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorColumnSelection.ts#L12-L89) | 按行生成选区，区分短行、零宽框、框在全部行右侧等情况 | 较短行在框外时跳过，竖直拖动和整框越过所有行时可在行末放光标。折叠区内的文字不参与列编辑 |
 | [cursorCollection.ts](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorCollection.ts#L161) 和 [multicursor.ts](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/multicursor/browser/multicursor.ts) | 管理多光标重合、主光标、按匹配扩选和逐行插入 | 用 EditorSelection 统一管理并交给编辑器执行一次事务。还可补“跳过当前匹配”和“每行末尾插入光标” |
-| [viewModelImpl.ts](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/viewModel/viewModelImpl.ts#L1005-L1056)、[粘贴分发](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorTypeEditOperations.ts#L714-L771) 和 [块粘贴](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/commands/columnSelectionPasteCommand.ts) | 区分普通文本、多光标数据和矩形块，块粘贴到单光标时能跨行补空格 | 已有多光标分发。后续用明确的剪贴板类型识别矩形来源，禁止仅凭换行猜测，避免把普通多行代码贴散 |
+| [viewModelImpl.ts](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/viewModel/viewModelImpl.ts#L1005-L1056)、[粘贴分发](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorTypeEditOperations.ts#L714-L771) 和 [块粘贴](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/commands/columnSelectionPasteCommand.ts) | 区分普通文本、多光标数据和矩形块，块粘贴到单光标时能跨行补空格 | 用专用剪贴板类型标记列块，标记丢失时保留普通文本粘贴行为 |
 
 ## 其余差距与建议顺序
 
@@ -45,10 +45,10 @@
 | 优先级 | 能力及参考 | Files 现状 | 下一步与验收条件 |
 | --- | --- | --- | --- |
 | P1 | [查找与替换](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/find/browser/findController.ts) | [查找框](../apps/frontend/src/components/code-view/code-review-find.ts)支持大小写、全词、正则和匹配计数。可写时可用捕获组全部替换或仅替换选区内的完整匹配 | 可写时支持单个替换、全部替换、捕获组、选区内查找和 Alt+Enter 多选。选区外字节不变，一次撤销全部替换，读模式隐藏写入动作 |
-| P1 | [输入、括号和缩进](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorTypeOperations.ts) | 已有语言解析、换行和文件 Tab 缩进。缺少成对输入、选区包裹、括号匹配和缩进识别的一致配置 | 按语言开启配对，输入右括号可越过已有字符。验证 JSON 字符串、Python 缩进、中文输入法合成及多光标撤销 |
+| P1 | [输入、括号和缩进](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/common/cursor/cursorTypeOperations.ts) | 按语言规则配对括号和包裹选区，支持越过自动补齐的右括号及成对删除 | 继续验证括号匹配、缩进识别和中文输入法合成 |
 | P1 | [行操作](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/linesOperations/browser/linesOperations.ts)和[结构选区](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/smartSelect/browser/smartSelect.ts) | 默认键位已有移动、复制、删除行与注释，macOS ⌘[ 和 ⌘] 被标签切换提前消费 | 给整行选择、行末光标、扩缩语法选区和缩进明确入口。编辑器、文件树、搜索框分别测键位优先级，保留原标签导航入口 |
 | P1 | 选择反馈与布局 | 自绘选区、活动行、行号拖选、折叠、固定作用域和换行已存在 | 补常驻列选开关和状态提示。换行时按可见行选择，折叠时不误改隐藏文字。加入横向滚动、缩放、跨视口自动滚动测试 |
-| P1 | 剪贴板与撤销 | 等行数粘贴和多选区替换可用，单光标缺少块粘贴 | 覆盖块末尾超出文档、短行补齐、末尾换行、CRLF、剪贴板格式丢失。一次撤销恢复原文和光标 |
+| P1 | 剪贴板与撤销 | 已覆盖等行数分发、末尾换行、CRLF、列块粘贴、短行补齐、跨文件末尾和一次撤销 | 在 WKWebView 和 WebView2 验证系统剪贴板格式保留与降级 |
 | P1 | 性能和输入延迟 | 编辑器持有文档，光标状态独立订阅。自绘选区仍需读取每个可见片段的布局 | 用 23 行、1000 行、单行 10 万字符三组样例测按键到绘制和拖动帧耗时，先记录基线。滚动时只测可见范围，避免逐选区重复计算样式 |
 | P2 | [补全](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/suggest/browser/suggestController.ts)和[格式化](https://github.com/microsoft/vscode/blob/9842236b86387b28ea0aef9d13bddeecc2154f07/src/vs/editor/contrib/format/browser/formatActions.ts) | 文件类型和语法高亮已覆盖多种语言，源编辑器没有统一的建议、签名帮助和格式化入口 | 先提供文档词补全、片段和可选 JSON 格式化，再按语言接入服务。旧版本响应必须丢弃，格式化不能覆盖后续输入 |
 | P2 | [代码导航和重构](https://code.visualstudio.com/docs/editing/editingevolved) | [平台接口](../apps/frontend/src/platform/code-review.ts)已有定义跳转、大纲、文档内引用高亮和项目文本搜索，受语言和运行环境限制 | 增加悬停、引用列表、内嵌查看定义、诊断跳转。跨文件重命名先预览变更和校验版本，明确区分文本匹配与符号引用 |

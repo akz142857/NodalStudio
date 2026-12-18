@@ -1,6 +1,7 @@
 import type { CodeEditStore } from "./code-edit-store";
 import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { sql } from "@codemirror/lang-sql";
 import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, simplifySelection, standardKeymap } from "@codemirror/commands";
 import { Compartment, countColumn, type EditorSelection, EditorState, StateEffect, Text, type Extension } from "@codemirror/state";
@@ -15,7 +16,7 @@ import type { CodeDefinitionPosition, CodeDocumentHighlightRange, CodeExtension,
 import { IconButton } from "../IconButton";
 import { selectAllInCodeMirror } from "../editor-selection";
 import { CODE_SHORTCUTS, formatCommandShortcut } from "../command-shortcuts";
-import { codeColumnSelection, selectedText } from "./code-column-selection";
+import { codeColumnSelection, copyColumnBlock, selectedText } from "./code-column-selection";
 import { codeDefinitionLinks } from "./code-definition-links";
 import { contentDigest, normalizeReviewText, reviewDiffCollapse, reviewDiffConfig, type CheckRange } from "./code-review-checks";
 import type { CheckedFile } from "./use-code-review-checks";
@@ -51,6 +52,7 @@ const vsixMarks: Record<string, Decoration> = {
   property: Decoration.mark({ class: "cm-vsix-variable" }),
   function: Decoration.mark({ class: "cm-vsix-variable" }),
 };
+const sourcePairing = [closeBrackets(), keymap.of(closeBracketsKeymap)];
 const readerSearchKeys: readonly KeyBinding[] = [
   { key: "Ctrl-g", scope: "editor search-panel", run: openLinePrompt },
   ...searchKeymap,
@@ -182,7 +184,7 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
       doc: draft.current.text,
       extensions: [
         attrsSlot.of(EditorView.contentAttributes.of({ "aria-label": draft.current.title, role: "textbox", spellcheck: "false" })),
-        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, vscodeSelection(), codeColumnSelection, lineNumbers(), history(),
+        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, vscodeSelection(), codeColumnSelection, sourcePairing, lineNumbers(), history(),
         highlightActiveLine(), highlightActiveLineGutter(),
         search({ createPanel: createCodeFindPanel }), keymap.of([...readerSearchKeys, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
@@ -479,7 +481,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     });
     const extensions: Extension[] = [
       EditorState.readOnly.of(!editable),
-      ...(store ? [history(), EditorView.domEventHandlers({
+      ...(store ? [history(), sourcePairing, EditorView.domEventHandlers({
         compositionstart: () => store.setComposing(path, true),
         compositionend: () => store.setComposing(path, false),
       })] : []),
@@ -734,7 +736,9 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     const offset = event.target.closest(".cm-deletedChunk, .cm-collapsedLines") ? null : point;
     const line = offset === null ? undefined : view.state.doc.lineAt(offset);
     contextMenu.show(event, path, [
-      { label: t("codeReview.menu.copySelection"), disabled: !selection, run: () => onCopy(selection) },
+      { label: t("codeReview.menu.copySelection"), disabled: !selection, run: () => {
+        if (!copyColumnBlock(view)) onCopy(selection);
+      } },
       { label: t("codeReview.menu.selectAll"), disabled: view.state.doc.length === 0, run: () => { selectAllInCodeMirror(view); } },
       ...(line ? [{ label: t("codeReview.menu.copyLocation"), run: () => onCopy(`${path}:${line.number}`) }] : []),
       { label: t("codeReview.menu.findInFile"), separatorBefore: true, run: () => openSearchPanel(view) },

@@ -44,16 +44,16 @@ const BASELINE: Record<string, "pass" | "fail" | "jsdom"> = {
   "copy-three-ways": "pass",
   "paste-distribute": "pass",
   "paste-unequal": "pass",
-  "paste-trailing-newline": "fail", // 4 clipboard lines (trailing empty) != 3 cursors: full text pasted at each cursor
+  "paste-trailing-newline": "pass",
   "paste-multiline-single-cursor": "pass",
-  "block-paste-single-cursor": "fail", // no column-block clipboard type: plain multi-line insert at the cursor
+  "block-paste-single-cursor": "pass",
   "find-options": "pass",
   "replace-all-capture": "pass",
   "replace-in-selection": "pass",
   "readonly-no-write": "pass",
   "backspace-multi": "pass",
-  "auto-close-bracket": "fail", // Files editor does not enable closeBrackets
-  "quote-wrap": "fail", // no closeBrackets: the quote replaces the selection
+  "auto-close-bracket": "pass",
+  "quote-wrap": "pass",
   "enter-indent-json": "pass",
   "enter-indent-plain": "pass",
   "move-line": "pass",
@@ -237,7 +237,7 @@ interface Session {
   view: EditorView;
   copy: ReturnType<typeof vi.fn<(text: string) => void>>;
   remount: () => Promise<void>;
-  clipboard: string | null;
+  clipboard: Map<string, string>;
 }
 
 async function perform(session: Session, action: EditorAction) {
@@ -282,14 +282,16 @@ async function perform(session: Session, action: EditorAction) {
     case "redo":
       return key(view, { key: "y", ctrlKey: true });
     case "copy": {
-      session.clipboard = null;
+      session.clipboard.clear();
       if (action.via === "keyboard") {
         // A keyboard copy happens with the editor focused; CodeMirror ignores
         // copy events while the DOM selection is outside its content.
         act(() => view.focus());
-        let data: string | null = null;
-        fireEvent.copy(view.contentDOM, { clipboardData: { clearData() { data = null; }, setData(_: string, value: string) { data = value; }, getData: () => data ?? "" } });
-        session.clipboard = data;
+        fireEvent.copy(view.contentDOM, { clipboardData: {
+          clearData: () => session.clipboard.clear(),
+          setData: (type: string, value: string) => session.clipboard.set(type, value),
+          getData: (type: string) => session.clipboard.get(type) ?? "",
+        } });
         return;
       }
       session.copy.mockClear();
@@ -299,13 +301,14 @@ async function perform(session: Session, action: EditorAction) {
         fireEvent.contextMenu(view.contentDOM);
         fireEvent.click(screen.getByRole("menuitem", { name: "Copy Selection" }));
       }
-      session.clipboard = session.copy.mock.lastCall?.[0] ?? null;
+      const text = session.copy.mock.lastCall?.[0];
+      if (text !== undefined) session.clipboard.set("text/plain", text);
       return;
     }
     case "paste":
     case "pasteClipboard": {
-      const text = action.kind === "paste" ? action.text : session.clipboard ?? "";
-      fireEvent.paste(view.contentDOM, { clipboardData: { getData: () => text } });
+      const data = action.kind === "paste" ? new Map([["text/plain", action.text]]) : session.clipboard;
+      fireEvent.paste(view.contentDOM, { clipboardData: { getData: (type: string) => data.get(type) ?? "" } });
       return;
     }
     case "fold":
@@ -348,7 +351,7 @@ type Outcome = { status: "pass" } | { status: "fail"; detail: string };
 async function runScenario(scenario: AutoScenario): Promise<Outcome> {
   const mounted = await mountEditor(scenario);
   const session: Session = {
-    get view() { return mounted.view; }, copy: mounted.copy, remount: () => mounted.remount(), clipboard: null,
+    get view() { return mounted.view; }, copy: mounted.copy, remount: () => mounted.remount(), clipboard: new Map(),
   };
   if (scenario.initial) {
     const initial = scenario.initial;
@@ -361,7 +364,7 @@ async function runScenario(scenario: AutoScenario): Promise<Outcome> {
       if (error instanceof Unsupported) return { status: "fail", detail: `step ${index} ${step.action.kind}: ${error.message}` };
       throw error;
     }
-    const problem = step.expect && checkExpectation(session.view, step.expect, session.clipboard);
+    const problem = step.expect && checkExpectation(session.view, step.expect, session.clipboard.get("text/plain") ?? null);
     if (problem) return { status: "fail", detail: `step ${index} ${step.action.kind}: ${problem}` };
   }
   return { status: "pass" };
@@ -412,6 +415,33 @@ it("replaces only complete matches in disjoint selections and restores whole-fil
   expect(matchCount(view.state)).toBe(2);
   fireEvent.click(all);
   expect(view.state.doc.toString()).toBe("bar bar bar bar");
+});
+
+it("pairs and removes brackets across cursors and leaves pasted brackets alone", async () => {
+  const { view } = await mountEditor({
+    mode: "auto", id: "pair", area: "input", title: "", reference: "", text: "\n", path: "pair.json", steps: [],
+  });
+  act(() => view.dispatch({ selection: EditorSelection.create([EditorSelection.cursor(0), EditorSelection.cursor(1)]) }));
+  typeText(view, "[");
+  expect(view.state.doc.toString()).toBe("[]\n[]");
+  key(view, { key: "Backspace" });
+  expect(view.state.doc.toString()).toBe("\n");
+  fireEvent.paste(view.contentDOM, { clipboardData: { getData: () => "[" } });
+  expect(view.state.doc.toString()).toBe("[\n[");
+});
+
+it("wraps reversed column selections in quotes and restores them in one undo", async () => {
+  const { view } = await mountEditor({
+    mode: "auto", id: "quotes", area: "input", title: "", reference: "", text: "abc\ndef", path: "keys.json", steps: [],
+  });
+  drag(view, { line: 1, column: 3 }, { line: 0, column: 0 }, true);
+  const before = fromSelection(view.state);
+  typeText(view, '"');
+  expect(view.state.doc.toString()).toBe('"abc"\n"def"');
+  expect(view.state.selection.ranges.map((r) => [r.anchor, r.head])).toEqual([[4, 1], [10, 7]]);
+  key(view, { key: "z", ctrlKey: true });
+  expect(view.state.doc.toString()).toBe("abc\ndef");
+  expect(fromSelection(view.state)).toEqual(before);
 });
 
 // Opt-in. Synchronous jsdom dispatch through the React commit only: no paint,

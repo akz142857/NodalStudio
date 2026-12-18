@@ -4,7 +4,7 @@ import { openSearchPanel } from "@codemirror/search";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
-import { selectedText } from "./code-column-selection";
+import { copyColumnBlock, selectedText } from "./code-column-selection";
 import { CodeFileIcon } from "./CodeFileIcon";
 import { isCodeContextMenuKey, useCodeContextMenu } from "./use-code-context-menu";
 
@@ -49,7 +49,9 @@ export function FileReaderToolbar({
             className="code-review-tool"
             label={t("codeReview.copy")}
             onClick={() => {
-              const state = editor?.current?.state;
+              const view = editor?.current;
+              if (view && copyColumnBlock(view)) return;
+              const state = view?.state;
               const selection = state && selectedText(state);
               copy(selection || (state && !state.readOnly ? state.doc.toString() : text || ""));
             }}
