@@ -39,7 +39,9 @@ use crate::{
 
 mod autonomy;
 mod collaboration;
+pub(crate) mod handoff_git;
 pub(crate) mod lead;
+pub(crate) mod milestones;
 mod packages;
 #[cfg(all(debug_assertions, feature = "lead-desktop-qa"))]
 pub(crate) mod stress;
@@ -558,6 +560,25 @@ impl ProcessLaunch<'_> {
         if execution.cancel.is_cancelled() {
             return Err("cancelled::The pipeline step was cancelled.".into());
         }
+        // Tight pre-start live upstream re-verification immediately before committing
+        // start_pipeline_run (closing the gap after earlier validate_launch async waits).
+        if let Some((milestone, ms_task)) = execution
+            .store
+            .get_milestone_task_by_task_id(
+                &execution.submission.repo_key,
+                &execution.submission.task_id,
+            )
+            .await
+            .map_err(safe_store_error)?
+        {
+            milestones::verify_upstream_artifacts_live(
+                &execution.store,
+                &execution.submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+            )
+            .await?;
+        }
         let baseline = json!({ "checkout": current, "model": self.model, "cwd": checkout, "profile": profile });
         let orchestrator = app.state::<AgentOrchestratorState>();
         execution
@@ -892,8 +913,34 @@ pub(super) async fn queue_approved_plan(
         .enqueue_pipeline(&submission, &steps)
         .await
         .map_err(safe_store_error)?;
+    bind_milestone_plan_if_linked(&store, &submission, config.task_revision).await;
     queue_changed(&app, &plan.repo_key);
     Ok(())
+}
+
+async fn bind_milestone_plan_if_linked(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    task_revision: u64,
+) {
+    if let Ok(Some((milestone, ms_task))) = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+    {
+        let _ = store
+            .bind_milestone_task_execution(
+                &submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+                &submission.task_id,
+                i64::try_from(task_revision).unwrap_or(1),
+                None,
+                Some(&submission.plan_id),
+                Some(submission.plan_version),
+                None,
+            )
+            .await;
+    }
 }
 
 fn approved_steps(
@@ -976,6 +1023,17 @@ pub(crate) fn start_scheduler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         *inner.app_handle.write().await = Some(app.clone());
         *inner.store.write().await = Some(store.clone());
+        // Startup restart recovery in strict order: interrupt expired claims first,
+        // then reconcile any stuck milestone subtasks whose runs are no longer active.
+        if let Ok(count) = store.interrupt_expired_pipeline_runs().await {
+            let reconciled = store
+                .reconcile_all_milestones_after_restart()
+                .await
+                .unwrap_or(0);
+            if count > 0 || reconciled > 0 {
+                emit_change(&app, "");
+            }
+        }
         let mut clock = tokio::time::interval(POLL_INTERVAL);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -991,6 +1049,7 @@ pub(crate) fn start_scheduler(app: AppHandle) {
             if let Ok(count) = store.interrupt_expired_pipeline_runs().await
                 && count > 0
             {
+                let _ = store.reconcile_all_milestones_after_restart().await;
                 emit_change(&app, "");
             }
             for engine in registered_tools()
@@ -1086,7 +1145,7 @@ async fn run_claim(
     } else {
         None
     };
-    if let Err(error) = store
+    match store
         .finish_pipeline_run_with_recovery(
             &run.id,
             lease,
@@ -1097,9 +1156,157 @@ async fn run_claim(
         )
         .await
     {
-        eprintln!("[agent-pipeline] {}", safe_store_error(error));
+        Ok(true) => {
+            reconcile_milestone_after_run(
+                &store,
+                &submission,
+                outcome,
+                correction.is_some(),
+                &details,
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("[agent-pipeline] {}", safe_store_error(error));
+        }
     }
     queue_changed(&app, &submission.repo_key);
+}
+
+async fn capture_completed_milestone_handoff(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    milestone: &snapshot_store::milestones::MilestoneRecord,
+    ms_task: &snapshot_store::milestones::MilestoneTaskRecord,
+) {
+    let Ok(runs) = store.pipeline_submission_runs(submission).await else {
+        return;
+    };
+    let mut latest_by_step: std::collections::BTreeMap<&str, &PipelineRun> =
+        std::collections::BTreeMap::new();
+    for r in &runs {
+        latest_by_step
+            .entry(r.step_id.as_str())
+            .and_modify(|cur| {
+                if r.attempt > cur.attempt {
+                    *cur = r;
+                }
+            })
+            .or_insert(r);
+    }
+    let all_completed = !latest_by_step.is_empty()
+        && latest_by_step
+            .values()
+            .all(|r| r.state == PipelineRunState::Completed);
+    if !all_completed {
+        return;
+    }
+    match delivery::verify_submission_for_milestone_handoff(store, submission).await {
+        Ok(verified) => {
+            let base_commit = ms_task
+                .synthetic_base_commit
+                .as_deref()
+                .or(milestone.base_commit.as_deref());
+            // Never implicitly bless all dirty files: only explicitly declared
+            // files in the approved task scope that were observed in the verified
+            // checkout are permitted as new untracked files.
+            let approved_scope = milestones::explicit_allowed_new_files_for_task(ms_task);
+            let allowed_new: std::collections::BTreeSet<String> = approved_scope
+                .intersection(&verified.observed_dirty_files)
+                .cloned()
+                .collect();
+            let binding = milestones::VerifiedHandoffBinding {
+                verified_fingerprint: verified.verified_fingerprint,
+                task_id: verified.task_id,
+                task_revision: verified.task_revision,
+                plan_id: verified.plan_id,
+                plan_version: verified.plan_version,
+                worktree_path: PathBuf::from(&verified.worktree_path),
+            };
+            if let Err(err) = milestones::capture_verified_milestone_artifact_core(
+                store,
+                &submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+                &binding,
+                base_commit,
+                Some(allowed_new),
+            )
+            .await
+            {
+                let _ = store
+                    .set_milestone_task_state(
+                        &submission.repo_key,
+                        &milestone.id,
+                        &ms_task.task_key,
+                        "failed",
+                        Some(&format!("Handoff artifact capture rejected: {err}")),
+                    )
+                    .await;
+            }
+        }
+        Err(err) => {
+            let _ = store
+                .set_milestone_task_state(
+                    &submission.repo_key,
+                    &milestone.id,
+                    &ms_task.task_key,
+                    "failed",
+                    Some(&format!("Delivery verification incomplete: {err}")),
+                )
+                .await;
+        }
+    }
+}
+
+async fn reconcile_milestone_after_run(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    outcome: PipelineOutcome,
+    has_rework: bool,
+    details: &Value,
+) {
+    let Ok(Some((milestone, ms_task))) = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+    else {
+        return;
+    };
+    match outcome {
+        PipelineOutcome::Completed => {
+            capture_completed_milestone_handoff(store, submission, &milestone, &ms_task).await;
+        }
+        PipelineOutcome::Cancelled => {
+            let _ = store
+                .invalidate_milestone_task(
+                    &submission.repo_key,
+                    &submission.task_id,
+                    "pipeline_run_cancelled",
+                )
+                .await;
+        }
+        PipelineOutcome::Interrupted => {
+            let _ = store
+                .reconcile_milestones_after_restart(&submission.repo_key)
+                .await;
+        }
+        PipelineOutcome::Failed | PipelineOutcome::Blocked if !has_rework => {
+            let reason = details["error"]
+                .as_str()
+                .unwrap_or("Pipeline step failed or blocked.");
+            let _ = store
+                .set_milestone_task_state(
+                    &submission.repo_key,
+                    &milestone.id,
+                    &ms_task.task_key,
+                    "failed",
+                    Some(reason),
+                )
+                .await;
+        }
+        _ => {}
+    }
 }
 
 async fn monitor_claim(store: &LocalSnapshotStore, run_id: &str, lease: &str) {
@@ -1321,6 +1528,47 @@ async fn validate_launch(
         {
             return Err("policy_changed::Automatic dispatch has been disabled.".into());
         }
+    }
+    if let Some((milestone, ms_task)) = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+        .map_err(safe_store_error)?
+    {
+        if milestone.paused
+            || milestone.cancelled
+            || milestone.frozen
+            || milestone.authorized_revision.is_none()
+        {
+            return Err(
+                "milestone_paused::Milestone is paused, cancelled, frozen, or unauthorized.".into(),
+            );
+        }
+        if matches!(
+            ms_task.state.as_str(),
+            "cancelled" | "frozen" | "invalidated"
+        ) {
+            return Err(format!(
+                "dependency_invalidated::Milestone task '{}' is '{}' and cannot launch.",
+                ms_task.task_key, ms_task.state
+            ));
+        }
+        // Re-verify upstream artifacts exist AND match live source worktrees on disk right before launch.
+        let _ = milestones::verify_upstream_artifacts_live(
+            store,
+            &submission.repo_key,
+            &milestone.id,
+            &ms_task.task_key,
+        )
+        .await?;
+        let _ = store
+            .set_milestone_task_state(
+                &submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+                "running",
+                None,
+            )
+            .await;
     }
     Ok(())
 }
@@ -1731,6 +1979,7 @@ fn launch_model(start: &str) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectPipeline {
     lead_requests: Vec<snapshot_store::lead_requests::LeadRequest>,
+    milestones: Vec<snapshot_store::milestones::MilestoneGraph>,
     policy: PipelinePolicy,
     limits: PipelineProjectLimits,
     test_command: Option<PipelineTestCommand>,
@@ -1768,6 +2017,7 @@ pub(crate) async fn get_agent_pipeline(
         .map_err(safe_store_error)?;
     let snapshot = ProjectPipeline {
         lead_requests: lead::requests(store, &repo_key).await?,
+        milestones: milestones::list_live_milestones_for_ui(store, &repo_key).await?,
         packaging: store
             .pipeline_packaging(&repo_key)
             .await

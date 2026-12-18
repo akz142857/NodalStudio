@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -11,6 +11,8 @@ import { AgentContentCanvas } from "./renderer";
 import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import type { ResolvedAgentRuntime } from "./model-picker/engine-capabilities";
 import { ProposalCard } from "./LeadProposal";
+import { MilestonePlanner } from "./MilestonePlanner";
+import { LeadExecution } from "./lead-execution-context";
 import { agentLabel, busyProposal, proposalAgent, queuedProposal } from "./lead-proposal";
 import { nextDiscussion, nextProposal, type Discussion } from "./lead-discussion";
 import { formatCollaborationSummary } from "./pipeline-team";
@@ -68,6 +70,7 @@ interface Props {
 
 export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, visible, open, pipeline, loading, unavailable, otherTurns, git, root, inputId, onCopy }: Props) {
   const { t } = useI18n();
+  const leadProject = useContext(LeadExecution);
   const state = useSyncExternalStore(store.subscribe, store.snapshot);
   const { turns, topics, view, saveFailed } = state;
   const current = topics.find(topic => topic.id === (view === "all" ? state.current : view));
@@ -103,6 +106,7 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
     };
   }, [demand, repoKey, store]);
   const [moving, setMoving] = useState<string>();
+  const [showMilestones, setShowMilestones] = useState(false);
   // A new reply moves the proposal card to a different message. Keep choices with the topic.
   const [choices, setChoices] = useState<Record<string, ReviewEngine>>({});
   // Browsing the board or another view does not revoke a submitted command.
@@ -175,15 +179,42 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const gitStatus = baseline.data?.headCommit
     ? t("lead.baseline", { head: baseline.data.headCommit.slice(0, 9) + (baseline.data.dirtyFiles.length ? " *" : "") })
     : !git ? t(pipeline ? "lead.emptyBase" : "lead.noGit") : null;
+  const milestones = pipeline?.milestones ?? [];
+  const activeParentTopic = current?.id ?? (view !== "all" && view !== "new" ? view : "milestone-root");
+  const confirmedFeedback = active
+    .filter(turn => turn.status === "done")
+    .slice(-4)
+    .map(turn => turn.prompt.trim())
+    .filter(Boolean);
   return <section className="lead-discussion" data-empty={!active.length} aria-label={t("lead.chat")}>
     <header>
       <strong>{name}</strong>
       <span title={root}>{view === "new" ? t("lead.new") : view === "all" ? t("lead.all") : current?.title}</span>
+      {pipeline && <Button size="small" variant="ghost" aria-expanded={showMilestones}
+        onClick={() => setShowMilestones(openState => !openState)}>
+        {t("milestone.toggle", { count: milestones.length })}
+      </Button>}
     </header>
     <div ref={log} className="lead-log" onScroll={event => {
       const node = event.currentTarget;
       follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
     }}>
+      {showMilestones && pipeline && <MilestonePlanner
+        projectPath={root}
+        repoKey={repoKey}
+        parentTopic={activeParentTopic}
+        goalHint={draft || active.at(-1)?.prompt || current?.title || ""}
+        feedbackItems={confirmedFeedback}
+        authorizedTurnId={current?.id ? (recent.get(current.id) ?? null) : null}
+        collaboration={leadProject?.defaultCollaboration ?? null}
+        availableEngines={leadProject?.availableEngines}
+        teamChoices={leadProject?.teamChoices}
+        defaultLevel={leadProject?.level}
+        baseCommit={baseline.data?.headCommit ?? null}
+        policy={pipeline.policy}
+        milestones={milestones}
+        onChanged={() => leadProject?.refresh()}
+      />}
       {!active.length && <div className="lead-welcome">
         <h2>{t("lead.welcome")}</h2>
         <p>{t("lead.intro")}</p>

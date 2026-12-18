@@ -36,6 +36,11 @@ impl Assignment {
 }
 
 impl Collaboration {
+    /// Returns the locked independent reviewer engine and optional model ID.
+    pub(crate) fn reviewer_assignment(&self) -> (AgentNativeToolKind, Option<&str>) {
+        (self.reviewer.engine, self.reviewer.model.as_deref())
+    }
+
     /// Validate engine roles and model IDs independent of a specific plan's step graph.
     /// Used at authorization time (`lead.rs`) and before worker launch (`pipeline.rs`).
     pub(crate) fn validate_assignment_only(&self) -> Result<(), String> {

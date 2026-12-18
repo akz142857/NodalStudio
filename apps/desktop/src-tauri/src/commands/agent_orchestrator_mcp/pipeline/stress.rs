@@ -262,13 +262,13 @@ pub(crate) fn start(app: AppHandle) {
     };
     if !matches!(
         mode.as_str(),
-        "parallel" | "crash" | "resume" | "resident" | "worker" | "p0_qa"
+        "parallel" | "crash" | "resume" | "resident" | "worker" | "p0_qa" | "p2_demo"
     ) {
         return;
     }
     tauri::async_runtime::spawn(async move {
         sleep(Duration::from_secs(1)).await;
-        let result = tokio::time::timeout(Duration::from_mins(9), run(&app, &mode)).await;
+        let result = tokio::time::timeout(Duration::from_mins(9), Box::pin(run(&app, &mode))).await;
         eprintln!("STRESS {mode} {result:?}");
         app.exit(i32::from(!matches!(result, Ok(Ok(())))));
     });
@@ -519,6 +519,9 @@ async fn run(app: &AppHandle, mode: &str) -> Check<()> {
     }
     if mode == "resume" {
         return resume(app).await;
+    }
+    if mode == "p2_demo" {
+        return Box::pin(run_p2_demo(app)).await;
     }
     let p0_case = if mode == "p0_qa" {
         p0_qa_case()?
@@ -1289,7 +1292,16 @@ async fn authorize_p0_chat_terms(
         .ok_or("missing issued ticket")?
         .to_owned();
 
-    redeem_p0_ticket(app, root, repo, policy_revision, terms, ticket, p0_case).await
+    Box::pin(redeem_p0_ticket(
+        app,
+        root,
+        repo,
+        policy_revision,
+        terms,
+        ticket,
+        p0_case,
+    ))
+    .await
 }
 
 async fn enqueue_p0_pipeline_task(
@@ -2026,5 +2038,547 @@ async fn run_p0_qa(
     if run_p1_qa {
         verify_p1_qa_completed()?;
     }
+    Ok(())
+}
+
+fn init_p2_demo_repo() -> Check<(std::path::PathBuf, String)> {
+    let parent = tempfile::Builder::new()
+        .prefix("nodal-p2-demo-")
+        .tempdir()?
+        .keep()
+        .canonicalize()?;
+    let primary_dir = parent.join("repo");
+    fs::create_dir_all(&primary_dir)?;
+    let repo_git = git2::Repository::init(&primary_dir)?;
+    fs::write(
+        primary_dir.join("app.py"),
+        "def version():\n    return '1.0'\n",
+    )?;
+    fs::write(
+        primary_dir.join("test_app.py"),
+        "import unittest\nimport app\n\nclass BaseTest(unittest.TestCase):\n    def test_version(self):\n        self.assertEqual(app.version(), '1.0')\n",
+    )?;
+    let mut index = repo_git.index()?;
+    for f in ["app.py", "test_app.py"] {
+        index.add_path(Path::new(f))?;
+    }
+    index.write()?;
+    let base_tree = repo_git.find_tree(index.write_tree()?)?;
+    let sig = git2::Signature::now("P2 Demo", "p2-demo@nodalstudio.local")?;
+    let base_oid = repo_git.commit(Some("HEAD"), &sig, &sig, "Initial base", &base_tree, &[])?;
+    Ok((primary_dir, base_oid.to_string()))
+}
+
+/// Runnable P2 real integration success + failure recovery demo using a temporary
+/// synthetic Git repo, real `python3 -B -m unittest -v`, and production milestone/Git calls.
+///
+/// Set `NODAL_P2_DEMO_REAL_REVIEWER=1` (opt-in) to run the real read-only CLI reviewer via
+/// `execute_milestone_integration_review_core` (optionally setting `NODAL_P2_DEMO_REVIEWER_ENGINE`
+/// and `NODAL_P2_DEMO_REVIEWER_MODEL`).
+#[allow(clippy::too_many_lines)]
+async fn run_p2_demo(app: &AppHandle) -> Check<()> {
+    use snapshot_store::milestones::{
+        MilestoneAcceptanceCriterion, MilestoneDependencyInput, MilestoneTaskInput,
+        SaveMilestoneDraftInput,
+    };
+
+    let store = &app.state::<AppState>().store;
+    let (primary_dir, base_commit) = init_p2_demo_repo()?;
+
+    let root = primary_dir.to_str().ok_or("root")?;
+    let _project = register_chosen_project(app.clone(), root.to_owned(), None).await?;
+    let repo_key = app
+        .state::<ReviewState>()
+        .agent_project_repo_key(app, &primary_dir)
+        .ok_or("failed to resolve repo_key for p2_demo project")?;
+
+    store
+        .set_pipeline_test_command(
+            &repo_key,
+            Some(&PipelineTestCommand {
+                program: "python3".into(),
+                args: vec!["-B".into(), "-m".into(), "unittest".into(), "-v".into()],
+            }),
+        )
+        .await?;
+    let policy = store.pipeline_policy(&repo_key).await?;
+
+    let parent_topic = Uuid::new_v4().to_string();
+    // 1. Draft V1.1 (A -> B + parallel C) AND V1.2 (follow-up draft); authorize ONLY V1.1.
+    let draft = store
+        .save_milestone_draft(&SaveMilestoneDraftInput {
+            id: None,
+            repo_key: repo_key.clone(),
+            repository_id: None,
+            parent_topic: parent_topic.clone(),
+            version_label: "V1.1".into(),
+            title: "Export workflow with isolated integration".into(),
+            user_outcome: "Users can export formatted reports with tests and docs.".into(),
+            scope: "export_mod.py, ui_export.py, docs_export.md".into(),
+            exclusions: "No cloud upload".into(),
+            predecessor_milestone_id: None,
+            key_risks: "Interface drift between export logic and UI".into(),
+            delivery_criteria: "All unit tests pass and independent review approves".into(),
+            base_commit: Some(base_commit.clone()),
+            commit_policy: "no_commit".into(),
+            requires_human_experience: true,
+            expected_graph_revision: Some(0),
+            tasks: vec![
+                MilestoneTaskInput {
+                    task_key: "A".into(),
+                    title: "Export core & unit test".into(),
+                    goal: "Implement export_row and test_export.py".into(),
+                    scope: "export_mod.py, test_export.py".into(),
+                    exclusions: String::new(),
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-01".into(),
+                        text: "export_row formats rows deterministically".into(),
+                    }],
+                    required: true,
+                    order_index: 1,
+                },
+                MilestoneTaskInput {
+                    task_key: "B".into(),
+                    title: "UI export formatter".into(),
+                    goal: "Call export_row from ui_export.py".into(),
+                    scope: "ui_export.py, test_ui_export.py".into(),
+                    exclusions: String::new(),
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-02".into(),
+                        text: "render_export delegates to export_row".into(),
+                    }],
+                    required: true,
+                    order_index: 2,
+                },
+                MilestoneTaskInput {
+                    task_key: "C".into(),
+                    title: "Export docs".into(),
+                    goal: "Document export workflow".into(),
+                    scope: "docs_export.md".into(),
+                    exclusions: String::new(),
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-03".into(),
+                        text: "docs_export.md documents usage".into(),
+                    }],
+                    required: true,
+                    order_index: 3,
+                },
+            ],
+            dependencies: vec![MilestoneDependencyInput {
+                from_task_key: "A".into(),
+                to_task_key: "B".into(),
+                kind: "artifact_ready".into(),
+                required_condition: "A verified export_mod.py".into(),
+                repo_key: Some(repo_key.clone()),
+            }],
+        })
+        .await?;
+
+    let v1_2_draft = store
+        .save_milestone_draft(&SaveMilestoneDraftInput {
+            id: None,
+            repo_key: repo_key.clone(),
+            repository_id: None,
+            parent_topic,
+            version_label: "V1.2".into(),
+            title: "Follow-up export UX".into(),
+            user_outcome: "Polish export UX after V1.1.".into(),
+            scope: "polish.py".into(),
+            exclusions: String::new(),
+            predecessor_milestone_id: Some(draft.milestone.id.clone()),
+            key_risks: String::new(),
+            delivery_criteria: "Follow-up tests pass".into(),
+            base_commit: Some(base_commit.clone()),
+            commit_policy: "no_commit".into(),
+            requires_human_experience: true,
+            expected_graph_revision: Some(0),
+            tasks: vec![MilestoneTaskInput {
+                task_key: "T1".into(),
+                title: "Polish".into(),
+                goal: "Polish export UX".into(),
+                scope: "polish.py".into(),
+                exclusions: String::new(),
+                acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                    id: "AC-10".into(),
+                    text: "Polish passes".into(),
+                }],
+                required: true,
+                order_index: 1,
+            }],
+            dependencies: vec![],
+        })
+        .await?;
+
+    let reviewer_engine =
+        std::env::var("NODAL_P2_DEMO_REVIEWER_ENGINE").unwrap_or_else(|_| "codex".into());
+    let reviewer_model = std::env::var("NODAL_P2_DEMO_REVIEWER_MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let developer_engine = if reviewer_engine == "claude_code" {
+        "codex"
+    } else {
+        "claude_code"
+    };
+    let collab_json = json!({
+        "developer": { "engine": developer_engine, "model": null },
+        "reviewer": { "engine": reviewer_engine, "model": reviewer_model },
+    })
+    .to_string();
+
+    let auth = super::milestones::authorize_milestone_core(
+        store,
+        &primary_dir,
+        &repo_key,
+        super::milestones::AuthorizeMilestoneRequest {
+            repo_key: repo_key.clone(),
+            milestone_id: draft.milestone.id.clone(),
+            expected_graph_revision: draft.milestone.graph_revision,
+            authorized_turn_id: None,
+            level: "L3".into(),
+            policy_revision: policy.revision,
+            budget: 2,
+            collaboration_json: Some(collab_json),
+            base_commit: Some(base_commit.clone()),
+            commit_policy: Some("no_commit".into()),
+            cross_engine_recovery: false,
+            online_dependencies: false,
+            task_keys: None,
+        },
+    )
+    .await?;
+
+    // Verify real local_lead_requests created for V1.1 only, V1.2 untouched draft, and B gated by A!
+    let lead_reqs = store.lead_requests(&repo_key).await?;
+    if lead_reqs.len() != 3 {
+        return Err(format!("expected 3 local_lead_requests, got {}", lead_reqs.len()).into());
+    }
+    let v1_2_check = store
+        .get_milestone_graph(&repo_key, &v1_2_draft.milestone.id)
+        .await?
+        .ok_or("missing v1.2")?;
+    if v1_2_check.milestone.authorized_revision.is_some() {
+        return Err("V1.2 draft must not be authorized when authorizing V1.1".into());
+    }
+    let prop_b = auth
+        .authorized_tasks
+        .iter()
+        .find(|t| t.task_key == "B")
+        .ok_or("missing task B")?
+        .proposal_id
+        .clone();
+    if store
+        .claim_lead(&repo_key, &prop_b, "p2-demo", false)
+        .await
+        .is_ok()
+    {
+        return Err("task B must be gated by claim_lead until upstream A is verified".into());
+    }
+
+    let allow_for = |key: &str| -> Check<std::collections::BTreeSet<String>> {
+        let task = auth
+            .graph
+            .tasks
+            .iter()
+            .find(|t| t.task_key == key)
+            .ok_or_else(|| format!("missing authorized task {key}"))?;
+        Ok(super::milestones::explicit_allowed_new_files_for_task(task))
+    };
+
+    // Task A in isolated detached worktree (no commits!) including a new test file.
+    let wt_a = super::handoff_git::materialize_synthetic_baseline_worktree(
+        &primary_dir,
+        &base_commit,
+        &[],
+        "p2-demo-task-a",
+        "Task A",
+    )?;
+    fs::write(
+        Path::new(&wt_a.worktree_path).join("app.py"),
+        "# export enabled\ndef version():\n    return '1.0'\n",
+    )?;
+    fs::write(
+        Path::new(&wt_a.worktree_path).join("export_mod.py"),
+        "def export_row(name):\n    return f'ROW:{name}'\n",
+    )?;
+    fs::write(
+        Path::new(&wt_a.worktree_path).join("test_export.py"),
+        "import unittest\nimport export_mod\n\nclass ExportTest(unittest.TestCase):\n    def test_row(self):\n        self.assertEqual(export_mod.export_row('demo'), 'ROW:demo')\n",
+    )?;
+    let allow_a = allow_for("A")?;
+    let art_a = super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &draft.milestone.id,
+        "A",
+        Path::new(&wt_a.worktree_path),
+        Some(&base_commit),
+        Some(allow_a),
+    )
+    .await?;
+
+    // Now B can be claimed and inherits A's clean synthetic baseline (including test_export.py!).
+    let _claimed_b = store
+        .claim_lead(&repo_key, &prop_b, "p2-demo", false)
+        .await?;
+    let manifest_a: super::handoff_git::HandoffManifest =
+        serde_json::from_str(&art_a.manifest_json)?;
+    let wt_b = super::handoff_git::materialize_synthetic_baseline_worktree(
+        &primary_dir,
+        &base_commit,
+        &manifest_a.entries,
+        "p2-demo-task-b",
+        "Task B inheriting A",
+    )?;
+    store
+        .set_milestone_task_synthetic_base(
+            &repo_key,
+            &draft.milestone.id,
+            "B",
+            &wt_b.synthetic_commit_oid,
+        )
+        .await?;
+    // First introduce a failing integration test in B -> must fail bounded test execution!
+    fs::write(
+        Path::new(&wt_b.worktree_path).join("ui_export.py"),
+        "import export_mod\n\ndef render_export(name):\n    return f'[BROKEN]{export_mod.export_row(name)}'\n",
+    )?;
+    fs::write(
+        Path::new(&wt_b.worktree_path).join("test_ui_export.py"),
+        "import unittest\nimport ui_export\n\nclass UiExportTest(unittest.TestCase):\n    def test_render(self):\n        self.assertEqual(ui_export.render_export('demo'), '[UI]ROW:demo')\n",
+    )?;
+    let allow_b = allow_for("B")?;
+    let _art_b_fail = super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &draft.milestone.id,
+        "B",
+        Path::new(&wt_b.worktree_path),
+        None,
+        Some(allow_b.clone()),
+    )
+    .await?;
+
+    let wt_c = super::handoff_git::materialize_synthetic_baseline_worktree(
+        &primary_dir,
+        &base_commit,
+        &[],
+        "p2-demo-task-c",
+        "Task C",
+    )?;
+    fs::write(
+        Path::new(&wt_c.worktree_path).join("docs_export.md"),
+        "# Export Workflow Documentation\n\n\
+         This module provides deterministic row formatting (`export_mod.export_row`) and\n\
+         UI presentation wrapping (`ui_export.render_export`).\n\n\
+         ## API Reference\n\n\
+         ### `export_mod.export_row(name: str) -> str`\n\
+         - **Input**: `name` — non-empty item label string.\n\
+         - **Output**: formatted export row string `ROW:<name>`.\n\n\
+         ### `ui_export.render_export(name: str) -> str`\n\
+         - **Input**: `name` — non-empty item label string.\n\
+         - **Output**: UI-wrapped string `[UI]ROW:<name>` delegating to `export_mod.export_row(name)`.\n\n\
+         ## Usage Example\n\n\
+         ```python\n\
+         import export_mod\n\
+         import ui_export\n\n\
+         row = export_mod.export_row(\"demo\")\n\
+         assert row == \"ROW:demo\"\n\n\
+         rendered = ui_export.render_export(\"demo\")\n\
+         assert rendered == \"[UI]ROW:demo\"\n\
+         ```\n\n\
+         ## Verification\n\n\
+         Run the local unit test suite:\n\n\
+         ```bash\n\
+         python3 -B -m unittest -v\n\
+         ```\n",
+    )?;
+    // Verify undeclared untracked files are strictly rejected under approved task scope!
+    let allow_c = allow_for("C")?;
+    fs::write(
+        Path::new(&wt_c.worktree_path).join("undeclared_extra.txt"),
+        "must reject\n",
+    )?;
+    if super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &draft.milestone.id,
+        "C",
+        Path::new(&wt_c.worktree_path),
+        Some(&base_commit),
+        Some(allow_c.clone()),
+    )
+    .await
+    .is_ok()
+    {
+        return Err("undeclared untracked file must be rejected by approved task scope".into());
+    }
+    fs::remove_file(Path::new(&wt_c.worktree_path).join("undeclared_extra.txt"))?;
+    let _art_c = super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &draft.milestone.id,
+        "C",
+        Path::new(&wt_c.worktree_path),
+        Some(&base_commit),
+        Some(allow_c.clone()),
+    )
+    .await?;
+
+    let failed_test_outcome = super::milestones::execute_milestone_integration_core(
+        store,
+        &primary_dir,
+        &repo_key,
+        &draft.milestone.id,
+    )
+    .await?;
+    if failed_test_outcome.integration.status != "failed"
+        || failed_test_outcome.integration.test_status != "failed"
+    {
+        return Err(format!(
+            "expected failed integration tests before fix, got status={} test_status={}",
+            failed_test_outcome.integration.status, failed_test_outcome.integration.test_status
+        )
+        .into());
+    }
+
+    // Fix B's implementation, re-capture, then test tracked-file conflict recovery on C without any allowlist bypass.
+    fs::write(
+        Path::new(&wt_b.worktree_path).join("ui_export.py"),
+        "import export_mod\n\ndef render_export(name):\n    return f'[UI]{export_mod.export_row(name)}'\n",
+    )?;
+    let _art_b_fixed = super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &draft.milestone.id,
+        "B",
+        Path::new(&wt_b.worktree_path),
+        None,
+        Some(allow_b),
+    )
+    .await?;
+
+    fs::write(
+        Path::new(&wt_c.worktree_path).join("app.py"),
+        "# conflicting edit from C\ndef version():\n    return '1.0'\n",
+    )?;
+    let _art_c_conflict = super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &draft.milestone.id,
+        "C",
+        Path::new(&wt_c.worktree_path),
+        Some(&base_commit),
+        Some(allow_c.clone()),
+    )
+    .await?;
+
+    let conflict_outcome = super::milestones::execute_milestone_integration_core(
+        store,
+        &primary_dir,
+        &repo_key,
+        &draft.milestone.id,
+    )
+    .await?;
+    if conflict_outcome.integration.status != "needs_integration" {
+        return Err(format!(
+            "expected needs_integration on conflict, got {}",
+            conflict_outcome.integration.status
+        )
+        .into());
+    }
+
+    // Recovery: revert conflicting tracked edit in C, re-capture C, re-integrate -> real unittest passes!
+    fs::write(
+        Path::new(&wt_c.worktree_path).join("app.py"),
+        "def version():\n    return '1.0'\n",
+    )?;
+    let _art_c_fixed = super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &draft.milestone.id,
+        "C",
+        Path::new(&wt_c.worktree_path),
+        Some(&base_commit),
+        Some(allow_c),
+    )
+    .await?;
+
+    let success_outcome = super::milestones::execute_milestone_integration_core(
+        store,
+        &primary_dir,
+        &repo_key,
+        &draft.milestone.id,
+    )
+    .await?;
+    if success_outcome.integration.test_status != "passed" {
+        return Err(format!(
+            "expected integration tests passed, got {} ({:?})",
+            success_outcome.integration.test_status, success_outcome.integration.test_summary
+        )
+        .into());
+    }
+
+    // Real independent read-only review path:
+    // - Opt-in `NODAL_P2_DEMO_REAL_REVIEWER=1` invokes the real read-only CLI reviewer engine.
+    // - Default offline mode exercises production `persist_independent_integration_review` with
+    //   full live worktree + live upstream fingerprint re-checks and `independent: true` artifact binding.
+    let real_reviewer = std::env::var("NODAL_P2_DEMO_REAL_REVIEWER").as_deref() == Ok("1");
+    let reviewed_graph = if real_reviewer {
+        super::milestones::execute_milestone_integration_review_core(
+            app,
+            store,
+            &primary_dir,
+            &repo_key,
+            &draft.milestone.id,
+        )
+        .await?
+    } else {
+        super::milestones::persist_independent_integration_review(
+            store,
+            &repo_key,
+            &draft.milestone.id,
+            &success_outcome.integration.id,
+            success_outcome.integration.milestone_revision,
+            &success_outcome.integration.candidate_digest,
+            &success_outcome.integration.build_id,
+            success_outcome
+                .integration
+                .worktree_path
+                .as_deref()
+                .ok_or("missing integration worktree")?,
+            success_outcome
+                .integration
+                .worktree_identity
+                .as_deref()
+                .ok_or("missing worktree identity")?,
+            &reviewer_engine,
+            reviewer_model.as_deref(),
+            "APPROVE",
+            "Verified deduplicated integration candidate (offline deterministic p2_demo mode; set NODAL_P2_DEMO_REAL_REVIEWER=1 for live CLI review).",
+            success_outcome.dual_diff.as_ref(),
+        )
+        .await?
+    };
+
+    let reviewed = reviewed_graph
+        .latest_integration
+        .as_ref()
+        .ok_or("missing latest integration after review")?;
+    if reviewed.status != "passed" {
+        return Err(format!(
+            "expected passed integration review, got {} ({:?})",
+            reviewed.status, reviewed.review_summary
+        )
+        .into());
+    }
+    assert_primary_clean(root).await?;
+    eprintln!(
+        "P2_DEMO tasks={} lead_requests={} test_fail_recovered=true conflict_recovered=true test_status={} review_status={} real_reviewer={} primary_dirty=0",
+        auth.authorized_tasks.len(),
+        lead_reqs.len(),
+        reviewed.test_status,
+        reviewed.review_status,
+        real_reviewer
+    );
     Ok(())
 }

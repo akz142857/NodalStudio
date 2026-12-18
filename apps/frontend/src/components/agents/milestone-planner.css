@@ -1,0 +1,228 @@
+.milestone-planner {
+  border-bottom: 1px solid var(--ds-separator);
+  background: var(--ds-sidebar);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.milestone-planner-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.milestone-version-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.milestone-version-tab {
+  border: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  color: var(--ds-secondary);
+  border-radius: var(--ds-radius-control);
+  padding: 4px 9px;
+  font-size: var(--ds-text-control);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.milestone-version-tab[aria-pressed="true"] {
+  border-color: var(--ds-accent);
+  color: var(--ds-text);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.milestone-badge {
+  font-size: var(--ds-text-caption);
+  padding: 1px 6px;
+  border-radius: var(--ds-radius-pill);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-control);
+  color: var(--ds-secondary);
+}
+
+.milestone-badge[data-status="blocked"],
+.milestone-badge[data-status="paused_or_cancelled"] {
+  border-color: var(--ds-danger);
+  color: var(--ds-danger);
+}
+
+.milestone-badge[data-status="accepted"] {
+  border-color: var(--ds-success);
+  color: var(--ds-success);
+}
+
+.milestone-badge[data-status="awaiting_experience"],
+.milestone-badge[data-status="integrating"] {
+  border-color: var(--ds-warning);
+  color: var(--ds-warning);
+}
+
+.milestone-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-menu);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border);
+}
+
+.milestone-blockers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--ds-radius-menu);
+  border: 1px solid var(--ds-danger);
+  background: color-mix(in srgb, var(--ds-danger) 8%, var(--ds-surface));
+  font-size: var(--ds-text-control);
+}
+
+.milestone-blocker-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.milestone-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.milestone-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--ds-text-control);
+}
+
+.milestone-field input,
+.milestone-field select,
+.milestone-field textarea {
+  font: inherit;
+  padding: 5px 8px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+  color: var(--ds-text);
+}
+
+.milestone-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.milestone-task-row {
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-menu);
+  background: var(--ds-surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.milestone-task-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.milestone-dep-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: var(--ds-text-control);
+}
+
+.milestone-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.milestone-activity-summary {
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-menu);
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: var(--ds-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--ds-text-control);
+}
+
+.milestone-activity-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pipeline-milestone-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--ds-text-control);
+}
+
+.pipeline-card-deps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.milestone-confirm-card,
+.milestone-experience-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--ds-radius-menu);
+  border: 1px solid var(--ds-accent);
+  background: var(--ds-surface);
+  font-size: var(--ds-text-control);
+}
+
+.milestone-confirm-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--ds-secondary);
+}
+
+.milestone-experience-box textarea {
+  font: inherit;
+  padding: 6px 8px;
+  border-radius: var(--ds-radius-control);
+  border: 1px solid var(--ds-border);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  resize: vertical;
+}
+
+.milestone-budget-input {
+  width: 56px;
+}

@@ -199,6 +199,13 @@ impl LocalSnapshotStore {
                      AND (state IN ('awaiting_approval', 'queued', 'claimed', 'running')
                           OR (state = 'interrupted' AND recovered_at_ms IS NULL))
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_milestone_tasks mt
+                   JOIN local_milestones m ON m.id = mt.milestone_id AND m.repo_key = mt.repo_key
+                   WHERE m.cancelled = 0
+                     AND mt.repo_key = local_orchestrator_plans.repo_key
+                     AND mt.plan_id = local_orchestrator_plans.id
+               )
                AND id NOT IN (
                    SELECT id FROM local_orchestrator_plans
                    WHERE repo_key = ?1
@@ -226,6 +233,14 @@ impl LocalSnapshotStore {
                      AND plan_version = local_pipeline_plans.plan_version
                      AND (state IN ('awaiting_approval', 'queued', 'claimed', 'running')
                           OR (state = 'interrupted' AND recovered_at_ms IS NULL))
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_milestone_tasks mt
+                   JOIN local_milestones m ON m.id = mt.milestone_id AND m.repo_key = mt.repo_key
+                   WHERE m.cancelled = 0
+                     AND mt.repo_key = local_pipeline_plans.repo_key
+                     AND mt.plan_id = local_pipeline_plans.plan_id
+                     AND mt.plan_version = local_pipeline_plans.plan_version
                )",
         )
         .bind(repo_key)
@@ -331,7 +346,7 @@ impl LocalSnapshotStore {
     /// # Errors
     ///
     /// Returns an error when `SQLite` persistence fails.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn upsert_orchestrator_artifact(
         &self,
         id: &str,
@@ -364,14 +379,47 @@ impl LocalSnapshotStore {
         .await?;
 
         let cutoff = (Utc::now() - Duration::days(ARTIFACT_RETENTION_DAYS)).to_rfc3339();
-        sqlx::query("DELETE FROM local_orchestrator_artifacts WHERE created_at < ?1")
-            .bind(cutoff)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM local_orchestrator_artifacts
+             WHERE created_at < ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_milestone_tasks mt
+                   JOIN local_milestones m ON m.id = mt.milestone_id AND m.repo_key = mt.repo_key
+                   WHERE m.cancelled = 0
+                     AND mt.repo_key = local_orchestrator_artifacts.repo_key
+                     AND mt.plan_id IS NOT NULL
+                     AND mt.plan_id = local_orchestrator_artifacts.plan_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_milestone_integrations mi
+                   JOIN local_milestones m ON m.id = mi.milestone_id AND m.repo_key = mi.repo_key
+                   WHERE m.cancelled = 0
+                     AND mi.repo_key = local_orchestrator_artifacts.repo_key
+                     AND mi.review_artifact_id = local_orchestrator_artifacts.id
+               )",
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
 
         sqlx::query(
             "DELETE FROM local_orchestrator_artifacts
              WHERE repo_key = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_milestone_tasks mt
+                   JOIN local_milestones m ON m.id = mt.milestone_id AND m.repo_key = mt.repo_key
+                   WHERE m.cancelled = 0
+                     AND mt.repo_key = local_orchestrator_artifacts.repo_key
+                     AND mt.plan_id IS NOT NULL
+                     AND mt.plan_id = local_orchestrator_artifacts.plan_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_milestone_integrations mi
+                   JOIN local_milestones m ON m.id = mi.milestone_id AND m.repo_key = mi.repo_key
+                   WHERE m.cancelled = 0
+                     AND mi.repo_key = local_orchestrator_artifacts.repo_key
+                     AND mi.review_artifact_id = local_orchestrator_artifacts.id
+               )
                AND id NOT IN (
                    SELECT id FROM local_orchestrator_artifacts
                    WHERE repo_key = ?1
@@ -386,7 +434,22 @@ impl LocalSnapshotStore {
 
         sqlx::query(
             "DELETE FROM local_orchestrator_artifacts
-             WHERE id NOT IN (
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM local_milestone_tasks mt
+                 JOIN local_milestones m ON m.id = mt.milestone_id AND m.repo_key = mt.repo_key
+                 WHERE m.cancelled = 0
+                   AND mt.repo_key = local_orchestrator_artifacts.repo_key
+                   AND mt.plan_id IS NOT NULL
+                   AND mt.plan_id = local_orchestrator_artifacts.plan_id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM local_milestone_integrations mi
+                 JOIN local_milestones m ON m.id = mi.milestone_id AND m.repo_key = mi.repo_key
+                 WHERE m.cancelled = 0
+                   AND mi.repo_key = local_orchestrator_artifacts.repo_key
+                   AND mi.review_artifact_id = local_orchestrator_artifacts.id
+             )
+             AND id NOT IN (
                  SELECT id FROM local_orchestrator_artifacts
                  ORDER BY created_at DESC, id DESC
                  LIMIT ?1

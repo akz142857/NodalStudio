@@ -2842,6 +2842,20 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::pipeline::inspect_agent_pipeline_recovery,
                 #[cfg(not(feature = "mac-app-store"))]
                 commands::agent_orchestrator_mcp::pipeline::continuity::open_agent_pipeline_conversation,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::list_agent_milestones,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::save_agent_milestone_draft,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::authorize_agent_milestone,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::update_agent_milestone,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::prepare_milestone_task_handoff,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::run_milestone_integration,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::run_milestone_integration_review,
                 code_view::managed_worktree::list_managed_worktree_hygiene,
                 code_view::managed_worktree::preserve_managed_worktree_head,
                 code_view::managed_worktree::cleanup_managed_worktree,

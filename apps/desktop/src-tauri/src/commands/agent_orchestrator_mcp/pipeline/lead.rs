@@ -8,7 +8,9 @@ use super::{
 };
 use crate::code_view::github_git::{
     CreateManagedWorktreeInput, code_review_create_managed_worktree,
+    create_managed_worktree_for_registered_project,
 };
+use crate::code_view::review::register_registered_project_task_checkout;
 use chrono::Utc;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -650,6 +652,13 @@ pub(super) async fn requests(
             && row.owner.as_ref() != Some(&*OWNER)
         {
             row.state = "blocked".into();
+        } else if row.state == "pending"
+            && !store
+                .are_milestone_task_dependencies_satisfied(repo, &row.task_id)
+                .await
+                .map_err(safe_store_error)?
+        {
+            row.state = "waiting".into();
         }
     }
     Ok(rows)
@@ -1273,6 +1282,110 @@ pub(crate) async fn lead_execution(
     Ok(result)
 }
 
+async fn prepare_milestone_worktree(
+    app: &AppHandle,
+    store: &LocalSnapshotStore,
+    normalized_root: &Path,
+    repo: &str,
+    row: &LeadRequest,
+    binding: (
+        &snapshot_store::milestones::MilestoneRecord,
+        &snapshot_store::milestones::MilestoneTaskRecord,
+    ),
+    expected_head: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let (milestone, ms_task) = binding;
+    let upstream = super::milestones::verify_upstream_artifacts_live(
+        store,
+        repo,
+        &milestone.id,
+        &ms_task.task_key,
+    )
+    .await?;
+    if upstream.is_empty() {
+        let name = &row.task_id;
+        let input = CreateManagedWorktreeInput {
+            worktree_name: name.clone(),
+            branch_name: (milestone.commit_policy == "allow_commit")
+                .then(|| format!("nodal/{name}")),
+            detached: milestone.commit_policy != "allow_commit",
+            base_ref: Some(expected_head.to_owned()),
+            target_sha: (milestone.commit_policy != "allow_commit")
+                .then(|| expected_head.to_owned()),
+        };
+        let path = create_managed_worktree_for_registered_project(
+            app.clone(),
+            normalized_root.to_path_buf(),
+            repo.to_owned(),
+            input,
+        )
+        .await?
+        .path;
+        return Ok((path, expected_head.to_owned(), None));
+    }
+
+    let bundles: Vec<super::handoff_git::HandoffBundle> = upstream
+        .into_iter()
+        .map(|art| {
+            let manifest: super::handoff_git::HandoffManifest =
+                serde_json::from_str(&art.manifest_json).map_err(|_| "baseline".to_owned())?;
+            let dedup_sources: Vec<String> =
+                serde_json::from_str(&art.dedup_sources_json).unwrap_or_default();
+            Ok(super::handoff_git::HandoffBundle {
+                artifact_id: art.id,
+                task_key: art.task_key,
+                manifest,
+                dedup_sources,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let root_for_git = normalized_root.to_path_buf();
+    let base_for_git = expected_head.to_owned();
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    let wt_name = format!("ms-{}-{suffix}", row.task_id);
+    let label = format!("{}/{}", milestone.version_label, ms_task.task_key);
+    let materialized = tokio::task::spawn_blocking(move || {
+        let primary_repo = git2::Repository::open_ext(
+            &root_for_git,
+            git2::RepositoryOpenFlags::NO_SEARCH,
+            &[] as &[&std::ffi::OsStr],
+        )
+        .map_err(|_| "baseline".to_owned())?;
+        match super::handoff_git::merge_handoff_bundles(&primary_repo, &base_for_git, &bundles)? {
+            super::handoff_git::HandoffMergeOutcome::Conflict { reason, .. } => Err(reason),
+            super::handoff_git::HandoffMergeOutcome::Merged { entries, .. } => {
+                super::handoff_git::materialize_synthetic_baseline_worktree(
+                    &root_for_git,
+                    &base_for_git,
+                    &entries,
+                    &wt_name,
+                    &label,
+                )
+            }
+        }
+    })
+    .await
+    .map_err(|_| "baseline".to_owned())??;
+    register_registered_project_task_checkout(
+        app.clone(),
+        normalized_root.to_path_buf(),
+        repo.to_owned(),
+        std::path::PathBuf::from(&materialized.worktree_path),
+    )
+    .await?;
+    store
+        .set_milestone_task_synthetic_base(
+            repo,
+            &milestone.id,
+            &ms_task.task_key,
+            &materialized.synthetic_commit_oid,
+        )
+        .await
+        .map_err(safe_store_error)?;
+    let synth = materialized.synthetic_commit_oid;
+    Ok((materialized.worktree_path, synth.clone(), Some(synth)))
+}
+
 async fn prepare(
     app: &AppHandle,
     store: &LocalSnapshotStore,
@@ -1283,25 +1396,51 @@ async fn prepare(
 ) -> Result<Value, String> {
     let task: Value = serde_json::from_str(&row.task).map_err(|_| STALE)?;
     let proof: Value = serde_json::from_str(&row.proof).map_err(|_| STALE)?;
-    if proof["root"] != root
-        || !app.state::<ReviewState>().is_active_lead_project(
-            app,
-            &normalize_path(Path::new(root)),
-            repo,
-        )
-    {
+    let normalized_root = normalize_path(Path::new(root));
+    let milestone_binding = store
+        .get_milestone_task_by_task_id(repo, &row.task_id)
+        .await
+        .map_err(safe_store_error)?;
+    let authorized_milestone_bg = milestone_binding
+        .as_ref()
+        .is_some_and(|(m, _)| m.authorized_revision.is_some() && !m.cancelled && !m.frozen);
+    let project_ok = if authorized_milestone_bg {
+        app.state::<ReviewState>()
+            .matches_agent_project(app, &normalized_root, repo)
+    } else {
+        app.state::<ReviewState>()
+            .is_active_lead_project(app, &normalized_root, repo)
+    };
+    if proof["root"] != root || !project_ok {
         return Err(STALE.into());
     }
-    let base = task["baseCommit"].as_str().ok_or("baseline")?;
+    let mut expected_head = task["baseCommit"].as_str().ok_or("baseline")?.to_owned();
+    let mut synthetic_base_override: Option<String> = None;
     let path = if let Some(path) = task["deviceWorktreePath"].as_str() {
         path.to_owned()
+    } else if let Some((milestone, ms_task)) = &milestone_binding
+        && authorized_milestone_bg
+    {
+        let (wt_path, next_head, synth) = prepare_milestone_worktree(
+            app,
+            store,
+            &normalized_root,
+            repo,
+            row,
+            (milestone, ms_task),
+            &expected_head,
+        )
+        .await?;
+        expected_head = next_head;
+        synthetic_base_override = synth;
+        wt_path
     } else {
         let name = &row.task_id;
         let input = CreateManagedWorktreeInput {
             worktree_name: name.clone(),
             branch_name: Some(format!("nodal/{name}")),
             detached: false,
-            base_ref: Some(base.to_owned()),
+            base_ref: Some(expected_head.clone()),
             target_sha: None,
         };
         code_review_create_managed_worktree(
@@ -1316,7 +1455,19 @@ async fn prepare(
     };
     let identity = checkout_identity(app, root, repo, Path::new(&path)).await?;
     let actual = compute_workspace_fingerprint(&path).await;
-    if actual.head_commit.as_deref() != Some(base)
+    // P2 milestones lock and verify the exact 40-char HEAD OID via git2 (covering initial start,
+    // retries, and inherited synthetic commits); P0 normal tasks keep the existing short-HEAD check.
+    let head_matches = if milestone_binding.is_some() {
+        let wt_path_buf = std::path::PathBuf::from(&path);
+        tokio::task::spawn_blocking(move || super::handoff_git::read_full_head_commit(&wt_path_buf))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|full_head| full_head == expected_head)
+    } else {
+        actual.head_commit.as_deref() == Some(expected_head.as_str())
+    };
+    if !head_matches
         || actual.issue.is_some()
         || actual.fingerprint == "unavailable"
         || if proof["checkout"].is_null() {
@@ -1328,7 +1479,13 @@ async fn prepare(
         return Err("baseline".into());
     }
     store
-        .bind_lead(repo, row, &path, &identity)
+        .bind_lead_with_base(
+            repo,
+            row,
+            &path,
+            &identity,
+            synthetic_base_override.as_deref(),
+        )
         .await
         .map_err(safe_store_error)
 }

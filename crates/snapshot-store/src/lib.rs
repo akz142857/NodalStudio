@@ -24,6 +24,7 @@ mod import_safety;
 mod knowledge;
 pub mod lead_requests;
 pub mod local_agent_sessions;
+pub mod milestones;
 pub mod ontology;
 pub mod orchestrator_store;
 pub mod pipeline_store;
@@ -38,7 +39,7 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 16;
+const LOCAL_SCHEMA_VERSION: i64 = 17;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -1028,7 +1029,13 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(source_ref) + COALESCE(LENGTH(source_digest), 0) + COALESCE(LENGTH(source_locator), 0) + COALESCE(LENGTH(verification_note), 0)), 0) FROM local_project_memory_sources) +
               (SELECT COALESCE(SUM(LENGTH(goal) + LENGTH(principles) + LENGTH(scope_summary) + LENGTH(exclusions)), 0) FROM local_project_briefs) +
               (SELECT COALESCE(SUM(LENGTH(scope_key) + LENGTH(context_digest) + LENGTH(memory_ids_json)), 0) FROM local_project_context_sessions) +
-              (SELECT COALESCE(SUM(LENGTH(decision_revisions_json) + LENGTH(context_digest)), 0) FROM local_project_task_context_pins) AS semantic_bytes,
+              (SELECT COALESCE(SUM(LENGTH(decision_revisions_json) + LENGTH(context_digest)), 0) FROM local_project_task_context_pins) +
+              (SELECT COALESCE(SUM(LENGTH(title) + LENGTH(user_outcome) + LENGTH(scope) + LENGTH(exclusions) + COALESCE(LENGTH(authorized_snapshot_json), 0)), 0) FROM local_milestones) +
+              (SELECT COALESCE(SUM(LENGTH(title) + LENGTH(goal) + LENGTH(acceptance_criteria_json)), 0) FROM local_milestone_tasks) +
+              (SELECT COALESCE(SUM(LENGTH(required_condition)), 0) FROM local_milestone_dependencies) +
+              (SELECT COALESCE(SUM(LENGTH(manifest_json) + LENGTH(patch_text)), 0) FROM local_milestone_artifacts) +
+              (SELECT COALESCE(SUM(LENGTH(included_artifact_ids_json) + LENGTH(conflict_paths_json) + COALESCE(LENGTH(test_summary), 0) + COALESCE(LENGTH(review_summary), 0)), 0) FROM local_milestone_integrations) +
+              (SELECT COALESCE(SUM(LENGTH(request_hash) + LENGTH(response_json)), 0) FROM local_milestone_batch_idempotency) AS semantic_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM canvas_layouts) AS layout_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM sync_queue) AS sync_queue_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM app_settings) +
@@ -1334,6 +1341,12 @@ impl LocalSnapshotStore {
             "DELETE FROM local_project_memory",
             "DELETE FROM local_agent_legacy_claims",
             "DELETE FROM local_agent_legacy_snapshot WHERE raw_json != '{}'",
+            "DELETE FROM local_milestone_batch_idempotency",
+            "DELETE FROM local_milestone_integrations",
+            "DELETE FROM local_milestone_artifacts",
+            "DELETE FROM local_milestone_dependencies",
+            "DELETE FROM local_milestone_tasks",
+            "DELETE FROM local_milestones",
             "DELETE FROM local_orchestrator_plans",
             "DELETE FROM local_orchestrator_artifacts",
             "DELETE FROM local_pipeline_events",
@@ -2852,6 +2865,7 @@ impl LocalSnapshotStore {
         workspace_records::ensure_workspace_records_schema(tx).await?;
         pipeline_store::ensure_tables_in(tx).await?;
         lead_requests::ensure_tables_in(tx).await?;
+        milestones::ensure_tables_in(tx).await?;
         local_agent_sessions::ensure_tables_in(tx).await?;
         agent_handoffs::ensure_tables(tx).await?;
         project_memory::ensure_tables(tx).await?;

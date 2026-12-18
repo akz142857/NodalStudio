@@ -333,6 +333,7 @@ async fn persist_task(tx: &mut Tx<'_>, task: &Value, insert: bool) -> Result<()>
 // plan or explicitly reused it. Check again when consuming the ticket.
 async fn validate_chat(
     tx: &mut Tx<'_>,
+    repo: &str,
     scope: &str,
     topic: &str,
     p: &Value,
@@ -357,15 +358,28 @@ async fn validate_chat(
         .as_array()
         .and_then(|s| s.last())
         .and_then(Value::as_str);
+    let milestone_linked = if turn["topic"] != topic && !standalone {
+        if let Some(turn_topic) = turn["topic"].as_str() {
+            crate::milestones::verify_milestone_parent_chat_link_in(
+                tx, repo, topic, turn_topic, chat, terms,
+            )
+            .await?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     require(
-        turn["topic"] == topic
+        (turn["topic"] == topic || milestone_linked)
             && turn["status"] == "done"
             && (turn["standalone"] == true) == standalone
-            && (if turn["reuses"].is_null() {
-                last_source == Some(chat)
-            } else {
-                !standalone && turn["reuses"] == p["id"]
-            }),
+            && (milestone_linked
+                || if turn["reuses"].is_null() {
+                    last_source == Some(chat)
+                } else {
+                    !standalone && turn["reuses"] == p["id"]
+                }),
     )?;
     if standalone {
         require(
@@ -565,6 +579,11 @@ impl LocalSnapshotStore {
             .bind(repo).bind(proposal).bind(ticket).bind(proof).fetch_optional(&mut *tx).await? {
             return Ok(task);
         }
+        let milestone_parent_topic =
+            crate::milestones::verified_milestone_parent_topic_in(&mut tx, repo, topic, &terms)
+                .await?;
+        let source_topic = milestone_parent_topic.as_deref().unwrap_or(topic);
+        let is_milestone_child = milestone_parent_topic.is_some();
         // Only the exact live user turn requesting unchanged execution may
         // follow a reviewed snapshot. Any other message invalidates it.
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(
@@ -573,29 +592,29 @@ impl LocalSnapshotStore {
             AND NOT EXISTS (SELECT 1 FROM workspace_records n WHERE n.entity_type='agent_proposal'
               AND n.scope_key=?1 AND n.workspace_id='personal' AND n.deleted_at IS NULL AND n.record_key<>?2
               AND json_extract(n.payload_json,'$.topic')=?4 AND json_extract(n.payload_json,'$.revision')>=?5)
-            AND (SELECT count(*) FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
-              AND d.workspace_id='personal' AND d.deleted_at IS NULL AND json_extract(d.payload_json,'$.topic')=?4
+            AND (?10 OR (SELECT count(*) FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
+              AND d.workspace_id='personal' AND d.deleted_at IS NULL AND json_extract(d.payload_json,'$.topic')=?9
               AND json_extract(d.payload_json,'$.status')<>'stopped'
               AND NOT (json_extract(d.payload_json,'$.turnKind') IS 'progress_query'
                 AND json_extract(d.payload_json,'$.status') IS 'done'
                 AND json_extract(d.payload_json,'$.reuses') IS NULL)
               AND NOT (d.record_key IS ?8 AND json_extract(d.payload_json,'$.reuses') IS ?2
-                AND json_extract(d.payload_json,'$.status') IS 'done'))=json_array_length(?3,'$.sources')
+                AND json_extract(d.payload_json,'$.status') IS 'done'))=json_array_length(?3,'$.sources'))
             AND NOT EXISTS(SELECT 1 FROM json_each(?3,'$.sources') s WHERE NOT EXISTS (
               SELECT 1 FROM workspace_records d WHERE d.scope_key=?1 AND d.entity_type='agent_discussion'
               AND d.workspace_id='personal' AND d.deleted_at IS NULL AND d.record_key=s.value
-              AND json_extract(d.payload_json,'$.topic')=?4 AND json_extract(d.payload_json,'$.status')<>'stopped'))
+              AND json_extract(d.payload_json,'$.topic')=?9 AND json_extract(d.payload_json,'$.status')<>'stopped'))
             AND COALESCE((SELECT revision FROM local_pipeline_policy WHERE repo_key=?6),0)=?7)")
-            .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(rev).bind(repo).bind(terms["policy"].as_i64()).bind(terms["chat"].as_str())
+            .bind(scope).bind(proposal).bind(snapshot).bind(topic).bind(rev).bind(repo).bind(terms["policy"].as_i64()).bind(terms["chat"].as_str()).bind(source_topic).bind(is_milestone_child)
             .fetch_one(&mut *tx).await?;
         require(valid && p["id"] == proposal && p["status"] == "passed")?;
-        validate_chat(&mut tx, scope, topic, &p, &terms).await?;
+        validate_chat(&mut tx, repo, scope, topic, &p, &terms).await?;
         let verified_intent_id = if let Some(chat_turn_id) = terms["chat"].as_str() {
             verify_active_intent(
                 &mut tx,
                 &IntentCheck {
                     repo,
-                    topic,
+                    topic: source_topic,
                     proposal,
                     chat_turn_id,
                     intent_id,
@@ -702,11 +721,23 @@ impl LocalSnapshotStore {
         retry: bool,
     ) -> Result<LeadRequest> {
         let run = Uuid::new_v4().to_string();
-        sqlx::query_as("UPDATE local_lead_requests SET state='planning',run=?1,owner=?2
-            WHERE repo=?3 AND proposal=?4 AND (state='pending' OR (?5 AND (state='blocked' OR (state IN ('planning','waiting') AND owner<>?2))))
-            AND COALESCE((SELECT revision FROM local_pipeline_policy WHERE repo_key=?3),0)=json_extract(proof,'$.policy')
-            RETURNING *").bind(run).bind(owner).bind(repo).bind(id).bind(retry)
-            .fetch_optional(&self.pool).await?.ok_or_else(changed)
+        let sql = format!(
+            "UPDATE local_lead_requests SET state='planning',run=?1,owner=?2
+             WHERE repo=?3 AND proposal=?4 AND (state='pending' OR (?5 AND (state='blocked' OR (state IN ('planning','waiting') AND owner<>?2))))
+               AND COALESCE((SELECT revision FROM local_pipeline_policy WHERE repo_key=?3),0)=json_extract(proof,'$.policy')
+               AND {}
+             RETURNING *",
+            crate::milestones::MILESTONE_LEAD_READY_GATE_SQL
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(run)
+            .bind(owner)
+            .bind(repo)
+            .bind(id)
+            .bind(retry)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(changed)
     }
 
     /// # Errors
@@ -718,11 +749,34 @@ impl LocalSnapshotStore {
         path: &str,
         identity: &str,
     ) -> Result<Value> {
+        self.bind_lead_with_base(repo, request, path, identity, None)
+            .await
+    }
+
+    /// Binds a claimed Lead request to its materialized managed worktree and optionally
+    /// updates `baseCommit` to the verified synthetic baseline commit OID (for milestone
+    /// downstream tasks inheriting upstream artifacts).
+    ///
+    /// # Errors
+    /// Rejects a retired lease or a changed task binding.
+    pub async fn bind_lead_with_base(
+        &self,
+        repo: &str,
+        request: &LeadRequest,
+        path: &str,
+        identity: &str,
+        base_commit_override: Option<&str>,
+    ) -> Result<Value> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut task: Value = serde_json::from_str(&request.task)?;
         let old = &task["deviceWorktreePath"];
         require(old.is_null() || old == path)?;
         task["deviceWorktreePath"] = json!(path);
+        if let Some(base) = base_commit_override
+            && !base.trim().is_empty()
+        {
+            task["baseCommit"] = json!(base.trim());
+        }
         require(sqlx::query("UPDATE local_lead_requests SET task=?,identity=?
             WHERE repo=? AND proposal=? AND state='planning' AND run=? AND (identity IS NULL OR identity=?)
             AND EXISTS (SELECT 1 FROM workspace_records w WHERE w.entity_type='agent_task'
@@ -763,7 +817,15 @@ impl LocalSnapshotStore {
         sqlx::query("UPDATE local_pipeline_runs SET state='queued',lease_token=NULL,lease_until_ms=NULL
              WHERE state='claimed' AND (plan_id,plan_version) IN
              (SELECT plan_id,plan_version FROM local_pipeline_plans WHERE repo_key=? AND task_id=?)")
-            .bind(repo).bind(task).execute(&mut *tx).await?;
+            .bind(repo).bind(&task).execute(&mut *tx).await?;
+        crate::milestones::invalidate_milestone_downstream_in(
+            &mut tx,
+            repo,
+            &task,
+            "upstream_task_frozen",
+            Utc::now().timestamp_millis(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }

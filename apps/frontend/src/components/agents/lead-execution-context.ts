@@ -4,6 +4,7 @@ import type { PipelineEngine } from "../../platform/agent-engine-registry";
 import type { ProjectPipeline } from "../../platform/agent-pipeline";
 import type { LeadRequest } from "../../platform/lead-execution";
 import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
+import type { PipelineTeamChoices } from "./PipelineAssignments";
 
 export interface Project {
   root: string;
@@ -13,6 +14,7 @@ export interface Project {
   tasks: Map<string, AgentTaskRecord>;
   approvals: Set<string>;
   availableEngines?: readonly PipelineEngine[];
+  teamChoices?: PipelineTeamChoices;
   defaultCollaboration?: PipelineCollaboration | null;
   current: () => boolean;
   refresh: () => void;

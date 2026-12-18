@@ -105,6 +105,7 @@ export interface PipelineEvent {
 
 export interface ProjectPipeline {
   leadRequests?: import("./lead-execution").LeadRequest[];
+  milestones?: import("./agent-milestones").MilestoneGraph[];
   policy?: PipelinePolicy;
   limits: PipelineProjectLimits;
   testCommand?: PipelineTestCommand | null;

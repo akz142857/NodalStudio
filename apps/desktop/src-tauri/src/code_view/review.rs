@@ -2260,6 +2260,39 @@ pub(super) async fn register_created_task_checkout(
 }
 
 #[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn register_registered_project_task_checkout(
+    app: AppHandle,
+    project_root: PathBuf,
+    repo_key: String,
+    worktree_path: PathBuf,
+) -> Result<(), String> {
+    with_project_catalog(app, move |_, file, mut catalog| {
+        let project = Project::open(project_root)?;
+        if catalog
+            .review_key(&project.root, &project.folder)
+            .is_none_or(|key| key != repo_key)
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        let repo = open_git(&project.directory()?, &project.root)?;
+        let candidate = Project::open(worktree_path)?;
+        let linked = open_git(&candidate.directory()?, &candidate.root)?;
+        if !linked.is_worktree()
+            || linked.commondir().canonicalize().map_err(|_| UNAVAILABLE)?
+                != repo.commondir().canonicalize().map_err(|_| UNAVAILABLE)?
+            || !review_worktrees(&repo)
+                .iter()
+                .any(|tree| Path::new(&tree.path) == candidate.root)
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        catalog.register_task_checkout(&candidate.root, &candidate.folder, &repo_key)?;
+        catalog.save(file)
+    })
+    .await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
 fn register_task_checkout(
     current: &Project,
     path: PathBuf,

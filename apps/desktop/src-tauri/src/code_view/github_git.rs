@@ -1111,7 +1111,7 @@ fn ensure_non_symlink_dir_chain(parent: &Path, segments: &[&Path]) -> Result<Pat
     Ok(current)
 }
 
-fn create_detached_worktree(
+pub(crate) fn create_detached_worktree(
     primary_repo: &git2::Repository,
     safe_name: &str,
     target_path: &Path,
@@ -1346,6 +1346,43 @@ pub(crate) async fn code_review_create_managed_worktree(
         }
         Ok(result)
     }
+}
+
+/// Creates (or reuses) a managed worktree for a registered background project
+/// identified by `(project_root, repo_key)` even after the user switches active UI projects.
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn create_managed_worktree_for_registered_project(
+    app: AppHandle,
+    project_root: PathBuf,
+    repo_key: String,
+    input: CreateManagedWorktreeInput,
+) -> Result<ManagedWorktreeResult, String> {
+    use tauri::Manager;
+    let normalized = crate::file_access::normalize_path(&project_root);
+    if !app
+        .state::<ReviewState>()
+        .matches_agent_project(&app, &normalized, &repo_key)
+    {
+        return Err(UNAVAILABLE.to_owned());
+    }
+    let root_for_git = normalized.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let (directory, _) = super::files::Repository::open_directory(&root_for_git, None)
+            .map_err(|_| UNAVAILABLE)?;
+        let repo = open_git(&directory, &root_for_git)?;
+        create_managed_worktree_in_repo(&repo, &input)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())??;
+
+    super::review::register_registered_project_task_checkout(
+        app,
+        normalized,
+        repo_key,
+        PathBuf::from(&result.path),
+    )
+    .await?;
+    Ok(result)
 }
 
 fn find_registered_worktree_name(

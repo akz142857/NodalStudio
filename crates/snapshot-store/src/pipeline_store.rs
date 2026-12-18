@@ -842,6 +842,23 @@ async fn queue_rework(
         let kind = if writer { "rework" } else { "retried" };
         record_run_event(tx, &next, kind, Some(&failed.id), now).await?;
     }
+    if let Some((repo_key, task_id)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT repo_key, task_id FROM local_pipeline_plans WHERE plan_id = ?1 AND plan_version = ?2",
+    )
+    .bind(&failed.plan_id)
+    .bind(failed.plan_version)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        crate::milestones::invalidate_milestone_downstream_in(
+            tx,
+            &repo_key,
+            &task_id,
+            "upstream_rework_queued",
+            now,
+        )
+        .await?;
+    }
     Ok(true)
 }
 
@@ -1088,7 +1105,7 @@ impl LocalSnapshotStore {
         let lease = Uuid::new_v4().to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = Utc::now().timestamp_millis();
-        let run: Option<PipelineRun> = sqlx::query_as(
+        let claim_sql = format!(
             "UPDATE local_pipeline_runs
              SET state = 'claimed', lease_token = ?1, lease_until_ms = ?2, updated_at_ms = ?3
              WHERE id = (
@@ -1104,6 +1121,7 @@ impl LocalSnapshotStore {
                        AND l.plan=queue.plan_id AND l.version=queue.plan_version))
                   AND json_extract(plan.payload_json, '$.approvedVersion') = run.plan_version
                   AND json_extract(plan.payload_json, '$.approved') = 1
+                  AND {}
                   AND NOT EXISTS (
                     SELECT 1 FROM json_each(run.dependencies_json) dep
                     WHERE 'completed' IS NOT (
@@ -1146,15 +1164,17 @@ impl LocalSnapshotStore {
                 LIMIT 1
              )
              RETURNING *",
-        )
-        .bind(lease)
-        .bind(now.saturating_add(limits.lease_ms))
-        .bind(now)
-        .bind(engine)
-        .bind(i64::from(limits.project))
-        .bind(i64::from(limits.engine))
-        .fetch_optional(&mut *tx)
-        .await?;
+            crate::milestones::MILESTONE_DEPENDENCY_GATE_SQL
+        );
+        let run: Option<PipelineRun> = sqlx::query_as(sqlx::AssertSqlSafe(claim_sql))
+            .bind(lease)
+            .bind(now.saturating_add(limits.lease_ms))
+            .bind(now)
+            .bind(engine)
+            .bind(i64::from(limits.project))
+            .bind(i64::from(limits.engine))
+            .fetch_optional(&mut *tx)
+            .await?;
         if let Some(ref run) = run {
             record_run_event(&mut tx, run, "claimed", None, now).await?;
         }
@@ -1175,7 +1195,7 @@ impl LocalSnapshotStore {
     ) -> Result<bool, SnapshotStoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = Utc::now().timestamp_millis();
-        let run: Option<PipelineRun> = sqlx::query_as(
+        let start_sql = format!(
             "UPDATE local_pipeline_runs
              SET state = 'running', started_at_ms = ?1, updated_at_ms = ?1, start_json = ?4
              WHERE id = ?2 AND state = 'claimed' AND lease_token = ?3 AND lease_until_ms > ?1
@@ -1191,6 +1211,7 @@ impl LocalSnapshotStore {
                          AND l.plan=queue.plan_id AND l.version=queue.plan_version))
                      AND json_extract(plan.payload_json, '$.approvedVersion') = queue.plan_version
                      AND json_extract(plan.payload_json, '$.approved') = 1
+                     AND {}
                      AND (
                          SELECT COUNT(*) FROM local_pipeline_runs attempt
                          JOIN local_pipeline_plans prior USING (plan_id, plan_version)
@@ -1199,14 +1220,16 @@ impl LocalSnapshotStore {
                      ) < ?5
                )
              RETURNING *",
-        )
-        .bind(now)
-        .bind(id)
-        .bind(lease)
-        .bind(start_json)
-        .bind(i64::from(task_start_limit))
-        .fetch_optional(&mut *tx)
-        .await?;
+            crate::milestones::MILESTONE_DEPENDENCY_GATE_SQL
+        );
+        let run: Option<PipelineRun> = sqlx::query_as(sqlx::AssertSqlSafe(start_sql))
+            .bind(now)
+            .bind(id)
+            .bind(lease)
+            .bind(start_json)
+            .bind(i64::from(task_start_limit))
+            .fetch_optional(&mut *tx)
+            .await?;
         if let Some(ref run) = run {
             record_run_event(&mut tx, run, "started", None, now).await?;
         }
@@ -1515,6 +1538,26 @@ impl LocalSnapshotStore {
             if run.state == PipelineRunState::Failed && let Some(fix) = rework {
                 queue_rework(&mut tx, run, fix, recovery, false, now).await?;
             }
+            if matches!(
+                run.state,
+                PipelineRunState::Failed | PipelineRunState::Cancelled | PipelineRunState::Blocked
+            ) && let Some((repo_key, task_id)) = sqlx::query_as::<_, (String, String)>(
+                "SELECT repo_key, task_id FROM local_pipeline_plans WHERE plan_id = ?1 AND plan_version = ?2",
+            )
+            .bind(&run.plan_id)
+            .bind(run.plan_version)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                crate::milestones::invalidate_milestone_downstream_in(
+                    &mut tx,
+                    &repo_key,
+                    &task_id,
+                    &format!("upstream_run_{kind}"),
+                    now,
+                )
+                .await?;
+            }
         } else if let Some(late) = sqlx::query_as::<_, PipelineRun>(
             "SELECT * FROM local_pipeline_runs
              WHERE id = ? AND lease_token = ?
@@ -1673,6 +1716,25 @@ impl LocalSnapshotStore {
         if let Some(ref run) = run {
             let kind = if approved { "approved" } else { "declined" };
             record_run_event(&mut tx, run, kind, None, now).await?;
+            if !approved
+                && let Some(task_id) = sqlx::query_scalar::<_, String>(
+                    "SELECT task_id FROM local_pipeline_plans WHERE repo_key = ?1 AND plan_id = ?2 AND plan_version = ?3",
+                )
+                .bind(repo_key)
+                .bind(&run.plan_id)
+                .bind(run.plan_version)
+                .fetch_optional(&mut *tx)
+                .await?
+            {
+                crate::milestones::invalidate_milestone_downstream_in(
+                    &mut tx,
+                    repo_key,
+                    &task_id,
+                    "upstream_decision_declined",
+                    now,
+                )
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(run.is_some())
@@ -1781,6 +1843,24 @@ impl LocalSnapshotStore {
             .await?;
         }
         record_event(&mut tx, plan, version, None, "task_cancelled", None, now).await?;
+        if let Some(task_id) = sqlx::query_scalar::<_, String>(
+            "SELECT task_id FROM local_pipeline_plans WHERE repo_key = ?1 AND plan_id = ?2 AND plan_version = ?3",
+        )
+        .bind(repo)
+        .bind(plan)
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            crate::milestones::invalidate_milestone_downstream_in(
+                &mut tx,
+                repo,
+                &task_id,
+                "upstream_task_cancelled",
+                now,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -1819,6 +1899,24 @@ impl LocalSnapshotStore {
                 "cancelled"
             };
             record_run_event(&mut tx, run, kind, None, now).await?;
+            if let Some(task_id) = sqlx::query_scalar::<_, String>(
+                "SELECT task_id FROM local_pipeline_plans WHERE repo_key = ?1 AND plan_id = ?2 AND plan_version = ?3",
+            )
+            .bind(repo_key)
+            .bind(&run.plan_id)
+            .bind(run.plan_version)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                crate::milestones::invalidate_milestone_downstream_in(
+                    &mut tx,
+                    repo_key,
+                    &task_id,
+                    "upstream_run_cancelled",
+                    now,
+                )
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(run.is_some())

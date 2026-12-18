@@ -1,0 +1,169 @@
+{
+  "date": "2026-12-18",
+  "application": "Nodal Studio 1.9.7 Community debug",
+  "platform": "macOS 27.3 arm64",
+  "baseCommit": "1c5500b14bec3f44ea85e8a6893cb2943c38d9a8",
+  "branch": "codex/agent-project-lead-p2",
+  "localChanges": true,
+  "tools": {
+    "rust": "1.95.0",
+    "pnpm": "10.32.1",
+    "antigravity": "1.6.0",
+    "codex": "0.177.4"
+  },
+  "scope": {
+    "acceptance": [
+      "P2-A1",
+      "P2-A2",
+      "P2-A3",
+      "P2-A4",
+      "P2-A5",
+      "P2-A6"
+    ],
+    "result": "passed locally",
+    "native": "Git fixtures, SQLite, desktop QA, Python unittest and live read-only Codex integration review",
+    "simulated": [
+      "subtask code edits in p2_demo",
+      "first offline reviewer",
+      "frontend IPC in component tests"
+    ],
+    "untested": [
+      "Windows",
+      "CI",
+      "manual GUI walkthrough",
+      "full multi-writer live dispatch",
+      "release build"
+    ]
+  },
+  "nativeRuns": {
+    "firstLiveReview": {
+      "verdict": "REQUEST_CHANGES",
+      "reason": "AC-03 missing usage examples",
+      "action": "added callable examples, inputs and expected outputs to the fixture"
+    },
+    "offlineRecheck": [
+      "P2_DEMO tasks=3 lead_requests=3 test_fail_recovered=true conflict_recovered=true test_status=passed review_status=passed real_reviewer=false primary_dirty=0",
+      "STRESS p2_demo Ok(Ok(()))"
+    ],
+    "liveRecheck": [
+      "P2_DEMO tasks=3 lead_requests=3 test_fail_recovered=true conflict_recovered=true test_status=passed review_status=passed real_reviewer=true primary_dirty=0",
+      "STRESS p2_demo Ok(Ok(()))"
+    ]
+  },
+  "checks": {
+    "frontend": {
+      "files": 54,
+      "passed": 482,
+      "isolated": true,
+      "workers": 1,
+      "performanceCases": true
+    },
+    "snapshotStore": {
+      "passed": 162,
+      "ignoredByDefault": 2
+    },
+    "syncEngine": {
+      "passed": 25
+    },
+    "desktopScoped": {
+      "passed": 179,
+      "ignoredByDefault": 10,
+      "filtered": 572
+    },
+    "desktopScopedQa": {
+      "passed": 179,
+      "duplicateSuite": true
+    },
+    "benchmarksRunSeparately": 3,
+    "defaultIgnoredNotRun": 9,
+    "additionalRepetitions": {
+      "serialCapacityOne": 10,
+      "concurrentGraphWriters": 10,
+      "restartRecovery": 10
+    },
+    "passed": [
+      "pnpm typecheck",
+      "pnpm lint",
+      "cargo fmt --all -- --check",
+      "git diff --check",
+      "cargo clippy --lib --tests -- -D warnings (snapshot-store, sync-engine, nodalstudio-desktop)",
+      "desktop lead-desktop-qa clippy -D warnings",
+      "desktop mac-app-store cargo check",
+      "Tauri lead-desktop-qa debug bundle"
+    ]
+  },
+  "tests": {
+    "storage": [
+      "milestones::tests::atomic_dual_window_authorization_lead_permits_and_stale_write_rejection",
+      "milestones::tests::authorized_graph_immutability_optional_tombstone_incremental_auth_and_candidate_experience",
+      "milestones::tests::cas_prevents_concurrent_opposite_edges_forming_cycle",
+      "milestones::tests::claim_and_start_enforce_dependency_gate_toctou_and_capacity_serial_vs_parallel",
+      "milestones::tests::concurrent_two_store_handles_cas_opposite_edges_on_temp_sqlite",
+      "milestones::tests::migrates_v16_to_v17_tracks_storage_usage_and_clears_on_factory_reset",
+      "milestones::tests::mixed_artifact_ready_and_evidence_ready_separates_inheritance_from_evidence",
+      "milestones::tests::multi_version_authorization_isolates_v1_1_from_v1_2_and_blocks_unaccepted_predecessor",
+      "milestones::tests::pause_cancel_freeze_and_lru_protection_work_together",
+      "milestones::tests::randomized_dags_match_reference_topological_sort",
+      "milestones::tests::rejects_cycles_with_path_missing_nodes_duplicates_and_cross_project_edges",
+      "milestones::tests::replacing_upstream_artifact_cascades_invalidation_to_bound_downstream_and_preserves_independent_and_waiting",
+      "milestones::tests::restart_recovery_on_temp_sqlite_blocks_old_lease_preserves_c_and_is_idempotent",
+      "milestones::tests::serial_capacity_cap1_completes_a_b_and_independent_c_serially",
+      "milestones::tests::shuffled_random_directed_graphs_match_independent_reference_dfs_cycle_checker",
+      "milestones::tests::upstream_invalidation_isolates_late_result_and_preserves_independent_branch"
+    ],
+    "desktop": [
+      "handoff_git::tests::empty_entries_reuses_exact_head_and_missing_no_commit_source_fails_closed",
+      "handoff_git::tests::full_head_verification_and_short_prefix_normalization",
+      "handoff_git::tests::materialize_preserves_existing_dir_symlink_and_registered_worktree_and_normalizes_head",
+      "handoff_git::tests::no_commit_handoff_with_test_files_synthetic_baseline_dedup_and_zero_ref_mutations",
+      "handoff_git::tests::rejects_sensitive_ignored_untracked_symlink_path_traversal_and_conflicts",
+      "milestones::tests::authorize_normalizes_short_head_prefix_to_full_oid",
+      "milestones::tests::explicit_allowed_new_files_rejects_globs_sensitive_and_unscoped_paths",
+      "milestones::tests::parses_strict_integration_review_verdicts",
+      "milestones::tests::production_p2_dual_window_auth_live_drift_bounded_tests_and_candidate_review",
+      "milestones::tests::rejects_untrusted_window_empty_task_keys_and_deleted_source_worktree",
+      "milestones::tests::verified_handoff_rejects_post_review_drift_and_mixed_evidence_edge_does_not_copy_files"
+    ],
+    "frontend": [
+      "plans multi-version V1.1 and V1.2 drafts from Lead goal and feedback without starting execution",
+      "shows explicit approval confirmation before authorizing only V1.1 (leaving V1.2 draft) and supports single-task authorization",
+      "displays blockers with conflict paths, triggers independent review, and gates human acceptance on verification evidence",
+      "lets users declare per-task allowed new files in the draft editor and persists them",
+      "freezes authorization preview snapshot, blocks confirmation on drift, and clones authorized versions instead of in-place edits",
+      "derives paired developer and read-only reviewer from availableEngines without defaultCollaboration, blocks when unavailable, and locks snapshot team on incremental auth",
+      "keeps en and zh-CN milestone i18n keys strictly aligned"
+    ]
+  },
+  "sourceNote": "P1 plus P2 only. Translation file digests use the isolated tested copy without concurrent edits. Four final storage tests were appended after live QA. Production source unchanged.",
+  "sha256": {
+    "apps/desktop/src-tauri/src/code_view/github_git.rs": "b35dc42b22b258082df61b4a98becf0875cef8b4c39736ec7804d942572ec925",
+    "apps/desktop/src-tauri/src/code_view/review.rs": "1e32901706286d6188890c5971daa0f62e3a580cc8f3aba95132890ce94eafa9",
+    "apps/desktop/src-tauri/src/commands/agent_cli_driver/pipeline_test.rs": "f56e9c6cd79d20494f00f30d619680d5161a9915f95d02fb327841025a4544d6",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline.rs": "d06f3113edbea492720140d2cb51234345efdf96e5c658a4abdc0eb051a3f225",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/collaboration.rs": "dc3c948f88892b53428ddbdc964de3de6d76127beb13a131047b6df37f7ecb70",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/delivery.rs": "c4afc9b40da5ba54ef05a7ab8f0e5d8c1572a494f051d882101b3ccc7b4c4ee5",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/handoff_git.rs": "5247c08224dc9e078fea4b59345e39dde5f77e09b6b5482d2d7d9b71fc412b45",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/lead.rs": "0e06fdd6276b7d5071c8b086a1c76a19fe5ccd0c75b94ea4f0a9dccb46d89f31",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/milestones.rs": "aa120c79622362184c0f574f0aea4cb9ccda285ba66485234cf8edb8b54d2688",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/stress.rs": "3f504853cee6bcee38cae6cbf4e27ec0da22397fa946d26a2fbe85b95191bc8c",
+    "apps/desktop/src-tauri/src/lib.rs": "f605d0c9609a406947f346e49d53b70a6bc799402787cad57014eac2faa69240",
+    "apps/frontend/src/components/agents/AgentsWorkspace.tsx": "aa0b8706776ef5e989f8178042569c2877a79a64cc26d81e375831675c7cb62e",
+    "apps/frontend/src/components/agents/LeadDiscussion.tsx": "e4c010526b6980c6b5f4554d7a3cdb520433b28ab81c4920d8a3a78d07859dee",
+    "apps/frontend/src/components/agents/LeadExecutionBridge.tsx": "275b700da1116b3ef087d6971e186c3da00725c3a2488a5c4aa9696b2af05134",
+    "apps/frontend/src/components/agents/MilestonePlanner.test.tsx": "cfb90ee664f6631c8e78656e924ec96b90b0ac377565862a45f9a6cb2db985d0",
+    "apps/frontend/src/components/agents/MilestonePlanner.tsx": "8cddee0f00ab6b4cd9adf67973f742f835d9f587f3630e303c1dc9f4f0fafd77",
+    "apps/frontend/src/components/agents/PipelineActivity.tsx": "269423c9bd08e275b5377fa1c1c2537ff258b23867ddec7b2a58b96a07bb573d",
+    "apps/frontend/src/components/agents/ProjectPipelineBoard.tsx": "10d65ce3078cd87879141e62cb3639950a2948c0a67c43ac6408882d8352d8f5",
+    "apps/frontend/src/components/agents/lead-execution-context.ts": "76dc3187d1376fff5d22bf7a5f267e0f2e450f2108fc46ab8a78d133d4357818",
+    "apps/frontend/src/components/agents/milestone-planner.css": "3748734cff62e5a04976bf864387b36f501e7b7f8f652a13997371d0cbf9b32a",
+    "apps/frontend/src/i18n/messages/en.ts": "4ddb97e9b303f48b4aedf1e103bfa394e188acb3a0b7eaebb20a38f89c34005a",
+    "apps/frontend/src/i18n/messages/zh-CN.ts": "079c0b6701383146fe24bf245a38a3dbb44346b90baa14ba8cb5c79d912db5aa",
+    "apps/frontend/src/platform/agent-milestones.ts": "3cd6ae709fe73b6d2a43721d946d83b94c2f03207f353c6a049b3f033d0d42b0",
+    "apps/frontend/src/platform/agent-pipeline.ts": "0e862894e49fe89a002202bb0d1903dcc85bd7751e845843bee4f1e70268dda9",
+    "crates/snapshot-store/src/lead_requests.rs": "ec766ec4b07aff5552ae6695875e74ce31db6d87abe1c96266bf6b67fc2db48e",
+    "crates/snapshot-store/src/lib.rs": "0bcbe9397377bf02acb1bcc9e733b9f204d41b04647431f04c1f990517cea3b6",
+    "crates/snapshot-store/src/milestones.rs": "ad518ecfd6674270cf80e01e329539685a7202327e53e0d52eeb3737d385e47d",
+    "crates/snapshot-store/src/orchestrator_store.rs": "a276195fc967461fb7bfa083c25dd88347c78ce001ae556701c02a3897a4ff76",
+    "crates/snapshot-store/src/pipeline_store.rs": "e8a7a92a2dcb01490c57cf1987ee344f9fcaebc99b1a84df615eec17ba784c7d"
+  }
+}

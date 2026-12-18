@@ -33,6 +33,7 @@ const activityLabels = {
   rework_exhausted: "lead.repairLimit",
   rework_stalled: "agentPipeline.l4.stalled",
   superseded: "agentPipeline.event.superseded",
+  dependency_invalidated: "milestone.event.dependencyInvalidated",
 } as const;
 
 export function ProjectPipelineActivity({ pipeline, tasks, onOpenTask }: {
@@ -42,10 +43,38 @@ export function ProjectPipelineActivity({ pipeline, tasks, onOpenTask }: {
 }) {
   const { t } = useI18n();
   const data = pipeline?.data;
+  const activeMilestone = data?.milestones?.[0];
   const tasksById = new Map(tasks.map(task => [task.id, task]));
   const tasksByPlan = new Map(data?.plans.map(plan => [`${plan.planId}:${plan.planVersion}`, tasksById.get(plan.taskId)]));
   return <section className="agents-pipeline-activity">
     <h3><ActionIcon name="history" />{t("agentPipeline.projectActivity")}</h3>
+    {activeMilestone && <div className="milestone-activity-summary" aria-label={t("milestone.summaryTitle")}>
+      <div className="milestone-activity-summary-head">
+        <strong>{activeMilestone.milestone.versionLabel} · {activeMilestone.milestone.title}</strong>
+        <span className="milestone-badge" data-status={activeMilestone.summary.status}>
+          {t(`milestone.status.${activeMilestone.summary.status}`)}
+        </span>
+      </div>
+      <div>
+        {t("milestone.requiredProgress", {
+          done: activeMilestone.summary.requiredCompleted,
+          total: activeMilestone.summary.requiredTotal,
+        })}
+        {" · "}
+        {t("milestone.qualityVerdictLabel", {
+          verdict: t(`milestone.quality.${activeMilestone.summary.qualityVerdict}`),
+        })}
+      </div>
+      <small>{t("milestone.nextActionLabel", { action: activeMilestone.summary.nextAction })}</small>
+      {activeMilestone.summary.blockers.length > 0 && <div role="alert">
+        {activeMilestone.summary.blockers.slice(0, 2).map((blocker, index) => (
+          <div key={`${blocker.code}-${index}`}>
+            <strong>{blocker.taskKey ? `[${blocker.taskKey}] ` : ""}</strong>
+            {blocker.reason} — {blocker.nextStep}
+          </div>
+        ))}
+      </div>}
+    </div>}
     {pipeline && pipelineLoadFailed(pipeline) && <p role="alert" className="agents-task-error">{t("agentPipeline.loadFailed")}</p>}
     {data ? <PipelineActivity events={data.events} runs={data.runs} live openTask={onOpenTask}
       taskByEvent={event => tasksByPlan.get(`${event.planId}:${event.planVersion}`)} />

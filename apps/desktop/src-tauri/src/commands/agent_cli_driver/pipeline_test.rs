@@ -215,6 +215,52 @@ pub(crate) async fn run_tracked(
     })
 }
 
+/// Runs an approved project test command inside an isolated integration worktree,
+/// reusing P0 environment scrubbing, process-group isolation, bounded 24 KiB log capture,
+/// and timeout/kill enforcement (never using unbounded `std::process::Command::output`).
+pub(crate) async fn run_bounded_test_command(
+    config: &PipelineTestCommand,
+    checkout: &Path,
+    timeout: Duration,
+) -> Result<(Option<i32>, String), String> {
+    if config.program.trim().is_empty() || config.program.contains(['\0', '\r', '\n']) {
+        return Err("invalid_test_command::Configured test program is invalid.".into());
+    }
+    let normalized = crate::file_access::normalize_path(checkout);
+    let mut command = command_in_checkout(config, &normalized);
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("integration_test_spawn_failed::{err}"))?;
+    let collected = match tokio::time::timeout(timeout, collect_test(&mut child)).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => {
+            interrupt_then_kill_child(&mut child, GRACEFUL_INTERRUPT_TIMEOUT, true).await;
+            return Err(format!("integration_test_collect_failed::{err}"));
+        }
+        Err(_) => {
+            interrupt_then_kill_child(&mut child, GRACEFUL_INTERRUPT_TIMEOUT, true).await;
+            return Err("timeout::Milestone integration tests timed out.".into());
+        }
+    };
+    let (status, stdout, stderr) = collected;
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => {
+            if status.success() {
+                "Integration tests passed with exit code 0.".to_owned()
+            } else {
+                format!(
+                    "Integration tests failed with exit code {}.",
+                    status.code().unwrap_or(-1)
+                )
+            }
+        }
+        (false, true) => stdout.trim().to_owned(),
+        (true, false) => stderr.trim().to_owned(),
+        (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+    };
+    Ok((status.code(), combined))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

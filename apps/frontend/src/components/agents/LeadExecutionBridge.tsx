@@ -4,6 +4,7 @@ import type { PipelineEngine } from "../../platform/agent-engine-registry";
 import type { PipelinePolicy, ProjectPipeline } from "../../platform/agent-pipeline";
 import type { LeadRequest } from "../../platform/lead-execution";
 import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
+import type { PipelineTeamChoices } from "./PipelineAssignments";
 import { LeadExecution, type Project } from "./lead-execution-context";
 
 export interface LeadExecutionBridgeProps {
@@ -16,6 +17,7 @@ export interface LeadExecutionBridgeProps {
   allRepoTasks: readonly AgentTaskRecord[];
   approvals: Set<string>;
   availableEngines?: readonly PipelineEngine[];
+  teamChoices?: PipelineTeamChoices;
   defaultCollaboration?: PipelineCollaboration | null;
   isCurrentRepo: () => boolean;
   onOpenTask: (task: AgentTaskRecord) => void;
@@ -41,6 +43,7 @@ export function LeadExecutionBridge({
   allRepoTasks,
   approvals,
   availableEngines,
+  teamChoices,
   defaultCollaboration,
   isCurrentRepo,
   onOpenTask,
@@ -69,6 +72,7 @@ export function LeadExecutionBridge({
       tasks: leadTasksById,
       approvals,
       availableEngines,
+      teamChoices,
       defaultCollaboration,
       open: onOpenTask,
       retry: onRetryRequest,

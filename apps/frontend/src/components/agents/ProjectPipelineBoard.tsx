@@ -37,6 +37,7 @@ export interface PipelineView {
   detail?: import("./PipelineDetail").DetailView;
   search?: string;
   metric?: "total" | "attention" | "active" | "paired";
+  milestoneId?: string;
   expandedStages?: readonly string[];
   engine: string;
   status: string;
@@ -66,7 +67,32 @@ export function ProjectPipelineBoard({
   const heading = useId();
   const group = useId();
   const [creating, setCreating] = useState(false);
-  const { search = "", metric = "total", expandedStages = [] } = view;
+  const { search = "", metric = "total", milestoneId = "all", expandedStages = [] } = view;
+  const milestones = pipeline.data?.milestones ?? [];
+  const milestoneMetaByTaskId = new Map<string, {
+    milestoneId: string;
+    versionLabel: string;
+    taskKey: string;
+    state: string;
+    deps: string[];
+    invalidatedReason: string | null;
+  }>();
+  for (const graph of milestones) {
+    for (const msTask of graph.tasks) {
+      if (!msTask.taskId) continue;
+      const deps = graph.dependencies
+        .filter(dep => dep.toTaskKey === msTask.taskKey)
+        .map(dep => dep.fromTaskKey);
+      milestoneMetaByTaskId.set(msTask.taskId, {
+        milestoneId: graph.milestone.id,
+        versionLabel: graph.milestone.versionLabel,
+        taskKey: msTask.taskKey,
+        state: msTask.state,
+        deps,
+        invalidatedReason: msTask.invalidatedReason,
+      });
+    }
+  }
 
   const pipelineFailed = pipelineLoadFailed(pipeline);
   const submissions = currentPipelineTasks(pipeline.data);
@@ -102,7 +128,8 @@ export function ProjectPipelineBoard({
       ...runs.flatMap(run => [run.model, t(`agentPipeline.engine.${run.engine}`)])].join(" ").toLocaleLowerCase();
     const attention = progress.tone === "danger" || progress.tone === "warning";
     const entry = archive?.entries.get(task.id);
-    return { task, entry, progress, models, keywords, attention, paired: !!pair, engines, stepsDone, stepCount: runs.length, active, lastChanged };
+    const milestoneMeta = milestoneMetaByTaskId.get(task.id);
+    return { task, entry, milestoneMeta, progress, models, keywords, attention, paired: !!pair, engines, stepsDone, stepCount: runs.length, active, lastChanged };
   }).sort((a, b) => {
     const order = { active: 0, warning: 1, danger: 2, neutral: 3, success: 4 };
     return order[a.progress.tone] - order[b.progress.tone] || b.lastChanged - a.lastChanged;
@@ -110,7 +137,14 @@ export function ProjectPipelineBoard({
   const cards = allCards.filter(card => !card.entry?.reason);
   const archived = allCards.filter(card => card.entry?.reason).sort((a, b) => b.lastChanged - a.lastChanged);
   const searchTerm = search.trim().toLocaleLowerCase();
-  const visibleCards = cards.filter(card => (metric === "total" || card[metric]) && card.keywords.includes(searchTerm));
+  const visibleCards = cards.filter(card => {
+    if (metric !== "total" && !card[metric]) return false;
+    if (milestoneId === "standalone" && card.milestoneMeta) return false;
+    if (milestoneId !== "all" && milestoneId !== "standalone" && card.milestoneMeta?.milestoneId !== milestoneId) {
+      return false;
+    }
+    return card.keywords.includes(searchTerm);
+  });
   const lanes = pipelineStages.map(stage => {
     const inStage = visibleCards.filter(card => card.progress.stage === stage);
     const expanded = expandedStages.includes(stage);
@@ -203,15 +237,26 @@ export function ProjectPipelineBoard({
             <strong>{formatNumber(count)}</strong>
           </button>)}
         </div>
-        {(cards.length > 4 || cards.some(card => card.paired) || search || metric !== "total") &&
+        {(cards.length > 4 || cards.some(card => card.paired) || milestones.length > 0 || search || metric !== "total" || milestoneId !== "all") &&
           <div className="pipeline-card-filter">
             <input type="search" className="agents-pipeline-search" value={search}
               aria-label={t("agentPipeline.board.search")} placeholder={t("agentPipeline.board.searchModels")}
               onChange={event => onViewChange({ ...view, search: event.currentTarget.value })} />
-            {(metric !== "total" || search) && <Button size="small" variant="ghost"
-              onClick={() => onViewChange({ ...view, search: "", metric: "total" })}>{t("agentPipeline.monitor.clear")}</Button>}
+            {milestones.length > 0 && <label className="pipeline-milestone-filter">
+              <span>{t("milestone.filterLabel")}</span>
+              <select aria-label={t("milestone.filterLabel")} value={milestoneId}
+                onChange={event => onViewChange({ ...view, milestoneId: event.currentTarget.value })}>
+                <option value="all">{t("milestone.filterAll")}</option>
+                <option value="standalone">{t("milestone.filterStandalone")}</option>
+                {milestones.map(item => <option key={item.milestone.id} value={item.milestone.id}>
+                  {item.milestone.versionLabel} · {item.milestone.title}
+                </option>)}
+              </select>
+            </label>}
+            {(metric !== "total" || search || milestoneId !== "all") && <Button size="small" variant="ghost"
+              onClick={() => onViewChange({ ...view, search: "", metric: "total", milestoneId: "all" })}>{t("agentPipeline.monitor.clear")}</Button>}
           </div>}
-        {(searchTerm || metric !== "total") && visibleCards.length === 0 && <p className="agents-task-meta" role="status">
+        {(searchTerm || metric !== "total" || milestoneId !== "all") && visibleCards.length === 0 && <p className="agents-task-meta" role="status">
           {t("agentPipeline.board.noMatches")}
         </p>}
         <PipelineLanes repoKey={repoKey} stages={visibleStages}>
@@ -220,13 +265,22 @@ export function ProjectPipelineBoard({
               <h3>{t(`agentPipeline.progress.stage.${stage}`)} <span>{formatNumber(count)}</span></h3>
               {count === 0 && <p className="agents-task-meta">{t("agentPipeline.board.emptyStage")}</p>}
               <ul className="agents-pipeline-cards">
-                {shown.map(({ task, entry, progress, models, engines, stepsDone, stepCount, active }) => <li key={task.id}>
+                {shown.map(({ task, entry, milestoneMeta, progress, models, engines, stepsDone, stepCount, active }) => <li key={task.id}>
                   <button type="button" className="agents-pipeline-card" data-pipeline-task={task.id}
                     data-running={active || undefined} onClick={() => onOpenTask(task)}>
                     <strong>{task.title}</strong>
                     <span className="agents-pipeline-state" data-tone={progress.tone}>
                       {t(`agentPipeline.progress.${progress.status}`)}
                     </span>
+                    {milestoneMeta && <div className="pipeline-card-deps">
+                      <span className="milestone-badge">{milestoneMeta.versionLabel} · {milestoneMeta.taskKey}</span>
+                      {milestoneMeta.deps.length > 0 && <span className="milestone-badge">
+                        {t("milestone.dependsOn", { deps: milestoneMeta.deps.join(", ") })}
+                      </span>}
+                      {milestoneMeta.invalidatedReason && <span className="milestone-badge" data-status="blocked">
+                        {milestoneMeta.invalidatedReason}
+                      </span>}
+                    </div>}
                     {models.length ? models.map(({ engine, model }, index) =>
                       <small key={index} className="pipeline-card-model" title={[NATIVE_TOOL_LABELS[engine], model].filter(Boolean).join(" · ")}>
                         <AgentEngineBrandIcon tool={engine} />

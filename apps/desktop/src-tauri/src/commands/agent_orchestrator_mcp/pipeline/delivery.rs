@@ -558,6 +558,97 @@ fn verify_current(
     (phase, goal_verified, project_status)
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedSubmissionHandoff {
+    pub observed_dirty_files: std::collections::BTreeSet<String>,
+    pub verified_fingerprint: String,
+    pub task_id: String,
+    pub task_revision: i64,
+    pub plan_id: String,
+    pub plan_version: i64,
+    pub worktree_path: String,
+}
+
+/// Strictly verifies a completed pipeline submission using P0's `assess_delivery` +
+/// `verify_current` gates (requiring independent read-only review `APPROVE`, matching live
+/// checkout fingerprint, non-cancelled task revision, and passing project tests whenever
+/// configured) before allowing a milestone handoff artifact to be captured.
+///
+/// NOTE: `observed_dirty_files` is strictly informational (what the reviewer saw); callers MUST
+/// NEVER treat all dirty files as implicitly authorized untracked files — new untracked files
+/// must still be explicitly declared in the approved task scope or confirmation allowlist.
+pub(super) async fn verify_submission_for_milestone_handoff(
+    store: &crate::LocalSnapshotStore,
+    submission: &PipelinePlan,
+) -> Result<VerifiedSubmissionHandoff, String> {
+    let task = task_binding(store, submission, true).await?;
+    let config: ExecutionConfig = serde_json::from_str(&submission.execution_json)
+        .map_err(|_| "invalid_execution_config::The saved execution configuration is invalid.")?;
+    let plan = store
+        .get_orchestrator_plan(&submission.plan_id)
+        .await
+        .map_err(safe_store_error)?
+        .and_then(|row| serde_json::from_str::<OrchestratorPlan>(&row.payload_json).ok())
+        .ok_or_else(|| "plan_missing::Approved orchestrator plan was not found.".to_owned())?;
+    let checkout = compute_workspace_fingerprint(&submission.worktree_path).await;
+    if checkout.issue.is_some() || checkout.fingerprint == "unavailable" {
+        return Err("checkout_unavailable::Worktree fingerprint could not be verified.".into());
+    }
+    let runs_all = store
+        .pipeline_submission_runs(submission)
+        .await
+        .map_err(safe_store_error)?;
+    let runs = latest_runs(&runs_all, submission);
+    let local_test_required =
+        config.test_command.is_some() && plan.steps.iter().any(|step| step.id == TEST_STEP_ID);
+    let phase = assess_delivery(
+        &plan,
+        submission,
+        &runs,
+        &checkout,
+        task.revision != config.task_revision,
+        local_test_required,
+        false,
+    );
+    let (_, _, task_cancelled) = store
+        .pipeline_usage(submission)
+        .await
+        .map_err(safe_store_error)?;
+    let (phase, goal_verified, project_status) = verify_current(
+        &plan,
+        submission,
+        &config,
+        &checkout,
+        &runs,
+        task.revision,
+        phase,
+        task_cancelled,
+    );
+    if task_cancelled || !matches!(phase, Phase::Verified | Phase::ReadyForPr) || !goal_verified {
+        return Err(format!(
+            "verification_incomplete::Task is not ready for handoff (phase={phase:?}, goal_verified={goal_verified}, project_status={project_status})."
+        ));
+    }
+    if local_test_required && project_status != "passed" {
+        return Err(format!(
+            "tests_not_passed::Configured project tests did not pass (status={project_status})."
+        ));
+    }
+    let verified_fingerprint = checkout.fingerprint;
+    let observed_dirty_files = checkout.dirty_files.into_iter().collect();
+    let task_revision = i64::try_from(config.task_revision)
+        .map_err(|_| "invalid_task_revision::Task revision overflows i64.".to_owned())?;
+    Ok(VerifiedSubmissionHandoff {
+        observed_dirty_files,
+        verified_fingerprint,
+        task_id: submission.task_id.clone(),
+        task_revision,
+        plan_id: submission.plan_id.clone(),
+        plan_version: submission.plan_version,
+        worktree_path: submission.worktree_path.clone(),
+    })
+}
+
 async fn handoff_steps(
     store: &crate::LocalSnapshotStore,
     plan: &OrchestratorPlan,
