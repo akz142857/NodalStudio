@@ -9,6 +9,7 @@ export interface SelectionStats {
 export function getSelectionStats(state: EditorState): SelectionStats | null {
   let chars = 0;
   let lines = 0;
+  let lastLine = 0;
   for (const range of state.selection.ranges) {
     if (range.empty) continue;
     chars += range.to - range.from;
@@ -17,7 +18,8 @@ export function getSelectionStats(state: EditorState): SelectionStats | null {
       ? range.to - 1
       : range.to;
     const endLine = state.doc.lineAt(endPos).number;
-    lines += endLine - startLine + 1;
+    lines += endLine - Math.max(startLine - 1, lastLine);
+    lastLine = endLine;
   }
   return chars > 0 ? { chars, lines } : null;
 }
@@ -96,23 +98,41 @@ function getBaseOrigin(view: EditorView) {
   };
 }
 
-function measureRangeRects(view: EditorView, rangeFrom: number, rangeTo: number): VisualRect[] {
-  if (rangeTo <= view.viewport.from || rangeFrom >= view.viewport.to) return [];
-  const visFrom = Math.max(rangeFrom, view.viewport.from);
-  const visTo = Math.min(rangeTo, view.viewport.to);
-  const contentRect = view.contentDOM.getBoundingClientRect();
-  if (contentRect.width === 0 && contentRect.height === 0) return [];
+interface Frame {
+  contentLeft: number;
+  contentRight: number;
+  newlineWidth: number;
+  docTop: number;
+}
 
+// Layout reads shared by every range in one measure pass. Reading them per
+// range forced a style and layout query for each of up to thousands of
+// column selections.
+function measureFrame(view: EditorView): Frame | null {
+  const contentRect = view.contentDOM.getBoundingClientRect();
+  if (contentRect.width === 0 && contentRect.height === 0) return null;
   const lineElt = view.contentDOM.querySelector(".cm-line");
   const lineStyle = lineElt ? window.getComputedStyle(lineElt) : null;
   const padLeft = lineStyle ? parseFloat(lineStyle.paddingLeft) || 0 : 0;
   const padRight = lineStyle ? parseFloat(lineStyle.paddingRight) || 0 : 0;
   const contentLeft = contentRect.left + padLeft * view.scaleX;
-  const contentRight = Math.max(contentLeft, contentRect.right - padRight * view.scaleX);
   // CodeMirror already measures character widths and line blocks in screen
   // pixels. Only CSS padding and DOM scroll offsets need scaling.
-  const newlineWidth = Math.max(6, view.defaultCharacterWidth || 7.5);
-  const docTop = view.documentTop;
+  return {
+    contentLeft,
+    contentRight: Math.max(contentLeft, contentRect.right - padRight * view.scaleX),
+    newlineWidth: Math.max(6, view.defaultCharacterWidth || 7.5),
+    docTop: view.documentTop,
+  };
+}
+
+function measureRangeRects(view: EditorView, rangeFrom: number, rangeTo: number, frame: () => Frame | null): VisualRect[] {
+  if (rangeTo <= view.viewport.from || rangeFrom >= view.viewport.to) return [];
+  const visFrom = Math.max(rangeFrom, view.viewport.from);
+  const visTo = Math.min(rangeTo, view.viewport.to);
+  const measured = frame();
+  if (!measured) return [];
+  const { contentLeft, contentRight, newlineWidth, docTop } = measured;
 
   const rects: VisualRect[] = [];
   let pos = visFrom;
@@ -183,9 +203,11 @@ const vscodeSelectionLayer = layer({
   markers(view) {
     const markers: LayerMarker[] = [];
     const base = getBaseOrigin(view);
+    let frame: Frame | null | undefined;
+    const sharedFrame = () => frame === undefined ? (frame = measureFrame(view)) : frame;
     for (const range of view.state.selection.ranges) {
       if (range.empty) continue;
-      const rects = measureRangeRects(view, range.from, range.to);
+      const rects = measureRangeRects(view, range.from, range.to, sharedFrame);
       if (!rects.length) continue;
       const radii = computeCornerRadii(rects, 3);
       for (let i = 0; i < rects.length; i += 1) {

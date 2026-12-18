@@ -51,6 +51,7 @@
     "elkjs": "^0.11.0",
     "js-yaml": "^5.5.1",
     "markdownlint": "0.42.2",
+    "monaco-editor": "0.58.0",
     "quickjs-emscripten-core": "0.32.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",

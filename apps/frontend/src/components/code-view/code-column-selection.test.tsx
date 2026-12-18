@@ -1,0 +1,166 @@
+import { foldEffect } from "@codemirror/language";
+import { EditorSelection } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { CodeReviewReader, type ReadingPosition } from "./CodeReviewReader";
+import { CodeEditStore } from "./code-edit-store";
+import { selectedText } from "./code-column-selection";
+
+beforeAll(() => {
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });
+  Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => new DOMRect() });
+});
+afterAll(() => {
+  Reflect.deleteProperty(Range.prototype, "getClientRects");
+  Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+});
+
+function editor(text: string, readOnly = false) {
+  const copy = vi.fn();
+  const store = new CodeEditStore();
+  let position: ReadingPosition | undefined;
+  const mount = () => render(<CodeReviewReader path="keys.txt" text={text} heading={null} comparison=""
+    readPosition={() => position} onPosition={(value) => { position = value; }}
+    edit={readOnly ? undefined : { store, version: "v1" }} onCopy={copy} />);
+  const { unmount } = mount();
+  const getView = () => EditorView.findFromDOM(screen.getByRole("textbox", { name: "keys.txt" }))!;
+  const view = getView();
+  const at = (line: number, col: number) => {
+    const row = view.state.doc.line(line);
+    return Math.min(row.from + col, row.to);
+  };
+  // Only layout is mocked. Exercise CodeMirror's real mouse and key handlers.
+  vi.spyOn(view, "posAtCoords").mockImplementation(({ x, y }) => at(y, x));
+  vi.spyOn(view, "posAndSideAtCoords").mockImplementation(({ x, y }) => ({ pos: at(y, x), assoc: 1 }));
+  vi.spyOn(view, "coordsAtPos").mockImplementation((pos) => {
+    const row = view.state.doc.lineAt(pos);
+    const x = pos - row.from;
+    return { left: x, right: x, top: row.number, bottom: row.number + 1 };
+  });
+  vi.spyOn(view, "defaultCharacterWidth", "get").mockReturnValue(1);
+  function drag(x: number, y: number, toX: number, toY: number, box = true) {
+    fireEvent.mouseDown(view.contentDOM, { clientX: x, clientY: y, buttons: 1, altKey: box, shiftKey: box, detail: 1 });
+    fireEvent.mouseMove(document, { clientX: toX, clientY: toY, buttons: 1, altKey: box, shiftKey: box });
+    fireEvent.mouseUp(document);
+  }
+  function extend(key: string) {
+    fireEvent.keyDown(view.contentDOM, { key, ctrlKey: true, altKey: true, shiftKey: true });
+  }
+  return { copy, view, drag, extend, remount: () => { unmount(); mount(); return getView(); } };
+}
+
+it("selects prefixes upward and left, copies in file order and undoes all replacements at once", () => {
+  const text = '  "ABC_ONE"\n  "DEF_TWO"\n  "GHI_THREE"';
+  const { view, copy, drag, remount } = editor(text);
+  drag(6, 3, 3, 1);
+  expect(view.state.selection.main.head).toBe(3);
+  expect(view.state.selection.ranges.every((range) => range.anchor > range.head)).toBe(true);
+  expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("3 cursors (3 lines, 9 selected)");
+  fireEvent.click(screen.getByRole("button", { name: "Copy text" }));
+  expect(copy).toHaveBeenLastCalledWith("ABC\nDEF\nGHI");
+  fireEvent.contextMenu(view.contentDOM);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Copy Selection" }));
+  expect(copy).toHaveBeenCalledTimes(2);
+  expect(copy).toHaveBeenLastCalledWith("ABC\nDEF\nGHI");
+  act(() => view.dispatch(view.state.replaceSelection("X")));
+  expect(view.state.doc.toString()).toBe('  "X_ONE"\n  "X_TWO"\n  "X_THREE"');
+  const restored = remount();
+  expect(restored.state.selection.ranges).toHaveLength(3);
+  fireEvent.keyDown(restored.contentDOM, { key: "z", ctrlKey: true });
+  expect(restored.state.doc.toString()).toBe(text);
+  expect(selectedText(restored.state)).toBe("ABC\nDEF\nGHI");
+  fireEvent.keyDown(restored.contentDOM, { key: "Escape" });
+  expect(restored.state.selection.ranges).toHaveLength(1);
+});
+
+it("skips short rows outside a box, including a drag ending after the closing brace", () => {
+  const { view, drag } = editor("  APP_NAME\n\n  API_PORT\n}");
+  drag(2, 1, 5, 4);
+  expect(selectedText(view.state)).toBe("APP\nAPI");
+  fireEvent.keyDown(view.contentDOM, { key: "Backspace" });
+  expect(view.state.doc.toString()).toBe("  _NAME\n\n  _PORT\n}");
+});
+
+it("preserves the keyboard anchor past short lines and spreads pasted rows over cursors", () => {
+  const { view, extend } = editor("abcd\nx\n1234");
+  act(() => view.dispatch({ selection: { anchor: 3 } }));
+  extend("ArrowDown");
+  extend("ArrowDown");
+  expect(view.state.selection.ranges.map((r) => r.head)).toEqual([3, 6, 10]);
+  extend("ArrowLeft");
+  expect(selectedText(view.state)).toBe("c\n3");
+  extend("ArrowRight");
+  fireEvent.paste(view.contentDOM, { clipboardData: { getData: () => "A\nB\nC" } });
+  expect(view.state.doc.toString()).toBe("abcAd\nxB\n123C4");
+});
+
+it("aligns tabs, wide characters and combining marks and restores unedited selections", () => {
+  const { view, drag, remount } = editor("    a!\n\tb!\n中文c!\ne\u0301   d!\n    e!", true);
+  drag(4, 1, 5, 5);
+  expect(selectedText(view.state)).toBe("a\nb\nc\nd\ne");
+  fireEvent.paste(view.contentDOM, { clipboardData: { getData: () => "new" } });
+  expect(selectedText(remount().state)).toBe("a\nb\nc\nd\ne");
+});
+
+it("keeps ordinary drags linear and reserves Alt-click for additive selection", () => {
+  const { view, drag } = editor("APP APP\nAPI");
+  drag(1, 1, 2, 2, false);
+  expect(selectedText(view.state)).toBe("PP APP\nAP");
+  act(() => view.dispatch({ selection: { anchor: 0 } }));
+  fireEvent.mouseDown(view.contentDOM, { clientX: 2, clientY: 2, detail: 1, altKey: true, buttons: 1 });
+  fireEvent.mouseUp(document);
+  expect(view.state.selection.ranges.map((r) => r.head)).toEqual([0, 10]);
+  fireEvent.keyDown(view.contentDOM, { key: "Escape" });
+  act(() => view.dispatch({ selection: { anchor: 0 } }));
+  for (let n = 0; n < 2; n++) fireEvent.keyDown(view.contentDOM, { key: "d", ctrlKey: true });
+  expect(selectedText(view.state)).toBe("APP\nAPP");
+  expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("2 cursors (6 selected)");
+});
+
+it("does not change folded lines during a column edit", () => {
+  const { view, drag } = editor("abc {\nhidden\n}\ndef");
+  act(() => view.dispatch({ effects: foldEffect.of({ from: 5, to: 14 }) }));
+  drag(0, 1, 2, 4);
+  expect(selectedText(view.state)).toBe("ab\nde");
+  act(() => view.dispatch(view.state.replaceSelection("X")));
+  expect(view.state.doc.toString()).toBe("Xc {\nhidden\n}\nXf");
+});
+
+it("continues at the requested column after a short row and handles long lines without selecting newlines", () => {
+  const prefix = " ".repeat(2100);
+  const { view, extend } = editor(prefix + "A\n}\n" + prefix + "B");
+  act(() => view.dispatch({ selection: { anchor: prefix.length } }));
+  extend("ArrowRight");
+  extend("ArrowDown");
+  extend("ArrowDown");
+  expect(selectedText(view.state)).toBe("A\nB");
+  extend("ArrowUp");
+  expect(selectedText(view.state)).toBe("A");
+  extend("ArrowLeft");
+  expect(view.state.selection.ranges.map((range) => range.head)).toEqual([2100, 2103]);
+});
+
+it("places carets on every line when dragging entirely past the text", () => {
+  const { view, drag } = editor("a\nbb\nccc");
+  drag(5, 1, 7, 3);
+  act(() => view.dispatch(view.state.replaceSelection("!")));
+  expect(view.state.doc.toString()).toBe("a!\nbb!\nccc!");
+});
+
+it("restores a multi-range selection only onto the same text, not onto equal-length text", () => {
+  let position: ReadingPosition | undefined;
+  const mount = (text: string) => render(<CodeReviewReader path="keys.txt" text={text} heading={null} comparison=""
+    readPosition={() => position} onPosition={(value) => { position = value; }} onCopy={vi.fn()} />);
+  const view = () => EditorView.findFromDOM(screen.getByRole("textbox", { name: "keys.txt" }))!;
+  const first = mount("ab\ncd\nef");
+  act(() => view().dispatch({ selection: EditorSelection.create([EditorSelection.range(0, 1), EditorSelection.range(3, 4)]) }));
+  first.unmount();
+  // Same length, different content: an external edit. Only the main range survives.
+  const second = mount("xy\nzw\nef");
+  expect(view().state.selection.ranges).toHaveLength(1);
+  act(() => view().dispatch({ selection: EditorSelection.create([EditorSelection.range(0, 1), EditorSelection.range(3, 4)]) }));
+  second.unmount();
+  mount("xy\nzw\nef");
+  expect(view().state.selection.ranges.map(({ from, to }) => [from, to])).toEqual([[0, 1], [3, 4]]);
+});

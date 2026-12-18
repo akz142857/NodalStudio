@@ -1189,6 +1189,10 @@ function SettingsContent({
               {runtime?.kind === "desktop" && <SettingsGroup title={t("settings.codeShortcuts")}>
                 {[
                   ...codeShortcutRows,
+                  ["settings.codeShortcut.column", `Alt+Shift+${t("settings.codeShortcut.drag")}`, "Mod+Alt+Shift+←↑↓→"] as const,
+                  ["settings.codeShortcut.cursor", `Alt+${t("settings.codeShortcut.click")}`] as const,
+                  ["settings.codeShortcut.nextMatch", "Mod+D"] as const,
+                  ["settings.codeShortcut.allMatches", "Mod+Shift+L"] as const,
                   ...(usesAppleKeyboard() ? [
                     ["settings.codeShortcut.previous", "Mod+[", "Mod+Shift+["] as const,
                     ["settings.codeShortcut.next", "Mod+]", "Mod+Shift+]"] as const,
