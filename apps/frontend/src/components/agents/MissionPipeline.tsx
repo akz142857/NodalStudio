@@ -10,6 +10,8 @@ import {
   type PipelineAction, type PipelineCiFailure, type PipelineDraftPrProof, type PipelineHandoff,
   type PipelineRun,
 } from "../../platform/agent-pipeline";
+import { verifyAgentPrReadiness } from "../../platform/delivery-evidence";
+import { DeliveryEvidencePanel } from "./DeliveryEvidencePanel";
 import type { LocalAgentSession } from "../../platform/local-agent-sessions";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
@@ -129,9 +131,20 @@ export function MissionPipeline({
     mutationFn: async () => {
       const current = await getAgentPipelineHandoff(projectPath, repoKey, taskId);
       if (current?.phase !== "ready_for_pr" || !current.branch || !current.headSha
+        || !current.verdict || !current.verdict.canCreatePr || current.verdict.legacyRecordNeedsReverification
         || !matchesSubmission(current) || current.branch !== handoff.data?.branch
         || current.headSha !== handoff.data?.headSha || current.checkout.fingerprint !== handoff.data.checkout.fingerprint) {
         throw new Error(t("agentPipeline.publishStale"));
+      }
+      const prGate = await verifyAgentPrReadiness(
+        projectPath,
+        repoKey,
+        taskId,
+        current.headSha,
+        current.checkout.fingerprint,
+      );
+      if (!prGate.allowed) {
+        throw new Error(prGate.blockingReasons[0] || t("agentPipeline.publishStale"));
       }
       onOpenDraftPr?.({
         projectPath, planId: current.planId, planVersion: current.planVersion,
@@ -170,10 +183,15 @@ export function MissionPipeline({
     done: task?.stage === "done", loading: pipeline.isPending && !pipelineFailed, unavailable: pipelineFailed && !pipeline.data,
     testConfigured: Boolean(pipeline.data?.testCommand), reworkCount: correction,
   });
-  const verified = progress.status === "verified" || progress.status === "draft";
+  const verdictPassed = Boolean(
+    evidence?.verdict
+      && evidence.verdict.overallStatus === "passed"
+      && !evidence.verdict.legacyRecordNeedsReverification,
+  );
+  const verified = verdictPassed && (progress.status === "verified" || progress.status === "draft");
   const dirty = evidence?.checkout.dirtyFiles.length ?? 0;
   const path = submission?.worktreePath ?? task?.deviceWorktreePath;
-  const showDraft = progress.status === "draft" && onOpenDraftPr && !offline && !planning && !start.isPending;
+  const showDraft = verdictPassed && Boolean(evidence?.verdict?.canCreatePr) && progress.status === "draft" && onOpenDraftPr && !offline && !planning && !start.isPending;
   const active = latestRuns.find(run => run.state === "running" || run.state === "claimed");
   const openOutput = planning ? outputFor?.() : active && outputFor?.(active.id);
   const rejectedReview = progress.status === "rework" && latestRuns.some(run =>
@@ -195,6 +213,8 @@ export function MissionPipeline({
     : stalled ? t("agentPipeline.l4.stalled")
     : rejectedReview && evidence?.policy && evidence.policy.rollout !== "auto" ? t("agentPipeline.review.manual")
     : rejectedReview ? t("agentPipeline.review.next")
+    : evidence?.verdict && evidence.verdict.overallStatus !== "passed" && evidence.verdict.blockingReasons[0]
+      ? evidence.verdict.blockingReasons[0]
     : verified ? (dirty ? t("agentPipeline.detail.dirty", { count: dirty }) : t("agentPipeline.detail.clean"))
     : progress.status === "results" ? t("agentPipeline.detail.pending")
     : progress.status === "checking" && active?.engine === "local_test" ? null
@@ -355,8 +375,8 @@ export function MissionPipeline({
       </div>
     </header>
     {evidence && evidence.goalVerified != null && <section className="pipeline-outcomes" aria-label={t("agentPipeline.settings.verification")}>
-      <div><small>{t("taskEvidence.goal")}</small><strong>{t(evidence.goalVerified ? "agentPipeline.l4.reviewed" : "agentPipeline.l4.pending")}</strong></div>
-      <div><small>{t("agentPipeline.l4.health")}</small><strong>{t(`agentPipeline.l4.${evidence.phase === "stale" ? "unknown" : diagnosis?.classification ?? evidence.projectStatus ?? "unknown"}`)}</strong></div>
+      <div><small>{t("taskEvidence.goal")}</small><strong>{evidence.verdict ? t(`deliveryEvidence.status.${evidence.verdict.overallStatus}`) : t("agentPipeline.l4.pending")}</strong></div>
+      <div><small>{t("agentPipeline.l4.health")}</small><strong>{t(`agentPipeline.l4.${evidence.phase === "stale" || evidence.verdict?.overallStatus === "expired" ? "unknown" : diagnosis?.classification ?? evidence.projectStatus ?? "unknown"}`)}</strong></div>
       <div><small>{t("agentPipeline.l4.delivery")}</small><strong>{verified ? status : t("agentPipeline.l4.locked")}</strong></div>
       {onRelatedTask && projectCheck && diagnosis?.classification === "existing" && !stopped && <>
         <Button size="small" variant="secondary" onClick={() => setRepairRun(projectCheck.id)}>
@@ -438,7 +458,24 @@ export function MissionPipeline({
     {!onBack && task && <TaskAcceptance projectPath={projectPath} task={task} showGoal={false} evidence={evidence} runs={latestRuns} />}
     <div className="pipeline-detail-layout">
       <PipelineDetail key={scope} scope={scope} pair={task?.options?.collaboration}
-        runs={latestRuns} allRuns={runs} evidence={evidence} history={history} verification={verification}
+        runs={latestRuns} allRuns={runs} evidence={evidence} history={history}
+        verification={<>
+          {verification}
+          <DeliveryEvidencePanel
+            projectPath={projectPath}
+            repoKey={repoKey}
+            taskId={taskId}
+            verdict={evidence?.verdict ?? null}
+            buildId={evidence?.checkout.fingerprint ?? null}
+            buildDigest={evidence?.checkout.fingerprint ?? null}
+            headCommit={evidence?.checkout.headCommit ?? null}
+            activeWorktreePath={path ?? null}
+            onChanged={() => {
+              void queryClient.invalidateQueries({ queryKey: key });
+              void queryClient.invalidateQueries({ queryKey: handoffKey });
+            }}
+          />
+        </>}
         savedView={savedView} onViewChange={onViewChange} renderRun={renderRun} titleOf={titleOf} />
       {onBack && task && <PipelineRequirements projectPath={projectPath} task={task} runs={latestRuns} path={path} evidence={evidence} onOpenCodeDiff={onOpenCodeDiff}
         onRevise={!startAvailable && editable ? () => setConfirmation({scope, settings, action: "replan"}) : undefined} />}

@@ -37,17 +37,24 @@ use crate::{
     terminal::TerminalState,
 };
 
+pub(crate) mod adapters;
+pub(crate) mod adjudication;
 mod autonomy;
 mod collaboration;
+pub(crate) mod criteria;
+pub(crate) mod feedback;
 pub(crate) mod handoff_git;
 pub(crate) mod lead;
 pub(crate) mod milestones;
 mod packages;
+pub(crate) mod reports;
 #[cfg(all(debug_assertions, feature = "lead-desktop-qa"))]
 pub(crate) mod stress;
 pub(crate) use collaboration::Collaboration;
 pub(crate) mod continuity;
 pub(crate) mod delivery;
+#[cfg(test)]
+mod p3_acceptance_tests;
 mod projection;
 mod rework;
 mod verification;
@@ -143,6 +150,8 @@ struct ExecutionConfig {
     options: Options,
     #[serde(default)]
     criteria: Vec<String>,
+    #[serde(default)]
+    pub(crate) criterion_rules: Vec<criteria::FrozenCriterionRule>,
     attached_database_source_id: Option<Uuid>,
     allow_dynamic_db_tools: bool,
     allow_full_schema_db_mcp: bool,
@@ -820,6 +829,7 @@ async fn pin_approved_plan_context(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn queue_approved_plan(
     state: &McpInner,
     ctx: &OrchestratorContext,
@@ -874,6 +884,47 @@ pub(super) async fn queue_approved_plan(
         member.provider_session_id = None;
     }
     let (policy, criteria) = resolve_policy(&store, ctx, plan, &task).await?;
+    let criterion_rules = criteria::parse_acceptance_criteria_rules(&criteria);
+    let task_rev_i64 = i64::try_from(task.revision).unwrap_or(0);
+    let existing_for_rev = store
+        .list_acceptance_criteria_for_task(
+            &submission.repo_key,
+            &submission.task_id,
+            Some(task_rev_i64),
+        )
+        .await
+        .map_err(safe_store_error)?;
+    if !existing_for_rev.is_empty() {
+        let max_prev_ver = existing_for_rev
+            .iter()
+            .map(|r| r.plan_version)
+            .max()
+            .unwrap_or(0);
+        let prior_rules: Vec<_> = existing_for_rev
+            .iter()
+            .filter(|r| r.plan_version == max_prev_ver)
+            .map(criteria::FrozenCriterionRule::from_stored)
+            .collect();
+        criteria::validate_criteria_not_downgraded(&prior_rules, &criterion_rules)?;
+    }
+    let frozen_at_ms = Utc::now().timestamp_millis();
+    let stored_criteria: Vec<_> = criterion_rules
+        .iter()
+        .map(|rule| {
+            rule.to_stored(
+                &submission.repo_key,
+                &submission.task_id,
+                task_rev_i64,
+                &submission.plan_id,
+                submission.plan_version,
+                frozen_at_ms,
+            )
+        })
+        .collect();
+    store
+        .freeze_acceptance_criteria(&stored_criteria)
+        .await
+        .map_err(safe_store_error)?;
     let config = ExecutionConfig {
         task_goal: Some(task.goal),
         approved_plan_rework: rework::inherits_default(&policy, &turn)
@@ -886,6 +937,7 @@ pub(super) async fn queue_approved_plan(
         policy: Some(policy),
         options: task.options,
         criteria,
+        criterion_rules,
         project_path: project_path.clone(),
         task_revision: task.revision,
         planning_context_id: ctx.context_id.clone(),
@@ -1165,6 +1217,7 @@ async fn run_claim(
                 &details,
             )
             .await;
+            refresh_in_app_reports_after_run(&store, &submission, &run, outcome).await;
         }
         Ok(false) => {}
         Err(error) => {
@@ -1309,6 +1362,102 @@ async fn reconcile_milestone_after_run(
     }
 }
 
+/// Automatically creates or refreshes in-app reports on execution, review, and delivery transitions.
+/// Idempotent by content digest: never writes to the repository and never creates duplicate
+/// revisions when nothing changed, while preserving every prior revision.
+async fn refresh_in_app_reports_after_run(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    run: &PipelineRun,
+    outcome: PipelineOutcome,
+) {
+    let project_path = serde_json::from_str::<ExecutionConfig>(&submission.execution_json)
+        .map_or_else(|_| submission.worktree_path.clone(), |cfg| cfg.project_path);
+    let project_root = Path::new(&project_path);
+    let vault_root = adapters::default_vault_root();
+    let milestone_id = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|(ms, _)| ms.id);
+
+    if run.writes && matches!(outcome, PipelineOutcome::Completed) {
+        let _ = reports::generate_delivery_report_idempotent_core(
+            store,
+            &vault_root,
+            project_root,
+            &submission.repo_key,
+            "dev_report",
+            &submission.task_id,
+            None,
+            milestone_id.as_deref(),
+        )
+        .await;
+    }
+
+    if !run.writes
+        && matches!(
+            outcome,
+            PipelineOutcome::Completed | PipelineOutcome::Failed | PipelineOutcome::Blocked
+        )
+    {
+        let _ = reports::generate_delivery_report_idempotent_core(
+            store,
+            &vault_root,
+            project_root,
+            &submission.repo_key,
+            "review_report",
+            &submission.task_id,
+            None,
+            milestone_id.as_deref(),
+        )
+        .await;
+    }
+
+    let all_terminal = store
+        .pipeline_submission_runs(submission)
+        .await
+        .ok()
+        .is_some_and(|runs| {
+            let mut latest: std::collections::BTreeMap<&str, &PipelineRun> =
+                std::collections::BTreeMap::new();
+            for item in &runs {
+                latest
+                    .entry(item.step_id.as_str())
+                    .and_modify(|cur| {
+                        if item.attempt > cur.attempt {
+                            *cur = item;
+                        }
+                    })
+                    .or_insert(item);
+            }
+            !latest.is_empty()
+                && latest.values().all(|item| {
+                    matches!(
+                        item.state,
+                        PipelineRunState::Completed
+                            | PipelineRunState::Failed
+                            | PipelineRunState::Blocked
+                    )
+                })
+        });
+
+    if all_terminal || (!run.writes && matches!(outcome, PipelineOutcome::Completed)) {
+        let _ = reports::generate_delivery_report_idempotent_core(
+            store,
+            &vault_root,
+            project_root,
+            &submission.repo_key,
+            "delivery_report",
+            &submission.task_id,
+            None,
+            milestone_id.as_deref(),
+        )
+        .await;
+    }
+}
+
 async fn monitor_claim(store: &LocalSnapshotStore, run_id: &str, lease: &str) {
     let mut heartbeat = tokio::time::interval(POLL_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1405,8 +1554,8 @@ async fn run_baseline(
         .test_command
         .as_ref()
         .ok_or("Missing baseline command")?;
-    let output = Box::pin(
-        crate::commands::agent_cli_driver::pipeline_test::run_configured_test(
+    let (output, capture) = Box::pin(
+        crate::commands::agent_cli_driver::pipeline_test::run_configured_test_captured(
             app,
             &run.id,
             &submission.worktree_path,
@@ -1425,17 +1574,26 @@ async fn run_baseline(
     .await?;
     let after = compute_workspace_fingerprint(&submission.worktree_path).await;
     if execution.begin_result().await != Some(false) {
+        capture.cleanup();
         return Err("cancelled::Baseline stopped.".into());
     }
     if after.fingerprint != before.fingerprint
         || after.head_commit != before.head_commit
         || after.fingerprint == "unavailable"
     {
+        capture.cleanup();
         return Err("contract_violation::Project tests changed the initial workspace.".into());
     }
     let check = execution
-        .sample(&output.content, output.exit_code, &after, true)
+        .sample_controlled(
+            &output.content,
+            output.exit_code,
+            &after,
+            true,
+            Some(&capture),
+        )
         .await;
+    capture.cleanup();
     let status = if config.strict()
         && !matches!(
             check["classification"].as_str(),
@@ -1483,10 +1641,19 @@ fn worker_goal(
         step.goal.clone()
     };
     if step.mode == StepExecutionMode::ReadOnly && strict {
-        goal.push_str("\nIndependently reproduce the following task checks. Do not change files or weaken tests. For each verified criterion output one line EVIDENCE <number>: <method and observable result>. For a reproduced failure output FAILED <number>: <expected and actual result> and request changes. Never approve missing evidence. Report unrelated project failures separately.\n");
-        for (index, item) in criteria.iter().enumerate() {
+        let rules = criteria::parse_acceptance_criteria_rules(criteria);
+        goal.push_str("\nIndependently reproduce the following task checks. Do not change files or weaken tests. For each verified criterion output one line EVIDENCE <criterionId>: <method and observable result> (or EVIDENCE <number>: ...). For a reproduced failure output FAILED <criterionId>: <expected and actual result> and request changes. Never approve missing evidence or claim unexecuted test/runtime/real-device/human checks from file reads alone. Report unrelated project failures separately.\n");
+        for rule in &rules {
             use std::fmt::Write;
-            let _ = writeln!(goal, "{}: {item}", index + 1);
+            let _ = writeln!(
+                goal,
+                "{} [{}] (method: {}, build: {}): {}",
+                rule.display_order,
+                rule.criterion_id,
+                rule.method.as_str(),
+                rule.applicable_build.as_str(),
+                rule.statement
+            );
         }
     }
     if run.attempt > 1 && step.mode == StepExecutionMode::Write && step.state != "blocked" {

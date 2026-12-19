@@ -161,23 +161,60 @@ export function pipelineProgress({
   if (runs.some(run => readPipelineResult(run)?.verification?.classification === "existing")) return { stage: "check", status: "existing", tone: "warning", source: "db_recorded" } as const;
   if (handoff?.phase === "blocked") return { stage: "check", status: "blocked", tone: "warning", source: "worktree_verified" } as const;
   if (linkedPr) return { stage: "deliver", status: "pullRequest", tone: "active", source: "db_recorded" } as const;
-  if (handoff?.phase === "ready_for_pr") return { stage: "deliver", status: "draft", tone: "success", source: "worktree_verified" } as const;
-  if (handoff?.phase === "verified") {
-    // Always follow the task's runtime test configuration rather than later project-level setting edits.
-    const testsUnconfigured = handoff.projectStatus === "unconfigured" || !handoff.localTestRequired;
-    if (testsUnconfigured) {
-      return { stage: "deliver", status: "verifiedNoTests", tone: "success", source: "worktree_verified" } as const;
+
+  if (handoff?.verdict) {
+    const { verdict } = handoff;
+    const reason = verdict.blockingReasons[0];
+    if (verdict.legacyRecordNeedsReverification) {
+      return { stage: "check", status: "blocked", tone: "warning", source: "worktree_verified", reason } as const;
     }
-    return { stage: "deliver", status: "verified", tone: "success", source: "worktree_verified" } as const;
+    if (verdict.overallStatus === "expired") {
+      return { stage: "check", status: "stale", tone: "warning", source: "worktree_verified", reason } as const;
+    }
+    if (verdict.overallStatus === "failed") {
+      return { stage: "check", status: "rework", tone: "danger", source: "worktree_verified", reason } as const;
+    }
+    if (verdict.overallStatus === "unavailable") {
+      return { stage: "check", status: "blocked", tone: "warning", source: "worktree_verified", reason } as const;
+    }
+    if (verdict.overallStatus === "not_run" || verdict.overallStatus === "unconfigured") {
+      const awaitingHuman = verdict.dimensions.some(
+        d => d.dimension === "human_experience" && d.status === "not_run",
+      );
+      return {
+        stage: "check",
+        status: awaitingHuman ? "results" : "blocked",
+        tone: "warning",
+        source: "worktree_verified",
+        reason,
+      } as const;
+    }
+    if (verdict.overallStatus === "passed") {
+      if (handoff.phase === "ready_for_pr" && verdict.canCreatePr) {
+        return { stage: "deliver", status: "draft", tone: "success", source: "worktree_verified" } as const;
+      }
+      if (handoff.phase === "verified" || handoff.phase === "ready_for_pr") {
+        // Always follow the task's runtime test configuration rather than later project-level setting edits.
+        const testsUnconfigured = handoff.projectStatus === "unconfigured" || !handoff.localTestRequired;
+        if (testsUnconfigured) {
+          return { stage: "deliver", status: "verifiedNoTests", tone: "success", source: "worktree_verified" } as const;
+        }
+        return { stage: "deliver", status: "verified", tone: "success", source: "worktree_verified" } as const;
+      }
+    }
+  } else if (handoff?.phase === "ready_for_pr" || handoff?.phase === "verified") {
+    // Legacy handoff without a Rust UnifiedDeliveryVerdict stays read-only and never shows new-version success.
+    return {
+      stage: "deliver",
+      status: "results",
+      tone: "neutral",
+      source: "worktree_verified",
+      reason: "legacy_reverification_required",
+    } as const;
   }
+
   if (runs.length && runs.every(run => run.state === "completed")) {
-    const reviewApproved = runs.some(
-      run => !run.writes && run.engine !== "local_test" && readPipelineResult(run)?.specialistVerdict === "APPROVE",
-    );
-    const hasLocalTest = runs.some(run => run.engine === "local_test");
-    if (reviewApproved && !hasLocalTest) {
-      return { stage: "deliver", status: "verifiedNoTests", tone: "success", source: "db_recorded" } as const;
-    }
+    // Without a live worktree UnifiedDeliveryVerdict, DB-only history stays read-only ("results") rather than success.
     return { stage: "deliver", status: "results", tone: "neutral", source: "db_recorded" } as const;
   }
   return { stage: "plan", status: "queued", tone: "neutral", source: "db_recorded" } as const;

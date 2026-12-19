@@ -4830,7 +4830,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, crate::LOCAL_SCHEMA_VERSION);
 
         let before = store.storage_usage().await.unwrap();
         let graph = store

@@ -134,7 +134,7 @@ impl LocalSnapshotStore {
     /// # Errors
     ///
     /// Returns an error when `SQLite` persistence fails.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn upsert_orchestrator_plan(
         &self,
         id: &str,
@@ -206,6 +206,14 @@ impl LocalSnapshotStore {
                      AND mt.repo_key = local_orchestrator_plans.repo_key
                      AND mt.plan_id = local_orchestrator_plans.id
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_delivery_report_refs r
+                   JOIN local_delivery_reports rep ON rep.id = r.report_id
+                   WHERE rep.archived = 0
+                     AND r.repo_key = local_orchestrator_plans.repo_key
+                     AND r.ref_kind = 'plan'
+                     AND r.ref_id = local_orchestrator_plans.id
+               )
                AND id NOT IN (
                    SELECT id FROM local_orchestrator_plans
                    WHERE repo_key = ?1
@@ -241,6 +249,14 @@ impl LocalSnapshotStore {
                      AND mt.repo_key = local_pipeline_plans.repo_key
                      AND mt.plan_id = local_pipeline_plans.plan_id
                      AND mt.plan_version = local_pipeline_plans.plan_version
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_delivery_report_refs r
+                   JOIN local_delivery_reports rep ON rep.id = r.report_id
+                   WHERE rep.archived = 0
+                     AND r.repo_key = local_pipeline_plans.repo_key
+                     AND r.ref_kind = 'plan'
+                     AND r.ref_id = local_pipeline_plans.plan_id
                )",
         )
         .bind(repo_key)
@@ -396,6 +412,16 @@ impl LocalSnapshotStore {
                    WHERE m.cancelled = 0
                      AND mi.repo_key = local_orchestrator_artifacts.repo_key
                      AND mi.review_artifact_id = local_orchestrator_artifacts.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_delivery_report_refs r
+                   JOIN local_delivery_reports rep ON rep.id = r.report_id
+                   WHERE rep.archived = 0
+                     AND r.repo_key = local_orchestrator_artifacts.repo_key
+                     AND (
+                       (r.ref_kind = 'artifact' AND r.ref_id = local_orchestrator_artifacts.id)
+                       OR (r.ref_kind = 'plan' AND local_orchestrator_artifacts.plan_id IS NOT NULL AND r.ref_id = local_orchestrator_artifacts.plan_id)
+                     )
                )",
         )
         .bind(cutoff)
@@ -419,6 +445,16 @@ impl LocalSnapshotStore {
                    WHERE m.cancelled = 0
                      AND mi.repo_key = local_orchestrator_artifacts.repo_key
                      AND mi.review_artifact_id = local_orchestrator_artifacts.id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_delivery_report_refs r
+                   JOIN local_delivery_reports rep ON rep.id = r.report_id
+                   WHERE rep.archived = 0
+                     AND r.repo_key = local_orchestrator_artifacts.repo_key
+                     AND (
+                       (r.ref_kind = 'artifact' AND r.ref_id = local_orchestrator_artifacts.id)
+                       OR (r.ref_kind = 'plan' AND local_orchestrator_artifacts.plan_id IS NOT NULL AND r.ref_id = local_orchestrator_artifacts.plan_id)
+                     )
                )
                AND id NOT IN (
                    SELECT id FROM local_orchestrator_artifacts
@@ -448,6 +484,16 @@ impl LocalSnapshotStore {
                  WHERE m.cancelled = 0
                    AND mi.repo_key = local_orchestrator_artifacts.repo_key
                    AND mi.review_artifact_id = local_orchestrator_artifacts.id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM local_delivery_report_refs r
+                 JOIN local_delivery_reports rep ON rep.id = r.report_id
+                 WHERE rep.archived = 0
+                   AND r.repo_key = local_orchestrator_artifacts.repo_key
+                   AND (
+                     (r.ref_kind = 'artifact' AND r.ref_id = local_orchestrator_artifacts.id)
+                     OR (r.ref_kind = 'plan' AND local_orchestrator_artifacts.plan_id IS NOT NULL AND r.ref_id = local_orchestrator_artifacts.plan_id)
+                   )
              )
              AND id NOT IN (
                  SELECT id FROM local_orchestrator_artifacts

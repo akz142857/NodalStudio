@@ -1,8 +1,9 @@
 import { documentEvidence } from "./document-evidence";
-import { useContext } from "react";
+import { useContext, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import type { PipelineHandoff, PipelineRun } from "../../platform/agent-pipeline";
+import { retestAgentCriterion } from "../../platform/delivery-evidence";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { DocsContext, useDocLinks } from "../docs/handoff";
@@ -27,6 +28,8 @@ export function TaskAcceptance({
 }) {
   const { t } = useI18n();
   const bridge = useContext(DocsContext);
+  const [retestingId, setRetestingId] = useState<string | null>(null);
+  const [retestNotice, setRetestNotice] = useState<string | null>(null);
   const links = useDocLinks(bridge?.repo === task.repoKey);
   const source = links.data?.sources.find(
     (item) => item.repo === task.repoKey && item.task === task.id && item.revision <= task.revision,
@@ -40,6 +43,19 @@ export function TaskAcceptance({
       ? (related = false) => bridge.updateDocument?.(related ? { ...request, findRelated: task.title } : request)
       : undefined;
   };
+  const handleRetest = async (criterionId: string) => {
+    if (!projectPath) return;
+    setRetestingId(criterionId);
+    setRetestNotice(null);
+    try {
+      const res = await retestAgentCriterion(projectPath, task.repoKey, task.id, criterionId);
+      setRetestNotice(res.message);
+    } catch (error) {
+      setRetestNotice(String(error));
+    } finally {
+      setRetestingId(null);
+    }
+  };
   return (
     <div className="task-acceptance">
       {showGoal && (
@@ -48,40 +64,92 @@ export function TaskAcceptance({
           <p>{task.goal}</p>
         </div>
       )}
+      {evidence?.verdict?.legacyRecordNeedsReverification && (
+        <p role="alert">{t("deliveryEvidence.legacyNeedsReverification")}</p>
+      )}
       {rows.length > 0 && (
         <div>
           <strong>
             {t("taskEvidence.criteria")} · {t("taskEvidence.revision", { revision: task.revision })}
           </strong>
           <ol>
-            {rows.map(({ text, index, state, run, step }, i) => (
-              <li key={task.revision + ":" + index}>
-                <span>{text}</span>
-                {run && step?.review && step.artifactId && task.deviceWorktreePath ? (
-                  <details>
-                    <summary data-result={state}>{t(`taskEvidence.${state}`)}</summary>
-                    <code>
-                      {run.id} · HEAD {step.review.headCommit?.slice(0, 10)} ·{" "}
-                      {step.review.fingerprint?.slice(0, 12)}
-                    </code>
-                    <PipelineStepDocuments
-                      onUpdate={update(rows[i])}
-                      run={run}
-                      title={step.title}
-                      report={{ artifactId: step.artifactId, worktreePath: task.deviceWorktreePath }}
-                    />
-                    {state === "fail" && onReview && (
-                      <Button size="small" onClick={() => onReview(rows[i])}>
-                        {t("taskEvidence.reviewFailure")}
-                      </Button>
-                    )}
-                  </details>
-                ) : (
-                  <small data-result={state}>{t(`taskEvidence.${state}`)}</small>
-                )}
-              </li>
-            ))}
+            {rows.map((row) => {
+              const { text, criterionId, state, run, step, method, failureReasons, evidenceItems, canRetest } = row;
+              const hasDetails =
+                Boolean(run && step?.review && step.artifactId && task.deviceWorktreePath) ||
+                Boolean(failureReasons?.length || evidenceItems?.length || (canRetest && projectPath));
+              return (
+                <li key={task.revision + ":" + criterionId}>
+                  <span>
+                    {method && <code>{criterionId}</code>} {text}
+                  </span>
+                  {hasDetails ? (
+                    <details>
+                      <summary data-result={state}>
+                        {row.verdictStatus
+                          ? t(`deliveryEvidence.status.${row.verdictStatus}`)
+                          : t(`taskEvidence.${state}`)}
+                      </summary>
+                      {method && <small>{t(`deliveryEvidence.method.${method}`)}</small>}
+                      {run && step?.review && (
+                        <code>
+                          {run.id} · HEAD {step.review.headCommit?.slice(0, 10)} ·{" "}
+                          {step.review.fingerprint?.slice(0, 12)}
+                        </code>
+                      )}
+                      {evidenceItems && evidenceItems.length > 0 && (
+                        <div>
+                          {evidenceItems.map((ev) => (
+                            <code key={ev.id}>
+                              {ev.id} ({ev.evidenceType}:{ev.status})
+                            </code>
+                          ))}
+                        </div>
+                      )}
+                      {failureReasons && failureReasons.length > 0 && (
+                        <ul>
+                          {failureReasons.map((reason, idx) => (
+                            <li key={idx}>{reason}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {run && step?.artifactId && task.deviceWorktreePath && (
+                        <PipelineStepDocuments
+                          onUpdate={update(row)}
+                          run={run}
+                          title={step.title}
+                          report={{ artifactId: step.artifactId, worktreePath: task.deviceWorktreePath }}
+                        />
+                      )}
+                      {state === "fail" && onReview && (
+                        <Button size="small" onClick={() => onReview(row)}>
+                          {t("taskEvidence.reviewFailure")}
+                        </Button>
+                      )}
+                      {canRetest && projectPath && (
+                        <Button
+                          size="small"
+                          variant="ghost"
+                          disabled={retestingId === criterionId}
+                          onClick={() => void handleRetest(criterionId)}
+                        >
+                          <ActionIcon name="refresh" />
+                          {t("deliveryEvidence.retest")}
+                        </Button>
+                      )}
+                    </details>
+                  ) : (
+                    <small data-result={state}>
+                      {row.verdictStatus
+                        ? t(`deliveryEvidence.status.${row.verdictStatus}`)
+                        : t(`taskEvidence.${state}`)}
+                    </small>
+                  )}
+                </li>
+              );
+            })}
           </ol>
+          {retestNotice && <p role="status">{retestNotice}</p>}
         </div>
       )}
       {source && bridge?.repo === task.repoKey && (

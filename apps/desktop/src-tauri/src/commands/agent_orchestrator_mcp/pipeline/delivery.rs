@@ -7,8 +7,10 @@ use snapshot_store::pipeline_store::{PipelinePlan, PipelineRun, PipelineRunState
 use tauri::{AppHandle, State};
 
 use super::{
-    AppState, ExecutionConfig, TEST_STEP_ID, checkout_identity, safe_store_error, task_binding,
-    verify_project,
+    AppState, ExecutionConfig, TEST_STEP_ID,
+    adapters::default_vault_root,
+    adjudication::{UnifiedDeliveryVerdict, VerdictStatus, compute_delivery_verdict},
+    checkout_identity, safe_store_error, task_binding, verify_project,
 };
 use crate::commands::agent_orchestrator_mcp::{
     OrchestratorArtifact, OrchestratorPlan, StepExecutionMode, WorkspaceFingerprint,
@@ -19,7 +21,7 @@ const MAX_REWORK_LOG_CHARS: usize = 2400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase {
+pub(super) enum Phase {
     Waiting,
     Blocked,
     Cancelled,
@@ -147,6 +149,7 @@ pub(crate) struct PipelineHandoff {
     task_cancelled: bool,
     starts: i64,
     corrections: i64,
+    verdict: UnifiedDeliveryVerdict,
 }
 
 impl PipelineHandoff {
@@ -156,10 +159,70 @@ impl PipelineHandoff {
     ) -> bool {
         i64::try_from(self.task_revision).ok() == Some(proof.task_revision)
             && self.phase == Phase::ReadyForPr
+            && self.verdict.can_create_pr
+            && self.verdict.overall_status == VerdictStatus::Passed
+            && !self.verdict.legacy_record_needs_reverification
             && self.plan_id == proof.plan_id
             && self.plan_version == proof.plan_version
             && self.head_sha.as_ref() == Some(&proof.head_sha)
     }
+}
+
+pub(super) async fn inspect_branch_state(
+    submission: &PipelinePlan,
+    checkout: &WorkspaceFingerprint,
+) -> Result<Option<(String, String)>, String> {
+    inspect_branch(submission, checkout).await
+}
+
+pub(super) fn latest_runs_map<'a>(
+    runs: &'a [PipelineRun],
+    submission: &PipelinePlan,
+) -> HashMap<&'a str, &'a PipelineRun> {
+    latest_runs(runs, submission)
+}
+
+pub(super) fn assess_delivery_state(
+    plan: &OrchestratorPlan,
+    submission: &PipelinePlan,
+    runs: &HashMap<&str, &PipelineRun>,
+    checkout: &WorkspaceFingerprint,
+    task_changed: bool,
+    local_test_required: bool,
+    can_publish_branch: bool,
+) -> Phase {
+    assess_delivery(
+        plan,
+        submission,
+        runs,
+        checkout,
+        task_changed,
+        local_test_required,
+        can_publish_branch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_current_state(
+    plan: &OrchestratorPlan,
+    submission: &PipelinePlan,
+    config: &ExecutionConfig,
+    checkout: &WorkspaceFingerprint,
+    runs: &HashMap<&str, &PipelineRun>,
+    revision: u64,
+    phase: Phase,
+    task_cancelled: bool,
+) -> (Phase, bool, String) {
+    verify_current(
+        plan,
+        submission,
+        config,
+        checkout,
+        runs,
+        revision,
+        phase,
+        task_cancelled,
+    )
 }
 
 fn latest_runs<'a>(
@@ -328,6 +391,7 @@ pub(super) fn tail(text: &str) -> String {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn get_agent_pipeline_handoff(
     app: AppHandle,
     app_state: State<'_, AppState>,
@@ -397,6 +461,21 @@ pub(crate) async fn get_agent_pipeline_handoff(
         phase,
         task_cancelled,
     );
+    let verdict = compute_delivery_verdict(
+        store,
+        &default_vault_root(),
+        &plan,
+        &submission,
+        &config,
+        &checkout,
+        &runs,
+        task.revision,
+        phase,
+        goal_verified,
+        &project_status,
+        task_cancelled,
+    )
+    .await;
     let steps = handoff_steps(store, &plan, &submission, &runs).await?;
     let (branch, head_sha) =
         branch_head.map_or((None, None), |(branch, sha)| (Some(branch), Some(sha)));
@@ -427,6 +506,7 @@ pub(crate) async fn get_agent_pipeline_handoff(
         corrections,
         steps,
         local_test_required,
+        verdict,
     }))
 }
 
@@ -464,6 +544,23 @@ fn failed_project_classification(
         "incomplete" => Some("incomplete"),
         "uncertain" => Some("uncertain"),
         _ => None,
+    }
+}
+
+fn expected_engineering_criteria(config: &ExecutionConfig) -> usize {
+    if config.criterion_rules.is_empty() {
+        config.criteria.len()
+    } else {
+        config
+            .criterion_rules
+            .iter()
+            .filter(|r| {
+                r.required_evidence_types.is_empty()
+                    || r.required_evidence_types
+                        .iter()
+                        .any(|t| t != "human_experience")
+            })
+            .count()
     }
 }
 
@@ -507,6 +604,7 @@ fn verify_current(
             && bound_to_checkout(&proof, checkout))
         .then_some(proof)
     };
+    let expected_engineering = expected_engineering_criteria(config);
     let goal_verified = !task_cancelled
         && plan.steps.iter().any(|step| {
             step.mode == StepExecutionMode::ReadOnly
@@ -520,7 +618,8 @@ fn verify_current(
                         && (!config.strict()
                             || (proof.verification["classification"] == "reviewed"
                                 && proof.verification["covered"].as_array().is_some_and(|v| {
-                                    !v.is_empty() && v.len() == config.criteria.len()
+                                    (expected_engineering == 0 || !v.is_empty())
+                                        && v.len() >= expected_engineering
                                 })))
                 })
         });
@@ -632,6 +731,28 @@ pub(super) async fn verify_submission_for_milestone_handoff(
     if local_test_required && project_status != "passed" {
         return Err(format!(
             "tests_not_passed::Configured project tests did not pass (status={project_status})."
+        ));
+    }
+    let verdict = compute_delivery_verdict(
+        store,
+        &default_vault_root(),
+        &plan,
+        submission,
+        &config,
+        &checkout,
+        &runs,
+        task.revision,
+        phase,
+        goal_verified,
+        &project_status,
+        task_cancelled,
+    )
+    .await;
+    if !verdict.criteria.is_empty() && !verdict.can_advance_milestone {
+        return Err(format!(
+            "p3_verdict_blocked::Milestone handoff blocked by unified delivery adjudication ({:?}): {}",
+            verdict.overall_status,
+            verdict.blocking_reasons.join("; ")
         ));
     }
     let verified_fingerprint = checkout.fingerprint;

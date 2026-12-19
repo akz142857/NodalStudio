@@ -39,6 +39,39 @@ function makeRun(overrides: Partial<PipelineRun> = {}): PipelineRun {
 }
 
 function makeHandoff(overrides: Partial<PipelineHandoff> = {}): PipelineHandoff {
+  const verdict = {
+    schemaVersion: 3,
+    repoKey: "repo",
+    taskId: "task-1",
+    taskRevision: 1,
+    planId: "plan-1",
+    planVersion: 1,
+    currentHeadCommit: "abc1234",
+    currentFingerprint: "fp1",
+    overallStatus: "passed" as const,
+    dimensions: [
+      { dimension: "implementation" as const, status: "passed" as const, summary: "ok", reasons: [], evidenceIds: [] },
+      { dimension: "independent_review" as const, status: "passed" as const, summary: "ok", reasons: [], evidenceIds: ["ev_1"] },
+      { dimension: "project_tests" as const, status: "passed" as const, summary: "ok", reasons: [], evidenceIds: [] },
+      { dimension: "runtime_verification" as const, status: "not_required" as const, summary: "n/a", reasons: [], evidenceIds: [] },
+      { dimension: "human_experience" as const, status: "not_required" as const, summary: "n/a", reasons: [], evidenceIds: [] },
+    ],
+    criteria: [
+      {
+        criterionId: "AC-01", definitionDigest: "dig-1", displayOrder: 1, statement: "AC-01",
+        method: "code_review" as const, owner: "reviewer" as const, applicableBuild: "any" as const,
+        requiredEvidenceTypes: ["code_review"], status: "passed" as const,
+        missingEvidenceTypes: [], failureReasons: [], evidence: [], canRetest: false,
+      },
+    ],
+    blockingReasons: [],
+    legacyRecordNeedsReverification: false,
+    canAutoArchive: true,
+    canWritebackDocs: true,
+    canCreatePr: true,
+    canAdvanceMilestone: true,
+    verdictDigest: "vd-1",
+  };
   return {
     planId: "plan-1",
     planVersion: 1,
@@ -48,6 +81,7 @@ function makeHandoff(overrides: Partial<PipelineHandoff> = {}): PipelineHandoff 
     headSha: "abc1234",
     criteria: ["AC-01"],
     localTestRequired: false,
+    verdict,
     steps: [
       {
         runId: "run-1",
@@ -167,8 +201,8 @@ describe("P0-05 two-layer pipeline progress and single-flight handoff", () => {
     ];
     expect(pipelineProgress({ submission, runs: approvedReviewRuns, testConfigured: false })).toMatchObject({
       stage: "deliver",
-      status: "verifiedNoTests",
-      tone: "success",
+      status: "results",
+      tone: "neutral",
       source: "db_recorded",
     });
 
@@ -202,7 +236,7 @@ describe("P0-05 two-layer pipeline progress and single-flight handoff", () => {
     });
 
     // Later the project configures a test command (testConfigured: true).
-    // Main chat (DB-only), Task Board (DB-only), and Detail (worktree handoff) MUST all stay verifiedNoTests.
+    // DB-only history stays read-only ("results") until live worktree verdict confirms verifiedNoTests.
     const chatProjection = pipelineProgress({ submission, runs: unconfiguredRuns, testConfigured: true });
     const boardProjection = pipelineProgress({ submission, runs: unconfiguredRuns, testConfigured: true });
     const detailProjection = pipelineProgress({
@@ -211,8 +245,8 @@ describe("P0-05 two-layer pipeline progress and single-flight handoff", () => {
       handoff: unconfiguredHandoff,
       testConfigured: true,
     });
-    expect(chatProjection.status).toBe("verifiedNoTests");
-    expect(boardProjection.status).toBe("verifiedNoTests");
+    expect(chatProjection.status).toBe("results");
+    expect(boardProjection.status).toBe("results");
     expect(detailProjection.status).toBe("verifiedNoTests");
 
     // Conversely, a task that actually ran and passed project tests remains verified even if tests are later removed.
@@ -277,5 +311,88 @@ describe("P0-05 two-layer pipeline progress and single-flight handoff", () => {
       tone: "warning",
       source: "db_recorded",
     });
+  });
+
+  it("P3: never shows success for legacy handoff without verdict or non-passed/expired/awaiting-experience verdict", () => {
+    const submission = makeSubmission();
+    const runs = [makeRun({ state: "completed" })];
+    const base = makeHandoff({ phase: "ready_for_pr", projectStatus: "passed", localTestRequired: true });
+
+    // 1. Legacy handoff lacking Rust verdict stays read-only ("results"), never success/draft.
+    const legacy = pipelineProgress({ submission, runs, handoff: { ...base, verdict: undefined } });
+    expect(legacy).toMatchObject({ stage: "deliver", status: "results", tone: "neutral", source: "worktree_verified" });
+
+    // 2. Expired verdict overrides phase="ready_for_pr" -> stale warning with blocking reason.
+    const expired = pipelineProgress({
+      submission,
+      runs,
+      handoff: {
+        ...base,
+        verdict: {
+          ...base.verdict!,
+          overallStatus: "expired",
+          canCreatePr: false,
+          blockingReasons: ["workspace_stale::Worktree changed"],
+        },
+      },
+    });
+    expect(expired).toMatchObject({
+      stage: "check",
+      status: "stale",
+      tone: "warning",
+      reason: "workspace_stale::Worktree changed",
+    });
+
+    // 3. Engineering passed but awaiting human_experience -> warning results, never success.
+    const awaitingHuman = pipelineProgress({
+      submission,
+      runs,
+      handoff: {
+        ...base,
+        phase: "verified",
+        verdict: {
+          ...base.verdict!,
+          overallStatus: "not_run",
+          canCreatePr: false,
+          dimensions: base.verdict!.dimensions.map(d =>
+            d.dimension === "human_experience" ? { ...d, status: "not_run" as const } : d,
+          ),
+          blockingReasons: ["criterion_blocked::AC-03 (NotRun): Awaiting build-bound experience"],
+        },
+      },
+    });
+    expect(awaitingHuman.tone).toBe("warning");
+    expect(awaitingHuman.status).toBe("results");
+
+    // 4. Failed or unavailable verdict -> danger/warning, never success.
+    const failed = pipelineProgress({
+      submission,
+      runs,
+      handoff: {
+        ...base,
+        verdict: {
+          ...base.verdict!,
+          overallStatus: "failed",
+          canCreatePr: false,
+          blockingReasons: ["criterion_blocked::AC-01 (Failed)"],
+        },
+      },
+    });
+    expect(failed).toMatchObject({ stage: "check", status: "rework", tone: "danger" });
+
+    const missingEvidence = pipelineProgress({
+      submission,
+      runs,
+      handoff: {
+        ...base,
+        verdict: {
+          ...base.verdict!,
+          overallStatus: "unavailable",
+          canCreatePr: false,
+          blockingReasons: ["missing_artifact_file::Screenshot deleted"],
+        },
+      },
+    });
+    expect(missingEvidence).toMatchObject({ stage: "check", status: "blocked", tone: "warning" });
   });
 });

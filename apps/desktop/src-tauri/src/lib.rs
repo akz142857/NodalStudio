@@ -2856,6 +2856,36 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::pipeline::milestones::run_milestone_integration,
                 #[cfg(not(feature = "mac-app-store"))]
                 commands::agent_orchestrator_mcp::pipeline::milestones::run_milestone_integration_review,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::get_agent_delivery_verdict,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::evaluate_agent_task_archive,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::save_agent_task_archive_choice,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::list_agent_task_archive_states,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::verify_agent_docs_writeback,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::verify_agent_pr_readiness,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::retest_agent_criterion,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::inspect_agent_controlled_artifact,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::generate_agent_delivery_report,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::list_agent_delivery_reports,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::archive_agent_delivery_report,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::export_agent_delivery_report,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::import_external_delivery_claim,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::feedback::record_agent_product_feedback,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::feedback::list_agent_product_feedback,
                 code_view::managed_worktree::list_managed_worktree_hygiene,
                 code_view::managed_worktree::preserve_managed_worktree_head,
                 code_view::managed_worktree::cleanup_managed_worktree,

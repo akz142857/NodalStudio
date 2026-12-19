@@ -1358,6 +1358,16 @@ impl LocalSnapshotStore {
                          AND op.worktree_path = ?3
                      )
                    )
+               )
+               OR EXISTS (
+                 SELECT 1 FROM local_verification_evidence AS ev
+                 WHERE ev.id = ?1
+                   AND ev.repo_key = ?2
+               )
+               OR EXISTS (
+                 SELECT 1 FROM local_product_feedback AS fb
+                 WHERE fb.id = ?1
+                   AND fb.repo_key = ?2
                )",
         )
         .bind(trimmed)

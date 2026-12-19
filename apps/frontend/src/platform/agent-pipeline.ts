@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import type { AgentNativeTool } from "../components/code-view/agents/agent-types";
 import type { WorkspaceFingerprint } from "./agent-cli-driver";
+import type { UnifiedDeliveryVerdict } from "./delivery-evidence";
 import type { GitHubCheckItem } from "./github";
 import { invoke } from "./desktop-invoke";
 import type { LocalAgentSession } from "./local-agent-sessions";
@@ -59,7 +60,8 @@ interface PipelineContextSource {
 }
 
 export type VerificationStatus = "incomplete" | "environment" | "passed" | "existing" | "regression" | "mixed" | "unstable"
-  | "baseline_failure" | "uncertain" | "missing_evidence" | "reviewed" | "unconfigured" | "unknown";
+  | "baseline_failure" | "uncertain" | "missing_evidence" | "reviewed" | "unconfigured" | "unknown"
+  | "compile_failed" | "skipped";
 export interface PipelinePolicy {
   revision: number;
   autonomy: "L1" | "L2" | "L3" | "L4" | null;
@@ -147,6 +149,7 @@ export interface PipelineHandoff {
   headSha: string | null;
   criteria: string[];
   localTestRequired: boolean;
+  verdict?: UnifiedDeliveryVerdict | null;
   steps: {
     runId: string;
     stepId: string;

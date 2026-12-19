@@ -135,8 +135,15 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
   const checks = task && task.revision === row.taskRevision ? acceptanceRows(task, proof, runs) : [];
   // A narrative review is evidence for the task as a whole. Do not infer
   // per-criterion verdicts by parsing prose or display a misleading zero.
-  const narrative = proof && (proof.phase === "verified" || proof.phase === "ready_for_pr")
-    && checks.every(check => check.state === "unverified") && !proof.steps.some(step => step.review);
+  const narrative = Boolean(
+    proof
+      && (proof.phase === "verified" || proof.phase === "ready_for_pr")
+      && proof.verdict
+      && proof.verdict.overallStatus === "passed"
+      && !proof.verdict.legacyRecordNeedsReverification
+      && checks.every(check => check.state === "unverified")
+      && !proof.steps.some(step => step.review),
+  );
   const report = proof?.steps.find(step => step.state === "completed" && step.verdict === "APPROVE" && step.artifactId);
   const reviewer = report && runs.find(run => run.id === report.runId && !run.writes && run.engine !== "local_test");
   const status = row.state === "planning" && project.approvals.has(row.taskId) ? t("execution.waiting")
@@ -157,10 +164,27 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
     {row.state === "queued" && !stop && repairs > 0 && <small>{t("lead.repairCount", { count: repairs })}</small>}
     {row.state === "blocked" && <small>{project.errors[repo + ":" + row.taskId]}</small>}
     {row.state === "frozen" && <small>{t("execution.frozenHelp")}</small>}
+    {proof?.verdict?.legacyRecordNeedsReverification && (
+      <small role="alert">{t("deliveryEvidence.legacyNeedsReverification")}</small>
+    )}
+    {proof?.verdict && proof.verdict.overallStatus !== "passed" && !proof.verdict.legacyRecordNeedsReverification && proof.verdict.blockingReasons[0] && (
+      <small role="alert">{proof.verdict.blockingReasons[0]}</small>
+    )}
     {!!checks.length && <details>
       <summary>{narrative ? t("execution.reviewCriteria", { total: checks.length })
         : t("execution.evidence", { count: checks.filter(c => c.state === "pass").length, total: checks.length })}</summary>
-      {checks.map(check => <p key={check.index}>{!narrative && <strong>{t(`execution.${check.state}`)} </strong>}{check.text}</p>)}
+      {checks.map(check => (
+        <p key={check.criterionId}>
+          {!narrative && (
+            <strong>
+              {check.verdictStatus
+                ? t(`deliveryEvidence.status.${check.verdictStatus}`)
+                : t(`execution.${check.state}`)}{" "}
+            </strong>
+          )}
+          <code>{check.criterionId}</code> {check.text}
+        </p>
+      ))}
     </details>}
     {reviewer && report?.artifactId && submission && <PipelineStepDocuments run={reviewer} title={report.title}
       report={{ artifactId: report.artifactId, worktreePath: submission.worktreePath }} />}

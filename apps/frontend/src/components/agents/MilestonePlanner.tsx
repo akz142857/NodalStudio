@@ -20,6 +20,7 @@ import {
 } from "../../platform/agent-milestones";
 import type { PipelineAssignment, PipelineCollaboration } from "../code-view/agents/agent-types";
 import { ActionIcon } from "../ActionIcon";
+import { DeliveryEvidencePanel } from "./DeliveryEvidencePanel";
 import { getCatalogForTool } from "./model-picker/engine-capabilities";
 import type { PipelineTeamChoices } from "./PipelineAssignments";
 import {
@@ -1445,6 +1446,22 @@ export function MilestonePlanner({
               </div>
             </div>
           )}
+
+          <DeliveryEvidencePanel
+            projectPath={projectPath}
+            repoKey={repoKey}
+            taskId={activeGraph.milestone.id}
+            milestoneId={activeGraph.milestone.id}
+            buildId={activeGraph.latestIntegration?.buildId ?? null}
+            buildDigest={activeGraph.latestIntegration?.candidateDigest ?? null}
+            headCommit={
+              activeGraph.latestIntegration?.syntheticCommitOid ??
+              activeGraph.latestIntegration?.baseCommit ??
+              null
+            }
+            activeWorktreePath={activeGraph.latestIntegration?.worktreePath ?? null}
+            onChanged={onChanged}
+          />
         </>
       )}
     </section>

@@ -135,13 +135,19 @@ impl ProviderFailure {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeToolOutcome {
-    category: String,
-    phase: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    exit_code: Option<i32>,
+    pub(crate) event_id: Option<String>,
+    pub(crate) category: String,
+    pub(crate) phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail_digest: Option<String>,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -159,12 +165,24 @@ impl NativeTurnEvidence {
     }
 
     fn record_tools(&mut self, activities: &[AgentCliToolActivity]) {
+        use sha2::{Digest as _, Sha256};
         self.tool_outcomes = activities
             .iter()
-            .map(|activity| NativeToolOutcome {
-                category: activity.category.clone(),
-                phase: activity.phase,
-                exit_code: activity.exit_code,
+            .map(|activity| {
+                let detail_digest = activity
+                    .detail
+                    .as_deref()
+                    .or(activity.output.as_deref())
+                    .filter(|text| !text.is_empty())
+                    .map(|text| format!("{:x}", Sha256::digest(text.as_bytes())));
+                NativeToolOutcome {
+                    event_id: (!activity.id.is_empty()).then(|| activity.id.clone()),
+                    category: activity.category.clone(),
+                    phase: activity.phase,
+                    exit_code: activity.exit_code,
+                    label: (!activity.label.is_empty()).then(|| activity.label.clone()),
+                    detail_digest,
+                }
             })
             .collect();
     }
@@ -4515,14 +4533,46 @@ mod tests {
         assert_eq!(calls[2].detail.as_deref(), Some("false"));
         let mut evidence = NativeTurnEvidence::default();
         evidence.record_tools(&calls);
-        assert_eq!(
-            serde_json::to_value(evidence.tool_outcomes).unwrap(),
-            serde_json::json!([
-                { "category": "file_read", "phase": "completed" },
-                { "category": "command_execution", "phase": "completed", "exitCode": 0 },
-                { "category": "command_execution", "phase": "failed", "exitCode": 1 },
-            ])
-        );
+        let serialized = serde_json::to_value(&evidence.tool_outcomes).unwrap();
+        let arr = serialized.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        let raw_json = serialized.to_string();
+        assert!(!raw_json.contains("README.md"));
+        assert!(!raw_json.contains("pwd"));
+        assert!(!raw_json.contains("/tmp/nodal-tool-qa"));
+        for (idx, (category, phase, exit_code, event_id, label)) in [
+            ("file_read", "completed", None, "agy:agy-1:2", "read_file"),
+            (
+                "command_execution",
+                "completed",
+                Some(0),
+                "agy:agy-1:4",
+                "run_command",
+            ),
+            (
+                "command_execution",
+                "failed",
+                Some(1),
+                "agy:agy-1:6",
+                "run_command",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = &arr[idx];
+            assert_eq!(item["category"], category);
+            assert_eq!(item["phase"], phase);
+            assert_eq!(
+                item.get("exitCode").and_then(serde_json::Value::as_i64),
+                exit_code
+            );
+            assert_eq!(item["eventId"], event_id);
+            assert_eq!(item["label"], label);
+            let digest = item["detailDigest"].as_str().unwrap();
+            assert_eq!(digest.len(), 64);
+            assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 
     #[test]

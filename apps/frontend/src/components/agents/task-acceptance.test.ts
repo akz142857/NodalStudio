@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { documentEvidence } from "./document-evidence";
 import * as pipeline from "../../platform/agent-pipeline";
+import * as delivery from "../../platform/delivery-evidence";
 import * as storage from "../code-view/agents/agent-storage";
 import type { PipelineHandoff, PipelineRun } from "../../platform/agent-pipeline";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
@@ -116,25 +117,109 @@ it("retains a failed duplicate even when a second review approved both", () => {
   expect(result[1].run?.id).toBe("bad");
 });
 
-it("requires the same verified task, run, report and live checkout for document updates", async () => {
-  const row = acceptanceRows(task, handoff, [run])[1];
-  expect(documentEvidence("/tmp/one", task, handoff, { ...row, state: "fail" })).toBeUndefined();
-  expect(documentEvidence("/tmp/one", task, { ...handoff, phase: "needs_changes" }, row)).toBeUndefined();
-  const input = documentEvidence("/tmp/one", task, handoff, row)!;
+it("requires the same verified task, run, report, Rust verdict, and live checkout for document updates", async () => {
+  const verifiedVerdict: delivery.UnifiedDeliveryVerdict = {
+    schemaVersion: 3,
+    repoKey: "repo",
+    taskId: "t",
+    taskRevision: 3,
+    planId: "p",
+    planVersion: 1,
+    currentHeadCommit: "a",
+    currentFingerprint: "d",
+    overallStatus: "passed",
+    dimensions: [
+      { dimension: "implementation", status: "passed", summary: "ok", reasons: [], evidenceIds: [] },
+      { dimension: "independent_review", status: "passed", summary: "ok", reasons: [], evidenceIds: ["ev_1"] },
+      { dimension: "project_tests", status: "not_required", summary: "n/a", reasons: [], evidenceIds: [] },
+      { dimension: "runtime_verification", status: "not_required", summary: "n/a", reasons: [], evidenceIds: [] },
+      { dimension: "human_experience", status: "not_required", summary: "n/a", reasons: [], evidenceIds: [] },
+    ],
+    criteria: [
+      {
+        criterionId: "AC-01",
+        definitionDigest: "dig-1",
+        displayOrder: 1,
+        statement: "重复。继续。",
+        method: "code_review",
+        owner: "reviewer",
+        applicableBuild: "any",
+        requiredEvidenceTypes: ["code_review"],
+        status: "passed",
+        missingEvidenceTypes: [],
+        failureReasons: [],
+        evidence: [],
+        canRetest: false,
+      },
+      {
+        criterionId: "AC-02",
+        definitionDigest: "dig-2",
+        displayOrder: 2,
+        statement: "重复。继续。",
+        method: "code_review",
+        owner: "reviewer",
+        applicableBuild: "any",
+        requiredEvidenceTypes: ["code_review"],
+        status: "passed",
+        missingEvidenceTypes: [],
+        failureReasons: [],
+        evidence: [],
+        canRetest: false,
+      },
+    ],
+    blockingReasons: [],
+    legacyRecordNeedsReverification: false,
+    canAutoArchive: true,
+    canWritebackDocs: true,
+    canCreatePr: true,
+    canAdvanceMilestone: true,
+    verdictDigest: "vd-doc-1",
+  };
+  const verifiedHandoff: PipelineHandoff = { ...handoff, verdict: verifiedVerdict };
+  const row = acceptanceRows(task, verifiedHandoff, [run])[1];
+  // Legacy handoff without UnifiedDeliveryVerdict MUST NEVER allow Docs writeback.
+  expect(documentEvidence("/tmp/one", task, handoff, row)).toBeUndefined();
+  expect(documentEvidence("/tmp/one", task, verifiedHandoff, { ...row, state: "fail" })).toBeUndefined();
+  expect(documentEvidence("/tmp/one", task, { ...verifiedHandoff, phase: "needs_changes" }, row)).toBeUndefined();
+  const input = documentEvidence("/tmp/one", task, verifiedHandoff, row)!;
   const tasks = vi.spyOn(storage, "listAgentTasks").mockResolvedValue([task]);
   const plan = { planId: "p", planVersion: 1, taskId: "t", repoKey: "repo" };
   vi.spyOn(pipeline, "getAgentPipeline").mockResolvedValue({
     plans: [plan],
     runs: [run],
   } as pipeline.ProjectPipeline);
-  const proof = vi.spyOn(pipeline, "getAgentPipelineHandoff").mockResolvedValue(handoff);
+  const proofSpy = vi.spyOn(pipeline, "getAgentPipelineHandoff").mockResolvedValue(verifiedHandoff);
+  const docsGate = vi.spyOn(delivery, "verifyAgentDocsWriteback").mockResolvedValue({
+    allowed: true,
+    blockingReasons: [],
+    verifiedCriterionIds: ["AC-02"],
+    currentFingerprint: "d",
+    verdictDigest: "vd-doc-1",
+    verdict: verifiedVerdict,
+  });
   try {
     await expect(input.evidence!.check()).resolves.toBeUndefined();
+    expect(docsGate).toHaveBeenCalledWith(
+      "/tmp/one",
+      "repo",
+      "t",
+      [{ criterionId: "AC-02", definitionDigest: "dig-2" }],
+      "d",
+    );
     tasks.mockResolvedValueOnce([{ ...task, revision: 4 }]);
     await expect(input.evidence!.check()).rejects.toThrow("changedEvidence");
-    proof.mockResolvedValueOnce({ ...handoff, checkout: { ...handoff.checkout, fingerprint: "other" } });
+    proofSpy.mockResolvedValueOnce({ ...verifiedHandoff, checkout: { ...verifiedHandoff.checkout, fingerprint: "other" } });
     await expect(input.evidence!.check()).rejects.toThrow("changedEvidence");
-    proof.mockResolvedValueOnce({ ...handoff, steps: [{ ...handoff.steps[0], artifactId: "rerun" }] });
+    proofSpy.mockResolvedValueOnce({ ...verifiedHandoff, steps: [{ ...verifiedHandoff.steps[0], artifactId: "rerun" }] });
+    await expect(input.evidence!.check()).rejects.toThrow("changedEvidence");
+    docsGate.mockResolvedValueOnce({
+      allowed: false,
+      blockingReasons: ["workspace_stale"],
+      verifiedCriterionIds: [],
+      currentFingerprint: "mutated",
+      verdictDigest: "vd-stale",
+      verdict: { ...verifiedVerdict, overallStatus: "expired", canWritebackDocs: false },
+    });
     await expect(input.evidence!.check()).rejects.toThrow("changedEvidence");
   } finally {
     vi.restoreAllMocks();

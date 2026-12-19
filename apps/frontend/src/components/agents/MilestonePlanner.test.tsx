@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   updateAgentMilestone: vi.fn(),
   runMilestoneIntegration: vi.fn(),
   runMilestoneIntegrationReview: vi.fn(),
+  listAgentDeliveryReports: vi.fn(),
+  listAgentProductFeedback: vi.fn(),
 }));
 
 vi.mock("../../platform/agent-milestones", async importOriginal => {
@@ -26,6 +28,15 @@ vi.mock("../../platform/agent-milestones", async importOriginal => {
     updateAgentMilestone: mocks.updateAgentMilestone,
     runMilestoneIntegration: mocks.runMilestoneIntegration,
     runMilestoneIntegrationReview: mocks.runMilestoneIntegrationReview,
+  };
+});
+
+vi.mock("../../platform/delivery-evidence", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../platform/delivery-evidence")>();
+  return {
+    ...actual,
+    listAgentDeliveryReports: mocks.listAgentDeliveryReports,
+    listAgentProductFeedback: mocks.listAgentProductFeedback,
   };
 });
 
@@ -151,6 +162,8 @@ function makeGraph(overrides?: Partial<MilestoneGraph>): MilestoneGraph {
 describe("MilestonePlanner", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.listAgentDeliveryReports.mockResolvedValue([]);
+    mocks.listAgentProductFeedback.mockResolvedValue([]);
   });
 
   it("plans multi-version V1.1 and V1.2 drafts from Lead goal and feedback without starting execution", async () => {

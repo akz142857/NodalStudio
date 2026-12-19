@@ -33,7 +33,7 @@ const verdict = z.strictObject({
 }).refine(review => review.verdict === "pass" ? !review.issues.length
   : review.issues.length > 0 && (review.verdict === "decision") === review.issues.some(issue => issue.severity === "choice"));
 const baseline = z.object({ head: z.string().nullable(), fingerprint: text });
-const document = z.object({ folder: text, path: text, version: text, digest: text, draft: z.boolean() });
+const document = z.object({ folder: text, path: text, version: text, digest: text, draft: z.boolean(), language: z.enum(["zh-CN", "en"]).optional() });
 const display = z.object({ id: z.uuid(), digest: text, document: text, time: z.number() });
 const blockingGapCode = z.enum([
   "cross_engine_withheld",

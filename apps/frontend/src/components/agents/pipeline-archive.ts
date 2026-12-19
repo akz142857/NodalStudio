@@ -5,6 +5,11 @@ import { listWorkspaceRecords, upsertWorkspaceRecord } from "../../platform/work
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import type { currentPipelineTasks } from "./pipeline-presence";
 import { getAgentPipelineHandoff, type PipelineHandoff } from "../../platform/agent-pipeline";
+import {
+  evaluateAgentTaskArchive,
+  saveAgentTaskArchiveChoice,
+  type ArchiveEvaluation,
+} from "../../platform/delivery-evidence";
 import type { LeadRequest } from "../../platform/lead-execution";
 import { acceptanceRows } from "./task-acceptance";
 import { canEditPipelineRevision, matchesPipelineSubmission } from "./pipeline-progress";
@@ -50,12 +55,36 @@ export function coversOriginal(old: AgentTaskRecord, next: AgentTaskRecord) {
   });
 }
 
-export function verifiedReplacement(entry: Entry, old: AgentTaskRecord, next: AgentTaskRecord,
-  execution: ReturnType<Submissions["get"]>, proof?: PipelineHandoff | null) {
+export function verifiedReplacement(
+  entry: Entry,
+  old: AgentTaskRecord,
+  next: AgentTaskRecord,
+  execution: ReturnType<Submissions["get"]>,
+  proof?: PipelineHandoff | null,
+  backendEval?: ArchiveEvaluation | null,
+) {
   if (entry.replacement?.id !== next.id || entry.replacement.revision !== next.revision
     || !coversOriginal(old, next) || !execution || execution.submission.paused || execution.submission.taskCancelled
     || !proof?.goalVerified || proof.taskGoal !== next.goal || !["verified", "ready_for_pr"].includes(proof.phase)
     || proof.projectStatus !== "passed" || !matchesPipelineSubmission(execution.submission, execution.runs, proof)) return false;
+  // Legacy proofs without a Rust UnifiedDeliveryVerdict MUST NEVER auto-archive,
+  // and the verdict fingerprint must match the live checkout fingerprint.
+  if (!proof.verdict
+    || !proof.verdict.canAutoArchive
+    || proof.verdict.legacyRecordNeedsReverification
+    || proof.verdict.currentFingerprint !== proof.checkout.fingerprint
+    || (proof.checkout.headCommit != null
+      && proof.verdict.currentHeadCommit != null
+      && proof.verdict.currentHeadCommit !== proof.checkout.headCommit)) {
+    return false;
+  }
+  if (backendEval !== undefined) {
+    if (!backendEval?.eligible
+      || backendEval.verdictDigest !== proof.verdict.verdictDigest
+      || backendEval.replacementFingerprint !== proof.verdict.currentFingerprint) {
+      return false;
+    }
+  }
   const rows = acceptanceRows(next, proof, execution.runs);
   return rows.length > 0 && rows.every(row => row.state === "pass");
 }
@@ -128,22 +157,50 @@ export function usePipelineArchive(
     queryFn: () => getAgentPipelineHandoff(root, repoKey, id),
     refetchInterval: 10000, retry: false, networkMode: "always" as const,
   })), combine: queries => queries.map(query => query.isSuccess ? query.data : null) });
+  // Rust backend adjudication is the sole authority for automatic replacement archiving.
+  // Any re-read error, stale fingerprint, or unverified/legacy verdict revokes auto-archive.
+  const archiveEvaluations = useQueries({
+    queries: links.map(({ old, next }) => {
+      const proof = proofs[targets.indexOf(next.id)];
+      const digest = proof?.verdict?.verdictDigest ?? "missing";
+      return {
+        queryKey: ["agent-task-archive-eval", root, repoKey, old.id, old.revision, next.id, next.revision, digest],
+        queryFn: () => evaluateAgentTaskArchive(root, repoKey, old.id, next.id),
+        enabled: Boolean(root && proof?.verdict?.canAutoArchive && !proof.verdict.legacyRecordNeedsReverification),
+        refetchInterval: 10000,
+        retry: false,
+        networkMode: "always" as const,
+      };
+    }),
+    combine: queries => queries.map(query => (query.isSuccess ? query.data : null)),
+  });
   // Recompute on evidence changes. Never turn an automatic decision into a
   // permanent manual hide. A stale checkout or failed refresh brings it back.
   const entries = useMemo(() => {
     if (!links.length) return eligible;
     const result = new Map(eligible);
-    for (const { old, entry, next, execution } of links) {
-      if (verifiedReplacement(entry, old, next, execution, proofs[targets.indexOf(next.id)])) {
+    links.forEach(({ old, entry, next, execution }, idx) => {
+      const proof = proofs[targets.indexOf(next.id)];
+      const backendEval = archiveEvaluations[idx] ?? null;
+      if (verifiedReplacement(entry, old, next, execution, proof, backendEval)) {
         result.set(old.id, { ...entry, reason: "replaced" });
       }
-    }
+    });
     return result;
-  }, [eligible, links, proofs, targets]);
+  }, [archiveEvaluations, eligible, links, proofs, targets]);
 
   const save = useMutation({
     networkMode: "always",
-    mutationFn: async ({ id, choice }: { id: string; choice: Choice }) => {
+    mutationFn: async ({ id, choice, syncBackend }: { id: string; choice: Choice; syncBackend?: "keep_open" | "restore" }) => {
+      // Manual hide (choice.archived === true) stays an independent workspace preference so
+      // users can manually hide tasks without bypassing Rust auto-archive adjudication.
+      if (root && syncBackend) {
+        try {
+          await saveAgentTaskArchiveChoice(root, repoKey, id, syncBackend, null, null);
+        } catch {
+          // Keep manual restore/keep-open non-blocking if no backend archive row exists.
+        }
+      }
       await upsertWorkspaceRecord({ entityType: "agent_task_archive", scopeKey: repoKey,
         recordKey: id, payloadJson: JSON.stringify(choice) });
     },
@@ -164,7 +221,13 @@ export function usePipelineArchive(
     },
     setArchived(id: string, archived: boolean) {
       const entry = entries.get(id);
-      if (entry && !save.isPending) save.mutate({ id, choice: { token: entry.token, archived } });
+      if (entry && !save.isPending) {
+        save.mutate({
+          id,
+          choice: { token: entry.token, archived },
+          syncBackend: archived ? undefined : (entry.reason === "replaced" ? "keep_open" : "restore"),
+        });
+      }
     },
   };
 }

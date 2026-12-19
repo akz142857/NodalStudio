@@ -7,6 +7,10 @@ import {
   getAgentPipeline, getAgentPipelineHandoff, inspectAgentPipelineRecovery, openAgentPipelineConversation, updateAgentPipeline,
   type PipelineRun, type ProjectPipeline,
 } from "../../platform/agent-pipeline";
+import {
+  listAgentDeliveryReports, listAgentProductFeedback, verifyAgentPrReadiness,
+  type UnifiedDeliveryVerdict,
+} from "../../platform/delivery-evidence";
 import { listAgentTasks } from "../code-view/agents/agent-storage";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { PipelineDocumentHost } from "./pipeline-document-host";
@@ -36,6 +40,43 @@ vi.mock("../../platform/agent-pipeline", async original => ({
   openAgentPipelineConversation: vi.fn(),
   onAgentPipelineChange: vi.fn().mockResolvedValue(() => undefined),
 }));
+
+vi.mock("../../platform/delivery-evidence", async original => ({
+  ...await original<typeof import("../../platform/delivery-evidence")>(),
+  listAgentDeliveryReports: vi.fn().mockResolvedValue([]),
+  listAgentProductFeedback: vi.fn().mockResolvedValue([]),
+  verifyAgentPrReadiness: vi.fn(),
+}));
+
+function passedP3Verdict(overrides?: Partial<UnifiedDeliveryVerdict>): UnifiedDeliveryVerdict {
+  return {
+    schemaVersion: 3,
+    repoKey: "repo",
+    taskId: "task",
+    taskRevision: 1,
+    planId: "plan",
+    planVersion: 1,
+    currentHeadCommit: "0123456",
+    currentFingerprint: "tested-diff",
+    overallStatus: "passed",
+    dimensions: [
+      { dimension: "implementation", status: "passed", summary: "ok", reasons: [], evidenceIds: [] },
+      { dimension: "independent_review", status: "passed", summary: "ok", reasons: [], evidenceIds: ["ev_rev"] },
+      { dimension: "project_tests", status: "passed", summary: "ok", reasons: [], evidenceIds: ["ev_test"] },
+      { dimension: "runtime_verification", status: "not_required", summary: "n/a", reasons: [], evidenceIds: [] },
+      { dimension: "human_experience", status: "not_required", summary: "n/a", reasons: [], evidenceIds: [] },
+    ],
+    criteria: [],
+    blockingReasons: [],
+    legacyRecordNeedsReverification: false,
+    canAutoArchive: true,
+    canWritebackDocs: true,
+    canCreatePr: true,
+    canAdvanceMilestone: true,
+    verdictDigest: "vd-pass",
+    ...overrides,
+  };
+}
 
 const run: PipelineRun = {
   id: "run", planId: "plan", planVersion: 1, stepId: "implementation",
@@ -79,6 +120,16 @@ function renderPipeline(onStart?: () => Promise<void>) {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getAgentPipelineHandoff).mockResolvedValue(null);
+  vi.mocked(listAgentDeliveryReports).mockResolvedValue([]);
+  vi.mocked(listAgentProductFeedback).mockResolvedValue([]);
+  vi.mocked(verifyAgentPrReadiness).mockResolvedValue({
+    allowed: true,
+    blockingReasons: [],
+    headSha: "0123456789abcdef0123456789abcdef01234567",
+    currentFingerprint: "tested-diff",
+    verdictDigest: "vd-pass",
+    verdict: passedP3Verdict(),
+  });
 });
 
 it("starts planning a task explicitly from Mission", async () => {
@@ -747,13 +798,26 @@ const completedStep = {
 it.each([{ phase: "stale" as const }, { branch: "renamed" }, { steps: [{ ...completedStep, runId: "retry" }] }])(
   "rechecks delivery readiness before showing the draft PR preview %j", async change => {
   vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
+  const verdict = passedP3Verdict({
+    currentHeadCommit: "0123456",
+    currentFingerprint: "tested-diff",
+    canCreatePr: true,
+  });
   const ready = {
     planId: "plan", planVersion: 1, phase: "ready_for_pr" as const, branch: "nodal/task",
     headSha: "0123456789abcdef0123456789abcdef01234567",
     checkout: { headCommit: "0123456", fingerprint: "tested-diff", dirtyFiles: [] },
-    criteria: [], localTestRequired: true, steps: [completedStep],
+    criteria: [], localTestRequired: true, steps: [completedStep], verdict,
   };
   vi.mocked(getAgentPipelineHandoff).mockResolvedValue(ready);
+  vi.mocked(verifyAgentPrReadiness).mockResolvedValue({
+    allowed: true,
+    blockingReasons: [],
+    headSha: ready.headSha,
+    currentFingerprint: ready.checkout.fingerprint,
+    verdictDigest: verdict.verdictDigest,
+    verdict,
+  });
   const openDraft = vi.fn();
   render(<QueryClientProvider client={new QueryClient()}>
     <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" onOpenDraftPr={openDraft} />
@@ -763,10 +827,59 @@ it.each([{ phase: "stale" as const }, { branch: "renamed" }, { steps: [{ ...comp
   await waitFor(() => expect(openDraft).toHaveBeenCalledWith(expect.objectContaining({
     headSha: ready.headSha,
   })));
+  expect(verifyAgentPrReadiness).toHaveBeenCalledWith(
+    "/workspace",
+    "repo",
+    "task",
+    ready.headSha,
+    ready.checkout.fingerprint,
+  );
   openDraft.mockClear();
   vi.mocked(getAgentPipelineHandoff).mockResolvedValue({ ...ready, ...change });
   fireEvent.click(button);
   expect(await screen.findByRole("alert")).toHaveTextContent(/verified plan, branch or commit changed/);
+  expect(openDraft).not.toHaveBeenCalled();
+});
+
+it("blocks Draft PR when handoff lacks a P3 verdict or backend PR gate rejects", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValue(submission({ ...run, state: "completed" }));
+  const legacyReady = {
+    planId: "plan", planVersion: 1, phase: "ready_for_pr" as const, branch: "nodal/task",
+    headSha: "0123456789abcdef0123456789abcdef01234567",
+    checkout: { headCommit: "0123456", fingerprint: "tested-diff", dirtyFiles: [] },
+    criteria: [], localTestRequired: true, steps: [completedStep],
+  };
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue(legacyReady);
+  const openDraft = vi.fn();
+  const client = new QueryClient();
+  const { rerender } = render(<QueryClientProvider client={client}>
+    <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" onOpenDraftPr={openDraft} />
+  </QueryClientProvider>);
+  expect(await screen.findByText("Steps finished")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Draft PR" })).toBeNull();
+
+  const verdict = passedP3Verdict({
+    currentHeadCommit: "0123456",
+    currentFingerprint: "tested-diff",
+    canCreatePr: true,
+  });
+  vi.mocked(getAgentPipelineHandoff).mockResolvedValue({ ...legacyReady, verdict });
+  vi.mocked(verifyAgentPrReadiness).mockResolvedValue({
+    allowed: false,
+    blockingReasons: ["head_changed::Worktree HEAD changed"],
+    headSha: legacyReady.headSha,
+    currentFingerprint: legacyReady.checkout.fingerprint,
+    verdictDigest: verdict.verdictDigest,
+    verdict,
+  });
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ["agent-pipeline-handoff", "/workspace", "repo", "task"] });
+  });
+  rerender(<QueryClientProvider client={client}>
+    <MissionPipeline taskId="task" projectPath="/workspace" repoKey="repo" onOpenDraftPr={openDraft} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Draft PR" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/head_changed/);
   expect(openDraft).not.toHaveBeenCalled();
 });
 
@@ -972,6 +1085,11 @@ it("keeps verification separate from delivery and links to a dirty task checkout
     planId: "plan", planVersion: 1, phase: "verified", branch: "task", headSha: "head",
     checkout: { headCommit: "head", fingerprint: "current", dirtyFiles: ["cart.py"] },
     criteria: [], localTestRequired: true, steps,
+    verdict: passedP3Verdict({
+      currentHeadCommit: "head",
+      currentFingerprint: "current",
+      canCreatePr: false,
+    }),
   });
   const changes = vi.fn();
   render(<QueryClientProvider client={new QueryClient()}>

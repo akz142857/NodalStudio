@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub mod agent_handoffs;
 pub mod change_review;
 mod code_view;
+pub mod delivery_evidence;
 mod import_safety;
 mod knowledge;
 pub mod lead_requests;
@@ -39,7 +40,7 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 17;
+const LOCAL_SCHEMA_VERSION: i64 = 18;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -1035,7 +1036,13 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(required_condition)), 0) FROM local_milestone_dependencies) +
               (SELECT COALESCE(SUM(LENGTH(manifest_json) + LENGTH(patch_text)), 0) FROM local_milestone_artifacts) +
               (SELECT COALESCE(SUM(LENGTH(included_artifact_ids_json) + LENGTH(conflict_paths_json) + COALESCE(LENGTH(test_summary), 0) + COALESCE(LENGTH(review_summary), 0)), 0) FROM local_milestone_integrations) +
-              (SELECT COALESCE(SUM(LENGTH(request_hash) + LENGTH(response_json)), 0) FROM local_milestone_batch_idempotency) AS semantic_bytes,
+              (SELECT COALESCE(SUM(LENGTH(request_hash) + LENGTH(response_json)), 0) FROM local_milestone_batch_idempotency) +
+              (SELECT COALESCE(SUM(LENGTH(statement) + LENGTH(required_evidence_types_json) + LENGTH(definition_digest)), 0) FROM local_acceptance_criteria) +
+              (SELECT COALESCE(SUM(LENGTH(summary) + LENGTH(detail_json) + LENGTH(case_ids_json) + LENGTH(artifact_ids_json)), 0) FROM local_verification_evidence) +
+              (SELECT COALESCE(SUM(byte_size), 0) FROM local_controlled_artifacts) +
+              (SELECT COALESCE(SUM(LENGTH(content_markdown) + LENGTH(metadata_json) + LENGTH(evidence_ids_json)), 0) FROM local_delivery_reports) +
+              (SELECT COALESCE(SUM(LENGTH(aspect) + LENGTH(note)), 0) FROM local_product_feedback) +
+              (SELECT COALESCE(SUM(LENGTH(reason)), 0) FROM local_task_archive_state) AS semantic_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM canvas_layouts) AS layout_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM sync_queue) AS sync_queue_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM app_settings) +
@@ -1341,6 +1348,13 @@ impl LocalSnapshotStore {
             "DELETE FROM local_project_memory",
             "DELETE FROM local_agent_legacy_claims",
             "DELETE FROM local_agent_legacy_snapshot WHERE raw_json != '{}'",
+            "DELETE FROM local_task_archive_state",
+            "DELETE FROM local_product_feedback",
+            "DELETE FROM local_delivery_report_refs",
+            "DELETE FROM local_delivery_reports",
+            "DELETE FROM local_controlled_artifacts",
+            "DELETE FROM local_verification_evidence",
+            "DELETE FROM local_acceptance_criteria",
             "DELETE FROM local_milestone_batch_idempotency",
             "DELETE FROM local_milestone_integrations",
             "DELETE FROM local_milestone_artifacts",
@@ -2869,6 +2883,7 @@ impl LocalSnapshotStore {
         local_agent_sessions::ensure_tables_in(tx).await?;
         agent_handoffs::ensure_tables(tx).await?;
         project_memory::ensure_tables(tx).await?;
+        delivery_evidence::ensure_tables_in(tx).await?;
         Self::initialize_extension_tables_in(tx).await?;
         Self::remove_retired_project_tables_in(tx).await?;
         sqlx::query(
