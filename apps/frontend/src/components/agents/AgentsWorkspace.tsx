@@ -6574,7 +6574,7 @@ Task: `
           <div className="agents-workspace-toolbar-actions">
             {!detailsTab && hasActiveAgent && (!activeWorktreePath || (viewMode === "terminal" && !mountedActiveTerminal && !isLiveActiveSession)) && (
               <AgentCapabilityPicker
-                open={(!activeWorktreePath || viewMode === "terminal") && capabilityPickerOpen}
+                open={visible && (!activeWorktreePath || viewMode === "terminal") && capabilityPickerOpen}
                 onOpenChange={(nextOpen) => {
                   if (nextOpen) setEditingRole(null);
                   setCapabilityPickerOpen(nextOpen);
@@ -6590,6 +6590,7 @@ Task: `
                 disabled={!canEditConversationRuntime}
                 onChange={(update) => void handleChangeCapability(update)}
                 placement="down"
+                portalHost={document.body}
               />
             )}
             {!detailsTab && mountedActiveTerminal && viewMode === "chat" && (
