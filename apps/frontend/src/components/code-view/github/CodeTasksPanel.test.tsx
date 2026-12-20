@@ -964,11 +964,11 @@ describe("CodeDraftPrModal", () => {
       },
     };
 
-    function preview() {
+    function preview(sourceTask = task) {
       const onPublished = vi.fn<CodeDraftPrModalProps["onPublished"]>();
       renderWithI18n(<CodeDraftPrModal projectId="proj-1" repoKey={task.repoKey} host="github.com"
         owner="octocat" repo="hello-world" defaultHeadBranch={proof.branch}
-        task={task} pipelineProof={proof} onPublished={onPublished} onDismiss={vi.fn()} />);
+        task={sourceTask} pipelineProof={proof} onPublished={onPublished} onDismiss={vi.fn()} />);
       return onPublished;
     }
 
@@ -989,7 +989,8 @@ describe("CodeDraftPrModal", () => {
         isDraft: true, reusedExisting: false, headSha,
       };
       vi.mocked(githubApi.githubCreateDraftPr).mockResolvedValue(result);
-      const onPublished = preview();
+      // Normalization exposes stale callback data even when two clock reads land in the same millisecond.
+      const onPublished = preview({ ...task, title: `  ${task.title}  ` });
       fireEvent.click(screen.getByRole("button", { name: "Publish Draft PR" }));
       await screen.findByText("Draft PR #205 created.");
 
@@ -1004,6 +1005,7 @@ describe("CodeDraftPrModal", () => {
       expect(onPublished).toHaveBeenCalledTimes(1);
       const [published, linked] = onPublished.mock.calls[0];
       expect(published).toEqual(result);
+      expect(linked?.title).toBe(task.title);
       expect(linked?.externalRef).toMatchObject({
         linkedPrNumber: result.number, headSha, pipelineVerifiedHeadSha: matches ? proof.headSha : null,
       });

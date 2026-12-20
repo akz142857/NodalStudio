@@ -384,7 +384,7 @@ export async function listAgentTasks(repoKey: string): Promise<AgentTaskRecord[]
   return parsed.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export async function saveAgentTask(task: AgentTaskRecord): Promise<void> {
+export async function saveAgentTask(task: AgentTaskRecord): Promise<AgentTaskRecord> {
   const next: AgentTaskRecord = {
     ...task,
     title: task.title.trim(),
@@ -398,7 +398,7 @@ export async function saveAgentTask(task: AgentTaskRecord): Promise<void> {
     }
     map.set(next.id, next);
     notifyAgentRecordsChanged();
-    return;
+    return next;
   }
   const externalRefJson = next.externalRef === undefined
     ? undefined
@@ -414,6 +414,7 @@ export async function saveAgentTask(task: AgentTaskRecord): Promise<void> {
     externalRefJson,
   });
   notifyAgentRecordsChanged();
+  return next;
 }
 
 export async function deleteAgentTask(repoKey: string, taskId: string): Promise<void> {

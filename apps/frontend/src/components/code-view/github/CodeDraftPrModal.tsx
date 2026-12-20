@@ -342,10 +342,9 @@ export function CodeDraftPrModal({
         updatedTask = {
           ...task,
           externalRef: nextExternalRef,
-          updatedAt: new Date().toISOString(),
         };
         try {
-          await saveAgentTask(updatedTask);
+          updatedTask = await saveAgentTask(updatedTask);
         } catch {
           if (mountedRef.current) {
             setTaskSaveWarning(t("codeReview.tasks.draftPrTaskSaveWarning", { number: result.number }));
