@@ -308,7 +308,14 @@ if [[ -n "${UPDATER_PUBLIC_KEY_PATH:-}" ]]; then
   python3 "$SCRIPT_DIR/github_update.py" configure --public-key "$UPDATER_PUBLIC_KEY_PATH" --output "$UPDATER_CONFIG_DIR/tauri.json"
   BUILD_ARGS+=(--config "$UPDATER_CONFIG_DIR/tauri.json")
 fi
-pnpm --filter @nodalstudio/desktop tauri build "${BUILD_ARGS[@]}" -- --locked
+# Only the GitHub Universal build uses the private compiler cache. The
+# worktree retains all final binaries, bundles and updater artifacts.
+BUILD_COMMAND=(pnpm --filter @nodalstudio/desktop tauri build "${BUILD_ARGS[@]}" -- --locked)
+if [[ "$BUILD_TARGET" == "universal-apple-darwin" && "${NODAL_RELEASE_CACHE:-1}" == "1" ]]; then
+  python3 -B "$SCRIPT_DIR/release_cache.py" macos "${BUILD_COMMAND[@]}"
+else
+  "${BUILD_COMMAND[@]}"
+fi
 
 BUNDLE_ROOT="$(bundle_root)"
 APP_PATH="$BUNDLE_ROOT/macos/Nodal Studio.app"
