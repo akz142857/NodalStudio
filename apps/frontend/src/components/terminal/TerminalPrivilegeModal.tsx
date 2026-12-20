@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -161,6 +162,7 @@ function PrivilegeCredentials({
               {t("terminal.privilege.done")}
             </Button>
           </footer>
+          <DialogGrip windowKey="terminal-privilege" />
         </section>
       </div>
     </ModalSurface>

@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useContext } from "react";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
@@ -1378,12 +1379,13 @@ export function QueryPage({ platform, snapshot, runtimeKind, openRequest, onCons
       {saveNotification && <p role="alert">{saveNotification.text}</p>}
       <div><button type="button" onClick={closeSaveQuery}>{bt("business.cancel")}</button>
         <button className="ds-primary" type="submit" disabled={!saveName.trim()}>{bt("savedQueries.saveAction")}</button></div>
+      <DialogGrip windowKey="query-name" />
     </form></div></ModalSurface> : null}
     {active && pendingOpen && !ontologyRequest ? <ModalSurface label={currentOpen?.kind && !pendingGenerated ? openTitle : bt("business.openGeneratedQuery")} onDismiss={closeOpen}><div className="query-dialog-backdrop" role="presentation"><section className="query-dialog ds-surface"><h3>{openTitle}</h3><p>{openMessage}</p>{pendingGenerated ? <pre aria-label={bt("business.sQLToInsert")}>{pendingGenerated.sql}</pre> : null}
       <div><button type="button" className="ds-primary" onClick={() => {
       if (pendingGenerated) { setAppliedDraft({ ...pendingGenerated, previous: session.draft, previousOrigin: session.origin }); setDrafting(false); }
       loadRequestedQuery(pendingOpen.sql, false, currentOpen?.projectHandoff && !pendingGenerated ? { kind: "project", sql: pendingOpen.sql, handoff: currentOpen.projectHandoff } : undefined);
-    }}>{bt(currentOpen?.kind && !pendingGenerated ? "savedQueries.openAction" : "business.replace")}</button>{session.draft.trim() && !pendingGenerated && !currentOpen?.kind ? <button type="button" onClick={() => loadRequestedQuery(pendingOpen.sql, true)}>{bt("business.append")}</button> : null}<button type="button" data-modal-focus onClick={closeOpen}>{bt("business.cancel")}</button></div></section></div></ModalSurface> : null}
+    }}>{bt(currentOpen?.kind && !pendingGenerated ? "savedQueries.openAction" : "business.replace")}</button>{session.draft.trim() && !pendingGenerated && !currentOpen?.kind ? <button type="button" onClick={() => loadRequestedQuery(pendingOpen.sql, true)}>{bt("business.append")}</button> : null}<button type="button" data-modal-focus onClick={closeOpen}>{bt("business.cancel")}</button></div>{pendingGenerated && <DialogGrip windowKey="generated-query" />}</section></div></ModalSurface> : null}
     <WorkspaceNotification message={!nonSqlTab && saveName === undefined ? saveNotification : undefined}
       onDismiss={() => setSaveFeedback(undefined)} />
   </section>;

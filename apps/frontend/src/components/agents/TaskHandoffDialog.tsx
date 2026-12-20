@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { requiresReadOnlyHandoff } from "../../platform/agent-engine-registry";
 import { useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
@@ -85,6 +86,7 @@ export function TaskHandoffDialog({ engines, labels, checkout, requiresReadOnly,
         {pack?.state === "draft" && !saved && <Button variant="ghost" disabled={busy} onClick={() => setPreview(undefined)}>{t("taskEvidence.handoffBack")}</Button>}
         {(!pack || canSend) && <Button variant="primary" type="submit" busy={busy} disabled={!pack && (!engine || !next.trim())}>{t(pack ? "taskEvidence.handoffSend" : "taskEvidence.handoffPreview")}</Button>}
       </div>
+      <DialogGrip windowKey="task-handoff" />
     </form>
   </ModalSurface>;
 }

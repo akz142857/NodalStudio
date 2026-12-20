@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useContext, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -214,6 +215,7 @@ export function UpdateDocument({ input, session, root, close, saveAs }: Props) {
               {t("docs.reviewUpdate")}
             </Button>
           </footer>
+          <DialogGrip windowKey="docs-update" />
         </section>
       </div>
     </ModalSurface>

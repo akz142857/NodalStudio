@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useId, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -669,6 +670,7 @@ export function ProjectMemoryDialog({
 
       {notice && <p role="status" className="agents-task-meta">{notice}</p>}
       {error && <p role="alert" className="agents-task-error">{error}</p>}
+      <DialogGrip windowKey="project-memory" />
     </div>
   </ModalSurface>;
 }

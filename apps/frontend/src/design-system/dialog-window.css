@@ -1,0 +1,116 @@
+button.ds-resize-grip[type="button"] {
+  position: absolute;
+  z-index: 2;
+  bottom: 0;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-small);
+  color: var(--ds-text);
+  background: transparent;
+  cursor: nesw-resize;
+  touch-action: none;
+}
+.ds-resize-grip::before {
+  width: 12px;
+  height: 12px;
+  translate: -2px 2px;
+  opacity: .28;
+  transition: opacity var(--ds-motion-fast) var(--ds-ease-out);
+  background: linear-gradient(45deg, transparent 20%, currentColor 22% 29%, transparent 31% 45%, currentColor 47% 54%, transparent 56%);
+  content: "";
+}
+button.ds-resize-grip[type="button"]:is(:hover, :active):not(:disabled) { background: transparent; }
+.ds-resize-grip:is(:hover, :active, :focus-visible)::before { opacity: 1; }
+.ds-resize-grip:focus-visible { outline-offset: var(--ds-focus-inset); }
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  .ds-resize-grip::before { opacity: 1; }
+}
+@media (forced-colors: active) {
+  .ds-resize-grip::before { background: none; border-inline-start: 1px solid; border-block-end: 1px solid; }
+}
+
+[data-dialog-relative] { position: relative; }
+[data-dialog-titlebar] {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+[data-dialog-titlebar]:active { cursor: grabbing; }
+[data-dialog-titlebar] :is(input, textarea, [contenteditable]) { user-select: text; }
+
+/* Override both logical and physical sizes supplied by feature styles, including
+   anchored and transform-centered panels. The backdrop stays in the top layer. */
+[data-dialog-window][data-dialog-placed] {
+  position: fixed !important;
+  inset: var(--dialog-top) auto auto var(--dialog-left) !important;
+  width: var(--dialog-width) !important;
+  height: var(--dialog-height) !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  box-sizing: border-box;
+  margin: 0 !important;
+  transform: none !important;
+  translate: none !important;
+  overflow: auto;
+  overscroll-behavior: contain;
+  transition-property: background-color, color, border-color, box-shadow;
+}
+[data-dialog-contained][data-dialog-placed] { position: absolute !important; }
+[data-dialog-window] > :is(footer, .agents-task-actions, .terminal-dialog-actions, .code-review-note-actions),
+[data-dialog-window] .ops-modal-footer,
+[data-dialog-window] .connection-sheet-footer,
+[data-dialog-window] .pass-card-footer {
+  padding-inline-start: 36px;
+}
+[data-dialog-window] > form > footer { padding-inline-start: 12px; }
+[data-dialog-window] > [data-dialog-titlebar] { flex-shrink: 0; }
+[data-dialog-window]:is(.command-palette, .terminal-palette, .code-quick-open, .table-data-statement) {
+  padding-bottom: 28px;
+}
+[data-dialog-placed].table-data-statement {
+  display: flex;
+  flex-direction: column;
+}
+[data-dialog-placed].table-data-statement pre,
+[data-dialog-placed].terminal-dialog > pre,
+[data-dialog-placed].query-dialog > pre {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+}
+[data-dialog-placed].agent-badge-assembly { overflow: visible; }
+[data-dialog-placed].agent-badge-assembly .agent-profile-sheet { flex: 1; }
+
+[data-dialog-placed] .cell-inspector-body { min-height: 0; }
+[data-dialog-placed].query-ddl-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+[data-dialog-placed] :is(.query-ddl-statement, .obj-confirm-field:has(.obj-confirm-sql)) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 100px;
+}
+[data-dialog-placed] .obj-confirm-form { flex: 1; }
+[data-dialog-placed] :is(.query-ddl-statement pre, .obj-confirm-sql) {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+[data-dialog-placed] :is(.write-sql-statement-list, .agent-preview-prompt) {
+  max-height: max(160px, calc(var(--dialog-height) - 300px));
+}
+[data-dialog-placed]:is(.code-project-group-form, .code-definition-dialog, .relationship-dialog) {
+  align-content: start;
+}

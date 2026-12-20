@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { type ComponentPropsWithRef, type Ref, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -29,6 +30,7 @@ export function QuickOpenDialog({
       >
         <div ref={panel} className="code-quick-open ds-surface" data-code-quick-open-modal="true">
           {children}
+          <DialogGrip windowKey="code-search" titleSelector=".code-quick-open-field" />
         </div>
       </div>
       {menu}

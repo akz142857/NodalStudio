@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -331,6 +332,7 @@ export function CodeAgentDispatchModal({
             </span>
           </Button>
         </div>
+        <DialogGrip windowKey="code-dispatch" titleSelector=".code-task-modal-header" />
       </form>
     </ModalSurface>
   );

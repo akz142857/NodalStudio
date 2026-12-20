@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
@@ -379,6 +380,7 @@ export function CodeReviewExtensions({ api, projectId, items, loading, loadError
         <div className="code-review-note-actions">
           <Button data-modal-focus onClick={() => setPackageId(undefined)}>{t("codeReview.extensions.marketClose")}</Button>
         </div>
+        <DialogGrip windowKey="code-extension" />
       </div>
     </ModalSurface>}
     {market && catalogSelection && <CodeOpenVsxDetails key={`${catalogSelection.id}:${catalogSelection.version ?? ""}`} market={market} projectId={projectId} id={catalogSelection.id}

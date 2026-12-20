@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -422,6 +423,7 @@ export function CodeReviewSummaryModal({
             <span>{postedComment ? t("codeReview.tasks.summaryPostedDone") : t("codeReview.tasks.reviewSummaryPost")}</span>
           </Button>
         </div>
+        <DialogGrip windowKey="code-review-summary" titleSelector=".code-task-modal-header" />
       </form>
     </ModalSurface>
   );

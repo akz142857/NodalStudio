@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -152,6 +153,7 @@ export function OpsSshImportModal({
               {t("ops.import.confirm", { value0: chosen.length })}
             </Button>
           </footer>
+          <DialogGrip windowKey="ssh-import" minWidth={420} />
         </div>
       </div>
     </ModalSurface>

@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useContext, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listAgentTasks } from "../code-view/agents/agent-storage";
@@ -307,6 +308,7 @@ export function DocTransfer({ source: initial, close }: { source: DocSource; clo
               </footer>
             </>
           )}
+          <DialogGrip windowKey="docs-transfer" />
         </div>
       </div>
     </ModalSurface>

@@ -108,6 +108,26 @@ export const DEFAULT_QUICK_COMMANDS: QuickCommand[] = [
   },
 ];
 
+function stringList(value: unknown) {
+  return value === undefined || (Array.isArray(value) && value.every(item => typeof item === "string"));
+}
+
+function validStoredCommand(value: unknown): value is QuickCommand {
+  if (!value || typeof value !== "object") return false;
+  const cmd = value as QuickCommand;
+  const scope = cmd.availability;
+  if (scope !== undefined && (!scope || typeof scope !== "object" || Array.isArray(scope)
+    || !stringList(scope.tagIds) || !stringList(scope.hostPatterns) || !stringList(scope.protocols))) return false;
+  return typeof cmd.id === "string" && typeof cmd.name === "string" && typeof cmd.command === "string"
+    && typeof cmd.category === "string" && typeof cmd.sendEnter === "boolean"
+    && (cmd.description === undefined || typeof cmd.description === "string")
+    && (cmd.confirmAlways === undefined || typeof cmd.confirmAlways === "boolean")
+    && Array.isArray(cmd.parameters) && cmd.parameters.every(param => param && typeof param.name === "string"
+      && typeof param.label === "string" && ["text", "choice", "secret"].includes(param.kind)
+      && (param.defaultValue === undefined || typeof param.defaultValue === "string") && stringList(param.choices))
+    && new Set(cmd.parameters.map(param => param.name)).size === cmd.parameters.length;
+}
+
 export function loadQuickCommands(): QuickCommand[] {
   if (typeof window === "undefined") return DEFAULT_QUICK_COMMANDS;
   try {
@@ -115,24 +135,19 @@ export function loadQuickCommands(): QuickCommand[] {
     if (!raw) return DEFAULT_QUICK_COMMANDS;
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return DEFAULT_QUICK_COMMANDS;
-    return parsed.filter((item): item is QuickCommand => (
-      typeof item === "object"
-      && item !== null
-      && typeof (item as QuickCommand).id === "string"
-      && typeof (item as QuickCommand).name === "string"
-      && typeof (item as QuickCommand).command === "string"
-    ));
+    return parsed.filter(validStoredCommand);
   } catch {
     return DEFAULT_QUICK_COMMANDS;
   }
 }
 
-export function saveQuickCommands(commands: readonly QuickCommand[]): void {
-  if (typeof window === "undefined") return;
+export function saveQuickCommands(commands: readonly QuickCommand[]): boolean {
+  if (typeof window === "undefined") return false;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(commands));
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -212,6 +227,14 @@ export function isQuickCommandAvailable(
 }
 
 const TEMPLATE_TOKEN_RE = /\\?\{\{\s*(param|ctx)\.([A-Za-z0-9_]+)(\|sh)?\s*\}\}/gu;
+
+export function quickCommandParameterNames(command: string): string[] {
+  const names = new Set<string>();
+  for (const [token, scope, name] of command.matchAll(TEMPLATE_TOKEN_RE)) {
+    if (scope === "param" && !token.startsWith("\\")) names.add(name);
+  }
+  return [...names];
+}
 
 export interface ExpandedQuickCommand {
   command: string;

@@ -29,6 +29,7 @@ import { TerminalDiagnosticsHud } from "./TerminalDiagnosticsHud";
 import { TerminalHostKeyModal } from "./TerminalHostKeyModal";
 import { TerminalLocalProfileModal } from "./TerminalLocalProfileModal";
 import { TerminalPrivilegeModal } from "./TerminalPrivilegeModal";
+import { prepareQuickCommand } from "./quick-command-delivery";
 import { TerminalQuickCommandsBar } from "./TerminalQuickCommandsBar";
 import { TerminalRemotePortsPopover } from "./TerminalRemotePortsPopover";
 import type { TerminalPaletteItem } from "./terminal-command-palette";
@@ -38,7 +39,6 @@ import {
   type SavedLocalTerminalProfile,
 } from "./terminal-local-profiles";
 import {
-  expandQuickCommand,
   isQuickCommandAvailable,
   loadQuickBarVisible,
   loadQuickCommands,
@@ -270,7 +270,13 @@ export function TerminalWorkspace({
     };
   }, [opsApi, visible]);
   const [toast, setToast] = useState<string | undefined>(undefined);
-  const [commandsByPane, setCommandsByPane] = useState<Record<string, TerminalCommandSummary[]>>({});
+  const historyId = detailsOpen && visible ? activePane?.paneId : undefined;
+  const historyTarget = useMemo(() => historyId ? { id: historyId, restart: activePane?.restartNonce } : undefined,
+    [historyId, activePane?.restartNonce]);
+  const historyFrame = useRef<number | undefined>(undefined);
+  const [historySnapshot, setHistorySnapshot] = useState<{
+    target: NonNullable<typeof historyTarget>; commands: TerminalCommandSummary[];
+  }>();
   const [failuresOnly, setFailuresOnly] = useState(false);
   const [closeOthersConfirm, setCloseOthersConfirm] = useState<{ keep: string; targets: string[]; active: number }>();
   const [tabMenu, setTabMenu] = useState<{
@@ -309,20 +315,24 @@ export function TerminalWorkspace({
 
   useEffect(() => () => window.clearTimeout(toastTimerRef.current), []);
 
+  // xterm owns history, including hidden sessions. Materialize only the visible
+  // pane's summaries, once per frame, and refresh when the details panel reopens.
   const syncPaneCommandHistory = useCallback((paneId: string) => {
-    const controller = controllersRef.current.get(paneId);
-    if (!controller) {
-      setCommandsByPane((prev) => {
-        if (!(paneId in prev)) return prev;
-        const next = { ...prev };
-        delete next[paneId];
-        return next;
-      });
-      return;
-    }
-    const list = controller.listCommands?.() ?? [];
-    setCommandsByPane((prev) => ({ ...prev, [paneId]: list }));
-  }, []);
+    if (!historyTarget || paneId !== historyTarget.id || historyFrame.current !== undefined) return;
+    historyFrame.current = requestAnimationFrame(() => {
+      historyFrame.current = undefined;
+      const commands = controllersRef.current.get(paneId)?.listCommands?.() ?? [];
+      setHistorySnapshot({ target: historyTarget, commands: commands.reverse() });
+    });
+  }, [historyTarget]);
+
+  useLayoutEffect(() => {
+    if (historyId) syncPaneCommandHistory(historyId);
+    return () => {
+      if (historyFrame.current !== undefined) cancelAnimationFrame(historyFrame.current);
+      historyFrame.current = undefined;
+    };
+  }, [historyId, syncPaneCommandHistory]);
 
   const handleSendHistoryCommand = useCallback((
     pane: NonNullable<typeof activePane>,
@@ -365,34 +375,16 @@ export function TerminalWorkspace({
     }
   }, [onSendAttachmentToAgent, onSendToAgent, showToast, t]);
 
-  const activePaneCommands = useMemo(
-    () => (activePane ? [...(commandsByPane[activePane.paneId] ?? [])].reverse() : []),
-    [activePane, commandsByPane],
-  );
-  const visiblePaneCommands = useMemo(
-    () => (failuresOnly
-      ? activePaneCommands.filter((cmd) => cmd.exitCode !== undefined && cmd.exitCode !== 0)
-      : activePaneCommands
-    ).slice(0, 12),
-    [activePaneCommands, failuresOnly],
-  );
+  const activePaneCommands = historySnapshot?.target === historyTarget ? historySnapshot?.commands : undefined;
+  const visiblePaneCommands = (failuresOnly
+    ? activePaneCommands?.filter((cmd) => cmd.exitCode !== undefined && cmd.exitCode !== 0)
+    : activePaneCommands
+  )?.slice(0, 12) ?? [];
 
-  const registerController = useCallback(
-    (paneId: string, controller: TerminalPaneController | null) => {
-      if (controller) {
-        controllersRef.current.set(paneId, controller);
-      } else {
-        controllersRef.current.delete(paneId);
-        setCommandsByPane((prev) => {
-          if (!(paneId in prev)) return prev;
-          const next = { ...prev };
-          delete next[paneId];
-          return next;
-        });
-      }
-    },
-    [],
-  );
+  const registerController = useCallback((paneId: string, controller: TerminalPaneController | null) => {
+    if (controller) controllersRef.current.set(paneId, controller);
+    else controllersRef.current.delete(paneId);
+  }, []);
 
   // Load shell profiles once when Terminal becomes visible
   const profilesLoadedRef = useRef(false);
@@ -448,7 +440,7 @@ export function TerminalWorkspace({
     queueMicrotask(() => setPendingCommand(null));
     initializedRef.current = true;
     const sanitizedCommand = openRequest.command
-      ? stripTerminalControlChars(openRequest.command).replace(/[\r\n]+$/, "").trim()
+      ? stripTerminalControlChars(openRequest.command).trim()
       : "";
     const state = store.getState();
 
@@ -864,15 +856,28 @@ export function TerminalWorkspace({
     [api, store, syncGroupsStore],
   );
 
-  const handleBroadcastInput = useCallback(
-    (sourcePaneId: string, data: string) => {
-      const targets = syncGroupsStore.getState().getBroadcastTargets(sourcePaneId);
-      for (const targetPaneId of targets) {
-        controllersRef.current.get(targetPaneId)?.writeRawInput?.(data);
+  // Capture membership before enqueueing. A delayed write must not reach a new
+  // group, a reconnected shell or an isolated pane.
+  const handleBroadcastInput = useCallback((sourcePaneId: string, data: string) => {
+    const sync = syncGroupsStore.getState();
+    const ids = sync.getBroadcastTargets(sourcePaneId);
+    if (!ids.length) return;
+    const group = sync.groups.find((item) => item.memberPaneIds.includes(sourcePaneId));
+    const targets = ids.map((id) => ({ id, controller: controllersRef.current.get(id) }));
+    return () => {
+      if (!group || !syncGroupsStore.getState().groups.includes(group)) return;
+      for (const { id, controller } of targets) {
+        if (!controller || controller !== controllersRef.current.get(id)) continue;
+        if (controller.isAtPrivilegePrompt?.() || controller.isInputPaused?.()
+          || (data.startsWith("\x1b[200~") && !controller.isBracketedPasteEnabled?.())) {
+          syncGroupsStore.getState().setPaneIsolated(id, true);
+          showToast(t("terminal.sync.inputIsolated"));
+          continue;
+        }
+        controller.writeRawInput?.(data);
       }
-    },
-    [syncGroupsStore],
-  );
+    };
+  }, [showToast, syncGroupsStore, t]);
 
   const handleToggleBroadcastForActiveTab = useCallback(() => {
     const state = store.getState();
@@ -905,23 +910,7 @@ export function TerminalWorkspace({
     });
   }, [store]);
 
-  const handleExecuteQuickCommand = useCallback((command: string, sendEnter: boolean, hasSecrets = false) => {
-    const state = store.getState();
-    const tab = state.tabs.find((item) => item.id === state.activeTabId);
-    if (tab?.kind !== "terminal") return;
-    const controller = controllersRef.current.get(tab.activePaneId);
-    if (!controller) return;
-    if (sendEnter && controller.writeRawInput) {
-      controller.writeRawInput(`${command}\r`);
-      // Never broadcast commands containing secret parameters or while active pane is at a password prompt.
-      if (!hasSecrets && !controller.isAtPrivilegePrompt?.()) {
-        handleBroadcastInput(tab.activePaneId, `${command}\r`);
-      }
-    } else {
-      controller.pasteText(command);
-    }
-    controller.focus();
-  }, [handleBroadcastInput, store]);
+  const launchQuickCommand = useRef<((command: QuickCommand) => void) | null>(null);
 
   const activeHostProfile = useMemo(
     () => (activePane?.sshHostId ? hostById.get(activePane.sshHostId) : undefined),
@@ -1004,15 +993,16 @@ export function TerminalWorkspace({
     }
   }, [scopedTabs, showToast, store, t]);
 
-  const quickCommandContext = useMemo<QuickCommandContext>(() => ({
-    protocol: activePane?.sshHostId || activePane?.sessionKind === "ssh" ? "ssh" : "local",
-    host: activeHostProfile?.host,
-    hostName: activePane?.sshHostName ?? activeHostProfile?.name,
-    username: activeHostProfile?.username,
-    cwd: activePane?.cwd,
-    shell: activePane?.shellName,
-    tagIds: activeHostProfile?.tagIds,
-  }), [activeHostProfile, activePane]);
+  function commandContextFor(paneId: string): QuickCommandContext {
+    const pane = store.getState().panes[paneId];
+    const profile = pane?.sshHostId ? hostById.get(pane.sshHostId) : undefined;
+    return {
+      protocol: pane?.sshHostId || pane?.sessionKind === "ssh" ? "ssh" : "local",
+      host: profile?.host, hostName: pane?.sshHostName ?? profile?.name, username: profile?.username,
+      cwd: pane?.cwd, shell: pane?.shellName, tagIds: profile?.tagIds,
+    };
+  }
+  const quickCommandContext = commandContextFor(activePane?.paneId ?? "");
 
   const handleForwardDiscoveredPort = useCallback(async (remotePort: number, label: string) => {
     if (!opsApi || !activeHostProfile) return;
@@ -1134,12 +1124,12 @@ export function TerminalWorkspace({
         if (!event.repeat) cycleTab(bracketDir);
         return;
       }
-      if (event.keyCode === 229) return;
-      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
+      if (event.ctrlKey && !event.metaKey && !event.altKey && (event.key === "Tab" || event.code === "Tab")) {
         event.preventDefault();
         if (!event.repeat) cycleTab(event.shiftKey ? -1 : 1);
         return;
       }
+      if (event.keyCode === 229) return;
       if ((apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
         && event.shiftKey && !event.altKey && event.key.toLowerCase() === "p") {
         event.preventDefault();
@@ -1365,23 +1355,21 @@ export function TerminalWorkspace({
         }}
       />
 
-      {quickBarOpen && activeTab?.kind === "terminal" && (
+      {visible && activePane && (
         <TerminalQuickCommandsBar
+          key={JSON.stringify([activePane.paneId, activePane.sessionId, activePane.sshHostId])}
+          showBar={quickBarOpen}
+          launcher={launchQuickCommand}
           commands={quickCommands}
           context={quickCommandContext}
           tags={opsCatalog.tags}
-          onExecute={handleExecuteQuickCommand}
+          prepare={(cmd) => prepareQuickCommand(cmd, activePane.paneId, store, syncGroupsStore,
+            controllersRef.current, commandContextFor, productionHostIds, api)}
           onSaveCommands={(next) => {
+            if (!saveQuickCommands(next)) return false;
             setQuickCommands(next);
-            saveQuickCommands(next);
+            return true;
           }}
-          classifyCommand={api.classifyCommand
-            ? (cmd) => api.classifyCommand!(
-                cmd,
-                quickCommandContext.protocol === "ssh",
-                Boolean(activePane?.sshHostId && productionHostIds.has(activePane.sshHostId)),
-              )
-            : undefined}
         />
       )}
 
@@ -1521,7 +1509,7 @@ export function TerminalWorkspace({
                         onSendAttachmentToAgent={onSendAttachmentToAgent}
                         inlineAiOffline={inlineAiOffline}
                         onOpenAiSettings={onOpenAiSettings}
-                        onCommandHistoryChange={syncPaneCommandHistory}
+                        onCommandHistoryChange={paneId === historyId ? syncPaneCommandHistory : undefined}
                         hostActions={hostActions}
                         registerController={registerController}
                         onFocusPane={(id) => store.getState().setActivePane(tab.id, id)}
@@ -1589,10 +1577,13 @@ export function TerminalWorkspace({
           focusPathOnOpen={filesSession.focusPathOnOpen} readPath={api.readRemotePath} onCopy={copyWorkspaceText}
           onCdInTerminal={remoteFilesPane ? (cmd) => {
             const ctrl = controllersRef.current.get(remoteFilesPane.paneId);
-            if (ctrl?.writeRawInput) {
-              ctrl.writeRawInput(cmd);
-              ctrl.focus();
+            const pane = store.getState().panes[remoteFilesPane.paneId];
+            if (pane?.sessionId !== filesSession.sessionId || pane.status !== "running"
+              || !ctrl?.canSendQuickCommand?.(true) || !ctrl.writeRawInput?.(cmd)) {
+              showToast(t("terminal.remoteFiles.cdBlocked"));
+              return;
             }
+            ctrl.focus();
           } : undefined}
           onClose={closeRemoteFiles}
           transferPlatform={api.remoteTransfers} transferStore={remoteTransferStore} />}
@@ -1743,15 +1734,7 @@ export function TerminalWorkspace({
                   subtitle: `${qc.category} · ${qc.command}`,
                   keywords: qc.description,
                   icon: "bolt",
-                  run: () => {
-                    const expanded = expandQuickCommand(qc, {}, quickCommandContext);
-                    if (expanded.missingParams.length > 0) {
-                      setQuickBarOpen(true);
-                      saveQuickBarVisible(true);
-                      return;
-                    }
-                    handleExecuteQuickCommand(expanded.command, qc.sendEnter, expanded.hasSecrets);
-                  },
+                  run: () => launchQuickCommand.current?.(qc),
                 })),
             ]}
             onClose={() => setPaletteOpen(false)}
@@ -1906,7 +1889,7 @@ export function TerminalWorkspace({
             </Button>
           </div>
         )}
-        {activePane && activePaneCommands.length > 0 && (
+        {activePane && activePaneCommands && activePaneCommands.length > 0 && (
           <section className="terminal-command-history" aria-label={t("terminal.history.title")}>
             <div className="terminal-command-history-head">
               <h3>{t("terminal.history.title")}</h3>

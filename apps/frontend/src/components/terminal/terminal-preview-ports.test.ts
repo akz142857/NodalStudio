@@ -63,3 +63,18 @@ describe("terminal-preview-ports", () => {
     ]);
   });
 });
+
+it("never revives a failed port from the overlap window or truncates invalid ports", () => {
+  const scanner = createLocalPreviewStreamScanner();
+  expect(scanner.push("HTTPS://localhost:5050/\n")).toEqual([{ url: "HTTPS://localhost:5050/", port: 5050 }]);
+  expect(scanner.push("new output\n")).toEqual([]);
+  expect(scanner.push("http://localhost:111111/ http://localhost:2345@example.org")).toEqual([]);
+  const url = "http://localhost:5050/";
+  localPreviewPortsStore.resetForTests();
+  for (const terminalSessionId of ["a", "b"]) {
+    localPreviewPortsStore.recordDetectedUrls([{ url, port: 5050 }], { terminalSessionId, worktreePath: "/repo" });
+  }
+  const keys = localPreviewPortsStore.getSnapshot().map((entry) => entry.key);
+  expect(new Set(keys).size).toBe(2);
+  localPreviewPortsStore.resetForTests();
+});

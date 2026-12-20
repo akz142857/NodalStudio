@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getPlatform } from "../../../platform";
 import { computeWorkspaceDiffFingerprint } from "../../../platform/agent-cli-driver";
@@ -588,6 +589,7 @@ export function CodeDraftPrModal({
             {publishedResult ? t("codeReview.tasks.draftPrPublishedDone") : t("codeReview.tasks.draftPrConfirm")}
           </Button>
         </div>
+        <DialogGrip windowKey="code-draft-pr" titleSelector=".code-task-modal-header" />
       </form>
     </ModalSurface>
   );

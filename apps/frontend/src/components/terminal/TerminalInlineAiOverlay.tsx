@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
@@ -234,6 +235,7 @@ export function TerminalInlineAiOverlay({
         <Button type="button" size="small" variant="ghost" disabled={!prompt.trim() || loading}
           onClick={sendToAgent}>{t("terminal.inlineAi.handoffToAgent")}</Button>
       </footer>}
+      <DialogGrip windowKey="terminal-ai" minWidth={360} contained />
     </div>
   );
 }

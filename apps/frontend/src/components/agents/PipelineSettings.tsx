@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { PIPELINE_ENGINES } from "../../platform/agent-engine-registry";
 import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -229,6 +230,7 @@ function SettingsDialog({ repoKey, projectPath, projectName, installedTools, dat
           </Button>
         </footer>}
       </form>
+      <DialogGrip windowKey="pipeline-settings" minWidth={480} />
     </section>
   </ModalSurface>;
 }

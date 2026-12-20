@@ -1,54 +1,63 @@
-import { useMemo, useState } from "react";
+import { DialogGrip } from "../../design-system/DialogGrip";
+import { useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { OpsTag } from "../../platform/ops";
 import type { TerminalCommandRiskAssessment } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
+import { TerminalQuickCommandManager } from "./TerminalQuickCommandManager";
 import {
   expandQuickCommand,
   isQuickCommandAvailable,
   type QuickCommand,
   type QuickCommandContext,
-  type QuickCommandParameter,
 } from "./terminal-quick-commands";
+import type { QuickCommandDelivery } from "./quick-command-delivery";
+
+type Runner = {
+  cmd: QuickCommand;
+  delivery: QuickCommandDelivery;
+  values: Record<string, string>;
+  context: QuickCommandContext;
+  risk?: TerminalCommandRiskAssessment;
+  error?: string;
+};
 
 export interface TerminalQuickCommandsBarProps {
   commands: QuickCommand[];
   context: QuickCommandContext;
   tags: OpsTag[];
-  onExecute: (command: string, sendEnter: boolean, hasSecrets?: boolean) => void;
-  onSaveCommands: (next: QuickCommand[]) => void;
-  classifyCommand?: (command: string) => Promise<TerminalCommandRiskAssessment>;
+  prepare: (cmd: QuickCommand) => QuickCommandDelivery;
+  launcher?: Ref<(cmd: QuickCommand) => void>;
+  showBar?: boolean;
+  onSaveCommands: (next: QuickCommand[]) => boolean;
 }
 
 export function TerminalQuickCommandsBar({
   commands,
   context,
   tags,
-  onExecute,
+  prepare, launcher, showBar = true,
   onSaveCommands,
-  classifyCommand,
 }: TerminalQuickCommandsBarProps) {
   const { t } = useI18n();
   const [selectedCategory, setSelectedCategory] = useState<string>("__all__");
-  const [runningCmd, setRunningCmd] = useState<QuickCommand | null>(null);
-  const [paramValues, setParamValues] = useState<Record<string, string>>({});
-  const [runRisk, setRunRisk] = useState<TerminalCommandRiskAssessment | null>(null);
+  const [runner, setRunner] = useState<Runner>();
+  const [checking, setChecking] = useState(false);
+  const request = useRef(0);
+  useLayoutEffect(() => () => { request.current++; }, []);
   const [manageOpen, setManageOpen] = useState(false);
+  const manageTrigger = useRef<HTMLButtonElement | null>(null);
 
-  // Manage modal draft state
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftName, setDraftName] = useState("");
-  const [draftCommand, setDraftCommand] = useState("");
-  const [draftCategory, setDraftCategory] = useState("Ops");
-  const [draftDescription, setDraftDescription] = useState("");
-  const [draftSendEnter, setDraftSendEnter] = useState(false);
-  const [draftPinned, setDraftPinned] = useState(true);
-  const [draftProtocols, setDraftProtocols] = useState<("local" | "ssh")[]>(["local", "ssh"]);
-  const [draftHostPatterns, setDraftHostPatterns] = useState("");
-  const [draftTagIds, setDraftTagIds] = useState<string[]>([]);
-  const [draftParams, setDraftParams] = useState<QuickCommandParameter[]>([]);
+  // Switching between the list, editor and confirmations replaces the native dialog.
+  // Return to the original trigger after the final dialog has left the top layer.
+  useLayoutEffect(() => {
+    if (!manageOpen) {
+      manageTrigger.current?.focus({ preventScroll: true });
+      manageTrigger.current = null;
+    }
+  }, [manageOpen]);
 
   const availableCommands = useMemo(
     () => commands.filter((cmd) => isQuickCommandAvailable(cmd, context)),
@@ -63,111 +72,77 @@ export function TerminalQuickCommandsBar({
     return Array.from(set).sort();
   }, [availableCommands]);
 
-  const visibleChips = useMemo(() => {
-    const filtered = selectedCategory === "__all__"
-      ? availableCommands.filter((c) => c.pinned !== false)
-      : availableCommands.filter((c) => c.category === selectedCategory);
-    return filtered.length > 0 ? filtered : availableCommands.slice(0, 8);
-  }, [availableCommands, selectedCategory]);
+  const activeCategory = categories.includes(selectedCategory) ? selectedCategory : "__all__";
+  const visibleChips = useMemo(() => availableCommands.filter(command =>
+    activeCategory === "__all__" ? command.pinned !== false : command.category.trim() === activeCategory,
+  ), [availableCommands, activeCategory]);
 
-  const openRunner = (cmd: QuickCommand) => {
-    const initial: Record<string, string> = {};
-    for (const p of cmd.parameters) {
-      initial[p.name] = p.defaultValue ?? "";
-    }
-    const expanded = expandQuickCommand(cmd, initial, context);
-    if (cmd.parameters.length === 0 && !cmd.confirmAlways) {
-      if (classifyCommand && cmd.sendEnter) {
-        void classifyCommand(expanded.command).then((assessment) => {
-          if (assessment.level === "highRisk") {
-            setParamValues(initial);
-            setRunRisk(assessment);
-            setRunningCmd(cmd);
-          } else {
-            onExecute(expanded.command, cmd.sendEnter, expanded.hasSecrets);
-          }
-        }).catch(() => onExecute(expanded.command, cmd.sendEnter, expanded.hasSecrets));
+  const closeRunner = () => {
+    request.current++;
+    setChecking(false);
+    setRunner(undefined);
+  };
+
+  const submit = async (run: Runner, execute: boolean) => {
+    const expanded = expandQuickCommand(run.cmd, run.values, run.context);
+    const id = ++request.current;
+    if (execute && !run.risk) {
+      setChecking(true);
+      try {
+        const risk = await run.delivery.classify(expanded);
+        if (id !== request.current) return;
+        if (risk.level === "highRisk" || risk.requiresExplicitConfirmation === true) {
+          setRunner({ ...run, risk, error: undefined });
+          return;
+        }
+        if ((risk.level !== "standardWrite" && risk.level !== "readOnly") || risk.requiresExplicitConfirmation !== false) {
+          throw new Error("Unknown command risk");
+        }
+      } catch {
+        if (id === request.current) setRunner({ ...run, error: t("terminal.quickCommands.checkFailed") });
         return;
+      } finally {
+        if (id === request.current) setChecking(false);
       }
-      onExecute(expanded.command, cmd.sendEnter, expanded.hasSecrets);
-      return;
     }
-    setParamValues(initial);
-    setRunRisk(null);
-    setRunningCmd(cmd);
-    if (classifyCommand && expanded.command.trim()) {
-      void classifyCommand(expanded.command).then(setRunRisk).catch(() => {});
+    const error = run.delivery.send(expanded, execute);
+    if (error) {
+      setRunner({ ...run, risk: undefined, error: t(`terminal.quickCommands.${error}`) });
+    } else {
+      closeRunner();
     }
   };
 
-  const resetEditor = () => {
-    setEditingId(null);
-    setDraftName("");
-    setDraftCommand("");
-    setDraftCategory("Ops");
-    setDraftDescription("");
-    setDraftSendEnter(false);
-    setDraftPinned(true);
-    setDraftProtocols(["local", "ssh"]);
-    setDraftHostPatterns("");
-    setDraftTagIds([]);
-    setDraftParams([]);
+  const openRunner = (cmd: QuickCommand, insertOnly = false) => {
+    closeRunner();
+    const values = Object.fromEntries(cmd.parameters.map((param) => [param.name, param.defaultValue ?? ""]));
+    const run = { cmd, values, context, delivery: prepare(cmd) };
+    if (insertOnly && !expandQuickCommand(cmd, values, context).missingParams.length) {
+      void submit(run, false);
+    } else if (cmd.parameters.length || cmd.confirmAlways) {
+      setRunner(run);
+    } else {
+      void submit(run, cmd.sendEnter);
+    }
   };
-
-  const startEdit = (cmd: QuickCommand) => {
-    setEditingId(cmd.id);
-    setDraftName(cmd.name);
-    setDraftCommand(cmd.command);
-    setDraftCategory(cmd.category || "Ops");
-    setDraftDescription(cmd.description ?? "");
-    setDraftSendEnter(cmd.sendEnter);
-    setDraftPinned(cmd.pinned !== false);
-    setDraftProtocols(cmd.availability?.protocols?.length ? [...cmd.availability.protocols] : ["local", "ssh"]);
-    setDraftHostPatterns((cmd.availability?.hostPatterns ?? []).join(", "));
-    setDraftTagIds([...(cmd.availability?.tagIds ?? [])]);
-    setDraftParams(cmd.parameters.map((p) => ({ ...p })));
+  useImperativeHandle(launcher, () => openRunner);
+  const changeValue = (name: string, value: string) => {
+    if (!runner) return;
+    request.current++;
+    setChecking(false);
+    setRunner({ ...runner, values: { ...runner.values, [name]: value }, risk: undefined, error: undefined });
   };
-
-  const handleSaveDraft = () => {
-    const name = draftName.trim();
-    const command = draftCommand;
-    if (!name || !command.trim()) return;
-    const hostPatterns = draftHostPatterns
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const nextItem: QuickCommand = {
-      id: editingId ?? `qc_${Date.now().toString(36)}`,
-      name,
-      command,
-      category: draftCategory.trim() || "Ops",
-      description: draftDescription.trim() || undefined,
-      pinned: draftPinned,
-      sendEnter: draftSendEnter,
-      parameters: draftParams.filter((p) => p.name.trim()),
-      availability: {
-        protocols: draftProtocols.length > 0 ? draftProtocols : ["local", "ssh"],
-        tagIds: draftTagIds.length > 0 ? draftTagIds : undefined,
-        hostPatterns: hostPatterns.length > 0 ? hostPatterns : undefined,
-      },
-    };
-    const exists = commands.some((c) => c.id === nextItem.id);
-    const nextList = exists
-      ? commands.map((c) => (c.id === nextItem.id ? nextItem : c))
-      : [...commands, nextItem];
-    onSaveCommands(nextList);
-    resetEditor();
-  };
-
-  const expandedRun = runningCmd ? expandQuickCommand(runningCmd, paramValues, context) : null;
+  const runningCmd = runner?.cmd;
+  const expandedRun = runner && expandQuickCommand(runner.cmd, runner.values, runner.context);
+  const runRisk = runner?.risk;
 
   return (
     <>
-      <div className="terminal-quick-bar" role="toolbar" aria-label={t("terminal.quickCommands.title")}>
+      {showBar && <div className="terminal-quick-bar" role="toolbar" aria-label={t("terminal.quickCommands.title")}>
         <select
           className="terminal-quick-bar-select"
           aria-label={t("terminal.quickCommands.categoryFilter")}
-          value={selectedCategory}
+          value={activeCategory}
           onChange={(event) => setSelectedCategory(event.target.value)}
         >
           <option value="__all__">{t("terminal.quickCommands.allGroups")}</option>
@@ -182,16 +157,7 @@ export function TerminalQuickCommandsBar({
               type="button"
               className="terminal-quick-chip"
               title={cmd.description ? `${cmd.description}\n${cmd.command}` : cmd.command}
-              onClick={(event) => {
-                if (event.shiftKey) {
-                  const expanded = expandQuickCommand(cmd, {}, context);
-                  if (expanded.missingParams.length === 0) {
-                    onExecute(expanded.command, false, expanded.hasSecrets);
-                    return;
-                  }
-                }
-                openRunner(cmd);
-              }}
+              onClick={(event) => openRunner(cmd, event.shiftKey)}
             >
               <ActionIcon name="bolt" />
               <span>{cmd.name}</span>
@@ -202,16 +168,19 @@ export function TerminalQuickCommandsBar({
           type="button"
           size="small"
           variant="ghost"
-          onClick={() => setManageOpen(true)}
+          onClick={event => {
+            manageTrigger.current = event.currentTarget;
+            setManageOpen(true);
+          }}
         >
           {t("terminal.quickCommands.manage")}
         </Button>
-      </div>
+      </div>}
 
-      {runningCmd && expandedRun && (
+      {runner && runningCmd && expandedRun && (
         <ModalSurface
           label={runningCmd.name}
-          onDismiss={() => setRunningCmd(null)}
+          onDismiss={closeRunner}
         >
           <div className="terminal-dialog-backdrop">
             <div className="ds-surface terminal-dialog">
@@ -229,14 +198,14 @@ export function TerminalQuickCommandsBar({
                       {param.kind === "choice" && param.choices && param.choices.length > 0 ? (
                         <div className="terminal-qc-choices">
                           {param.choices.map((choice) => {
-                            const selected = (paramValues[param.name] ?? param.defaultValue ?? "") === choice;
+                            const selected = (runner.values[param.name] ?? param.defaultValue ?? "") === choice;
                             return (
                               <button
                                 key={choice}
                                 type="button"
                                 className="terminal-inline-ai-chip"
                                 aria-pressed={selected}
-                                onClick={() => setParamValues((prev) => ({ ...prev, [param.name]: choice }))}
+                                onClick={() => changeValue(param.name, choice)}
                               >
                                 {choice}
                               </button>
@@ -247,10 +216,10 @@ export function TerminalQuickCommandsBar({
                         <input
                           type={param.kind === "secret" ? "password" : "text"}
                           className="terminal-qc-input"
-                          value={paramValues[param.name] ?? ""}
+                          value={runner.values[param.name] ?? ""}
                           onChange={(event) => {
                             const nextVal = event.target.value;
-                            setParamValues((prev) => ({ ...prev, [param.name]: nextVal }));
+                            changeValue(param.name, nextVal);
                           }}
                         />
                       )}
@@ -268,286 +237,49 @@ export function TerminalQuickCommandsBar({
                 <pre>{expandedRun.preview}</pre>
               </div>
 
-              {runRisk?.level === "highRisk" && (
+              {runner.error && <div role="alert" className="terminal-risk-callout">{runner.error}</div>}
+              {runRisk && (
                 <div className="terminal-risk-callout" role="alert">
                   <strong>{t("terminal.risk.highRiskTitle")}</strong>
-                  {runRisk.reasons.length > 0 && <p>{runRisk.reasons[0]}</p>}
+                  {runRisk.reasons?.length > 0 && <p>{runRisk.reasons[0]}</p>}
                 </div>
               )}
 
               <div className="terminal-dialog-actions">
-                <Button type="button" variant="ghost" onClick={() => setRunningCmd(null)}>
+                <Button type="button" variant="ghost" onClick={closeRunner}>
                   {t("ops.cancel")}
                 </Button>
                 <Button
                   type="button"
                   variant="secondary"
                   disabled={expandedRun.missingParams.length > 0}
-                  onClick={() => {
-                    onExecute(expandedRun.command, false, expandedRun.hasSecrets);
-                    setRunningCmd(null);
-                  }}
+                  onClick={() => void submit(runner, false)}
                 >
                   {t("terminal.quickCommands.insertOnly")}
                 </Button>
                 <Button
                   type="button"
-                  variant={runRisk?.level === "highRisk" ? "danger" : "primary"}
+                  variant={runRisk ? "danger" : "primary"}
+                  busy={checking}
                   disabled={expandedRun.missingParams.length > 0}
-                  onClick={() => {
-                    onExecute(expandedRun.command, true, expandedRun.hasSecrets);
-                    setRunningCmd(null);
-                  }}
+                  onClick={() => void submit(runner, true)}
                 >
-                  {t("terminal.quickCommands.run")}
+                  {t(runRisk ? "terminal.quickCommands.confirmRun" : "terminal.quickCommands.run")}
                 </Button>
               </div>
+              <DialogGrip windowKey="quick-run" />
             </div>
           </div>
         </ModalSurface>
       )}
 
       {manageOpen && (
-        <ModalSurface
-          label={t("terminal.quickCommands.manageTitle")}
-          onDismiss={() => setManageOpen(false)}
-        >
-          <div className="terminal-dialog-backdrop">
-            <div className="ds-surface terminal-dialog terminal-qc-manager">
-              <h2>{t("terminal.quickCommands.manageTitle")}</h2>
-              <div className="terminal-qc-list">
-                {commands.map((cmd) => (
-                  <div key={cmd.id} className="terminal-qc-row">
-                    <div className="terminal-qc-row-info">
-                      <strong>{cmd.name}</strong>
-                      <span className="terminal-paste-meta">{cmd.category} · {cmd.command}</span>
-                    </div>
-                    <div className="terminal-qc-row-actions">
-                      <Button type="button" size="small" variant="ghost" onClick={() => startEdit(cmd)}>
-                        {t("terminal.quickCommands.edit")}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="small"
-                        variant="ghost"
-                        onClick={() => onSaveCommands(commands.filter((c) => c.id !== cmd.id))}
-                      >
-                        {t("ops.delete")}
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="terminal-qc-editor">
-                <h3>{editingId ? t("terminal.quickCommands.edit") : t("terminal.quickCommands.addNew")}</h3>
-                <div className="terminal-qc-grid">
-                  <label className="terminal-qc-field">
-                    <span>{t("terminal.quickCommands.nameLabel")}</span>
-                    <input
-                      type="text"
-                      className="terminal-qc-input"
-                      value={draftName}
-                      onChange={(e) => setDraftName(e.target.value)}
-                    />
-                  </label>
-                  <label className="terminal-qc-field">
-                    <span>{t("terminal.quickCommands.categoryLabel")}</span>
-                    <input
-                      type="text"
-                      className="terminal-qc-input"
-                      value={draftCategory}
-                      onChange={(e) => setDraftCategory(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <label className="terminal-qc-field">
-                  <span>{t("terminal.quickCommands.commandLabel")}</span>
-                  <textarea
-                    className="terminal-paste-editor"
-                    rows={3}
-                    placeholder="docker logs -f {{param.container|sh}}"
-                    value={draftCommand}
-                    onChange={(e) => {
-                      const nextCmd = e.target.value;
-                      setDraftCommand(nextCmd);
-                      // Auto-register newly referenced {{param.<name>}} tokens not yet in draftParams.
-                      const matches = nextCmd.matchAll(/\{\{\s*param\.([A-Za-z0-9_]+)(?:\|sh)?\s*\}\}/gu);
-                      const detected: string[] = [];
-                      for (const m of matches) {
-                        const key = m[1];
-                        if (key && !detected.includes(key)) detected.push(key);
-                      }
-                      if (detected.length > 0) {
-                        setDraftParams((prev) => {
-                          const existing = new Set(prev.map((p) => p.name));
-                          const added: QuickCommandParameter[] = detected
-                            .filter((key) => !existing.has(key))
-                            .map((key) => ({ name: key, label: key, kind: "text", required: true }));
-                          return added.length > 0 ? [...prev, ...added] : prev;
-                        });
-                      }
-                    }}
-                  />
-                </label>
-                <div className="terminal-qc-field">
-                  <div className="terminal-inline-ai-header">
-                    <span>{t("terminal.quickCommands.paramsLabel")}</span>
-                    <Button
-                      type="button"
-                      size="small"
-                      variant="ghost"
-                      onClick={() => setDraftParams((prev) => [
-                        ...prev,
-                        { name: `arg${prev.length + 1}`, label: `arg${prev.length + 1}`, kind: "text", required: true },
-                      ])}
-                    >
-                      + {t("terminal.quickCommands.addParam")}
-                    </Button>
-                  </div>
-                  {draftParams.length > 0 && (
-                    <div className="terminal-qc-param-list">
-                      {draftParams.map((param, idx) => (
-                        <div key={`${param.name}-${idx}`} className="terminal-qc-param-editor-row">
-                          <input
-                            type="text"
-                            className="terminal-qc-input"
-                            placeholder={t("terminal.quickCommands.paramNamePlaceholder")}
-                            value={param.name}
-                            onChange={(e) => {
-                              const nextName = e.target.value.replace(/[^A-Za-z0-9_]/gu, "");
-                              setDraftParams((prev) => prev.map((p, i) => (
-                                i === idx ? { ...p, name: nextName, label: p.label === p.name ? nextName : p.label } : p
-                              )));
-                            }}
-                          />
-                          <select
-                            className="terminal-qc-input"
-                            value={param.kind}
-                            onChange={(e) => {
-                              const nextKind = e.target.value as QuickCommandParameter["kind"];
-                              setDraftParams((prev) => prev.map((p, i) => (
-                                i === idx ? { ...p, kind: nextKind } : p
-                              )));
-                            }}
-                          >
-                            <option value="text">{t("terminal.quickCommands.paramKindText")}</option>
-                            <option value="choice">{t("terminal.quickCommands.paramKindChoice")}</option>
-                            <option value="secret">{t("terminal.quickCommands.paramKindSecret")}</option>
-                          </select>
-                          <input
-                            type="text"
-                            className="terminal-qc-input"
-                            placeholder={t("terminal.quickCommands.paramDefaultPlaceholder")}
-                            value={param.kind === "choice" ? (param.choices ?? []).join(",") : (param.defaultValue ?? "")}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setDraftParams((prev) => prev.map((p, i) => {
-                                if (i !== idx) return p;
-                                if (p.kind === "choice") {
-                                  const choices = val.split(",").map((s) => s.trim()).filter(Boolean);
-                                  return { ...p, choices, defaultValue: choices[0] };
-                                }
-                                return { ...p, defaultValue: val || undefined };
-                              }));
-                            }}
-                          />
-                          <Button
-                            type="button"
-                            size="small"
-                            variant="ghost"
-                            aria-label={t("ops.delete")}
-                            onClick={() => setDraftParams((prev) => prev.filter((_, i) => i !== idx))}
-                          >
-                            <ActionIcon name="close" />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="terminal-qc-grid">
-                  <label className="terminal-qc-field">
-                    <span>{t("terminal.quickCommands.hostPatternsLabel")}</span>
-                    <input
-                      type="text"
-                      className="terminal-qc-input"
-                      placeholder="*.prod.internal, api-*"
-                      value={draftHostPatterns}
-                      onChange={(e) => setDraftHostPatterns(e.target.value)}
-                    />
-                  </label>
-                  <div className="terminal-qc-field">
-                    <span>{t("terminal.quickCommands.optionsLabel")}</span>
-                    <div className="terminal-qc-choices">
-                      <label className="terminal-qc-checkbox">
-                        <input
-                          type="checkbox"
-                          checked={draftSendEnter}
-                          onChange={(e) => setDraftSendEnter(e.target.checked)}
-                        />
-                        <span>{t("terminal.quickCommands.autoSubmit")}</span>
-                      </label>
-                      <label className="terminal-qc-checkbox">
-                        <input
-                          type="checkbox"
-                          checked={draftPinned}
-                          onChange={(e) => setDraftPinned(e.target.checked)}
-                        />
-                        <span>{t("terminal.quickCommands.pinToBar")}</span>
-                      </label>
-                    </div>
-                  </div>
-                </div>
-                {tags.length > 0 && (
-                  <div className="terminal-qc-field">
-                    <span>{t("terminal.quickCommands.tagScopeLabel")}</span>
-                    <div className="terminal-qc-choices">
-                      {tags.map((tag) => {
-                        const active = draftTagIds.includes(tag.id);
-                        return (
-                          <button
-                            key={tag.id}
-                            type="button"
-                            className="terminal-inline-ai-chip"
-                            aria-pressed={active}
-                            onClick={() => setDraftTagIds((prev) => (
-                              active ? prev.filter((id) => id !== tag.id) : [...prev, tag.id]
-                            ))}
-                          >
-                            {tag.name}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-                <div className="terminal-dialog-actions">
-                  {editingId && (
-                    <Button type="button" size="small" variant="ghost" onClick={resetEditor}>
-                      {t("ops.cancel")}
-                    </Button>
-                  )}
-                  <Button
-                    type="button"
-                    size="small"
-                    variant="primary"
-                    disabled={!draftName.trim() || !draftCommand.trim()}
-                    onClick={handleSaveDraft}
-                  >
-                    {t("ops.save")}
-                  </Button>
-                </div>
-              </div>
-
-              <div className="terminal-dialog-actions">
-                <Button type="button" variant="ghost" data-modal-focus onClick={() => setManageOpen(false)}>
-                  {t("terminal.findClose")}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </ModalSurface>
+        <TerminalQuickCommandManager
+          commands={commands}
+          tags={tags}
+          onSaveCommands={onSaveCommands}
+          onClose={() => setManageOpen(false)}
+        />
       )}
     </>
   );

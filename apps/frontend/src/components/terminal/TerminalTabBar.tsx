@@ -11,6 +11,7 @@ import {
 import { createPortal } from "react-dom";
 import { useI18n } from "../../i18n";
 import type { TerminalShellProfile } from "../../platform/terminal";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu } from "../SchemaObjectMenu";
@@ -94,6 +95,7 @@ function TabRenameInput({
       onBlur={() => onCommit(draft)}
       onKeyDown={(event) => {
         event.stopPropagation();
+        if (isKeyboardComposing(event.nativeEvent)) return;
         if (event.key === "Enter") {
           event.preventDefault();
           onCommit(draft);
@@ -319,7 +321,7 @@ export function TerminalTabBar({
         }}
         onContextMenu={(event) => onOpenTabMenu(event, tab)}
         onKeyDown={(event) => {
-          if (isRenaming) return;
+          if (isRenaming || event.target !== event.currentTarget || isKeyboardComposing(event.nativeEvent)) return;
           if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
             onOpenTabMenu(event, tab);
           } else if (event.key === "Enter" || event.key === " ") {

@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -123,6 +124,7 @@ export function TerminalHostKeyModal({
               </Button>
             )}
           </div>
+          <DialogGrip windowKey="ssh-host-key" />
         </div>
       </div>
     </ModalSurface>

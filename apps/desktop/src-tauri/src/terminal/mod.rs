@@ -817,9 +817,14 @@ pub(crate) async fn terminal_resize(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn terminal_ack(state: State<'_, TerminalState>, session_id: Uuid, bytes: usize) {
+pub(crate) fn terminal_ack(
+    state: State<'_, TerminalState>,
+    session_id: Uuid,
+    bytes: usize,
+    parsed_total: Option<u64>,
+) {
     if let Ok(session) = state.get(session_id) {
-        session.ack(bytes);
+        session.ack(bytes, parsed_total);
     }
 }
 
@@ -1341,6 +1346,28 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_credit_is_idempotent_under_every_short_delivery_order() {
+        for a in 0..=5 {
+            for b in 0..=5 {
+                for c in 0..=5 {
+                    let flow = FlowControl::new();
+                    flow.record_sent(2);
+                    flow.acknowledge_through(2);
+                    flow.record_sent(2);
+                    let mut accepted = 2;
+                    for total in [a, b, c] {
+                        flow.acknowledge_through(total);
+                        if total <= 4 {
+                            accepted = accepted.max(total);
+                        }
+                        assert_eq!(flow.unacked_bytes() as u64, 4 - accepted);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn flow_control_tracks_watermarks_and_wakes_on_ack() {
         let flow = Arc::new(FlowControl::new());
         flow.record_sent(HIGH_WATERMARK_BYTES);
@@ -1491,7 +1518,7 @@ mod tests {
             while !output.contains(needle) {
                 match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(TerminalStreamEvent::Data { bytes, .. }) => {
-                        outcome.session.ack(bytes.len());
+                        outcome.session.ack(bytes.len(), None);
                         output.push_str(&String::from_utf8_lossy(&bytes));
                     }
                     Ok(TerminalStreamEvent::Exit { .. }) | Err(_) => {

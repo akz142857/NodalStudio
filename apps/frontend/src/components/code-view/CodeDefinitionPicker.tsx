@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useId, useState, type KeyboardEvent } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -55,6 +56,7 @@ export function CodeDefinitionPicker({ targets, onOpen, onDismiss }: {
         <small>{t("codeReview.quickOpenHint")}</small>
         <Button size="small" onClick={onDismiss}>{t("codeReview.cancel")}</Button>
       </footer>
+      <DialogGrip windowKey="code-definition" />
     </div>
   </ModalSurface>;
 }

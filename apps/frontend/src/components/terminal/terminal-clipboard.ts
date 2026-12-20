@@ -8,9 +8,27 @@ export interface TerminalClipboardSnapshot {
   imageUnavailable?: boolean;
 }
 
+// CR, LF and tab are handled separately by xterm's paste protocol.
+export function hasTerminalPasteControls(text: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(text);
+}
+
+export function stripTrailingNewlines(value: string): string {
+  let end = value.length;
+  while (end && (value[end - 1] === "\n" || value[end - 1] === "\r")) end--;
+  return value.slice(0, end);
+}
+
+export function collapsePasteToSingleLine(value: string): string {
+  // Match each whitespace run once, including runs without a newline.
+  return value.replace(/(?<!\s)\s*[\r\n]\s*/gu, " ").trim();
+}
+
 export function terminalPasteNeedsReview(text: string, term: Pick<Terminal, "buffer" | "modes">) {
   return text.length > 32 * 1024
-    || (/[\r\n]/u.test(text) && term.buffer.active.type === "normal" && !term.modes.bracketedPasteMode);
+    || hasTerminalPasteControls(text)
+    || (/[\r\n]/u.test(text) && !term.modes.bracketedPasteMode);
 }
 
 /** The native paste event supplies its own snapshot, including in macOS WebKit. */

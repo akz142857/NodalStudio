@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { useI18n } from "../i18n";
@@ -230,6 +231,7 @@ export function GlobalReadOnlyUnlockDialog({
               {busy ? t("globalReadOnly.unlocking") : t("globalReadOnly.unlockDialogConfirm")}
             </button>
           </div>
+          <DialogGrip windowKey="global-readonly" />
         </section>
       </div>
     </ModalSurface>

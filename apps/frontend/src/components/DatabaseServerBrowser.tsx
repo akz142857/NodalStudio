@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { serverAdaptation, textMatchTier, useAdaptation } from "../platform/local-adaptation";
 import { Button } from "../design-system/Button";
@@ -245,6 +246,7 @@ export function DatabaseServerBrowser({ server, platform, loadCatalog, startCrea
             </div>
           </footer>
         </form>
+        <DialogGrip windowKey="database-server" minWidth={480} />
       </section>
     </div>
   </ModalSurface>;

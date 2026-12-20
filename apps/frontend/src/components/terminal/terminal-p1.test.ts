@@ -106,3 +106,48 @@ describe("P1 terminal modules", () => {
     });
   });
 });
+
+it("preserves a pending group's identity during unrelated membership edits", () => {
+  const store = createTerminalSyncGroupsStore();
+  const state = store.getState();
+  state.createGroup("ab", ["a", "b"]);
+  const group = store.getState().groups[0];
+  state.createGroup("cd", ["c", "d"]);
+  state.removePane("c");
+  state.setPaneIsolated("a", false);
+  expect(store.getState().groups[0]).toBe(group);
+  expect(state.addPaneToGroup("missing", "x")).toBe(false);
+  state.setPaneIsolated("b", true);
+  expect(store.getState().groups[0]).not.toBe(group);
+});
+
+it("checks isolation, ownership and destination symmetry across short state traces", () => {
+  const ids = ["a", "b", "c"];
+  const actions = ["isolate", "resume", "toggle", "remove", "reassign", "reconnect", "join"];
+  for (let trace = 0; trace < actions.length ** 4; trace++) {
+    const store = createTerminalSyncGroupsStore();
+    const s = store.getState();
+    const id = s.createGroup("abc", [...ids, "a"]);
+    for (let step = 0; step < 4; step++) {
+      switch (actions[Math.floor(trace / actions.length ** step) % actions.length]) {
+        case "isolate": s.setPaneIsolated("a", true); break;
+        case "resume": s.setPaneIsolated("a", false); break;
+        case "toggle": s.toggleGroupEnabled(id); break;
+        case "remove": s.removePane("b"); break;
+        case "reassign": s.createGroup("ac", ["a", "c"]); break;
+        case "reconnect": s.isolateOnReconnect("c"); break;
+        case "join": s.addPaneToGroup(id, "b"); break;
+      }
+    }
+    const groups = store.getState().groups;
+    const members = groups.flatMap(g => g.memberPaneIds);
+    expect(new Set(members).size).toBe(members.length);
+    for (const group of groups) expect(group.isolatedPaneIds.every(p => group.memberPaneIds.includes(p))).toBe(true);
+    for (const source of ids) {
+      const group = groups.find(g => g.memberPaneIds.includes(source));
+      const expected = !group?.enabled || group.isolatedPaneIds.includes(source) ? []
+        : group.memberPaneIds.filter(p => p !== source && !group.isolatedPaneIds.includes(p));
+      expect(s.getBroadcastTargets(source)).toEqual(expected);
+    }
+  }
+});

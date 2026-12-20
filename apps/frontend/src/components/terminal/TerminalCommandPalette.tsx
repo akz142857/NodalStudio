@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { DialogGrip } from "../../design-system/DialogGrip";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
+import { isKeyboardComposing } from "../keyboard-composition";
 import { ActionIcon } from "../ActionIcon";
 import {
   filterPaletteItems,
@@ -18,12 +20,19 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const listId = useId();
+  const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    requestAnimationFrame(() => inputRef.current?.focus());
+    const frame = requestAnimationFrame(() => inputRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
   }, []);
 
   const results = useMemo(() => filterPaletteItems(items, query).slice(0, 40), [items, query]);
   const clampedIndex = results.length === 0 ? 0 : Math.min(selectedIndex, results.length - 1);
+
+  useLayoutEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [clampedIndex, query]);
 
   const execute = (item: TerminalPaletteItem | undefined) => {
     if (!item) return;
@@ -40,6 +49,9 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
             <input
               ref={inputRef}
               type="text"
+              aria-controls={listId}
+              aria-activedescendant={results.length ? listId + "-" + clampedIndex : undefined}
+              aria-autocomplete="list"
               className="terminal-palette-input"
               aria-label={t("terminal.palette.title")}
               placeholder={t("terminal.palette.placeholder")}
@@ -49,7 +61,7 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
                 setSelectedIndex(0);
               }}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                if (isKeyboardComposing(event.nativeEvent)) return;
                 if (event.key === "ArrowDown") {
                   event.preventDefault();
                   setSelectedIndex((prev) => (results.length > 0 ? (prev + 1) % results.length : 0));
@@ -58,7 +70,7 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
                   setSelectedIndex((prev) => (results.length > 0 ? (prev - 1 + results.length) % results.length : 0));
                 } else if (event.key === "Enter") {
                   event.preventDefault();
-                  execute(results[clampedIndex]?.item);
+                  if (!event.repeat) execute(results[clampedIndex]?.item);
                 } else if (event.key === "Escape") {
                   event.preventDefault();
                   onClose();
@@ -69,7 +81,7 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
           <div className="terminal-palette-hints">
             <span>{t("terminal.palette.prefixHint")}</span>
           </div>
-          <div className="terminal-palette-list" role="listbox" aria-label={t("terminal.palette.title")}>
+          <div ref={listRef} id={listId} className="terminal-palette-list" role="listbox" aria-label={t("terminal.palette.title")}>
             {results.length === 0 ? (
               <div className="terminal-palette-empty">{t("terminal.findNoMatches")}</div>
             ) : (
@@ -78,10 +90,12 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
                   key={item.id}
                   type="button"
                   role="option"
+                  id={listId + "-" + idx}
+                  tabIndex={-1}
                   aria-selected={idx === clampedIndex}
                   className="terminal-palette-row"
                   data-selected={idx === clampedIndex || undefined}
-                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onMouseMove={() => { if (clampedIndex !== idx) setSelectedIndex(idx); }}
                   onClick={() => execute(item)}
                 >
                   <ActionIcon name={item.icon} />
@@ -95,6 +109,7 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
               ))
             )}
           </div>
+          <DialogGrip windowKey="terminal-palette" titleSelector=".terminal-palette-input-row" />
         </div>
       </div>
     </ModalSurface>

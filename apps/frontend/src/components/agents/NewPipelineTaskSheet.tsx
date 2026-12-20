@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { PipelineAssignments, type PipelineTeamChoices } from "./PipelineAssignments";
 import { validCollaboration } from "./pipeline-team";
 import { pipelineTaskDraft } from "./pipeline-task-draft";
@@ -203,6 +204,7 @@ export function NewPipelineTaskSheet({ teamChoices, repoKey, canPlan, ceiling, a
           {t(savedTask ? "docs.retry" : documentSource ? "agentPipeline.board.saveDraft" : canPlan ? "agentPipeline.board.createAndPlan" : "agentPipeline.board.createTask")}
         </Button>
       </footer>
+      <DialogGrip windowKey="pipeline-task" minWidth={440} />
     </form>
   </ModalSurface>;
 }

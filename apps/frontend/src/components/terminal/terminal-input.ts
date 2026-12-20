@@ -18,10 +18,12 @@ export function terminalCompositionKeyResult(event: KeyboardEvent): boolean | un
   return undefined;
 }
 
-export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">, apple: boolean, write: (data: string) => void, onUserKey?: () => void) {
+export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">, apple: boolean, write: (data: string, fromKey: boolean) => void, onUserKey?: () => void) {
+  let fromKey = false;
   let modifiedReturn = false;
   // xterm commits pending IME text before onKey, then emits the key's bytes via onData.
   const keyListener = term.onKey(({ key, domEvent: event }) => {
+    fromKey = true;
     onUserKey?.();
     modifiedReturn = key === "\r" && event.type === "keydown" && event.key === "Enter"
       && event.shiftKey && !event.ctrlKey && !event.altKey && (!event.metaKey || apple)
@@ -30,7 +32,9 @@ export function listenForTerminalInput(term: Pick<Terminal, "onKey" | "onData">,
   const dataListener = term.onData((data) => {
     const input = modifiedReturn && data === "\r" ? "\x1b\r" : data;
     modifiedReturn = false;
-    write(input);
+    const key = fromKey;
+    fromKey = false;
+    write(input, key);
   });
   return {
     dispose() {
@@ -131,4 +135,17 @@ export function createTerminalInputWriter(send: (bytes: Uint8Array) => Promise<v
       clearQueue();
     },
   };
+}
+
+/** Only recover non-text keys. In particular, never synthesize Return from an IME event. */
+export function terminalFallbackKey(event: KeyboardEvent, applicationCursorKeys: boolean): string | undefined {
+  if (event.type !== "keydown" || (event.keyCode !== 229 && event.keyCode !== 0)
+    || event.isComposing || hasActiveTerminalComposition(event.target)
+    || event.metaKey || event.altKey || event.ctrlKey) return;
+  const key = ["Process", "Unidentified", ""].includes(event.key) ? event.code : event.key;
+  if (key === "Tab") return event.shiftKey ? "\x1b[Z" : "\t";
+  if (key === "Escape") return "\x1b";
+  const direction = key === "ArrowUp" ? "A" : key === "ArrowDown" ? "B"
+    : key === "ArrowRight" ? "C" : key === "ArrowLeft" ? "D" : undefined;
+  if (direction) return (event.shiftKey ? "\x1b[1;2" : applicationCursorKeys ? "\x1bO" : "\x1b[") + direction;
 }

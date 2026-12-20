@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useId } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -149,6 +150,7 @@ export function NetworkTableEditDialog({
               {busy ? t("networkTableEdit.dialog.saving") : t("networkTableEdit.dialog.confirmSave")}
             </button>
           </footer>
+          <DialogGrip windowKey="network-table" minWidth={460} />
         </section>
       </div>
     </ModalSurface>

@@ -339,7 +339,19 @@
   color: var(--ds-danger);
 }
 
+.ds-modal-root[open]:has(> .agent-preview-dialog) {
+  display: grid;
+  place-items: center;
+  background: var(--ds-overlay);
+}
 .agent-preview-dialog {
+  padding: var(--ds-dialog-padding);
+  max-height: calc(100% - 32px);
+  overflow: auto;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-dialog);
+  box-shadow: var(--ds-shadow-dialog);
   display: flex;
   flex-direction: column;
   gap: 12px;

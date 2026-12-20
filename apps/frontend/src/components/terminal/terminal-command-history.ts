@@ -254,8 +254,13 @@ export function createTerminalCommandHistory(
     maxChars: number,
   ): { text: string; omittedLines?: number } | undefined {
     const buffer = term.buffer.normal;
+    if (!Number.isFinite(maxChars) || maxChars <= 0) return { text: "", omittedLines: end.row - start.row + 1 };
     const headBudget = Math.min(1400, Math.floor(maxChars * 0.22));
-    const tailBudget = Math.max(512, maxChars - headBudget - 120);
+    const tailBudget = Math.max(0, maxChars - headBudget - 80);
+    // A single logical line can span the entire scrollback. Include only complete
+    // lines at a cut, never a suffix split away from its credential label.
+    let completeHead = 0;
+    let completeHeadRow = start.row - 1;
 
     const headParts: string[] = [];
     let headChars = 0;
@@ -283,16 +288,31 @@ export function createTerminalCommandHistory(
       const endsLogicalLine = row === end.row || !nextLine?.isWrapped;
       line = nextLine;
       nextLine = row + 1 < end.row ? buffer.getLine(row + 2) : undefined;
-      if (headChars >= headLimit && endsLogicalLine) break;
+      // Keep short outputs intact even when the first line alone exceeds the
+      // preferred head window. Stop once it no longer fits the entire budget.
+      if (headChars > (completeHead || headExtendedForPem ? headLimit : maxChars)
+        || row - start.row >= maxChars) {
+        headParts.length = completeHead;
+        headEndRow = completeHeadRow;
+        break;
+      }
+      if (endsLogicalLine) {
+        completeHead = headParts.length;
+        completeHeadRow = row;
+        if (headChars >= headLimit) break;
+      }
     }
 
-    if (headEndRow >= end.row) return { text: headParts.join("") };
+    const head = headParts.join("");
+    if (headEndRow >= end.row) return { text: head };
 
     const tailRows: { text: string; isWrapped: boolean }[] = [];
     let tailChars = 0;
     let tailStartRow = end.row + 1;
-    let tailLimit = tailBudget;
+    let tailLimit = Math.min(tailBudget, Math.max(0, maxChars - head.length - 80));
     let tailExtendedForPem = false;
+    let completeTail = 0;
+    let completeTailRow = end.row + 1;
     let curLine = buffer.getLine(end.row);
     let afterLine: ReturnType<Terminal["buffer"]["normal"]["getLine"]> = undefined;
     for (let row = end.row; row > headEndRow; row -= 1) {
@@ -302,13 +322,19 @@ export function createTerminalCommandHistory(
       tailChars += chunk.length + (curLine.isWrapped ? 0 : 1);
       tailStartRow = row;
       const startsLogicalLine = !curLine.isWrapped;
-      if (tailChars >= tailLimit && startsLogicalLine) {
+      if (tailChars > tailLimit || end.row - row >= tailLimit) {
         if (!tailExtendedForPem && (pemBase64LineRe.test(chunk.trim()) || chunk.includes("PRIVATE KEY"))) {
           tailExtendedForPem = true;
-          tailLimit = Math.max(tailLimit, tailChars + pemExtensionBudget);
+          tailLimit += pemExtensionBudget;
         } else {
+          tailRows.length = completeTail;
+          tailStartRow = completeTailRow;
           break;
         }
+      }
+      if (startsLogicalLine || row === start.row) {
+        completeTail = tailRows.length;
+        completeTailRow = row;
       }
       afterLine = curLine;
       curLine = row - 1 > headEndRow ? buffer.getLine(row - 1) : undefined;
@@ -325,10 +351,11 @@ export function createTerminalCommandHistory(
     const omittedRows = tailStartRow - headEndRow - 1;
     if (omittedRows <= 0) {
       const joinSep = tailRows.length > 0 && !tailRows[0].isWrapped ? "\n" : "";
-      return { text: `${headParts.join("")}${joinSep}${tailParts.join("")}` };
+      return { text: head + joinSep + tailParts.join("") };
     }
+    const marker = `… [${omittedRows.toLocaleString()} lines omitted] …`;
     return {
-      text: `${headParts.join("")}\n… [${omittedRows.toLocaleString()} lines omitted] …\n${tailParts.join("")}`,
+      text: [head, marker.slice(0, maxChars), tailParts.join("")].filter(Boolean).join("\n"),
       omittedLines: omittedRows,
     };
   }

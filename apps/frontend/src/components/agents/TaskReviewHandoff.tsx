@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { NATIVE_TOOL_LABELS, type ReviewEngine } from "../../platform/agent-engine-registry";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
@@ -112,6 +113,7 @@ export function TaskReviewHandoff({ task, failedCheck, path, worktreeName, sourc
           <Button variant="ghost" disabled={busy} onClick={onDismiss}>{t("codeReview.cancel")}</Button>
           <Button variant="primary" type="submit" busy={busy} disabled={!criteria.trim() || !anchor || !selectedEngine}>{t("taskEvidence.sendReview")}</Button>
         </div>
+        <DialogGrip windowKey="task-review" />
       </form>
     </ModalSurface>;
 }

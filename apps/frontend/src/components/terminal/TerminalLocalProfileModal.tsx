@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -162,6 +163,7 @@ export function TerminalLocalProfileModal({
               {t("terminal.findClose")}
             </Button>
           </div>
+          <DialogGrip windowKey="terminal-profiles" minWidth={420} />
         </div>
       </div>
     </ModalSurface>
