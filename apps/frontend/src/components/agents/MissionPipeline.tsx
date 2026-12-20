@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useContext, useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { Button } from "../../design-system/Button";
@@ -15,6 +15,8 @@ import { DeliveryEvidencePanel } from "./DeliveryEvidencePanel";
 import type { LocalAgentSession } from "../../platform/local-agent-sessions";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import { DocsContext, useDocLinks } from "../docs/handoff";
+import { validateTraceReference } from "./lead-trace-links";
 import { PipelineDetail, PipelineRequirements, type DetailView } from "./PipelineDetail";
 import { PipelineReplanSheet } from "./PipelineReplanSheet";
 import type { PipelineTeamChoices } from "./PipelineAssignments";
@@ -27,6 +29,11 @@ import { TaskAcceptance } from "./TaskAcceptance";
 import { PipelineStepDocuments } from "./PipelineStepDocuments";
 import { pipelineLoadFailed, type useProjectPipeline } from "./use-project-pipeline";
 import { PipelineRecoveryReview } from "./PipelineRecoveryReview";
+import { LeadRecoveryStrip } from "./LeadRecoveryStrip";
+import {
+  buildParentRepoOrDirtyScenario,
+  classifyPipelineBlockingError,
+} from "./lead-error-recovery";
 import "./pipeline-detail.css";
 
 function canCancelStep(run: PipelineRun) {
@@ -58,6 +65,11 @@ export interface MissionPipelineProps {
   outputFor?: (runId?: string) => (() => void) | undefined;
   onOpenChanges?: (path: string) => void;
   onOpenCodeDiff?: (path: string, view: "local" | "branch") => void;
+  onOpenTestSettings?: () => void;
+  onOpenModelSettings?: () => void;
+  onRedetectTools?: () => void;
+  initialReplanNonce?: number;
+  onConsumeReplan?: (nonce: number) => void;
   savedView?: DetailView;
   onViewChange?: (view: DetailView) => void;
   offline?: boolean;
@@ -66,11 +78,16 @@ export interface MissionPipelineProps {
 export function MissionPipeline({
   pipeline, projectPath, repoKey, taskId, activePlan, onStart, onOpenDraftPr, onOpenConversation, task, teamChoices, taskLevel, offline = false,
   planApprovalPending, humanQuestion, decisionPanel, planning, planningError, startBlockedReason, verification,
-  onBack, onRelatedTask, onOpenChanges, outputFor, onOpenPlan, onOpenCodeDiff, savedView, onViewChange,
+  onBack, onRelatedTask, onOpenChanges, outputFor, onOpenPlan, onOpenCodeDiff,
+  onOpenTestSettings, onOpenModelSettings, onRedetectTools, initialReplanNonce, onConsumeReplan,
+  savedView, onViewChange,
 }: MissionPipelineProps) {
   const { t } = useI18n();
+  const docsBridge = useContext(DocsContext);
+  const docLinks = useDocLinks(docsBridge?.repo === repoKey);
   const queryClient = useQueryClient();
   const [confirmation, setConfirmation] = useState<{ scope: string; action: "stop" } | { scope: string; action: "replan"; settings: string }>();
+  const [consumedReplanNonce, setConsumedReplanNonce] = useState<number>();
   const [repairRun, setRepairRun] = useState<string>();
   const [cancelId, setCancelId] = useState<string>();
   const key = ["agent-pipeline", projectPath, repoKey] as const;
@@ -227,6 +244,48 @@ export function MissionPipeline({
   const editable = draft || Boolean(task && onStart && submission && evidence && (!blockedPlan || blockedPlan.id === submission.planId) && !issue && !humanQuestion
     && !planning && !planApprovalPending && task.stage !== "done" && !start.isPending
     && canEditPipelineRevision(latestRuns, plan));
+
+  if (
+    initialReplanNonce !== undefined &&
+    initialReplanNonce !== consumedReplanNonce &&
+    (submission || draft) &&
+    editable
+  ) {
+    setConsumedReplanNonce(initialReplanNonce);
+    setConfirmation({ scope, action: "replan", settings });
+  }
+  useEffect(() => {
+    if (initialReplanNonce !== undefined && consumedReplanNonce === initialReplanNonce) {
+      onConsumeReplan?.(initialReplanNonce);
+    }
+  }, [consumedReplanNonce, initialReplanNonce, onConsumeReplan]);
+
+  const linkedDocSource = task
+    ? docLinks.data?.sources.find(
+        (item) =>
+          item.repo === task.repoKey &&
+          item.task === task.id &&
+          item.revision <= task.revision &&
+          validateTraceReference({
+            currentRepoKey: docsBridge?.repo,
+            targetRepoKey: item.repo,
+            sourceTaskId: item.task,
+            currentTaskId: task.id,
+            sourceRevision: item.revision,
+            currentTaskRevision: task.revision,
+          }).canNavigate,
+      )
+    : undefined;
+  const openLinkedDocsSource =
+    linkedDocSource && docsBridge && task
+      ? () =>
+          docsBridge.openDocs(linkedDocSource, {
+            repo: linkedDocSource.repo,
+            taskId: task.id,
+            revision: task.revision,
+            title: task.title,
+          })
+      : undefined;
 
   const currentRunIds = new Set(latestRuns.map(run => run.id));
 
@@ -435,16 +494,62 @@ export function MissionPipeline({
       </div>
     </ModalSurface>}
     {planningError && <p role="alert">{planningError}</p>}
+    {planningError && (() => {
+      const classified = classifyPipelineBlockingError(planningError);
+      if (!classified) return null;
+      const sourceConflictDetail =
+        classified.category === "revision_conflict" && linkedDocSource && task
+          ? t("leadUx.recovery.sourceConflictDetail", {
+              path: linkedDocSource.path,
+              sourceVersion: linkedDocSource.version,
+              sourceRevision: linkedDocSource.revision,
+              taskRevision: task.revision,
+            })
+          : undefined;
+      return (
+        <LeadRecoveryStrip
+          compact
+          scenario={{ ...classified, detail: sourceConflictDetail }}
+          handlers={{
+            onOpenGitStatus: path && onOpenCodeDiff ? () => onOpenCodeDiff(path, "local") : path && onOpenChanges ? () => onOpenChanges(path) : undefined,
+            onCheckConnections: onOpenModelSettings,
+            onRetryCheck: onRedetectTools,
+            onReviewAlternativeAssignment: editable ? () => setConfirmation({ scope, settings, action: "replan" }) : undefined,
+            onCompareDiff: openLinkedDocsSource,
+            onUpdatePlan: editable ? () => setConfirmation({ scope, settings, action: "replan" }) : undefined,
+            onOpenTestSettings,
+            onInspectReport: onViewChange
+              ? () => onViewChange({ ...(savedView ?? { scope, tab: "verification", expanded: {} }), scope, tab: "verification" })
+              : undefined,
+            onReverify: submission ? () => reload.mutate("handoff") : undefined,
+            onInspectCheckoutDiff: path && onOpenCodeDiff ? () => onOpenCodeDiff(path, "local") : path && onOpenChanges ? () => onOpenChanges(path) : undefined,
+            onReplan: editable ? () => setConfirmation({ scope, settings, action: "replan" }) : undefined,
+          }}
+        />
+      );
+    })()}
     {blockedPlan?.preflightIssues?.length ? <ul>
       {blockedPlan.preflightIssues.map((issue, index) =>
         <li key={`${issue.stepId ?? ""}:${issue.reason}:${index}`}>{t(`agentsWorkspace.evidence.preflight.${issue.reason}`)}</li>)}
     </ul> : null}
-    {issue && <p role="alert">
-      {t(`agentPipeline.issue.${issue}`)}
-      <Button size="small" busy={reload.isPending} onClick={() => reload.mutate("handoff")}>
-        {t("agentPipeline.board.tryAgain")}
-      </Button>
-    </p>}
+    {issue && <>
+      <p role="alert">
+        {t(`agentPipeline.issue.${issue}`)}
+        <Button size="small" busy={reload.isPending} onClick={() => reload.mutate("handoff")}>
+          {t("agentPipeline.board.tryAgain")}
+        </Button>
+      </p>
+      <LeadRecoveryStrip
+        compact
+        scenario={buildParentRepoOrDirtyScenario({
+          issue: t(`agentPipeline.issue.${issue}`),
+          dirtyFiles: handoff.data?.checkout.dirtyFiles,
+        })}
+        handlers={{
+          onOpenGitStatus: path && onOpenCodeDiff ? () => onOpenCodeDiff(path, "local") : path && onOpenChanges ? () => onOpenChanges(path) : undefined,
+        }}
+      />
+    </>}
     {(pipelineFailed || handoffFailed) && <p role="alert">
       {t(pipelineFailed ? "agentPipeline.loadFailed" : "agentPipeline.board.evidenceUnavailable")}
       <Button size="small" busy={reload.isPending}
@@ -470,6 +575,8 @@ export function MissionPipeline({
             buildDigest={evidence?.checkout.fingerprint ?? null}
             headCommit={evidence?.checkout.headCommit ?? null}
             activeWorktreePath={path ?? null}
+            onOpenCodeDiff={onOpenCodeDiff}
+            onOpenDocsSource={openLinkedDocsSource}
             onChanged={() => {
               void queryClient.invalidateQueries({ queryKey: key });
               void queryClient.invalidateQueries({ queryKey: handoffKey });

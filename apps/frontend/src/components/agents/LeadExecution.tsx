@@ -4,14 +4,24 @@ import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { LeadExecution, type Project } from "./lead-execution-context";
 import { execution, type LeadRequest, type Terms, type Ticket } from "../../platform/lead-execution";
+import { updateAgentPipeline } from "../../platform/agent-pipeline";
 import { notifyAgentRecordsChanged } from "../code-view/agents/agent-storage";
-import { DocsContext } from "../docs/handoff";
+import { DocsContext, useDocLinks } from "../docs/handoff";
+import { validateTraceReference } from "./lead-trace-links";
 import type { Discussion } from "./lead-discussion";
 import { deleteLocalRequirementSnapshot, ensureLocalRequirementSnapshot, getLocalRequirementSnapshot, type Proposal } from "./lead-proposal";
 import { checkProposalDocument, firstChange, proposalText } from "./proposal-document";
 import { acceptanceRows } from "./task-acceptance";
 import { currentPipelineRuns } from "./pipeline-progress";
+import { PipelineRecoveryReview } from "./PipelineRecoveryReview";
 import { PipelineStepDocuments } from "./PipelineStepDocuments";
+import { formatCollaborationSummary } from "./pipeline-team";
+import { LeadRecoveryStrip } from "./LeadRecoveryStrip";
+import {
+  buildTestsUnconfiguredScenario,
+  buildWriteInterruptedScenario,
+  classifyPipelineBlockingError,
+} from "./lead-error-recovery";
 import { usePipelineProgress } from "./usePipelineProgress";
 
 export function ConfirmProposal({ store, plan, plans, disabled }: {
@@ -108,6 +118,8 @@ export function TopicExecution({ topic, visible }: { topic: string; visible: boo
 
 function ExecutionStatus({ project, row, visible }: { project: Project; row: LeadRequest; visible: boolean }) {
   const { t } = useI18n();
+  const docsBridge = useContext(DocsContext);
+  const docLinks = useDocLinks(docsBridge?.repo === project.repo);
   const [worktreeCheckRequested, setWorktreeCheckRequested] = useState(false);
   const { root, repo, pipeline } = project;
   const task = project.tasks.get(row.taskId);
@@ -157,18 +169,190 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
     mutationFn: () => execution(root, repo, row.proposal).freeze(),
     onSuccess: project.refresh,
   });
+  const recover = useMutation({
+    networkMode: "always", retry: false,
+    mutationFn: (input: { runId: string; fingerprint: string; retry: boolean }) =>
+      updateAgentPipeline(root, repo, {
+        kind: "recover",
+        runId: input.runId,
+        fingerprint: input.fingerprint,
+        retry: input.retry,
+      }),
+    onSuccess: project.refresh,
+  });
+  const interruptedRun = runs.find(r => r.state === "interrupted" && !r.recoveredAtMs);
+  const blockedError = row.state === "blocked" ? project.errors[repo + ":" + row.taskId] : undefined;
+  const blockedScenario = !interruptedRun && blockedError
+    ? classifyPipelineBlockingError(blockedError)
+    : null;
+  const testsRecoveryScenario =
+    !interruptedRun &&
+    !blockedScenario &&
+    row.state === "queued" &&
+    (!pipeline.testCommand || Boolean(proof?.verdict?.legacyRecordNeedsReverification))
+      ? buildTestsUnconfiguredScenario({
+          detail: proof?.verdict?.legacyRecordNeedsReverification
+            ? t("deliveryEvidence.legacyNeedsReverification")
+            : undefined,
+        })
+      : null;
+  const interruptedScenario = interruptedRun
+    ? buildWriteInterruptedScenario({ detail: interruptedRun.stepId })
+    : null;
+  const assignmentSummary = task?.options?.collaboration
+    ? formatCollaborationSummary(task.options.collaboration)
+    : null;
+  const linkedDocSource = task
+    ? docLinks.data?.sources.find(
+        (item) =>
+          item.repo === task.repoKey &&
+          item.task === task.id &&
+          item.revision <= task.revision &&
+          validateTraceReference({
+            currentRepoKey: docsBridge?.repo,
+            targetRepoKey: item.repo,
+            sourceTaskId: item.task,
+            currentTaskId: task.id,
+            sourceRevision: item.revision,
+            currentTaskRevision: task.revision,
+          }).canNavigate,
+      )
+    : undefined;
+  const openLinkedDocSource =
+    linkedDocSource && docsBridge && task
+      ? () =>
+          docsBridge.openDocs(linkedDocSource, {
+            repo: linkedDocSource.repo,
+            taskId: task.id,
+            revision: task.revision,
+            title: task.title,
+          })
+      : undefined;
+  const blockedScenarioWithSource =
+    blockedScenario?.category === "revision_conflict" && linkedDocSource && task
+      ? {
+          ...blockedScenario,
+          detail: [
+            t("leadUx.recovery.sourceConflictDetail", {
+              path: linkedDocSource.path,
+              sourceVersion: linkedDocSource.version,
+              sourceRevision: linkedDocSource.revision,
+              taskRevision: task.revision,
+            }),
+            blockedScenario.detail,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        }
+      : blockedScenario;
+  const openTaskChanges =
+    task?.deviceWorktreePath && project.changes
+      ? () =>
+          project.changes?.(task.deviceWorktreePath!, {
+            repo: task.repoKey,
+            taskId: task.id,
+            revision: task.revision,
+            title: task.title,
+          })
+      : undefined;
+  const openRootChanges = project.changes
+    ? () =>
+        project.changes?.(
+          root,
+          task
+            ? {
+                repo: task.repoKey,
+                taskId: task.id,
+                revision: task.revision,
+                title: task.title,
+              }
+            : undefined,
+        )
+    : undefined;
+  const hasSecondaryActions =
+    (row.state === "queued" && Boolean(submission) && !draining) ||
+    Boolean(openTaskChanges) ||
+    (row.state === "blocked" && !interruptedRun && blockedScenario?.category !== "write_interrupted_or_residual") ||
+    (row.state !== "frozen" && task?.stage !== "done");
+
   return <section className="lead-confirm">
     <strong role="status">v{row.revision} · {status}</strong>
+    {assignmentSummary && <small>{assignmentSummary}</small>}
     {sourceLabel && <small>{sourceLabel}</small>}
     {row.state === "queued" && stop && <small>{t(stop.kind === "rework_exhausted" ? "lead.repairLimit" : "agentPipeline.l4.stalled")}</small>}
     {row.state === "queued" && !stop && repairs > 0 && <small>{t("lead.repairCount", { count: repairs })}</small>}
-    {row.state === "blocked" && <small>{project.errors[repo + ":" + row.taskId]}</small>}
+    {row.state === "blocked" && !blockedScenario && blockedError && <small>{blockedError}</small>}
     {row.state === "frozen" && <small>{t("execution.frozenHelp")}</small>}
     {proof?.verdict?.legacyRecordNeedsReverification && (
       <small role="alert">{t("deliveryEvidence.legacyNeedsReverification")}</small>
     )}
     {proof?.verdict && proof.verdict.overallStatus !== "passed" && !proof.verdict.legacyRecordNeedsReverification && proof.verdict.blockingReasons[0] && (
       <small role="alert">{proof.verdict.blockingReasons[0]}</small>
+    )}
+    {interruptedRun && interruptedScenario && (
+      <LeadRecoveryStrip
+        compact
+        scenario={interruptedScenario}
+        recoveryPreviewSlot={
+          <PipelineRecoveryReview
+            projectPath={root}
+            repoKey={repo}
+            runId={interruptedRun.id}
+            title={task?.title ?? interruptedRun.stepId}
+            busy={recover.isPending}
+            onViewChanges={openTaskChanges}
+            onConfirm={preview =>
+              recover.mutateAsync({
+                runId: interruptedRun.id,
+                fingerprint: preview.workspace.fingerprint,
+                retry: !preview.requiresReapproval,
+              })
+            }
+          />
+        }
+        handlers={{
+          onInspectCheckoutDiff: openTaskChanges,
+          onReplan: task ? () => project.open(task, { openReplan: true }) : undefined,
+        }}
+      />
+    )}
+    {blockedScenarioWithSource && (
+      <LeadRecoveryStrip
+        compact
+        scenario={blockedScenarioWithSource}
+        handlers={{
+          onOpenGitStatus: openTaskChanges ?? openRootChanges,
+          onReselectBaseline: project.openProjectSelector,
+          onCheckConnections: project.openModelSettings,
+          onRetryCheck: project.redetectTools,
+          onReviewAlternativeAssignment: task
+            ? () => project.open(task, { openReplan: true })
+            : undefined,
+          onCompareDiff: openLinkedDocSource,
+          onUpdatePlan: task ? () => project.open(task, { openReplan: true }) : undefined,
+          onOpenTestSettings: project.openTestSettings,
+          onInspectReport: task ? () => project.open(task, { tab: "verification" }) : undefined,
+          onInspectCheckoutDiff: openTaskChanges,
+          onReplan: task ? () => project.open(task, { openReplan: true }) : undefined,
+        }}
+      />
+    )}
+    {testsRecoveryScenario && (
+      <LeadRecoveryStrip
+        compact
+        scenario={testsRecoveryScenario}
+        handlers={{
+          onOpenTestSettings: project.openTestSettings,
+          onInspectReport: task ? () => project.open(task, { tab: "verification" }) : undefined,
+          onReverify:
+            submission && !draining
+              ? () => {
+                  setWorktreeCheckRequested(true);
+                  void verifyNow();
+                }
+              : undefined,
+        }}
+      />
     )}
     {!!checks.length && <details>
       <summary>{narrative ? t("execution.reviewCriteria", { total: checks.length })
@@ -189,20 +373,42 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
     {reviewer && report?.artifactId && submission && <PipelineStepDocuments run={reviewer} title={report.title}
       report={{ artifactId: report.artifactId, worktreePath: submission.worktreePath }} />}
     <div className="proposal-actions">
-      {task && <Button size="small" variant="ghost" onClick={() => project.open(task)}>{t("execution.task")}</Button>}
-      {row.state === "queued" && submission && !draining && (
-        <Button size="small" variant="ghost" disabled={verifying} onClick={() => {
-          setWorktreeCheckRequested(true);
-          void verifyNow();
-        }}>
-          {t(verifying ? "agentPipeline.progress.verifyingWorktree" : "agentPipeline.progress.verifyWorktree")}
+      {task && (
+        <Button size="small" variant="primary" onClick={() => project.open(task)}>
+          {t("execution.task")}
         </Button>
       )}
-      {task?.deviceWorktreePath && project.changes && <Button size="small" variant="ghost"
-        onClick={() => project.changes?.(task.deviceWorktreePath!)}>{t("execution.changes")}</Button>}
-      {row.state === "blocked" && <Button size="small" onClick={() => project.retry(row)}>{t("execution.retry")}</Button>}
-      {row.state !== "frozen" && task?.stage !== "done" && <Button size="small" variant="ghost"
-        disabled={freeze.isPending} onClick={() => freeze.mutate()}>{t("execution.freeze")}</Button>}
+      {hasSecondaryActions && (
+        <details className="lead-execution-more">
+          <summary>{t("leadUx.chat.moreActions")}</summary>
+          <div className="proposal-actions">
+            {row.state === "queued" && submission && !draining && (
+              <Button size="small" variant="ghost" disabled={verifying} onClick={() => {
+                setWorktreeCheckRequested(true);
+                void verifyNow();
+              }}>
+                {t(verifying ? "agentPipeline.progress.verifyingWorktree" : "agentPipeline.progress.verifyWorktree")}
+              </Button>
+            )}
+            {openTaskChanges && (
+              <Button size="small" variant="ghost" onClick={openTaskChanges}>
+                {t("execution.changes")}
+              </Button>
+            )}
+            {row.state === "blocked" && !interruptedRun && blockedScenario?.category !== "write_interrupted_or_residual" && (
+              <Button size="small" variant="ghost" onClick={() => project.retry(row)}>
+                {t("execution.retry")}
+              </Button>
+            )}
+            {row.state !== "frozen" && task?.stage !== "done" && (
+              <Button size="small" variant="ghost"
+                disabled={freeze.isPending} onClick={() => freeze.mutate()}>
+                {t("execution.freeze")}
+              </Button>
+            )}
+          </div>
+        </details>
+      )}
     </div>
     {freeze.isError && <small role="alert">{t("execution.stale")}</small>}
   </section>;

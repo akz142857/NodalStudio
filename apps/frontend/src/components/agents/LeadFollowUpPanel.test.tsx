@@ -552,4 +552,225 @@ describe("LeadFollowUpPanel", () => {
       expect(zhCN[key as keyof typeof zhCN].trim().length).toBeGreaterThan(0);
     }
   });
+
+  it("A1: collapses resolved V1.1 ready/authorize-V1.2 items as Historical without stale prompts while retaining unresolved failures and feedback", () => {
+    const base = makeSnapshot();
+    const snap = makeSnapshot({
+      activeAlerts: [
+        // Stale alert whose assessmentId is in resolvedDispatchReasons must be filtered out
+        {
+          assessmentId: "asm-v11-ready",
+          milestoneId: "ms-v11",
+          topic: "topic-1",
+          triggerKind: "milestone_ready_for_integration",
+          severity: "attention",
+          conclusion: "V1.1 ready for integration.",
+          decisionNeeded: "Run integration for V1.1 now.",
+          nextStep: "Trigger V1.1 integration.",
+          updatedAtMs: 1_700_000_000_000,
+        },
+        // Unresolved failure must ALWAYS stay visible
+        {
+          assessmentId: "asm-fail-1",
+          milestoneId: "ms-v12",
+          topic: "topic-1",
+          triggerKind: "step_failed",
+          severity: "critical",
+          conclusion: "V1.2 smoke test failed on export edge case.",
+          decisionNeeded: "Inspect failing test output before continuing.",
+          nextStep: "Review failing step in task detail.",
+          updatedAtMs: 1_700_000_002_000,
+        },
+      ],
+      topicSummaries: [
+        {
+          ...base.topicSummaries[0],
+          key: "ms-v11::topic-1",
+          milestoneId: "ms-v11",
+          latestAssessmentId: "asm-v11-accepted",
+          triggerKind: "milestone_accepted",
+          severity: "attention",
+          conclusion: "V1.1 accepted; V1.2 is already authorized.",
+          decisionNeeded: "Authorize V1.2 now.",
+          nextStep: "Click Authorize V1.2.",
+          historical: true,
+          resolvedReason: "successor_already_authorized",
+        },
+      ],
+      topicDispatches: [
+        {
+          ...base.topicDispatches[0],
+          dispatchKey: "disp-v11-ready",
+          assessmentId: "asm-v11-ready",
+          triggerKind: "milestone_ready_for_integration",
+          conclusion: "V1.1 ready for integration.",
+          decisionNeeded: "Run integration for V1.1 now.",
+          nextStep: "Trigger V1.1 integration.",
+          acknowledged: false,
+        },
+        {
+          ...base.topicDispatches[0],
+          dispatchKey: "disp-v11-feedback",
+          assessmentId: "asm-v11-feedback",
+          triggerKind: "product_feedback",
+          conclusion: "User requested keyboard shortcut polish in V1.2.",
+          decisionNeeded: "Confirm feedback priority.",
+          nextStep: "Incorporate feedback into V1.2.",
+          acknowledged: false,
+        },
+      ],
+      resolvedDispatchReasons: {
+        "disp-v11-ready": "milestone_already_accepted",
+      },
+    });
+
+    render(
+      <LeadFollowUpPanel
+        projectPath="/workspace/demo"
+        repoKey="repo-1"
+        activeTopicId="topic-1"
+        followUp={snap}
+      />,
+    );
+
+    // Unresolved failure and unacknowledged feedback MUST remain visible on main panel
+    expect(screen.getByText(/V1\.2 smoke test failed on export edge case/i)).toBeTruthy();
+    expect(screen.getByText(/User requested keyboard shortcut polish in V1\.2/i)).toBeTruthy();
+
+    // Stale decisionNeeded / nextStep from resolved V1.1 ready & authorize V1.2 MUST NOT render
+    expect(screen.queryByText(/Run integration for V1\.1 now/i)).toBeNull();
+    expect(screen.queryByText(/Trigger V1\.1 integration/i)).toBeNull();
+    expect(screen.queryByText(/Authorize V1\.2 now/i)).toBeNull();
+    expect(screen.queryByText(/Click Authorize V1\.2/i)).toBeNull();
+
+    // Historical records are preserved inside a collapsed <details> marked Historical
+    const toggle = screen.getByText(/Historical records \(2\)/i);
+    const details = toggle.closest("details");
+    expect(details).toBeTruthy();
+    expect(details?.open).toBe(false);
+    expect(screen.getAllByText("Historical").length).toBe(2);
+  });
+
+  it("P5 R2: renders typed live_evidence_invalidated alert with localized copy, direct inspect/re-verify action (no Acknowledge), zero duplicate summary card, expandable >3 critical-first alerts, and collapsed extra cost ledgers", () => {
+    const base = makeSnapshot();
+    const onOpenMilestone = vi.fn();
+    const evId = "live-evidence-invalidated-ms-v11-r2";
+    const snap = makeSnapshot({
+      activeAlerts: [
+        {
+          assessmentId: "asm-att-1",
+          milestoneId: "ms-v12",
+          topic: "topic-1",
+          triggerKind: "product_feedback",
+          severity: "attention",
+          conclusion: "Feedback item 1",
+          decisionNeeded: null,
+          nextStep: "Check item 1",
+          updatedAtMs: 1_700_000_004_000,
+        },
+        {
+          assessmentId: "asm-att-2",
+          milestoneId: "ms-v12",
+          topic: "topic-1",
+          triggerKind: "product_feedback",
+          severity: "attention",
+          conclusion: "Feedback item 2",
+          decisionNeeded: null,
+          nextStep: "Check item 2",
+          updatedAtMs: 1_700_000_003_000,
+        },
+        {
+          assessmentId: "asm-att-3",
+          milestoneId: "ms-v12",
+          topic: "topic-1",
+          triggerKind: "product_feedback",
+          severity: "attention",
+          conclusion: "Feedback item 3",
+          decisionNeeded: null,
+          nextStep: "Check item 3",
+          updatedAtMs: 1_700_000_002_000,
+        },
+        {
+          assessmentId: evId,
+          milestoneId: "ms-v11",
+          topic: "topic-1",
+          triggerKind: "milestone_integration_failed",
+          severity: "critical",
+          conclusion: "RAW_BACKEND_ONLY_SHOULD_BE_LOCALIZED",
+          decisionNeeded: "RAW_DECISION",
+          nextStep: "RAW_NEXT",
+          alertKind: "live_evidence_invalidated",
+          acknowledgeable: false,
+          versionLabel: "V1.1",
+          evidenceReasonCode: "artifact_missing_on_disk",
+          updatedAtMs: 1_700_000_001_000,
+        },
+      ],
+      topicSummaries: [
+        {
+          ...base.topicSummaries[0],
+          key: "ms-v11::topic-1",
+          milestoneId: "ms-v11",
+          topic: "topic-1",
+          latestAssessmentId: evId,
+          triggerKind: "milestone_integration_failed",
+          severity: "critical",
+          conclusion: "RAW_BACKEND_ONLY_SHOULD_BE_LOCALIZED",
+          completedSummary: "V1.1 (2/2)",
+          pendingVerification: "RAW_PENDING_EN",
+          blockers: ["RAW_BLOCKER_EN"],
+          permissionResult: "not_applicable",
+          versionLabel: "V1.1",
+          evidenceReasonCode: "artifact_missing_on_disk",
+        },
+      ],
+      topicDispatches: [],
+      costLedgers: [
+        { ...base.costLedgers[0], rootRequirementId: "req-1", reworkCount: 1, startCount: 1, modelAssessmentCount: 0, updatedAtMs: 3_000 },
+        { ...base.costLedgers[0], rootRequirementId: "req-2", reworkCount: 2, startCount: 2, modelAssessmentCount: 0, updatedAtMs: 2_000 },
+        { ...base.costLedgers[0], rootRequirementId: "req-3", reworkCount: 3, startCount: 3, modelAssessmentCount: 0, updatedAtMs: 1_000 },
+      ],
+    });
+
+    render(
+      <LeadFollowUpPanel
+        projectPath="/workspace/demo"
+        repoKey="repo-1"
+        activeTopicId="topic-1"
+        followUp={snap}
+        onOpenMilestone={onOpenMilestone}
+      />,
+    );
+
+    // 1. Critical evidence-lost alert is sorted FIRST despite older timestamp, uses localized text (not raw dump),
+    //    has direct "Inspect evidence & re-verify" action, and does NOT render Acknowledge for itself.
+    expect(screen.getByText(/V1\.1 controlled integration evidence is invalid/i)).toBeTruthy();
+    expect(screen.getByText(/controlled artifact missing on disk/i)).toBeTruthy();
+    expect(screen.queryByText(/RAW_BACKEND_ONLY_SHOULD_BE_LOCALIZED/)).toBeNull();
+    expect(screen.queryByText(/RAW_BLOCKER_EN/)).toBeNull();
+
+    const inspectBtn = screen.getByRole("button", { name: "Inspect evidence & re-verify" });
+    fireEvent.click(inspectBtn);
+    expect(onOpenMilestone).toHaveBeenCalledWith("ms-v11");
+
+    // Evidence-lost alert row itself must NOT contain an Acknowledge button
+    const evAlertEl = inspectBtn.closest(".lead-followup-alert");
+    expect(evAlertEl?.getAttribute("data-alert-kind")).toBe("live_evidence_invalidated");
+    expect(evAlertEl?.textContent).not.toContain("Acknowledge");
+
+    // No duplicate standalone summary card for the same assessmentId!
+    expect(screen.getAllByText(/V1\.1 \(2\/2\)/)).toHaveLength(1);
+
+    // 2. 4th alert is hidden initially behind "Show 1 more alerts" and becomes visible when expanded!
+    expect(screen.queryByText("Feedback item 3")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 more alerts" }));
+    expect(screen.getByText("Feedback item 3")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show fewer alerts" }));
+    expect(screen.queryByText("Feedback item 3")).toBeNull();
+
+    // 3. Only 1 non-exhausted ledger shown inline; remaining 2 collapsed inside <details>
+    const ledgerDetails = screen.getByText("More cost ledgers (2)").closest("details");
+    expect(ledgerDetails).toBeTruthy();
+    expect(ledgerDetails?.open).toBe(false);
+  });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { NATIVE_TOOL_LABELS, type PipelineEngine } from "../../platform/agent-engine-registry";
@@ -31,6 +31,12 @@ import {
 } from "./pipeline-team";
 import "./milestone-planner.css";
 
+export interface MilestoneInspectRequest {
+  repoKey: string;
+  milestoneId: string;
+  nonce: number;
+}
+
 interface MilestonePlannerProps {
   projectPath: string;
   repoKey: string;
@@ -45,6 +51,8 @@ interface MilestonePlannerProps {
   baseCommit?: string | null;
   policy?: PipelinePolicy;
   milestones: readonly MilestoneGraph[];
+  requestedMilestone?: MilestoneInspectRequest | null;
+  onConsumeRequestedMilestone?: (nonce: number) => void;
   onChanged?: () => void;
 }
 
@@ -219,12 +227,34 @@ export function MilestonePlanner({
   baseCommit,
   policy,
   milestones,
+  requestedMilestone,
+  onConsumeRequestedMilestone,
   onChanged,
 }: MilestonePlannerProps) {
   const { t, locale } = useI18n();
-  const [selectedId, setSelectedId] = useState<string | null>(milestones[0]?.milestone.id ?? null);
+  const plannerRef = useRef<HTMLElement>(null);
+  const initialRequestedTarget =
+    requestedMilestone &&
+    requestedMilestone.repoKey === repoKey &&
+    milestones.some(
+      item =>
+        item.milestone.id === requestedMilestone.milestoneId &&
+        item.milestone.repoKey === repoKey,
+    )
+      ? requestedMilestone.milestoneId
+      : null;
+  const [trackedRepoKey, setTrackedRepoKey] = useState(repoKey);
+  const [handledRequestKey, setHandledRequestKey] = useState<string | null>(null);
+  const [scrollTargetNonce, setScrollTargetNonce] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    initialRequestedTarget ?? milestones[0]?.milestone.id ?? null,
+  );
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<DraftFormState | null>(null);
+  const [pendingSwitchTarget, setPendingSwitchTarget] = useState<{
+    id: string;
+    versionLabel: string;
+  } | null>(null);
   const [authLevel, setAuthLevel] = useState<"L1" | "L2" | "L3" | "L4">(defaultLevel ?? "L2");
   const [authBudget, setAuthBudget] = useState(2);
   const [customTeam, setCustomTeam] = useState<PipelineCollaboration | null>(null);
@@ -236,6 +266,62 @@ export function MilestonePlanner({
   const [depFrom, setDepFrom] = useState("");
   const [depTo, setDepTo] = useState("");
   const [depKind, setDepKind] = useState<"artifact_ready" | "evidence_ready">("artifact_ready");
+
+  if (trackedRepoKey !== repoKey) {
+    setTrackedRepoKey(repoKey);
+    setHandledRequestKey(null);
+    setScrollTargetNonce(null);
+    setSelectedId(initialRequestedTarget ?? milestones[0]?.milestone.id ?? null);
+    setEditing(false);
+    setForm(null);
+    setPendingSwitchTarget(null);
+    setPendingAuth(null);
+    setCustomTeam(null);
+    setError(null);
+    setNotice(null);
+  }
+
+  const activeRequestKey =
+    requestedMilestone && requestedMilestone.repoKey === repoKey
+      ? `${requestedMilestone.repoKey}:${requestedMilestone.milestoneId}:${requestedMilestone.nonce}`
+      : null;
+
+  if (activeRequestKey && requestedMilestone && handledRequestKey !== activeRequestKey) {
+    setHandledRequestKey(activeRequestKey);
+    const target = milestones.find(
+      item =>
+        item.milestone.id === requestedMilestone.milestoneId &&
+        item.milestone.repoKey === repoKey,
+    );
+    if (!target) {
+      setNotice(t("leadUx.milestone.targetMissing"));
+    } else if (editing && form) {
+      setPendingSwitchTarget({
+        id: target.milestone.id,
+        versionLabel: target.milestone.versionLabel,
+      });
+      setNotice(t("leadUx.milestone.unsavedFormGuard", { version: target.milestone.versionLabel }));
+      setScrollTargetNonce(requestedMilestone.nonce);
+    } else {
+      setSelectedId(target.milestone.id);
+      setPendingSwitchTarget(null);
+      setPendingAuth(null);
+      setCustomTeam(null);
+      setError(null);
+      setNotice(null);
+      setScrollTargetNonce(requestedMilestone.nonce);
+    }
+  }
+
+  useEffect(() => {
+    if (!requestedMilestone || requestedMilestone.repoKey !== repoKey) return;
+    onConsumeRequestedMilestone?.(requestedMilestone.nonce);
+  }, [onConsumeRequestedMilestone, repoKey, requestedMilestone]);
+
+  useEffect(() => {
+    if (scrollTargetNonce === null) return;
+    plannerRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [scrollTargetNonce]);
 
   const engines = useMemo(
     () => teamChoices?.engines ?? availableEngines ?? [],
@@ -725,7 +811,12 @@ export function MilestonePlanner({
     activeGraph.milestone.authorizedRevision != null;
 
   return (
-    <section className="milestone-planner" aria-label={t("milestone.title")}>
+    <section
+      ref={plannerRef}
+      className="milestone-planner"
+      aria-label={t("milestone.title")}
+      data-milestone-id={activeGraph?.milestone.id}
+    >
       <div className="milestone-planner-bar">
         <div className="milestone-version-tabs" role="group" aria-label={t("milestone.versions")}>
           <strong>{t("milestone.title")}</strong>
@@ -734,13 +825,28 @@ export function MilestonePlanner({
               key={item.milestone.id}
               type="button"
               className="milestone-version-tab"
+              aria-label={`${item.milestone.versionLabel} ${t(`milestone.status.${item.summary.status}`)}`}
               aria-pressed={!editing && activeGraph?.milestone.id === item.milestone.id}
               onClick={() => {
+                if (editing && form) {
+                  setPendingSwitchTarget({
+                    id: item.milestone.id,
+                    versionLabel: item.milestone.versionLabel,
+                  });
+                  setNotice(
+                    t("leadUx.milestone.unsavedFormGuard", {
+                      version: item.milestone.versionLabel,
+                    }),
+                  );
+                  return;
+                }
                 setSelectedId(item.milestone.id);
+                setPendingSwitchTarget(null);
                 setEditing(false);
                 setPendingAuth(null);
                 setCustomTeam(null);
                 setError(null);
+                setNotice(null);
               }}
             >
               <span>{item.milestone.versionLabel}</span>
@@ -782,7 +888,43 @@ export function MilestonePlanner({
           {error}
         </p>
       )}
-      {notice && <p role="status">{notice}</p>}
+      {notice && (
+        <div role="status" className="milestone-actions">
+          <span>{notice}</span>
+          {editing && pendingSwitchTarget && (
+            <>
+              <Button
+                size="small"
+                variant="secondary"
+                onClick={() => {
+                  setSelectedId(pendingSwitchTarget.id);
+                  setEditing(false);
+                  setForm(null);
+                  setPendingSwitchTarget(null);
+                  setPendingAuth(null);
+                  setCustomTeam(null);
+                  setError(null);
+                  setNotice(null);
+                }}
+              >
+                {t("leadUx.milestone.discardAndSwitch", {
+                  version: pendingSwitchTarget.versionLabel,
+                })}
+              </Button>
+              <Button
+                size="small"
+                variant="ghost"
+                onClick={() => {
+                  setPendingSwitchTarget(null);
+                  setNotice(null);
+                }}
+              >
+                {t("leadUx.milestone.keepEditing")}
+              </Button>
+            </>
+          )}
+        </div>
+      )}
 
       {!editing && !activeGraph && <small>{t("milestone.emptyHint")}</small>}
 

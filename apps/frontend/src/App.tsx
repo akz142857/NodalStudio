@@ -12,7 +12,7 @@ import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane"
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
 import { performScopedSelectAll } from "./components/editor-selection";
-import { DocsContext, type DocOffer, type DocUpdate } from "./components/docs/handoff";
+import { DocsContext, type DocOffer, type DocTaskReturnTarget, type DocUpdate } from "./components/docs/handoff";
 import type { Session as DocsSession } from "./components/docs/session";
 import type { TaskSource } from "./platform/docs";
 import type { AgentPromptRequest } from "./components/agents/AgentsWorkspace";
@@ -389,6 +389,7 @@ export function App() {
   const [docsSession, registerDocs] = useState<DocsSession>();
   const [docOffer, setDocOffer] = useState<DocOffer>();
   const [locateDoc, setLocateDoc] = useState<TaskSource>();
+  const [docsReturnTask, setDocsReturnTask] = useState<DocTaskReturnTarget>();
   const [docsReply, setDocsReply] = useState<{ text: string; update?: DocUpdate }>();
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [agentsMounted, setAgentsMounted] = useState(false);
@@ -439,6 +440,14 @@ export function App() {
   const createdAgentDatabaseNonce = useRef(0);
   const [openAgentConversation, setOpenAgentConversation] = useState<{ session: LocalAgentSession; nonce: number } | null>(null);
   const openAgentConversationNonce = useRef(0);
+  const [openAgentTaskRequest, setOpenAgentTaskRequest] = useState<{
+    repoKey: string;
+    taskId: string;
+    revision: number;
+    title?: string;
+    nonce: number;
+  } | null>(null);
+  const openAgentTaskNonce = useRef(0);
   const agentDatabaseChoices = useMemo(() => dataSources
     .filter((source) => !isServerConnection(source) && !source.connectionSync?.pending
       && (!source.serverSourceId || dataSources.some((server) => server.id === source.serverSourceId && !server.connectionSync?.pending)))
@@ -2136,8 +2145,15 @@ export function App() {
     setWorktreeInspectRequest({ repoKey: managedRepoKey, path, nonce: worktreeInspectNonce.current });
     switchWorkspace("agents");
   }
-  function openManagedWorktreeChanges(path: string, view: "local" | "branch" | "auto") {
+  function openManagedWorktreeChanges(
+    path: string,
+    view: "local" | "branch" | "auto",
+    originTask?: DocTaskReturnTarget,
+  ) {
     if (!managedRepoKey || !hasCodeWorkspace) return;
+    setDocsReturnTask(
+      originTask && originTask.repo === managedRepoKey ? originTask : undefined,
+    );
     externalTaskModalNonceRef.current += 1;
     setExternalTaskModalRequest({
       kind: "worktreeChanges",
@@ -2147,10 +2163,17 @@ export function App() {
     openCodeReview();
   }
   function handleOpenActiveTaskChanges(task: AgentTaskRecord) {
+    const originTask: DocTaskReturnTarget = {
+      repo: task.repoKey,
+      taskId: task.id,
+      revision: task.revision,
+      title: task.title,
+    };
     if (task.deviceWorktreePath) {
-      openManagedWorktreeChanges(task.deviceWorktreePath, "local");
+      openManagedWorktreeChanges(task.deviceWorktreePath, "local", originTask);
       return;
     }
+    setDocsReturnTask(originTask.repo === managedRepoKey ? originTask : undefined);
     requestExternalTaskModal("changes", task);
   }
   function openTerminal() {
@@ -2804,7 +2827,25 @@ export function App() {
         } : input });
         switchWorkspace("docs");
       },
-      openDocs: source => { setLocateDoc(source); switchWorkspace("docs"); },
+      openDocs: (source, returnTo) => {
+        setLocateDoc(source);
+        setDocsReturnTask(returnTo && returnTo.repo === managedRepoKey ? returnTo : undefined);
+        switchWorkspace("docs");
+      },
+      returnTask: docsReturnTask,
+      returnToTask: target => {
+        if (!managedRepoKey || target.repo !== managedRepoKey) return;
+        setDocsReturnTask(undefined);
+        openAgentTaskNonce.current += 1;
+        setOpenAgentTaskRequest({
+          repoKey: target.repo,
+          taskId: target.taskId,
+          revision: target.revision,
+          title: target.title,
+          nonce: openAgentTaskNonce.current,
+        });
+        switchWorkspace("agents");
+      },
       forward: offer => {
         if (!managedRepoKey || offer.source.repo !== managedRepoKey) return false;
         if (offer.kind === "chat" && !sendPromptToAgent({source:"docs", docsId:offer.source.id,
@@ -3589,6 +3630,8 @@ export function App() {
                 onConsumeCreatedDatabase={(nonce) => setCreatedAgentDatabase((current) => current?.nonce === nonce ? null : current)}
                 openConversationRequest={openAgentConversation}
                 onConsumeOpenConversation={(nonce) => setOpenAgentConversation((current) => current?.nonce === nonce ? null : current)}
+                openTaskRequest={openAgentTaskRequest}
+                onConsumeOpenTask={(nonce) => setOpenAgentTaskRequest((current) => current?.nonce === nonce ? null : current)}
                 snapshot={snapshot}
                 isLatestSnapshot={Boolean(snapshot && recentSnapshots.data?.[0] === snapshot.id)}
                 historyPreview={historyPreview}

@@ -60,8 +60,14 @@ export interface LeadFollowUpTopicSummary {
   nextStep: string;
   permissionResult: string;
   usedModel: boolean;
+  historical?: boolean;
+  resolvedReason?: string | null;
+  versionLabel?: string | null;
+  evidenceReasonCode?: string | null;
   updatedAtMs: number;
 }
+
+export type LeadFollowUpAlertKind = "persisted" | "live_evidence_invalidated";
 
 export interface LeadFollowUpAlert {
   assessmentId: string;
@@ -72,6 +78,10 @@ export interface LeadFollowUpAlert {
   conclusion: string;
   decisionNeeded: string | null;
   nextStep: string;
+  alertKind?: LeadFollowUpAlertKind;
+  acknowledgeable?: boolean;
+  versionLabel?: string | null;
+  evidenceReasonCode?: string | null;
   updatedAtMs: number;
 }
 
@@ -157,6 +167,7 @@ export interface LeadFollowUpSnapshot {
   topicSummaries: LeadFollowUpTopicSummary[];
   activeAlerts: LeadFollowUpAlert[];
   topicDispatches: LeadTopicDispatchRecord[];
+  resolvedDispatchReasons?: Record<string, string>;
   recentAssessments: LeadAssessmentRecord[];
   costLedgers: RequirementCostLedger[];
   metrics: FollowUpMetricsSnapshot;
@@ -235,6 +246,38 @@ export function permissionResultMessageKey(raw: string): LeadFollowUpPermissionK
     return "leadFollowUp.permission.staleAuthority";
   }
   return "leadFollowUp.permission.blocked";
+}
+
+export type EvidenceLostReasonKey =
+  | "leadUx.evidenceLost.reason.artifact_missing_on_disk"
+  | "leadUx.evidenceLost.reason.missing_controlled_artifact"
+  | "leadUx.evidenceLost.reason.integration_evidence_lost";
+
+export function isEvidenceLostAlert(alert: {
+  alertKind?: LeadFollowUpAlertKind;
+  acknowledgeable?: boolean;
+  assessmentId?: string;
+  evidenceReasonCode?: string | null;
+}): boolean {
+  return (
+    alert.alertKind === "live_evidence_invalidated" ||
+    alert.acknowledgeable === false ||
+    Boolean(alert.evidenceReasonCode) ||
+    Boolean(alert.assessmentId?.startsWith("live-evidence-invalidated-"))
+  );
+}
+
+export function evidenceLostReasonMessageKey(
+  reasonCode?: string | null,
+): EvidenceLostReasonKey {
+  switch (reasonCode) {
+    case "artifact_missing_on_disk":
+      return "leadUx.evidenceLost.reason.artifact_missing_on_disk";
+    case "missing_controlled_artifact":
+      return "leadUx.evidenceLost.reason.missing_controlled_artifact";
+    default:
+      return "leadUx.evidenceLost.reason.integration_evidence_lost";
+  }
 }
 
 export type LeadFollowUpTriggerKey =

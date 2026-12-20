@@ -10,8 +10,10 @@ import {
 import {
   acknowledgeLeadFollowUpAlert,
   authorizeRequirementExtraBudget,
+  evidenceLostReasonMessageKey,
   formatDurationCompact,
   formatLedgerTokens,
+  isEvidenceLostAlert,
   isLedgerBudgetExhausted,
   permissionResultMessageKey,
   setAgentLeadFollowUpControl,
@@ -29,6 +31,7 @@ interface Props {
   leadModel?: string | null;
   availableEngines?: readonly AgentNativeTool[];
   followUp?: LeadFollowUpSnapshot;
+  onOpenMilestone?: (milestoneId?: string | null) => void;
   onChanged?: () => void;
 }
 
@@ -42,12 +45,14 @@ export function LeadFollowUpPanel({
   leadModel,
   availableEngines,
   followUp,
+  onOpenMilestone,
   onChanged,
 }: Props) {
   const { t } = useI18n();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showModelConfig, setShowModelConfig] = useState(false);
+  const [showAllAlerts, setShowAllAlerts] = useState(false);
 
   const readOnlyEngines = useMemo(() => {
     const set = new Set<ReviewEngine>();
@@ -80,6 +85,7 @@ export function LeadFollowUpPanel({
   if (trackedRepoKey !== repoKey) {
     setTrackedRepoKey(repoKey);
     setShowModelConfig(false);
+    setShowAllAlerts(false);
     setConsentChecked(false);
     setError(null);
     setSelectedEngine(followUp?.consumer.approvedEngine ?? defaultReadOnlyEngine);
@@ -90,6 +96,23 @@ export function LeadFollowUpPanel({
   const isNewTopic = activeTopicId === "new";
   const isSpecificTopic = Boolean(activeTopicId && activeTopicId !== "all" && activeTopicId !== "new");
 
+  const resolvedDispatchReasons = useMemo(
+    () => followUp?.resolvedDispatchReasons ?? {},
+    [followUp],
+  );
+
+  const resolvedAssessmentIds = useMemo(() => {
+    const set = new Set<string>();
+    if (!followUp || !isRepoMatch) return set;
+    for (const dispatch of followUp.topicDispatches ?? []) {
+      if (dispatch.repoKey !== repoKey) continue;
+      if (dispatch.acknowledged || Boolean(resolvedDispatchReasons[dispatch.dispatchKey])) {
+        set.add(dispatch.assessmentId);
+      }
+    }
+    return set;
+  }, [followUp, isRepoMatch, repoKey, resolvedDispatchReasons]);
+
   const summaries = useMemo(() => {
     if (!followUp || !isRepoMatch || isNewTopic) return [];
     const list = followUp.topicSummaries;
@@ -99,39 +122,138 @@ export function LeadFollowUpPanel({
     return list.filter(item => item.topic === activeTopicId).slice(0, 4);
   }, [followUp, isRepoMatch, isNewTopic, isSpecificTopic, activeTopicId]);
 
-  const activeAlerts = useMemo(() => {
+  const activeSummaries = useMemo(
+    () => summaries.filter(item => !item.historical),
+    [summaries],
+  );
+
+  const historicalSummaries = useMemo(
+    () => summaries.filter(item => Boolean(item.historical)),
+    [summaries],
+  );
+
+  const allActiveAlerts = useMemo(() => {
     if (!followUp || !isRepoMatch || isNewTopic) return [];
-    const list = followUp.activeAlerts;
-    if (!isSpecificTopic) {
-      return list.slice(0, 3);
-    }
-    return list.filter(item => item.topic === activeTopicId).slice(0, 3);
-  }, [followUp, isRepoMatch, isNewTopic, isSpecificTopic, activeTopicId]);
+    const list = followUp.activeAlerts.filter(
+      item => !resolvedAssessmentIds.has(item.assessmentId),
+    );
+    const filtered = isSpecificTopic
+      ? list.filter(item => item.topic === activeTopicId)
+      : list;
+    return [...filtered].sort((a, b) => {
+      const sevDiff = Number(a.severity !== "critical") - Number(b.severity !== "critical");
+      if (sevDiff !== 0) return sevDiff;
+      return b.updatedAtMs - a.updatedAtMs;
+    });
+  }, [followUp, isRepoMatch, isNewTopic, isSpecificTopic, activeTopicId, resolvedAssessmentIds]);
+
+  const activeAlerts = useMemo(
+    () => (showAllAlerts ? allActiveAlerts : allActiveAlerts.slice(0, 3)),
+    [allActiveAlerts, showAllAlerts],
+  );
+  const hiddenAlertCount = Math.max(0, allActiveAlerts.length - activeAlerts.length);
+
+  const allActiveAlertIds = useMemo(
+    () => new Set(allActiveAlerts.map(alert => alert.assessmentId)),
+    [allActiveAlerts],
+  );
+
+  const summaryByAssessmentId = useMemo(
+    () => new Map(activeSummaries.map(summary => [summary.latestAssessmentId, summary])),
+    [activeSummaries],
+  );
+
+  const standaloneActiveSummaries = useMemo(
+    () => activeSummaries.filter(summary => !allActiveAlertIds.has(summary.latestAssessmentId)),
+    [activeSummaries, allActiveAlertIds],
+  );
 
   const dispatches = useMemo(() => {
     if (!followUp || !isRepoMatch || isNewTopic) return [];
     const list = (followUp.topicDispatches ?? []).filter(d => d.repoKey === repoKey);
     const filtered = isSpecificTopic ? list.filter(d => d.topic === activeTopicId) : list;
     const summaryIds = new Set(summaries.map(s => s.latestAssessmentId));
-    return filtered.filter(d => !summaryIds.has(d.assessmentId)).slice(0, 4);
-  }, [followUp, isRepoMatch, isNewTopic, isSpecificTopic, activeTopicId, repoKey, summaries]);
+    return filtered.filter(
+      d => !summaryIds.has(d.assessmentId) && !allActiveAlertIds.has(d.assessmentId),
+    ).slice(0, 8);
+  }, [followUp, isRepoMatch, isNewTopic, isSpecificTopic, activeTopicId, repoKey, summaries, allActiveAlertIds]);
+
+  const activeDispatches = useMemo(
+    () =>
+      dispatches
+        .filter(d => !d.acknowledged && !resolvedDispatchReasons[d.dispatchKey])
+        .slice(0, 4),
+    [dispatches, resolvedDispatchReasons],
+  );
+
+  const historicalItems = useMemo(() => {
+    const items: Array<{
+      id: string;
+      triggerKind: string;
+      conclusion: string;
+      completedSummary: string | null;
+      updatedAtMs: number;
+    }> = [];
+    const seen = new Set<string>(allActiveAlertIds);
+    for (const summary of historicalSummaries) {
+      if (seen.has(summary.latestAssessmentId)) continue;
+      seen.add(summary.latestAssessmentId);
+      items.push({
+        id: summary.key,
+        triggerKind: summary.triggerKind,
+        conclusion: summary.conclusion,
+        completedSummary: summary.completedSummary,
+        updatedAtMs: summary.updatedAtMs,
+      });
+    }
+    for (const dispatch of dispatches) {
+      if (!dispatch.acknowledged && !resolvedDispatchReasons[dispatch.dispatchKey]) continue;
+      if (seen.has(dispatch.assessmentId)) continue;
+      seen.add(dispatch.assessmentId);
+      items.push({
+        id: dispatch.dispatchKey,
+        triggerKind: dispatch.triggerKind,
+        conclusion: dispatch.conclusion,
+        completedSummary: dispatch.completedSummary,
+        updatedAtMs: dispatch.updatedAtMs,
+      });
+    }
+    return items.slice(0, 6);
+  }, [historicalSummaries, dispatches, resolvedDispatchReasons, allActiveAlertIds]);
 
   const ledgers = useMemo(() => {
     if (!followUp || !isRepoMatch || isNewTopic) return [];
     const list = followUp.costLedgers.filter(item => item.repoKey === repoKey);
-    if (!isSpecificTopic) {
-      return list.slice(0, 3);
-    }
-    return list.filter(item => item.topic === activeTopicId).slice(0, 3);
+    const scoped = isSpecificTopic
+      ? list.filter(item => item.topic === activeTopicId)
+      : list;
+    return [...scoped]
+      .sort((a, b) => {
+        const exhDiff = Number(isLedgerBudgetExhausted(b)) - Number(isLedgerBudgetExhausted(a));
+        if (exhDiff !== 0) return exhDiff;
+        return b.updatedAtMs - a.updatedAtMs;
+      })
+      .slice(0, 3);
   }, [followUp, isRepoMatch, isNewTopic, isSpecificTopic, activeTopicId, repoKey]);
+
+  const primaryLedgers = useMemo(() => {
+    const exhausted = ledgers.filter(item => isLedgerBudgetExhausted(item));
+    return exhausted.length > 0 ? exhausted : ledgers.slice(0, 1);
+  }, [ledgers]);
+
+  const extraLedgers = useMemo(() => {
+    const shownIds = new Set(primaryLedgers.map(item => item.rootRequirementId));
+    return ledgers.filter(item => !shownIds.has(item.rootRequirementId));
+  }, [ledgers, primaryLedgers]);
 
   if (!followUp || !isRepoMatch) return null;
 
   const { consumer, pendingOutboxCount } = followUp;
   const hasTopicContent =
     activeAlerts.length > 0 ||
-    summaries.length > 0 ||
-    dispatches.length > 0 ||
+    activeSummaries.length > 0 ||
+    activeDispatches.length > 0 ||
+    historicalItems.length > 0 ||
     ledgers.length > 0;
   const hasContent =
     hasTopicContent ||
@@ -409,48 +531,130 @@ export function LeadFollowUpPanel({
           aria-live="polite"
           aria-label={t("leadFollowUp.alertsHeading")}
         >
-          {activeAlerts.map(alert => (
-            <div
-              key={alert.assessmentId}
-              className="lead-followup-alert"
-              data-severity={alert.severity}
-            >
-              <div className="lead-followup-alert-body">
-                <strong>
-                  {t(
-                    alert.severity === "critical"
-                      ? "leadFollowUp.severity.critical"
-                      : "leadFollowUp.severity.attention",
+          {activeAlerts.map(alert => {
+            const evidenceLost = isEvidenceLostAlert(alert);
+            const canAcknowledge = !evidenceLost && alert.acknowledgeable !== false;
+            const linkedSummary = summaryByAssessmentId.get(alert.assessmentId);
+            const permKey = linkedSummary
+              ? permissionResultMessageKey(linkedSummary.permissionResult)
+              : null;
+            const version = alert.versionLabel || linkedSummary?.versionLabel || "—";
+            const conclusionText = evidenceLost
+              ? t("leadUx.evidenceLost.conclusion", {
+                  version,
+                  reason: t(
+                    evidenceLostReasonMessageKey(
+                      alert.evidenceReasonCode ?? linkedSummary?.evidenceReasonCode,
+                    ),
+                  ),
+                })
+              : alert.conclusion;
+            const decisionText = evidenceLost
+              ? t("leadUx.evidenceLost.decisionNeeded", { version })
+              : alert.decisionNeeded;
+            const nextStepText = evidenceLost
+              ? t("leadUx.evidenceLost.nextStep", { version })
+              : alert.nextStep;
+            return (
+              <div
+                key={alert.assessmentId}
+                className="lead-followup-alert"
+                data-severity={alert.severity}
+                data-alert-kind={evidenceLost ? "live_evidence_invalidated" : "persisted"}
+              >
+                <div className="lead-followup-alert-body">
+                  <div className="lead-followup-card-head">
+                    <strong>
+                      {t(
+                        alert.severity === "critical"
+                          ? "leadFollowUp.severity.critical"
+                          : "leadFollowUp.severity.attention",
+                      )}
+                      {" · "}
+                      {t(triggerKindMessageKey(alert.triggerKind))}
+                    </strong>
+                    {permKey && <small>{t(permKey)}</small>}
+                  </div>
+                  <span>{conclusionText}</span>
+                  {linkedSummary && (
+                    <div className="lead-followup-card-meta">
+                      {linkedSummary.completedSummary && (
+                        <span>
+                          {t("leadFollowUp.completedLabel", {
+                            text: linkedSummary.completedSummary,
+                          })}
+                        </span>
+                      )}
+                      {!evidenceLost && linkedSummary.pendingVerification && (
+                        <span>
+                          {t("leadFollowUp.pendingVerificationLabel", {
+                            text: linkedSummary.pendingVerification,
+                          })}
+                        </span>
+                      )}
+                    </div>
                   )}
-                  {" · "}
-                  {t(triggerKindMessageKey(alert.triggerKind))}
-                </strong>
-                <span>{alert.conclusion}</span>
-                {alert.decisionNeeded && (
-                  <small>
-                    {t("leadFollowUp.decisionNeededLabel", { text: alert.decisionNeeded })}
-                  </small>
-                )}
-                {alert.nextStep && (
-                  <small>{t("leadFollowUp.nextStepLabel", { text: alert.nextStep })}</small>
-                )}
+                  {!evidenceLost && linkedSummary && linkedSummary.blockers.length > 0 && (
+                    <ul className="lead-followup-blockers">
+                      {linkedSummary.blockers.slice(0, 3).map((blocker, idx) => (
+                        <li key={`${linkedSummary.key}-b-${idx}`}>{blocker}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {decisionText && (
+                    <small>
+                      {t("leadFollowUp.decisionNeededLabel", { text: decisionText })}
+                    </small>
+                  )}
+                  {nextStepText && (
+                    <small>{t("leadFollowUp.nextStepLabel", { text: nextStepText })}</small>
+                  )}
+                </div>
+                <div className="lead-followup-alert-actions">
+                  {evidenceLost && onOpenMilestone && (
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={busyKey !== null}
+                      onClick={() => onOpenMilestone(alert.milestoneId)}
+                    >
+                      {t("leadUx.action.inspectEvidence")}
+                    </Button>
+                  )}
+                  {canAcknowledge && (
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      disabled={busyKey !== null}
+                      onClick={() => void dismissAlert(alert.assessmentId)}
+                    >
+                      {t("leadFollowUp.action.acknowledge")}
+                    </Button>
+                  )}
+                </div>
               </div>
+            );
+          })}
+          {allActiveAlerts.length > 3 && (
+            <div className="lead-followup-controls">
               <Button
                 size="small"
                 variant="ghost"
-                disabled={busyKey !== null}
-                onClick={() => void dismissAlert(alert.assessmentId)}
+                aria-expanded={showAllAlerts}
+                onClick={() => setShowAllAlerts(prev => !prev)}
               >
-                {t("leadFollowUp.action.acknowledge")}
+                {showAllAlerts
+                  ? t("leadUx.alerts.showLess")
+                  : t("leadUx.alerts.showMore", { count: hiddenAlertCount })}
               </Button>
             </div>
-          ))}
+          )}
         </div>
       )}
 
-      {summaries.length > 0 && (
+      {standaloneActiveSummaries.length > 0 && (
         <div className="lead-followup-summaries">
-          {summaries.map(summary => {
+          {standaloneActiveSummaries.map(summary => {
             const permKey = permissionResultMessageKey(summary.permissionResult);
             return (
               <article
@@ -489,9 +693,9 @@ export function LeadFollowUpPanel({
         </div>
       )}
 
-      {dispatches.length > 0 && (
+      {activeDispatches.length > 0 && (
         <div className="lead-followup-summaries" aria-label={t("leadFollowUp.dispatchesHeading")}>
-          {dispatches.map(dispatch => (
+          {activeDispatches.map(dispatch => (
             <article
               key={dispatch.dispatchKey}
               className="lead-followup-card"
@@ -514,9 +718,33 @@ export function LeadFollowUpPanel({
         </div>
       )}
 
+      {historicalItems.length > 0 && (
+        <details className="lead-followup-history">
+          <summary>{t("leadUx.history.toggle", { count: historicalItems.length })}</summary>
+          <div className="lead-followup-history-list">
+            {historicalItems.map(item => (
+              <article key={item.id} className="lead-followup-card" data-historical="true">
+                <div className="lead-followup-card-head">
+                  <strong>{t(triggerKindMessageKey(item.triggerKind))}</strong>
+                  <span className="lead-followup-badge" data-state="historical">
+                    {t("leadUx.history.badge")}
+                  </span>
+                </div>
+                <div>{item.conclusion}</div>
+                {item.completedSummary && (
+                  <div className="lead-followup-card-meta">
+                    <span>{t("leadFollowUp.completedLabel", { text: item.completedSummary })}</span>
+                  </div>
+                )}
+              </article>
+            ))}
+          </div>
+        </details>
+      )}
+
       {ledgers.length > 0 && (
         <div className="lead-followup-ledgers" aria-label={t("leadFollowUp.costHeading")}>
-          {ledgers.map(ledger => {
+          {primaryLedgers.map(ledger => {
             const reworkCap = ledger.maxReworkLimit + ledger.extraBudgetAuthorized;
             const startCap = ledger.maxStartLimit + ledger.extraBudgetAuthorized * 2;
             const assessmentCap = ledger.maxAssessmentLimit + ledger.extraBudgetAuthorized;
@@ -575,6 +803,54 @@ export function LeadFollowUpPanel({
               </div>
             );
           })}
+          {extraLedgers.length > 0 && (
+            <details className="lead-followup-history">
+              <summary>{t("leadUx.cost.moreLedgers", { count: extraLedgers.length })}</summary>
+              <div className="lead-followup-history-list">
+                {extraLedgers.map(ledger => {
+                  const reworkCap = ledger.maxReworkLimit + ledger.extraBudgetAuthorized;
+                  const startCap = ledger.maxStartLimit + ledger.extraBudgetAuthorized * 2;
+                  const assessmentCap = ledger.maxAssessmentLimit + ledger.extraBudgetAuthorized;
+                  const tokenText = formatLedgerTokens(
+                    ledger,
+                    t("leadFollowUp.tokens.unknown"),
+                    t(`leadFollowUp.tokenSource.${ledger.tokenSource}`),
+                  );
+                  return (
+                    <div key={ledger.rootRequirementId} className="lead-followup-ledger-row">
+                      <div className="lead-followup-ledger-metrics">
+                        <span>{t("leadFollowUp.cost.runs", { count: ledger.runCount })}</span>
+                        <span>
+                          {t("leadFollowUp.cost.rework", {
+                            used: ledger.reworkCount,
+                            limit: reworkCap,
+                          })}
+                        </span>
+                        <span>
+                          {t("leadFollowUp.cost.starts", {
+                            used: ledger.startCount,
+                            limit: startCap,
+                          })}
+                        </span>
+                        <span>
+                          {t("leadFollowUp.cost.assessments", {
+                            used: ledger.modelAssessmentCount,
+                            limit: assessmentCap,
+                          })}
+                        </span>
+                        <span>
+                          {t("leadFollowUp.cost.duration", {
+                            value: formatDurationCompact(ledger.totalDurationMs),
+                          })}
+                        </span>
+                        <span>{t("leadFollowUp.cost.tokens", { value: tokenText })}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          )}
         </div>
       )}
     </section>

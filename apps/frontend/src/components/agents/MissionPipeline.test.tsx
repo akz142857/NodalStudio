@@ -1047,7 +1047,12 @@ it("routes worker and activity actions to the selected task and checkout", async
   fireEvent.click(workers.getByRole("button", { name: /Export/ }));
   expect(open).toHaveBeenCalledWith(task);
   fireEvent.click(workers.getByRole("button", { name: "Changes" }));
-  expect(changes).toHaveBeenCalledWith("/workspace/task", "auto");
+  expect(changes).toHaveBeenCalledWith("/workspace/task", "auto", {
+    repo: "repo",
+    revision: 1,
+    taskId: "task",
+    title: "Export",
+  });
   fireEvent.click(within(screen.getByRole("log")).getByRole("button", { name: "Export" }));
   expect(open).toHaveBeenCalledTimes(2);
 });

@@ -5,6 +5,7 @@ import { pipelineRunDisplayState, type PipelineRun } from "../../platform/agent-
 import type { LocalAgentSession } from "../../platform/local-agent-sessions";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
+import type { DocTaskReturnTarget } from "../docs/handoff";
 import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import { PipelineConversationButton } from "./PipelineConversationButton";
 import { PipelineTokenUsage } from "./PipelineTokenUsage";
@@ -25,7 +26,11 @@ export interface PipelineMonitorProps {
   status: string;
   onFilter: (engine: string, status: string) => void;
   onOpenTask: (task: AgentTaskRecord) => void;
-  onOpenChanges?: (path: string, view: "local" | "branch" | "auto") => void;
+  onOpenChanges?: (
+    path: string,
+    view: "local" | "branch" | "auto",
+    originTask?: DocTaskReturnTarget,
+  ) => void;
   onOpenConversation?: (session: LocalAgentSession) => void;
 }
 
@@ -112,7 +117,13 @@ export function ProjectPipelineOverview({
               {onOpenConversation && <PipelineConversationButton projectPath={projectPath} compact
                 repoKey={repoKey} run={run} onOpen={onOpenConversation} />}
               {onOpenChanges && <Button size="small" variant="ghost" title={t("activeTask.openChanges")}
-                aria-label={t("activeTask.openChanges")} onClick={() => onOpenChanges(path, "auto")}>
+                aria-label={t("activeTask.openChanges")} onClick={() => onOpenChanges(
+                  path,
+                  "auto",
+                  task
+                    ? { repo: task.repoKey, taskId: task.id, revision: task.revision, title: task.title }
+                    : undefined,
+                )}>
                 <ActionIcon name="diff" />
               </Button>}
             </div>

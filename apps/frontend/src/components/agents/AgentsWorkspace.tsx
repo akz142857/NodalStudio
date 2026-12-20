@@ -4,7 +4,7 @@ import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRe
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { DOCS_CONTEXT_LIMIT } from "../docs/sources";
 import { useDocSuggestions } from "./use-doc-suggestions";
-import { checkDocs, snapshotDoc, type DocSource, DocsContext } from "../docs/handoff";
+import { checkDocs, snapshotDoc, type DocSource, type DocTaskReturnTarget, DocsContext } from "../docs/handoff";
 import { HandoffReview } from "./HandoffReview";
 import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -522,6 +522,8 @@ export function AgentsWorkspace({
   onConsumeCreatedDatabase,
   openConversationRequest,
   onConsumeOpenConversation,
+  openTaskRequest,
+  onConsumeOpenTask,
   isLatestSnapshot = true,
   historyPreview = false,
   semantics: workspaceSemantics,
@@ -537,6 +539,7 @@ export function AgentsWorkspace({
   onConsumeWorktreeInspect,
   onOpenWorktreeChanges,
   onOpenModelComparison,
+  onOpenModelSettings,
   onOpenInTerminal,
   onOpenSqlInQuery: onOpenWorkspaceSql,
   onRunInTerminal,
@@ -571,6 +574,8 @@ export function AgentsWorkspace({
   onConsumeCreatedDatabase?: (nonce: number) => void;
   openConversationRequest?: { session: LocalAgentSession; nonce: number } | null;
   onConsumeOpenConversation?: (nonce: number) => void;
+  openTaskRequest?: { repoKey: string; taskId: string; revision: number; title?: string; nonce: number } | null;
+  onConsumeOpenTask?: (nonce: number) => void;
   isLatestSnapshot?: boolean;
   historyPreview?: boolean;
   semantics?: SemanticBundle;
@@ -585,7 +590,11 @@ export function AgentsWorkspace({
   onDismissCheck?: () => void;
   worktreeInspectRequest?: WorktreeInspectRequest | null;
   onConsumeWorktreeInspect?: (nonce: number) => void;
-  onOpenWorktreeChanges?: (path: string, view: "local" | "branch" | "auto") => void;
+  onOpenWorktreeChanges?: (
+    path: string,
+    view: "local" | "branch" | "auto",
+    originTask?: DocTaskReturnTarget,
+  ) => void;
   onOpenModelComparison?: (after: DatabaseSnapshot, changes: SchemaChangeSet) => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
@@ -954,6 +963,44 @@ export function AgentsWorkspace({
   if (pipelineView.repoKey !== repoKey) setPipelineView({ repoKey, workers: false, engine: "", status: "" });
   if (pipelineLocation && pipelineLocation.repoKey !== repoKey) setPipelineLocation(null);
   if (locatedConversation && (!visible || locatedConversation.repoKey !== repoKey)) setLocatedConversation(null);
+  const [pipelineSettingsRequest, setPipelineSettingsRequest] = useState<{ section: "tests"; nonce: number } | null>(null);
+  const pipelineSettingsNonce = useRef(0);
+  const openPipelineTestSettings = useCallback(() => {
+    pipelineSettingsNonce.current += 1;
+    setPipelineSettingsRequest({ section: "tests", nonce: pipelineSettingsNonce.current });
+  }, []);
+  const [taskReplanRequest, setTaskReplanRequest] = useState<{ taskId: string; nonce: number } | null>(null);
+  const taskReplanNonce = useRef(0);
+  const [milestoneInspectRequest, setMilestoneInspectRequest] = useState<{
+    repoKey: string;
+    milestoneId: string;
+    nonce: number;
+  } | null>(null);
+  const milestoneInspectNonce = useRef(0);
+  if (milestoneInspectRequest && milestoneInspectRequest.repoKey !== repoKey) {
+    setMilestoneInspectRequest(null);
+  }
+  useEffect(() => {
+    if (!visible || !openTaskRequest) return;
+    onConsumeOpenTask?.(openTaskRequest.nonce);
+    if (openTaskRequest.repoKey !== repoKey) {
+      showToast(t("leadUx.trace.crossProjectBlocked"), "error");
+      return;
+    }
+    const matched = activeRepoTasks.find(
+      (task) => task.repoKey === repoKey && task.id === openTaskRequest.taskId,
+    );
+    if (!matched) {
+      showToast(t("leadUx.trace.missingTarget"), "error");
+      return;
+    }
+    if (matched.revision !== openTaskRequest.revision) {
+      showToast(t("leadUx.trace.revisionChanged"), "ok");
+    }
+    showConversationCanvas(null);
+    selectTask(matched);
+    setPipelineLocation({ repoKey: matched.repoKey, taskId: matched.id });
+  }, [activeRepoTasks, onConsumeOpenTask, openTaskRequest, repoKey, selectTask, showConversationCanvas, showToast, t, visible]);
   const showPipeline = pipelineSupported || (nativeSessionsEnabled && pipelineRuntime.isLoading);
   const pipelineOpen = showPipeline && conversationCanvasRepoKey !== repoKey;
   const pipelineTask = pipelineAvailable && pipelineLocation?.repoKey === repoKey
@@ -1019,6 +1066,23 @@ export function AgentsWorkspace({
     setPipelineLocation(null);
     setDiscussionPref({ key: discussionKey, enabled });
     localStorage.setItem(discussionKey, enabled ? "1" : "0");
+  }
+  function openMilestoneFromActivity(milestoneId?: string | null) {
+    if (!milestoneId) return;
+    const matched = projectPipeline.data?.milestones?.find(
+      item => item.milestone.id === milestoneId && item.milestone.repoKey === repoKey,
+    );
+    if (!matched) {
+      showToast(t("leadUx.milestone.targetMissing"), "error");
+      return;
+    }
+    milestoneInspectNonce.current += 1;
+    setMilestoneInspectRequest({
+      repoKey,
+      milestoneId: matched.milestone.id,
+      nonce: milestoneInspectNonce.current,
+    });
+    switchDiscussion(true, true);
   }
   const pageOffsets = useRef(new Map<string, number>());
   const pageKey = JSON.stringify([repoKey, pipelineTask?.id, pipelineView.workers, pipelineView.archived]);
@@ -3501,8 +3565,23 @@ export function AgentsWorkspace({
     }
   }
 
-  function openPipelineTask(task: AgentTaskRecord) {
+  function openPipelineTask(task: AgentTaskRecord, intent?: { tab?: "steps" | "verification" | "activity"; openReplan?: boolean }) {
     selectTask(task);
+    if (intent?.tab) {
+      const scope = pipelineDetailScope(repoKey, task.id, pipelineSubmissions.get(task.id)?.submission);
+      setPipelineView(previous => ({
+        ...previous,
+        detail: {
+          scope,
+          tab: intent.tab!,
+          expanded: previous.detail?.scope === scope ? previous.detail.expanded : {},
+        },
+      }));
+    }
+    if (intent?.openReplan) {
+      taskReplanNonce.current += 1;
+      setTaskReplanRequest({ taskId: task.id, nonce: taskReplanNonce.current });
+    }
     setPipelineLocation({ repoKey, taskId: task.id });
   }
 
@@ -3734,9 +3813,17 @@ export function AgentsWorkspace({
     const decisions = pipelineDecisions.get(task.id);
     const approvalId = decisions?.find(decision => decision.kind === "plan_approval")?.planId;
     const humanQuestion = decisions?.some(decision => decision.kind === "human_question");
+    const taskOrigin: DocTaskReturnTarget = {
+      repo: task.repoKey,
+      taskId: task.id,
+      revision: task.revision,
+      title: task.title,
+    };
     return <TaskMission key={task.id} task={task} repoKey={repoKey} runs={runs} fullPage={fullPage}
       worktreeName={selectedLocalSession?.taskId === task.id ? sessionGitWorktree?.branch ?? selectedLocalSession.branch : undefined}
-      onOpenCodeDiff={inProject ? onOpenWorktreeChanges : undefined}
+      onOpenCodeDiff={inProject && onOpenWorktreeChanges
+        ? (path, view) => onOpenWorktreeChanges(path, view, taskOrigin)
+        : undefined}
       onOpenModelComparison={onOpenModelComparison}
       pipeline={pipelineAvailable && inProject ? {
         pipeline: projectPipeline,
@@ -3764,7 +3851,14 @@ export function AgentsWorkspace({
             showTaskConversation(target.roleId, target.activity);
           };
         },
-        onOpenChanges: onOpenWorktreeChanges ? path => onOpenWorktreeChanges(path, "auto") : undefined,
+        onOpenChanges: onOpenWorktreeChanges
+          ? path => onOpenWorktreeChanges(path, "auto", taskOrigin)
+          : undefined,
+        onOpenTestSettings: openPipelineTestSettings,
+        onOpenModelSettings,
+        onRedetectTools: () => void redetectTools(),
+        initialReplanNonce: taskReplanRequest?.taskId === task.id ? taskReplanRequest.nonce : undefined,
+        onConsumeReplan: nonce => setTaskReplanRequest(current => current?.nonce === nonce ? null : current),
         onOpenDraftPr: task.externalRef?.kind === "issue" && !task.externalRef.linkedPrNumber && !offlineMode
           ? proof => openDraftPr(task, proof) : undefined,
         onRelatedTask: fullPage ? (created, start) => {
@@ -6250,7 +6344,9 @@ Task: `
               pending={changePolicy.isPending} onChange={changeProjectLevel} />
             {changePolicy.isError && <span role="alert">{t("agentPipeline.settings.notSaved")}</span>}
             <PipelineSettings key={repoKey} projectName={projectName} projectPath={sessionProjectRoot}
-              installedTools={nativeToolsLoaded ? installedTools : undefined} repoKey={repoKey} pipeline={projectPipeline} />
+              installedTools={nativeToolsLoaded ? installedTools : undefined} repoKey={repoKey} pipeline={projectPipeline}
+              requestedSection={pipelineSettingsRequest}
+              onConsumeRequest={nonce => setPipelineSettingsRequest(current => current?.nonce === nonce ? null : current)} />
           </div>}
         </header>}
         {/* Session Canvas */}
@@ -6271,7 +6367,20 @@ Task: `
             onRetryRequest={row => void launchConfirmed(row, true)}
             onRefresh={() => void projectPipeline.refetch()}
             errors={pipelineStartErrors}
-            onOpenChanges={onOpenWorktreeChanges ? path => onOpenWorktreeChanges(path, "auto") : undefined}
+            onOpenChanges={onOpenWorktreeChanges
+              ? (path, originTask) => onOpenWorktreeChanges(path, "auto", originTask)
+              : undefined}
+            onOpenModelSettings={onOpenModelSettings}
+            onOpenTestSettings={openPipelineTestSettings}
+            onOpenProjectSelector={() => {
+              if (library) {
+                setSidebarOpen?.(true);
+                openProjectsView();
+              } else {
+                void handleOpenProjectFolder();
+              }
+            }}
+            onRedetectTools={() => void redetectTools()}
           >
           {canDiscuss && discussion.data && <LeadDiscussion key={discussionKey} store={discussion.data} open={discussionOpen}
             repoKey={repoKey} engines={installedTools.filter(tool => !legacyEngines.data?.includes(tool))}
@@ -6280,6 +6389,10 @@ Task: `
             git={activeProject?.git === "ready"} unavailable={pipelineAvailable && projectPipeline.isError}
             blocked={remoteAiBlocked} visible={visible && !drawerOpen} root={sessionProjectRoot}
             pipeline={pipelineAvailable ? projectPipeline.data : undefined} loading={pipelineAvailable && !projectPipeline.data}
+            milestoneRequest={milestoneInspectRequest?.repoKey === repoKey ? milestoneInspectRequest : null}
+            onConsumeMilestoneRequest={nonce =>
+              setMilestoneInspectRequest(current => (current?.nonce === nonce ? null : current))
+            }
             onCopy={text => handleCopy(text, t("codeReview.copied"))} />}
           </LeadExecutionBridge>
           {pipelineRuntime.isLoading || projectLoading || waitingForProjectRoot
@@ -7547,7 +7660,8 @@ Task: `
             onClick={() => openPipelineFromHub(item.taskId)}>{item.title}</Button>)}
         </section>}
         {workflowDrawerOpen && <ProjectPipelineActivity key={repoKey} tasks={activeRepoTasks}
-          pipeline={pipelineAvailable ? projectPipeline : undefined} onOpenTask={openPipelineTask} />}
+          pipeline={pipelineAvailable ? projectPipeline : undefined} onOpenTask={openPipelineTask}
+          onOpenMilestone={canDiscuss && pipelineAvailable ? openMilestoneFromActivity : undefined} />}
       </aside>
 
       {visible && failedCheck && nativeToolsLoaded && !legacyEngines.isPending && (

@@ -26,6 +26,12 @@ import {
   type UnifiedDeliveryVerdict,
 } from "../../platform/delivery-evidence";
 import { ActionIcon } from "../ActionIcon";
+import { LeadRecoveryStrip } from "./LeadRecoveryStrip";
+import { buildDeviceUnavailableScenario } from "./lead-error-recovery";
+import {
+  isDeliveryReportCurrent,
+  selectPrimaryDeliveryReport,
+} from "./delivery-report-freshness";
 import "./delivery-evidence.css";
 
 const REPORT_KINDS: readonly DeliveryReportKind[] = [
@@ -76,6 +82,8 @@ export interface DeliveryEvidencePanelProps {
   buildDigest?: string | null;
   headCommit?: string | null;
   activeWorktreePath?: string | null;
+  onOpenCodeDiff?: (path: string, view: "local" | "branch") => void;
+  onOpenDocsSource?: () => void;
   onChanged?: () => void;
 }
 
@@ -94,6 +102,8 @@ function DeliveryEvidencePanelInner({
   buildDigest,
   headCommit = null,
   activeWorktreePath = null,
+  onOpenCodeDiff,
+  onOpenDocsSource,
   onChanged,
 }: DeliveryEvidencePanelProps) {
   const { t } = useI18n();
@@ -126,9 +136,13 @@ function DeliveryEvidencePanelInner({
   const [preserveBehavior, setPreserveBehavior] = useState(false);
   const [createDefectTodo, setCreateDefectTodo] = useState(true);
   const [splitMode, setSplitMode] = useState(false);
+  const [showDeviceGuide, setShowDeviceGuide] = useState(false);
+  const [expandedReportId, setExpandedReportId] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const feedbackInputRef = useRef<HTMLTextAreaElement>(null);
+  const reportsSectionRef = useRef<HTMLDivElement>(null);
 
   const effectiveBuildDigest = buildDigest || verdict?.currentFingerprint || "";
   const effectiveBuildId = milestoneId
@@ -397,6 +411,29 @@ function DeliveryEvidencePanelInner({
     }
   };
 
+  const freshnessCtx = useMemo(
+    () => ({
+      repoKey,
+      taskId,
+      verdict,
+      buildDigest: effectiveBuildDigest || null,
+      headCommit: effectiveHead,
+    }),
+    [effectiveBuildDigest, effectiveHead, repoKey, taskId, verdict],
+  );
+
+  const isReportCurrentBuild = useCallback(
+    (rep: StoredDeliveryReport): boolean => isDeliveryReportCurrent(rep, freshnessCtx),
+    [freshnessCtx],
+  );
+
+  const primaryReport = useMemo(
+    () => selectPrimaryDeliveryReport(reports, freshnessCtx),
+    [reports, freshnessCtx],
+  );
+
+  const primaryReportHistorical = Boolean(primaryReport && !isReportCurrentBuild(primaryReport));
+
   return (
     <section className="delivery-evidence-panel" aria-label={t("deliveryEvidence.title")}>
       {actionError && (
@@ -419,6 +456,78 @@ function DeliveryEvidencePanelInner({
               {t("deliveryEvidence.legacyNeedsReverification")}
             </p>
           )}
+
+          {(onOpenDocsSource || (activeWorktreePath && onOpenCodeDiff) || primaryReport) && (
+            <div className="lead-trace-links" aria-label={t("leadUx.trace.linksHeading")}>
+              {onOpenDocsSource && (
+                <Button size="small" variant="ghost" onClick={onOpenDocsSource}>
+                  <ActionIcon name="documents" />
+                  {t("leadUx.trace.openOriginalScope")}
+                </Button>
+              )}
+              {activeWorktreePath && onOpenCodeDiff && (
+                <Button
+                  size="small"
+                  variant="ghost"
+                  onClick={() => onOpenCodeDiff(activeWorktreePath, "local")}
+                >
+                  <ActionIcon name="diff" />
+                  {t("leadUx.trace.openCodeDiff")}
+                </Button>
+              )}
+              {primaryReport && (
+                <>
+                  <Button
+                    size="small"
+                    variant="ghost"
+                    onClick={() => {
+                      setExpandedReportId(primaryReport.id);
+                      reportsSectionRef.current?.scrollIntoView?.({ block: "nearest" });
+                    }}
+                  >
+                    <ActionIcon name="report" />
+                    {t("leadUx.trace.openReport")}
+                  </Button>
+                  {primaryReportHistorical && (
+                    <span className="milestone-badge" data-status="historical">
+                      {t("leadUx.trace.historicalRef")}
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {(() => {
+            const deviceDim = verdict.dimensions.find(
+              (dim) =>
+                (dim.dimension === "runtime_verification" || dim.dimension === "human_experience") &&
+                dim.status === "unavailable",
+            );
+            if (!deviceDim) return null;
+            return (
+              <>
+                <LeadRecoveryStrip
+                  compact
+                  scenario={buildDeviceUnavailableScenario({ detail: deviceDim.reasons[0] })}
+                  handlers={{
+                    onViewSetupGuide: () => setShowDeviceGuide((prev) => !prev),
+                    onRecordBuildFeedback: effectiveBuildDigest
+                      ? () => {
+                          feedbackInputRef.current?.scrollIntoView?.({ block: "nearest" });
+                          feedbackInputRef.current?.focus();
+                        }
+                      : undefined,
+                  }}
+                />
+                {showDeviceGuide && (
+                  <p className="delivery-info-banner" role="status">
+                    {t("leadUx.error.deviceUnavailable.guide")}
+                  </p>
+                )}
+              </>
+            );
+          })()}
 
           <div className="delivery-dimensions-grid">
             {verdict.dimensions.map((dim) => (
@@ -549,7 +658,7 @@ function DeliveryEvidencePanelInner({
         </div>
       )}
 
-      <div className="delivery-evidence-card">
+      <div ref={reportsSectionRef} className="delivery-evidence-card">
         <header className="delivery-evidence-header">
           <strong>{t("deliveryEvidence.reportsTitle")}</strong>
         </header>
@@ -595,24 +704,40 @@ function DeliveryEvidencePanelInner({
         </div>
 
         <div className="delivery-reports-list">
-          {reports.map((rep) => (
-            <details key={rep.id} className="delivery-report-item">
-              <summary>
-                <span>
-                  {rep.title} · r{rep.revision} · {rep.language} ·{" "}
-                  <code>{rep.contentDigest.slice(0, 10)}</code>
-                </span>
-                {rep.sourceOrigin === "external_imported" && (
-                  <span className="delivery-status-chip" data-status="unconfigured">
-                    {t("deliveryEvidence.externalUnverified")}
+          {reports.map((rep) => {
+            const reportHistorical =
+              rep.sourceOrigin === "native_generated" && !isReportCurrentBuild(rep);
+            return (
+              <details
+                key={rep.id}
+                className="delivery-report-item"
+                open={expandedReportId === rep.id || undefined}
+                onToggle={(event) => {
+                  if (event.currentTarget.open) setExpandedReportId(rep.id);
+                  else if (expandedReportId === rep.id) setExpandedReportId(null);
+                }}
+              >
+                <summary>
+                  <span>
+                    {rep.title} · r{rep.revision} · {rep.language} ·{" "}
+                    <code>{rep.contentDigest.slice(0, 10)}</code>
                   </span>
-                )}
-                {rep.archived && (
-                  <span className="delivery-status-chip" data-status="not_required">
-                    {t("deliveryEvidence.archived")}
-                  </span>
-                )}
-              </summary>
+                  {reportHistorical && (
+                    <span className="delivery-status-chip" data-status="expired">
+                      {t("leadUx.trace.historicalRef")}
+                    </span>
+                  )}
+                  {rep.sourceOrigin === "external_imported" && (
+                    <span className="delivery-status-chip" data-status="unconfigured">
+                      {t("deliveryEvidence.externalUnverified")}
+                    </span>
+                  )}
+                  {rep.archived && (
+                    <span className="delivery-status-chip" data-status="not_required">
+                      {t("deliveryEvidence.archived")}
+                    </span>
+                  )}
+                </summary>
               <pre className="delivery-report-preview">{rep.contentMarkdown}</pre>
               <div className="delivery-inline-controls">
                 <Button
@@ -661,8 +786,9 @@ function DeliveryEvidencePanelInner({
                   </Button>
                 </div>
               )}
-            </details>
-          ))}
+              </details>
+            );
+          })}
         </div>
 
         {lastExport && (
@@ -778,6 +904,7 @@ function DeliveryEvidencePanelInner({
               </select>
             </div>
             <textarea
+              ref={feedbackInputRef}
               rows={2}
               value={feedbackNote}
               onChange={(e) => setFeedbackNote(e.target.value)}

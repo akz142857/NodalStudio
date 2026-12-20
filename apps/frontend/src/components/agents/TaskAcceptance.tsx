@@ -7,6 +7,7 @@ import { retestAgentCriterion } from "../../platform/delivery-evidence";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 import { DocsContext, useDocLinks } from "../docs/handoff";
+import { validateTraceReference } from "./lead-trace-links";
 import { PipelineStepDocuments } from "./PipelineStepDocuments";
 import { acceptanceRows, type Criterion } from "./task-acceptance";
 import "./task-acceptance.css";
@@ -152,13 +153,43 @@ export function TaskAcceptance({
           {retestNotice && <p role="status">{retestNotice}</p>}
         </div>
       )}
-      {source && bridge?.repo === task.repoKey && (
-        <Button size="small" variant="ghost" onClick={() => bridge.openDocs(source)}>
-          <ActionIcon name="documents" />
-          {t("docs.openSource")}
-          {source.revision !== task.revision && " · " + t("taskEvidence.revision", { revision: source.revision })}
-        </Button>
-      )}
+      {source && (() => {
+        const trace = validateTraceReference({
+          currentRepoKey: bridge?.repo,
+          targetRepoKey: source.repo,
+          sourceTaskId: source.task,
+          currentTaskId: task.id,
+          sourceRevision: source.revision,
+          currentTaskRevision: task.revision,
+        });
+        if (!trace.canNavigate || !bridge) return null;
+        return (
+          <div className="lead-trace-links">
+            <Button
+              size="small"
+              variant="ghost"
+              onClick={() =>
+                bridge.openDocs(source, {
+                  repo: source.repo,
+                  taskId: task.id,
+                  revision: task.revision,
+                  title: task.title,
+                })
+              }
+            >
+              <ActionIcon name="documents" />
+              {t("docs.openSource")}
+              {trace.isHistorical &&
+                " · " + t("taskEvidence.revision", { revision: source.revision })}
+            </Button>
+            {trace.isHistorical && (
+              <span className="milestone-badge" data-status="historical">
+                {t("leadUx.trace.historicalRef")}
+              </span>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

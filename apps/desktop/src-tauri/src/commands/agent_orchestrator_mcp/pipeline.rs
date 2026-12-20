@@ -2175,11 +2175,28 @@ pub(crate) async fn get_agent_pipeline(
 ) -> Result<ProjectPipeline, String> {
     verify_project(&app, &project_path, &repo_key)?;
     let store = &app_state.store;
-    let (plans, runs, events) = store
+    let (plans, raw_runs, events) = store
         .pipeline_snapshot(&repo_key, after)
         .await
         .map_err(safe_store_error)?;
-    let runs = runs
+    let policy = store
+        .pipeline_policy(&repo_key)
+        .await
+        .map_err(safe_store_error)?;
+    let lead_requests = lead::requests(store, &repo_key).await?;
+    let milestones = milestones::list_live_milestones_for_ui(store, &repo_key).await?;
+    let follow_up = follow_up::build_follow_up_snapshot_with_inputs(
+        store,
+        &repo_key,
+        follow_up::FollowUpSnapshotInputs {
+            milestones: &milestones,
+            plans: &plans,
+            runs: &raw_runs,
+            lead_requests: &lead_requests,
+        },
+    )
+    .await?;
+    let runs = raw_runs
         .into_iter()
         .map(|mut run| {
             let model = run.start_json.as_deref().and_then(launch_model);
@@ -2187,13 +2204,9 @@ pub(crate) async fn get_agent_pipeline(
             BoardRun { run, model }
         })
         .collect();
-    let policy = store
-        .pipeline_policy(&repo_key)
-        .await
-        .map_err(safe_store_error)?;
     let snapshot = ProjectPipeline {
-        lead_requests: lead::requests(store, &repo_key).await?,
-        milestones: milestones::list_live_milestones_for_ui(store, &repo_key).await?,
+        lead_requests,
+        milestones,
         packaging: store
             .pipeline_packaging(&repo_key)
             .await
@@ -2210,7 +2223,7 @@ pub(crate) async fn get_agent_pipeline(
         runs,
         events,
         policy,
-        follow_up: follow_up::build_follow_up_snapshot(store, &repo_key).await?,
+        follow_up,
     };
     if store
         .pipeline_policy(&repo_key)

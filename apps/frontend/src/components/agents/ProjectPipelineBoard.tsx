@@ -75,20 +75,33 @@ export function ProjectPipelineBoard({
     taskKey: string;
     state: string;
     deps: string[];
+    blockingDeps: Array<{ taskKey: string; title: string; state: string }>;
     invalidatedReason: string | null;
   }>();
   for (const graph of milestones) {
+    const msTaskByKey = new Map(graph.tasks.map(item => [item.taskKey, item]));
     for (const msTask of graph.tasks) {
       if (!msTask.taskId) continue;
-      const deps = graph.dependencies
-        .filter(dep => dep.toTaskKey === msTask.taskKey)
-        .map(dep => dep.fromTaskKey);
+      const incoming = graph.dependencies.filter(dep => dep.toTaskKey === msTask.taskKey);
+      const deps = incoming.map(dep => dep.fromTaskKey);
+      const blockingDeps = incoming
+        .map(dep => {
+          const upstream = msTaskByKey.get(dep.fromTaskKey);
+          if (!upstream || upstream.state === "completed") return null;
+          return {
+            taskKey: upstream.taskKey,
+            title: upstream.title,
+            state: upstream.state,
+          };
+        })
+        .filter((item): item is { taskKey: string; title: string; state: string } => item !== null);
       milestoneMetaByTaskId.set(msTask.taskId, {
         milestoneId: graph.milestone.id,
         versionLabel: graph.milestone.versionLabel,
         taskKey: msTask.taskKey,
         state: msTask.state,
         deps,
+        blockingDeps,
         invalidatedReason: msTask.invalidatedReason,
       });
     }
@@ -124,12 +137,52 @@ export function ProjectPipelineBoard({
     const lastChanged = Math.max(Date.parse(task.updatedAt) || 0, ...runs.map(run => run.updatedAtMs));
     const pair = task.options?.collaboration;
     const models = pair ? [pair.developer, pair.reviewer] : [];
-    const keywords = [task.title, ...models.flatMap(item => [item.model, NATIVE_TOOL_LABELS[item.engine]]),
-      ...runs.flatMap(run => [run.model, t(`agentPipeline.engine.${run.engine}`)])].join(" ").toLocaleLowerCase();
+    const activeRun =
+      runs.find(run => run.state === "running" || run.state === "claimed") ??
+      runs.find(run => run.state === "interrupted" && !run.recoveredAtMs) ??
+      runs.find(run => run.state === "awaiting_approval" || run.state === "failed" || run.state === "blocked");
+    const interruptedRun = runs.find(run => run.state === "interrupted" && !run.recoveredAtMs);
+    const currentOwner = activeRun
+      ? `${activeRun.engine === "local_test"
+          ? t("agentPipeline.detail.test")
+          : t(activeRun.writes ? "agentPipeline.pair.implement" : "agentPipeline.pair.review")} · ${
+          activeRun.model ??
+          (activeRun.engine === "local_test"
+            ? t("agentPipeline.testConfiguration")
+            : NATIVE_TOOL_LABELS[activeRun.engine])
+        }`
+      : pair
+        ? `${t("agentPipeline.pair.implement")} · ${pair.developer.model ?? NATIVE_TOOL_LABELS[pair.developer.engine]}`
+        : null;
+    const milestoneMeta = milestoneMetaByTaskId.get(task.id);
+    const keywords = [
+      task.title,
+      milestoneMeta?.versionLabel,
+      milestoneMeta?.taskKey,
+      ...(milestoneMeta?.deps ?? []),
+      currentOwner,
+      ...models.flatMap(item => [item.model, NATIVE_TOOL_LABELS[item.engine]]),
+      ...runs.flatMap(run => [run.model, t(`agentPipeline.engine.${run.engine}`)]),
+    ].filter(Boolean).join(" ").toLocaleLowerCase();
     const attention = progress.tone === "danger" || progress.tone === "warning";
     const entry = archive?.entries.get(task.id);
-    const milestoneMeta = milestoneMetaByTaskId.get(task.id);
-    return { task, entry, milestoneMeta, progress, models, keywords, attention, paired: !!pair, engines, stepsDone, stepCount: runs.length, active, lastChanged };
+    return {
+      task,
+      entry,
+      milestoneMeta,
+      progress,
+      models,
+      keywords,
+      attention,
+      paired: !!pair,
+      engines,
+      stepsDone,
+      stepCount: runs.length,
+      active,
+      lastChanged,
+      currentOwner,
+      hasInterruptedRun: Boolean(interruptedRun),
+    };
   }).sort((a, b) => {
     const order = { active: 0, warning: 1, danger: 2, neutral: 3, success: 4 };
     return order[a.progress.tone] - order[b.progress.tone] || b.lastChanged - a.lastChanged;
@@ -265,18 +318,34 @@ export function ProjectPipelineBoard({
               <h3>{t(`agentPipeline.progress.stage.${stage}`)} <span>{formatNumber(count)}</span></h3>
               {count === 0 && <p className="agents-task-meta">{t("agentPipeline.board.emptyStage")}</p>}
               <ul className="agents-pipeline-cards">
-                {shown.map(({ task, entry, milestoneMeta, progress, models, engines, stepsDone, stepCount, active }) => <li key={task.id}>
+                {shown.map(({ task, entry, milestoneMeta, progress, models, engines, stepsDone, stepCount, active, currentOwner, hasInterruptedRun }) => <li key={task.id}>
                   <button type="button" className="agents-pipeline-card" data-pipeline-task={task.id}
                     data-running={active || undefined} onClick={() => onOpenTask(task)}>
                     <strong>{task.title}</strong>
                     <span className="agents-pipeline-state" data-tone={progress.tone}>
                       {t(`agentPipeline.progress.${progress.status}`)}
                     </span>
+                    {currentOwner && <small className="pipeline-card-owner">
+                      {t("leadUx.board.owner", { owner: currentOwner })}
+                    </small>}
+                    {hasInterruptedRun && <span className="milestone-badge" data-status="blocked">
+                      {t("leadUx.board.recoveryNeeded")}
+                    </span>}
                     {milestoneMeta && <div className="pipeline-card-deps">
                       <span className="milestone-badge">{milestoneMeta.versionLabel} · {milestoneMeta.taskKey}</span>
-                      {milestoneMeta.deps.length > 0 && <span className="milestone-badge">
-                        {t("milestone.dependsOn", { deps: milestoneMeta.deps.join(", ") })}
-                      </span>}
+                      {milestoneMeta.blockingDeps.length > 0 ? (
+                        <span className="milestone-badge pipeline-card-blocker" data-status="blocked">
+                          {t("leadUx.board.blockedBy", {
+                            deps: milestoneMeta.blockingDeps
+                              .map(dep => `${dep.taskKey} (${dep.title})`)
+                              .join(", "),
+                          })}
+                        </span>
+                      ) : milestoneMeta.deps.length > 0 && (
+                        <span className="milestone-badge">
+                          {t("milestone.dependsOn", { deps: milestoneMeta.deps.join(", ") })}
+                        </span>
+                      )}
                       {milestoneMeta.invalidatedReason && <span className="milestone-badge" data-status="blocked">
                         {milestoneMeta.invalidatedReason}
                       </span>}

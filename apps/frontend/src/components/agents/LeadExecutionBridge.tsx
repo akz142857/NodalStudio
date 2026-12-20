@@ -4,8 +4,9 @@ import type { PipelineEngine } from "../../platform/agent-engine-registry";
 import type { PipelinePolicy, ProjectPipeline } from "../../platform/agent-pipeline";
 import type { LeadRequest } from "../../platform/lead-execution";
 import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
+import type { DocTaskReturnTarget } from "../docs/handoff";
 import type { PipelineTeamChoices } from "./PipelineAssignments";
-import { LeadExecution, type Project } from "./lead-execution-context";
+import { LeadExecution, type OpenTaskIntent, type Project } from "./lead-execution-context";
 
 export interface LeadExecutionBridgeProps {
   enabled: boolean;
@@ -20,11 +21,15 @@ export interface LeadExecutionBridgeProps {
   teamChoices?: PipelineTeamChoices;
   defaultCollaboration?: PipelineCollaboration | null;
   isCurrentRepo: () => boolean;
-  onOpenTask: (task: AgentTaskRecord) => void;
+  onOpenTask: (task: AgentTaskRecord, intent?: OpenTaskIntent) => void;
   onRetryRequest: (request: LeadRequest) => void;
   onRefresh: () => void;
   errors: Record<string, string>;
-  onOpenChanges?: (path: string) => void;
+  onOpenChanges?: (path: string, originTask?: DocTaskReturnTarget) => void;
+  onOpenModelSettings?: () => void;
+  onOpenTestSettings?: () => void;
+  onOpenProjectSelector?: () => void;
+  onRedetectTools?: () => void;
   children: ReactNode;
 }
 
@@ -51,6 +56,10 @@ export function LeadExecutionBridge({
   onRefresh,
   errors,
   onOpenChanges,
+  onOpenModelSettings,
+  onOpenTestSettings,
+  onOpenProjectSelector,
+  onRedetectTools,
   children,
 }: LeadExecutionBridgeProps) {
   const leadTasksById = useMemo(
@@ -79,6 +88,10 @@ export function LeadExecutionBridge({
       refresh: onRefresh,
       errors,
       changes: onOpenChanges,
+      openModelSettings: onOpenModelSettings,
+      openTestSettings: onOpenTestSettings,
+      openProjectSelector: onOpenProjectSelector,
+      redetectTools: onRedetectTools,
     }
     : null;
 

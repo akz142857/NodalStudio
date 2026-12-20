@@ -1,0 +1,169 @@
+{
+  "date": "2026-12-20",
+  "platform": "macOS 27.4 arm64",
+  "application": "Nodal Studio 1.9.7 Community debug",
+  "baseCommit": "234da84d677af4f20013ecbda78b71b26b23ec04",
+  "branch": "codex/agent-project-lead-p5",
+  "localChanges": true,
+  "result": "passed locally for plan section 8",
+  "implementation": "Antigravity CLI, initial delivery and eight revisions",
+  "acceptance": {
+    "P5-A1": {
+      "method": "P4 SQLite copies, native snapshot probe, macOS app and browser",
+      "opensPerProfile": 2,
+      "dispatches": 7,
+      "historical": 3,
+      "valid": {
+        "integration": "passed",
+        "rework": 1,
+        "feedback": 3
+      },
+      "missingArtifact": {
+        "integration": "invalidated",
+        "additionalEvidenceAlert": 1
+      },
+      "staleActiveMilestonePrompts": 0
+    },
+    "P5-A2": {
+      "method": "macOS Lead chat and activity drawer, component tests",
+      "restoredSelectionReplacedOnlyLastCharacter": true,
+      "draftSubmitted": false,
+      "oldAttemptRiskRegression": true
+    },
+    "P5-A3": {
+      "method": "native board entry, simulated component actions",
+      "milestoneAndStandaloneFilter": true,
+      "ownerAndUpstream": true,
+      "nonFirstMilestoneAndUnsavedGuard": true
+    },
+    "P5-A4": {
+      "method": "component tests with synthetic file and delivery services",
+      "traceRecoveryDocTests": 4,
+      "staleReturnAndDirtyTab": true,
+      "reportBindingAndCrossProjectChecks": true
+    },
+    "P5-A5": {
+      "method": "simulated failure classification and component interactions",
+      "categories": [
+        "repository",
+        "engine",
+        "revision",
+        "verification",
+        "interruption",
+        "device"
+      ]
+    },
+    "P5-A6": {
+      "method": "Chromium, macOS accessibility tree, simulated IME events",
+      "locales": [
+        "en",
+        "zh-CN"
+      ],
+      "widthPx": [
+        420,
+        940
+      ],
+      "cases": 12,
+      "horizontalContainerOverflow": 0
+    }
+  },
+  "tests": {
+    "vitest": {
+      "files": 63,
+      "passed": 593,
+      "failed": 0,
+      "repeatedAfterIntegration": true
+    },
+    "desktopAgentCommands": {
+      "passed": 212,
+      "ignored": 11,
+      "filteredOut": 572
+    },
+    "snapshotStore": {
+      "passed": 174,
+      "ignored": 2
+    },
+    "syncEngine": {
+      "passed": 25
+    },
+    "additionalNativeProbeProfiles": 2,
+    "checkLogs": [
+      "ifmt",
+      "its",
+      "ilint",
+      "ivit",
+      "zts",
+      "zlint",
+      "zvit",
+      "hbuild",
+      "happ",
+      "erust",
+      "eqa",
+      "emac",
+      "gdesk",
+      "gclippy",
+      "gqaBuild",
+      "gdemo",
+      "gprobe",
+      "gvisual",
+      "glive"
+    ],
+    "p4_demo": {
+      "idleSeconds": 3,
+      "progress": 1000,
+      "criticalDispatches": 1,
+      "modelAttempts": 0,
+      "wouldSend": 0,
+      "v12StartsBeforeAuthorization": 0
+    }
+  },
+  "limits": [
+    "External native session discovery warning in isolated profile",
+    "Synthetic P4 milestone title still contains Unauthorized, authorized revision 1",
+    "No live providers, physical device install, system IME or VoiceOver speech, Windows, CI or release validation"
+  ],
+  "preservedPriorWorktreePaths": 110,
+  "previewExecutableSha256": "c151c0b3b9c2b25109c70c3d8a8427fcb0796fa49ccd7074bf523d110d35f498",
+  "isolatedPatchSha256": "1622cfc9b6570de722f964401df3f344b3c334f05e8666648cd5cf684ec0f5f3",
+  "isolatedSourceSha256": {
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline.rs": "636ed875f194895e0607d1c3987ae47e155b9f77ad279f31364387db0bc93d68",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/follow_up.rs": "f9ad9068ea4968e294c185cec894fd267414d5fc3c9c85142007bbdac0e8845e",
+    "apps/frontend/src/App.tsx": "54839b8e6bd78c7acf644033288a30d3759a24071c960e0fcd5ded512ad75a6f",
+    "apps/frontend/src/components/agents/AgentsWorkspace.tsx": "71b686a025f13ac481ecaf6fc2eebd30dc03fb49334cab52d34458270624d60a",
+    "apps/frontend/src/components/agents/DeliveryEvidencePanel.tsx": "9bcc3423e3513456ed36957dd8e2654ffa3c25273007819e655b96b57ad27c4c",
+    "apps/frontend/src/components/agents/LeadDiscussion.tsx": "b0a746bc12144c3e016da84ac75a88f556286cdc337d2c29db9821185bf336cd",
+    "apps/frontend/src/components/agents/LeadExecution.tsx": "7de6493490f853b9beb26af8c3ebf878eb5e9423ead2e654c34189cd97b798ca",
+    "apps/frontend/src/components/agents/LeadExecutionBridge.tsx": "8160d6457dd683e87b8ac0dd2c3ed289595e937948b0ccef5c4bf43b9be20019",
+    "apps/frontend/src/components/agents/LeadFollowUpPanel.test.tsx": "9b5ddaf7e0811fa21389d0f3e4388a4359dc6628a189416cf8441cab71917c90",
+    "apps/frontend/src/components/agents/LeadFollowUpPanel.tsx": "f040b3e5999b0c526a81ffcb351c53393ae9581c38010f17214b9e0a9f4b2fd6",
+    "apps/frontend/src/components/agents/LeadP5Experience.test.tsx": "dee76be058b973b121fcb38508b42107dff9e7ae20f08f9442c5afb8bf8156be",
+    "apps/frontend/src/components/agents/LeadRecoveryStrip.tsx": "0795196d7d4c614d143bd7b59cebd162dc5c07e30486a2897fd0954ae0bec62c",
+    "apps/frontend/src/components/agents/MilestonePlanner.tsx": "31c919b1e9e1cd42e34681a4e5b0bcdcfd12ce05d22193667591b8c0e0abfba9",
+    "apps/frontend/src/components/agents/MissionPipeline.test.tsx": "5d59db522ab76c59d0a228ab9badc8902a3e89ec018caee2006c6f613ff9bf2d",
+    "apps/frontend/src/components/agents/MissionPipeline.tsx": "8bf9e6761b67a6922570ae3c1da965e288befce1e21f81fa5c448bc16aa88c2f",
+    "apps/frontend/src/components/agents/PipelineActivity.tsx": "fd0f816fe91d90538d59bcd3369e91346733eff4dd7c3dd403cb9db64588e0c4",
+    "apps/frontend/src/components/agents/PipelineSettings.tsx": "998137eef5dd465c429b2fc2aef029285cf1d11e1dba3069ffa248d0dd2165b5",
+    "apps/frontend/src/components/agents/ProjectPipelineBoard.tsx": "6305f6a629ac0c8dce77dd0a9918f70ab6e27d23989fdd69529d0cdef6d314ed",
+    "apps/frontend/src/components/agents/ProjectPipelineOverview.tsx": "0089b3b0c5653f33f4b5c45678132c254a4017f44b04102e254e35e6576d2127",
+    "apps/frontend/src/components/agents/TaskAcceptance.tsx": "b7fc8e8f3f32c086295cfdf1024c0e0aa812a9a9dd992ed07ddaec11821d1a82",
+    "apps/frontend/src/components/agents/delivery-report-freshness.ts": "09ab83430176a3474ac002de7b3c66b83f84eb31e1bbf2ce9ce5bae26c3bc368",
+    "apps/frontend/src/components/agents/lead-error-recovery.ts": "12d4d49169dcbb0cb73d8d789f4ab588a9da28cbb1bb03307aa2ba9f42a5f2b3",
+    "apps/frontend/src/components/agents/lead-execution-context.ts": "68c6a7e656d54cad2a378753afd09d57d23ad06ab31d482d17f4f2c36ec6a423",
+    "apps/frontend/src/components/agents/lead-follow-up.css": "d6f9ca106add6e9aef151978a3398710965792ad155f7ffd873f7bba8328000e",
+    "apps/frontend/src/components/agents/lead-trace-links.ts": "55eb0ee2d9ec07b204780d52f55184c4d1cf0d3a30758116a149f51192952b4c",
+    "apps/frontend/src/components/agents/pipeline-monitor.css": "d36434f0a7e458f69afc52c1f06b6019145143d3de64844e805339baa87fecaf",
+    "apps/frontend/src/components/code-view/CodeTaskAcceptance.tsx": "de69a69ba51f1f477804210b2d789c459debb9d86189dc84880f6ddda73d1631",
+    "apps/frontend/src/components/docs/DocsWorkspace.test.tsx": "4621efa8770869cf881e85fa05838e6e03366f76a529c3652dae406d9d551b7f",
+    "apps/frontend/src/components/docs/DocsWorkspace.tsx": "6704c392038d25c513bfafb99a9e52a6166e3a897d7f18424734cb6bbc04a47e",
+    "apps/frontend/src/components/docs/handoff.ts": "abc06d6b22e401108f587c781396956c590bb535e14608bd4548d3b964926eb5",
+    "apps/frontend/src/i18n/messages/en.ts": "5ecbe98a78bf8eddc6f6f33a8e9fc2d44250d04a773c542df4a8aecaeaf40d61",
+    "apps/frontend/src/i18n/messages/zh-CN.ts": "0280ef614b0390e8d46fe3f730f0c9428eba1dfdc27c7188efeecc50f3bd4530",
+    "apps/frontend/src/platform/lead-follow-up.ts": "1e193995a92e366a1023e7e8d45b7d3e566bd56f1e16f51e0d5ce1ee500f43fb"
+  },
+  "overlappingWorktreeSha256": {
+    "apps/frontend/src/components/agents/PipelineSettings.tsx": "61d411ac2550b8552cf39e480f8e55bd7fd1cedd0121f8af030cd3c1626a9235",
+    "apps/frontend/src/components/docs/DocsWorkspace.tsx": "283f8ca07ae69c1d03ee507b9a189dd1f1a10ef76ea57c49aa9c515224487897",
+    "apps/frontend/src/i18n/messages/en.ts": "c818a0f1c15c42508123b5c34072b187d0b22b1a21277e181bb69beb2c75fd55",
+    "apps/frontend/src/i18n/messages/zh-CN.ts": "47d7805fc46e5b1bd6ece5ee71220934ad627b2124bc9b76e2d842be7f1be867"
+  }
+}

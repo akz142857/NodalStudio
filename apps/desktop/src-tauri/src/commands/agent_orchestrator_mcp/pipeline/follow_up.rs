@@ -40,8 +40,9 @@ use snapshot_store::{
         LeadTopicDispatchRecord, MAX_ASSESSMENT_FAILURE_RETRIES, NewLeadTopicDispatch,
         RequirementCostLedger, compute_action_idempotency_key,
     },
-    milestones::MilestoneGraph,
-    pipeline_store::PipelineRunState,
+    lead_requests::LeadRequest,
+    milestones::{MilestoneGraph, MilestoneIntegrationRecord},
+    pipeline_store::{PipelineBoardPlan, PipelineRun, PipelineRunState},
 };
 use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
@@ -462,6 +463,46 @@ fn is_active_failure_or_governance_alert(trigger_kind: &str) -> bool {
     )
 }
 
+/// Returns true when an invalidated integration failed because controlled disk evidence
+/// or artifacts went missing (requiring explicit re-verification instead of a plain integration prompt).
+fn is_evidence_lost_invalidation(integ: &MilestoneIntegrationRecord) -> bool {
+    integ.status == "invalidated"
+        && integ.failure_reason.as_deref().is_some_and(|reason| {
+            reason.contains("integration_evidence_lost")
+                || reason.contains("artifact_missing")
+                || reason.contains("missing_controlled_artifact")
+                || reason.contains("evidence_lost")
+        })
+}
+
+/// Classifies an evidence-lost integration failure into a stable machine-readable reason code
+/// so the UI can render concise localized guidance instead of concatenating raw error strings.
+fn evidence_lost_reason_code(integ: &MilestoneIntegrationRecord) -> &'static str {
+    let reason = integ.failure_reason.as_deref().unwrap_or_default();
+    if reason.contains("artifact_missing_on_disk") {
+        "artifact_missing_on_disk"
+    } else if reason.contains("missing_controlled_artifact") || reason.contains("artifact_missing")
+    {
+        "missing_controlled_artifact"
+    } else {
+        "integration_evidence_lost"
+    }
+}
+
+/// Returns the current-revision invalidated integration when controlled evidence was lost on disk.
+fn milestone_evidence_lost_integration(
+    graph: &MilestoneGraph,
+) -> Option<&MilestoneIntegrationRecord> {
+    let m = &graph.milestone;
+    if m.cancelled || m.frozen || m.authorized_revision != Some(m.graph_revision) {
+        return None;
+    }
+    graph
+        .latest_integration
+        .as_ref()
+        .filter(|i| i.milestone_revision == m.graph_revision && is_evidence_lost_invalidation(i))
+}
+
 /// Returns true iff `graph` is genuinely ready for isolated milestone integration under P2's
 /// authoritative state:
 /// - explicitly authorized at its current `graph_revision`
@@ -489,60 +530,414 @@ fn is_milestone_ready_for_integration(graph: &MilestoneGraph) -> bool {
             matches!(
                 i.status.as_str(),
                 "preparing" | "testing" | "reviewing" | "passed"
-            )
+            ) || is_evidence_lost_invalidation(i)
         })
 }
 
-fn is_dispatch_actionable_alert(
-    dispatch: &LeadTopicDispatchRecord,
-    milestones_by_id: &BTreeMap<&str, &MilestoneGraph>,
-    all_milestones: &[MilestoneGraph],
-) -> bool {
-    if dispatch.acknowledged || !matches!(dispatch.severity.as_str(), "critical" | "attention") {
+fn is_version_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+/// Token-boundary version label matcher so `"V1.1"` never falsely matches `"V1.10"` or `"V1.1.2"`.
+/// Used strictly for legacy NULL-ID display lookup, never to grant or infer authorization.
+fn contains_exact_version_token(text: &str, version_label: &str) -> bool {
+    let needle = version_label.trim();
+    if needle.is_empty() {
         return false;
     }
-    match dispatch.trigger_kind.as_str() {
-        "milestone_ready_for_integration" => {
-            if let Some(mid) = dispatch.milestone_id.as_deref()
-                && let Some(g) = milestones_by_id.get(mid)
-            {
-                return is_milestone_ready_for_integration(g);
+    for (idx, _) in text.match_indices(needle) {
+        let before_ok = text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_version_token_char(c));
+        let mut after_chars = text[idx + needle.len()..].chars();
+        let after_ok = match after_chars.next() {
+            None => true,
+            Some('.') => after_chars
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric()),
+            Some(c) => !is_version_token_char(c),
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bounded in-memory authoritative state index built once per snapshot (zero N+1 queries).
+struct RepoAuthorityContext<'a> {
+    milestones: &'a [MilestoneGraph],
+    milestones_by_id: BTreeMap<&'a str, &'a MilestoneGraph>,
+    milestones_by_topic: BTreeMap<&'a str, Vec<&'a MilestoneGraph>>,
+    ledgers_by_root: BTreeMap<&'a str, &'a RequirementCostLedger>,
+    latest_plan_by_task: BTreeMap<&'a str, &'a PipelineBoardPlan>,
+    runs_by_plan: BTreeMap<(&'a str, i64), Vec<&'a PipelineRun>>,
+    lead_request_by_task: BTreeMap<&'a str, &'a LeadRequest>,
+    assessment_by_id: BTreeMap<&'a str, &'a LeadAssessmentRecord>,
+}
+
+impl<'a> RepoAuthorityContext<'a> {
+    fn build(
+        milestones: &'a [MilestoneGraph],
+        cost_ledgers: &'a [RequirementCostLedger],
+        plans: &'a [PipelineBoardPlan],
+        runs: &'a [PipelineRun],
+        lead_requests: &'a [LeadRequest],
+        assessments: &'a [LeadAssessmentRecord],
+    ) -> Self {
+        let mut milestones_by_id = BTreeMap::new();
+        let mut milestones_by_topic: BTreeMap<&'a str, Vec<&'a MilestoneGraph>> = BTreeMap::new();
+        for graph in milestones {
+            milestones_by_id.insert(graph.milestone.id.as_str(), graph);
+            if !graph.milestone.parent_topic.trim().is_empty() {
+                milestones_by_topic
+                    .entry(graph.milestone.parent_topic.as_str())
+                    .or_default()
+                    .push(graph);
             }
-            true
+        }
+        let ledgers_by_root = cost_ledgers
+            .iter()
+            .map(|l| (l.root_requirement_id.as_str(), l))
+            .collect();
+        // `pipeline_snapshot` returns latest plans newest-first per task_id.
+        let mut latest_plan_by_task: BTreeMap<&'a str, &'a PipelineBoardPlan> = BTreeMap::new();
+        for plan in plans {
+            latest_plan_by_task
+                .entry(plan.task_id.as_str())
+                .or_insert(plan);
+        }
+        let mut runs_by_plan: BTreeMap<(&'a str, i64), Vec<&'a PipelineRun>> = BTreeMap::new();
+        for run in runs {
+            runs_by_plan
+                .entry((run.plan_id.as_str(), run.plan_version))
+                .or_default()
+                .push(run);
+        }
+        let mut lead_request_by_task: BTreeMap<&'a str, &'a LeadRequest> = BTreeMap::new();
+        for req in lead_requests {
+            lead_request_by_task
+                .entry(req.task_id.as_str())
+                .and_modify(|existing| {
+                    if req.revision > existing.revision {
+                        *existing = req;
+                    }
+                })
+                .or_insert(req);
+        }
+        let assessment_by_id = assessments.iter().map(|a| (a.id.as_str(), a)).collect();
+        Self {
+            milestones,
+            milestones_by_id,
+            milestones_by_topic,
+            ledgers_by_root,
+            latest_plan_by_task,
+            runs_by_plan,
+            lead_request_by_task,
+            assessment_by_id,
+        }
+    }
+}
+
+enum MilestoneLookup<'a> {
+    Found(&'a MilestoneGraph),
+    MissingOldId,
+    MissingOrNull,
+}
+
+fn lookup_milestone_for_item<'a>(
+    ctx: &RepoAuthorityContext<'a>,
+    milestone_id: Option<&str>,
+    topic: Option<&str>,
+    text_hint: &str,
+) -> MilestoneLookup<'a> {
+    if let Some(mid) = milestone_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return ctx
+            .milestones_by_id
+            .get(mid)
+            .copied()
+            .map_or(MilestoneLookup::MissingOldId, MilestoneLookup::Found);
+    }
+    // Legacy P4 rows may have `milestone_id = NULL`: resolve strictly within this repo's topic
+    // using exact token-boundary version matching; ambiguous matches downgrade cleanly to MissingOrNull.
+    let candidates: &[&MilestoneGraph] = topic
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|t| ctx.milestones_by_topic.get(t))
+        .map_or(&[], Vec::as_slice);
+    if !candidates.is_empty() {
+        let mut exact_matches = candidates
+            .iter()
+            .copied()
+            .filter(|g| contains_exact_version_token(text_hint, &g.milestone.version_label));
+        if let Some(first) = exact_matches.next()
+            && exact_matches.next().is_none()
+        {
+            return MilestoneLookup::Found(first);
+        }
+        if candidates.len() == 1 {
+            return MilestoneLookup::Found(candidates[0]);
+        }
+    }
+    MilestoneLookup::MissingOrNull
+}
+
+/// Resolves the single authoritative direct unauthorized draft successor of `predecessor`.
+/// - If any direct successor is already authorized (e.g., V1.2 authorized while V1.3 is draft),
+///   returns `None` so stale V1.1->V1.2 authorization prompts are resolved.
+/// - Never guesses authorization targets from historical prose substrings.
+fn find_direct_unauthorized_draft_successor<'a>(
+    ctx: &RepoAuthorityContext<'a>,
+    predecessor: &MilestoneGraph,
+) -> Option<&'a MilestoneGraph> {
+    let pred_id = predecessor.milestone.id.as_str();
+    let direct: Vec<&'a MilestoneGraph> = ctx
+        .milestones
+        .iter()
+        .filter(|g| g.milestone.predecessor_milestone_id.as_deref() == Some(pred_id))
+        .collect();
+    if direct
+        .iter()
+        .any(|g| g.milestone.authorized_revision.is_some())
+    {
+        return None;
+    }
+    let drafts: Vec<&'a MilestoneGraph> = direct
+        .into_iter()
+        .filter(|g| {
+            g.milestone.authorized_revision.is_none()
+                && !g.milestone.cancelled
+                && !g.milestone.frozen
+        })
+        .collect();
+    if drafts.len() == 1 {
+        Some(drafts[0])
+    } else {
+        None
+    }
+}
+
+fn latest_plan_all_steps_completed(
+    ctx: &RepoAuthorityContext<'_>,
+    plan: &PipelineBoardPlan,
+) -> bool {
+    let Some(runs) = ctx
+        .runs_by_plan
+        .get(&(plan.plan_id.as_str(), plan.plan_version))
+    else {
+        return false;
+    };
+    if runs.is_empty() {
+        return false;
+    }
+    let mut latest_by_step: BTreeMap<&str, &PipelineRun> = BTreeMap::new();
+    for run in runs {
+        latest_by_step
+            .entry(run.step_id.as_str())
+            .and_modify(|cur| {
+                if run.attempt > cur.attempt {
+                    *cur = run;
+                }
+            })
+            .or_insert(run);
+    }
+    !latest_by_step.is_empty()
+        && latest_by_step
+            .values()
+            .all(|run| run.state == PipelineRunState::Completed)
+}
+
+struct FollowUpItemRef<'a> {
+    trigger_kind: &'a str,
+    acknowledged: bool,
+    milestone_id: Option<&'a str>,
+    topic: Option<&'a str>,
+    root_requirement_id: Option<&'a str>,
+    task_id: Option<&'a str>,
+    conclusion: &'a str,
+}
+
+/// Evaluates whether a persisted alert, dispatch, or summary is already resolved by live
+/// authoritative repository state. Returns `Some(reason_code)` when resolved/historical, or
+/// `None` when still active and actionable. Never suppresses unresolved failures or unacknowledged
+/// user feedback.
+#[allow(clippy::too_many_lines)]
+fn resolve_follow_up_item_state(
+    ctx: &RepoAuthorityContext<'_>,
+    item: &FollowUpItemRef<'_>,
+) -> Option<&'static str> {
+    if item.acknowledged {
+        return Some("acknowledged");
+    }
+    match item.trigger_kind {
+        "milestone_ready_for_integration" => {
+            match lookup_milestone_for_item(ctx, item.milestone_id, item.topic, item.conclusion) {
+                MilestoneLookup::Found(g) => {
+                    if milestone_evidence_lost_integration(g).is_some() {
+                        Some("integration_evidence_invalidated")
+                    } else if is_milestone_ready_for_integration(g) {
+                        None
+                    } else if g.summary.status == "accepted" {
+                        Some("milestone_accepted")
+                    } else if g.summary.status == "awaiting_experience" {
+                        Some("integration_passed")
+                    } else if g.milestone.cancelled || g.milestone.frozen || g.milestone.paused {
+                        Some("milestone_inactive")
+                    } else {
+                        Some("integration_started_or_not_ready")
+                    }
+                }
+                MilestoneLookup::MissingOldId | MilestoneLookup::MissingOrNull => {
+                    Some("milestone_missing_or_superseded")
+                }
+            }
         }
         "milestone_integration_passed" => {
-            if let Some(mid) = dispatch.milestone_id.as_deref()
-                && let Some(g) = milestones_by_id.get(mid)
-            {
-                return !g.milestone.cancelled
-                    && !g.milestone.frozen
-                    && g.summary.status == "awaiting_experience";
+            match lookup_milestone_for_item(ctx, item.milestone_id, item.topic, item.conclusion) {
+                MilestoneLookup::Found(g) => {
+                    if milestone_evidence_lost_integration(g).is_some() {
+                        Some("integration_evidence_invalidated")
+                    } else if !g.milestone.cancelled
+                        && !g.milestone.frozen
+                        && g.summary.status == "awaiting_experience"
+                    {
+                        None
+                    } else if g.summary.status == "accepted" {
+                        Some("milestone_accepted")
+                    } else {
+                        Some("integration_superseded")
+                    }
+                }
+                MilestoneLookup::MissingOldId | MilestoneLookup::MissingOrNull => {
+                    Some("milestone_missing_or_superseded")
+                }
             }
-            true
         }
         "milestone_accepted" => {
-            if let Some(mid) = dispatch.milestone_id.as_deref() {
-                return all_milestones.iter().any(|g| {
-                    g.milestone.predecessor_milestone_id.as_deref() == Some(mid)
-                        && g.milestone.authorized_revision.is_none()
-                        && !g.milestone.cancelled
-                        && !g.milestone.frozen
-                });
+            match lookup_milestone_for_item(ctx, item.milestone_id, item.topic, item.conclusion) {
+                MilestoneLookup::Found(g) => {
+                    if g.summary.status != "accepted"
+                        || g.milestone.human_experience_status != "accepted"
+                    {
+                        Some("acceptance_revoked_or_invalidated")
+                    } else if find_direct_unauthorized_draft_successor(ctx, g).is_some() {
+                        None
+                    } else {
+                        Some("successor_authorized_or_none")
+                    }
+                }
+                MilestoneLookup::MissingOldId | MilestoneLookup::MissingOrNull => {
+                    Some("milestone_missing_or_superseded")
+                }
             }
-            true
         }
         "milestone_integration_failed" | "milestone_review_changes_requested" => {
-            if let Some(mid) = dispatch.milestone_id.as_deref()
-                && let Some(g) = milestones_by_id.get(mid)
-            {
-                return !matches!(
-                    g.summary.status.as_str(),
-                    "awaiting_experience" | "accepted"
-                );
+            match lookup_milestone_for_item(ctx, item.milestone_id, item.topic, item.conclusion) {
+                MilestoneLookup::Found(g) => {
+                    if matches!(
+                        g.summary.status.as_str(),
+                        "awaiting_experience" | "accepted"
+                    ) || g.milestone.cancelled
+                        || g.milestone.frozen
+                    {
+                        Some("milestone_recovered_or_inactive")
+                    } else {
+                        None
+                    }
+                }
+                MilestoneLookup::MissingOldId => Some("milestone_missing_or_superseded"),
+                MilestoneLookup::MissingOrNull => None,
             }
-            true
         }
-        _ => true,
+        "root_start_budget_exhausted" => {
+            if let Some(root_id) = item.root_requirement_id
+                && let Some(ledger) = ctx.ledgers_by_root.get(root_id)
+            {
+                let start_cap = ledger
+                    .max_start_limit
+                    .saturating_add(ledger.extra_budget_authorized.saturating_mul(2));
+                let has_blocked_run = item
+                    .task_id
+                    .and_then(|tid| ctx.latest_plan_by_task.get(tid))
+                    .and_then(|plan| {
+                        ctx.runs_by_plan
+                            .get(&(plan.plan_id.as_str(), plan.plan_version))
+                    })
+                    .is_some_and(|runs| runs.iter().any(|r| r.state == PipelineRunState::Blocked));
+                if ledger.start_count < start_cap && !has_blocked_run {
+                    return Some("budget_replenished");
+                }
+            }
+            None
+        }
+        "rework_exhausted" | "rework_stalled" | "review_rejected" | "test_regression"
+        | "step_failed" | "step_blocked" | "step_interrupted" => {
+            if let Some(tid) = item.task_id {
+                if ctx
+                    .lead_request_by_task
+                    .get(tid)
+                    .is_some_and(|req| req.state == "replaced")
+                {
+                    return Some("task_superseded");
+                }
+                if let Some(plan) = ctx.latest_plan_by_task.get(tid)
+                    && latest_plan_all_steps_completed(ctx, plan)
+                {
+                    return Some("task_recovered");
+                }
+            }
+            None
+        }
+        // User feedback and governance/revocation notices stay visible until explicitly acknowledged.
+        _ => None,
+    }
+}
+
+fn resolved_summary_conclusion(
+    ctx: &RepoAuthorityContext<'_>,
+    summary: &LeadFollowUpTopicSummary,
+    reason: &str,
+) -> String {
+    let label = summary
+        .milestone_id
+        .as_deref()
+        .and_then(|mid| ctx.milestones_by_id.get(mid))
+        .map_or("Milestone", |g| g.milestone.version_label.as_str());
+    match reason {
+        "successor_authorized_or_none" => {
+            format!("{label} is accepted; follow-up authorization is already resolved.")
+        }
+        "acceptance_revoked_or_invalidated" => {
+            format!(
+                "{label} earlier acceptance is no longer valid because verification evidence changed or was invalidated."
+            )
+        }
+        "integration_evidence_invalidated" => {
+            format!(
+                "{label} integration evidence was invalidated; previous readiness notice is historical."
+            )
+        }
+        "milestone_accepted" => format!("{label} is accepted."),
+        "integration_passed" => {
+            format!("{label} passed isolated integration and is awaiting experience verification.")
+        }
+        "integration_started_or_not_ready" => {
+            format!("{label} integration state updated; previous readiness prompt is historical.")
+        }
+        "milestone_recovered_or_inactive" => {
+            format!("{label} issue was resolved or milestone is no longer active.")
+        }
+        "milestone_missing_or_superseded" => {
+            "Referenced milestone version was superseded or removed.".to_owned()
+        }
+        "budget_replenished" => {
+            "Requirement start budget was replenished and the block was cleared.".to_owned()
+        }
+        "task_recovered" | "task_superseded" => {
+            "Previous task issue was recovered or superseded by a newer revision.".to_owned()
+        }
+        _ => summary.conclusion.clone(),
     }
 }
 
@@ -3002,6 +3397,14 @@ pub(crate) fn start_consumer(app: AppHandle) {
     });
 }
 
+fn default_alert_kind_persisted() -> String {
+    "persisted".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Aggregated topic / milestone card summary displayed in the main Lead conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3021,6 +3424,14 @@ pub(crate) struct LeadFollowUpTopicSummary {
     pub next_step: String,
     pub permission_result: String,
     pub used_model: bool,
+    #[serde(default)]
+    pub historical: bool,
+    #[serde(default)]
+    pub resolved_reason: Option<String>,
+    #[serde(default)]
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub evidence_reason_code: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -3036,6 +3447,14 @@ pub(crate) struct LeadFollowUpAlert {
     pub conclusion: String,
     pub decision_needed: Option<String>,
     pub next_step: String,
+    #[serde(default = "default_alert_kind_persisted")]
+    pub alert_kind: String,
+    #[serde(default = "default_true")]
+    pub acknowledgeable: bool,
+    #[serde(default)]
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub evidence_reason_code: Option<String>,
     pub updated_at_ms: i64,
 }
 
@@ -3048,20 +3467,68 @@ pub(crate) struct LeadFollowUpSnapshot {
     pub topic_summaries: Vec<LeadFollowUpTopicSummary>,
     pub active_alerts: Vec<LeadFollowUpAlert>,
     pub topic_dispatches: Vec<LeadTopicDispatchRecord>,
+    #[serde(default)]
+    pub resolved_dispatch_reasons: BTreeMap<String, String>,
     pub recent_assessments: Vec<LeadAssessmentRecord>,
     pub cost_ledgers: Vec<RequirementCostLedger>,
     pub metrics: FollowUpMetricsSnapshot,
 }
 
-/// Builds the aggregated P4 follow-up snapshot for one repository in a bounded set of local reads.
+/// Pre-loaded repository state shared with `get_agent_pipeline` so follow-up snapshot
+/// construction never repeats full milestone/plan/run/request queries or observes stale state.
+pub(crate) struct FollowUpSnapshotInputs<'a> {
+    pub milestones: &'a [MilestoneGraph],
+    pub plans: &'a [PipelineBoardPlan],
+    pub runs: &'a [PipelineRun],
+    pub lead_requests: &'a [LeadRequest],
+}
+
+/// Builds the aggregated P4/P5 follow-up snapshot for one repository in a bounded set of local reads
+/// (zero N+1 queries) with consistent authoritative resolution across alerts, summaries, and history.
 ///
 /// # Errors
 /// Returns a sanitized error string when `SQLite` queries fail.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn build_follow_up_snapshot(
     store: &LocalSnapshotStore,
     repo_key: &str,
 ) -> Result<LeadFollowUpSnapshot, String> {
+    let milestones = store
+        .list_milestones(repo_key)
+        .await
+        .map_err(safe_store_error)?;
+    let (plans, runs, _) = store
+        .pipeline_snapshot(repo_key, 0)
+        .await
+        .map_err(safe_store_error)?;
+    let lead_requests = store
+        .lead_requests(repo_key)
+        .await
+        .map_err(safe_store_error)?;
+    build_follow_up_snapshot_with_inputs(
+        store,
+        repo_key,
+        FollowUpSnapshotInputs {
+            milestones: &milestones,
+            plans: &plans,
+            runs: &runs,
+            lead_requests: &lead_requests,
+        },
+    )
+    .await
+}
+
+/// Builds the follow-up snapshot reusing already-fetched live milestones, plans, runs, and
+/// `lead_requests` (e.g. from `get_agent_pipeline`) to avoid duplicate queries and state drift.
+///
+/// # Errors
+/// Returns a sanitized error string when `SQLite` queries fail.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn build_follow_up_snapshot_with_inputs(
+    store: &LocalSnapshotStore,
+    repo_key: &str,
+    inputs: FollowUpSnapshotInputs<'_>,
+) -> Result<LeadFollowUpSnapshot, String> {
+    const MAX_ACTIVE_ALERTS_PER_TOPIC: usize = 6;
     let consumer = store
         .get_lead_consumer_state(repo_key)
         .await
@@ -3082,46 +3549,96 @@ pub(crate) async fn build_follow_up_snapshot(
         .list_requirement_cost_ledgers(repo_key)
         .await
         .map_err(safe_store_error)?;
-    let milestones = store
-        .list_milestones(repo_key)
-        .await
-        .map_err(safe_store_error)?;
-    let milestones_by_id: BTreeMap<&str, &MilestoneGraph> = milestones
-        .iter()
-        .map(|g| (g.milestone.id.as_str(), g))
-        .collect();
 
-    // Build active alerts from verifiable persisted dispatches, filtering out operational prompts
-    // already resolved by live authoritative milestone state while retaining audit/delivery history
-    // and all unacknowledged critical failures or user feedback.
+    let ctx = RepoAuthorityContext::build(
+        inputs.milestones,
+        &cost_ledgers,
+        inputs.plans,
+        inputs.runs,
+        inputs.lead_requests,
+        &recent_assessments,
+    );
+
+    // Consistently resolve every persisted dispatch against live authoritative state:
+    // - Per-topic capping ensures one busy topic never drops valid alerts for another topic.
+    // - Active `milestone_accepted` prompts are reconstructed from live direct draft successor
+    //   graph state rather than echoing stale historical prose.
+    // - Resolved items remain in `topic_dispatches` for audit/delivery history and are indexed
+    //   in `resolved_dispatch_reasons` so UI never renders stale operational next-steps on them.
     let mut active_alerts: Vec<LeadFollowUpAlert> = Vec::new();
+    let mut alerts_per_topic: BTreeMap<String, usize> = BTreeMap::new();
+    let mut resolved_dispatch_reasons: BTreeMap<String, String> = BTreeMap::new();
     for dispatch in &topic_dispatches {
-        if is_dispatch_actionable_alert(dispatch, &milestones_by_id, &milestones)
-            && active_alerts.len() < 8
-        {
-            active_alerts.push(LeadFollowUpAlert {
-                assessment_id: dispatch.assessment_id.clone(),
-                milestone_id: dispatch.milestone_id.clone(),
-                topic: dispatch.topic.clone(),
-                trigger_kind: dispatch.trigger_kind.clone(),
-                severity: dispatch.severity.clone(),
-                conclusion: dispatch.conclusion.clone(),
-                decision_needed: dispatch.decision_needed.clone(),
-                next_step: dispatch.next_step.clone(),
-                updated_at_ms: dispatch.updated_at_ms,
-            });
+        let linked_asm = ctx.assessment_by_id.get(dispatch.assessment_id.as_str());
+        let item_ref = FollowUpItemRef {
+            trigger_kind: &dispatch.trigger_kind,
+            acknowledged: dispatch.acknowledged || linked_asm.is_some_and(|a| a.alert_acknowledged),
+            milestone_id: dispatch.milestone_id.as_deref(),
+            topic: dispatch.topic.as_deref(),
+            root_requirement_id: dispatch.root_requirement_id.as_deref(),
+            task_id: linked_asm.and_then(|a| a.task_id.as_deref()),
+            conclusion: &dispatch.conclusion,
+        };
+        if let Some(reason) = resolve_follow_up_item_state(&ctx, &item_ref) {
+            resolved_dispatch_reasons.insert(dispatch.dispatch_key.clone(), reason.to_owned());
+        } else if matches!(dispatch.severity.as_str(), "critical" | "attention") {
+            let topic_bucket = dispatch.topic.as_deref().unwrap_or("general").to_owned();
+            let count = alerts_per_topic.entry(topic_bucket).or_insert(0);
+            if *count < MAX_ACTIVE_ALERTS_PER_TOPIC {
+                *count += 1;
+                let (conclusion, decision_needed, next_step) = reconstruct_authoritative_prompt(
+                    &ctx,
+                    &dispatch.trigger_kind,
+                    dispatch.milestone_id.as_deref(),
+                    dispatch.topic.as_deref(),
+                    &dispatch.conclusion,
+                    dispatch.decision_needed.as_deref(),
+                    &dispatch.next_step,
+                );
+                let version_label = dispatch
+                    .milestone_id
+                    .as_deref()
+                    .and_then(|id| ctx.milestones_by_id.get(id))
+                    .map(|g| g.milestone.version_label.clone());
+                active_alerts.push(LeadFollowUpAlert {
+                    assessment_id: dispatch.assessment_id.clone(),
+                    milestone_id: dispatch.milestone_id.clone(),
+                    topic: dispatch.topic.clone(),
+                    trigger_kind: dispatch.trigger_kind.clone(),
+                    severity: dispatch.severity.clone(),
+                    conclusion,
+                    decision_needed,
+                    next_step,
+                    alert_kind: default_alert_kind_persisted(),
+                    acknowledgeable: true,
+                    version_label,
+                    evidence_reason_code: None,
+                    updated_at_ms: dispatch.updated_at_ms,
+                });
+            }
         }
     }
 
     // Aggregate newest completed assessment per (milestone_id, topic) in the original topic:
-    // - Historical success prompts (e.g. older `milestone_integration_passed`) NEVER overwrite newer state.
-    // - Unacknowledged active critical failures/blockers are NEVER hidden by newer routine progress,
-    //   while preserving the newest progress text in `completed_summary`.
+    // - Resolved historical prompts (e.g. V1.1 ready/integration/authorize-V1.2 after V1.2 auth
+    //   or invalidated evidence) are marked `historical = true` with stale prompts cleared.
+    // - Unresolved active failures and unacknowledged user feedback are NEVER hidden by routine
+    //   progress or resolved milestone prompts, while preserving latest progress in `completed_summary`.
     let mut grouped: BTreeMap<String, LeadFollowUpTopicSummary> = BTreeMap::new();
     for rec in &recent_assessments {
         if rec.status != "completed" && rec.permission_result != "budget_exhausted" {
             continue;
         }
+        let rec_ref = FollowUpItemRef {
+            trigger_kind: &rec.trigger_kind,
+            acknowledged: rec.alert_acknowledged,
+            milestone_id: rec.milestone_id.as_deref(),
+            topic: rec.topic.as_deref(),
+            root_requirement_id: rec.root_requirement_id.as_deref(),
+            task_id: rec.task_id.as_deref(),
+            conclusion: &rec.conclusion,
+        };
+        let rec_resolved = resolve_follow_up_item_state(&ctx, &rec_ref);
         let key = format!(
             "{}::{}",
             rec.milestone_id.as_deref().unwrap_or("project"),
@@ -3130,11 +3647,19 @@ pub(crate) async fn build_follow_up_snapshot(
         grouped
             .entry(key.clone())
             .and_modify(|existing| {
-                if existing.severity == "routine"
-                    && rec.severity == "critical"
+                let rec_is_active_urgent = rec_resolved.is_none()
                     && !rec.alert_acknowledged
-                    && is_active_failure_or_governance_alert(&rec.trigger_kind)
-                {
+                    && ((rec.severity == "critical"
+                        && is_active_failure_or_governance_alert(&rec.trigger_kind))
+                        || matches!(
+                            rec.trigger_kind.as_str(),
+                            "product_feedback" | "milestone_experience_changes_requested"
+                        ));
+                let existing_can_yield = existing.historical
+                    || (existing.severity == "routine"
+                        && rec.severity == "critical"
+                        && is_active_failure_or_governance_alert(&rec.trigger_kind));
+                if existing_can_yield && rec_is_active_urgent {
                     if existing.completed_summary.trim().is_empty()
                         && !existing.conclusion.trim().is_empty()
                     {
@@ -3151,6 +3676,8 @@ pub(crate) async fn build_follow_up_snapshot(
                         .clone_from(&rec.permission_result);
                     existing.blockers =
                         serde_json::from_str(&rec.blockers_json).unwrap_or_default();
+                    existing.historical = false;
+                    existing.resolved_reason = None;
                 } else if existing.completed_summary.trim().is_empty()
                     && rec.severity == "routine"
                     && !rec.completed_summary.trim().is_empty()
@@ -3160,25 +3687,158 @@ pub(crate) async fn build_follow_up_snapshot(
                         .clone_from(&rec.completed_summary);
                 }
             })
-            .or_insert_with(|| LeadFollowUpTopicSummary {
-                key,
-                milestone_id: rec.milestone_id.clone(),
-                topic: rec.topic.clone(),
-                root_requirement_id: rec.root_requirement_id.clone(),
-                latest_assessment_id: rec.id.clone(),
-                trigger_kind: rec.trigger_kind.clone(),
-                severity: rec.severity.clone(),
-                conclusion: rec.conclusion.clone(),
-                completed_summary: rec.completed_summary.clone(),
-                pending_verification: rec.pending_verification.clone(),
-                blockers: serde_json::from_str(&rec.blockers_json).unwrap_or_default(),
-                decision_needed: rec.decision_needed.clone(),
-                next_step: rec.next_step.clone(),
-                permission_result: rec.permission_result.clone(),
-                used_model: rec.used_model,
-                updated_at_ms: rec.updated_at_ms,
+            .or_insert_with(|| {
+                let (conclusion, decision_needed, next_step) = if rec_resolved.is_some() {
+                    (
+                        rec.conclusion.clone(),
+                        rec.decision_needed.clone(),
+                        rec.next_step.clone(),
+                    )
+                } else {
+                    reconstruct_authoritative_prompt(
+                        &ctx,
+                        &rec.trigger_kind,
+                        rec.milestone_id.as_deref(),
+                        rec.topic.as_deref(),
+                        &rec.conclusion,
+                        rec.decision_needed.as_deref(),
+                        &rec.next_step,
+                    )
+                };
+                let mut summary = LeadFollowUpTopicSummary {
+                    key,
+                    milestone_id: rec.milestone_id.clone(),
+                    topic: rec.topic.clone(),
+                    root_requirement_id: rec.root_requirement_id.clone(),
+                    latest_assessment_id: rec.id.clone(),
+                    trigger_kind: rec.trigger_kind.clone(),
+                    severity: rec.severity.clone(),
+                    conclusion,
+                    completed_summary: rec.completed_summary.clone(),
+                    pending_verification: rec.pending_verification.clone(),
+                    blockers: serde_json::from_str(&rec.blockers_json).unwrap_or_default(),
+                    decision_needed,
+                    next_step,
+                    permission_result: rec.permission_result.clone(),
+                    used_model: rec.used_model,
+                    historical: rec_resolved.is_some(),
+                    resolved_reason: rec_resolved.map(str::to_owned),
+                    version_label: rec
+                        .milestone_id
+                        .as_deref()
+                        .and_then(|id| ctx.milestones_by_id.get(id))
+                        .map(|g| g.milestone.version_label.clone()),
+                    evidence_reason_code: None,
+                    updated_at_ms: rec.updated_at_ms,
+                };
+                if let Some(reason) = rec_resolved {
+                    "routine".clone_into(&mut summary.severity);
+                    summary.decision_needed = None;
+                    summary.next_step.clear();
+                    summary.conclusion = resolved_summary_conclusion(&ctx, &summary, reason);
+                }
+                summary
             });
     }
+
+    // Surface authoritative re-verification alerts/summaries whenever a live milestone's
+    // controlled integration evidence was invalidated/lost on disk (never leaving it as a
+    // plain "ready for integration" or stale "accepted" card!).
+    for graph in inputs.milestones {
+        let Some(integ) = milestone_evidence_lost_integration(graph) else {
+            continue;
+        };
+        let mid = &graph.milestone.id;
+        let version = &graph.milestone.version_label;
+        let topic = (!graph.milestone.parent_topic.trim().is_empty())
+            .then(|| graph.milestone.parent_topic.clone());
+        let reason_code = evidence_lost_reason_code(integ);
+        let clean_reason = integ
+            .failure_reason
+            .as_deref()
+            .map(|r| {
+                r.trim()
+                    .strip_prefix("integration_evidence_lost::")
+                    .unwrap_or(r.trim())
+            })
+            .filter(|r| !r.is_empty())
+            .unwrap_or("Controlled integration artifacts or test evidence are missing on disk.");
+        let assessment_id = format!(
+            "live-evidence-invalidated-{mid}-r{}",
+            graph.milestone.graph_revision
+        );
+        let conclusion = format!(
+            "{version} controlled integration evidence is invalid ({clean_reason}). Re-verification is required before relying on this version."
+        );
+        let decision_needed = Some(format!(
+            "Re-verify {version} required task artifacts and run isolated integration again."
+        ));
+        let next_step = format!(
+            "Open {version} in Milestone Planner to inspect missing evidence, re-verify tasks, and re-run isolated integration."
+        );
+        let updated_ms = chrono::DateTime::parse_from_rfc3339(&integ.updated_at).map_or_else(
+            |_| Utc::now().timestamp_millis(),
+            |dt| dt.timestamp_millis(),
+        );
+        if !active_alerts
+            .iter()
+            .any(|a| a.assessment_id == assessment_id)
+        {
+            active_alerts.push(LeadFollowUpAlert {
+                assessment_id: assessment_id.clone(),
+                milestone_id: Some(mid.clone()),
+                topic: topic.clone(),
+                trigger_kind: "milestone_integration_failed".to_owned(),
+                severity: "critical".to_owned(),
+                conclusion: conclusion.clone(),
+                decision_needed: decision_needed.clone(),
+                next_step: next_step.clone(),
+                alert_kind: "live_evidence_invalidated".to_owned(),
+                acknowledgeable: false,
+                version_label: Some(version.clone()),
+                evidence_reason_code: Some(reason_code.to_owned()),
+                updated_at_ms: updated_ms,
+            });
+        }
+        let summary_key = format!("{mid}::{}", topic.as_deref().unwrap_or("general"));
+        let completed_summary = format!(
+            "{version} ({}/{})",
+            graph.summary.required_completed, graph.summary.required_total
+        );
+        grouped.insert(
+            summary_key.clone(),
+            LeadFollowUpTopicSummary {
+                key: summary_key,
+                milestone_id: Some(mid.clone()),
+                topic,
+                root_requirement_id: None,
+                latest_assessment_id: assessment_id,
+                trigger_kind: "milestone_integration_failed".to_owned(),
+                severity: "critical".to_owned(),
+                conclusion,
+                completed_summary,
+                pending_verification: "Controlled evidence invalidated; re-verification required."
+                    .to_owned(),
+                blockers: vec![clean_reason.to_owned()],
+                decision_needed,
+                next_step,
+                permission_result: "not_applicable".to_owned(),
+                used_model: false,
+                historical: false,
+                resolved_reason: None,
+                version_label: Some(version.clone()),
+                evidence_reason_code: Some(reason_code.to_owned()),
+                updated_at_ms: updated_ms,
+            },
+        );
+    }
+
+    active_alerts.sort_by_key(|a| {
+        (
+            u8::from(a.severity != "critical"),
+            std::cmp::Reverse(a.updated_at_ms),
+        )
+    });
 
     let mut topic_summaries: Vec<LeadFollowUpTopicSummary> = grouped.into_values().collect();
     topic_summaries.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
@@ -3189,10 +3849,49 @@ pub(crate) async fn build_follow_up_snapshot(
         topic_summaries,
         active_alerts,
         topic_dispatches,
+        resolved_dispatch_reasons,
         recent_assessments,
         cost_ledgers,
         metrics: metrics_snapshot(),
     })
+}
+
+/// Reconstructs prompt fields authoritatively from live graph state for milestone-acceptance
+/// successor prompts so stale historical prose never requests authorizing an already-authorized version.
+fn reconstruct_authoritative_prompt(
+    ctx: &RepoAuthorityContext<'_>,
+    trigger_kind: &str,
+    milestone_id: Option<&str>,
+    topic: Option<&str>,
+    conclusion: &str,
+    decision_needed: Option<&str>,
+    next_step: &str,
+) -> (String, Option<String>, String) {
+    if trigger_kind == "milestone_accepted"
+        && let MilestoneLookup::Found(g) =
+            lookup_milestone_for_item(ctx, milestone_id, topic, conclusion)
+        && let Some(next_draft) = find_direct_unauthorized_draft_successor(ctx, g)
+    {
+        return (
+            format!(
+                "{} is accepted; {} draft is ready for explicit authorization.",
+                g.milestone.version_label, next_draft.milestone.version_label
+            ),
+            Some(format!(
+                "Review and explicitly authorize {} before execution begins.",
+                next_draft.milestone.version_label
+            )),
+            format!(
+                "Open Milestone Planner to review and authorize {}.",
+                next_draft.milestone.version_label
+            ),
+        );
+    }
+    (
+        conclusion.to_owned(),
+        decision_needed.map(str::to_owned),
+        next_step.to_owned(),
+    )
 }
 
 /// Loads the aggregated P4 Lead follow-up snapshot for a verified project.
@@ -4388,7 +5087,7 @@ mod tests {
                 delivery_criteria: "ok".into(),
                 base_commit: Some("abc".into()),
                 commit_policy: "no_commit".into(),
-                requires_human_experience: false,
+                requires_human_experience: true,
                 expected_graph_revision: None,
                 tasks: vec![MilestoneTaskInput {
                     task_key: "k1".into(),
@@ -5140,7 +5839,7 @@ mod tests {
                 delivery_criteria: "ok".into(),
                 base_commit: Some("abc".into()),
                 commit_policy: "no_commit".into(),
-                requires_human_experience: true,
+                requires_human_experience: false,
                 expected_graph_revision: None,
                 tasks: vec![MilestoneTaskInput {
                     task_key: "t1".into(),
@@ -5216,7 +5915,7 @@ mod tests {
                 delivery_criteria: "ok".into(),
                 base_commit: Some("abc".into()),
                 commit_policy: "no_commit".into(),
-                requires_human_experience: true,
+                requires_human_experience: false,
                 expected_graph_revision: Some(1),
                 tasks: vec![MilestoneTaskInput {
                     task_key: "t1".into(),
@@ -5466,5 +6165,1012 @@ mod tests {
         assert!(!prog_asm.conclusion.contains("step_completed"));
         assert!(prog_asm.conclusion.contains("1000/1000"));
         assert!(prog_asm.completed_summary.contains("1000/1000"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn p5_a1_restart_resolves_stale_v11_ready_and_v12_auth_prompts_including_null_and_old_ids()
+     {
+        let root = std::env::temp_dir().join(format!("nodalstudio-p5-a1-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+        let repo = "repo-p5-a1";
+
+        let store1 = LocalSnapshotStore::open_path(&database).await.unwrap();
+        enable_authorized_auto(&store1, repo, false).await;
+
+        let v11 = store1
+            .save_milestone_draft(&SaveMilestoneDraftInput {
+                id: Some("ms-p5-v11".into()),
+                repo_key: repo.into(),
+                repository_id: None,
+                parent_topic: "topic-p5".into(),
+                version_label: "V1.1".into(),
+                title: "V1.1 Release".into(),
+                user_outcome: "CSV export".into(),
+                scope: "export.rs".into(),
+                exclusions: String::new(),
+                predecessor_milestone_id: None,
+                key_risks: String::new(),
+                delivery_criteria: "ok".into(),
+                base_commit: Some("abc".into()),
+                commit_policy: "no_commit".into(),
+                requires_human_experience: true,
+                expected_graph_revision: None,
+                tasks: vec![MilestoneTaskInput {
+                    task_key: "t1".into(),
+                    title: "Export".into(),
+                    goal: "Implement export".into(),
+                    scope: "export.rs".into(),
+                    exclusions: String::new(),
+                    required: true,
+                    order_index: 1,
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-01".into(),
+                        text: "ok".into(),
+                    }],
+                }],
+                dependencies: vec![],
+            })
+            .await
+            .unwrap();
+        let v12 = store1
+            .save_milestone_draft(&SaveMilestoneDraftInput {
+                id: Some("ms-p5-v12".into()),
+                repo_key: repo.into(),
+                repository_id: None,
+                parent_topic: "topic-p5".into(),
+                version_label: "V1.2".into(),
+                title: "V1.2 Release".into(),
+                user_outcome: "JSON export".into(),
+                scope: "json.rs".into(),
+                exclusions: String::new(),
+                predecessor_milestone_id: Some(v11.milestone.id.clone()),
+                key_risks: String::new(),
+                delivery_criteria: "ok".into(),
+                base_commit: Some("abc".into()),
+                commit_policy: "no_commit".into(),
+                requires_human_experience: true,
+                expected_graph_revision: None,
+                tasks: vec![MilestoneTaskInput {
+                    task_key: "t2".into(),
+                    title: "JSON".into(),
+                    goal: "Implement JSON".into(),
+                    scope: "json.rs".into(),
+                    exclusions: String::new(),
+                    required: true,
+                    order_index: 1,
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-02".into(),
+                        text: "ok".into(),
+                    }],
+                }],
+                dependencies: vec![],
+            })
+            .await
+            .unwrap();
+
+        // Authorize V1.1, bind & verify artifact -> real `milestone_ready_for_integration` dispatched!
+        store1
+            .authorize_milestone(&snapshot_store::milestones::AuthorizeMilestoneInput {
+                repo_key: repo.into(),
+                milestone_id: v11.milestone.id.clone(),
+                expected_graph_revision: v11.milestone.graph_revision,
+                authorized_turn_id: None,
+                level: "L3".into(),
+                policy_revision: 0,
+                budget: 2,
+                collaboration_json: None,
+                base_commit: Some("abc".into()),
+                commit_policy: Some("no_commit".into()),
+                task_keys: None,
+            })
+            .await
+            .unwrap();
+        store1
+            .bind_milestone_task_execution(
+                repo,
+                &v11.milestone.id,
+                "t1",
+                "task-p5-v11",
+                1,
+                None,
+                None,
+                None,
+                Some("running"),
+            )
+            .await
+            .unwrap();
+        let art = store1
+            .record_milestone_task_artifact(
+                &snapshot_store::milestones::RecordMilestoneArtifactInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    task_key: "t1".into(),
+                    task_id: "task-p5-v11".into(),
+                    task_revision: 1,
+                    plan_id: None,
+                    plan_version: None,
+                    base_commit: "abc".into(),
+                    commit_oid: None,
+                    source_fingerprint: "fp-v11".into(),
+                    source_worktree_path: None,
+                    content_digest: "art-v11".into(),
+                    manifest_json: "[]".into(),
+                    patch_text: "diff --git a/export.rs b/export.rs\n".into(),
+                    dedup_sources: vec![],
+                    expected_upstream_digests: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store1, "p5-a1", Some(repo), 20, &NoModelRunner)
+            .await
+            .unwrap();
+        let snap_ready = build_follow_up_snapshot(&store1, repo).await.unwrap();
+        assert!(
+            snap_ready
+                .active_alerts
+                .iter()
+                .any(|a| a.trigger_kind == "milestone_ready_for_integration")
+        );
+
+        // Emit V1.1 accepted (while V1.2 is still draft) -> dispatches "authorize V1.2" reminder.
+        store1
+            .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                repo_key: repo,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: &v11.milestone.id,
+                revision: v11.milestone.graph_revision,
+                trigger_kind: "milestone_accepted",
+                priority: OutboxPriority::Important,
+                evidence_digest: "p5-v11-acc",
+                scope_json: "{}",
+                summary_json: r#"{"versionLabel":"V1.1"}"#,
+                root_requirement_id: Some("req-p5"),
+                milestone_id: Some(&v11.milestone.id),
+                topic: Some("topic-p5"),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: 2_000,
+            })
+            .await
+            .unwrap();
+        // Inject legacy P4 rows with NULL milestone_id and deleted old milestone_id!
+        for (mid, dig) in [
+            (None, "legacy-null-ready"),
+            (Some("ms-deleted-old"), "legacy-old-ready"),
+        ] {
+            store1
+                .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                    repo_key: repo,
+                    repository_id: None,
+                    object_type: "task",
+                    object_id: dig,
+                    revision: 1,
+                    trigger_kind: "milestone_ready_for_integration",
+                    priority: OutboxPriority::Important,
+                    evidence_digest: dig,
+                    scope_json: "{}",
+                    summary_json: r#"{"versionLabel":"V1.1"}"#,
+                    root_requirement_id: Some("req-p5"),
+                    milestone_id: mid,
+                    topic: Some("topic-p5"),
+                    task_id: None,
+                    plan_id: None,
+                    plan_version: None,
+                    handled_by_rework: false,
+                    occurred_at_ms: 2_100,
+                })
+                .await
+                .unwrap();
+        }
+        // Inject an unresolved critical failure AND an unacknowledged user feedback!
+        store1
+            .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                repo_key: repo,
+                repository_id: None,
+                object_type: "task",
+                object_id: "task-unresolved-fail",
+                revision: 1,
+                trigger_kind: "step_failed",
+                priority: OutboxPriority::Critical,
+                evidence_digest: "p5-fail-1",
+                scope_json: "{}",
+                summary_json: r#"{"error":"Real regression still open"}"#,
+                root_requirement_id: Some("req-p5-fail"),
+                milestone_id: None,
+                topic: Some("topic-p5"),
+                task_id: Some("task-unresolved-fail"),
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: 2_200,
+            })
+            .await
+            .unwrap();
+        store1
+            .append_product_feedback(&StoredProductFeedback {
+                id: "fb-p5-open".into(),
+                repo_key: repo.into(),
+                task_id: "task-p5-v11".into(),
+                task_revision: 1,
+                plan_id: None,
+                plan_version: None,
+                milestone_id: Some(v11.milestone.id.clone()),
+                build_id: "build-v11".into(),
+                build_digest: "dig-v11".into(),
+                head_commit: Some("abc".into()),
+                criterion_id: None,
+                criterion_digest: None,
+                aspect: "ux".into(),
+                verdict: "needs_adjustment".into(),
+                note: "Button placement needs polish".into(),
+                preserve_behavior: false,
+                linked_decision_id: None,
+                linked_defect_task_id: None,
+                evidence_id: None,
+                created_at_ms: 2_300,
+            })
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store1, "p5-a1", Some(repo), 30, &NoModelRunner)
+            .await
+            .unwrap();
+
+        // Mark V1.1 integrated + independently reviewed + human-accepted, then authorize V1.2!
+        let integ_id = "msi-p5-v11";
+        store1
+            .save_milestone_integration(
+                &snapshot_store::milestones::SaveMilestoneIntegrationInput {
+                    id: integ_id.into(),
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    milestone_revision: v11.milestone.graph_revision,
+                    candidate_digest: "dig-v11".into(),
+                    build_id: "build-v11".into(),
+                    base_commit: "abc".into(),
+                    synthetic_commit_oid: None,
+                    worktree_path: None,
+                    worktree_identity: None,
+                    included_artifact_ids: vec![art.id.clone()],
+                    dedup_order: vec!["t1".into()],
+                    conflict_paths: vec![],
+                    test_status: "passed".into(),
+                    test_exit_code: Some(0),
+                    test_summary: Some("ok".into()),
+                    status: "reviewing".into(),
+                    failure_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        store1
+            .record_milestone_integration_review(
+                &snapshot_store::milestones::RecordIntegrationReviewInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    integration_id: integ_id.into(),
+                    candidate_digest: "dig-v11".into(),
+                    build_id: "build-v11".into(),
+                    review_verdict: "APPROVE".into(),
+                    review_artifact_id: "rev-art-p5-v11".into(),
+                    review_summary: "Independent review passed.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store1, "p5-a1", Some(repo), 20, &NoModelRunner)
+            .await
+            .unwrap();
+        store1
+            .record_milestone_human_experience(
+                &snapshot_store::milestones::RecordHumanExperienceInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    status: "accepted".into(),
+                    note: Some("Verified V1.1 locally in P5 restart regression test.".into()),
+                    expected_integration_id: integ_id.into(),
+                    expected_build_id: "build-v11".into(),
+                    expected_candidate_digest: "dig-v11".into(),
+                    expected_milestone_revision: v11.milestone.graph_revision,
+                },
+            )
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store1, "p5-a1", Some(repo), 20, &NoModelRunner)
+            .await
+            .unwrap();
+        store1
+            .authorize_milestone(&snapshot_store::milestones::AuthorizeMilestoneInput {
+                repo_key: repo.into(),
+                milestone_id: v12.milestone.id.clone(),
+                expected_graph_revision: v12.milestone.graph_revision,
+                authorized_turn_id: None,
+                level: "L3".into(),
+                policy_revision: 0,
+                budget: 2,
+                collaboration_json: None,
+                base_commit: Some("abc".into()),
+                commit_policy: Some("no_commit".into()),
+                task_keys: None,
+            })
+            .await
+            .unwrap();
+
+        // Out-of-order stale ready replay after V1.1 passed & V1.2 authorized MUST NOT produce new alert!
+        store1
+            .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                repo_key: repo,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: &v11.milestone.id,
+                revision: v11.milestone.graph_revision,
+                trigger_kind: "milestone_ready_for_integration",
+                priority: OutboxPriority::Important,
+                evidence_digest: "p5-stale-ready-replay",
+                scope_json: "{}",
+                summary_json: r#"{"versionLabel":"V1.1"}"#,
+                root_requirement_id: Some("req-p5"),
+                milestone_id: Some(&v11.milestone.id),
+                topic: Some("topic-p5"),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: 1_500,
+            })
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store1, "p5-a1", Some(repo), 20, &NoModelRunner)
+            .await
+            .unwrap();
+
+        // Simulate full application RESTART by closing and reopening SQLite!
+        store1.close().await;
+        let store2 = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let snap_restarted = build_follow_up_snapshot(&store2, repo).await.unwrap();
+
+        // 1. ZERO stale milestone ready/integration/authorize-V1.2 alerts (even NULL/old ID rows)!
+        assert!(!snap_restarted.active_alerts.iter().any(|a| {
+            matches!(
+                a.trigger_kind.as_str(),
+                "milestone_ready_for_integration"
+                    | "milestone_integration_passed"
+                    | "milestone_accepted"
+            )
+        }));
+        // 2. Unresolved critical failure & unacknowledged user feedback STAY visible!
+        assert!(
+            snap_restarted
+                .active_alerts
+                .iter()
+                .any(|a| a.trigger_kind == "step_failed")
+        );
+        let fb_alert = snap_restarted
+            .active_alerts
+            .iter()
+            .find(|a| a.trigger_kind == "product_feedback")
+            .unwrap();
+        // 3. Historical dispatches are preserved (not deleted) AND marked in resolved_dispatch_reasons!
+        let historical_ready = snap_restarted
+            .topic_dispatches
+            .iter()
+            .find(|d| d.trigger_kind == "milestone_ready_for_integration")
+            .unwrap();
+        assert!(
+            snap_restarted
+                .resolved_dispatch_reasons
+                .contains_key(&historical_ready.dispatch_key)
+        );
+        let historical_acc = snap_restarted
+            .topic_dispatches
+            .iter()
+            .find(|d| d.trigger_kind == "milestone_accepted")
+            .unwrap();
+        assert_eq!(
+            snap_restarted
+                .resolved_dispatch_reasons
+                .get(&historical_acc.dispatch_key)
+                .map(String::as_str),
+            Some("successor_authorized_or_none")
+        );
+        // 4. Main topic summaries never carry stale "authorize V1.2" or "ready for integration" prompts!
+        for summary in &snap_restarted.topic_summaries {
+            assert!(
+                !summary
+                    .decision_needed
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("authorize V1.2")
+            );
+            assert!(
+                !summary
+                    .next_step
+                    .contains("Run isolated milestone integration")
+            );
+        }
+
+        // 5. Acknowledging feedback persists across a SECOND restart (never reappears!).
+        assert!(
+            store2
+                .acknowledge_lead_assessment_alert(repo, &fb_alert.assessment_id)
+                .await
+                .unwrap()
+        );
+        store2.close().await;
+        let store3 = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let snap_after_ack = build_follow_up_snapshot(&store3, repo).await.unwrap();
+        assert!(
+            !snap_after_ack
+                .active_alerts
+                .iter()
+                .any(|a| a.trigger_kind == "product_feedback")
+        );
+        assert!(
+            snap_after_ack
+                .active_alerts
+                .iter()
+                .any(|a| a.trigger_kind == "step_failed")
+        );
+        store3.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn p5_a1_evidence_lost_invalidated_integration_surfaces_reverify_and_resolves_stale_ready_and_accepted()
+     {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let repo = "repo-p5-evidence-lost";
+        enable_authorized_auto(&store, repo, false).await;
+
+        let v11 = store
+            .save_milestone_draft(&SaveMilestoneDraftInput {
+                id: Some("ms-ev-v11".into()),
+                repo_key: repo.into(),
+                repository_id: None,
+                parent_topic: "topic-ev".into(),
+                version_label: "V1.1".into(),
+                title: "V1.1 Evidence Test".into(),
+                user_outcome: "CSV export".into(),
+                scope: "export.rs".into(),
+                exclusions: String::new(),
+                predecessor_milestone_id: None,
+                key_risks: String::new(),
+                delivery_criteria: "ok".into(),
+                base_commit: Some("abc".into()),
+                commit_policy: "no_commit".into(),
+                requires_human_experience: true,
+                expected_graph_revision: None,
+                tasks: vec![MilestoneTaskInput {
+                    task_key: "t1".into(),
+                    title: "Export".into(),
+                    goal: "Implement export".into(),
+                    scope: "export.rs".into(),
+                    exclusions: String::new(),
+                    required: true,
+                    order_index: 1,
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-01".into(),
+                        text: "ok".into(),
+                    }],
+                }],
+                dependencies: vec![],
+            })
+            .await
+            .unwrap();
+        let v12 = store
+            .save_milestone_draft(&SaveMilestoneDraftInput {
+                id: Some("ms-ev-v12".into()),
+                repo_key: repo.into(),
+                repository_id: None,
+                parent_topic: "topic-ev".into(),
+                version_label: "V1.2".into(),
+                title: "V1.2 Follow-up".into(),
+                user_outcome: "JSON export".into(),
+                scope: "json.rs".into(),
+                exclusions: String::new(),
+                predecessor_milestone_id: Some(v11.milestone.id.clone()),
+                key_risks: String::new(),
+                delivery_criteria: "ok".into(),
+                base_commit: Some("abc".into()),
+                commit_policy: "no_commit".into(),
+                requires_human_experience: true,
+                expected_graph_revision: None,
+                tasks: vec![MilestoneTaskInput {
+                    task_key: "t2".into(),
+                    title: "JSON".into(),
+                    goal: "Implement JSON".into(),
+                    scope: "json.rs".into(),
+                    exclusions: String::new(),
+                    required: true,
+                    order_index: 1,
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-02".into(),
+                        text: "ok".into(),
+                    }],
+                }],
+                dependencies: vec![],
+            })
+            .await
+            .unwrap();
+
+        // Authorize V1.1, record artifact, integrate, approve review, accept, then authorize V1.2.
+        store
+            .authorize_milestone(&snapshot_store::milestones::AuthorizeMilestoneInput {
+                repo_key: repo.into(),
+                milestone_id: v11.milestone.id.clone(),
+                expected_graph_revision: v11.milestone.graph_revision,
+                authorized_turn_id: None,
+                level: "L3".into(),
+                policy_revision: 0,
+                budget: 2,
+                collaboration_json: None,
+                base_commit: Some("abc".into()),
+                commit_policy: Some("no_commit".into()),
+                task_keys: None,
+            })
+            .await
+            .unwrap();
+        store
+            .bind_milestone_task_execution(
+                repo,
+                &v11.milestone.id,
+                "t1",
+                "task-ev-v11",
+                1,
+                None,
+                None,
+                None,
+                Some("running"),
+            )
+            .await
+            .unwrap();
+        let art = store
+            .record_milestone_task_artifact(
+                &snapshot_store::milestones::RecordMilestoneArtifactInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    task_key: "t1".into(),
+                    task_id: "task-ev-v11".into(),
+                    task_revision: 1,
+                    plan_id: None,
+                    plan_version: None,
+                    base_commit: "abc".into(),
+                    commit_oid: None,
+                    source_fingerprint: "fp-ev-v11".into(),
+                    source_worktree_path: None,
+                    content_digest: "art-ev-v11".into(),
+                    manifest_json: "[]".into(),
+                    patch_text: "diff --git a/export.rs b/export.rs\n".into(),
+                    dedup_sources: vec![],
+                    expected_upstream_digests: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let integ_id = "msi-ev-v11";
+        store
+            .save_milestone_integration(
+                &snapshot_store::milestones::SaveMilestoneIntegrationInput {
+                    id: integ_id.into(),
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    milestone_revision: v11.milestone.graph_revision,
+                    candidate_digest: "dig-ev-v11".into(),
+                    build_id: "build-ev-v11".into(),
+                    base_commit: "abc".into(),
+                    synthetic_commit_oid: None,
+                    worktree_path: None,
+                    worktree_identity: None,
+                    included_artifact_ids: vec![art.id.clone()],
+                    dedup_order: vec!["t1".into()],
+                    conflict_paths: vec![],
+                    test_status: "passed".into(),
+                    test_exit_code: Some(0),
+                    test_summary: Some("ok".into()),
+                    status: "reviewing".into(),
+                    failure_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .record_milestone_integration_review(
+                &snapshot_store::milestones::RecordIntegrationReviewInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    integration_id: integ_id.into(),
+                    candidate_digest: "dig-ev-v11".into(),
+                    build_id: "build-ev-v11".into(),
+                    review_verdict: "APPROVE".into(),
+                    review_artifact_id: "rev-ev-v11".into(),
+                    review_summary: "Approved.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .record_milestone_human_experience(
+                &snapshot_store::milestones::RecordHumanExperienceInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    status: "accepted".into(),
+                    note: Some("Verified V1.1 before controlled evidence loss.".into()),
+                    expected_integration_id: integ_id.into(),
+                    expected_build_id: "build-ev-v11".into(),
+                    expected_candidate_digest: "dig-ev-v11".into(),
+                    expected_milestone_revision: v11.milestone.graph_revision,
+                },
+            )
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store, "p5-ev", Some(repo), 30, &NoModelRunner)
+            .await
+            .unwrap();
+        store
+            .authorize_milestone(&snapshot_store::milestones::AuthorizeMilestoneInput {
+                repo_key: repo.into(),
+                milestone_id: v12.milestone.id.clone(),
+                expected_graph_revision: v12.milestone.graph_revision,
+                authorized_turn_id: None,
+                level: "L3".into(),
+                policy_revision: 0,
+                budget: 2,
+                collaboration_json: None,
+                base_commit: Some("abc".into()),
+                commit_policy: Some("no_commit".into()),
+                task_keys: None,
+            })
+            .await
+            .unwrap();
+
+        // Simulate real preview DB condition: controlled evidence missing on disk invalidates
+        // V1.1's integration and reverts human_experience_status back to `pending` while required
+        // tasks remain verified and V1.2 is authorized.
+        store
+            .invalidate_milestone_integration(
+                repo,
+                &v11.milestone.id,
+                integ_id,
+                "integration_evidence_lost::Required milestone integration evidence was lost: artifact_missing_on_disk",
+            )
+            .await
+            .unwrap();
+
+        let snap = build_follow_up_snapshot(&store, repo).await.unwrap();
+
+        // 1. Old `milestone_ready_for_integration` MUST NOT prompt simple integration!
+        assert!(
+            !snap
+                .active_alerts
+                .iter()
+                .any(|a| a.trigger_kind == "milestone_ready_for_integration")
+        );
+        // 2. Old `milestone_accepted` MUST NOT claim V1.1 is still accepted or ask to authorize V1.2!
+        assert!(
+            !snap
+                .active_alerts
+                .iter()
+                .any(|a| a.trigger_kind == "milestone_accepted")
+        );
+        // 3. Authoritative active evidence-invalidated alert & summary MUST surface re-verification!
+        let ev_alert = snap
+            .active_alerts
+            .iter()
+            .find(|a| {
+                a.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+                    && a.trigger_kind == "milestone_integration_failed"
+            })
+            .expect("must surface active evidence-invalidated alert for V1.1");
+        assert_eq!(ev_alert.severity, "critical");
+        assert_eq!(ev_alert.alert_kind, "live_evidence_invalidated");
+        assert!(!ev_alert.acknowledgeable);
+        assert_eq!(ev_alert.version_label.as_deref(), Some("V1.1"));
+        assert_eq!(
+            ev_alert.evidence_reason_code.as_deref(),
+            Some("artifact_missing_on_disk")
+        );
+        assert!(ev_alert.conclusion.contains("artifact_missing_on_disk"));
+        assert!(ev_alert.next_step.contains("Milestone Planner"));
+
+        let v11_summary = snap
+            .topic_summaries
+            .iter()
+            .find(|s| s.milestone_id.as_deref() == Some(v11.milestone.id.as_str()))
+            .expect("must include V1.1 summary");
+        assert!(!v11_summary.historical);
+        assert_eq!(v11_summary.trigger_kind, "milestone_integration_failed");
+        assert!(!v11_summary.conclusion.contains("is accepted"));
+        assert!(!v11_summary.next_step.contains("authorize V1.2"));
+
+        // 4. Historical ready/accepted dispatches are marked resolved with no stale prompts.
+        for d in &snap.topic_dispatches {
+            if matches!(
+                d.trigger_kind.as_str(),
+                "milestone_ready_for_integration"
+                    | "milestone_integration_passed"
+                    | "milestone_accepted"
+            ) {
+                assert!(snap.resolved_dispatch_reasons.contains_key(&d.dispatch_key));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn p5_a1_successor_v12_authorized_with_v13_draft_and_v110_token_boundary_and_multi_topic_alert_isolation()
+     {
+        // 1. Token boundary matcher must NEVER match V1.1 inside V1.10 or V1.1.2!
+        assert!(!contains_exact_version_token("V1.10 is ready", "V1.1"));
+        assert!(!contains_exact_version_token("V1.1.2 is ready", "V1.1"));
+        assert!(contains_exact_version_token("V1.1 is ready", "V1.1"));
+        assert!(contains_exact_version_token("Authorize V1.1.", "V1.1"));
+
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let repo = "repo-p5-multi";
+        enable_authorized_auto(&store, repo, false).await;
+
+        let make_ms =
+            |id: &str, ver: &str, pred: Option<String>, task_key: &str| SaveMilestoneDraftInput {
+                id: Some(id.into()),
+                repo_key: repo.into(),
+                repository_id: None,
+                parent_topic: "topic-chain".into(),
+                version_label: ver.into(),
+                title: format!("{ver} Release"),
+                user_outcome: format!("{ver} outcome"),
+                scope: "src/lib.rs".into(),
+                exclusions: String::new(),
+                predecessor_milestone_id: pred,
+                key_risks: String::new(),
+                delivery_criteria: "ok".into(),
+                base_commit: Some("abc".into()),
+                commit_policy: "no_commit".into(),
+                requires_human_experience: true,
+                expected_graph_revision: None,
+                tasks: vec![MilestoneTaskInput {
+                    task_key: task_key.into(),
+                    title: format!("Task {ver}"),
+                    goal: "Work".into(),
+                    scope: "src/lib.rs".into(),
+                    exclusions: String::new(),
+                    required: true,
+                    order_index: 1,
+                    acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                        id: "AC-01".into(),
+                        text: "ok".into(),
+                    }],
+                }],
+                dependencies: vec![],
+            };
+
+        let v11 = store
+            .save_milestone_draft(&make_ms("ms-chain-v11", "V1.1", None, "t1"))
+            .await
+            .unwrap();
+        let v12 = store
+            .save_milestone_draft(&make_ms(
+                "ms-chain-v12",
+                "V1.2",
+                Some(v11.milestone.id.clone()),
+                "t2",
+            ))
+            .await
+            .unwrap();
+        let _v13_draft = store
+            .save_milestone_draft(&make_ms(
+                "ms-chain-v13",
+                "V1.3",
+                Some(v12.milestone.id.clone()),
+                "t3",
+            ))
+            .await
+            .unwrap();
+
+        // Authorize V1.1, accept V1.1, AND authorize V1.2 (while V1.3 remains draft!).
+        store
+            .authorize_milestone(&snapshot_store::milestones::AuthorizeMilestoneInput {
+                repo_key: repo.into(),
+                milestone_id: v11.milestone.id.clone(),
+                expected_graph_revision: v11.milestone.graph_revision,
+                authorized_turn_id: None,
+                level: "L3".into(),
+                policy_revision: 0,
+                budget: 2,
+                collaboration_json: None,
+                base_commit: Some("abc".into()),
+                commit_policy: Some("no_commit".into()),
+                task_keys: None,
+            })
+            .await
+            .unwrap();
+        store
+            .bind_milestone_task_execution(
+                repo,
+                &v11.milestone.id,
+                "t1",
+                "task-chain-v11",
+                1,
+                None,
+                None,
+                None,
+                Some("running"),
+            )
+            .await
+            .unwrap();
+        let art = store
+            .record_milestone_task_artifact(
+                &snapshot_store::milestones::RecordMilestoneArtifactInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    task_key: "t1".into(),
+                    task_id: "task-chain-v11".into(),
+                    task_revision: 1,
+                    plan_id: None,
+                    plan_version: None,
+                    base_commit: "abc".into(),
+                    commit_oid: None,
+                    source_fingerprint: "fp-chain-v11".into(),
+                    source_worktree_path: None,
+                    content_digest: "art-chain-v11".into(),
+                    manifest_json: "[]".into(),
+                    patch_text: "diff --git a/a.rs b/a.rs\n".into(),
+                    dedup_sources: vec![],
+                    expected_upstream_digests: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let integ_id = "msi-chain-v11";
+        store
+            .save_milestone_integration(
+                &snapshot_store::milestones::SaveMilestoneIntegrationInput {
+                    id: integ_id.into(),
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    milestone_revision: v11.milestone.graph_revision,
+                    candidate_digest: "dig-chain-v11".into(),
+                    build_id: "build-chain-v11".into(),
+                    base_commit: "abc".into(),
+                    synthetic_commit_oid: None,
+                    worktree_path: None,
+                    worktree_identity: None,
+                    included_artifact_ids: vec![art.id.clone()],
+                    dedup_order: vec!["t1".into()],
+                    conflict_paths: vec![],
+                    test_status: "passed".into(),
+                    test_exit_code: Some(0),
+                    test_summary: Some("ok".into()),
+                    status: "reviewing".into(),
+                    failure_reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .record_milestone_integration_review(
+                &snapshot_store::milestones::RecordIntegrationReviewInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    integration_id: integ_id.into(),
+                    candidate_digest: "dig-chain-v11".into(),
+                    build_id: "build-chain-v11".into(),
+                    review_verdict: "APPROVE".into(),
+                    review_artifact_id: "rev-chain-v11".into(),
+                    review_summary: "Approved.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .record_milestone_human_experience(
+                &snapshot_store::milestones::RecordHumanExperienceInput {
+                    repo_key: repo.into(),
+                    milestone_id: v11.milestone.id.clone(),
+                    status: "accepted".into(),
+                    note: Some("Verified V1.1 with V1.2+V1.3 chain.".into()),
+                    expected_integration_id: integ_id.into(),
+                    expected_build_id: "build-chain-v11".into(),
+                    expected_candidate_digest: "dig-chain-v11".into(),
+                    expected_milestone_revision: v11.milestone.graph_revision,
+                },
+            )
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store, "p5-multi", Some(repo), 30, &NoModelRunner)
+            .await
+            .unwrap();
+        store
+            .authorize_milestone(&snapshot_store::milestones::AuthorizeMilestoneInput {
+                repo_key: repo.into(),
+                milestone_id: v12.milestone.id.clone(),
+                expected_graph_revision: v12.milestone.graph_revision,
+                authorized_turn_id: None,
+                level: "L3".into(),
+                policy_revision: 0,
+                budget: 2,
+                collaboration_json: None,
+                base_commit: Some("abc".into()),
+                commit_policy: Some("no_commit".into()),
+                task_keys: None,
+            })
+            .await
+            .unwrap();
+
+        // Emit 9 noisy critical alerts on topic-noisy AND 1 valid alert on topic-quiet:
+        // topic-noisy MUST NOT crowd out topic-quiet's alert!
+        for i in 0_i64..9 {
+            let obj = format!("task-noisy-{i}");
+            let dig = format!("dig-noisy-{i}");
+            store
+                .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                    repo_key: repo,
+                    repository_id: None,
+                    object_type: "task",
+                    object_id: &obj,
+                    revision: 1,
+                    trigger_kind: "step_failed",
+                    priority: OutboxPriority::Critical,
+                    evidence_digest: &dig,
+                    scope_json: "{}",
+                    summary_json: r#"{"error":"noisy failure"}"#,
+                    root_requirement_id: Some("req-noisy"),
+                    milestone_id: None,
+                    topic: Some("topic-noisy"),
+                    task_id: Some(&obj),
+                    plan_id: None,
+                    plan_version: None,
+                    handled_by_rework: false,
+                    occurred_at_ms: 5_000 + i,
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                repo_key: repo,
+                repository_id: None,
+                object_type: "task",
+                object_id: "task-quiet-1",
+                revision: 1,
+                trigger_kind: "step_failed",
+                priority: OutboxPriority::Critical,
+                evidence_digest: "dig-quiet-1",
+                scope_json: "{}",
+                summary_json: r#"{"error":"quiet topic failure"}"#,
+                root_requirement_id: Some("req-quiet"),
+                milestone_id: None,
+                topic: Some("topic-quiet"),
+                task_id: Some("task-quiet-1"),
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: 4_000,
+            })
+            .await
+            .unwrap();
+        drain_outbox_events_core(None, &store, "p5-multi", Some(repo), 30, &NoModelRunner)
+            .await
+            .unwrap();
+
+        let snap = build_follow_up_snapshot(&store, repo).await.unwrap();
+        // V1.2 is already authorized -> V1.1 accepted prompt MUST be resolved even though V1.3 is draft!
+        assert!(
+            !snap
+                .active_alerts
+                .iter()
+                .any(|a| a.trigger_kind == "milestone_accepted")
+        );
+        // Quiet topic's alert MUST survive even though topic-noisy emitted 9 newer alerts!
+        assert!(
+            snap.active_alerts
+                .iter()
+                .any(|a| a.topic.as_deref() == Some("topic-quiet"))
+        );
     }
 }

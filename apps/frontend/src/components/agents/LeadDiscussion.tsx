@@ -12,7 +12,12 @@ import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import type { ResolvedAgentRuntime } from "./model-picker/engine-capabilities";
 import { ProposalCard } from "./LeadProposal";
 import { LeadFollowUpPanel } from "./LeadFollowUpPanel";
-import { MilestonePlanner } from "./MilestonePlanner";
+import { LeadRecoveryStrip } from "./LeadRecoveryStrip";
+import {
+  buildEngineUnavailableScenario,
+  buildParentRepoOrDirtyScenario,
+} from "./lead-error-recovery";
+import { MilestonePlanner, type MilestoneInspectRequest } from "./MilestonePlanner";
 import { LeadExecution } from "./lead-execution-context";
 import { agentLabel, busyProposal, proposalAgent, queuedProposal } from "./lead-proposal";
 import { nextDiscussion, nextProposal, type Discussion } from "./lead-discussion";
@@ -66,10 +71,31 @@ interface Props {
   git: boolean;
   root: string;
   inputId: string;
+  milestoneRequest?: MilestoneInspectRequest | null;
+  onConsumeMilestoneRequest?: (nonce: number) => void;
   onCopy: (value: string) => void;
 }
 
-export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, visible, open, pipeline, loading, unavailable, otherTurns, git, root, inputId, onCopy }: Props) {
+export function LeadDiscussion({
+  store,
+  name,
+  repoKey,
+  engines,
+  lead,
+  blocked,
+  visible,
+  open,
+  pipeline,
+  loading,
+  unavailable,
+  otherTurns,
+  git,
+  root,
+  inputId,
+  milestoneRequest,
+  onConsumeMilestoneRequest,
+  onCopy,
+}: Props) {
   const { t } = useI18n();
   const leadProject = useContext(LeadExecution);
   const state = useSyncExternalStore(store.subscribe, store.snapshot);
@@ -108,6 +134,44 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   }, [demand, repoKey, root, store]);
   const [moving, setMoving] = useState<string>();
   const [showMilestones, setShowMilestones] = useState(false);
+  const [trackedRepoKey, setTrackedRepoKey] = useState(repoKey);
+  const [localMilestoneReq, setLocalMilestoneReq] = useState<MilestoneInspectRequest | null>(null);
+  const localMilestoneNonce = useRef(0);
+  const [milestoneNavNotice, setMilestoneNavNotice] = useState<string | null>(null);
+  const [handledExternalReqKey, setHandledExternalReqKey] = useState<string | null>(null);
+
+  if (trackedRepoKey !== repoKey) {
+    setTrackedRepoKey(repoKey);
+    setLocalMilestoneReq(null);
+    setMilestoneNavNotice(null);
+    setHandledExternalReqKey(null);
+  }
+
+  const externalReqKey =
+    open && milestoneRequest && milestoneRequest.repoKey === repoKey
+      ? `${milestoneRequest.repoKey}:${milestoneRequest.milestoneId}:${milestoneRequest.nonce}`
+      : null;
+  const externalReqMatched = Boolean(
+    externalReqKey &&
+      milestoneRequest &&
+      (pipeline?.milestones ?? []).some(
+        item => item.milestone.id === milestoneRequest.milestoneId && item.milestone.repoKey === repoKey,
+      ),
+  );
+  if (externalReqKey && handledExternalReqKey !== externalReqKey) {
+    setHandledExternalReqKey(externalReqKey);
+    if (externalReqMatched) {
+      setMilestoneNavNotice(null);
+      setShowMilestones(true);
+    } else {
+      setMilestoneNavNotice(t("leadUx.milestone.targetMissing"));
+    }
+  }
+  useEffect(() => {
+    if (!open || !milestoneRequest || milestoneRequest.repoKey !== repoKey) return;
+    if (externalReqMatched) return;
+    onConsumeMilestoneRequest?.(milestoneRequest.nonce);
+  }, [externalReqMatched, milestoneRequest, onConsumeMilestoneRequest, open, repoKey]);
   // A new reply moves the proposal card to a different message. Keep choices with the topic.
   const [choices, setChoices] = useState<Record<string, ReviewEngine>>({});
   // Browsing the board or another view does not revoke a submitted command.
@@ -125,6 +189,37 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   const titles = new Map(topics.map(topic => [topic.id, topic.title]));
   const follow = useRef(true);
   const input = useRef<HTMLTextAreaElement>(null);
+  const [dismissedBaselineKey, setDismissedBaselineKey] = useState<string | null>(null);
+  const savedViewState = useRef(
+    new Map<
+      string,
+      {
+        scrollTop: number;
+        follow: boolean;
+        selectionStart: number | null;
+        selectionEnd: number | null;
+        focused: boolean;
+      }
+    >(),
+  );
+  const liveScrollByView = useRef(
+    new Map<string, { scrollTop: number; follow: boolean }>(),
+  );
+  const liveComposerByView = useRef(
+    new Map<
+      string,
+      {
+        selectionStart: number | null;
+        selectionEnd: number | null;
+        focused: boolean;
+      }
+    >(),
+  );
+  const prevVisRef = useRef<{ visible: boolean; open: boolean; view: string }>({
+    visible,
+    open,
+    view,
+  });
   // Keep standalone sticky per topic view so follow-ups do not silently lose the flag.
   const [standaloneByView, setStandaloneByView] = useState<Record<string, boolean>>({});
   const activeTopicId = view === "all" ? state.current : view === "new" ? "new" : view;
@@ -158,11 +253,92 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
   useEffect(() => {
     if (open && visible) store.markRead();
   }, [open, visible, view, store, turns]);
+  // Preserve draft selection, scroll offset, and focus across visible/open transitions (including
+  // unmount/remount when opening a task or board) and topic switches (always snapshotting the old
+  // topic's pre-switch state rather than reading the new topic's draft). Never steal focus on
+  // background pipeline or turn updates.
   useLayoutEffect(() => {
-    follow.current = true;
+    const prev = prevVisRef.current;
+    prevVisRef.current = { visible, open, view };
+    const wasShown = prev.visible && prev.open;
+    const isShown = visible && open;
+
+    const snapshotView = (targetView: string, allowLiveDom: boolean) => {
+      const liveScroll = liveScrollByView.current.get(targetView);
+      const liveComp = liveComposerByView.current.get(targetView);
+      const domLog = allowLiveDom ? log.current : null;
+      const domInput = allowLiveDom ? input.current : null;
+      const scrollTop = domLog ? domLog.scrollTop : (liveScroll?.scrollTop ?? 0);
+      const isFollow = domLog ? follow.current : (liveScroll?.follow ?? true);
+      const selectionStart = domInput ? domInput.selectionStart : (liveComp?.selectionStart ?? null);
+      const selectionEnd = domInput ? domInput.selectionEnd : (liveComp?.selectionEnd ?? null);
+      const focused =
+        (domInput != null && document.activeElement === domInput) ||
+        Boolean(liveComp?.focused);
+      savedViewState.current.set(targetView, {
+        scrollTop,
+        follow: isFollow,
+        selectionStart,
+        selectionEnd,
+        focused,
+      });
+    };
+
+    const restoreView = (targetView: string, allowFocusRestore: boolean) => {
+      const restored = savedViewState.current.get(targetView);
+      if (!restored) {
+        follow.current = true;
+        return;
+      }
+      follow.current = restored.follow;
+      if (!restored.follow && log.current) {
+        log.current.scrollTop = restored.scrollTop;
+        liveScrollByView.current.set(targetView, {
+          scrollTop: restored.scrollTop,
+          follow: false,
+        });
+      }
+      const node = input.current;
+      if (node) {
+        if (allowFocusRestore && restored.focused) {
+          node.focus({ preventScroll: true });
+        }
+        if (restored.selectionStart !== null && restored.selectionEnd !== null) {
+          const maxLen = node.value.length;
+          const start = Math.min(restored.selectionStart, maxLen);
+          const end = Math.min(restored.selectionEnd, maxLen);
+          node.setSelectionRange(start, end);
+          liveComposerByView.current.set(targetView, {
+            selectionStart: start,
+            selectionEnd: end,
+            focused: document.activeElement === node,
+          });
+        }
+      }
+    };
+
+    if (wasShown && !isShown) {
+      snapshotView(prev.view, open && prev.view === view);
+      return;
+    }
+
+    if (prev.view !== view) {
+      if (wasShown) {
+        // Never read input.current after view already switched to the new topic's draft.
+        snapshotView(prev.view, false);
+      }
+      if (isShown) {
+        restoreView(view, !wasShown);
+      }
+      return;
+    }
+
+    if (!wasShown && isShown) {
+      restoreView(view, true);
+    }
   }, [view, visible, open]);
   useLayoutEffect(() => {
-    if (visible && log.current && follow.current) log.current.scrollTop = log.current.scrollHeight;
+    if (visible && open && log.current && follow.current) log.current.scrollTop = log.current.scrollHeight;
   }, [visible, open, view, last, active.length, state.proposals, draft]);
 
   function submit() {
@@ -187,6 +363,27 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
     .slice(-4)
     .map(turn => turn.prompt.trim())
     .filter(Boolean);
+  const baselineKey = baseline.data
+    ? `${baseline.data.headCommit ?? ""}:${baseline.data.issue ?? ""}:${baseline.data.dirtyFiles.join("|")}`
+    : null;
+  const baselineRecovery =
+    baseline.data &&
+    baselineKey !== dismissedBaselineKey &&
+    (Boolean(baseline.data.issue) || baseline.data.dirtyFiles.length > 0)
+      ? buildParentRepoOrDirtyScenario({
+          issue: baseline.data.issue,
+          dirtyFiles: baseline.data.dirtyFiles,
+        })
+      : null;
+  const engineRecovery =
+    !tool || blocked || unavailable
+      ? buildEngineUnavailableScenario({
+          rawError: blocked ? "offline" : !tool ? "not installed" : "unavailable",
+          engineLabel: lead?.model ?? (lead?.tool ? NATIVE_TOOL_LABELS[lead.tool] : null),
+          subreason: blocked ? "offline_or_blocked" : !tool ? "not_installed" : "offline_or_blocked",
+        })
+      : null;
+
   return <section className="lead-discussion" data-empty={!active.length} aria-label={t("lead.chat")}>
     <header>
       <strong>{name}</strong>
@@ -198,7 +395,9 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
     </header>
     <div ref={log} className="lead-log" onScroll={event => {
       const node = event.currentTarget;
-      follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+      const isFollowing = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+      follow.current = isFollowing;
+      liveScrollByView.current.set(view, { scrollTop: node.scrollTop, follow: isFollowing });
     }}>
       {pipeline?.followUp && <LeadFollowUpPanel
         key={repoKey}
@@ -209,8 +408,33 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
         leadModel={lead?.model ?? null}
         availableEngines={engines}
         followUp={pipeline.followUp}
+        onOpenMilestone={milestoneId => {
+          if (
+            !milestoneId ||
+            !milestones.some(
+              item => item.milestone.id === milestoneId && item.milestone.repoKey === repoKey,
+            )
+          ) {
+            setMilestoneNavNotice(t("leadUx.milestone.targetMissing"));
+            return;
+          }
+          setMilestoneNavNotice(null);
+          // Use negative nonces for local requests so they never collide with positive external nonces.
+          localMilestoneNonce.current -= 1;
+          setLocalMilestoneReq({
+            repoKey,
+            milestoneId,
+            nonce: localMilestoneNonce.current,
+          });
+          setShowMilestones(true);
+        }}
         onChanged={() => leadProject?.refresh()}
       />}
+      {milestoneNavNotice && (
+        <p className="lead-followup-error" role="status" aria-live="polite">
+          {milestoneNavNotice}
+        </p>
+      )}
       {showMilestones && pipeline && <MilestonePlanner
         projectPath={root}
         repoKey={repoKey}
@@ -225,6 +449,19 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
         baseCommit={baseline.data?.headCommit ?? null}
         policy={pipeline.policy}
         milestones={milestones}
+        requestedMilestone={
+          milestoneRequest && milestoneRequest.repoKey === repoKey
+            ? milestoneRequest
+            : localMilestoneReq && localMilestoneReq.repoKey === repoKey
+              ? localMilestoneReq
+              : null
+        }
+        onConsumeRequestedMilestone={nonce => {
+          if (milestoneRequest?.nonce === nonce) {
+            onConsumeMilestoneRequest?.(nonce);
+          }
+          setLocalMilestoneReq(currentReq => (currentReq?.nonce === nonce ? null : currentReq));
+        }}
         onChanged={() => leadProject?.refresh()}
       />}
       {!active.length && <div className="lead-welcome">
@@ -327,9 +564,92 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
       {saveFailed && <div role="alert">{t("lead.saveFailed")} <Button size="small" onClick={() => void store.save()}>{t("docs.retry")}</Button></div>}
       {unavailable && <p role="alert">{t("lead.checkFailed")}</p>}
       {(!tool || blocked) && <p role="status">{t(blocked ? "lead.offline" : "lead.noLead")}</p>}
+      {engineRecovery && (() => {
+        const activeReq = activeTopicId && activeTopicId !== "new"
+          ? leadProject?.pipeline.leadRequests?.find(row => row.topic === activeTopicId)
+          : undefined;
+        const activeTopicTask = activeReq ? leadProject?.tasks.get(activeReq.taskId) : undefined;
+        return (
+          <LeadRecoveryStrip
+            compact
+            scenario={engineRecovery}
+            handlers={{
+              onCheckConnections: leadProject?.openModelSettings,
+              onRetryCheck: leadProject?.redetectTools,
+              onReviewAlternativeAssignment:
+                activeTopicTask && leadProject
+                  ? () => leadProject.open(activeTopicTask, { openReplan: true })
+                  : undefined,
+            }}
+          />
+        );
+      })()}
+      {baselineRecovery && (
+        <LeadRecoveryStrip
+          compact
+          scenario={baselineRecovery}
+          handlers={{
+            onOpenGitStatus: leadProject?.changes ? () => leadProject.changes?.(root) : undefined,
+            onReselectBaseline: leadProject?.openProjectSelector,
+            onKeepReadOnly: () => {
+              setDismissedBaselineKey(baselineKey);
+              input.current?.focus();
+            },
+          }}
+        />
+      )}
       <div className="lead-composer">
         <textarea id={inputId} ref={input} value={draft} rows={2} wrap="soft" aria-label={t("lead.message")} placeholder={t("lead.placeholder")}
-          onChange={event => store.draft(event.target.value)}
+          onFocus={event => {
+            liveComposerByView.current.set(view, {
+              selectionStart: event.currentTarget.selectionStart,
+              selectionEnd: event.currentTarget.selectionEnd,
+              focused: true,
+            });
+          }}
+          onBlur={event => {
+            const nextFocus = event.relatedTarget;
+            const stayedInsideLead =
+              nextFocus instanceof Element && Boolean(nextFocus.closest(".lead-discussion"));
+            const prevLive = liveComposerByView.current.get(view);
+            liveComposerByView.current.set(view, {
+              selectionStart: event.currentTarget.selectionStart,
+              selectionEnd: event.currentTarget.selectionEnd,
+              focused: stayedInsideLead ? false : Boolean(prevLive?.focused),
+            });
+          }}
+          onSelect={event => {
+            const node = event.currentTarget;
+            liveComposerByView.current.set(view, {
+              selectionStart: node.selectionStart,
+              selectionEnd: node.selectionEnd,
+              focused: document.activeElement === node,
+            });
+          }}
+          onKeyUp={event => {
+            const node = event.currentTarget;
+            liveComposerByView.current.set(view, {
+              selectionStart: node.selectionStart,
+              selectionEnd: node.selectionEnd,
+              focused: document.activeElement === node,
+            });
+          }}
+          onClick={event => {
+            const node = event.currentTarget;
+            liveComposerByView.current.set(view, {
+              selectionStart: node.selectionStart,
+              selectionEnd: node.selectionEnd,
+              focused: document.activeElement === node,
+            });
+          }}
+          onChange={event => {
+            liveComposerByView.current.set(view, {
+              selectionStart: event.currentTarget.selectionStart,
+              selectionEnd: event.currentTarget.selectionEnd,
+              focused: true,
+            });
+            store.draft(event.target.value);
+          }}
           onKeyDown={event => {
             if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             event.preventDefault();

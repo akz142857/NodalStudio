@@ -1,5 +1,5 @@
 import { PIPELINE_ENGINES } from "../../platform/agent-engine-registry";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -54,17 +54,42 @@ export function PipelineAutonomyMenu({ projectLevel, globalLevel, pending, onCha
   </>;
 }
 
-export function PipelineSettings({ pipeline, ...project }: Project & { pipeline: ReturnType<typeof useProjectPipeline> }) {
+export function PipelineSettings({
+  pipeline,
+  requestedSection,
+  onConsumeRequest,
+  ...project
+}: Project & {
+  pipeline: ReturnType<typeof useProjectPipeline>;
+  requestedSection?: { section: Section; nonce: number } | null;
+  onConsumeRequest?: (nonce: number) => void;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [initialSection, setInitialSection] = useState<Section>("capacity");
+  const [lastConsumedNonce, setLastConsumedNonce] = useState<number>();
   const trigger = useRef<HTMLButtonElement>(null);
+  if (requestedSection && requestedSection.nonce !== lastConsumedNonce && pipeline.data) {
+    setLastConsumedNonce(requestedSection.nonce);
+    setInitialSection(requestedSection.section);
+    setOpen(true);
+  }
+  useEffect(() => {
+    if (requestedSection && lastConsumedNonce === requestedSection.nonce) {
+      onConsumeRequest?.(requestedSection.nonce);
+    }
+  }, [lastConsumedNonce, onConsumeRequest, requestedSection]);
   const label = t("agentPipeline.detail.settings");
   return <>
     <Button ref={trigger} size="small" variant="ghost" aria-label={label} title={label}
-      aria-haspopup="dialog" disabled={!pipeline.data} onClick={() => setOpen(true)}>
+      aria-haspopup="dialog" disabled={!pipeline.data} onClick={() => {
+        setInitialSection("capacity");
+        setOpen(true);
+      }}>
       <ActionIcon name="settings" />
     </Button>
-    {open && pipeline.data && <SettingsDialog {...project} data={pipeline.data} onClose={() => {
+    {open && pipeline.data && <SettingsDialog key={`${initialSection}:${lastConsumedNonce ?? 0}`}
+      {...project} data={pipeline.data} initialSection={initialSection} onClose={() => {
       setOpen(false);
       requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
     }} />}
@@ -90,13 +115,13 @@ function readChange(section: Section, form: FormData, limits: PipelineProjectLim
     ? { workflow: field("workflow").trim(), artifacts: lines("artifacts").map(name => name.trim()).filter(Boolean) } : null };
 }
 
-function SettingsDialog({ repoKey, projectPath, projectName, installedTools, data, onClose }: Project & {
-  data: ProjectPipeline; onClose: () => void;
+function SettingsDialog({ repoKey, projectPath, projectName, installedTools, data, initialSection = "capacity", onClose }: Project & {
+  data: ProjectPipeline; initialSection?: Section; onClose: () => void;
 }) {
   const { t } = useI18n();
   const heading = useId();
   const queryClient = useQueryClient();
-  const [section, setSection] = useState<Section>("capacity");
+  const [section, setSection] = useState<Section>(initialSection);
   // Keep the form's initial settings until the edit is saved or discarded.
   // Otherwise a polling refresh can silently replace the user's input.
   const [draft, setDraft] = useState<Pick<ProjectPipeline, "policy" | "limits" | "testCommand" | "packaging">>();

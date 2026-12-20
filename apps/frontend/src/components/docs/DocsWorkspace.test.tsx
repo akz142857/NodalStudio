@@ -4,9 +4,10 @@ import DocsWorkspace from "./DocsWorkspace";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { docs, type Root } from "../../platform/docs";
+import { docs, type Root, type TaskSource } from "../../platform/docs";
 import * as models from "../../platform/agent-models";
 import * as storage from "../code-view/agents/agent-storage";
+import { DocsContext, type DocTaskReturnTarget } from "./handoff";
 import { Organize } from "./Organize";
 import { Session } from "./session";
 import { capture } from "./sources";
@@ -527,4 +528,270 @@ it("retains document actions when a media preview cannot load", async () => {
   await openWorkspace(["image.png"]);
   fireEvent.click(await screen.findByRole("button", { name: "Document actions" }));
   expect(screen.getByRole("menuitem", { name: "Copy Relative Path" })).toBeVisible();
+});
+
+describe("Docs trace recovery and isolation", () => {
+  const folderA: Root = { id: "ra", key: "a", git: null, path: "/docs-a", name: null, watching: true };
+  const folderB: Root = { id: "rb", key: "b", git: null, path: "/docs-b", name: null, watching: true };
+
+  function makeTraceSource(overrides?: Partial<TaskSource>): TaskSource {
+    return {
+      repo: "repo-1",
+      folder: folderA.key,
+      task: "task-1",
+      revision: 2,
+      path: "spec.md",
+      version: "v1",
+      line: 4,
+      ...overrides,
+    };
+  }
+
+  function renderBridgedWorkspace(opts: {
+    session: Session;
+    repo?: string;
+    locate?: TaskSource;
+    returnTask?: DocTaskReturnTarget;
+    located?: () => void;
+    returnToTask?: (target: DocTaskReturnTarget) => void;
+  }) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const located = opts.located ?? vi.fn();
+    const returnToTask = opts.returnToTask ?? vi.fn();
+    const ui = (props: {
+      repo?: string;
+      locate?: TaskSource;
+      returnTask?: DocTaskReturnTarget;
+    }) => (
+      <QueryClientProvider client={queryClient}>
+        <DocsContext.Provider
+          value={{
+            repo: props.repo,
+            canTask: true,
+            session: opts.session,
+            register: vi.fn(),
+            forward: vi.fn(() => false),
+            clear: vi.fn(),
+            openCode: vi.fn(),
+            openDocs: vi.fn(),
+            locate: props.locate,
+            located,
+            returnTask: props.returnTask,
+            returnToTask,
+          }}
+        >
+          <DocsWorkspace
+            sidebarId="sidebar"
+            sidebar
+            setSidebar={vi.fn()}
+            quitRef={{ current: vi.fn(() => Promise.resolve(true)) }}
+            consumeReply={vi.fn()}
+            openExternal={vi.fn()}
+            onReview={vi.fn()}
+            showDocs={vi.fn()}
+          />
+        </DocsContext.Provider>
+      </QueryClientProvider>
+    );
+    const result = render(ui({ repo: opts.repo ?? "repo-1", locate: opts.locate, returnTask: opts.returnTask }));
+    return { ...result, ui, located, returnToTask };
+  }
+
+  it("shows explicit historical metadata, version delta, open-current option, and same-project Return to task when disk version changed (even with no open tab)", async () => {
+    const source = makeTraceSource();
+    const session = new Session();
+    session.root = folderA;
+    session.folders = [folderA];
+    vi.spyOn(docs, "folders").mockResolvedValue([folderA]);
+    vi.spyOn(docs, "open").mockResolvedValue(folderA);
+    vi.spyOn(docs, "drafts").mockResolvedValue([]);
+    vi.spyOn(docs, "revision").mockResolvedValue(1);
+    vi.spyOn(docs, "list").mockResolvedValue({ total: 1, entries: [{ path: "spec.md", folder: false }] });
+    vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [source] });
+    vi.spyOn(docs, "read").mockResolvedValue({ text: "# Updated spec\nline 2", version: "v2" });
+
+    const returnToTask = vi.fn();
+    renderBridgedWorkspace({
+      session,
+      locate: source,
+      returnTask: { repo: "repo-1", taskId: "task-1", revision: 2, title: "Checkout spec" },
+      returnToTask,
+    });
+
+    // Original sourceUnavailable error still surfaces, AND historical trace bar renders with no open tab!
+    expect(await screen.findByText("Historical reference")).toBeVisible();
+    expect(screen.getByText(/Original task: Checkout spec · v2/)).toBeVisible();
+    expect(screen.getByText("Source: spec.md · L4")).toBeVisible();
+    expect(screen.getByText("Recorded v1 · Current v2")).toBeVisible();
+    expect(session.active).toBeUndefined();
+
+    // Returning to task works even without an open tab
+    fireEvent.click(screen.getByRole("button", { name: "Return to task" }));
+    expect(returnToTask).toHaveBeenCalledWith({
+      repo: "repo-1",
+      taskId: "task-1",
+      revision: 2,
+      title: "Checkout spec",
+    });
+
+    // Explicitly opening current document loads it without jumping to stale line 4
+    fireEvent.click(screen.getByRole("button", { name: "Open current document" }));
+    await waitFor(() => expect(session.active?.path).toBe("spec.md"));
+    expect(session.active?.jump).toBeUndefined();
+  });
+
+  it("shows historical trace bar with Return to task on unlinked or missing documents without fabricating content", async () => {
+    const source = makeTraceSource({ line: 12 });
+    const session = new Session();
+    session.root = folderA;
+    session.folders = [folderA];
+    vi.spyOn(docs, "folders").mockResolvedValue([folderA]);
+    vi.spyOn(docs, "open").mockResolvedValue(folderA);
+    vi.spyOn(docs, "drafts").mockResolvedValue([]);
+    vi.spyOn(docs, "revision").mockResolvedValue(1);
+    vi.spyOn(docs, "list").mockResolvedValue({ total: 0, entries: [] });
+    vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [] });
+
+    const returnToTask = vi.fn();
+    const { rerender, ui } = renderBridgedWorkspace({
+      session,
+      locate: source,
+      returnTask: { repo: "repo-1", taskId: "task-1", revision: 2, title: "Unlinked task" },
+      returnToTask,
+    });
+
+    expect(await screen.findByText(/Document link was removed/i)).toBeVisible();
+    expect(screen.getByText("Source: spec.md · L12")).toBeVisible();
+    expect(screen.getByText("Recorded v1")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open current document" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Return to task" }));
+    expect(returnToTask).toHaveBeenCalledWith({
+      repo: "repo-1",
+      taskId: "task-1",
+      revision: 2,
+      title: "Unlinked task",
+    });
+
+    // Missing disk file case: link exists, docs.read fails -> historical metadata only, no open-current button!
+    returnToTask.mockClear();
+    vi.mocked(docs.links).mockResolvedValue({ projects: [], sources: [source] });
+    vi.spyOn(docs, "read").mockRejectedValue(new Error("missing"));
+    rerender(
+      ui({
+        repo: "repo-1",
+        locate: { ...source },
+        returnTask: { repo: "repo-1", taskId: "task-1", revision: 2, title: "Missing file task" },
+      }),
+    );
+
+    expect(await screen.findByText(/Original document is missing on disk/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open current document" })).toBeNull();
+    expect(session.active).toBeUndefined();
+  });
+
+  it("never overwrites a dirty tab or jumps to a stale line when tracing a modified open document", async () => {
+    const source = makeTraceSource({ line: 7 });
+    const session = new Session();
+    session.root = folderA;
+    session.folders = [folderA];
+    vi.spyOn(docs, "folders").mockResolvedValue([folderA]);
+    vi.spyOn(docs, "open").mockResolvedValue(folderA);
+    vi.spyOn(docs, "drafts").mockResolvedValue([]);
+    vi.spyOn(docs, "revision").mockResolvedValue(1);
+    vi.spyOn(docs, "backup").mockResolvedValue();
+    vi.spyOn(docs, "list").mockResolvedValue({ total: 1, entries: [{ path: "spec.md", folder: false }] });
+    vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [source] });
+    vi.spyOn(docs, "read").mockResolvedValue({ text: "# Original spec", version: "v1" });
+
+    await session.open("spec.md");
+    session.edit(session.active!, "User unsaved local edits");
+    expect(session.active?.dirty).toBe(true);
+
+    renderBridgedWorkspace({
+      session,
+      locate: source,
+      returnTask: { repo: "repo-1", taskId: "task-1", revision: 2, title: "Dirty trace task" },
+    });
+
+    expect(await screen.findByText(/Unsaved edits exist in this document/i)).toBeVisible();
+    expect(screen.getByText("Source: spec.md · L7")).toBeVisible();
+    expect(screen.getByText("Recorded v1 · Current v1")).toBeVisible();
+    expect(session.active?.text).toBe("User unsaved local edits");
+    expect(session.active?.jump).toBeUndefined();
+  });
+
+  it("binds valid trace strictly to folder+repo+path and returnTo.taskId, hiding it on same-named files in another folder and blocking stale async project pollution", async () => {
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => new DOMRect(),
+    });
+    onTestFinished(() => {
+      Reflect.deleteProperty(Range.prototype, "getClientRects");
+      Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+    });
+    const source = makeTraceSource({ line: 2 });
+    const session = new Session();
+    session.root = folderA;
+    session.folders = [folderA, folderB];
+    vi.spyOn(docs, "folders").mockResolvedValue([folderA, folderB]);
+    vi.spyOn(docs, "open").mockImplementation((key) => Promise.resolve(key === folderB.key ? folderB : folderA));
+    vi.spyOn(docs, "close").mockResolvedValue();
+    vi.spyOn(docs, "drafts").mockResolvedValue([]);
+    vi.spyOn(docs, "revision").mockResolvedValue(1);
+    vi.spyOn(docs, "list").mockResolvedValue({ total: 1, entries: [{ path: "spec.md", folder: false }] });
+    vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [source] });
+    vi.spyOn(docs, "read").mockResolvedValue({ text: "# Exact spec\nLine 2", version: "v1" });
+
+    const returnToTask = vi.fn();
+    const { rerender, ui } = renderBridgedWorkspace({
+      session,
+      locate: source,
+      // Deliberately mismatched returnTask.taskId MUST be ignored in favor of source.task!
+      returnTask: { repo: "repo-1", taskId: "unrelated-task", revision: 9, title: "Wrong task" },
+      returnToTask,
+    });
+
+    const returnBtn = await screen.findByRole("button", { name: "Return to task" });
+    expect(screen.getByText("Source: spec.md · L2")).toBeVisible();
+    fireEvent.click(returnBtn);
+    expect(returnToTask).toHaveBeenCalledWith({
+      repo: "repo-1",
+      taskId: "task-1",
+      revision: 2,
+    });
+
+    // Mirror real App.tsx `located: () => setLocateDoc(undefined)` consumption before switching folders.
+    rerender(ui({ repo: "repo-1", locate: undefined }));
+
+    // Switch to Folder B which ALSO has a same-named "spec.md" -> Folder A's trace MUST NOT appear!
+    await session.switchRoot(folderB.key);
+    await session.open("spec.md");
+    await waitFor(() => expect(session.root?.key).toBe(folderB.key));
+    expect(screen.queryByRole("button", { name: "Return to task" })).toBeNull();
+    expect(screen.queryByText(/Original task:/)).toBeNull();
+
+    // Async in-flight locateSource for repo-1 MUST NOT pollute repo-2 if project switches mid-flight!
+    let resolveLinks!: (value: { projects: [string, string][]; sources: TaskSource[] }) => void;
+    vi.mocked(docs.links).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLinks = resolve;
+        }),
+    );
+    rerender(ui({ repo: "repo-1", locate: { ...source, path: "late.md" } }));
+    await waitFor(() => expect(typeof resolveLinks).toBe("function"));
+
+    // Switch active project to repo-2 BEFORE docs.links resolves
+    rerender(ui({ repo: "repo-2", locate: undefined }));
+    resolveLinks({ projects: [], sources: [] });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.queryByText(/Historical reference/)).toBeNull();
+    expect(screen.queryByText(/late\.md/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Return to task" })).toBeNull();
+  });
 });
