@@ -665,6 +665,55 @@ impl LocalSnapshotStore {
         sqlx::query("INSERT INTO local_lead_requests(repo,topic,proposal,revision,task_id,task_revision,ticket,proof,snapshot,task,state)
             VALUES(?,?,?,?,?,?,?,?,?,?,'pending')").bind(repo).bind(topic).bind(proposal).bind(rev).bind(&task_id)
             .bind(task["revision"].as_i64()).bind(ticket).bind(proof).bind(snapshot).bind(task.to_string()).execute(&mut *tx).await?;
+        let now_ms = Utc::now().timestamp_millis();
+        let predecessor_task_id = old.as_ref().map(|o| o.task_id.as_str());
+        let milestone_id_opt = terms["milestoneId"].as_str();
+        let root_id = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+            &mut tx,
+            repo,
+            Some(&task_id),
+            None,
+            Some(source_topic),
+            milestone_id_opt,
+            predecessor_task_id,
+            now_ms,
+        )
+        .await?;
+        let auth_summary = json!({
+            "taskId": task_id,
+            "proposalId": proposal,
+            "topic": source_topic,
+            "milestoneId": milestone_id_opt,
+            "replacedTaskId": predecessor_task_id,
+        })
+        .to_string();
+        let auth_digest = crate::lead_follow_up::sha256_hex(&format!(
+            "lead_authorized|{repo}|{proposal}|{task_id}|{rev}"
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: repo,
+                repository_id: None,
+                object_type: "lead_request",
+                object_id: &task_id,
+                revision: rev,
+                trigger_kind: "lead_authorized",
+                priority: crate::lead_follow_up::OutboxPriority::Routine,
+                evidence_digest: &auth_digest,
+                scope_json: "{}",
+                summary_json: &auth_summary,
+                root_requirement_id: Some(&root_id),
+                milestone_id: milestone_id_opt,
+                topic: Some(source_topic),
+                task_id: Some(&task_id),
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         if let Some(active_id) = verified_intent_id.as_deref() {
             require(
                 sqlx::query(
@@ -818,12 +867,51 @@ impl LocalSnapshotStore {
              WHERE state='claimed' AND (plan_id,plan_version) IN
              (SELECT plan_id,plan_version FROM local_pipeline_plans WHERE repo_key=? AND task_id=?)")
             .bind(repo).bind(&task).execute(&mut *tx).await?;
+        let now_ms = Utc::now().timestamp_millis();
         crate::milestones::invalidate_milestone_downstream_in(
             &mut tx,
             repo,
             &task,
             "upstream_task_frozen",
-            Utc::now().timestamp_millis(),
+            now_ms,
+        )
+        .await?;
+        let root_id = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+            &mut tx,
+            repo,
+            Some(&task),
+            None,
+            None,
+            None,
+            None,
+            now_ms,
+        )
+        .await?;
+        let freeze_summary = json!({ "proposalId": id, "taskId": task }).to_string();
+        let freeze_digest =
+            crate::lead_follow_up::sha256_hex(&format!("lead_frozen|{repo}|{id}|{task}|{now_ms}"));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: repo,
+                repository_id: None,
+                object_type: "task",
+                object_id: &task,
+                revision: now_ms,
+                trigger_kind: "task_frozen",
+                priority: crate::lead_follow_up::OutboxPriority::Critical,
+                evidence_digest: &freeze_digest,
+                scope_json: "{}",
+                summary_json: &freeze_summary,
+                root_requirement_id: Some(&root_id),
+                milestone_id: None,
+                topic: None,
+                task_id: Some(&task),
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
         )
         .await?;
         tx.commit().await?;
@@ -1049,6 +1137,43 @@ impl LocalSnapshotStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        }
+        if revoked > 0 {
+            let now_ms = Utc::now().timestamp_millis();
+            let cancel_summary = json!({
+                "topic": topic,
+                "proposalId": proposal_id,
+                "intentId": intent_id,
+                "revoked": revoked,
+            })
+            .to_string();
+            let cancel_digest = crate::lead_follow_up::sha256_hex(&format!(
+                "lead_cancelled|{repo}|{topic}|{revoked}|{now_ms}"
+            ));
+            crate::lead_follow_up::emit_outbox_event_in(
+                &mut tx,
+                &crate::lead_follow_up::NewLeadOutboxEvent {
+                    repo_key: repo,
+                    repository_id: None,
+                    object_type: "lead_request",
+                    object_id: topic,
+                    revision: now_ms,
+                    trigger_kind: "lead_cancelled",
+                    priority: crate::lead_follow_up::OutboxPriority::Critical,
+                    evidence_digest: &cancel_digest,
+                    scope_json: "{}",
+                    summary_json: &cancel_summary,
+                    root_requirement_id: None,
+                    milestone_id: None,
+                    topic: Some(topic),
+                    task_id: None,
+                    plan_id: None,
+                    plan_version: None,
+                    handled_by_rework: false,
+                    occurred_at_ms: now_ms,
+                },
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(revoked)

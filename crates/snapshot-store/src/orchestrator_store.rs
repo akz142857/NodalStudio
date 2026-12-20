@@ -214,6 +214,18 @@ impl LocalSnapshotStore {
                      AND r.ref_kind = 'plan'
                      AND r.ref_id = local_orchestrator_plans.id
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_lead_outbox_events oe
+                   WHERE oe.repo_key = local_orchestrator_plans.repo_key
+                     AND oe.plan_id = local_orchestrator_plans.id
+                     AND oe.status IN ('pending', 'leased')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_lead_assessments la
+                   WHERE la.repo_key = local_orchestrator_plans.repo_key
+                     AND la.plan_id = local_orchestrator_plans.id
+                     AND la.status IN ('queued', 'running')
+               )
                AND id NOT IN (
                    SELECT id FROM local_orchestrator_plans
                    WHERE repo_key = ?1
@@ -257,6 +269,18 @@ impl LocalSnapshotStore {
                      AND r.repo_key = local_pipeline_plans.repo_key
                      AND r.ref_kind = 'plan'
                      AND r.ref_id = local_pipeline_plans.plan_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_lead_outbox_events oe
+                   WHERE oe.repo_key = local_pipeline_plans.repo_key
+                     AND oe.plan_id = local_pipeline_plans.plan_id
+                     AND oe.status IN ('pending', 'leased')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_lead_assessments la
+                   WHERE la.repo_key = local_pipeline_plans.repo_key
+                     AND la.plan_id = local_pipeline_plans.plan_id
+                     AND la.status IN ('queued', 'running')
                )",
         )
         .bind(repo_key)
@@ -422,6 +446,13 @@ impl LocalSnapshotStore {
                        (r.ref_kind = 'artifact' AND r.ref_id = local_orchestrator_artifacts.id)
                        OR (r.ref_kind = 'plan' AND local_orchestrator_artifacts.plan_id IS NOT NULL AND r.ref_id = local_orchestrator_artifacts.plan_id)
                      )
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_lead_outbox_events oe
+                   WHERE oe.repo_key = local_orchestrator_artifacts.repo_key
+                     AND local_orchestrator_artifacts.plan_id IS NOT NULL
+                     AND oe.plan_id = local_orchestrator_artifacts.plan_id
+                     AND oe.status IN ('pending', 'leased')
                )",
         )
         .bind(cutoff)
@@ -455,6 +486,13 @@ impl LocalSnapshotStore {
                        (r.ref_kind = 'artifact' AND r.ref_id = local_orchestrator_artifacts.id)
                        OR (r.ref_kind = 'plan' AND local_orchestrator_artifacts.plan_id IS NOT NULL AND r.ref_id = local_orchestrator_artifacts.plan_id)
                      )
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_lead_outbox_events oe
+                   WHERE oe.repo_key = local_orchestrator_artifacts.repo_key
+                     AND local_orchestrator_artifacts.plan_id IS NOT NULL
+                     AND oe.plan_id = local_orchestrator_artifacts.plan_id
+                     AND oe.status IN ('pending', 'leased')
                )
                AND id NOT IN (
                    SELECT id FROM local_orchestrator_artifacts
@@ -494,6 +532,13 @@ impl LocalSnapshotStore {
                      (r.ref_kind = 'artifact' AND r.ref_id = local_orchestrator_artifacts.id)
                      OR (r.ref_kind = 'plan' AND local_orchestrator_artifacts.plan_id IS NOT NULL AND r.ref_id = local_orchestrator_artifacts.plan_id)
                    )
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM local_lead_outbox_events oe
+                 WHERE oe.repo_key = local_orchestrator_artifacts.repo_key
+                   AND local_orchestrator_artifacts.plan_id IS NOT NULL
+                   AND oe.plan_id = local_orchestrator_artifacts.plan_id
+                   AND oe.status IN ('pending', 'leased')
              )
              AND id NOT IN (
                  SELECT id FROM local_orchestrator_artifacts

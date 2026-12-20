@@ -43,6 +43,7 @@ mod autonomy;
 mod collaboration;
 pub(crate) mod criteria;
 pub(crate) mod feedback;
+pub(crate) mod follow_up;
 pub(crate) mod handoff_git;
 pub(crate) mod lead;
 pub(crate) mod milestones;
@@ -599,6 +600,9 @@ impl ProcessLaunch<'_> {
 }
 
 fn emit_change(app: &AppHandle, repo_key: &str) {
+    if let Some(state) = app.try_state::<AgentOrchestratorState>() {
+        state.wake_follow_up();
+    }
     let _ = app.emit(CHANGE_EVENT, repo_key);
 }
 
@@ -612,7 +616,11 @@ fn queue_changed(app: &AppHandle, repo_key: &str) {
     emit_change(app, repo_key);
 }
 
-fn verify_project(app: &AppHandle, project_path: &str, repo_key: &str) -> Result<PathBuf, String> {
+pub(crate) fn verify_project(
+    app: &AppHandle,
+    project_path: &str,
+    repo_key: &str,
+) -> Result<PathBuf, String> {
     let review = app.state::<ReviewState>();
     let root = authorized_root(app, &review, project_path)?;
     if !review.matches_agent_project(app, &root, repo_key) {
@@ -2154,6 +2162,7 @@ pub(crate) struct ProjectPipeline {
     plans: Vec<snapshot_store::pipeline_store::PipelineBoardPlan>,
     runs: Vec<BoardRun>,
     events: Vec<PipelineEvent>,
+    follow_up: follow_up::LeadFollowUpSnapshot,
 }
 
 #[tauri::command]
@@ -2201,6 +2210,7 @@ pub(crate) async fn get_agent_pipeline(
         runs,
         events,
         policy,
+        follow_up: follow_up::build_follow_up_snapshot(store, &repo_key).await?,
     };
     if store
         .pipeline_policy(&repo_key)

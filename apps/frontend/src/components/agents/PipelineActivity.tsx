@@ -4,6 +4,11 @@ import { isPipelineImplementation, type PipelineEvent, type PipelineRun } from "
 import { pipelineLoadFailed, type useProjectPipeline } from "./use-project-pipeline";
 import { ActionIcon } from "../ActionIcon";
 import { Button } from "../../design-system/Button";
+import {
+  formatDurationCompact,
+  formatLedgerTokens,
+  triggerKindMessageKey,
+} from "../../platform/lead-follow-up";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
 
 const activityLabels = {
@@ -44,10 +49,47 @@ export function ProjectPipelineActivity({ pipeline, tasks, onOpenTask }: {
   const { t } = useI18n();
   const data = pipeline?.data;
   const activeMilestone = data?.milestones?.[0];
+  const followUpRepoKey = data?.followUp?.consumer.repoKey;
+  const latestFollowUp = data?.followUp?.topicSummaries?.[0];
+  const latestLedger = latestFollowUp
+    ? data?.followUp?.costLedgers?.find(ledger => {
+        if (followUpRepoKey && ledger.repoKey !== followUpRepoKey) return false;
+        if (latestFollowUp.rootRequirementId) {
+          return ledger.rootRequirementId === latestFollowUp.rootRequirementId;
+        }
+        return Boolean(
+          (latestFollowUp.topic && ledger.topic === latestFollowUp.topic)
+          || (latestFollowUp.milestoneId && ledger.milestoneId === latestFollowUp.milestoneId),
+        );
+      })
+    : undefined;
   const tasksById = new Map(tasks.map(task => [task.id, task]));
   const tasksByPlan = new Map(data?.plans.map(plan => [`${plan.planId}:${plan.planVersion}`, tasksById.get(plan.taskId)]));
   return <section className="agents-pipeline-activity">
     <h3><ActionIcon name="history" />{t("agentPipeline.projectActivity")}</h3>
+    {latestFollowUp && <div className="milestone-activity-summary" role="status" aria-live="polite">
+      <div className="milestone-activity-summary-head">
+        <strong>{t("leadFollowUp.title")} · {t(triggerKindMessageKey(latestFollowUp.triggerKind))}</strong>
+        <span className="milestone-badge" data-status={latestFollowUp.severity}>
+          {t(latestFollowUp.severity === "critical" ? "leadFollowUp.severity.critical" : "leadFollowUp.severity.attention")}
+        </span>
+      </div>
+      <div>{latestFollowUp.conclusion}</div>
+      {latestFollowUp.nextStep && <small>{t("leadFollowUp.nextStepLabel", { text: latestFollowUp.nextStep })}</small>}
+      {latestLedger && <small>
+        {t("leadFollowUp.cost.runs", { count: latestLedger.runCount })}
+        {" · "}
+        {t("leadFollowUp.cost.duration", { value: formatDurationCompact(latestLedger.totalDurationMs) })}
+        {" · "}
+        {t("leadFollowUp.cost.tokens", {
+          value: formatLedgerTokens(
+            latestLedger,
+            t("leadFollowUp.tokens.unknown"),
+            t(`leadFollowUp.tokenSource.${latestLedger.tokenSource}`),
+          ),
+        })}
+      </small>}
+    </div>}
     {activeMilestone && <div className="milestone-activity-summary" aria-label={t("milestone.summaryTitle")}>
       <div className="milestone-activity-summary-head">
         <strong>{activeMilestone.milestone.versionLabel} · {activeMilestone.milestone.title}</strong>

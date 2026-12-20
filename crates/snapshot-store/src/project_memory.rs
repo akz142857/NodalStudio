@@ -395,6 +395,30 @@ async fn enforce_active_decision_budget_in_tx(
     Ok(())
 }
 
+async fn resolve_repo_key_for_repository_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    repository_id: &str,
+) -> Result<String, SnapshotStoreError> {
+    let from_policy: Option<String> = sqlx::query_scalar(
+        "SELECT repo_key FROM local_project_sharing_policy
+         WHERE repository_id = ?1 AND repo_key IS NOT NULL AND repo_key <> ''",
+    )
+    .bind(repository_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(rk) = from_policy {
+        return Ok(rk);
+    }
+    let from_brief: Option<String> = sqlx::query_scalar(
+        "SELECT repo_key FROM local_project_briefs
+         WHERE repository_id = ?1 AND repo_key IS NOT NULL AND repo_key <> ''",
+    )
+    .bind(repository_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(from_brief.unwrap_or_else(|| repository_id.to_owned()))
+}
+
 fn valid_source_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -660,6 +684,7 @@ impl LocalSnapshotStore {
     /// Returns a conflict if the source is invalid, a `model_suggestion` attempts to supersede,
     /// `expected_revision` is missing or mismatches, the superseded decision is no longer active,
     /// or the active memory budget is full.
+    #[allow(clippy::too_many_lines)]
     pub async fn insert_project_decision(
         &self,
         input: &NewProjectDecision,
@@ -716,6 +741,44 @@ impl LocalSnapshotStore {
         .execute(&mut *tx)
         .await?;
 
+        let repo_key = resolve_repo_key_for_repository_in(&mut tx, &input.repository_id).await?;
+        let summary = serde_json::json!({
+            "decisionId": input.id,
+            "repositoryId": input.repository_id,
+            "kind": input.kind,
+            "originKind": input.origin_kind,
+            "revision": next_revision,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "decision_saved|{}|{}|{}",
+            input.repository_id, input.id, next_revision
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &repo_key,
+                repository_id: Some(&input.repository_id),
+                object_type: "decision",
+                object_id: &input.id,
+                revision: next_revision,
+                trigger_kind: "decision_saved",
+                priority: crate::lead_follow_up::OutboxPriority::Important,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: None,
+                topic: None,
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: input.confirmed_at,
+            },
+        )
+        .await?;
+
         tx.commit().await?;
         Ok(ProjectDecisionRecord {
             id: input.id.clone(),
@@ -747,6 +810,7 @@ impl LocalSnapshotStore {
     /// # Errors
     /// Returns a conflict if `expected_revision` is missing or mismatches, the entry is missing
     /// or inactive, or confirming it would exceed the active memory budget.
+    #[allow(clippy::too_many_lines)]
     pub async fn confirm_project_decision(
         &self,
         repository_id: &str,
@@ -818,6 +882,41 @@ impl LocalSnapshotStore {
         .bind(next_revision)
         .bind(updated_at)
         .execute(&mut *tx)
+        .await?;
+        let repo_key = resolve_repo_key_for_repository_in(&mut tx, repository_id).await?;
+        let summary = serde_json::json!({
+            "decisionId": id,
+            "repositoryId": repository_id,
+            "revision": next_revision,
+            "originKind": next_origin,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "decision_confirmed|{repository_id}|{id}|{next_revision}"
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &repo_key,
+                repository_id: Some(repository_id),
+                object_type: "decision",
+                object_id: id,
+                revision: next_revision,
+                trigger_kind: "decision_confirmed",
+                priority: crate::lead_follow_up::OutboxPriority::Important,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: None,
+                topic: None,
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: updated_at,
+            },
+        )
         .await?;
         tx.commit().await?;
 
@@ -901,14 +1000,54 @@ impl LocalSnapshotStore {
         repository_id: &str,
         id: &str,
     ) -> Result<(), SnapshotStoreError> {
-        sqlx::query(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let affected = sqlx::query(
             "UPDATE local_project_memory SET status='revoked'
              WHERE repository_id=? AND id=? AND status='active'",
         )
         .bind(repository_id)
         .bind(id)
-        .execute(&self.pool)
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if affected > 0 {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let repo_key = resolve_repo_key_for_repository_in(&mut tx, repository_id).await?;
+            let summary = serde_json::json!({
+                "decisionId": id,
+                "repositoryId": repository_id,
+                "status": "revoked",
+            })
+            .to_string();
+            let digest = crate::lead_follow_up::sha256_hex(&format!(
+                "decision_revoked|{repository_id}|{id}|{now_ms}"
+            ));
+            crate::lead_follow_up::emit_outbox_event_in(
+                &mut tx,
+                &crate::lead_follow_up::NewLeadOutboxEvent {
+                    repo_key: &repo_key,
+                    repository_id: Some(repository_id),
+                    object_type: "decision",
+                    object_id: id,
+                    revision: now_ms,
+                    trigger_kind: "decision_revoked",
+                    priority: crate::lead_follow_up::OutboxPriority::Critical,
+                    evidence_digest: &digest,
+                    scope_json: "{}",
+                    summary_json: &summary,
+                    root_requirement_id: None,
+                    milestone_id: None,
+                    topic: None,
+                    task_id: None,
+                    plan_id: None,
+                    plan_version: None,
+                    handled_by_rework: false,
+                    occurred_at_ms: now_ms,
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1010,6 +1149,7 @@ impl LocalSnapshotStore {
     ///
     /// # Errors
     /// Returns a conflict if the redaction level is invalid or another writer updated the policy.
+    #[allow(clippy::too_many_lines)]
     pub async fn save_project_sharing_policy(
         &self,
         policy: &ProjectSharingPolicy,
@@ -1063,6 +1203,46 @@ impl LocalSnapshotStore {
         .bind(next_revision)
         .bind(policy.updated_at)
         .execute(&mut *tx)
+        .await?;
+        let repo_key = policy
+            .repo_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(resolve_repo_key_for_repository_in(&mut tx, &policy.repository_id).await?);
+        let summary = serde_json::json!({
+            "repositoryId": policy.repository_id,
+            "revision": next_revision,
+            "allowedEngines": policy.allowed_engines,
+            "redactionLevel": policy.redaction_level,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "sharing_policy|{}|{}|{}",
+            policy.repository_id, next_revision, allowed_json
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &repo_key,
+                repository_id: Some(&policy.repository_id),
+                object_type: "policy",
+                object_id: &policy.repository_id,
+                revision: next_revision,
+                trigger_kind: "sharing_policy_changed",
+                priority: crate::lead_follow_up::OutboxPriority::Critical,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: None,
+                topic: None,
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: policy.updated_at,
+            },
+        )
         .await?;
         tx.commit().await?;
         Ok(ProjectSharingPolicy {

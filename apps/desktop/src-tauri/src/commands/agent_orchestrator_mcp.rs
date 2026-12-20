@@ -1012,6 +1012,8 @@ pub(crate) struct AgentOrchestratorState {
     #[cfg(not(feature = "mac-app-store"))]
     pipeline_ready: Arc<tokio::sync::Notify>,
     #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) follow_up_ready: Arc<tokio::sync::Notify>,
+    #[cfg(not(feature = "mac-app-store"))]
     pub(crate) seat_changed: tokio::sync::Notify,
 }
 
@@ -1296,7 +1298,13 @@ impl AgentOrchestratorState {
     #[cfg(not(feature = "mac-app-store"))]
     pub(crate) fn wake_pipeline(&self) {
         self.pipeline_ready.notify_one();
+        self.follow_up_ready.notify_one();
         self.seat_changed.notify_waiters();
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn wake_follow_up(&self) {
+        self.follow_up_ready.notify_one();
     }
 
     pub(crate) async fn reset_local_data(
@@ -1306,6 +1314,8 @@ impl AgentOrchestratorState {
         #[cfg(any(test, not(feature = "mac-app-store")))]
         {
             self.inner.lifecycle.read().await.cancel();
+            #[cfg(not(feature = "mac-app-store"))]
+            pipeline::follow_up::cancel_all_active_assessments(None);
             let mut lifecycle = self.inner.lifecycle.write().await;
             self.inner.contexts.write().await.clear();
             self.inner.db_contexts.write().await.clear();
@@ -6585,6 +6595,7 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
     #[cfg(not(feature = "mac-app-store"))]
     if let Some(state) = tauri::Manager::try_state::<AgentOrchestratorState>(app) {
         state.pipeline_shutdown.cancel();
+        pipeline::follow_up::cancel_all_active_assessments(Some(app));
         if let Ok(mut pending) = state.inner.pending_decisions.lock() {
             for (_, entry) in pending.drain() {
                 let _ = entry.sender.send(OrchestratorDecisionPayload {

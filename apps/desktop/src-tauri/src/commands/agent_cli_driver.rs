@@ -3006,18 +3006,39 @@ pub(crate) async fn prepare_agent_chat(
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn set_lead_demand(
+    app: AppHandle,
     state: tauri::State<'_, crate::AppState>,
+    project_path: String,
     repo: String,
     tool: AgentNativeToolKind,
     request_id: String,
     waiting: bool,
 ) -> Result<(), String> {
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        super::agent_orchestrator_mcp::pipeline::verify_project(&app, &project_path, &repo)?;
+        if waiting {
+            let _ = super::agent_orchestrator_mcp::pipeline::follow_up::cancel_active_assessments_for_repo(
+                Some(&app),
+                &repo,
+                None,
+            );
+        }
+    }
+    #[cfg(feature = "mac-app-store")]
+    let _ = (&app, &project_path);
     state
         .store
         .pipeline_demand(&repo, tool.id(), &request_id, waiting)
         .await
-        .map_err(crate::safe_store_error)
+        .map_err(crate::safe_store_error)?;
+    #[cfg(not(feature = "mac-app-store"))]
+    if !waiting && let Some(orch) = app.try_state::<AgentOrchestratorState>() {
+        orch.wake_follow_up();
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -3050,6 +3071,14 @@ async fn admit_lead_turn(
     };
     if !input.tool.supports_pipeline() {
         return Err("invalid_input::Unsupported pipeline engine.".into());
+    }
+    if kind == "chat" {
+        let _ =
+            super::agent_orchestrator_mcp::pipeline::follow_up::cancel_active_assessments_for_repo(
+                Some(app),
+                repo,
+                None,
+            );
     }
     let state = app.state::<AppState>();
     let reserve = || {

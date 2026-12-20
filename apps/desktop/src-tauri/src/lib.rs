@@ -2591,6 +2591,10 @@ pub fn run() {
             });
             #[cfg(not(feature = "mac-app-store"))]
             commands::agent_orchestrator_mcp::pipeline::start_scheduler(app.handle().clone());
+            #[cfg(not(feature = "mac-app-store"))]
+            commands::agent_orchestrator_mcp::pipeline::follow_up::start_consumer(
+                app.handle().clone(),
+            );
             #[cfg(all(debug_assertions, feature = "lead-desktop-qa", not(feature = "mac-app-store")))]
             commands::agent_orchestrator_mcp::pipeline::stress::start(app.handle().clone());
             app.manage(database_export::Jobs::default());
@@ -2886,6 +2890,14 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::pipeline::feedback::record_agent_product_feedback,
                 #[cfg(not(feature = "mac-app-store"))]
                 commands::agent_orchestrator_mcp::pipeline::feedback::list_agent_product_feedback,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::get_agent_lead_follow_up,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::set_agent_lead_follow_up_control,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::authorize_requirement_extra_budget,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::acknowledge_lead_follow_up_alert,
                 code_view::managed_worktree::list_managed_worktree_hygiene,
                 code_view::managed_worktree::preserve_managed_worktree_head,
                 code_view::managed_worktree::cleanup_managed_worktree,

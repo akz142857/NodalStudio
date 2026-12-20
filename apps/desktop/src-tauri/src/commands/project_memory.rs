@@ -368,13 +368,32 @@ pub(crate) async fn revoke_agent_project_memory(
     project_root: String,
     memory_id: String,
 ) -> Result<(), String> {
-    let repository = repository_for(&app, &app.state::<ReviewState>(), &project_root)?;
+    let review = app.state::<ReviewState>();
+    let root = authorized_root(&app, &review, &project_root)?;
+    let repository = repository_for(&app, &review, &project_root)?;
+    let repo_key = review.agent_project_repo_key(&app, &root);
     app.state::<AppState>()
         .store
         .revoke_project_memory(&repository, &memory_id)
         .await
         .map_err(safe_store_error)?;
     invalidate_project_context_cache(&repository);
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        if let Some(rk) = repo_key.as_deref() {
+            let _ = super::agent_orchestrator_mcp::pipeline::follow_up::cancel_active_assessments_for_repo(
+                Some(&app),
+                rk,
+                None,
+            );
+        }
+        if let Some(orch) = app.try_state::<super::agent_orchestrator_mcp::AgentOrchestratorState>()
+        {
+            orch.wake_follow_up();
+        }
+    }
+    #[cfg(feature = "mac-app-store")]
+    let _ = repo_key;
     Ok(())
 }
 

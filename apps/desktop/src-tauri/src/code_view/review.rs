@@ -84,6 +84,27 @@ impl ReviewState {
             .and_then(|session| session.project.as_ref().map(|project| project.root.clone()))
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn root_for_repo_key(&self, app: &AppHandle, key: &str) -> Option<PathBuf> {
+        if let Ok(Some(project)) = self.current()
+            && project.info.repo_key == key
+        {
+            return Some(project.root.clone());
+        }
+        let file = app
+            .path()
+            .app_data_dir()
+            .ok()?
+            .join("code-review-projects.json");
+        let roots = {
+            let _lock = CATALOG_LOCK.lock().ok()?;
+            ProjectCatalog::load(&file).ok()?.roots()
+        };
+        roots
+            .into_iter()
+            .find(|root| self.matches_agent_project(app, root, key))
+    }
+
     // Code can be displaying a task checkout while Lead still reads the saved
     // project. Only the selected project's own root may authorize a launch.
     #[cfg(not(feature = "mac-app-store"))]

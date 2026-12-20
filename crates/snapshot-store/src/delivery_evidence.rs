@@ -1161,7 +1161,9 @@ impl LocalSnapshotStore {
     /// # Errors
     ///
     /// Returns an error when `SQLite` persistence fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn append_product_feedback(&self, feedback: &StoredProductFeedback) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO local_product_feedback (
                 id, repo_key, task_id, task_revision, plan_id, plan_version, milestone_id,
@@ -1195,8 +1197,91 @@ impl LocalSnapshotStore {
         .bind(&feedback.linked_defect_task_id)
         .bind(&feedback.evidence_id)
         .bind(feedback.created_at_ms)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        let mut topic: Option<String> = sqlx::query_scalar(
+            "SELECT topic FROM local_lead_requests WHERE repo = ?1 AND task_id = ?2 LIMIT 1",
+        )
+        .bind(&feedback.repo_key)
+        .bind(&feedback.task_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .filter(|s: &String| !s.trim().is_empty());
+        let resolved_milestone_id = if feedback.milestone_id.is_some() {
+            feedback.milestone_id.clone()
+        } else {
+            sqlx::query_scalar(
+                "SELECT milestone_id FROM local_milestone_tasks
+                 WHERE repo_key = ?1 AND task_id = ?2 LIMIT 1",
+            )
+            .bind(&feedback.repo_key)
+            .bind(&feedback.task_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        if topic.is_none()
+            && let Some(ref mid) = resolved_milestone_id
+        {
+            topic = sqlx::query_scalar(
+                "SELECT parent_topic FROM local_milestones WHERE repo_key = ?1 AND id = ?2 LIMIT 1",
+            )
+            .bind(&feedback.repo_key)
+            .bind(mid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .filter(|s: &String| !s.trim().is_empty());
+        }
+        let root_id = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+            &mut tx,
+            &feedback.repo_key,
+            Some(&feedback.task_id),
+            feedback.plan_id.as_deref(),
+            topic.as_deref(),
+            resolved_milestone_id.as_deref(),
+            None,
+            feedback.created_at_ms,
+        )
+        .await?;
+        let summary = serde_json::json!({
+            "feedbackId": feedback.id,
+            "taskId": feedback.task_id,
+            "milestoneId": feedback.milestone_id,
+            "buildId": feedback.build_id,
+            "aspect": feedback.aspect,
+            "verdict": feedback.verdict,
+            "preserveBehavior": feedback.preserve_behavior,
+            "note": feedback.note,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "product_feedback|{}|{}|{}|{}",
+            feedback.id, feedback.build_digest, feedback.aspect, feedback.verdict
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &feedback.repo_key,
+                repository_id: None,
+                object_type: "feedback",
+                object_id: &feedback.id,
+                revision: feedback.task_revision,
+                trigger_kind: "product_feedback",
+                priority: crate::lead_follow_up::OutboxPriority::Important,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: Some(&root_id),
+                milestone_id: resolved_milestone_id.as_deref(),
+                topic: topic.as_deref(),
+                task_id: Some(&feedback.task_id),
+                plan_id: feedback.plan_id.as_deref(),
+                plan_version: feedback.plan_version,
+                handled_by_rework: false,
+                occurred_at_ms: feedback.created_at_ms,
+            },
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 

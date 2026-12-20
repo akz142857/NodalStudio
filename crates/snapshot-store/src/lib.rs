@@ -23,6 +23,7 @@ mod code_view;
 pub mod delivery_evidence;
 mod import_safety;
 mod knowledge;
+pub mod lead_follow_up;
 pub mod lead_requests;
 pub mod local_agent_sessions;
 pub mod milestones;
@@ -40,7 +41,7 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 18;
+const LOCAL_SCHEMA_VERSION: i64 = 19;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -1042,7 +1043,12 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(byte_size), 0) FROM local_controlled_artifacts) +
               (SELECT COALESCE(SUM(LENGTH(content_markdown) + LENGTH(metadata_json) + LENGTH(evidence_ids_json)), 0) FROM local_delivery_reports) +
               (SELECT COALESCE(SUM(LENGTH(aspect) + LENGTH(note)), 0) FROM local_product_feedback) +
-              (SELECT COALESCE(SUM(LENGTH(reason)), 0) FROM local_task_archive_state) AS semantic_bytes,
+              (SELECT COALESCE(SUM(LENGTH(reason)), 0) FROM local_task_archive_state) +
+              (SELECT COALESCE(SUM(LENGTH(scope_json) + LENGTH(summary_json)), 0) FROM local_lead_outbox_events) +
+              (SELECT COALESCE(SUM(LENGTH(conclusion) + LENGTH(completed_summary) + LENGTH(pending_verification) + LENGTH(blockers_json) + LENGTH(next_step)), 0) FROM local_lead_assessments) +
+              (SELECT COALESCE(SUM(LENGTH(conclusion) + LENGTH(completed_summary) + LENGTH(pending_verification) + LENGTH(blockers_json) + LENGTH(next_step)), 0) FROM local_lead_topic_dispatches) +
+              (SELECT COALESCE(SUM(LENGTH(result_json)), 0) FROM local_lead_action_idempotency) +
+              (SELECT COALESCE(SUM(LENGTH(root_requirement_id) + COALESCE(LENGTH(topic), 0)), 0) FROM local_requirement_cost_ledger) AS semantic_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM canvas_layouts) AS layout_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM sync_queue) AS sync_queue_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM app_settings) +
@@ -1053,7 +1059,8 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(limits_json)), 0) FROM local_pipeline_settings) +
               (SELECT COALESCE(SUM(LENGTH(command_json)), 0) FROM local_pipeline_test_commands) +
               (SELECT COALESCE(SUM(LENGTH(config_json)), 0) FROM local_pipeline_packaging) +
-              (SELECT COALESCE(SUM(LENGTH(allowed_engines_json) + LENGTH(redaction_level)), 0) FROM local_project_sharing_policy) AS settings_bytes,
+              (SELECT COALESCE(SUM(LENGTH(allowed_engines_json) + LENGTH(redaction_level)), 0) FROM local_project_sharing_policy) +
+              (SELECT COALESCE(SUM(LENGTH(mode) + COALESCE(LENGTH(paused_reason), 0)), 0) FROM local_lead_consumer_state) AS settings_bytes,
               (SELECT COUNT(*) FROM schema_snapshots) AS snapshot_count,
               (SELECT COUNT(*) FROM sync_queue WHERE state IN ('pending', 'conflict')) AS pending_sync_count
             ",
@@ -1348,6 +1355,13 @@ impl LocalSnapshotStore {
             "DELETE FROM local_project_memory",
             "DELETE FROM local_agent_legacy_claims",
             "DELETE FROM local_agent_legacy_snapshot WHERE raw_json != '{}'",
+            "DELETE FROM local_requirement_lineage",
+            "DELETE FROM local_requirement_cost_ledger",
+            "DELETE FROM local_lead_topic_dispatches",
+            "DELETE FROM local_lead_action_idempotency",
+            "DELETE FROM local_lead_assessments",
+            "DELETE FROM local_lead_consumer_state",
+            "DELETE FROM local_lead_outbox_events",
             "DELETE FROM local_task_archive_state",
             "DELETE FROM local_product_feedback",
             "DELETE FROM local_delivery_report_refs",
@@ -2884,6 +2898,7 @@ impl LocalSnapshotStore {
         agent_handoffs::ensure_tables(tx).await?;
         project_memory::ensure_tables(tx).await?;
         delivery_evidence::ensure_tables_in(tx).await?;
+        lead_follow_up::ensure_tables_in(tx).await?;
         Self::initialize_extension_tables_in(tx).await?;
         Self::remove_retired_project_tables_in(tx).await?;
         sqlx::query(

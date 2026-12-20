@@ -262,13 +262,26 @@ pub(crate) fn start(app: AppHandle) {
     };
     if !matches!(
         mode.as_str(),
-        "parallel" | "crash" | "resume" | "resident" | "worker" | "p0_qa" | "p2_demo"
+        "parallel"
+            | "crash"
+            | "resume"
+            | "resident"
+            | "worker"
+            | "p0_qa"
+            | "p2_demo"
+            | "p4_demo"
+            | "p4_idle_30m"
     ) {
         return;
     }
     tauri::async_runtime::spawn(async move {
         sleep(Duration::from_secs(1)).await;
-        let result = tokio::time::timeout(Duration::from_mins(9), Box::pin(run(&app, &mode))).await;
+        let timeout = if mode == "p4_idle_30m" {
+            Duration::from_mins(40)
+        } else {
+            Duration::from_mins(9)
+        };
+        let result = tokio::time::timeout(timeout, Box::pin(run(&app, &mode))).await;
         eprintln!("STRESS {mode} {result:?}");
         app.exit(i32::from(!matches!(result, Ok(Ok(())))));
     });
@@ -522,6 +535,9 @@ async fn run(app: &AppHandle, mode: &str) -> Check<()> {
     }
     if mode == "p2_demo" {
         return Box::pin(run_p2_demo(app)).await;
+    }
+    if mode == "p4_demo" || mode == "p4_idle_30m" {
+        return Box::pin(run_p4_demo(app, mode == "p4_idle_30m")).await;
     }
     let p0_case = if mode == "p0_qa" {
         p0_qa_case()?
@@ -2579,6 +2595,1054 @@ async fn run_p2_demo(app: &AppHandle) -> Check<()> {
         reviewed.test_status,
         reviewed.review_status,
         real_reviewer
+    );
+    Ok(())
+}
+
+/// Isolated P4 continuous follow-up & real two-phase idle verification harness (`lead-desktop-qa` only).
+///
+/// Runs against the real native `follow_up::start_consumer` loop and real `SQLite` v19 tables
+/// with real CLI execution hard-blocked by QA isolation (measuring `would_send_model_attempts` &
+/// `model_attempts` rather than masking with `offline_mode`):
+/// - `NODAL_LEAD_STRESS=p4_demo`: Phase 1 short idle (`NODAL_P4_IDLE_SECS`, default 3s) ->
+///   Phase 2 1,000 routine progress + critical failure + 100 dup/out-of-order -> Phase 3 P4-A2/A3/A5.
+/// - `NODAL_LEAD_STRESS=p4_idle_30m`: Phase 1 genuine 30-minute (1800s) idle FIRST ->
+///   Phase 2 1,000 routine progress + critical failure + 100 dup/out-of-order -> Phase 3 P4-A2/A3/A5,
+///   verifying 0 model attempts, 0 `would_send`, and no repeated chatter across both phases.
+#[allow(clippy::too_many_lines)]
+async fn run_p4_demo(app: &AppHandle, real_30m_idle: bool) -> Check<()> {
+    use snapshot_store::{
+        lead_follow_up::{
+            LeadConsumerControlUpdate, LeadFollowUpMode, NewLeadOutboxEvent, OutboxPriority,
+        },
+        milestones::{
+            AuthorizeMilestoneInput, MilestoneAcceptanceCriterion, MilestoneTaskInput,
+            RecordHumanExperienceInput, SaveMilestoneDraftInput,
+        },
+        pipeline_store::{
+            PipelineClaimLimits, PipelineOutcome, PipelinePlan, PipelineRework, PipelineStep,
+        },
+    };
+
+    let store = &app.state::<AppState>().store;
+
+    let (primary_dir, base_commit) = init_p2_demo_repo()?;
+    let root = primary_dir.to_str().ok_or("root")?;
+    let _project = register_chosen_project(app.clone(), root.to_owned(), None).await?;
+    let repo_key = app
+        .state::<ReviewState>()
+        .agent_project_repo_key(app, &primary_dir)
+        .ok_or("failed to resolve repo_key for p4_demo project")?;
+
+    // Verify safe default posture: advisory_only, model_assessment_enabled = false, no default engine.
+    let initial_consumer = store.get_lead_consumer_state(&repo_key).await?;
+    if initial_consumer.mode != "advisory_only"
+        || initial_consumer.model_assessment_enabled
+        || initial_consumer.approved_engine.is_some()
+    {
+        return Err(format!(
+            "P4 safe-default failed: expected advisory_only with model_assessment_enabled=false, got {initial_consumer:?}"
+        )
+        .into());
+    }
+
+    let wait_drained = |repo: &str| {
+        let store = store.clone();
+        let repo = repo.to_owned();
+        let app = app.clone();
+        async move {
+            app.state::<AgentOrchestratorState>().wake_follow_up();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if store.count_pending_lead_outbox_events(&repo).await? == 0 {
+                    return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+                }
+                if Instant::now() > deadline {
+                    return Err("timed out waiting for native P4 consumer to drain outbox".into());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+
+    // === PHASE 1 (P4-A4): Real idle observation FIRST with live native consumer ===
+    let default_idle_secs: u64 = if real_30m_idle { 1_800 } else { 3 };
+    let idle_secs = std::env::var("NODAL_P4_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default_idle_secs);
+    let metrics_before_idle = super::follow_up::metrics_snapshot();
+    let idle_start = Instant::now();
+    let mut next_log_at = Duration::from_mins(1);
+    while idle_start.elapsed() < Duration::from_secs(idle_secs) {
+        let remaining = Duration::from_secs(idle_secs).saturating_sub(idle_start.elapsed());
+        sleep(remaining.min(Duration::from_secs(5))).await;
+        if idle_start.elapsed() >= next_log_at {
+            let cur = super::follow_up::metrics_snapshot();
+            eprintln!(
+                "P4_IDLE_HEARTBEAT elapsed_secs={} model_attempts={} would_send={} real_dispatches={}",
+                idle_start.elapsed().as_secs(),
+                cur.model_attempts - metrics_before_idle.model_attempts,
+                cur.would_send_model_attempts - metrics_before_idle.would_send_model_attempts,
+                cur.real_dispatches - metrics_before_idle.real_dispatches,
+            );
+            next_log_at += Duration::from_mins(1);
+        }
+    }
+    let metrics_after_idle = super::follow_up::metrics_snapshot();
+    let idle_attempts = metrics_after_idle
+        .model_attempts
+        .saturating_sub(metrics_before_idle.model_attempts);
+    let idle_would_send = metrics_after_idle
+        .would_send_model_attempts
+        .saturating_sub(metrics_before_idle.would_send_model_attempts);
+    let idle_dispatches = metrics_after_idle
+        .real_dispatches
+        .saturating_sub(metrics_before_idle.real_dispatches);
+    let idle_actions = metrics_after_idle
+        .actions_applied
+        .saturating_sub(metrics_before_idle.actions_applied);
+    if idle_attempts != 0 || idle_would_send != 0 || idle_dispatches != 0 || idle_actions != 0 {
+        return Err(format!(
+            "P4-A4 Phase 1 idle failed: attempts={idle_attempts}, would_send={idle_would_send}, dispatches={idle_dispatches}, actions={idle_actions}"
+        )
+        .into());
+    }
+
+    // === PHASE 2 (P4-A1): Inject 1,000 routine progress (with real progress summary) + 1 critical failure + stale out-of-order progress + 100 dup/out-of-order ===
+    let metrics_before_burst = super::follow_up::metrics_snapshot();
+    for i in 0_i64..500 {
+        let dig = format!("p4demo-prog-{i}");
+        let summary = json!({
+            "summary": format!("Progress step {}/1000", i + 1),
+            "step": i + 1,
+            "total": 1000,
+        })
+        .to_string();
+        store
+            .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                repo_key: &repo_key,
+                repository_id: None,
+                object_type: "run",
+                object_id: "plan-p4-a1",
+                revision: i,
+                trigger_kind: "routine_progress",
+                priority: OutboxPriority::Routine,
+                evidence_digest: &dig,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: Some("req-p4-a1"),
+                milestone_id: Some("ms-p4-v11"),
+                topic: Some("topic-p4"),
+                task_id: Some("task-p4-a1"),
+                plan_id: Some("plan-p4-a1"),
+                plan_version: Some(1),
+                handled_by_rework: false,
+                occurred_at_ms: Utc::now().timestamp_millis() + i,
+            })
+            .await?;
+    }
+    store
+        .emit_lead_outbox_event(&NewLeadOutboxEvent {
+            repo_key: &repo_key,
+            repository_id: None,
+            object_type: "task",
+            object_id: "task-p4-a1",
+            revision: 500,
+            trigger_kind: "rework_exhausted",
+            priority: OutboxPriority::Critical,
+            evidence_digest: "p4demo-critical-1",
+            scope_json: "{}",
+            summary_json: r#"{"error":"regression detected"}"#,
+            root_requirement_id: Some("req-p4-a1"),
+            milestone_id: Some("ms-p4-v11"),
+            topic: Some("topic-p4"),
+            task_id: Some("task-p4-a1"),
+            plan_id: Some("plan-p4-a1"),
+            plan_version: Some(1),
+            handled_by_rework: false,
+            occurred_at_ms: Utc::now().timestamp_millis() + 600,
+        })
+        .await?;
+    for i in 500_i64..1_000 {
+        let dig = format!("p4demo-prog-{i}");
+        let summary = json!({
+            "summary": format!("Progress step {}/1000", i + 1),
+            "step": i + 1,
+            "total": 1000,
+        })
+        .to_string();
+        store
+            .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                repo_key: &repo_key,
+                repository_id: None,
+                object_type: "run",
+                object_id: "plan-p4-a1",
+                revision: i,
+                trigger_kind: "routine_progress",
+                priority: OutboxPriority::Routine,
+                evidence_digest: &dig,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: Some("req-p4-a1"),
+                milestone_id: Some("ms-p4-v11"),
+                topic: Some("topic-p4"),
+                task_id: Some("task-p4-a1"),
+                plan_id: Some("plan-p4-a1"),
+                plan_version: Some(1),
+                handled_by_rework: false,
+                occurred_at_ms: Utc::now().timestamp_millis() + 700 + i,
+            })
+            .await?;
+    }
+    // Inject an out-of-order older progress after rev 999: MUST NOT overwrite 1000/1000 or critical failure!
+    store
+        .emit_lead_outbox_event(&NewLeadOutboxEvent {
+            repo_key: &repo_key,
+            repository_id: None,
+            object_type: "run",
+            object_id: "plan-p4-a1",
+            revision: 42,
+            trigger_kind: "routine_progress",
+            priority: OutboxPriority::Routine,
+            evidence_digest: "p4demo-prog-stale-42",
+            scope_json: "{}",
+            summary_json: r#"{"summary":"Progress step 43/1000 (stale)","step":43,"total":1000}"#,
+            root_requirement_id: Some("req-p4-a1"),
+            milestone_id: Some("ms-p4-v11"),
+            topic: Some("topic-p4"),
+            task_id: Some("task-p4-a1"),
+            plan_id: Some("plan-p4-a1"),
+            plan_version: Some(1),
+            handled_by_rework: false,
+            occurred_at_ms: Utc::now().timestamp_millis() + 50,
+        })
+        .await?;
+    for i in 0_i64..100 {
+        let rev = [9, 2, 7, 1, 8, 3, 6, 4, 5, 0][usize::try_from(i % 10).unwrap_or(0)];
+        let dig = format!("p4demo-dup-{rev}");
+        store
+            .emit_lead_outbox_event(&NewLeadOutboxEvent {
+                repo_key: &repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: "ms-p4-dup",
+                revision: rev,
+                trigger_kind: "milestone_artifact_verified",
+                priority: OutboxPriority::Important,
+                evidence_digest: &dig,
+                scope_json: "{}",
+                summary_json: "{}",
+                root_requirement_id: Some("req-p4-a1"),
+                milestone_id: None,
+                topic: Some("topic-p4"),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: Utc::now().timestamp_millis() + 2_000 + i,
+            })
+            .await?;
+    }
+    wait_drained(&repo_key).await?;
+    let metrics_after_burst = super::follow_up::metrics_snapshot();
+    let burst_attempts = metrics_after_burst
+        .model_attempts
+        .saturating_sub(metrics_before_burst.model_attempts);
+    let burst_would_send = metrics_after_burst
+        .would_send_model_attempts
+        .saturating_sub(metrics_before_burst.would_send_model_attempts);
+    if burst_attempts != 0 || burst_would_send != 0 {
+        return Err(format!(
+            "P4-A1 Phase 2 burst failed: expected 0 model attempts/would_send, got attempts={burst_attempts}, would_send={burst_would_send}"
+        )
+        .into());
+    }
+    let snap_a1 = super::follow_up::build_follow_up_snapshot(store, &repo_key).await?;
+    if !snap_a1
+        .active_alerts
+        .iter()
+        .any(|a| a.trigger_kind == "rework_exhausted" && a.severity == "critical")
+    {
+        return Err(
+            "P4-A1 failed: critical failure alert was lost or overwritten by routine progress"
+                .into(),
+        );
+    }
+    if snap_a1.topic_dispatches.len() != 1 {
+        return Err(format!(
+            "P4-A1 failed: expected exactly 1 verifiable critical dispatch (no repeated chatter), got {}",
+            snap_a1.topic_dispatches.len()
+        )
+        .into());
+    }
+    let a1_summary = snap_a1
+        .topic_summaries
+        .iter()
+        .find(|s| {
+            s.milestone_id.as_deref() == Some("ms-p4-v11") && s.topic.as_deref() == Some("topic-p4")
+        })
+        .ok_or("P4-A1 failed: missing aggregated UI topic summary for ms-p4-v11::topic-p4")?;
+    if a1_summary.severity != "critical" || a1_summary.trigger_kind != "rework_exhausted" {
+        return Err(format!(
+            "P4-A1 failed: routine progress overwrote critical failure on main card ({a1_summary:?})"
+        )
+        .into());
+    }
+    let has_latest_1000_progress = a1_summary.completed_summary.contains("1000/1000")
+        && !a1_summary.completed_summary.contains("43/1000")
+        && snap_a1.recent_assessments.iter().any(|a| {
+            a.trigger_kind == "routine_progress"
+                && a.conclusion.contains("1000/1000")
+                && !a.conclusion.contains("43/1000")
+        });
+    if !has_latest_1000_progress {
+        return Err(format!(
+            "P4-A1 failed: final UI snapshot did not reflect latest valid progress 1000/1000 (summary={:?})",
+            a1_summary.completed_summary
+        )
+        .into());
+    }
+
+    // === PHASE 3A (P4-A2): Single rework ownership + real production milestone lineage across replacement task ===
+    let rw_ms = store
+        .save_milestone_draft(&SaveMilestoneDraftInput {
+            id: Some("ms-p4-rw".into()),
+            repo_key: repo_key.clone(),
+            repository_id: None,
+            parent_topic: "topic-rw".into(),
+            version_label: "V1.0".into(),
+            title: "Rework Lineage Milestone".into(),
+            user_outcome: "Verify lineage".into(),
+            scope: "app.py".into(),
+            exclusions: String::new(),
+            predecessor_milestone_id: None,
+            key_risks: String::new(),
+            delivery_criteria: "Tests pass".into(),
+            base_commit: Some(base_commit.clone()),
+            commit_policy: "no_commit".into(),
+            requires_human_experience: false,
+            expected_graph_revision: None,
+            tasks: vec![MilestoneTaskInput {
+                task_key: "rw-task".into(),
+                title: "Rework Task".into(),
+                goal: "Work".into(),
+                scope: "app.py".into(),
+                exclusions: String::new(),
+                acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                    id: "AC-01".into(),
+                    text: "Tests pass".into(),
+                }],
+                required: true,
+                order_index: 1,
+            }],
+            dependencies: vec![],
+        })
+        .await?;
+    let rw_pol = store.pipeline_policy(&repo_key).await?;
+    store
+        .authorize_milestone(&AuthorizeMilestoneInput {
+            repo_key: repo_key.clone(),
+            milestone_id: rw_ms.milestone.id.clone(),
+            expected_graph_revision: rw_ms.milestone.graph_revision,
+            authorized_turn_id: None,
+            level: "L4".into(),
+            policy_revision: rw_pol.revision,
+            budget: 2,
+            collaboration_json: None,
+            base_commit: Some(base_commit.clone()),
+            commit_policy: Some("no_commit".into()),
+            task_keys: None,
+        })
+        .await?;
+    store
+        .bind_milestone_task_execution(
+            &repo_key,
+            &rw_ms.milestone.id,
+            "rw-task",
+            "task-p4-rw",
+            1,
+            None,
+            Some("plan-p4-rw"),
+            Some(1),
+            Some("running"),
+        )
+        .await?;
+
+    let now_rfc = Utc::now().to_rfc3339();
+    let plan_payload = json!({
+        "taskId": "task-p4-rw",
+        "version": 1,
+        "approvedVersion": 1,
+        "approved": true,
+        "autonomyLevel": "L4"
+    })
+    .to_string();
+    store
+        .upsert_orchestrator_plan(
+            "plan-p4-rw",
+            &repo_key,
+            root,
+            "in_progress",
+            &plan_payload,
+            &now_rfc,
+            &now_rfc,
+        )
+        .await?;
+    let rw_plan = PipelinePlan {
+        plan_id: "plan-p4-rw".into(),
+        plan_version: 1,
+        repo_key: repo_key.clone(),
+        task_id: "task-p4-rw".into(),
+        worktree_path: root.into(),
+        worktree_identity: "p4-rw-id".into(),
+        execution_json: "{}".into(),
+        paused: false,
+    };
+    // Use QA-isolated synthetic engine names (`qa_synthetic_writer` / `qa_synthetic_reviewer`)
+    // so the live background CLI scheduler can NEVER claim or spawn any external CLI on this fixture!
+    store
+        .enqueue_pipeline(
+            &rw_plan,
+            &[
+                PipelineStep {
+                    id: "impl".into(),
+                    engine: "qa_synthetic_writer".into(),
+                    writes: true,
+                    dependencies: vec![],
+                    state: PipelineRunState::Completed,
+                },
+                PipelineStep {
+                    id: "review".into(),
+                    engine: "qa_synthetic_reviewer".into(),
+                    writes: false,
+                    dependencies: vec!["impl".into()],
+                    state: PipelineRunState::Queued,
+                },
+            ],
+        )
+        .await?;
+    let claimed = store
+        .claim_pipeline_run(
+            "qa_synthetic_reviewer",
+            PipelineClaimLimits {
+                project: 2,
+                engine: 2,
+                lease_ms: 60_000,
+            },
+        )
+        .await?
+        .ok_or("failed to claim p4_demo rework test run")?;
+    let lease = claimed.lease_token.as_deref().ok_or("missing lease")?;
+    if !store
+        .start_pipeline_run(&claimed.id, lease, "{}", 16)
+        .await?
+    {
+        return Err("failed to start p4_demo rework test run".into());
+    }
+    let updated_payload = json!({
+        "taskId": "task-p4-rw",
+        "version": 1,
+        "approvedVersion": 1,
+        "approved": true,
+        "autonomyLevel": "L4",
+        "updatedAt": Utc::now().to_rfc3339(),
+        "reworkPass": 1
+    })
+    .to_string();
+    let before_rework_skipped = super::follow_up::metrics_snapshot().rework_skipped;
+    store
+        .finish_pipeline_run_with_rework(
+            &claimed.id,
+            lease,
+            PipelineOutcome::Failed,
+            r#"{"specialistVerdict":"REQUEST_CHANGES","afterFingerprint":"fp-p4-1"}"#,
+            Some(&PipelineRework {
+                writer_step: "impl".into(),
+                expected_plan: plan_payload,
+                updated_plan: updated_payload,
+            }),
+        )
+        .await?;
+    wait_drained(&repo_key).await?;
+    let after_rework_skipped = super::follow_up::metrics_snapshot().rework_skipped;
+    if after_rework_skipped <= before_rework_skipped {
+        return Err(
+            "P4-A2 failed: handled_by_rework event was not skipped by native P4 consumer".into(),
+        );
+    }
+    // Bind replacement task via REAL production milestone binding and verify single shared root ledger!
+    store
+        .bind_milestone_task_execution(
+            &repo_key,
+            &rw_ms.milestone.id,
+            "rw-task",
+            "task-p4-rw-replacement",
+            2,
+            None,
+            Some("plan-p4-rw-v2"),
+            Some(1),
+            Some("running"),
+        )
+        .await?;
+    let ledgers = store.list_requirement_cost_ledgers(&repo_key).await?;
+    let rw_ledger = ledgers
+        .iter()
+        .find(|l| l.milestone_id.as_deref() == Some(rw_ms.milestone.id.as_str()))
+        .ok_or("missing root requirement cost ledger for rework milestone")?;
+    if rw_ledger.rework_count < 1 || rw_ledger.run_count < 1 || rw_ledger.unknown_token_runs < 1 {
+        return Err(format!(
+            "P4-A2 failed: expected rework_count>=1, run_count>=1, unknown_token_runs>=1, got {rw_ledger:?}"
+        )
+        .into());
+    }
+    let root_a = rw_ledger.root_requirement_id.clone();
+
+    // === PHASE 3B (P4-A3): set_lead_demand verify_project + advisory_only + pause/safe resume ===
+    let bad_demand = crate::commands::agent_cli_driver::set_lead_demand(
+        app.clone(),
+        app.state(),
+        "/nonexistent/unregistered/project".into(),
+        repo_key.clone(),
+        AgentNativeToolKind::Codex,
+        "req-bad".into(),
+        true,
+    )
+    .await;
+    if bad_demand.is_ok() {
+        return Err("P4-A3 failed: set_lead_demand accepted unregistered project_path".into());
+    }
+    crate::commands::agent_cli_driver::set_lead_demand(
+        app.clone(),
+        app.state(),
+        root.into(),
+        repo_key.clone(),
+        AgentNativeToolKind::Codex,
+        "req-good".into(),
+        true,
+    )
+    .await?;
+    if store
+        .reserve_pipeline_seat(&repo_key, "codex", "assessment", "asm-blocked")
+        .await?
+        .is_some()
+    {
+        return Err(
+            "P4-A3 failed: assessment seat did not yield to foreground waiting demand".into(),
+        );
+    }
+    crate::commands::agent_cli_driver::set_lead_demand(
+        app.clone(),
+        app.state(),
+        root.into(),
+        repo_key.clone(),
+        AgentNativeToolKind::Codex,
+        "req-good".into(),
+        false,
+    )
+    .await?;
+
+    store
+        .set_lead_consumer_control(
+            &repo_key,
+            &LeadConsumerControlUpdate {
+                mode: Some(LeadFollowUpMode::AdvisoryOnly),
+                paused: Some(true),
+                paused_reason: Some("p4_demo_pause"),
+                ..Default::default()
+            },
+        )
+        .await?;
+    store
+        .emit_lead_outbox_event(&NewLeadOutboxEvent {
+            repo_key: &repo_key,
+            repository_id: None,
+            object_type: "feedback",
+            object_id: "fb-paused",
+            revision: 1,
+            trigger_kind: "product_feedback",
+            priority: OutboxPriority::Important,
+            evidence_digest: "p4demo-paused-dig",
+            scope_json: "{}",
+            summary_json: r#"{"note":"Paused feedback check","aspect":"ux"}"#,
+            root_requirement_id: Some(&root_a),
+            milestone_id: None,
+            topic: Some("topic-p4"),
+            task_id: None,
+            plan_id: None,
+            plan_version: None,
+            handled_by_rework: false,
+            occurred_at_ms: Utc::now().timestamp_millis(),
+        })
+        .await?;
+    sleep(Duration::from_millis(300)).await;
+    if store.count_pending_lead_outbox_events(&repo_key).await? == 0 {
+        return Err("P4-A3 failed: paused consumer drained outbox event".into());
+    }
+    // Safe resume in advisory_only mode: event drains, zero actions applied, verifiable advisory dispatch persisted.
+    let actions_before_adv = super::follow_up::metrics_snapshot().actions_applied;
+    store
+        .set_lead_consumer_control(
+            &repo_key,
+            &LeadConsumerControlUpdate {
+                mode: Some(LeadFollowUpMode::AdvisoryOnly),
+                paused: Some(false),
+                paused_reason: None,
+                ..Default::default()
+            },
+        )
+        .await?;
+    wait_drained(&repo_key).await?;
+    if super::follow_up::metrics_snapshot().actions_applied != actions_before_adv {
+        return Err("P4-A3 failed: advisory_only mode applied an automatic action".into());
+    }
+    store
+        .set_lead_consumer_control(
+            &repo_key,
+            &LeadConsumerControlUpdate {
+                mode: Some(LeadFollowUpMode::AuthorizedAuto),
+                paused: Some(false),
+                paused_reason: None,
+                model_assessment_enabled: Some(false),
+                approved_engine: None,
+                approved_model: None,
+            },
+        )
+        .await?;
+
+    // === PHASE 3C (P4-A5): Real P3 V1.1 delivery + feedback + original topic visibility + V1.2 gate ===
+    store
+        .set_pipeline_test_command(
+            &repo_key,
+            Some(&PipelineTestCommand {
+                program: "python3".into(),
+                args: vec!["-B".into(), "-m".into(), "unittest".into(), "-v".into()],
+            }),
+        )
+        .await?;
+    let v11 = store
+        .save_milestone_draft(&SaveMilestoneDraftInput {
+            id: Some("ms-p4-v11".into()),
+            repo_key: repo_key.clone(),
+            repository_id: None,
+            parent_topic: "topic-p4".into(),
+            version_label: "V1.1".into(),
+            title: "P4 V1.1".into(),
+            user_outcome: "Deliver V1.1".into(),
+            scope: "app.py".into(),
+            exclusions: "V1.2".into(),
+            predecessor_milestone_id: None,
+            key_risks: String::new(),
+            delivery_criteria: "Tests pass".into(),
+            base_commit: Some(base_commit.clone()),
+            commit_policy: "no_commit".into(),
+            requires_human_experience: true,
+            expected_graph_revision: None,
+            tasks: vec![MilestoneTaskInput {
+                task_key: "core".into(),
+                title: "Core".into(),
+                goal: "Core work".into(),
+                scope: "app.py".into(),
+                exclusions: String::new(),
+                acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                    id: "AC-01".into(),
+                    text: "Tests pass".into(),
+                }],
+                required: true,
+                order_index: 1,
+            }],
+            dependencies: vec![],
+        })
+        .await?;
+    let v12 = store
+        .save_milestone_draft(&SaveMilestoneDraftInput {
+            id: Some("ms-p4-v12".into()),
+            repo_key: repo_key.clone(),
+            repository_id: None,
+            parent_topic: "topic-p4".into(),
+            version_label: "V1.2".into(),
+            title: "P4 V1.2 (Unauthorized)".into(),
+            user_outcome: "Next release".into(),
+            scope: "next.py".into(),
+            exclusions: String::new(),
+            predecessor_milestone_id: Some(v11.milestone.id.clone()),
+            key_risks: String::new(),
+            delivery_criteria: "Tests pass".into(),
+            base_commit: Some(base_commit.clone()),
+            commit_policy: "no_commit".into(),
+            requires_human_experience: true,
+            expected_graph_revision: None,
+            tasks: vec![MilestoneTaskInput {
+                task_key: "next".into(),
+                title: "Next".into(),
+                goal: "Next work".into(),
+                scope: "next.py".into(),
+                exclusions: String::new(),
+                acceptance_criteria: vec![MilestoneAcceptanceCriterion {
+                    id: "AC-01".into(),
+                    text: "Next tests".into(),
+                }],
+                required: true,
+                order_index: 1,
+            }],
+            dependencies: vec![],
+        })
+        .await?;
+    let pol = store.pipeline_policy(&repo_key).await?;
+    let v11_auth = store
+        .authorize_milestone(&AuthorizeMilestoneInput {
+            repo_key: repo_key.clone(),
+            milestone_id: v11.milestone.id.clone(),
+            expected_graph_revision: v11.milestone.graph_revision,
+            authorized_turn_id: None,
+            level: "L3".into(),
+            policy_revision: pol.revision,
+            budget: 2,
+            collaboration_json: None,
+            base_commit: Some(base_commit.clone()),
+            commit_policy: Some("no_commit".into()),
+            task_keys: None,
+        })
+        .await?;
+    let v11_task_id = "task-p4-v11-core";
+    store
+        .bind_milestone_task_execution(
+            &repo_key,
+            &v11.milestone.id,
+            "core",
+            v11_task_id,
+            1,
+            None,
+            None,
+            None,
+            Some("running"),
+        )
+        .await?;
+    // Materialize isolated worktree, capture real verified artifact, run real isolated integration + review (0 external models).
+    let wt_v11 = super::handoff_git::materialize_synthetic_baseline_worktree(
+        &primary_dir,
+        &base_commit,
+        &[],
+        "p4-demo-v11-core",
+        "P4 V1.1 Core",
+    )?;
+    fs::write(
+        Path::new(&wt_v11.worktree_path).join("app.py"),
+        "# v1.1 deliverable\ndef version():\n    return '1.0'\n",
+    )?;
+    let _art_v11 = super::milestones::capture_and_record_milestone_artifact_core(
+        store,
+        &repo_key,
+        &v11.milestone.id,
+        "core",
+        Path::new(&wt_v11.worktree_path),
+        Some(&base_commit),
+        None,
+    )
+    .await?;
+    // After recording V1.1's verified artifact (before integration starts), drain and assert
+    // the real `milestone_ready_for_integration` notice is dispatched and active!
+    wait_drained(&repo_key).await?;
+    let snap_v11_ready = super::follow_up::build_follow_up_snapshot(store, &repo_key).await?;
+    let ready_dispatched = snap_v11_ready.topic_dispatches.iter().any(|d| {
+        d.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && d.topic.as_deref() == Some("topic-p4")
+            && d.trigger_kind == "milestone_ready_for_integration"
+            && d.action_applied
+    });
+    let ready_alert_active = snap_v11_ready.active_alerts.iter().any(|a| {
+        a.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && a.trigger_kind == "milestone_ready_for_integration"
+    });
+    if !ready_dispatched || !ready_alert_active {
+        return Err(format!(
+            "P4-A5 failed: expected real V1.1 milestone_ready_for_integration dispatch ({ready_dispatched}) and active alert ({ready_alert_active}) before integration"
+        )
+        .into());
+    }
+    let integ_outcome = super::milestones::execute_milestone_integration_core(
+        store,
+        &primary_dir,
+        &repo_key,
+        &v11.milestone.id,
+    )
+    .await?;
+    if integ_outcome.integration.test_status != "passed" {
+        return Err(format!(
+            "P4-A5 failed: V1.1 isolated integration tests did not pass ({:?})",
+            integ_outcome.integration.test_summary
+        )
+        .into());
+    }
+    let reviewed_v11 = super::milestones::persist_independent_integration_review(
+        store,
+        &repo_key,
+        &v11.milestone.id,
+        &integ_outcome.integration.id,
+        integ_outcome.integration.milestone_revision,
+        &integ_outcome.integration.candidate_digest,
+        &integ_outcome.integration.build_id,
+        integ_outcome
+            .integration
+            .worktree_path
+            .as_deref()
+            .ok_or("missing v11 integration worktree")?,
+        integ_outcome
+            .integration
+            .worktree_identity
+            .as_deref()
+            .ok_or("missing v11 integration worktree identity")?,
+        "codex",
+        None,
+        "APPROVE",
+        "Verified V1.1 integration candidate in isolated offline QA.",
+        integ_outcome.dual_diff.as_ref(),
+    )
+    .await?;
+    let integ_passed = reviewed_v11
+        .latest_integration
+        .as_ref()
+        .ok_or("missing V1.1 latest integration after review")?;
+
+    // Drain V1.1 integration_passed notice before feedback/acceptance for deterministic sequencing,
+    // and verify the earlier `milestone_ready_for_integration` alert is now resolved (no duplicate nag)!
+    wait_drained(&repo_key).await?;
+    let snap_v11_integrated = super::follow_up::build_follow_up_snapshot(store, &repo_key).await?;
+    if snap_v11_integrated.active_alerts.iter().any(|a| {
+        a.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && a.trigger_kind == "milestone_ready_for_integration"
+    }) {
+        return Err(
+            "P4-A5 failed: milestone_ready_for_integration alert stayed active after V1.1 integration passed"
+                .into(),
+        );
+    }
+
+    // Real P3 delivery report generation + build-bound product feedback (both accepted+preserve
+    // decision AND needs_adjustment follow-up suggestion) + milestone acceptance!
+    let vault_root = super::adapters::default_vault_root();
+    let p3_report = super::reports::generate_delivery_report_idempotent_core(
+        store,
+        &vault_root,
+        &primary_dir,
+        &repo_key,
+        "delivery_report",
+        v11_task_id,
+        Some("en"),
+        Some(&v11.milestone.id),
+    )
+    .await?;
+    if p3_report.content_markdown.trim().is_empty() {
+        return Err("P4-A5 failed: P3 delivery report was empty".into());
+    }
+    let fb_outcomes = super::feedback::record_product_feedback_with_expectations(
+        store,
+        &primary_dir,
+        &repo_key,
+        v11_task_id,
+        Some(&v11.milestone.id),
+        &integ_passed.build_id,
+        &integ_passed.candidate_digest,
+        None,
+        &[
+            super::feedback::ProductFeedbackAspectInput {
+                criterion_id: Some("AC-01".into()),
+                criterion_digest: None,
+                aspect: "core_behavior".into(),
+                verdict: "accepted".into(),
+                note: "Preserve V1.1 core output format and passing behavior.".into(),
+                preserve_behavior: true,
+                create_defect_todo: false,
+                scope_path: Some("app.py".into()),
+            },
+            super::feedback::ProductFeedbackAspectInput {
+                criterion_id: Some("AC-01".into()),
+                criterion_digest: None,
+                aspect: "ux".into(),
+                verdict: "needs_adjustment".into(),
+                note: "Add filter polish as a follow-up suggestion for V1.2.".into(),
+                preserve_behavior: false,
+                create_defect_todo: false,
+                scope_path: Some("app.py".into()),
+            },
+        ],
+        &super::feedback::FeedbackBindingExpectations::default(),
+    )
+    .await?;
+    if fb_outcomes.len() != 2
+        || fb_outcomes[0].linked_decision_id.is_none()
+        || fb_outcomes[1].feedback.verdict != "needs_adjustment"
+        || fb_outcomes[1].linked_decision_id.is_some()
+    {
+        return Err(format!(
+            "P4-A5 failed: expected accepted+preserve decision + needs_adjustment follow-up, got {fb_outcomes:?}"
+        )
+        .into());
+    }
+    wait_drained(&repo_key).await?;
+
+    let accepted_v11 = store
+        .record_milestone_human_experience(&RecordHumanExperienceInput {
+            repo_key: repo_key.clone(),
+            milestone_id: v11.milestone.id.clone(),
+            status: "accepted".into(),
+            note: Some("Verified V1.1 deliverable build and tests locally.".into()),
+            expected_integration_id: integ_passed.id.clone(),
+            expected_build_id: integ_passed.build_id.clone(),
+            expected_candidate_digest: integ_passed.candidate_digest.clone(),
+            expected_milestone_revision: v11_auth.milestone.graph_revision,
+        })
+        .await?;
+    if accepted_v11.summary.status != "accepted" {
+        return Err(format!(
+            "P4-A5 failed: expected V1.1 status=accepted, got {}",
+            accepted_v11.summary.status
+        )
+        .into());
+    }
+    wait_drained(&repo_key).await?;
+
+    // Strictly verify original topic ("topic-p4") + real V1.1 milestone ID (`ms-p4-v11`) visibly
+    // show BOTH real delivery/acceptance AND real product_feedback dispatches (not earlier fixtures)!
+    let snap_v11 = super::follow_up::build_follow_up_snapshot(store, &repo_key).await?;
+    let has_v11_delivery_dispatch = snap_v11.topic_dispatches.iter().any(|d| {
+        d.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && d.topic.as_deref() == Some("topic-p4")
+            && matches!(
+                d.trigger_kind.as_str(),
+                "milestone_integration_passed" | "milestone_accepted"
+            )
+    });
+    let has_v11_feedback_dispatch = snap_v11.topic_dispatches.iter().any(|d| {
+        d.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && d.topic.as_deref() == Some("topic-p4")
+            && d.trigger_kind == "product_feedback"
+    });
+    if !has_v11_delivery_dispatch || !has_v11_feedback_dispatch {
+        return Err(format!(
+            "P4-A5 failed: original topic 'topic-p4' on milestone '{}' missing delivery ({has_v11_delivery_dispatch}) or feedback ({has_v11_feedback_dispatch}) dispatch",
+            v11.milestone.id
+        )
+        .into());
+    }
+    // After V1.1 acceptance, resolved `milestone_integration_passed` MUST no longer nag in activeAlerts,
+    // while unacknowledged `product_feedback` and draft V1.2 auth reminder (`milestone_accepted`) remain active!
+    if snap_v11.active_alerts.iter().any(|a| {
+        a.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && matches!(
+                a.trigger_kind.as_str(),
+                "milestone_integration_passed" | "milestone_ready_for_integration"
+            )
+    }) {
+        return Err(
+            "P4-A5 failed: resolved V1.1 integration/ready alert still lingered in activeAlerts after acceptance"
+                .into(),
+        );
+    }
+    if !snap_v11.active_alerts.iter().any(|a| {
+        a.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && a.trigger_kind == "product_feedback"
+    }) {
+        return Err(
+            "P4-A5 failed: unacknowledged V1.1 product_feedback alert was unexpectedly dropped"
+                .into(),
+        );
+    }
+
+    // Verify unauthorized V1.2 has ZERO execution before explicit authorization!
+    let v12_before_auth = store
+        .get_milestone_graph(&repo_key, &v12.milestone.id)
+        .await?
+        .ok_or("missing V1.2 milestone")?;
+    if v12_before_auth.milestone.authorized_revision.is_some()
+        || v12_before_auth.tasks[0].state != "draft"
+        || !store.lead_requests(&repo_key).await?.is_empty()
+    {
+        return Err(
+            "P4-A5 failed: unauthorized V1.2 executed or mutated without explicit approval".into(),
+        );
+    }
+
+    // Now explicitly authorize V1.2 after V1.1 acceptance -> MUST succeed and unlock V1.2!
+    let v12_authorized = store
+        .authorize_milestone(&AuthorizeMilestoneInput {
+            repo_key: repo_key.clone(),
+            milestone_id: v12.milestone.id.clone(),
+            expected_graph_revision: v12_before_auth.milestone.graph_revision,
+            authorized_turn_id: None,
+            level: "L3".into(),
+            policy_revision: pol.revision,
+            budget: 2,
+            collaboration_json: None,
+            base_commit: Some(base_commit),
+            commit_policy: Some("no_commit".into()),
+            task_keys: None,
+        })
+        .await?;
+    if v12_authorized.milestone.authorized_revision != Some(v12_authorized.milestone.graph_revision)
+        || v12_authorized.tasks[0].state != "ready"
+    {
+        return Err(format!(
+            "P4-A5 failed: explicit V1.2 authorization did not unlock execution (rev={:?}, task_state={})",
+            v12_authorized.milestone.authorized_revision, v12_authorized.tasks[0].state
+        )
+        .into());
+    }
+    wait_drained(&repo_key).await?;
+
+    // After explicit V1.2 authorization, V1.1's `milestone_accepted` reminder to authorize V1.2 MUST also resolve,
+    // while audit/delivery history and unacknowledged critical failures/feedback stay intact!
+    let snap_after_v12 = super::follow_up::build_follow_up_snapshot(store, &repo_key).await?;
+    if snap_after_v12.active_alerts.iter().any(|a| {
+        a.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && matches!(
+                a.trigger_kind.as_str(),
+                "milestone_accepted"
+                    | "milestone_integration_passed"
+                    | "milestone_ready_for_integration"
+            )
+    }) {
+        return Err(
+            "P4-A5 failed: V1.1 operational milestone alerts remained active after V1.1 acceptance and V1.2 authorization"
+                .into(),
+        );
+    }
+    if !snap_after_v12.active_alerts.iter().any(|a| {
+        a.milestone_id.as_deref() == Some(v11.milestone.id.as_str())
+            && a.trigger_kind == "product_feedback"
+    }) || !snap_after_v12
+        .active_alerts
+        .iter()
+        .any(|a| a.trigger_kind == "rework_exhausted")
+    {
+        return Err(
+            "P4-A5 failed: unacknowledged critical failure or V1.1 feedback alert disappeared after V1.2 authorization"
+                .into(),
+        );
+    }
+
+    let final_metrics = super::follow_up::metrics_snapshot();
+    let total_attempts = final_metrics
+        .model_attempts
+        .saturating_sub(metrics_before_idle.model_attempts);
+    let total_would_send = final_metrics
+        .would_send_model_attempts
+        .saturating_sub(metrics_before_idle.would_send_model_attempts);
+    if total_attempts != 0 || total_would_send != 0 {
+        return Err(format!(
+            "P4 QA failed: unexpected outbound model attempts={total_attempts}, would_send={total_would_send}"
+        )
+        .into());
+    }
+    assert_primary_clean(root).await?;
+    eprintln!(
+        "P4_DEMO mode={} phase1_idle_secs={} phase1_attempts=0 phase1_would_send=0 phase2_1000_progress_attempts=0 phase2_would_send=0 phase2_critical_dispatches=1 a2_rework_ledger=ok a3_governance_demand=ok a5_p3_delivery_feedback=ok a5_v12_zero_exec_until_auth=ok primary_dirty=0",
+        if real_30m_idle {
+            "p4_idle_30m"
+        } else {
+            "p4_demo"
+        },
+        idle_secs
     );
     Ok(())
 }

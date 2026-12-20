@@ -123,6 +123,12 @@ export function execution(projectPath: string, repoKey: string, proposal: string
 
 // The worker scheduler runs even when the board isn't polling. Publish only
 // the next eligible question, and let the hint expire if the window closes.
-export function signalLeadDemand(repo: string, tool: string, requestId: string, waiting: boolean) {
-  return invoke<void>("set_lead_demand", { repo, tool, requestId, waiting });
+export function signalLeadDemand(
+  projectPath: string,
+  repo: string,
+  tool: string,
+  requestId: string,
+  waiting: boolean,
+) {
+  return invoke<void>("set_lead_demand", { projectPath, repo, tool, requestId, waiting });
 }

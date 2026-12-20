@@ -2017,6 +2017,55 @@ impl LocalSnapshotStore {
         let graph = load_graph_in(&mut tx, &input.repo_key, &milestone_id)
             .await?
             .ok_or_else(|| Error::OrchestratorConflict("milestone_missing".into()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let root_id = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+            &mut tx,
+            &input.repo_key,
+            None,
+            None,
+            Some(&graph.milestone.parent_topic),
+            Some(&milestone_id),
+            None,
+            now_ms,
+        )
+        .await?;
+        let summary = json!({
+            "milestoneId": graph.milestone.id,
+            "versionLabel": graph.milestone.version_label,
+            "graphRevision": graph.milestone.graph_revision,
+            "status": graph.summary.status,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "ms_draft|{}|{}|{}",
+            graph.milestone.id,
+            graph.milestone.graph_revision,
+            graph.tasks.len()
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &input.repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: &milestone_id,
+                revision: graph.milestone.graph_revision,
+                trigger_kind: "milestone_draft_saved",
+                priority: crate::lead_follow_up::OutboxPriority::Routine,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: Some(&root_id),
+                milestone_id: Some(&milestone_id),
+                topic: Some(&graph.milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(graph)
     }
@@ -2249,6 +2298,54 @@ impl LocalSnapshotStore {
         let updated = load_graph_in(&mut tx, &input.repo_key, &input.milestone_id)
             .await?
             .ok_or_else(|| Error::OrchestratorConflict("milestone_missing".into()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let root_id = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+            &mut tx,
+            &input.repo_key,
+            None,
+            None,
+            Some(&updated.milestone.parent_topic),
+            Some(&updated.milestone.id),
+            None,
+            now_ms,
+        )
+        .await?;
+        let summary = json!({
+            "milestoneId": updated.milestone.id,
+            "versionLabel": updated.milestone.version_label,
+            "authorizedRevision": updated.milestone.authorized_revision,
+            "level": input.level,
+            "policyRevision": input.policy_revision,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "ms_auth|{}|{}|{}",
+            updated.milestone.id, updated.milestone.graph_revision, input.policy_revision
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &input.repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: &updated.milestone.id,
+                revision: updated.milestone.graph_revision,
+                trigger_kind: "milestone_authorized",
+                priority: crate::lead_follow_up::OutboxPriority::Important,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: Some(&root_id),
+                milestone_id: Some(&updated.milestone.id),
+                topic: Some(&updated.milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(updated)
     }
@@ -2359,6 +2456,8 @@ impl LocalSnapshotStore {
         state: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let now_ms = Utc::now().timestamp_millis();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let affected = sqlx::query(
             "UPDATE local_milestone_tasks
              SET task_id = ?1,
@@ -2380,7 +2479,7 @@ impl LocalSnapshotStore {
         .bind(repo_key)
         .bind(milestone_id)
         .bind(task_key)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if affected != 1 {
@@ -2388,6 +2487,25 @@ impl LocalSnapshotStore {
                 "missing_task::Milestone task '{task_key}' was not found."
             )));
         }
+        let parent_topic: Option<String> = sqlx::query_scalar(
+            "SELECT parent_topic FROM local_milestones WHERE repo_key = ?1 AND id = ?2",
+        )
+        .bind(repo_key)
+        .bind(milestone_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let _ = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+            &mut tx,
+            repo_key,
+            Some(task_id),
+            plan_id,
+            parent_topic.as_deref(),
+            Some(milestone_id),
+            None,
+            now_ms,
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2716,6 +2834,69 @@ impl LocalSnapshotStore {
                 .bind(&artifact_id)
                 .fetch_one(&mut *tx)
                 .await?;
+        if let Some(graph) = load_graph_in(&mut tx, &input.repo_key, &input.milestone_id).await? {
+            let root_id = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+                &mut tx,
+                &input.repo_key,
+                Some(&input.task_id),
+                input.plan_id.as_deref(),
+                Some(&graph.milestone.parent_topic),
+                Some(&input.milestone_id),
+                None,
+                now_ms,
+            )
+            .await?;
+            let all_required_verified = graph.summary.required_total > 0
+                && graph.summary.required_completed == graph.summary.required_total;
+            let trigger_kind = if all_required_verified {
+                "milestone_ready_for_integration"
+            } else {
+                "milestone_artifact_verified"
+            };
+            let priority = if all_required_verified {
+                crate::lead_follow_up::OutboxPriority::Important
+            } else {
+                crate::lead_follow_up::OutboxPriority::Routine
+            };
+            let summary = json!({
+                "milestoneId": input.milestone_id,
+                "versionLabel": graph.milestone.version_label,
+                "taskKey": input.task_key,
+                "artifactId": artifact.id,
+                "requiredCompleted": graph.summary.required_completed,
+                "requiredTotal": graph.summary.required_total,
+                "status": graph.summary.status,
+            })
+            .to_string();
+            let digest = crate::lead_follow_up::sha256_hex(&format!(
+                "{trigger_kind}|{}|{}|{}",
+                input.milestone_id, input.task_key, input.content_digest
+            ));
+            crate::lead_follow_up::emit_outbox_event_in(
+                &mut tx,
+                &crate::lead_follow_up::NewLeadOutboxEvent {
+                    repo_key: &input.repo_key,
+                    repository_id: None,
+                    object_type: "milestone",
+                    object_id: &input.milestone_id,
+                    revision: graph.milestone.graph_revision,
+                    trigger_kind,
+                    priority,
+                    evidence_digest: &digest,
+                    scope_json: "{}",
+                    summary_json: &summary,
+                    root_requirement_id: Some(&root_id),
+                    milestone_id: Some(&input.milestone_id),
+                    topic: Some(&graph.milestone.parent_topic),
+                    task_id: Some(&input.task_id),
+                    plan_id: input.plan_id.as_deref(),
+                    plan_version: input.plan_version,
+                    handled_by_rework: false,
+                    occurred_at_ms: now_ms,
+                },
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(artifact)
     }
@@ -2742,6 +2923,7 @@ impl LocalSnapshotStore {
     ///
     /// # Errors
     /// Rejects resuming a cancelled or frozen milestone.
+    #[allow(clippy::too_many_lines)]
     pub async fn set_milestone_paused(
         &self,
         repo_key: &str,
@@ -2829,6 +3011,42 @@ impl LocalSnapshotStore {
         let graph = load_graph_in(&mut tx, repo_key, milestone_id)
             .await?
             .ok_or_else(|| Error::OrchestratorConflict("milestone_missing".into()))?;
+        let tk = if pause {
+            "milestone_paused"
+        } else {
+            "milestone_resumed"
+        };
+        let summary = json!({
+            "milestoneId": milestone_id,
+            "versionLabel": graph.milestone.version_label,
+            "paused": pause,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!("{tk}|{milestone_id}|{now_ms}"));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: milestone_id,
+                revision: graph.milestone.graph_revision,
+                trigger_kind: tk,
+                priority: crate::lead_follow_up::OutboxPriority::Important,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: Some(milestone_id),
+                topic: Some(&graph.milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(graph)
     }
@@ -2838,6 +3056,7 @@ impl LocalSnapshotStore {
     ///
     /// # Errors
     /// Returns an error if the milestone does not exist or `SQLite` fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn cancel_milestone(
         &self,
         repo_key: &str,
@@ -2944,6 +3163,38 @@ impl LocalSnapshotStore {
         let graph = load_graph_in(&mut tx, repo_key, milestone_id)
             .await?
             .ok_or_else(|| Error::OrchestratorConflict("milestone_missing".into()))?;
+        let summary = json!({
+            "milestoneId": milestone_id,
+            "versionLabel": graph.milestone.version_label,
+            "cancelled": true,
+        })
+        .to_string();
+        let digest =
+            crate::lead_follow_up::sha256_hex(&format!("ms_cancel|{milestone_id}|{now_ms}"));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: milestone_id,
+                revision: graph.milestone.graph_revision,
+                trigger_kind: "milestone_cancelled",
+                priority: crate::lead_follow_up::OutboxPriority::Critical,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: Some(milestone_id),
+                topic: Some(&graph.milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(graph)
     }
@@ -2952,6 +3203,7 @@ impl LocalSnapshotStore {
     ///
     /// # Errors
     /// Returns an error if the milestone does not exist or `SQLite` fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn freeze_milestone(
         &self,
         repo_key: &str,
@@ -3031,6 +3283,38 @@ impl LocalSnapshotStore {
         let graph = load_graph_in(&mut tx, repo_key, milestone_id)
             .await?
             .ok_or_else(|| Error::OrchestratorConflict("milestone_missing".into()))?;
+        let summary = json!({
+            "milestoneId": milestone_id,
+            "versionLabel": graph.milestone.version_label,
+            "frozen": true,
+        })
+        .to_string();
+        let digest =
+            crate::lead_follow_up::sha256_hex(&format!("ms_freeze|{milestone_id}|{now_ms}"));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: milestone_id,
+                revision: graph.milestone.graph_revision,
+                trigger_kind: "milestone_frozen",
+                priority: crate::lead_follow_up::OutboxPriority::Critical,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: Some(milestone_id),
+                topic: Some(&graph.milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(graph)
     }
@@ -3255,6 +3539,7 @@ impl LocalSnapshotStore {
     /// # Errors
     /// Returns an error if the milestone does not exist, is immutable, has a different authorized
     /// revision (late/stale write), or `SQLite` fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn save_milestone_integration(
         &self,
         input: &SaveMilestoneIntegrationInput,
@@ -3339,6 +3624,58 @@ impl LocalSnapshotStore {
                 .bind(&input.id)
                 .fetch_one(&mut *tx)
                 .await?;
+        let now_ms = Utc::now().timestamp_millis();
+        let is_failed = matches!(row.status.as_str(), "failed" | "conflict")
+            || row.test_status == "failed"
+            || !input.conflict_paths.is_empty();
+        let trigger_kind = if is_failed {
+            "milestone_integration_failed"
+        } else {
+            "milestone_integration_saved"
+        };
+        let priority = if is_failed {
+            crate::lead_follow_up::OutboxPriority::Critical
+        } else {
+            crate::lead_follow_up::OutboxPriority::Important
+        };
+        let summary = json!({
+            "integrationId": row.id,
+            "milestoneId": row.milestone_id,
+            "buildId": row.build_id,
+            "status": row.status,
+            "testStatus": row.test_status,
+            "conflictPaths": input.conflict_paths,
+            "failureReason": row.failure_reason,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "{trigger_kind}|{}|{}|{}|{}",
+            row.id, row.candidate_digest, row.status, row.test_status
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &input.repo_key,
+                repository_id: None,
+                object_type: "integration",
+                object_id: &row.id,
+                revision: row.milestone_revision,
+                trigger_kind,
+                priority,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: Some(&row.milestone_id),
+                topic: Some(&milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -3517,6 +3854,50 @@ impl LocalSnapshotStore {
                 .bind(&integ.id)
                 .fetch_one(&mut *tx)
                 .await?;
+        let now_ms = Utc::now().timestamp_millis();
+        let approved_review = updated.status == "passed" && updated.review_status == "passed";
+        let trigger_kind = if approved_review {
+            "milestone_integration_passed"
+        } else {
+            "milestone_review_changes_requested"
+        };
+        let summary = json!({
+            "integrationId": updated.id,
+            "milestoneId": updated.milestone_id,
+            "versionLabel": milestone.version_label,
+            "buildId": updated.build_id,
+            "reviewVerdict": updated.review_verdict,
+            "status": updated.status,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "{trigger_kind}|{}|{}|{}",
+            updated.id, updated.candidate_digest, input.review_verdict
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &input.repo_key,
+                repository_id: None,
+                object_type: "integration",
+                object_id: &updated.id,
+                revision: updated.milestone_revision,
+                trigger_kind,
+                priority: crate::lead_follow_up::OutboxPriority::Critical,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: Some(&updated.milestone_id),
+                topic: Some(&milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(updated)
     }
@@ -3634,6 +4015,53 @@ impl LocalSnapshotStore {
         let updated = load_graph_in(&mut tx, &input.repo_key, &input.milestone_id)
             .await?
             .ok_or_else(|| Error::OrchestratorConflict("milestone_missing".into()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let trigger_kind = match input.status.as_str() {
+            "accepted" => "milestone_accepted",
+            "changes_requested" => "milestone_experience_changes_requested",
+            _ => "milestone_experience_updated",
+        };
+        let priority = if input.status == "pending" {
+            crate::lead_follow_up::OutboxPriority::Routine
+        } else {
+            crate::lead_follow_up::OutboxPriority::Important
+        };
+        let summary = json!({
+            "milestoneId": updated.milestone.id,
+            "versionLabel": updated.milestone.version_label,
+            "experienceStatus": input.status,
+            "buildId": input.expected_build_id,
+            "note": input.note,
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "{trigger_kind}|{}|{}|{}",
+            updated.milestone.id, input.expected_candidate_digest, input.status
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &input.repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: &updated.milestone.id,
+                revision: input.expected_milestone_revision,
+                trigger_kind,
+                priority,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: None,
+                milestone_id: Some(&updated.milestone.id),
+                topic: Some(&updated.milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(updated)
     }
@@ -4415,6 +4843,16 @@ impl LocalSnapshotStore {
             }
 
             // Retire any superseded frozen request for this child topic before inserting the new one.
+            let replaced_task_id: Option<String> = sqlx::query_scalar(
+                "SELECT task_id FROM local_lead_requests
+                 WHERE repo = ?1 AND topic = ?2 AND state = 'frozen'
+                 ORDER BY revision DESC LIMIT 1",
+            )
+            .bind(&input.repo_key)
+            .bind(&task.child_topic)
+            .fetch_optional(&mut *tx)
+            .await?;
+
             sqlx::query(
                 "UPDATE local_lead_requests SET state = 'replaced'
                  WHERE repo = ?1 AND topic = ?2 AND state = 'frozen'",
@@ -4441,6 +4879,19 @@ impl LocalSnapshotStore {
             .bind(&snapshot_json)
             .bind(&sync_safe_task_str)
             .execute(&mut *tx)
+            .await?;
+
+            let now_ms = Utc::now().timestamp_millis();
+            let _ = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+                &mut tx,
+                &input.repo_key,
+                Some(&task_id),
+                None,
+                Some(&graph.milestone.parent_topic),
+                Some(&input.milestone_id),
+                replaced_task_id.as_deref(),
+                now_ms,
+            )
             .await?;
 
             let initial_state = if deps_by_target.contains(key.as_str()) {
@@ -4498,6 +4949,58 @@ impl LocalSnapshotStore {
         let updated = load_graph_in(&mut tx, &input.repo_key, &input.milestone_id)
             .await?
             .ok_or_else(|| Error::OrchestratorConflict("milestone_missing".into()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let root_id = crate::lead_follow_up::resolve_or_register_requirement_root_in(
+            &mut tx,
+            &input.repo_key,
+            None,
+            None,
+            Some(&updated.milestone.parent_topic),
+            Some(&updated.milestone.id),
+            None,
+            now_ms,
+        )
+        .await?;
+        let summary = json!({
+            "milestoneId": updated.milestone.id,
+            "versionLabel": updated.milestone.version_label,
+            "authorizedRevision": updated.milestone.authorized_revision,
+            "level": input.level,
+            "policyRevision": input.policy_revision,
+            "authorizedTaskCount": all_receipts.len(),
+        })
+        .to_string();
+        let digest = crate::lead_follow_up::sha256_hex(&format!(
+            "ms_auth_atomic|{}|{}|{}|{}",
+            updated.milestone.id,
+            updated.milestone.graph_revision,
+            input.policy_revision,
+            all_receipts.len()
+        ));
+        crate::lead_follow_up::emit_outbox_event_in(
+            &mut tx,
+            &crate::lead_follow_up::NewLeadOutboxEvent {
+                repo_key: &input.repo_key,
+                repository_id: None,
+                object_type: "milestone",
+                object_id: &updated.milestone.id,
+                revision: updated.milestone.graph_revision,
+                trigger_kind: "milestone_authorized",
+                priority: crate::lead_follow_up::OutboxPriority::Important,
+                evidence_digest: &digest,
+                scope_json: "{}",
+                summary_json: &summary,
+                root_requirement_id: Some(&root_id),
+                milestone_id: Some(&updated.milestone.id),
+                topic: Some(&updated.milestone.parent_topic),
+                task_id: None,
+                plan_id: None,
+                plan_version: None,
+                handled_by_rework: false,
+                occurred_at_ms: now_ms,
+            },
+        )
+        .await?;
         tx.commit().await?;
         Ok(AuthorizeMilestoneAtomicResult {
             graph: updated,

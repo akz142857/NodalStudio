@@ -11,6 +11,7 @@ import { AgentContentCanvas } from "./renderer";
 import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import type { ResolvedAgentRuntime } from "./model-picker/engine-capabilities";
 import { ProposalCard } from "./LeadProposal";
+import { LeadFollowUpPanel } from "./LeadFollowUpPanel";
 import { MilestonePlanner } from "./MilestonePlanner";
 import { LeadExecution } from "./lead-execution-context";
 import { agentLabel, busyProposal, proposalAgent, queuedProposal } from "./lead-proposal";
@@ -94,7 +95,7 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
     && !eligible.some(item => item.status === "running" && item.topic === turn.topic));
   useEffect(() => {
     if (!demand) return;
-    const signal = (waiting: boolean) => signalLeadDemand(repoKey, demand.tool, demand.id, waiting).catch(() => undefined);
+    const signal = (waiting: boolean) => signalLeadDemand(root, repoKey, demand.tool, demand.id, waiting).catch(() => undefined);
     void signal(true);
     const timer = setInterval(() => void signal(true), 2000);
     return () => {
@@ -104,7 +105,7 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
       const turn = store.snapshot().turns.find(item => item.id === demand.id);
       if (turn?.status !== "running" && turn?.status !== "queued") void signal(false);
     };
-  }, [demand, repoKey, store]);
+  }, [demand, repoKey, root, store]);
   const [moving, setMoving] = useState<string>();
   const [showMilestones, setShowMilestones] = useState(false);
   // A new reply moves the proposal card to a different message. Keep choices with the topic.
@@ -199,6 +200,17 @@ export function LeadDiscussion({ store, name, repoKey, engines, lead, blocked, v
       const node = event.currentTarget;
       follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
     }}>
+      {pipeline?.followUp && <LeadFollowUpPanel
+        key={repoKey}
+        projectPath={root}
+        repoKey={repoKey}
+        activeTopicId={activeTopicId || "all"}
+        leadEngine={tool}
+        leadModel={lead?.model ?? null}
+        availableEngines={engines}
+        followUp={pipeline.followUp}
+        onChanged={() => leadProject?.refresh()}
+      />}
       {showMilestones && pipeline && <MilestonePlanner
         projectPath={root}
         repoKey={repoKey}
