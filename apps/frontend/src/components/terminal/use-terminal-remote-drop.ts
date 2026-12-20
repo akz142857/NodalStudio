@@ -1,10 +1,12 @@
 import { useEffect, useState, type RefObject } from "react";
 import type { TerminalRemoteTransferPlatform } from "../../platform/terminal";
 
-export function useTerminalRemoteDrop({ platform, root, tree, enabled, onDrop }: {
+export function useTerminalRemoteDrop({ platform, root, tree, preview, previewDirectory, enabled, onDrop }: {
   platform?: TerminalRemoteTransferPlatform;
   root?: string;
   tree: RefObject<HTMLDivElement | null>;
+  preview: RefObject<HTMLElement | null>;
+  previewDirectory?: string;
   enabled: boolean;
   onDrop: (directory: string, token: string | null) => void;
 }) {
@@ -20,7 +22,10 @@ export function useTerminalRemoteDrop({ platform, root, tree, enabled, onDrop }:
     function target(x: number, y: number) {
       const container = tree.current;
       const hit = document.elementFromPoint(x, y);
-      if (!root || !container || !hit || !container.contains(hit)) return undefined;
+      if (!root || !hit) return undefined;
+      const panel = preview.current;
+      if (previewDirectory && panel?.contains(hit)) return { element: panel, directory: previewDirectory };
+      if (!container?.contains(hit)) return undefined;
       const row = hit.closest<HTMLElement>("[data-code-row]");
       if (!row) return { element: container, directory: root };
       const folder = row.dataset.codeDropFolder;
@@ -84,6 +89,6 @@ export function useTerminalRemoteDrop({ platform, root, tree, enabled, onDrop }:
       unsubscribe?.();
       clear();
     };
-  }, [platform, root, tree, enabled, onDrop]);
+  }, [platform, root, tree, preview, previewDirectory, enabled, onDrop]);
   return enabled ? hint : undefined;
 }

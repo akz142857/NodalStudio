@@ -1213,6 +1213,63 @@ describe("TerminalWorkspace", () => {
     }
   });
 
+  it("accepts drops on the empty preview for the current or selected directory only", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-drop", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester" });
+    api.readRemotePath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>()
+      .mockResolvedValueOnce({ kind: "directory", path: "/work", truncated: false, entries: [
+        { name: "docs", kind: "directory" }, { name: "notes.txt", kind: "file" },
+      ] })
+      .mockResolvedValueOnce({ kind: "directory", path: "/work/docs", truncated: false, entries: [] })
+      .mockResolvedValueOnce({ kind: "file", text: "Deployment notes", truncated: false });
+    let onDrop: ((event: TerminalRemoteDrop) => void) | undefined;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>().mockResolvedValue(null);
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: (callback) => {
+      onDrop = callback;
+      return Promise.resolve(() => { if (onDrop === callback) onDrop = undefined; });
+    } };
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    const preview = await panel.findByRole("region", { name: "Remote file preview" });
+    const prompt = await within(preview).findByText("Select a file to preview.");
+    const hitTest = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+    const elementFromPoint = vi.fn().mockReturnValue(prompt);
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: elementFromPoint });
+    try {
+      act(() => { onDrop?.({ type: "over", x: 400, y: 100 }); });
+      expect(preview).toHaveAttribute("data-remote-drop-active");
+      expect(panel.getByText("/work")).toBeVisible();
+      act(() => { onDrop?.({ type: "leave" }); });
+      expect(preview).not.toHaveAttribute("data-remote-drop-active");
+      expect(panel.queryByText("/work")).toBeNull();
+      act(() => { onDrop?.({ type: "drop", x: 400, y: 100, token: "file" }); });
+      await waitFor(() => expect(onDrop).toBeDefined());
+      expect(start).toHaveBeenCalledWith("ssh-drop", expect.any(String),
+        { kind: "uploadDrop", directory: "/work", token: "file" }, expect.any(Function));
+
+      fireEvent.click(panel.getByRole("button", { name: "docs" }));
+      await panel.findByText("This directory is empty.");
+      elementFromPoint.mockReturnValue(preview);
+      act(() => { onDrop?.({ type: "over", x: 400, y: 300 }); });
+      expect(panel.getByText("/work/docs")).toBeVisible();
+      act(() => { onDrop?.({ type: "drop", x: 400, y: 300, token: "folder" }); });
+      await waitFor(() => expect(onDrop).toBeDefined());
+      expect(start).toHaveBeenLastCalledWith("ssh-drop", expect.any(String),
+        { kind: "uploadDrop", directory: "/work/docs", token: "folder" }, expect.any(Function));
+      expect(preview).not.toHaveAttribute("data-remote-drop-active");
+
+      fireEvent.click(panel.getByRole("button", { name: "notes.txt" }));
+      await within(preview).findByText("Deployment notes");
+      act(() => { onDrop?.({ type: "drop", x: 400, y: 300, token: "ignored" }); });
+      expect(start).toHaveBeenCalledTimes(2);
+    } finally {
+      if (hitTest) Object.defineProperty(document, "elementFromPoint", hitTest);
+      else Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
+
   it("refreshes the upload folder on a conflict even when its first listing is still in flight", async () => {
     const { api, mocks } = createMockTerminalApi();
     mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-upload-conflict", sessionKind: "ssh", sshChannelAvailable: true,

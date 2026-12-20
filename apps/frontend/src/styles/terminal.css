@@ -965,7 +965,8 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 .terminal-remote-files-error > .ds-button { margin: 0 var(--ds-space-2) var(--ds-space-1); }
 
 .terminal-remote-files-tree[data-remote-drop-active],
-.terminal-remote-files-tree [data-remote-drop-active] {
+.terminal-remote-files-tree [data-remote-drop-active],
+.terminal-remote-files-document[data-remote-drop-active] {
   outline: 2px solid var(--ds-accent);
   outline-offset: -2px;
   background: var(--ds-accent-soft);
