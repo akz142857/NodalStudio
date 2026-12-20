@@ -503,12 +503,6 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
     evidence: null, indexOnly: false,
   });
   const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
-  if (verifyCursor) {
-    const styles = document.createElement("style");
-    styles.textContent = readFileSync("src/styles/terminal.css", "utf8");
-    document.head.append(styles);
-    onTestFinished(() => styles.remove());
-  }
   const workspace = (detailsOpen: boolean) => createElement(QueryClientProvider, { client: queryClient, children: createElement(TerminalWorkspaceHarness, {
     api, visible: true, detailsOpen, codeReview: { file }, codeNavigation: { projectId: "project", resolve, open: openInCode },
   }) });
@@ -545,16 +539,28 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
     fireEvent.mouseDown(element, { ...point, button: 0, buttons: 1, metaKey });
     fireEvent.mouseUp(element, { ...point, button: 0, metaKey });
   };
+  // Keep the real cascade for cursor checks without making jsdom match the
+  // entire terminal stylesheet during unrelated accessibility queries.
+  const readCursor = () => {
+    const styles = document.createElement("style");
+    styles.textContent = readFileSync("src/styles/terminal.css", "utf8");
+    document.head.append(styles);
+    try {
+      return getComputedStyle(element).cursor;
+    } finally {
+      styles.remove();
+    }
+  };
   const hover = async (point: ReturnType<typeof pointAt>) => {
     fireEvent.mouseMove(element, point);
     fireEvent.keyDown(window, { key: "Meta", metaKey: true });
     await waitFor(() => expect(element).toHaveAttribute("data-terminal-link"));
-    if (verifyCursor) expect(getComputedStyle(element).cursor).toBe("pointer");
+    if (verifyCursor) expect(readCursor()).toBe("pointer");
   };
   const release = () => {
     fireEvent.keyUp(window, { key: "Meta", metaKey: false });
     expect(element).not.toHaveAttribute("data-terminal-link");
-    if (verifyCursor) expect(getComputedStyle(element).cursor).not.toBe("pointer");
+    if (verifyCursor) expect(readCursor()).not.toBe("pointer");
   };
 
   return { term, details, terminals: terminalOpen.mock.contexts, element, write, pointAt, click, hover, release, openUrl, openLocalPath, resolveLocalPath, openInCode, file, spawn, kill, writeToPty, writeClipboardText };
