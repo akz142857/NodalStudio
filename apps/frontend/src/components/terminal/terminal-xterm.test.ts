@@ -2,7 +2,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as WorkspaceTerminal } from "@xterm/xterm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen as ui, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen as ui, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -797,8 +797,12 @@ describe("terminal input boundaries", () => {
 
   it("keeps reviewed pastes and follow-up keys out of sibling shells", async () => {
     const { active, writes } = await setup({}, true);
-    fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "one\ntwo", items: [], files: [] } });
-    const paste = await ui.findByRole("button", { name: "Paste text" });
+    await act(async () => {
+      fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "one\ntwo", items: [], files: [] } });
+      await Promise.resolve();
+    });
+    const review = within(ui.getByRole("dialog", { name: "Review terminal paste" }));
+    const paste = review.getByRole("button", { name: "Paste text" });
     await waitFor(() => expect(paste).toBeEnabled());
     fireEvent.click(paste);
     await waitFor(() => expect(ui.getByText("Isolated (not syncing)")).toBeVisible());
@@ -811,8 +815,12 @@ describe("terminal input boundaries", () => {
     const { active, writes, writeToPty, spawn } = await setup();
     let finish!: () => void;
     writeToPty.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
-    fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "first\nsecond", items: [], files: [] } });
-    const line = await ui.findByRole("button", { name: "Send line by line" });
+    await act(async () => {
+      fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "first\nsecond", items: [], files: [] } });
+      await Promise.resolve();
+    });
+    const review = within(ui.getByRole("dialog", { name: "Review terminal paste" }));
+    const line = review.getByRole("button", { name: "Send line by line" });
     await waitFor(() => expect(line).toBeEnabled());
     fireEvent.click(line);
     await waitFor(() => expect(writes()).toEqual([["running-cli", "first\r"]]));
