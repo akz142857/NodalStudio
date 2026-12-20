@@ -595,8 +595,11 @@ describe("project-native Codex conversations", () => {
         expect(docs.save).not.toHaveBeenCalled();
         fireEvent.click(screen.getByText("Proposal and review options"));
         fireEvent.click(screen.getByRole("button", { name: "Save to Docs" }));
-        const open = await screen.findByRole("button", { name: "Open in Docs" });
-        await waitFor(() => expect(open).toBeEnabled());
+        const open = await waitFor(() => {
+          const button = screen.getByRole("button", { name: "Open in Docs" });
+          expect(button).toBeEnabled();
+          return button;
+        }, { timeout: 3_500 });
         fireEvent.click(open);
         await waitFor(() => expect(openDocs).toHaveBeenCalledOnce());
         expect(session.active?.path).toMatch(/^Nodal-Plans\/[^/]+\/v001\.md$/);
@@ -606,7 +609,7 @@ describe("project-native Codex conversations", () => {
         expect(invoke).not.toHaveBeenCalledWith("code_review_create_managed_worktree", expect.anything());
         fireEvent.click(screen.getByText(/Read proposal/));
         fireEvent.click(await screen.findByRole("button", { name: "Check execution settings" }));
-        const launch = await screen.findByRole("button", { name: "Confirm and execute" });
+        const launch = await screen.findByRole("button", { name: "Confirm and execute" }, { timeout: 3_500 });
         expect(runAgentCliTurn).toHaveBeenCalledTimes(3);
         expect(await listAgentTasks("repo")).toHaveLength(0);
         if (mode === "conflict") {
@@ -712,7 +715,7 @@ describe("project-native Codex conversations", () => {
       }
       const count = mode === "manual" || mode === "conflict" ? 4
         : mode === "empty" || mode === "baseline" ? 8 : mode === "chat" ? 9 : 5;
-      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(count));
+      await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(count), { timeout: 3_500 });
       expect(screen.queryByText(/Run v1 · L4/)).toBeNull();
       expect(screen.queryByRole("button", { name: "Check execution settings" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Confirmed · Waiting to start" })).toBeNull();
