@@ -76,11 +76,11 @@ export function createTerminalSyncGroupsStore() {
       set((state) => {
         // Enforce invariant: each pane can belong to at most one sync group.
         const cleaned = state.groups
-          .map((group) => ({
+          .map((group) => group.memberPaneIds.some((id) => uniquePanes.includes(id)) ? {
             ...group,
             memberPaneIds: group.memberPaneIds.filter((pid) => !uniquePanes.includes(pid)),
             isolatedPaneIds: group.isolatedPaneIds.filter((pid) => !uniquePanes.includes(pid)),
-          }))
+          } : group)
           .filter((group) => group.memberPaneIds.length > 0);
         return {
           groups: [
@@ -99,6 +99,7 @@ export function createTerminalSyncGroupsStore() {
     },
 
     addPaneToGroup(groupId, paneId) {
+      if (!get().groups.some((group) => group.id === groupId)) return false;
       const existingOwner = get().groups.find((g) => g.memberPaneIds.includes(paneId));
       if (existingOwner && existingOwner.id !== groupId) return false;
       set((state) => ({
@@ -114,11 +115,11 @@ export function createTerminalSyncGroupsStore() {
     removePane(paneId) {
       set((state) => ({
         groups: state.groups
-          .map((group) => ({
+          .map((group) => group.memberPaneIds.includes(paneId) ? {
             ...group,
             memberPaneIds: group.memberPaneIds.filter((id) => id !== paneId),
             isolatedPaneIds: group.isolatedPaneIds.filter((id) => id !== paneId),
-          }))
+          } : group)
           .filter((group) => group.memberPaneIds.length > 0),
       }));
     },
@@ -132,9 +133,11 @@ export function createTerminalSyncGroupsStore() {
     },
 
     setPaneIsolated(paneId, isolated) {
+      const owner = get().groups.find((group) => group.memberPaneIds.includes(paneId));
+      if (!owner || owner.isolatedPaneIds.includes(paneId) === isolated) return;
       set((state) => ({
         groups: state.groups.map((group) => {
-          if (!group.memberPaneIds.includes(paneId)) return group;
+          if (group !== owner) return group;
           const next = isolated
             ? Array.from(new Set([...group.isolatedPaneIds, paneId]))
             : group.isolatedPaneIds.filter((id) => id !== paneId);

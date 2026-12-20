@@ -439,7 +439,8 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
             type="button"
             size="small"
             variant="ghost"
-            title={t("terminal.remoteFiles.cdInTerminalHint", { value0: directory })}
+            disabled={!quotePosixShellWord(directory)}
+            title={quotePosixShellWord(directory) ? t("terminal.remoteFiles.cdInTerminalHint", { value0: directory }) : t("terminal.remoteFiles.invalidPath")}
             onClick={cdCurrentDirectoryInTerminal}
           >
             {t("terminal.remoteFiles.cdInTerminal")}

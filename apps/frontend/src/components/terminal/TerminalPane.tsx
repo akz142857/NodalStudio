@@ -1,3 +1,4 @@
+import { createTerminalOutputAcks } from "./terminal-output";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from "react";
 import type { IMarker, Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
@@ -25,7 +26,7 @@ import { formatDroppedLocalPaths, subscribeTerminalDrop } from "./terminal-drop"
 import { detectPrivilegePromptKind, looksLikePrivilegePrompt, type PaneSyncStatus } from "./terminal-sync-groups";
 import { findUnixTimestampAtColumn } from "./terminal-timestamp-hover";
 import { TerminalInlineAiOverlay } from "./TerminalInlineAiOverlay";
-import { createTerminalInputWriter, hasActiveTerminalComposition, listenForTerminalInput, terminalCompositionKeyResult } from "./terminal-input";
+import { createTerminalInputWriter, hasActiveTerminalComposition, listenForTerminalInput, terminalCompositionKeyResult, terminalFallbackKey } from "./terminal-input";
 import { attachTerminalInputPerf } from "./terminal-input-perf";
 import {
   createLocalPreviewStreamScanner,
@@ -115,7 +116,7 @@ export interface TerminalPaneProps {
   syncStatus?: PaneSyncStatus;
   onToggleSyncIsolated?: (paneId: string, isolated: boolean) => void;
   onLeaveSyncGroup?: (paneId: string) => void;
-  onBroadcastInput?: (paneId: string, data: string) => void;
+  onBroadcastInput?: (paneId: string, data: string) => (() => void) | undefined;
   onPaneExit: (paneId: string, exitCode: number | null, signal: string | undefined, livedMs: number) => void;
   onClosePane: (paneId: string) => void;
   onRestartPane: (paneId: string) => void;
@@ -167,6 +168,8 @@ export function TerminalPane({
   const { t } = useI18n();
   const eventT = useEventTranslator(t);
   const remote = Boolean(pane.sshHostId || pane.sessionKind === "ssh");
+  const classifyPaste = useCallback((text: string) => api.classifyCommand!(text, remote, isProduction),
+    [api, remote, isProduction]);
   const target = remote ? pane.sshHostName || pane.shellName || "SSH"
     : t("terminal.identity.local", { value0: pane.shellName || t("terminal.detailsLocalShell") });
   const targetLabel = remote ? t("terminal.identity.remote", { value0: target }) : target;
@@ -191,7 +194,7 @@ export function TerminalPane({
   const activeRef = useRef(visible && isActive);
   const focusVersion = useRef(0);
   const allowedProgramClipboardRef = useRef<string | undefined>(undefined);
-  const programCopyRef = useRef<{ sessionId: string; text: string; expiresAt: number }>(undefined);
+  const programCopyRef = useRef<{ sessionId: string; text: string; expiresAt: number; copying?: boolean }>(undefined);
   const [allowProgramClipboard, setAllowProgramClipboard] = useState(false);
   const notifyClipboard = useCallback((ok: boolean, program = false) => {
     if (!ok) onNotify?.(eventT("terminal.copyMode.failed"));
@@ -208,10 +211,21 @@ export function TerminalPane({
   const offerProgramCopy = useCallback((text: string) => {
     const sessionId = sessionIdRef.current;
     if (!sessionId || !activeRef.current) return;
-    const previous = currentProgramCopy();
     programCopyRef.current = { sessionId, text, expiresAt: Date.now() + 30_000 };
-    if (!previous) onNotify?.(eventT("terminal.clipboard.programCopyReady"));
-  }, [currentProgramCopy, eventT, onNotify]);
+  }, []);
+  const copyProgramSelection = useCallback((pending: NonNullable<typeof programCopyRef.current>) => {
+    if (currentProgramCopy() !== pending) {
+      onNotify?.(eventT("terminal.clipboard.programCopyExpired"));
+      return;
+    }
+    if (pending.copying) return;
+    pending.copying = true;
+    void writeTerminalClipboard(pending.text, api).then((ok) => {
+      pending.copying = false;
+      if (ok && programCopyRef.current === pending) programCopyRef.current = undefined;
+      notifyClipboard(ok);
+    });
+  }, [api, currentProgramCopy, eventT, notifyClipboard, onNotify]);
 
   function localLinkContext(hit: TerminalLinkHit) {
     if (hit.reference.kind !== "path") return;
@@ -333,7 +347,10 @@ export function TerminalPane({
     const active = visible && isActive;
     if (activeRef.current === active) return;
     activeRef.current = active;
-    if (!active) programCopyRef.current = undefined;
+    if (!active) {
+      programCopyRef.current = undefined;
+      linePasteCancelRef.current?.(true);
+    }
     focusVersion.current++;
     if (!active && resolvePasteReview.current) finishPasteReview();
   }, [visible, isActive, finishPasteReview]);
@@ -350,6 +367,8 @@ export function TerminalPane({
 
   const startLineByLinePaste = useCallback((term: Terminal, rawText: string) => {
     linePasteCancelRef.current?.(false);
+    const origin = inputWriterRef.current;
+    const startFocus = focusVersion.current;
     const normalized = rawText.replace(/\r\n|\r/gu, "\n");
     const rawLines = normalized.split("\n");
     const hasTrailing = normalized.endsWith("\n");
@@ -382,7 +401,8 @@ export function TerminalPane({
     const sendNext = () => {
       if (stopped) return;
       const writer = inputWriterRef.current;
-      if (!writer || writer.paused || terminalRef.current !== term) {
+      if (!writer || writer !== origin || writer.paused || terminalRef.current !== term
+        || !activeRef.current || startFocus !== focusVersion.current || currentPrivilegePrompt(term)) {
         cancel(true);
         return;
       }
@@ -390,14 +410,16 @@ export function TerminalPane({
       const isLast = sent === total - 1;
       const suffix = !isLast || hasTrailing ? "\r" : "";
       promptEdited.current = true;
-      writer.write(`${line}${suffix}`);
-      sent += 1;
-      if (sent >= total) {
-        cancel(false);
-        return;
-      }
-      setLinePasteState({ sent, total });
-      timer = setTimeout(sendNext, 100);
+      if (!writer.write(`${line}${suffix}`, () => {
+        if (stopped) return;
+        sent += 1;
+        if (sent >= total) {
+          cancel(false);
+          return;
+        }
+        setLinePasteState({ sent, total });
+        timer = setTimeout(sendNext, 100);
+      })) cancel(true);
     };
 
     sendNext();
@@ -407,18 +429,26 @@ export function TerminalPane({
     linePasteCancelRef.current?.(false);
     if (timestampFrameRef.current) cancelAnimationFrame(timestampFrameRef.current);
   }, []);
+  const syncStatusRef = useRef(syncStatus);
+  useLayoutEffect(() => { syncStatusRef.current = syncStatus; }, [syncStatus]);
+  const isolateDraft = useCallback(() => {
+    const status = syncStatusRef.current;
+    if (status?.enabled && !status.isolated) isolateRef.current?.(paneIdRef.current, true);
+  }, []);
   const insertImagePaths = useCallback((term: Terminal, paths: string[], manual = false) => {
     const separator = lastImageVersion.current === inputVersion.current ? " " : "";
     if (manual) markEdit();
+    isolateDraft();
     promptEdited.current = true;
     term.paste(separator + paths.join(" "));
     lastImageVersion.current = inputVersion.current;
-  }, [markEdit]);
+  }, [isolateDraft, markEdit]);
   const pasteFromClipboard = useCallback((nativeSnapshot?: TerminalClipboardSnapshot) => {
     const term = terminalRef.current;
     const sessionId = sessionIdRef.current;
     const writer = inputWriterRef.current;
     if (!term || !sessionId || !writer || writer.paused || !activeRef.current) return;
+    linePasteCancelRef.current?.(true);
     const withImages = screenshotUploadRef.current && typeof api.uploadScreenshot === "function";
     const revision = writer.revision;
     const version = inputVersion.current;
@@ -447,7 +477,8 @@ export function TerminalPane({
       }
       const { text, image } = content;
       let choice: TerminalPasteChoice | undefined = text ? { kind: "text", text } : { kind: "image" };
-      if (text && (image || terminalPasteNeedsReview(text, term))) {
+      const reviewed = Boolean(text && (image || terminalPasteNeedsReview(text, term)));
+      if (reviewed && text) {
         if (inputVersion.current !== version) {
           setImageNotice({ kind: "retryText" });
           return;
@@ -466,6 +497,11 @@ export function TerminalPane({
         }
         // Earlier pastes in this queue are already in gesture order. Only edits
         // outside the queue invalidate the following snapshots.
+        if (linePasteCancelRef.current || (reviewed && currentPrivilegePrompt(term))) {
+          setImageNotice({ kind: "retryText" });
+          return;
+        }
+        if (reviewed) isolateDraft();
         lastImageVersion.current = -1;
         promptEdited.current = true;
         if (choice.mode === "lineByLine") {
@@ -522,7 +558,7 @@ export function TerminalPane({
     }).finally(() => {
       queue.pending--;
     });
-  }, [api, insertImagePaths, startLineByLinePaste]);
+  }, [api, insertImagePaths, isolateDraft, startLineByLinePaste]);
 
   const sendResizeIfChanged = useCallback(
     (sid: string | undefined, cols: number, rows: number) => {
@@ -568,6 +604,7 @@ export function TerminalPane({
   const onPaneAttentionRef = useRef(onPaneAttention);
   const onPaneActivityRef = useRef(onPaneActivity);
   const onBroadcastInputRef = useRef(onBroadcastInput);
+  const isolateRef = useRef(onToggleSyncIsolated);
   const onNotifyRef = useRef(onNotify);
   const suppressedSecretPromptRef = useRef(false);
   const onPaneExitRef = useRef(onPaneExit);
@@ -609,6 +646,7 @@ export function TerminalPane({
     onPaneAttentionRef.current = onPaneAttention;
     onPaneActivityRef.current = onPaneActivity;
     onBroadcastInputRef.current = onBroadcastInput;
+    isolateRef.current = onToggleSyncIsolated;
     onNotifyRef.current = onNotify;
     onPaneExitRef.current = onPaneExit;
     onFocusPaneRef.current = onFocusPane;
@@ -621,7 +659,7 @@ export function TerminalPane({
     if (isActive && visible) {
       unreadReportedRef.current = false;
     }
-  }, [hostActions, isActive, onBroadcastInput, onFillPrivilegeSecret, onFocusPane, onNotify, onPaneActivity, onPaneAttention, onPaneExit, onSearchOpenChange, onUpdatePane, pane.paneId, pane.pendingStartupCommand, privilegeStatus?.hasSudo, privilegeStatus?.hasTotp, settings, visible]);
+  }, [hostActions, isActive, onBroadcastInput, onToggleSyncIsolated, onFillPrivilegeSecret, onFocusPane, onNotify, onPaneActivity, onPaneAttention, onPaneExit, onSearchOpenChange, onUpdatePane, pane.paneId, pane.pendingStartupCommand, privilegeStatus?.hasSudo, privilegeStatus?.hasTotp, settings, visible]);
 
   const openInlineAi = useCallback(() => {
     const term = terminalRef.current;
@@ -796,16 +834,23 @@ export function TerminalPane({
         onNotify?.(eventT("terminal.drop.localFailed"));
         return;
       }
+      const origin = inputWriterRef.current;
+      const revision = origin?.revision;
+      const version = inputVersion.current;
+      const sid = sessionIdRef.current;
       void transfers.consumeLocalDrop(event.token).then((paths) => {
         if (disposed) return;
         const formatted = formatDroppedLocalPaths(paths);
         const term = terminalRef.current;
         const writer = inputWriterRef.current;
-        if (!formatted || !term || !writer || writer.paused) {
+        if (!formatted || !term || !writer || writer.paused || writer !== origin || writer.revision !== revision
+          || !sid || sid !== sessionIdRef.current || inputVersion.current !== version
+          || !activeRef.current || currentPrivilegePrompt(term)) {
           onNotify?.(eventT("terminal.drop.localFailed"));
           return;
         }
         markEdit();
+        isolateDraft();
         term.paste(formatted);
         term.focus();
       }).catch(() => {
@@ -818,7 +863,7 @@ export function TerminalPane({
       unsubscribe();
       setDropOverlayActive(false);
     };
-  }, [api.remoteTransfers, dropEligible, eventT, markEdit, onDropUploadToCwd, onNotify, remote]);
+  }, [api.remoteTransfers, dropEligible, eventT, isolateDraft, markEdit, onDropUploadToCwd, onNotify, remote]);
 
   useEffect(() => {
     if (!isDisconnectedPlaceholder) return;
@@ -1086,29 +1131,45 @@ export function TerminalPane({
       if (!sessionId) return Promise.resolve();
       return inputPerf.measureWrite(() => api.write(sessionId, bytes));
     }, (reason) => {
+      isolateRef.current?.(paneIdRef.current, true);
+      linePasteCancelRef.current?.(true);
       setInputPaused(reason);
       setImageNotice(undefined);
       if (resolvePasteReview.current) finishPasteReview();
     });
     inputWriterRef.current = inputWriter;
 
+    // xterm also reports cursor queries, focus and mouse events through onData.
+    // Only mirror key sequences, text input and pastes, never terminal replies.
+    let explicitKey = false;
+    const sendKey = (sequence: string) => {
+      markEdit();
+      explicitKey = true;
+      try { term.input(sequence); } finally { explicitKey = false; }
+    };
     disposables.push(
-      listenForTerminalInput(term, apple, (data) => {
-        if (sessionIdRef.current) inputWriter.write(data, inputPerf.synchronousCommitSample());
-        const broadcast = onBroadcastInputRef.current;
-        if (broadcast) {
-          const activeBuf = term.buffer.active;
-          const cursorLine = activeBuf.getLine(activeBuf.baseY + activeBuf.cursorY)?.translateToString(true);
-          if (looksLikePrivilegePrompt(cursorLine)) {
-            if (!suppressedSecretPromptRef.current) {
-              suppressedSecretPromptRef.current = true;
-              onNotifyRef.current?.(eventT("terminal.sync.secretSuppressed"));
-            }
-          } else {
-            suppressedSecretPromptRef.current = false;
-            broadcast(paneIdRef.current, data);
-          }
+      listenForTerminalInput(term, apple, (data, fromKey) => {
+        if (!sessionIdRef.current || inputWriter.paused) return;
+        const sample = inputPerf.synchronousCommitSample();
+        const userInput = fromKey || explicitKey || !data.startsWith("\x1b") || data.startsWith("\x1b[200~");
+        const broadcast = userInput && activeRef.current ? onBroadcastInputRef.current?.(paneIdRef.current, data) : undefined;
+        if (!broadcast) {
+          inputWriter.write(data, sample);
+          return;
         }
+        const buf = term.buffer.active;
+        if (looksLikePrivilegePrompt(buf.getLine(buf.baseY + buf.cursorY)?.translateToString(true))) {
+          if (!suppressedSecretPromptRef.current) onNotifyRef.current?.(eventT("terminal.sync.secretSuppressed"));
+          isolateDraft();
+          suppressedSecretPromptRef.current = true;
+          inputWriter.write(data, sample);
+          return;
+        }
+        suppressedSecretPromptRef.current = false;
+        inputWriter.write(data, () => {
+          sample?.();
+          if (!inputWriter.paused) broadcast();
+        });
       }, markEdit),
     );
 
@@ -1157,8 +1218,34 @@ export function TerminalPane({
       }
     };
 
+    const copySelection = () => {
+      if (term.hasSelection()) {
+        programCopyRef.current = undefined;
+        copyText(term.getSelection());
+        return true;
+      }
+      const pending = currentProgramCopy();
+      if (!pending) return false;
+      copyProgramSelection(pending);
+      return true;
+    };
+
     term.attachCustomKeyEventHandler((event) => {
       if (event.isComposing || hasActiveTerminalComposition(event.target)) return false;
+      if ((event.key === "Tab" || event.code === "Tab") && !event.metaKey && !event.altKey) {
+        if (event.ctrlKey) {
+          event.preventDefault();
+          if (event.type === "keydown" && !event.repeat) hostActionsRef.current.onCycleTab(event.shiftKey ? -1 : 1);
+          return false;
+        }
+        if (event.type === "keypress") return false;
+      }
+      const fallback = terminalFallbackKey(event, term.modes.applicationCursorKeysMode);
+      if (fallback) {
+        event.preventDefault();
+        sendKey(fallback);
+        return false;
+      }
       // Block keydown, keypress, and keyup for tab shortcuts so WebKit/xterm never leaks digits to the PTY,
       // even when an idle macOS IME reports keyCode === 229 on modified chords.
       const tabDigit = tabIndexShortcutDigit(event, apple);
@@ -1183,6 +1270,19 @@ export function TerminalPane({
         }
         return false;
       }
+      // A user copy gesture can consume a pending OSC 52 selection without
+      // granting the program permission to write to the system clipboard.
+      const copyChord = apple
+        ? event.metaKey && !event.ctrlKey && !event.shiftKey
+        : event.ctrlKey && event.shiftKey && !event.metaKey;
+      if (copyChord && !event.altKey && (event.key.toLowerCase() === "c" || (event.keyCode === 229 && event.code === "KeyC"))) {
+        event.preventDefault();
+        if (event.type === "keydown" && !event.repeat && !copySelection()
+          && term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== "none") {
+          onNotify?.(eventT("terminal.paneMenu.copySelectionHint", { key: apple ? "⌥ Option" : "Shift" }));
+        }
+        return false;
+      }
       const composition = terminalCompositionKeyResult(event);
       if (composition !== undefined) return composition;
       if (event.type !== "keydown") return true;
@@ -1198,20 +1298,9 @@ export function TerminalPane({
       const sendEditingSequence = (sequence: string) => {
         if (term.buffer.active.type !== "normal") return true;
         event.preventDefault();
-        if (term.buffer.active.viewportY !== term.buffer.active.baseY) term.scrollToBottom();
-        if (sessionIdRef.current) {
-          markEdit();
-          inputWriter.write(sequence);
-        }
+        sendKey(sequence);
         return false;
       };
-
-      // Cycle tabs with Ctrl+Tab / Ctrl+Shift+Tab on all platforms
-      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
-        event.preventDefault();
-        actions.onCycleTab(event.shiftKey ? -1 : 1);
-        return false;
-      }
 
       if (apple) {
         // iTerm2 Natural Text Editing: Option+Left/Right/Delete jump/delete words in normal shell.
@@ -1254,15 +1343,6 @@ export function TerminalPane({
           if (event.key === "=" || event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
           if (event.key === "-" || event.code === "Minus") { event.preventDefault(); adjustFontSize(-1); return false; }
           if (key === "0") { event.preventDefault(); adjustFontSize("reset"); return false; }
-          if (key === "c") {
-            event.preventDefault();
-            if (term.hasSelection()) copyText(term.getSelection());
-            else if (currentProgramCopy()) onNotify?.(eventT("terminal.clipboard.programCopyReady"));
-            else if (term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== "none") {
-              onNotify?.(eventT("terminal.paneMenu.copySelectionHint", { key: "⌥ Option" }));
-            }
-            return false;
-          }
           if (key === "v") {
             return true;
           }
@@ -1292,24 +1372,6 @@ export function TerminalPane({
         if (event.key === "+" || event.code === "Equal") { event.preventDefault(); adjustFontSize(1); return false; }
         if (event.key === "_" || event.key === "-" || event.code === "Minus") { event.preventDefault(); adjustFontSize(-1); return false; }
         if (event.code === "Digit0") { event.preventDefault(); adjustFontSize("reset"); return false; }
-        if (key === "c") {
-          if (term.hasSelection()) {
-            const selection = term.getSelection();
-            if (selection) {
-              event.preventDefault();
-              copyText(selection);
-              return false;
-            }
-          } else if (currentProgramCopy()) {
-            event.preventDefault();
-            onNotify?.(eventT("terminal.clipboard.programCopyReady"));
-            return false;
-          } else if (term.modes.mouseTrackingMode && term.modes.mouseTrackingMode !== "none") {
-            event.preventDefault();
-            onNotify?.(eventT("terminal.paneMenu.copySelectionHint", { key: "Shift" }));
-            return false;
-          }
-        }
         if (key === "v") {
           event.preventDefault();
           if (!event.repeat) void pasteFromClipboard();
@@ -1337,23 +1399,19 @@ export function TerminalPane({
         }
       },
       clear: clearTerminal,
-      copySelection: () => {
-        if (!term.hasSelection()) return false;
-        const text = term.getSelection();
-        if (!text) return false;
-        copyText(text);
-        return true;
-      },
+      copySelection,
       getSelection: () => (term.hasSelection() ? term.getSelection() : ""),
       pasteText: (text: string) => {
         if (!inputWriter.paused) { markEdit(); term.paste(text); }
       },
-      writeRawInput: (data: string) => {
-        if (!inputWriter.paused && sessionIdRef.current) {
-          promptEdited.current = true;
-          inputWriter.write(data);
-        }
+      writeRawInput: (data, onWritten) => {
+        if (inputWriter.paused || !sessionIdRef.current) return false;
+        markEdit();
+        return inputWriter.write(data, onWritten);
       },
+      canSendQuickCommand: (execute) => Boolean(sessionIdRef.current && inputWriter.idle
+        && !pasteQueue.current.pending && !linePasteCancelRef.current && !currentPrivilegePrompt(term)
+        && (!execute || (term.buffer.active.type === "normal" && !history.isCommandRunning() && !promptEdited.current))),
       isInputPaused: () => inputWriter.paused,
       isBracketedPasteEnabled: () => Boolean(term.modes.bracketedPasteMode),
       isAtShellPrompt: () => term.buffer.active.type === "normal" && !promptEdited.current
@@ -1370,12 +1428,13 @@ export function TerminalPane({
       pasteCommand: (command: string) => {
         if (inputWriter.paused || term.buffer.active.type === "alternate" || history.isCommandRunning()
           || promptEdited.current || pasteQueue.current.pending || !sessionIdRef.current) return false;
-        const clean = stripTerminalControlChars(command).replace(/[\r\n]+$/, "").trim();
+        const clean = stripTerminalControlChars(command).trim();
         if (!clean) return true;
         if (clean.includes("\n") && !term.modes.bracketedPasteMode) {
           return false;
         }
         markEdit();
+        isolateDraft();
         term.paste(clean);
         return !inputWriter.paused;
       },
@@ -1413,45 +1472,7 @@ export function TerminalPane({
     resizeObserver?.observe(container);
 
     let cancelled = false;
-    let pendingAckBytes = 0;
-    let consecutiveAckFailures = 0;
-    let ackFlushTimer: ReturnType<typeof setTimeout> | undefined;
-    const ACK_BATCH_THRESHOLD = 16 * 1024;
-    const ACK_BATCH_DELAY_MS = 80;
-    const MAX_ACK_RETRIES = 3;
-    const flushPendingAck = () => {
-      if (ackFlushTimer !== undefined) {
-        clearTimeout(ackFlushTimer);
-        ackFlushTimer = undefined;
-      }
-      if (cancelled || pendingAckBytes <= 0) return;
-      const sid = sessionIdRef.current;
-      if (!sid) return;
-      const bytesToAck = pendingAckBytes;
-      pendingAckBytes = 0;
-      void api.ack(sid, bytesToAck).then(() => {
-        consecutiveAckFailures = 0;
-      }).catch(() => {
-        if (cancelled || sessionIdRef.current !== sid) return;
-        consecutiveAckFailures += 1;
-        if (consecutiveAckFailures <= MAX_ACK_RETRIES) {
-          pendingAckBytes += bytesToAck;
-          if (ackFlushTimer === undefined) {
-            ackFlushTimer = setTimeout(flushPendingAck, ACK_BATCH_DELAY_MS * consecutiveAckFailures);
-          }
-        }
-      });
-    };
-    const queueAck = (count: number) => {
-      if (cancelled || count <= 0) return;
-      pendingAckBytes += count;
-      if (!sessionIdRef.current) return;
-      if (pendingAckBytes >= ACK_BATCH_THRESHOLD) {
-        flushPendingAck();
-      } else if (ackFlushTimer === undefined) {
-        ackFlushTimer = setTimeout(flushPendingAck, ACK_BATCH_DELAY_MS);
-      }
-    };
+    const acks = createTerminalOutputAcks((sid, count, total) => api.ack(sid, count, total));
 
     const spawnedAt = Date.now();
     const initialCols = Math.max(20, term.cols || 80);
@@ -1483,7 +1504,7 @@ export function TerminalPane({
             disconnectReason: undefined,
           });
         }
-        term.write(bytes, () => queueAck(bytes.length));
+        term.write(bytes, () => acks.parsed(bytes.length));
         if (!pane.sshHostId && sessionKindRef.current !== "ssh" && bytes.length > 0 && bytes.length <= 65536) {
           const decoded = previewTextDecoder.decode(bytes, { stream: true });
           const detected = previewScanner.push(decoded);
@@ -1502,6 +1523,7 @@ export function TerminalPane({
           disconnectReason: event.reason,
         });
       } else if (event.kind === "exit") {
+        acks.dispose();
         linePasteCancelRef.current?.(false);
         setPrivilegePromptKind(null);
         inputWriter.dispose();
@@ -1550,6 +1572,7 @@ export function TerminalPane({
           return;
         }
         sessionIdRef.current = result.sessionId;
+        acks.bind(result.sessionId);
         spawned = true;
         sessionKindRef.current = result.sessionKind;
         screenshotUploadRef.current = result.sessionKind === "ssh" && result.sshChannelAvailable === true;
@@ -1577,10 +1600,12 @@ export function TerminalPane({
         startupEvents.splice(0).forEach(handleStreamEvent);
         // Deterministically deliver a saved profile's startup command once the PTY session is live.
         const startupCmd = pendingStartupCommandRef.current?.trim();
-        if (startupCmd && !inputWriter.paused) {
+        if (startupCmd && !inputWriter.paused && sessionIdRef.current === result.sessionId) {
           pendingStartupCommandRef.current = undefined;
           onUpdatePaneRef.current(paneIdRef.current, { pendingStartupCommand: undefined });
-          term.paste(startupCmd);
+          markEdit();
+          isolateDraft();
+          term.paste(stripTerminalControlChars(startupCmd));
         }
         // Sync final fitted dimensions after spawn settles
         requestAnimationFrame(() => {
@@ -1612,10 +1637,8 @@ export function TerminalPane({
 
     return () => {
       cancelled = true;
-      if (ackFlushTimer !== undefined) {
-        clearTimeout(ackFlushTimer);
-        ackFlushTimer = undefined;
-      }
+      acks.dispose();
+      linePasteCancelRef.current?.(false);
       inputWriter.dispose();
       inputWriterRef.current = null;
       screenshotAbortRef.current?.abort();
@@ -1652,10 +1675,10 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [api, clearTerminal, copyText, currentProgramCopy, eventT, finishPasteReview, isDisconnectedPlaceholder, notifyClipboard, offerProgramCopy,
+  }, [api, clearTerminal, copyProgramSelection, copyText, currentProgramCopy, eventT, finishPasteReview, isDisconnectedPlaceholder, notifyClipboard, offerProgramCopy,
     onNotify, pane.paneId, pane.restartNonce,
     pane.requestedCwd, pane.requestedRelativePath, pane.requestedShell, pane.sshHostId, pane.fallbackToContainer,
-    markEdit, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
+    isolateDraft, markEdit, pasteFromClipboard, registerController, sendResizeIfChanged, stopCopyMode]);
 
   useEffect(() => {
     terminalRef.current?.textarea?.setAttribute("aria-label", t("terminal.identity.input", { value0: targetLabel }));
@@ -2098,20 +2121,10 @@ export function TerminalPane({
     {
       label: t(programCopy ? "terminal.clipboard.copyProgramSelection" : "terminal.paneMenu.copy"),
       leading: <ActionIcon name={programCopy ? "textSelection" : "copy"} />,
-      trailing: programCopy ? undefined : menuShortcut("Mod+C", "Ctrl+Shift+C"),
+      trailing: menuShortcut("Mod+C", "Ctrl+Shift+C"),
       disabled: !paneMenu?.selection && !programCopy,
       description: paneMenu?.selection || programCopy ? undefined : t("terminal.paneMenu.copySelectionHint", { key: copyModeApple ? "⌥ Option" : "Shift" }),
-      run: () => {
-        if (!programCopy) return copyText(paneMenu?.selection);
-        if (currentProgramCopy() !== programCopy) {
-          onNotify?.(t("terminal.clipboard.programCopyExpired"));
-          return;
-        }
-        void writeTerminalClipboard(programCopy.text, api).then((ok) => {
-          if (ok && programCopyRef.current === programCopy) programCopyRef.current = undefined;
-          notifyClipboard(ok);
-        });
-      },
+      run: () => programCopy ? copyProgramSelection(programCopy) : copyText(paneMenu?.selection),
     },
     ...(paneMenu?.lineText ? [{
       label: t("terminal.paneMenu.copyLine"),
@@ -2689,6 +2702,15 @@ export function TerminalPane({
           if (event.button === 0 && !event.ctrlKey) programCopyRef.current = undefined;
           if (event.button === 0 && (event.altKey || (tracking && tracking !== "none"))) markEdit();
         }}
+        onCopy={(event) => {
+          // WebKit can dispatch Edit > Copy without a keydown. xterm handles its own selections first.
+          if (event.defaultPrevented || !event.clipboardData || terminalRef.current?.hasSelection()) return;
+          const pending = currentProgramCopy();
+          if (!pending || pending.copying) return;
+          event.clipboardData.setData("text/plain", pending.text);
+          event.preventDefault();
+          programCopyRef.current = undefined;
+        }}
         onInputCapture={markEdit}
         onCompositionStartCapture={markEdit}
         onPasteCapture={(event) => {
@@ -2806,9 +2828,8 @@ export function TerminalPane({
         image={pasteReview.image}
         target={target}
         onChoose={finishPasteReview}
-        classifyText={api.classifyCommand
-          ? (value) => api.classifyCommand!(value, remote, Boolean(isProduction))
-          : undefined}
+        classifyText={api.classifyCommand ? classifyPaste : undefined}
+        isolatedPaste={Boolean(syncStatus?.enabled && !syncStatus.isolated)}
       />}
 
       {linePasteState && (

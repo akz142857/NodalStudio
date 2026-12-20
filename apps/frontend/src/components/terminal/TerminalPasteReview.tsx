@@ -1,10 +1,12 @@
 import { DialogGrip } from "../../design-system/DialogGrip";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { TerminalCommandRiskAssessment } from "../../platform/terminal";
-import { stripSingleMarkdownCodeFence } from "./terminal-clipboard";
+import { isKeyboardComposing } from "../keyboard-composition";
+import { stripTerminalControlChars } from "../agents/renderer";
+import { hasTerminalPasteControls, stripTrailingNewlines, collapsePasteToSingleLine, stripSingleMarkdownCodeFence } from "./terminal-clipboard";
 
 export type TerminalPasteChoice =
   | { kind: "text"; text: string; mode?: "immediate" | "lineByLine" }
@@ -13,14 +15,6 @@ export type TerminalPasteChoice =
 const PREVIEW_LENGTH = 4096;
 const MAX_EDITABLE_LENGTH = 65_536;
 const MAX_UNDO_DEPTH = 32;
-
-function stripTrailingNewlines(value: string): string {
-  return value.replace(/[\r\n]+$/u, "");
-}
-
-function collapsePasteToSingleLine(value: string): string {
-  return value.replace(/\s*[\r\n]+\s*/gu, " ").trim();
-}
 
 /** Zero-allocation single-pass line counter (avoids allocating split arrays on every keystroke). */
 function countLines(value: string): number {
@@ -39,24 +33,20 @@ function countLines(value: string): number {
   return count;
 }
 
-function hasAnyNewlineChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code === 10 || code === 13) return true;
-  }
-  return false;
-}
-
 export function TerminalPasteReview({
   text,
   image,
   target,
   onChoose,
   classifyText,
+  isolatedPaste,
+  allowLineByLine = true,
 }: {
   text: string;
   image: boolean;
   target: string;
+  isolatedPaste?: boolean;
+  allowLineByLine?: boolean;
   onChoose: (choice?: TerminalPasteChoice) => void;
   classifyText?: (value: string) => Promise<TerminalCommandRiskAssessment>;
 }) {
@@ -66,15 +56,24 @@ export function TerminalPasteReview({
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [riskResult, setRiskResult] = useState<{
     text: string;
-    assessment: TerminalCommandRiskAssessment;
+    classifier: typeof classifyText;
+    assessment?: TerminalCommandRiskAssessment;
+    attempt: number;
   } | null>(null);
   const activeText = editable ? draft : text;
-  const risk = riskResult?.text === activeText ? riskResult.assessment : null;
-  const lines = countLines(activeText);
+  const [attempt, setAttempt] = useState(0);
+  const controls = hasTerminalPasteControls(activeText);
+  const needsCheck = Boolean(classifyText && !controls && activeText.trim());
+  const current = needsCheck && riskResult?.text === activeText
+    && riskResult.classifier === classifyText && riskResult.attempt === attempt ? riskResult : null;
+  const risk = current?.assessment;
+  const highRisk = risk && (risk.level === "highRisk" || risk.requiresExplicitConfirmation);
+  const blocked = !activeText.length || controls || (needsCheck && !risk);
+  const lines = useMemo(() => countLines(activeText), [activeText]);
   const lastCode = activeText.length > 0 ? activeText.charCodeAt(activeText.length - 1) : 0;
   const hasTrailingNewline = lastCode === 10 || lastCode === 13;
-  const hasAnyNewline = hasTrailingNewline || hasAnyNewlineChar(activeText);
-  const strippedFence = editable ? stripSingleMarkdownCodeFence(activeText) : null;
+  const hasAnyNewline = lines > 1;
+  const strippedFence = useMemo(() => editable ? stripSingleMarkdownCodeFence(activeText) : null, [editable, activeText]);
   const isModified = editable && draft !== text;
 
   const applyTransform = (nextValue: string) => {
@@ -93,23 +92,27 @@ export function TerminalPasteReview({
   };
 
   useEffect(() => {
-    if (!classifyText || activeText.trim().length === 0) return;
+    if (!classifyText || !needsCheck) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void classifyText(activeText)
-        .then((assessment) => {
-          if (!cancelled) setRiskResult({ text: activeText, assessment });
-        })
-        .catch(() => {});
+      const finish = (assessment?: TerminalCommandRiskAssessment) => {
+        if (!cancelled) setRiskResult({ text: activeText, classifier: classifyText, assessment, attempt });
+      };
+      void Promise.resolve().then(() => classifyText(activeText)).then((assessment) => {
+        if (assessment?.level === "highRisk" || assessment?.requiresExplicitConfirmation === true
+          || (assessment?.requiresExplicitConfirmation === false && ["standardWrite", "readOnly"].includes(assessment.level))) {
+          finish(assessment);
+        } else finish();
+      }, () => finish());
     }, 120);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeText, classifyText]);
+  }, [activeText, attempt, classifyText, needsCheck]);
 
   const submitText = (mode: "immediate" | "lineByLine" = "immediate") => {
-    if (activeText.length === 0) return;
+    if (blocked) return;
     onChoose(mode === "lineByLine"
       ? { kind: "text", text: activeText, mode: "lineByLine" }
       : { kind: "text", text: activeText });
@@ -122,16 +125,31 @@ export function TerminalPasteReview({
           <h2>{t("terminal.pasteReview.title")}</h2>
           <p>{t("terminal.pasteReview.target")} <bdi>{target}</bdi></p>
           <p>
-            {lines > 1
+            {lines > 2 || (lines === 2 && !hasTrailingNewline)
               ? t("terminal.pasteReview.lines", { count: lines })
               : hasTrailingNewline
                 ? t("terminal.pasteReview.trailingNewline")
                 : t("terminal.pasteReview.checkText")}
           </p>
-          {risk?.level === "highRisk" && (
+          {isolatedPaste && <p className="terminal-paste-meta">{t("terminal.pasteReview.isolate")}</p>}
+          {controls && <div className="terminal-risk-callout" role="alert">
+            <p>{t("terminal.pasteReview.controls")}</p>
+            {editable && <Button type="button" size="small" variant="secondary"
+              onClick={() => applyTransform(stripTerminalControlChars(activeText))}>
+              {t("terminal.pasteReview.clean")}
+            </Button>}
+          </div>}
+          {needsCheck && !current && <span role="status" className="terminal-paste-meta">{t("terminal.pasteReview.checking")}</span>}
+          {current && !risk && <div className="terminal-risk-callout" role="alert">
+            <p>{t("terminal.pasteReview.failed")}</p>
+            <Button type="button" variant="secondary" onClick={() => setAttempt(attempt + 1)}>
+              {t("terminal.pasteReview.retry")}
+            </Button>
+          </div>}
+          {highRisk && (
             <div className="terminal-risk-callout" role="alert">
               <strong>{t("terminal.risk.highRiskTitle")}</strong>
-              {risk.reasons.length > 0 && <p>{risk.reasons[0]}</p>}
+              {risk.reasons?.length > 0 && <p>{risk.reasons[0]}</p>}
             </div>
           )}
           {editable ? (
@@ -200,8 +218,9 @@ export function TerminalPasteReview({
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
                   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                    if (isKeyboardComposing(event.nativeEvent)) return;
                     event.preventDefault();
-                    submitText("immediate");
+                    if (!event.repeat && !highRisk) submitText("immediate");
                   }
                 }}
               />
@@ -217,11 +236,11 @@ export function TerminalPasteReview({
             {image && <Button type="button" variant="secondary" onClick={() => onChoose({ kind: "image" })}>
               {t("terminal.pasteReview.uploadImage", { value0: target })}
             </Button>}
-            {hasAnyNewline && (
+            {allowLineByLine && hasAnyNewline && (
               <Button
                 type="button"
-                variant="secondary"
-                disabled={activeText.length === 0}
+                variant={highRisk ? "danger" : "secondary"}
+                disabled={blocked}
                 onClick={() => submitText("lineByLine")}
               >
                 {t("terminal.pasteReview.sendLineByLine")}
@@ -229,11 +248,11 @@ export function TerminalPasteReview({
             )}
             <Button
               type="button"
-              variant={risk?.level === "highRisk" ? "danger" : "primary"}
-              disabled={activeText.length === 0}
+              variant={highRisk ? "danger" : "primary"}
+              disabled={blocked}
               onClick={() => submitText("immediate")}
             >
-              {t("terminal.pasteReview.pasteText")}
+              {t(highRisk ? "terminal.pasteReview.confirm" : "terminal.pasteReview.pasteText")}
             </Button>
           </div>
           <DialogGrip windowKey="terminal-paste" />

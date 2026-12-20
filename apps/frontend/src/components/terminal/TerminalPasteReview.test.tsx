@@ -108,3 +108,37 @@ describe("TerminalPasteReview", () => {
     });
   });
 });
+
+it("fails closed while checking, after failure, during IME, and when a risk warning needs confirmation", async () => {
+  const onChoose = vi.fn();
+  const classify = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue({
+    level: "highRisk", requiresExplicitConfirmation: true, categories: [], reasons: ["review this text"],
+  });
+  render(<TerminalPasteReview text={"first\nsecond"} image={false} target="ssh" classifyText={classify} onChoose={onChoose} />);
+  const field = screen.getByRole("textbox");
+  const send = () => fireEvent.keyDown(field, { key: "Enter", metaKey: true });
+  send();
+  expect(screen.getByRole("button", { name: "Send line by line" })).toBeDisabled();
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await screen.findByText("review this text");
+  send();
+  expect(onChoose).not.toHaveBeenCalled();
+  fireEvent.change(field, { target: { value: "changed" } });
+  send();
+  expect(screen.queryByText("review this text")).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm paste" }));
+  expect(onChoose).toHaveBeenCalledExactlyOnceWith({ kind: "text", text: "changed" });
+});
+
+it("requires removing terminal controls and never submits on IME confirm or autorepeat", () => {
+  const onChoose = vi.fn();
+  render(<TerminalPasteReview text={"one\x1b[201~two\x03"} image={false} target="ssh" onChoose={onChoose} />);
+  const field = screen.getByRole("textbox");
+  expect(screen.getByRole("button", { name: "Paste text" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Remove control characters" }));
+  expect(field).toHaveValue("onetwo");
+  for (const mods of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    fireEvent.keyDown(field, { key: "Enter", ctrlKey: true, ...mods });
+  }
+  expect(onChoose).not.toHaveBeenCalled();
+});

@@ -104,6 +104,7 @@ pub(crate) struct FlowControl {
     ready: Condvar,
     closed: AtomicBool,
     bytes_read: AtomicU64,
+    parsed_total: AtomicU64,
     bytes_written: AtomicU64,
     backpressure_waits: AtomicU64,
     backpressure_wait_ms: AtomicU64,
@@ -118,6 +119,7 @@ impl FlowControl {
             ready: Condvar::new(),
             closed: AtomicBool::new(false),
             bytes_read: AtomicU64::new(0),
+            parsed_total: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             backpressure_waits: AtomicU64::new(0),
             backpressure_wait_ms: AtomicU64::new(0),
@@ -178,6 +180,18 @@ impl FlowControl {
     pub(crate) fn record_written(&self, bytes: usize) {
         self.bytes_written
             .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    // A lost IPC response can replay credit after the next PTY read. Count each
+    // parsed byte at most once, even for overlapping or reordered ACKs.
+    pub(crate) fn acknowledge_through(&self, total: u64) {
+        if total > self.bytes_read.load(Ordering::Acquire) {
+            return;
+        }
+        let previous = self.parsed_total.fetch_max(total, Ordering::AcqRel);
+        if total > previous {
+            self.acknowledge(usize::try_from(total - previous).unwrap_or(usize::MAX));
+        }
     }
 
     pub(crate) fn acknowledge(&self, bytes: usize) {
@@ -700,8 +714,13 @@ impl PtySession {
             .map_err(|error| format!("Failed to resize terminal: {error}"))
     }
 
-    pub(crate) fn ack(&self, bytes: usize) {
-        self.flow.acknowledge(bytes);
+    pub(crate) fn ack(&self, bytes: usize, parsed_total: Option<u64>) {
+        if let Some(total) = parsed_total {
+            self.flow.acknowledge_through(total);
+        } else {
+            // Legacy clients use deltas for the lifetime of their session.
+            self.flow.acknowledge(bytes);
+        }
     }
 
     pub(crate) fn diagnostics(&self) -> TerminalSessionDiagnostics {
