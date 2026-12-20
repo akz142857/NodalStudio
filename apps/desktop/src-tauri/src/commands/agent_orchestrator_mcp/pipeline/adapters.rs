@@ -1811,7 +1811,7 @@ pub(crate) fn minimal_valid_png_bytes() -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn minimal_valid_zip_bytes(entry_name: &str, payload: &[u8]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options =

@@ -1494,7 +1494,7 @@ fn numbered_result(raw: &str, label: &str, number: usize) -> bool {
 }
 
 impl Execution {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in super::super) async fn evaluation(
         &self,
         mode: super::StepExecutionMode,

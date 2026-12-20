@@ -1,10 +1,11 @@
 //! Comprehensive P3-A1..P3-A6 regression & real-input macOS synthetic project acceptance tests.
 
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use chrono::Utc;
@@ -27,7 +28,7 @@ use super::{
         load_live_verdict_for_task, verify_docs_writeback_core, verify_pr_readiness_core,
     },
     criteria::{
-        self, CriterionMethod, parse_acceptance_criteria_rules, validate_criteria_not_downgraded,
+        CriterionMethod, parse_acceptance_criteria_rules, validate_criteria_not_downgraded,
     },
     delivery::verify_submission_for_milestone_handoff,
     feedback::{ProductFeedbackAspectInput, record_product_feedback_core},
@@ -36,8 +37,10 @@ use super::{
         import_external_delivery_claim_core,
     },
 };
+#[cfg(unix)]
+use crate::commands::agent_cli_driver::pipeline_test::run_bounded_test_command_captured;
 use crate::commands::{
-    agent_cli_driver::{NativeToolOutcome, pipeline_test::run_bounded_test_command_captured},
+    agent_cli_driver::NativeToolOutcome,
     agent_orchestrator_mcp::{
         AutonomyLevel, OrchestratorPlan, OrchestratorPlanStep, StepExecutionMode,
         WorkspaceFingerprint, build_plan_snapshot, compute_workspace_fingerprint,
@@ -1010,7 +1013,7 @@ async fn p3_a3_real_synthetic_macos_projects_unittest_gt_24k_node_tap_fail_cargo
             &["[AC-09] iOS real device unit test suite passes".into()],
         )[0];
     assert!(
-        criteria::evidence_satisfies_rule(
+        super::criteria::evidence_satisfies_rule(
             real_dev_rule,
             "automated_test",
             "test_runner",
