@@ -744,26 +744,10 @@ impl Execution {
         }
 
         // Replay protection: structured reports carrying runId or headCommit must match this run.
-        if let Some(ref reported_run_id) = parsed.report_run_id
-            && reported_run_id != &self.run_id
-        {
+        if let Err(diagnostic) = parsed.validate_binding(&self.run_id, fp.head_commit.as_deref()) {
             evidence["classification"] = json!("incomplete");
             evidence["replayRejected"] = json!(true);
-            evidence["diagnostic"] = json!(format!(
-                "Replayed report rejected: report runId '{reported_run_id}' does not match active run '{}'.",
-                self.run_id
-            ));
-            return evidence;
-        }
-        if let Some(ref reported_head) = parsed.report_head_commit
-            && fp.head_commit.as_deref() != Some(reported_head.as_str())
-        {
-            evidence["classification"] = json!("incomplete");
-            evidence["replayRejected"] = json!(true);
-            evidence["diagnostic"] = json!(format!(
-                "Replayed report rejected: report headCommit '{reported_head}' does not match checkout HEAD '{:?}'.",
-                fp.head_commit
-            ));
+            evidence["diagnostic"] = json!(diagnostic);
             return evidence;
         }
 

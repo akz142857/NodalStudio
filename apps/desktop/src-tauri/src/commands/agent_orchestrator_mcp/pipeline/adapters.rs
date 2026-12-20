@@ -123,6 +123,41 @@ pub(crate) struct ParsedTestReport {
 }
 
 impl ParsedTestReport {
+    fn with_binding(mut self, data: &Value) -> Self {
+        for (field, slot) in [
+            ("runId", &mut self.report_run_id),
+            ("headCommit", &mut self.report_head_commit),
+        ] {
+            if let Some(value) = data.get(field) {
+                if let Some(id) = value.as_str().filter(|id| !id.trim().is_empty()) {
+                    *slot = Some(id.to_owned());
+                } else {
+                    self.status = ParsedStatus::Incomplete;
+                    self.diagnostic = Some(format!("Invalid test report {field}."));
+                }
+            }
+        }
+        self
+    }
+
+    /// Report producers may omit identity fields, but supplied identifiers must
+    /// describe this run and the exact checkout that produced the evidence.
+    pub(super) fn validate_binding(&self, run_id: &str, head: Option<&str>) -> Result<(), String> {
+        if self.report_run_id.as_deref().is_some_and(|id| id != run_id) {
+            return Err("Replayed report rejected: runId does not match the active run.".into());
+        }
+        if self
+            .report_head_commit
+            .as_deref()
+            .is_some_and(|oid| Some(oid) != head)
+        {
+            return Err(
+                "Replayed report rejected: headCommit does not match checkout HEAD.".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn empty(adapter: TestAdapterKind, status: ParsedStatus, text: &str) -> Self {
         Self {
             adapter,
@@ -259,16 +294,13 @@ pub(crate) fn parse_test_report(
     if trimmed.starts_with('{')
         && let Ok(data) = serde_json::from_str::<Value>(trimmed)
     {
-        if data["schema"] == "nodal.tests.v1" {
-            return parse_nodal_tests_v1(&data, text, code, root);
-        }
-        if data["schema"] == "nodal.perf.v1" {
-            return parse_performance_sample(&data, text, code);
-        }
-        if data["schema"] == "unity.tests.v1" || data.get("testRun").is_some() {
-            return parse_unity_json(&data, text, code);
-        }
-        if (data.get("suites").is_some()
+        let report = if data["schema"] == "nodal.tests.v1" {
+            Some(parse_nodal_tests_v1(&data, text, code, root))
+        } else if data["schema"] == "nodal.perf.v1" {
+            Some(parse_performance_sample(&data, text, code))
+        } else if data["schema"] == "unity.tests.v1" || data.get("testRun").is_some() {
+            Some(parse_unity_json(&data, text, code))
+        } else if (data.get("suites").is_some()
             && (data.get("stats").is_some()
                 || data.get("config").is_some()
                 || data.get("errors").is_some()))
@@ -278,7 +310,12 @@ pub(crate) fn parse_test_report(
                     .and_then(Value::as_array)
                     .is_some_and(|e| !e.is_empty()))
         {
-            return parse_playwright_json(&data, text, code, root);
+            Some(parse_playwright_json(&data, text, code, root))
+        } else {
+            None
+        };
+        if let Some(report) = report {
+            return report.with_binding(&data);
         }
     }
 
@@ -357,8 +394,6 @@ pub(crate) fn parse_nodal_tests_v1(
         out.diagnostic = Some("nodal.tests.v1 report is incomplete.".into());
         return out;
     }
-    out.report_run_id = data["runId"].as_str().map(str::to_owned);
-    out.report_head_commit = data["headCommit"].as_str().map(str::to_owned);
     if let Some(env_kind) = data["environment"]["kind"].as_str() {
         out.target_device = Some(env_kind.to_owned());
         out.is_simulator = env_kind.eq_ignore_ascii_case("simulator");
@@ -2000,6 +2035,14 @@ pub(crate) fn verify_controlled_artifact_on_disk(
     vault_root: &Path,
     artifact: &StoredControlledArtifact,
 ) -> Result<PathBuf, String> {
+    read_verified_artifact(vault_root, artifact).map(|(path, _)| path)
+}
+
+/// Return the bytes that were actually verified, without reopening the file.
+pub(super) fn read_verified_artifact(
+    vault_root: &Path,
+    artifact: &StoredControlledArtifact,
+) -> Result<(PathBuf, Vec<u8>), String> {
     let full = resolve_safe_vault_path(vault_root, &artifact.relative_path)?;
     let meta = fs::symlink_metadata(&full).map_err(|_| {
         format!(
@@ -2043,12 +2086,36 @@ pub(crate) fn verify_controlled_artifact_on_disk(
             artifact.id
         ));
     }
-    Ok(canon_full)
+    Ok((canon_full, bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_reports_bind_to_the_current_run_and_checkout() {
+        let mut data = json!({
+            "schema": "nodal.tests.v1", "complete": true,
+            "runId": "current", "headCommit": "candidate",
+            "cases": [{"id": "check", "status": "passed"}]
+        });
+        let parse =
+            |data: &Value| parse_test_report(None, &data.to_string(), Some(0), "/repo", false);
+        let parsed = parse(&data);
+        assert_eq!(parsed.status, ParsedStatus::Passed);
+        parsed
+            .validate_binding("current", Some("candidate"))
+            .unwrap();
+        assert!(parsed.validate_binding("other", Some("candidate")).is_err());
+        assert!(parsed.validate_binding("current", None).is_err());
+        assert!(parsed.validate_binding("current", Some("other")).is_err());
+        data["headCommit"] = json!(42);
+        assert_eq!(parse(&data).status, ParsedStatus::Incomplete);
+        data["headCommit"] = json!("candidate");
+        data["runId"] = json!("");
+        assert_eq!(parse(&data).status, ParsedStatus::Incomplete);
+    }
 
     #[test]
     fn parses_node_tap_non_zero_failure_and_detects_exit_code_conflict() {

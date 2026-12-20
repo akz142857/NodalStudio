@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use snapshot_store::{
     LocalSnapshotStore,
+    delivery_evidence::{StoredControlledArtifact, StoredVerificationEvidence},
     milestones::{
         AuthorizeMilestoneAtomicInput, MilestoneArtifactRecord, MilestoneGraph,
         MilestoneIntegrationRecord, MilestoneTaskRecord, RecordHumanExperienceInput,
@@ -515,6 +516,37 @@ pub(crate) async fn verify_milestone_live_state(
     .await
 }
 
+fn verify_integration_artifact(
+    vault_root: &Path,
+    artifact: &StoredControlledArtifact,
+    integration: &MilestoneIntegrationRecord,
+    evidence: &StoredVerificationEvidence,
+) -> Result<(), String> {
+    use super::adapters::{self, ParsedStatus, TestAdapterKind};
+
+    let (_, bytes) = adapters::read_verified_artifact(vault_root, artifact)?;
+    // Earlier builds copied the current run and HEAD onto evidence even when the
+    // supplied report named a different candidate. Check the original bytes.
+    if artifact.kind == "test_report"
+        && evidence.adapter.as_deref() == Some(TestAdapterKind::NodalTestsV1.as_str())
+    {
+        let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid UTF-8 test report.")?;
+        let root = integration
+            .worktree_path
+            .as_deref()
+            .ok_or("Missing candidate worktree.")?;
+        let parsed = adapters::parse_test_report(None, text, Some(0), root, false);
+        if parsed.adapter != TestAdapterKind::NodalTestsV1
+            || parsed.status != ParsedStatus::Passed
+            || evidence.report_digest.as_ref() != Some(&parsed.report_digest)
+        {
+            return Err("Stored test report is incomplete or changed. Re-run integration.".into());
+        }
+        parsed.validate_binding(&integration.id, integration.synthetic_commit_oid.as_deref())?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn verify_milestone_live_state_in_vault(
     store: &LocalSnapshotStore,
     vault_root: &Path,
@@ -564,6 +596,9 @@ pub(crate) async fn verify_milestone_live_state_in_vault(
                 let art_ids: Vec<String> =
                     serde_json::from_str(&ev.artifact_ids_json).unwrap_or_default();
                 ev.status == "passed"
+                    && ev.adapter.is_some()
+                    && ev.report_digest.is_some()
+                    && ev.head_commit == integ.synthetic_commit_oid
                     && ev.build_id.as_deref() == Some(integ.build_id.as_str())
                     && (integ.worktree_identity.is_none()
                         || ev.fingerprint == integ.worktree_identity)
@@ -585,9 +620,7 @@ pub(crate) async fn verify_milestone_live_state_in_vault(
                 serde_json::from_str(&ev.artifact_ids_json).unwrap_or_default();
             for art_id in art_ids {
                 let missing_err = match store.get_controlled_artifact(repo_key, &art_id).await {
-                    Ok(Some(art)) => {
-                        super::adapters::verify_controlled_artifact_on_disk(vault_root, &art).err()
-                    }
+                    Ok(Some(art)) => verify_integration_artifact(vault_root, &art, integ, ev).err(),
                     _ => Some(format!(
                         "missing_controlled_artifact::Integration artifact '{art_id}' is missing from vault metadata."
                     )),
@@ -1398,6 +1431,107 @@ pub(crate) async fn prepare_milestone_task_handoff(
     Ok(artifact)
 }
 
+/// Only a complete report bound to the isolated candidate can supply passing evidence.
+/// Wrapper commands use the same report detection as ordinary pipeline tests.
+async fn collect_integration_report(
+    store: &LocalSnapshotStore,
+    milestone: &snapshot_store::milestones::MilestoneRecord,
+    integration_id: &str,
+    mat: &handoff_git::MaterializedWorktree,
+    cmd: &snapshot_store::pipeline_store::PipelineTestCommand,
+    exit_code: Option<i32>,
+    capture: &crate::commands::agent_cli_driver::pipeline_test::ControlledTestReportCapture,
+) -> Result<(super::adapters::ParsedTestReport, Vec<String>), String> {
+    use super::adapters::{self, ParsedStatus, TestAdapterKind};
+
+    let (full_text, rep_path, truncated) = capture
+        .read_effective_report()
+        .map_err(|err| format!("integration_report_missing::{err}"))?;
+    let parsed = adapters::parse_test_report(
+        Some(cmd),
+        &full_text,
+        exit_code,
+        &mat.worktree_path,
+        truncated,
+    );
+    parsed
+        .validate_binding(integration_id, Some(&mat.synthetic_commit_oid))
+        .map_err(|err| format!("integration_report_binding_mismatch::{err}"))?;
+    if parsed.adapter == TestAdapterKind::PerformanceSample {
+        return Err(
+            "integration_adapter_failed::A performance sample cannot replace integration tests."
+                .into(),
+        );
+    }
+    if parsed.status != ParsedStatus::Passed || exit_code != Some(0) {
+        let diag = parsed.diagnostic.unwrap_or_else(|| {
+            format!(
+                "Adapter '{}' reported status '{:?}'.",
+                parsed.adapter.as_str(),
+                parsed.status
+            )
+        });
+        return Err(format!("integration_adapter_failed::{diag}"));
+    }
+
+    let allowed_roots = [PathBuf::from(&mat.worktree_path), capture.run_dir.clone()];
+    let vault_root = adapters::default_vault_root();
+    let report = adapters::ingest_controlled_artifact(
+        store,
+        &vault_root,
+        &milestone.repo_key,
+        None,
+        None,
+        Some(&milestone.id),
+        "test_report",
+        &rep_path,
+        &allowed_roots,
+    )
+    .await
+    .map_err(|err| format!("integration_report_ingest_failed::{err}"))?;
+    if report.sha256 != sha256_hex(full_text.as_bytes()) {
+        return Err(
+            "integration_report_changed::Report changed after parsing. Re-run integration.".into(),
+        );
+    }
+    let mut ids = vec![report.id];
+    let mut has_case_reviewable = false;
+    for att in &parsed.attachments {
+        let resolved = Path::new(&mat.worktree_path).join(&att.source_path);
+        let stored = adapters::ingest_controlled_artifact(
+            store,
+            &vault_root,
+            &milestone.repo_key,
+            None,
+            None,
+            Some(&milestone.id),
+            &att.kind,
+            &resolved,
+            &allowed_roots,
+        )
+        .await
+        .map_err(|err| {
+            format!(
+                "integration_artifact_invalid::{} ({}): {err}",
+                att.source_path, att.kind
+            )
+        })?;
+        if matches!(att.kind.as_str(), "screenshot" | "trace")
+            && att
+                .case_id
+                .as_ref()
+                .is_some_and(|cid| parsed.passed_case_names.contains(cid))
+        {
+            has_case_reviewable = true;
+        }
+        ids.push(stored.id);
+    }
+    if parsed.adapter == TestAdapterKind::Playwright && !has_case_reviewable {
+        return Err("integration_artifact_invalid::Playwright integration passed without a valid case-linked screenshot or trace artifact.".into());
+    }
+    Ok((parsed, ids))
+}
+
 /// Core isolated integration runner: re-verifies live upstream sources on disk, deduplicates
 /// upstream sources (`A -> B` + `C`), detects conflicts without overwriting, materializes an
 /// isolated detached managed worktree on an unreachable ODB synthetic commit (touching zero
@@ -1566,156 +1700,28 @@ pub(crate) async fn execute_milestone_integration_core(
             .await
             {
                 Ok((exit_code, summary, capture)) => {
-                    let report_read = capture.read_effective_report();
-                    let allowed_roots =
-                        vec![PathBuf::from(&mat.worktree_path), capture.run_dir.clone()];
-                    let vault_root = super::adapters::default_vault_root();
-                    let mut integ_artifact_ids = Vec::new();
-                    let mut integ_error: Option<String> = None;
-                    let mut parsed_adapter = None;
-
-                    match report_read {
-                        Ok((full_text, rep_path, trunc)) => {
-                            let is_nodal_v1 = full_text.trim_start().starts_with('{')
-                                && full_text.contains("\"nodal.tests.v1\"");
-                            if super::adapters::detect_adapter_for_command(cmd).is_some()
-                                || is_nodal_v1
-                            {
-                                parsed_adapter = Some(super::adapters::parse_test_report(
-                                    Some(cmd),
-                                    &full_text,
-                                    exit_code,
-                                    &mat.worktree_path,
-                                    trunc,
-                                ));
-                            }
-                            match super::adapters::ingest_controlled_artifact(
-                                store,
-                                &vault_root,
-                                repo_key,
-                                None,
-                                None,
-                                Some(milestone_id),
-                                "test_report",
-                                &rep_path,
-                                &allowed_roots,
-                            )
-                            .await
-                            {
-                                Ok(stored) => integ_artifact_ids.push(stored.id),
-                                Err(err) => {
-                                    integ_error =
-                                        Some(format!("integration_report_ingest_failed::{err}"));
-                                }
-                            }
-                            if integ_error.is_none()
-                                && let Some(ref parsed) = parsed_adapter
-                            {
-                                let mut has_case_reviewable = false;
-                                for att in &parsed.attachments {
-                                    let cand = Path::new(&att.source_path);
-                                    let resolved = if cand.is_absolute() {
-                                        cand.to_path_buf()
-                                    } else {
-                                        Path::new(&mat.worktree_path).join(cand)
-                                    };
-                                    match super::adapters::ingest_controlled_artifact(
-                                        store,
-                                        &vault_root,
-                                        repo_key,
-                                        None,
-                                        None,
-                                        Some(milestone_id),
-                                        &att.kind,
-                                        &resolved,
-                                        &allowed_roots,
-                                    )
-                                    .await
-                                    {
-                                        Ok(stored) => {
-                                            if matches!(att.kind.as_str(), "screenshot" | "trace")
-                                                && att.case_id.as_deref().is_some_and(|cid| {
-                                                    parsed
-                                                        .passed_case_names
-                                                        .iter()
-                                                        .any(|p| p == cid)
-                                                })
-                                            {
-                                                has_case_reviewable = true;
-                                            }
-                                            integ_artifact_ids.push(stored.id);
-                                        }
-                                        Err(err) => {
-                                            integ_error = Some(format!(
-                                                "integration_artifact_invalid::{} ({}): {err}",
-                                                att.source_path, att.kind
-                                            ));
-                                            break;
-                                        }
-                                    }
-                                }
-                                if integ_error.is_none()
-                                    && parsed.adapter
-                                        == super::adapters::TestAdapterKind::Playwright
-                                    && parsed.status == super::adapters::ParsedStatus::Passed
-                                    && !has_case_reviewable
-                                {
-                                    integ_error = Some(
-                                        "integration_artifact_invalid::Playwright integration passed without a valid case-linked screenshot or trace artifact."
-                                            .to_owned(),
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            integ_error = Some(format!("integration_report_missing::{err}"));
-                        }
-                    }
+                    let report = collect_integration_report(
+                        store,
+                        &graph.milestone,
+                        &integration_id,
+                        mat,
+                        cmd,
+                        exit_code,
+                        &capture,
+                    )
+                    .await;
                     capture.cleanup();
                     let after_fp = compute_workspace_fingerprint(&mat.worktree_path).await;
-                    if after_fp.issue.is_some()
+                    let result = if after_fp.issue.is_some()
                         || after_fp.fingerprint == "unavailable"
                         || after_fp.fingerprint != mat.clean_fingerprint
                     {
-                        (
-                                "failed".to_owned(),
-                                "failed".to_owned(),
-                                exit_code.map(i64::from),
-                                Some(summary),
-                                Some(
-                                    "integration_test_mutated_checkout::Integration tests modified files inside the isolated candidate worktree."
-                                        .to_owned(),
-                                ),
-                            )
-                    } else if let Some(err) = integ_error {
-                        (
-                            "failed".to_owned(),
-                            "failed".to_owned(),
-                            exit_code.map(i64::from),
-                            Some(summary),
-                            Some(err),
-                        )
-                    } else if let Some(ref parsed) = parsed_adapter
-                        && parsed.status != super::adapters::ParsedStatus::Passed
-                    {
-                        let diag = parsed.diagnostic.clone().unwrap_or_else(|| {
-                            format!(
-                                "Adapter '{}' reported status '{:?}'.",
-                                parsed.adapter.as_str(),
-                                parsed.status
-                            )
-                        });
-                        (
-                            "failed".to_owned(),
-                            "failed".to_owned(),
-                            exit_code.map(i64::from),
-                            Some(summary),
-                            Some(format!("integration_adapter_failed::{diag}")),
-                        )
-                    } else if exit_code == Some(0) {
-                        if let Err(err) = store
-                            .append_verification_evidence(
-                                &snapshot_store::delivery_evidence::StoredVerificationEvidence {
+                        Err("integration_test_mutated_checkout::Integration tests modified files inside the isolated candidate worktree.".to_owned())
+                    } else {
+                        match report {
+                            Err(err) => Err(err),
+                            Ok((parsed, integ_artifact_ids)) => {
+                                let evidence = StoredVerificationEvidence {
                                     id: format!("ev_{}", Uuid::new_v4().simple()),
                                     repo_key: repo_key.to_owned(),
                                     task_id: milestone_id.to_owned(),
@@ -1726,62 +1732,47 @@ pub(crate) async fn execute_milestone_integration_core(
                                     run_id: Some(integration_id.clone()),
                                     criterion_id: None,
                                     criterion_digest: None,
-                                    evidence_type: parsed_adapter
-                                        .as_ref()
-                                        .map_or("automated_test", |p| p.adapter.evidence_type())
-                                        .to_owned(),
+                                    evidence_type: parsed.adapter.evidence_type().to_owned(),
                                     source_kind: "native_test_runner".to_owned(),
-                                    adapter: parsed_adapter
-                                        .as_ref()
-                                        .map(|p| p.adapter.as_str().to_owned()),
+                                    adapter: Some(parsed.adapter.as_str().to_owned()),
                                     status: "passed".to_owned(),
                                     origin_role: "test_runner".to_owned(),
                                     build_id: Some(build_id.clone()),
                                     head_commit: Some(mat.synthetic_commit_oid.clone()),
                                     fingerprint: Some(mat.clean_fingerprint.clone()),
-                                    report_digest: parsed_adapter
-                                        .as_ref()
-                                        .map(|p| p.report_digest.clone()),
-                                    case_ids_json: parsed_adapter
-                                        .as_ref()
-                                        .and_then(|p| serde_json::to_string(&p.case_names).ok())
-                                        .unwrap_or_else(|| "[]".to_owned()),
-                                    artifact_ids_json: serde_json::to_string(&integ_artifact_ids)
-                                        .unwrap_or_else(|_| "[]".to_owned()),
+                                    report_digest: Some(parsed.report_digest),
+                                    case_ids_json: json!(parsed.case_names).to_string(),
+                                    artifact_ids_json: json!(integ_artifact_ids).to_string(),
                                     summary: summary.chars().take(240).collect(),
                                     detail_json:
                                         json!({"milestoneId": milestone_id, "buildId": build_id})
                                             .to_string(),
                                     created_at_ms: Utc::now().timestamp_millis(),
-                                },
-                            )
-                            .await
-                        {
-                            (
-                                "failed".to_owned(),
-                                "failed".to_owned(),
-                                Some(0),
-                                Some(summary),
-                                Some(format!("integration_evidence_persist_failed::{err}")),
-                            )
-                        } else {
-                            (
-                                "reviewing".to_owned(),
-                                "passed".to_owned(),
-                                Some(0),
-                                Some(summary),
-                                None,
-                            )
+                                };
+                                store
+                                    .append_verification_evidence(&evidence)
+                                    .await
+                                    .map_err(|err| {
+                                        format!("integration_evidence_persist_failed::{err}")
+                                    })
+                            }
                         }
-                    } else {
-                        let code = exit_code.unwrap_or(-1);
-                        (
+                    };
+                    match result {
+                        Ok(()) => (
+                            "reviewing".to_owned(),
+                            "passed".to_owned(),
+                            Some(0),
+                            Some(summary),
+                            None,
+                        ),
+                        Err(err) => (
                             "failed".to_owned(),
                             "failed".to_owned(),
-                            Some(i64::from(code)),
-                            Some(summary.clone()),
-                            Some(format!("Integration tests failed (exit {code}): {summary}")),
-                        )
+                            exit_code.map(i64::from),
+                            Some(summary),
+                            Some(err),
+                        ),
                     }
                 }
                 Err(err) => (
@@ -1958,7 +1949,7 @@ pub(crate) async fn persist_independent_integration_review(
     }
 
     // Re-verify all live upstream source worktrees AND milestone state before publishing verdict.
-    let current_graph = verify_all_milestone_artifacts_live(store, repo_key, milestone_id).await?;
+    let current_graph = verify_milestone_live_state(store, repo_key, milestone_id).await?;
     if current_graph.milestone.paused
         || current_graph.milestone.cancelled
         || current_graph.milestone.frozen
@@ -2051,7 +2042,7 @@ pub(crate) async fn execute_milestone_integration_review_core(
     milestone_id: &str,
 ) -> Result<MilestoneGraph, String> {
     ensure_remote_ai_allowed(store, None).await?;
-    let graph = verify_all_milestone_artifacts_live(store, repo_key, milestone_id).await?;
+    let graph = verify_milestone_live_state(store, repo_key, milestone_id).await?;
     if graph.milestone.paused || graph.milestone.cancelled || graph.milestone.frozen {
         return Err(
             "milestone_inactive::Paused, cancelled, or frozen milestones cannot run final review."
@@ -3280,6 +3271,141 @@ mod tests {
         let _ = fs::remove_dir_all(&parent);
     }
 
+    // Simulate a legacy row that was stamped with this run's metadata but
+    // references an intact, successfully parsed report from another run.
+    async fn check_legacy_report_replay(
+        store: &LocalSnapshotStore,
+        candidate: &MilestoneIntegrationRecord,
+        evidence: &StoredVerificationEvidence,
+    ) {
+        use super::super::adapters;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old-report.json");
+        let old = json!({
+            "schema": "nodal.tests.v1", "complete": true, "runId": "earlier-run",
+            "cases": [{"id": "check", "status": "passed"}]
+        });
+        fs::write(&path, old.to_string()).unwrap();
+        let vault = adapters::default_vault_root();
+        let artifact = adapters::ingest_controlled_artifact(
+            store,
+            &vault,
+            &candidate.repo_key,
+            None,
+            None,
+            Some(&candidate.milestone_id),
+            "test_report",
+            &path,
+            &[dir.path().to_path_buf()],
+        )
+        .await
+        .unwrap();
+        let mut legacy = evidence.clone();
+        legacy.id = format!("ev_{}", Uuid::new_v4());
+        legacy.artifact_ids_json = json!([artifact.id]).to_string();
+        legacy.report_digest = Some(artifact.sha256);
+        store.append_verification_evidence(&legacy).await.unwrap();
+        let error =
+            verify_milestone_live_state(store, &candidate.repo_key, &candidate.milestone_id)
+                .await
+                .unwrap_err();
+        assert!(
+            error.contains("integration_evidence_lost") && error.contains("runId"),
+            "{error}"
+        );
+    }
+
+    // Use the same verified Git candidate for all runs. A prior success must never
+    // supply evidence for the next integration, even when the wrapper exits zero.
+    async fn check_integration_reports(
+        store: &LocalSnapshotStore,
+        primary_root: &Path,
+        repo_key: &str,
+        milestone_id: &str,
+    ) {
+        let cases = [
+            (
+                "valid",
+                r#"print('{"schema":"nodal.tests.v1","complete":true,"cases":[{"id":"check","status":"passed"}]}')"#,
+            ),
+            (
+                "wrong head",
+                r#"print('{"schema":"nodal.tests.v1","complete":true,"headCommit":"0000000000000000000000000000000000000000","cases":[{"id":"check","status":"passed"}]}')"#,
+            ),
+            (
+                "wrong run",
+                r#"print('{"schema":"nodal.tests.v1","complete":true,"runId":"previous-run","cases":[{"id":"check","status":"passed"}]}')"#,
+            ),
+            (
+                "zero unittest cases",
+                "import unittest; unittest.TextTestRunner().run(unittest.TestSuite())",
+            ),
+            (
+                "empty Playwright report",
+                r#"import os, json; json.dump({"suites":[],"stats":{"expected":0},"errors":[{"message":"No tests found"}]},open(os.environ["NODAL_TEST_REPORT_FILE"],"w"))"#,
+            ),
+            ("unknown output", "print('No tests found')"),
+            (
+                "performance sample only",
+                r#"print('{"schema":"nodal.perf.v1","complete":true,"metrics":[{"name":"latency","passed":true}]}')"#,
+            ),
+        ];
+        let mut unexpected = Vec::new();
+        for (name, script) in cases {
+            store
+                .set_pipeline_test_command(
+                    repo_key,
+                    Some(&PipelineTestCommand {
+                        program: "python3".into(),
+                        args: vec!["-B".into(), "-c".into(), script.into()],
+                    }),
+                )
+                .await
+                .unwrap();
+            let outcome =
+                execute_milestone_integration_core(store, primary_root, repo_key, milestone_id)
+                    .await
+                    .unwrap();
+            let candidate = verify_milestone_live_state(store, repo_key, milestone_id)
+                .await
+                .unwrap()
+                .latest_integration
+                .unwrap();
+            assert_eq!(candidate.id, outcome.integration.id, "{name}");
+            assert_eq!(candidate.test_exit_code, Some(0), "{name}");
+            let evidence = store
+                .list_verification_evidence_for_task(repo_key, milestone_id)
+                .await
+                .unwrap();
+            let passed = evidence
+                .iter()
+                .find(|ev| ev.run_id.as_ref() == Some(&candidate.id) && ev.status == "passed");
+            if name == "valid" {
+                assert_eq!(candidate.status, "reviewing");
+                assert_eq!(candidate.test_status, "passed");
+                let ev = passed.unwrap();
+                assert_eq!(ev.adapter.as_deref(), Some("nodal.tests.v1"));
+                assert_eq!(ev.case_ids_json, r#"["check"]"#);
+                assert!(ev.report_digest.is_some());
+                check_legacy_report_replay(store, &candidate, ev).await;
+            } else if candidate.status != "failed"
+                || candidate.test_status != "failed"
+                || candidate.failure_reason.is_none()
+                || passed.is_some()
+            {
+                unexpected.push(name);
+            }
+            let path = Path::new(candidate.worktree_path.as_deref().unwrap());
+            let worktree = path.file_name().unwrap().to_str().unwrap();
+            handoff_git::remove_isolated_worktree(primary_root, worktree);
+        }
+        assert!(
+            unexpected.is_empty(),
+            "Invalid reports accepted: {unexpected:?}"
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn verified_handoff_rejects_post_review_drift_and_mixed_evidence_edge_does_not_copy_files()
@@ -3603,6 +3729,8 @@ mod tests {
         .unwrap();
         let dedup_b: Vec<String> = serde_json::from_str(&art_b.dedup_sources_json).unwrap();
         assert_eq!(dedup_b, vec!["A".to_owned()]);
+
+        check_integration_reports(&store, &primary_root, repo_key, &draft.milestone.id).await;
 
         // 4. Integration still merges ALL required tasks (A, E, B) cleanly!
         store
