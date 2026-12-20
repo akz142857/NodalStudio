@@ -1,6 +1,7 @@
 import { DialogGrip } from "../../design-system/DialogGrip";
 import { UpdateDocument } from "./UpdateDocument";
-import { type DocUpdate, DocsContext, matchesTaskSource, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
+import { type DocTaskReturnTarget, type DocUpdate, DocsContext, matchesTaskSource, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
+import { validateTraceReference } from "../agents/lead-trace-links";
 import { DocTransfer } from "./DocTransfer";
 import { CodeDocumentBreadcrumb, FileReaderToolbar } from "../code-view/FileReaderToolbar";
 import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
@@ -25,7 +26,7 @@ import { WorkspaceVisibleContext } from "../../design-system/workspace-visibilit
 import { readPanelWidth, writePanelWidth, WORKSPACE_LEFT_WIDTH } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
 import type { CodeReviewProject } from "../../platform/code-review";
-import { protectClose, docs, type Entry } from "../../platform/docs";
+import { protectClose, docs, type Entry, type TaskSource } from "../../platform/docs";
 import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
 import { selectAllInCodeMirror, selectAllInElement } from "../editor-selection";
@@ -84,6 +85,28 @@ interface Menu {
   row?: number;
   selection?: DocumentSelection;
 }
+type TraceInvalidReason = "unlinked" | "access" | "missing" | "dirty" | "version_changed";
+interface TracedSourceState {
+  status: "valid" | "historical_invalid";
+  source: TaskSource;
+  returnTo: DocTaskReturnTarget;
+  reason?: TraceInvalidReason;
+  currentVersion?: string | null;
+  canOpenCurrentDoc?: boolean;
+}
+function resolveTraceReturnTarget(
+  source: TaskSource,
+  returnTask?: DocTaskReturnTarget,
+): DocTaskReturnTarget {
+  if (returnTask && returnTask.repo === source.repo && returnTask.taskId === source.task) {
+    return returnTask;
+  }
+  return {
+    repo: source.repo,
+    taskId: source.task,
+    revision: source.revision,
+  };
+}
 function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
   const { key, currentTarget: panel, target } = event;
   if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Enter") return;
@@ -126,6 +149,18 @@ export default function DocsWorkspace({
     return () => register?.(undefined);
   }, [s, register]);
   const [transfer, setTransfer] = useState<DocSource>();
+  const [tracedSource, setTracedSource] = useState<TracedSourceState>();
+  const [trackedBridgeRepo, setTrackedBridgeRepo] = useState(bridge?.repo);
+  const bridgeRepoRef = useRef(bridge?.repo);
+  const locateSeqRef = useRef(0);
+  if (trackedBridgeRepo !== bridge?.repo) {
+    setTrackedBridgeRepo(bridge?.repo);
+    setTracedSource(undefined);
+  }
+  useLayoutEffect(() => {
+    bridgeRepoRef.current = bridge?.repo;
+    locateSeqRef.current += 1;
+  }, [bridge?.repo]);
   const links = useDocLinks(!!s.root);
   const [width, resize] = useState(() => readPanelWidth(widthKey, WORKSPACE_LEFT_WIDTH, min, max));
   const [selected, select] = useState<string[]>([]);
@@ -359,10 +394,38 @@ export default function DocsWorkspace({
   const locateSource = useEffectEvent(async () => {
     const requested = bridge?.locate;
     if (!requested || s.busy || !visible) return;
+    const requestRepo = bridge.repo;
+    const requestReturnTask = bridge.returnTask;
     bridge.located();
-    if (requested.repo !== bridge.repo) throw new Error("changed");
+    const reqSeq = locateSeqRef.current + 1;
+    locateSeqRef.current = reqSeq;
+    setTracedSource(undefined);
+
+    const isStale = () =>
+      locateSeqRef.current !== reqSeq || bridgeRepoRef.current !== requestRepo;
+
+    if (requested.repo !== requestRepo) throw new Error("changed");
+
+    const recordHistorical = (
+      source: TaskSource,
+      reason: TraceInvalidReason,
+      options?: { currentVersion?: string | null; canOpenCurrentDoc?: boolean },
+    ) => {
+      if (isStale()) return;
+      setTracedSource({
+        status: "historical_invalid",
+        source,
+        returnTo: resolveTraceReturnTarget(source, requestReturnTask),
+        reason,
+        currentVersion: options?.currentVersion ?? null,
+        canOpenCurrentDoc: options?.canOpenCurrentDoc ?? false,
+      });
+    };
+
     // A rename or unlink may have happened since the task was displayed.
-    const source = (await docs.links()).sources.find(
+    const linksData = await docs.links();
+    if (isStale()) return;
+    const source = linksData.sources.find(
       (item) =>
         item.task === requested.task &&
         item.repo === requested.repo &&
@@ -373,18 +436,61 @@ export default function DocsWorkspace({
         item.range?.from === requested.range?.from &&
         item.range?.to === requested.range?.to,
     );
-    if (!source) throw new Error("sourceUnavailable");
-    if (source.folder !== s.root?.key) await toggleFolder(source.folder);
-    const folder = s.root;
-    if (!folder || folder.key !== source.folder) throw new Error("access");
-    const disk = await docs.read(folder, source.path).catch(() => null);
-    if (
-      !disk || !(await matchesTaskSource(source, disk)) ||
-      folder !== s.root ||
-      s.tabs.some((item) => item.path === source.path && (item.dirty || item.version !== source.version))
-    )
+    if (!source) {
+      recordHistorical(requested, "unlinked");
       throw new Error("sourceUnavailable");
-    await s.open(source.path, source.line, false, undefined, source);
+    }
+    if (source.folder !== s.root?.key) {
+      await toggleFolder(source.folder);
+      if (isStale()) return;
+    }
+    const folder = s.root;
+    if (!folder || folder.key !== source.folder) {
+      recordHistorical(source, "access");
+      throw new Error("access");
+    }
+    const disk = await docs.read(folder, source.path).catch(() => null);
+    if (isStale()) return;
+    const existingTab = s.tabs.find((item) => item.path === source.path);
+    const diskMatches = disk ? await matchesTaskSource(source, disk) : false;
+    if (isStale()) return;
+    if (!disk) {
+      recordHistorical(source, "missing", {
+        currentVersion: existingTab?.version ?? null,
+        canOpenCurrentDoc: false,
+      });
+      throw new Error("sourceUnavailable");
+    }
+    if (folder !== s.root) {
+      recordHistorical(source, "access");
+      throw new Error("access");
+    }
+    const tabDirty = Boolean(existingTab?.dirty);
+    const tabVersionMismatch = Boolean(existingTab && existingTab.version !== source.version);
+    if (!diskMatches || tabDirty || tabVersionMismatch) {
+      recordHistorical(source, tabDirty ? "dirty" : "version_changed", {
+        currentVersion: disk.version || existingTab?.version || null,
+        canOpenCurrentDoc: !tabDirty && isText(source.path),
+      });
+      throw new Error("sourceUnavailable");
+    }
+    try {
+      await s.open(source.path, source.line, false, undefined, source);
+    } catch (err) {
+      if (isStale()) return;
+      const liveTab = s.tabs.find((item) => item.path === source.path);
+      recordHistorical(source, liveTab?.dirty ? "dirty" : "version_changed", {
+        currentVersion: disk.version || liveTab?.version || null,
+        canOpenCurrentDoc: !liveTab?.dirty && isText(source.path),
+      });
+      throw err;
+    }
+    if (isStale() || s.root?.key !== source.folder) return;
+    setTracedSource({
+      status: "valid",
+      source,
+      returnTo: resolveTraceReturnTarget(source, requestReturnTask),
+    });
   });
   useEffect(() => {
     if (!bridge?.locate || !visible || s.busy) return;
@@ -1139,6 +1245,99 @@ export default function DocsWorkspace({
           </div>
         )}
         {s.busy && <div role="status">{t("docs.loading")}</div>}
+        {tracedSource &&
+          tracedSource.status === "historical_invalid" &&
+          tracedSource.source.repo === bridge?.repo && (() => {
+            const { source: src, returnTo, reason, currentVersion, canOpenCurrentDoc } = tracedSource;
+            const sameProject =
+              Boolean(bridge?.repo) &&
+              bridge?.repo === src.repo &&
+              returnTo.repo === src.repo &&
+              returnTo.taskId === src.task;
+            const reasonKey =
+              reason === "unlinked"
+                ? "leadUx.trace.sourceUnlinked"
+                : reason === "missing"
+                  ? "leadUx.trace.sourceMissing"
+                  : reason === "dirty"
+                    ? "leadUx.trace.sourceDirty"
+                    : reason === "version_changed"
+                      ? "leadUx.trace.documentChanged"
+                      : "leadUx.trace.missingTarget";
+            const conflictTab =
+              root?.key === src.folder
+                ? s.tabs.find((item) => item.path === src.path && Boolean(item.conflict))
+                : undefined;
+            const showOpenCurrent =
+              Boolean(canOpenCurrentDoc) &&
+              root?.key === src.folder &&
+              !(tab && tab.path === src.path);
+            return (
+              <div
+                className="docs-trace-bar"
+                data-historical="true"
+                role="status"
+                aria-live="polite"
+              >
+                <div className="docs-trace-meta">
+                  <ActionIcon name="warning" />
+                  <strong>
+                    {t("leadUx.trace.linkedTask", {
+                      title: returnTo.title || src.task,
+                      revision: src.revision,
+                    })}
+                  </strong>
+                  <span className="milestone-badge" data-status="historical">
+                    {t("leadUx.trace.historicalRef")}
+                  </span>
+                  <span>
+                    {src.line != null
+                      ? t("leadUx.trace.sourceLocationLine", { path: src.path, line: src.line })
+                      : t("leadUx.trace.sourceLocation", { path: src.path })}
+                  </span>
+                  <span>
+                    {currentVersion
+                      ? t("leadUx.trace.versionDelta", {
+                          sourceVersion: src.version,
+                          currentVersion,
+                        })
+                      : t("leadUx.trace.versionRecordedOnly", { sourceVersion: src.version })}
+                  </span>
+                  <span>{t(reasonKey)}</span>
+                </div>
+                <div className="docs-row">
+                  {conflictTab && (
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      onClick={() => show({ kind: "compare", tab: conflictTab, path: conflictTab.path })}
+                    >
+                      {t("docs.compare")}
+                    </Button>
+                  )}
+                  {showOpenCurrent && (
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      onClick={() => choose(src.path)}
+                    >
+                      {t("leadUx.trace.openCurrentDoc")}
+                    </Button>
+                  )}
+                  {sameProject && bridge?.returnToTask && (
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      onClick={() => bridge.returnToTask?.(returnTo)}
+                    >
+                      <ActionIcon name="chevronLeft" />
+                      {t("leadUx.trace.returnToTask")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         {root && tab ? (
           <>
             <header className="code-review-editor-bar docs-tabs">
@@ -1240,6 +1439,76 @@ export default function DocsWorkspace({
                 </Button>
               </div>
             )}
+            {tracedSource &&
+              tracedSource.status === "valid" &&
+              root.key === tracedSource.source.folder &&
+              bridge?.repo === tracedSource.source.repo &&
+              tab.path === tracedSource.source.path &&
+              tracedSource.returnTo.repo === tracedSource.source.repo &&
+              tracedSource.returnTo.taskId === tracedSource.source.task && (() => {
+              const validation = validateTraceReference({
+                currentRepoKey: bridge?.repo,
+                targetRepoKey: tracedSource.source.repo,
+                sourceTaskId: tracedSource.source.task,
+                currentTaskId: tracedSource.returnTo.taskId,
+                sourceRevision: tracedSource.source.revision,
+                currentTaskRevision: tracedSource.returnTo.revision,
+                sourceVersion: tracedSource.source.version,
+                currentDocVersion: tab.version,
+                dirty: tab.dirty,
+              });
+              const returnTarget = tracedSource.returnTo;
+              return (
+                <div
+                  className="docs-trace-bar"
+                  data-historical={validation.isHistorical || !validation.canNavigate || undefined}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className="docs-trace-meta">
+                    <ActionIcon name={validation.canNavigate ? "report" : "warning"} />
+                    <strong>
+                      {t("leadUx.trace.linkedTask", {
+                        title: returnTarget.title || tracedSource.source.task,
+                        revision: tracedSource.source.revision,
+                      })}
+                    </strong>
+                    {validation.isHistorical && (
+                      <span className="milestone-badge" data-status="historical">
+                        {t("leadUx.trace.historicalRef")}
+                      </span>
+                    )}
+                    <span>
+                      {tracedSource.source.line != null
+                        ? t("leadUx.trace.sourceLocationLine", {
+                            path: tracedSource.source.path,
+                            line: tracedSource.source.line,
+                          })
+                        : t("leadUx.trace.sourceLocation", { path: tracedSource.source.path })}
+                    </span>
+                    {validation.isHistorical && (
+                      <span>
+                        {t("leadUx.trace.versionDelta", {
+                          sourceVersion: tracedSource.source.version,
+                          currentVersion: tab.version,
+                        })}
+                      </span>
+                    )}
+                    {validation.reasonKey && <span>{t(validation.reasonKey)}</span>}
+                  </div>
+                  {validation.canNavigate && bridge?.returnToTask && (
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      onClick={() => bridge.returnToTask?.(returnTarget)}
+                    >
+                      <ActionIcon name="chevronLeft" />
+                      {t("leadUx.trace.returnToTask")}
+                    </Button>
+                  )}
+                </div>
+              );
+            })()}
             {!isText(tab.path) ? (
               <Media
                 heading={heading}

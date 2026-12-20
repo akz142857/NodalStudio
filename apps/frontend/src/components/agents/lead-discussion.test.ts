@@ -262,3 +262,31 @@ it("combines drafts queued during a write and saves the latest before resolving"
   expect(batchUpsertWorkspaceRecords).toHaveBeenCalledTimes(2);
   expect((await loadDiscussion("pending", "/main")).snapshot().drafts.all).toBe("draft 80");
 });
+
+it("retains early constraints beyond 8 turns and tail limits beyond 1200 chars in discussionPrompt", async () => {
+  const store = await loadDiscussion("long-context", "/main");
+  const base = send(store, "current");
+  const turns = [
+    {
+      ...base,
+      id: crypto.randomUUID(),
+      prompt: `${"背景说明 ".repeat(320)}，保留原有筛选，不要修改登录页，不提交`,
+      status: "done" as const,
+      answer: "好的，已记录。",
+      created: base.created - 20_000,
+    },
+    ...Array.from({ length: 10 }, (_, idx) => ({
+      ...base,
+      id: crypto.randomUUID(),
+      prompt: `普通跟进 ${idx}`,
+      status: "done" as const,
+      answer: `回复 ${idx}`,
+      created: base.created - (10 - idx) * 1000,
+    })),
+  ];
+  const prompt = discussionPrompt(base, turns);
+  expect(prompt).toContain("Earlier constraints summary");
+  expect(prompt).toContain("保留原有筛选");
+  expect(prompt).toContain("不要修改登录页");
+  expect(prompt).toContain("不提交");
+});

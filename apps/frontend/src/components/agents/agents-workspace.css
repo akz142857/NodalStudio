@@ -2081,58 +2081,61 @@
 }
 
 .agents-chat-stream {
-  --chat-scroll-thumb: color-mix(in srgb, var(--ds-text) 20%, transparent);
-  --chat-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 52%, transparent);
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
 }
 
-.agents-chat-stream::-webkit-scrollbar {
+:is(.agents-chat-stream, .lead-log) {
+  --chat-scroll-thumb: color-mix(in srgb, var(--ds-text) 20%, transparent);
+  --chat-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 52%, transparent);
+  scrollbar-gutter: stable;
+}
+
+:is(.agents-chat-stream, .lead-log)::-webkit-scrollbar {
   width: 10px;
   background: transparent;
 }
 
-.agents-chat-stream::-webkit-scrollbar-track {
+:is(.agents-chat-stream, .lead-log)::-webkit-scrollbar-track {
   margin-block: var(--ds-space-1);
   background: transparent;
 }
 
-.agents-chat-stream::-webkit-scrollbar-thumb {
+:is(.agents-chat-stream, .lead-log)::-webkit-scrollbar-thumb {
   border-inline: 2px solid transparent;
   border-radius: var(--ds-radius-pill);
   background-color: var(--chat-scroll-thumb);
   background-clip: padding-box;
 }
 
-.agents-chat-stream::-webkit-scrollbar-thumb:hover,
-.agents-chat-stream::-webkit-scrollbar-thumb:active {
+:is(.agents-chat-stream, .lead-log)::-webkit-scrollbar-thumb:hover,
+:is(.agents-chat-stream, .lead-log)::-webkit-scrollbar-thumb:active {
   background-color: var(--chat-scroll-thumb-hover);
 }
 
 @supports not selector(::-webkit-scrollbar) {
-  .agents-chat-stream {
+  :is(.agents-chat-stream, .lead-log) {
     scrollbar-width: thin;
     scrollbar-color: var(--chat-scroll-thumb) transparent;
   }
 
-  .agents-chat-stream:hover {
+  :is(.agents-chat-stream, .lead-log):hover {
     scrollbar-color: var(--chat-scroll-thumb-hover) transparent;
   }
 }
 
 @media (prefers-contrast: more) {
-  .agents-chat-stream {
+  :is(.agents-chat-stream, .lead-log) {
     --chat-scroll-thumb: color-mix(in srgb, var(--ds-text) 60%, transparent);
     --chat-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 85%, transparent);
   }
 }
 
 @media (forced-colors: active) {
-  .agents-chat-stream {
+  :is(.agents-chat-stream, .lead-log) {
     scrollbar-color: CanvasText Canvas;
   }
 }

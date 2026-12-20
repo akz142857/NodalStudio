@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import { Button } from "../../design-system/Button";
@@ -9,7 +9,7 @@ import { ConfirmProposal, TopicExecution } from "./LeadExecution";
 import { Session } from "../docs/session";
 import { AgentContentCanvas } from "./renderer";
 import type { Discussion } from "./lead-discussion";
-import { agentLabel, busyProposal, proposalAgent, queuedProposal, reviewerFor, type Proposal, type ProposalAgent } from "./lead-proposal";
+import { agentLabel, busyProposal, extractStructuredConstraints, proposalAgent, queuedProposal, reviewerFor, type Proposal, type ProposalAgent } from "./lead-proposal";
 import { checkProposalDocument, checkSavedCopy, firstChange, ProposalConflict, proposalPath, proposalText, writeProposal } from "./proposal-document";
 import "./lead-proposal.css";
 
@@ -70,17 +70,10 @@ function ProposalFile({ plan, root, store, visible, repoKey }: {
       return file.digest;
     },
   });
-  const autoAttempt = useRef<string>("");
   const { mutate } = operations;
-  useEffect(() => {
-    if (!visible || !automatic || inRepo || file || plan.status !== "passed" || !folder
-      || operations.isPending || session?.busy || bridge?.repo !== repoKey || store.snapshot().saveFailed) return;
-    const key = plan.id + folder.id;
-    if (autoAttempt.current !== key) {
-      autoAttempt.current = key;
-      mutate("write");
-    }
-  }, [automatic, inRepo, file, visible, plan, folder, mutate, operations.isPending, session?.busy, bridge?.repo, repoKey, store]);
+  // I1: Never auto-write proposal files to disk on render/effect; "remember" only stores
+  // the user's preferred Docs destination folder for explicit manual saves.
+  void visible;
   const diff = operations.error instanceof ProposalConflict
     ? firstChange(proposalText(plan, t), operations.error.diskText) : undefined;
   const verified = !!file && !file.draft && operations.data === file.digest && !operations.isError
@@ -93,7 +86,7 @@ function ProposalFile({ plan, root, store, visible, repoKey }: {
         if (event.target.checked) localStorage.setItem(pref, folder.key);
         else localStorage.removeItem(pref);
         setRemember(event.target.checked ? folder.key : null);
-      }} /> {t("proposal.remember")}
+      }} /> {t("proposal.rememberDefault")}
     </label>}
     <div className="proposal-actions">
       {file ? <>
@@ -134,7 +127,10 @@ interface Props {
 export function ProposalCard({ topic, store, plans, author, engines, starting, choice, onChoose, disabled, visible, root, repoKey, onCopy }: Props) {
   const { t } = useI18n();
   const last = plans.at(-1);
-  const request = useContext(LeadExecution)?.pipeline.leadRequests?.find(row => row.topic === topic);
+  const leadExecution = useContext(LeadExecution);
+  const request = leadExecution?.pipeline.leadRequests?.find(row => row.topic === topic);
+  const linkedTask = request ? leadExecution?.tasks.get(request.taskId) : undefined;
+  const pair = linkedTask?.options?.collaboration ?? leadExecution?.defaultCollaboration;
   const [history, setHistory] = useState<{ id: string; latest: string }>();
   const plan = plans.find(item => item.id === history?.id && history.latest === last?.id) ?? last;
   const current = !!plan && store.isCurrent(plan);
@@ -144,6 +140,11 @@ export function ProposalCard({ topic, store, plans, author, engines, starting, c
   const available = !!reviewer && engines.includes(reviewer);
   const [expanded, setExpanded] = useState(false);
   const body = plan?.candidate;
+  const topicConstraints = author
+    ? extractStructuredConstraints(store.snapshot().turns, topic, author.tool)
+    : undefined;
+  const withheldTurnIds = topicConstraints?.withheldTurnIds ?? [];
+  const truncatedTurnIds = topicConstraints?.truncatedTurnIds ?? [];
   useEffect(() => {
     if (expanded && visible && current && plan?.digest && plan.document && !plan.document.draft && !plan.display) {
       void store.markDisplayed(plan);
@@ -161,7 +162,36 @@ export function ProposalCard({ topic, store, plans, author, engines, starting, c
           {t(`proposal.${!current ? "outdated" : plan.status === "failed" && body ? "failedReview" : plan.status}`)}
         </span>
       </header>
-      <small>Lead · {agentLabel(plan.author)} · {t("proposal.reviewer")} · {agentLabel(plan.reviewer)}</small>
+      <small>
+        Lead · {agentLabel(plan.author)} · {t("proposal.reviewer")} · {agentLabel(plan.reviewer)}
+        {pair ? ` · ${t("agentPipeline.team.developer")} · ${NATIVE_TOOL_LABELS[pair.developer.engine]} · ${t("agentPipeline.team.reviewer")} · ${NATIVE_TOOL_LABELS[pair.reviewer.engine]}` : ""}
+      </small>
+      {plan.author.tool === plan.reviewer.tool && (plan.author.model ?? null) === (plan.reviewer.model ?? null) && (
+        <small>{t("proposal.sameModelDowngrade")}</small>
+      )}
+      {plan.blockingGaps?.map(code => (
+        <small key={code} role="alert">{t(`proposal.gap.${code}`)}</small>
+      ))}
+      {plan.advisoryGaps?.map(code => (
+        <small key={code}>{t(`proposal.gap.${code}`)}</small>
+      ))}
+      {withheldTurnIds.length > 0 && (
+        <div className="proposal-actions">
+          <small>{t("proposal.crossEngineWithheld")}</small>
+          <Button size="small" variant="ghost" disabled={disabled}
+            onClick={() => void store.authorizeCrossEngineShare(topic, withheldTurnIds)}>
+            {t("proposal.authorizeCrossEngineShare")}
+          </Button>
+        </div>
+      )}
+      {truncatedTurnIds.length > 0 && plan.blockingGaps?.includes("middle_truncated") && (
+        <div className="proposal-actions">
+          <Button size="small" variant="ghost" disabled={disabled}
+            onClick={() => void store.acknowledgeTruncation(topic, truncatedTurnIds)}>
+            {t("proposal.acknowledgeTruncation")}
+          </Button>
+        </div>
+      )}
       {body && <>
         <p>{body.goal}</p>
         <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
@@ -186,6 +216,15 @@ export function ProposalCard({ topic, store, plans, author, engines, starting, c
         <ConfirmProposal key={`confirm-${plan.id}`} store={store} plan={plan} plans={plans} disabled={disabled || !author ||
           author.tool !== plan.author.tool || author.model !== plan.author.model} />}
       {plan && body && (plan.document || current) && <ProposalFile key={`file-${plan.id}`} plan={plan} root={root} store={store} visible={visible} repoKey={repoKey} />}
+      {!plan && withheldTurnIds.length > 0 && (
+        <div className="proposal-actions">
+          <small>{t("proposal.crossEngineWithheld")}</small>
+          <Button size="small" variant="ghost" disabled={disabled}
+            onClick={() => void store.authorizeCrossEngineShare(topic, withheldTurnIds)}>
+            {t("proposal.authorizeCrossEngineShare")}
+          </Button>
+        </div>
+      )}
       <div className="proposal-actions">
         <label>{t("proposal.reviewer")}
           <select value={reviewer ?? ""} onChange={event => {
@@ -207,7 +246,9 @@ export function ProposalCard({ topic, store, plans, author, engines, starting, c
             store.propose(topic, author, reviewerFor(reviewer, author));
           }}>{t(last ? "proposal.revise" : "proposal.start")}</Button>
       </div>
-      {author && <small>{t(author.tool === reviewer ? "proposal.same" : "proposal.cross")}</small>}
+      {author && <small>{t(author.tool === reviewer
+        ? (reviewerFor(reviewer, author).model === author.model ? "proposal.sameModelDowngrade" : "proposal.same")
+        : "proposal.cross")}</small>}
     </details>}
   </section>;
 }

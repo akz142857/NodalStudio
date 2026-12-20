@@ -75,6 +75,7 @@ vi.mock("@xterm/xterm", () => {
     selectAll() {}
     hasSelection() { return Boolean(terminalMenuFixture.selection); }
     getSelection() { return terminalMenuFixture.selection; }
+    input(text: string) { this.onTerminalData?.(text); }
     paste(text: string) { this.onTerminalData?.(text); }
     write(data: Uint8Array | string, cb?: () => void) {
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -272,6 +273,28 @@ describe("TerminalWorkspace", () => {
     }
   });
 
+  it("cancels Agent terminal paste review on hiding and accepts a new safe paste", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    try {
+      const { api, mocks } = createMockTerminalApi();
+      const agent = (visible: boolean) => <AgentSessionTerminal terminalApi={api} tool="codex" cwd="/tmp/agent-test" visible={visible} />;
+      const { container, rerender } = render(agent(true));
+      await waitFor(() => expect(mocks.write).toHaveBeenCalledOnce());
+      mocks.write.mockClear();
+      const paste = (text: string) => fireEvent.paste(container.querySelector(".agent-session-xterm")!, {
+        clipboardData: { getData: () => text },
+      });
+      paste("first\nsecond");
+      expect(await screen.findByRole("dialog", { name: "Review terminal paste" })).toBeVisible();
+      rerender(agent(false));
+      rerender(agent(true));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      paste("safe");
+      await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+      expect(inputText(mocks.write.mock.calls[0][1])).toBe("safe");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("lets the agent terminal search input confirm or cancel the IME first", async () => {
     const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
@@ -349,6 +372,9 @@ describe("TerminalWorkspace", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /Change Title/i }));
     const renameInput = screen.getByRole("textbox", { name: /Change Title/i });
     fireEvent.change(renameInput, { target: { value: "Backend Dev" } });
+    fireEvent.keyDown(renameInput, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(renameInput, { key: "Escape", keyCode: 229 });
+    expect(renameInput).toBeInTheDocument();
     fireEvent.keyDown(renameInput, { key: "Enter" });
     expect(screen.getByRole("tab").textContent).toContain("Backend Dev");
 
@@ -422,7 +448,7 @@ describe("TerminalWorkspace", () => {
     });
     expect(mocks.write.mock.calls.map(([id, data]) => [id, inputText(data)]))
       .toEqual([["early-query", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"]]);
-    await waitFor(() => expect(mocks.ack).toHaveBeenCalledExactlyOnceWith("early-query", query.length));
+    await waitFor(() => expect(mocks.ack).toHaveBeenCalledExactlyOnceWith("early-query", query.length, query.length));
   });
 
   it("sends the first keystroke immediately and batches later IME text and Return in order", async () => {
@@ -1181,6 +1207,63 @@ describe("TerminalWorkspace", () => {
         { kind: "download", path: "/work/project/data.bin", expected: "file" }, expect.any(Function));
       expect(await panel.findByRole("alert")).toHaveTextContent("An item with the same name already exists");
       expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      if (hitTest) Object.defineProperty(document, "elementFromPoint", hitTest);
+      else Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
+
+  it("accepts drops on the empty preview for the current or selected directory only", async () => {
+    const { api, mocks } = createMockTerminalApi();
+    mocks.spawn.mockResolvedValueOnce({ sessionId: "ssh-drop", sessionKind: "ssh", sshChannelAvailable: true,
+      shellName: "HomeMini", initialCwd: "/Users/tester" });
+    api.readRemotePath = vi.fn<NonNullable<TerminalPlatform["readRemotePath"]>>()
+      .mockResolvedValueOnce({ kind: "directory", path: "/work", truncated: false, entries: [
+        { name: "docs", kind: "directory" }, { name: "notes.txt", kind: "file" },
+      ] })
+      .mockResolvedValueOnce({ kind: "directory", path: "/work/docs", truncated: false, entries: [] })
+      .mockResolvedValueOnce({ kind: "file", text: "Deployment notes", truncated: false });
+    let onDrop: ((event: TerminalRemoteDrop) => void) | undefined;
+    const start = vi.fn<NonNullable<TerminalPlatform["remoteTransfers"]>["start"]>().mockResolvedValue(null);
+    api.remoteTransfers = { start, cancel: vi.fn(), listenForDrop: (callback) => {
+      onDrop = callback;
+      return Promise.resolve(() => { if (onDrop === callback) onDrop = undefined; });
+    } };
+    render(<QueryClientProvider client={new QueryClient()}><Harness api={api} /></QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: "Remote files" }));
+    const panel = within(screen.getByRole("complementary", { name: "Remote files" }));
+    const preview = await panel.findByRole("region", { name: "Remote file preview" });
+    const prompt = await within(preview).findByText("Select a file to preview.");
+    const hitTest = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+    const elementFromPoint = vi.fn().mockReturnValue(prompt);
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: elementFromPoint });
+    try {
+      act(() => { onDrop?.({ type: "over", x: 400, y: 100 }); });
+      expect(preview).toHaveAttribute("data-remote-drop-active");
+      expect(panel.getByText("/work")).toBeVisible();
+      act(() => { onDrop?.({ type: "leave" }); });
+      expect(preview).not.toHaveAttribute("data-remote-drop-active");
+      expect(panel.queryByText("/work")).toBeNull();
+      act(() => { onDrop?.({ type: "drop", x: 400, y: 100, token: "file" }); });
+      await waitFor(() => expect(onDrop).toBeDefined());
+      expect(start).toHaveBeenCalledWith("ssh-drop", expect.any(String),
+        { kind: "uploadDrop", directory: "/work", token: "file" }, expect.any(Function));
+
+      fireEvent.click(panel.getByRole("button", { name: "docs" }));
+      await panel.findByText("This directory is empty.");
+      elementFromPoint.mockReturnValue(preview);
+      act(() => { onDrop?.({ type: "over", x: 400, y: 300 }); });
+      expect(panel.getByText("/work/docs")).toBeVisible();
+      act(() => { onDrop?.({ type: "drop", x: 400, y: 300, token: "folder" }); });
+      await waitFor(() => expect(onDrop).toBeDefined());
+      expect(start).toHaveBeenLastCalledWith("ssh-drop", expect.any(String),
+        { kind: "uploadDrop", directory: "/work/docs", token: "folder" }, expect.any(Function));
+      expect(preview).not.toHaveAttribute("data-remote-drop-active");
+
+      fireEvent.click(panel.getByRole("button", { name: "notes.txt" }));
+      await within(preview).findByText("Deployment notes");
+      act(() => { onDrop?.({ type: "drop", x: 400, y: 300, token: "ignored" }); });
+      expect(start).toHaveBeenCalledTimes(2);
     } finally {
       if (hitTest) Object.defineProperty(document, "elementFromPoint", hitTest);
       else Reflect.deleteProperty(document, "elementFromPoint");

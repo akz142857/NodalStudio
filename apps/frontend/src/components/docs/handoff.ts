@@ -17,6 +17,12 @@ export interface DocOffer {
   kind: "task" | "chat";
   draft?: { message: string; conversation?: import("../../platform/local-agent-sessions").LocalAgentSession };
 }
+export interface DocTaskReturnTarget {
+  repo: string;
+  taskId: string;
+  revision: number;
+  title?: string;
+}
 export interface DocUpdate {
   text: string;
   findRelated?: string;
@@ -44,7 +50,9 @@ export const DocsContext = createContext<{
   clear: (id: string) => void;
   updateDocument?: (input: DocUpdate) => void;
   openCode: () => void;
-  openDocs: (source?: TaskSource) => void;
+  openDocs: (source?: TaskSource, returnTo?: DocTaskReturnTarget) => void;
+  returnTask?: DocTaskReturnTarget;
+  returnToTask?: (target: DocTaskReturnTarget) => void;
   locate?: TaskSource;
   located: () => void;
 } | null>(null);

@@ -2591,6 +2591,10 @@ pub fn run() {
             });
             #[cfg(not(feature = "mac-app-store"))]
             commands::agent_orchestrator_mcp::pipeline::start_scheduler(app.handle().clone());
+            #[cfg(not(feature = "mac-app-store"))]
+            commands::agent_orchestrator_mcp::pipeline::follow_up::start_consumer(
+                app.handle().clone(),
+            );
             #[cfg(all(debug_assertions, feature = "lead-desktop-qa", not(feature = "mac-app-store")))]
             commands::agent_orchestrator_mcp::pipeline::stress::start(app.handle().clone());
             app.manage(database_export::Jobs::default());
@@ -2801,7 +2805,13 @@ pub fn run() {
                 commands::agent_handoffs::bind_agent_handoff,
                 commands::project_memory::list_agent_project_memory,
                 commands::project_memory::save_agent_project_memory,
+                commands::project_memory::confirm_agent_project_memory,
                 commands::project_memory::revoke_agent_project_memory,
+                commands::project_context::resolve_agent_project_context,
+                commands::project_context::get_agent_project_brief,
+                commands::project_context::save_agent_project_brief,
+                commands::project_context::get_agent_project_sharing_policy,
+                commands::project_context::save_agent_project_sharing_policy,
                 commands::local_agent_sessions::set_local_agent_session_state,
                 commands::local_agent_sessions::get_legacy_session_engines,
                 commands::local_agent_sessions::validate_local_session_execution,
@@ -2836,6 +2846,58 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::pipeline::inspect_agent_pipeline_recovery,
                 #[cfg(not(feature = "mac-app-store"))]
                 commands::agent_orchestrator_mcp::pipeline::continuity::open_agent_pipeline_conversation,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::list_agent_milestones,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::save_agent_milestone_draft,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::authorize_agent_milestone,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::update_agent_milestone,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::prepare_milestone_task_handoff,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::run_milestone_integration,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::milestones::run_milestone_integration_review,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::get_agent_delivery_verdict,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::evaluate_agent_task_archive,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::save_agent_task_archive_choice,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::list_agent_task_archive_states,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::verify_agent_docs_writeback,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::verify_agent_pr_readiness,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::retest_agent_criterion,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::adjudication::inspect_agent_controlled_artifact,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::generate_agent_delivery_report,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::list_agent_delivery_reports,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::archive_agent_delivery_report,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::export_agent_delivery_report,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::reports::import_external_delivery_claim,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::feedback::record_agent_product_feedback,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::feedback::list_agent_product_feedback,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::get_agent_lead_follow_up,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::set_agent_lead_follow_up_control,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::authorize_requirement_extra_budget,
+                #[cfg(not(feature = "mac-app-store"))]
+                commands::agent_orchestrator_mcp::pipeline::follow_up::acknowledge_lead_follow_up_alert,
                 code_view::managed_worktree::list_managed_worktree_hygiene,
                 code_view::managed_worktree::preserve_managed_worktree_head,
                 code_view::managed_worktree::cleanup_managed_worktree,

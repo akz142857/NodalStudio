@@ -17,6 +17,7 @@ pub(crate) mod git_workspace;
 pub(crate) mod local_agent_sessions;
 pub(crate) mod native_codex_reader;
 pub(crate) mod native_session_reader;
+pub(crate) mod project_context;
 pub(crate) mod project_memory;
 pub(crate) mod query;
 pub(crate) mod relationships;

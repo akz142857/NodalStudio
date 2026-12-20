@@ -10,7 +10,7 @@ function openManager(initial = DEFAULT_QUICK_COMMANDS) {
   function TestBar() {
     const [commands, setCommands] = useState(initial);
     return <TerminalQuickCommandsBar commands={commands} context={{ protocol: "local" }}
-      tags={[{ id: "prod", name: "Production", icon: "server", color: "red" }]} onExecute={execute}
+      tags={[{ id: "prod", name: "Production", icon: "server", color: "red" }]} prepare={() => ({ send: execute, classify: vi.fn() })}
       onSaveCommands={next => {
         if (!persist(next)) return false;
         setCommands(next);
@@ -160,4 +160,28 @@ describe("quick command manager", () => {
       window.localStorage.removeItem("nodalstudio:terminal:quick-commands-v1");
     }
   });
+});
+
+it("skips malformed templates without losing valid entries or treating string flags as consent", () => {
+  const key = "nodalstudio:terminal:quick-commands-v1";
+  const valid = DEFAULT_QUICK_COMMANDS[0];
+  const saved = localStorage.getItem(key);
+  try {
+    localStorage.setItem(key, JSON.stringify([valid, { ...valid, sendEnter: "false" },
+      { ...valid, parameters: [null] }, { ...valid, availability: { tagIds: 4 } }]));
+    expect(loadQuickCommands()).toEqual([valid]);
+  } finally {
+    if (saved === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, saved);
+  }
+});
+
+it("lets the owner clear a legacy secret without exposing its stored value", () => {
+  const { persist } = openManager([{ ...DEFAULT_QUICK_COMMANDS[0], command: "echo {{param.token}}",
+    parameters: [{ kind: "secret", name: "token", label: "Token", defaultValue: "test-only" }] }]);
+  click(/Git Status/);
+  expect(dialog().queryByDisplayValue("test-only")).toBeNull();
+  click("Clear saved secret");
+  click("Save");
+  expect(persist.mock.calls[0][0][0].parameters[0]).toMatchObject({ defaultValue: undefined, required: true });
 });

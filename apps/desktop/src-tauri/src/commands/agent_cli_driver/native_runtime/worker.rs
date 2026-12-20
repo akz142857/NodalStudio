@@ -18,9 +18,12 @@ impl ObservedTools {
     fn record_interruption(&self, evidence: &mut NativeTurnEvidence) {
         if self.0.load(Ordering::Relaxed) && evidence.tool_outcomes.is_empty() {
             evidence.tool_outcomes.push(NativeToolOutcome {
+                event_id: None,
                 category: "unknown".into(),
                 phase: "unknown",
                 exit_code: None,
+                label: None,
+                detail_digest: None,
             });
         }
     }

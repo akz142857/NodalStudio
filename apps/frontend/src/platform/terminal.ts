@@ -212,7 +212,7 @@ export interface TerminalPlatform {
   ): Promise<TerminalSpawnResult>;
   write(sessionId: string, data: Uint8Array | string): Promise<void>;
   resize(sessionId: string, cols: number, rows: number): Promise<void>;
-  ack(sessionId: string, bytes: number): Promise<void>;
+  ack(sessionId: string, bytes: number, parsedTotal?: number): Promise<void>;
   getDiagnostics?(sessionId: string): Promise<TerminalSessionDiagnostics>;
   classifyCommand?(
     command: string,

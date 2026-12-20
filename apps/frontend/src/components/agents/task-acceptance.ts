@@ -1,4 +1,11 @@
 import type { PipelineHandoff, PipelineRun } from "../../platform/agent-pipeline";
+import type {
+  ApplicableBuild,
+  CriterionEvidenceSummary,
+  CriterionMethod,
+  CriterionOwner,
+  VerdictStatus,
+} from "../../platform/delivery-evidence";
 import type { AgentTaskRecord, PipelineCollaboration } from "../code-view/agents/agent-types";
 import { worktreePathKey } from "./worktree-path-key";
 
@@ -6,16 +13,62 @@ export type Requirements = Pick<AgentTaskRecord, "goal" | "acceptanceCriteria">;
 export type PipelineRevision = Requirements & { collaboration?: PipelineCollaboration | null };
 type Step = PipelineHandoff["steps"][number];
 type State = "unverified" | "expired" | "unavailable" | "fail" | "pass";
+
 export interface Criterion {
   index: number;
+  criterionId: string;
+  definitionDigest?: string;
   text: string;
   state: State;
+  verdictStatus?: VerdictStatus;
+  method?: CriterionMethod;
+  owner?: CriterionOwner;
+  applicableBuild?: ApplicableBuild;
+  requiredEvidenceTypes?: string[];
+  missingEvidenceTypes?: string[];
+  failureReasons?: string[];
+  evidenceItems?: CriterionEvidenceSummary[];
+  canRetest?: boolean;
   step?: Step;
   run?: PipelineRun;
 }
 
-// Match the one-based numbering in pipeline::resolve_policy, including duplicates.
-// A paragraph or a checked Markdown box is never itself proof.
+const EXPLICIT_ID_BRACKET = /^\[([A-Za-z][A-Za-z0-9_-]{0,31})\]\s*(.*)$/;
+const EXPLICIT_ID_COLON = /^([A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9_-]+)\s*[:：—]\s*(.*)$/;
+
+function extractCriterionId(line: string, order: number, usedIds: Set<string>): string {
+  const bracket = line.match(EXPLICIT_ID_BRACKET);
+  const colon = !bracket ? line.match(EXPLICIT_ID_COLON) : null;
+  const base = (bracket?.[1] ?? colon?.[1] ?? `AC-${String(order).padStart(2, "0")}`).toUpperCase();
+  let candidate = base;
+  let suffix = 2;
+  while (usedIds.has(candidate)) {
+    candidate = `${base}-${suffix}`;
+    suffix += 1;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function mapVerdictStatus(status: VerdictStatus): State {
+  switch (status) {
+    case "passed":
+      return "pass";
+    case "failed":
+      return "fail";
+    case "expired":
+      return "expired";
+    case "unavailable":
+      return "unavailable";
+    case "not_required":
+    case "unconfigured":
+    case "not_run":
+      return "unverified";
+  }
+}
+
+// Key every acceptance criterion by its stable criterionId (and frozen definitionDigest when
+// provided by Rust's UnifiedDeliveryVerdict). Never rely on raw array-index lookups.
 export function acceptanceRows(
   task: AgentTaskRecord,
   evidence?: PipelineHandoff | null,
@@ -25,14 +78,36 @@ export function acceptanceRows(
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-  if (!criteria.length && task.options?.autonomy === "L4" && evidence?.repoKey === task.repoKey
-      && evidence.taskId === task.id && evidence.taskRevision === task.revision && evidence.taskGoal === task.goal) {
-    // The native projection already includes additional verification in this case.
+  if (
+    !criteria.length &&
+    task.options?.autonomy === "L4" &&
+    evidence?.repoKey === task.repoKey &&
+    evidence.taskId === task.id &&
+    evidence.taskRevision === task.revision &&
+    evidence.taskGoal === task.goal
+  ) {
     criteria.push(...evidence.criteria);
   } else if (task.options?.verification?.trim()) {
     criteria.push(task.options.verification);
   }
-  const rows = criteria.map((text, i): Criterion => ({ text, index: i + 1, state: "unverified" }));
+
+  const usedIds = new Set<string>();
+  const rowsById = new Map<string, Criterion>();
+  const orderToId = new Map<number, string>();
+  const rows: Criterion[] = criteria.map((text, i) => {
+    const order = i + 1;
+    const criterionId = extractCriterionId(text, order, usedIds);
+    const row: Criterion = {
+      text,
+      index: order,
+      criterionId,
+      state: "unverified",
+    };
+    rowsById.set(criterionId, row);
+    orderToId.set(order, criterionId);
+    return row;
+  });
+
   if (!evidence || evidence.repoKey !== task.repoKey || evidence.taskId !== task.id) return rows;
   const { checkout, worktreePath, taskRevision, phase } = evidence;
   const stale =
@@ -51,8 +126,69 @@ export function acceptanceRows(
     !checkout.fingerprint ||
     checkout.fingerprint === "unavailable" ||
     evidence.projectStatus === "environment";
-  if (stale || blocked) return rows.map((row) => ({ ...row, state: stale ? "expired" : "unavailable" }));
+
+  // Find latest independent review step/run once so details/documents remain accessible.
+  const reviewMatch = (() => {
+    for (const step of evidence.steps) {
+      if (!step.artifactId || !step.review) continue;
+      const run = runs.find(
+        (item) =>
+          item.id === step.runId &&
+          item.stepId === step.stepId &&
+          item.planId === evidence.planId &&
+          item.planVersion === evidence.planVersion &&
+          item.state === step.state &&
+          !item.writes &&
+          item.engine !== "local_test",
+      );
+      if (run) return { step, run };
+    }
+    return undefined;
+  })();
+
+  // Primary P3 path: adjudicate directly from Rust's UnifiedDeliveryVerdict keyed by stable criterionId.
+  if (evidence.verdict && evidence.verdict.criteria.length > 0) {
+    const verdictById = new Map(
+      evidence.verdict.criteria.map((item) => [item.criterionId.toUpperCase(), item]),
+    );
+    for (const row of rows) {
+      const verdictItem = verdictById.get(row.criterionId.toUpperCase());
+      if (!verdictItem) {
+        row.state = stale ? "expired" : blocked ? "unavailable" : "unverified";
+        row.verdictStatus = stale ? "expired" : blocked ? "unavailable" : "not_run";
+        continue;
+      }
+      const effectiveStatus: VerdictStatus = stale
+        ? "expired"
+        : blocked && verdictItem.status === "passed"
+          ? "unavailable"
+          : verdictItem.status;
+      Object.assign(row, {
+        definitionDigest: verdictItem.definitionDigest,
+        method: verdictItem.method,
+        owner: verdictItem.owner,
+        applicableBuild: verdictItem.applicableBuild,
+        requiredEvidenceTypes: verdictItem.requiredEvidenceTypes,
+        missingEvidenceTypes: verdictItem.missingEvidenceTypes,
+        failureReasons: verdictItem.failureReasons,
+        evidenceItems: verdictItem.evidence,
+        canRetest: verdictItem.canRetest,
+        verdictStatus: effectiveStatus,
+        state: mapVerdictStatus(effectiveStatus),
+        ...(reviewMatch ? { step: reviewMatch.step, run: reviewMatch.run } : {}),
+      });
+    }
+    return rows;
+  }
+
+  if (stale || blocked) {
+    return rows.map((row) => ({
+      ...row,
+      state: stale ? "expired" : "unavailable",
+    }));
+  }
   if (phase === "cancelled" || evidence.taskCancelled) return rows;
+
   const priority = { unverified: 0, expired: 1, unavailable: 2, pass: 3, fail: 4 };
   for (const step of evidence.steps) {
     const review = step.review;
@@ -68,7 +204,8 @@ export function acceptanceRows(
         item.engine !== "local_test",
     );
     if (!run) continue;
-    const current = checkout.headCommit === review.headCommit && checkout.fingerprint === review.fingerprint;
+    const current =
+      checkout.headCommit === review.headCommit && checkout.fingerprint === review.fingerprint;
     const rejected =
       step.state === "failed" && step.verdict === "REQUEST_CHANGES" && review.failed.length > 0;
     const partial = review.passed.length < criteria.length;
@@ -78,17 +215,21 @@ export function acceptanceRows(
       ((step.state === "completed" && (!current || evidence.goalVerified || partial)) ||
         (step.state === "blocked" && partial));
     if (!rejected && !approved) continue;
-    const indices = [...review.failed, ...review.passed];
+    const numbers = [...review.failed, ...review.passed];
     if (
-      new Set(indices).size !== indices.length ||
-      !indices.every((i) => Number.isSafeInteger(i) && i > 0 && i <= criteria.length)
-    )
+      new Set(numbers).size !== numbers.length ||
+      !numbers.every((num) => Number.isSafeInteger(num) && orderToId.has(num))
+    ) {
       continue;
+    }
     const failures = new Set(review.failed);
-    for (const index of indices) {
-      const row = rows[index - 1];
-      const state = !current ? "expired" : failures.has(index) ? "fail" : "pass";
-      if (row && priority[state] > priority[row.state]) Object.assign(row, { state, step, run });
+    for (const num of numbers) {
+      const id = orderToId.get(num);
+      const row = id ? rowsById.get(id) : undefined;
+      const state: State = !current ? "expired" : failures.has(num) ? "fail" : "pass";
+      if (row && priority[state] > priority[row.state]) {
+        Object.assign(row, { state, step, run });
+      }
     }
   }
   return rows;
@@ -100,6 +241,7 @@ export interface FailedCheck {
   taskId: string;
   revision: number;
   index: number;
+  criterionId?: string;
   path: string;
   runId: string;
   headCommit: string;

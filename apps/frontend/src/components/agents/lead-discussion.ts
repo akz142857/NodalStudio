@@ -1,9 +1,9 @@
 import { waitForAgentCapacity } from "../../platform/agent-capacity";
 import {
-  busyProposal, currentProposal, latestProposal, newProposal, proposalAgent, proposalError, proposalSchema,
+  busyProposal, currentProposal, deleteLocalRequirementSnapshot, extractStructuredConstraints, latestProposal, newProposal, proposalAgent, proposalError, proposalSchema,
   queuedProposal, runProposalStage, type Proposal, type ProposalAgent,
 } from "./lead-proposal";
-import { leadProtocol, parseLeadCall, type LeadContext } from "./lead-action";
+import { evaluateLeadIntent, leadProtocol, segmentUserMessage, type LeadContext, type LeadIntentEvaluation } from "./lead-action";
 import { useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { cancelAgentCliTurn, runAgentCliTurn, type AgentCliTurnEvent } from "../../platform/agent-cli-driver";
@@ -11,6 +11,11 @@ import type { ProjectPipeline } from "../../platform/agent-pipeline";
 import type { AgentNativeTool, ReviewEngine, PipelineEngine } from "../../platform/agent-engine-registry";
 import type { LiveTurnStream } from "./state/agent-turns-store";
 import { parseAgentError } from "../../platform/agent-models";
+import {
+  extractFocusPathsFromTexts,
+  tryResolveProjectContext,
+  type ResolvedProjectContext,
+} from "../../platform/project-memory";
 import { batchUpsertWorkspaceRecords, listWorkspaceRecords, type UpsertWorkspaceRecordInput } from "../../platform/workspace-records";
 
 type Topic = { id: string; title: string };
@@ -30,6 +35,9 @@ export type DiscussionTurn = {
   notice?: string;
   reuses?: string;
   standalone?: boolean;
+  sharedAcrossEngines?: boolean;
+  truncationAcknowledged?: boolean;
+  turnKind?: "instruction" | "progress_query" | "read_only";
   tool: ReviewEngine;
   model: string | null;
   status: "queued" | "running" | "done" | "stopped" | "interrupted" | "failed";
@@ -66,35 +74,79 @@ export function routeDiscussion(nav: Navigation, prompt: string): Topic {
   return { id: crypto.randomUUID(), title: label };
 }
 
+function keepHeadAndTail(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const head = Math.floor(limit * 0.6);
+  const tail = Math.max(120, limit - head - 24);
+  return `${text.slice(0, head)}\n...[middle omitted]...\n${text.slice(-tail)}`;
+}
+
 // Updates and topic moves replace turn objects. Weak keys let closed projects
 // and edited entries go without sharing a cache by path or conversation ID.
 const historyEntries = new WeakMap<DiscussionTurn, string>();
 function historyEntry(item: DiscussionTurn) {
   let entry = historyEntries.get(item);
   if (!entry) {
-    entry = JSON.stringify([item.prompt.slice(0, 1200), item.answer.slice(0, 2400), item.notice]);
+    entry = JSON.stringify([keepHeadAndTail(item.prompt, 1200), keepHeadAndTail(item.answer, 2400), item.notice]);
     historyEntries.set(item, entry);
   }
   return entry;
 }
 
-export function discussionPrompt(turn: DiscussionTurn, turns: DiscussionTurn[], plans: Proposal[] = [], host: LeadContext = { canExecute: false }) {
+function formatProjectContextForPrompt(projectContext?: ResolvedProjectContext | null): string {
+  // Never re-serialize raw brief/decision/document structs in the renderer; rely strictly on the
+  // policy-sanitized prompt block assembled by the native resolver.
+  return projectContext?.renderedPromptBlock.trim() ?? "";
+}
+
+export function discussionPrompt(
+  turn: DiscussionTurn,
+  turns: DiscussionTurn[],
+  plans: Proposal[] = [],
+  host: LeadContext = { canExecute: false },
+  projectContext?: ResolvedProjectContext | null,
+) {
   const plan = latestProposal(plans, turn.topic);
   const sources = new Set(plan?.candidate && plan.author.tool === turn.tool ? plan.sources : []);
   const recent: string[] = [];
-  // Stop as soon as both the bounded history and proposal provenance are known.
-  for (let i = turns.length - 1; i >= 0 && (recent.length < 8 || sources.size); i--) {
+  const earlierSameEngine: DiscussionTurn[] = [];
+  // Scan topic turns: keep last 8 same-engine turns verbatim (with head+tail bounds)
+  // and retain earlier same-engine turns for structured constraint summary.
+  for (let i = turns.length - 1; i >= 0; i--) {
     const item = turns[i];
     if (item.topic !== turn.topic) continue;
     sources.delete(item.id);
-    if (recent.length < 8 && item.status === "done" && item.tool === turn.tool && item.created <= turn.created) {
-      recent.push(historyEntry(item));
+    if (item.status === "done" && item.tool === turn.tool && item.created <= turn.created) {
+      if (recent.length < 8) recent.push(historyEntry(item));
+      else earlierSameEngine.push(item);
     }
   }
   const history = ["History (question, reply, host status)", "[" + recent.reverse().join(",") + "]"];
+  const contextBlock = formatProjectContextForPrompt(projectContext);
+  if (contextBlock) {
+    history.push("Project context (confirmed decisions, brief, scoped docs, gaps)", contextBlock);
+  }
+  if (earlierSameEngine.length) {
+    const summary = extractStructuredConstraints(earlierSameEngine.reverse(), turn.topic, turn.tool);
+    if (
+      summary.keyRequirements.length
+      || summary.exclusions.length
+      || summary.preserveBehaviors.length
+      || summary.deliveryLimits.length
+      || summary.acceptanceIds.length
+    ) {
+      history.push("Earlier constraints summary", JSON.stringify({
+        keyRequirements: summary.keyRequirements,
+        exclusions: summary.exclusions,
+        preserveBehaviors: summary.preserveBehaviors,
+        deliveryLimits: summary.deliveryLimits,
+        acceptanceIds: summary.acceptanceIds,
+      }));
+    }
+  }
   if (plan?.candidate && plan.author.tool === turn.tool && !sources.size) {
-    history.push("Previous proposal and review",
-      JSON.stringify({ revision: plan.revision, status: plan.status, proposal: plan.candidate, review: plan.review }).slice(0, 16000));
+    const serializedPlan = JSON.stringify({ revision: plan.revision, status: plan.status, proposal: plan.candidate, review: plan.review });
+    history.push("Previous proposal and review", keepHeadAndTail(serializedPlan, 16000));
   }
   return [
     ...leadProtocol(turn, host, history),
@@ -215,6 +267,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
   }
   const dirty = new Set<string>();
   const retriedDrafts = new Set<string>();
+  const evaluations = new Map<string, LeadIntentEvaluation>();
   let saving = Promise.resolve();
   let scheduled = false;
   function save(...ids: string[]) {
@@ -255,7 +308,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
   function propose(topic: string, author: ProposalAgent, reviewer: ProposalAgent, round = 0) {
     const previous = latestProposal(state.proposals, topic);
     const turns = state.turns.filter(turn => turn.topic === topic);
-    if (state.saveFailed || !turns.some(turn => turn.status === "done" && turn.tool === author.tool)
+    if (state.saveFailed || !turns.some(turn => turn.status === "done")
       || turns.some(turn => ["queued", "running"].includes(turn.status))
       || (previous && isCurrent(previous) && (busyProposal(previous) || queuedProposal(previous)))) return;
     const plan = newProposal(topic, author, reviewer, state.turns, state.proposals, round);
@@ -309,6 +362,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
       const id = plan.status === "drafting" ? plan.request : plan.reviewRequest;
       void cancelAgentCliTurn(id).catch(() => false);
     }
+    deleteLocalRequirementSnapshot(plan.id);
     void replacePlan({ ...plan, status: outdated ? "outdated" : "stopped" });
   }
   function invalidate(topic: string) {
@@ -331,12 +385,19 @@ export async function loadDiscussion(repoKey: string, root: string) {
     const prompt = state.drafts[state.view]?.trim();
     if (!prompt) return;
     const topic = routeDiscussion(state, prompt);
+    const seg = segmentUserMessage(prompt);
+    const turnKind: DiscussionTurn["turnKind"] = seg.isProgressQuery
+      ? "progress_query"
+      : (seg.hasExplicitReadOnly || seg.hasExplicitDocsSaveOnly)
+        ? "read_only"
+        : undefined;
     // Keep the reviewed snapshot intact until the Lead distinguishes a
-    // request to run it unchanged from a change of scope.
+    // request to run it unchanged or a read-only progress question from a scope change.
     if (latestProposal(state.proposals, topic.id)?.status !== "passed") invalidate(topic.id);
     const turn: DiscussionTurn = {
       id: crypto.randomUUID(), topic: topic.id, originalTopic: topic.id, prompt, answer: "", tool, model,
       ...(standalone ? { standalone: true } : {}),
+      ...(turnKind ? { turnKind } : {}),
       status: "queued", created: Date.now(),
     };
     publish({
@@ -407,23 +468,74 @@ export async function loadDiscussion(repoKey: string, root: string) {
       update(id, { answer: output });
     });
     try {
+      const topicTexts = state.turns
+        .filter(item => item.topic === turn.topic && item.status !== "stopped")
+        .map(item => item.prompt);
+      const focusPaths = extractFocusPathsFromTexts([...topicTexts, turn.prompt]);
+      const projectContext = await tryResolveProjectContext({
+        projectRoot: root,
+        repoKey,
+        topic: turn.topic,
+        paths: focusPaths,
+        purpose: "discussion",
+        engine: turn.tool,
+        currentInstruction: turn.prompt,
+      });
+      const sharingBlock = projectContext?.gaps.find(gap =>
+        gap.severity === "critical"
+        && (
+          gap.code === "sharing_engine_blocked"
+          || gap.code === "sharing_authorization_required"
+          || gap.code === "decision_withheld_by_policy"
+        ),
+      );
+      if (sharingBlock) {
+        throw new Error(`sharing_blocked::${sharingBlock.message}`);
+      }
+      const budgetBlock = projectContext?.gaps.find(gap =>
+        gap.severity === "critical" && gap.code === "context_budget_exceeded",
+      );
+      if (budgetBlock) {
+        throw new Error(`context_blocked::${budgetBlock.message}`);
+      }
+      const projectContextBinding = projectContext ? {
+        taskMaterialDigest: projectContext.taskMaterialDigest ?? projectContext.contextDigest,
+        policyRevision: projectContext.policyRevision,
+        paths: focusPaths,
+      } : undefined;
       const result = await runAgentCliTurn({
         discussionOnly: true, discussionRepo: repoKey, requestId: id, tool: turn.tool, model: turn.model, worktreePath: root,
-        prompt: discussionPrompt(turn, state.turns, state.proposals, host), sandboxMode: "read_only", cliSandbox: "plan_readonly",
+        prompt: discussionPrompt(turn, state.turns, state.proposals, host, projectContext), sandboxMode: "read_only", cliSandbox: "plan_readonly",
+        ...(projectContextBinding ? { projectContextBinding } : {}),
       });
       if (result.requestId !== id || result.exitCode || !result.content.trim()) throw new Error("empty_reply");
       if (stopping.has(id)) {
         update(id, { status: "stopped" });
         return;
       }
-      const call = parseLeadCall(result.content, turn, host);
+      const evaluation = evaluateLeadIntent(result.content, { ...turn, status: "running" }, host);
+      const call = evaluation.call;
+      const turnKind: DiscussionTurn["turnKind"] = evaluation.segmentation.isProgressQuery
+        ? "progress_query"
+        : (evaluation.segmentation.hasExplicitReadOnly || evaluation.segmentation.hasExplicitDocsSaveOnly)
+          ? "read_only"
+          : turn.turnKind;
       const plan = latestProposal(state.proposals, turn.topic);
       const latest = state.turns.filter(item => item.topic === turn.topic).at(-1)?.id === id;
       const reuses = latest && call?.tool === "execute_reviewed" && plan?.status === "passed"
         && host.reviewedRevision === plan.revision && currentProposal(plan, state.proposals, state.turns.filter(item => item.id !== id))
         ? plan.id : undefined;
-      if (latest && !reuses && plan?.status === "passed") invalidate(turn.topic);
-      update(id, { status: "done", answer: call?.reply ?? result.content, unread: true, error: undefined, reuses });
+      const preservesPassed = Boolean(reuses) || turnKind === "progress_query";
+      if (latest && !preservesPassed && plan?.status === "passed") invalidate(turn.topic);
+      if (latest && call) evaluations.set(id, evaluation);
+      update(id, {
+        status: "done",
+        answer: call?.reply ?? result.content,
+        unread: true,
+        error: undefined,
+        reuses,
+        ...(turnKind ? { turnKind } : {}),
+      });
       if (latest && call) return call;
     } catch (err) {
       // A native worker may claim the last slot after the last UI refresh.
@@ -448,8 +560,35 @@ export async function loadDiscussion(repoKey: string, root: string) {
     void save(...read);
   }
   function annotate(plan: Proposal, patch: Pick<Partial<Proposal>, "display" | "document">) {
-    if (!state.proposals.includes(plan) || !isCurrent(plan)) return;
-    return replacePlan({ ...plan, ...patch });
+    const latest = state.proposals.find(item => item.id === plan.id && item.digest === plan.digest);
+    if (!latest || !isCurrent(latest)) return;
+    return replacePlan({ ...latest, ...patch });
+  }
+  function authorizeCrossEngineShare(topic: string, turnIds: readonly string[]) {
+    const targets = new Set(turnIds);
+    const updated: string[] = [];
+    const nextTurns = state.turns.map(turn => {
+      if (turn.topic !== topic || !targets.has(turn.id) || turn.sharedAcrossEngines) return turn;
+      updated.push(turn.id);
+      return { ...turn, sharedAcrossEngines: true };
+    });
+    if (!updated.length) return;
+    invalidate(topic);
+    publish({ turns: nextTurns });
+    return save(...updated);
+  }
+  function acknowledgeTruncation(topic: string, turnIds: readonly string[]) {
+    const targets = new Set(turnIds);
+    const updated: string[] = [];
+    const nextTurns = state.turns.map(turn => {
+      if (turn.topic !== topic || !targets.has(turn.id) || turn.truncationAcknowledged) return turn;
+      updated.push(turn.id);
+      return { ...turn, truncationAcknowledged: true };
+    });
+    if (!updated.length) return;
+    invalidate(topic);
+    publish({ turns: nextTurns });
+    return save(...updated);
   }
   function markDisplayed(plan: Proposal) {
     if (!plan.digest || !plan.document || plan.display || plan.document.draft || plan.status !== "passed") return;
@@ -457,7 +596,8 @@ export async function loadDiscussion(repoKey: string, root: string) {
       id: crypto.randomUUID(), digest: plan.digest, document: plan.document.digest, time: Date.now(),
     } });
   }
-  return { select, draft, send, run, notice, stop, move, markRead, save, propose, retryReview, dispatchPlan, stopPlan, isCurrent, annotate, markDisplayed,
+  return { select, draft, send, run, notice, stop, move, markRead, save, propose, retryReview, dispatchPlan, stopPlan, isCurrent, annotate, authorizeCrossEngineShare, acknowledgeTruncation, markDisplayed,
+    evaluationFor: (id: string) => evaluations.get(id),
     snapshot: () => state,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; } };
 }

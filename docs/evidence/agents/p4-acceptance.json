@@ -1,0 +1,229 @@
+{
+  "date": "2026-12-20",
+  "platform": "macOS 27.4 arm64",
+  "application": "Nodal Studio 1.9.7 Community debug",
+  "baseCommit": "6a5c29907f26719236b5d2d2f6fc1d2bde033276",
+  "branch": "codex/agent-project-lead-p4",
+  "localChanges": true,
+  "result": "passed locally",
+  "implementation": "Antigravity CLI, initial delivery and six revisions",
+  "acceptance": {
+    "P4-A1": {
+      "sqliteConnectionsRounds": 20,
+      "windowRoleContentionRounds": 20,
+      "eventReplays": 100,
+      "isolatedWorkerSIGKILL": [
+        "claim",
+        "assessment",
+        "commit"
+      ],
+      "afterEachRestart": {
+        "completed": 1,
+        "topicDispatches": 1,
+        "latestRevision": 99
+      },
+      "order": "(i * 37 + 29) % 100"
+    },
+    "P4-A2": {
+      "reworkTakenOver": 1,
+      "consumerSkipped": 1,
+      "sameRootAfterReplacement": true,
+      "unknownTokenRuns": 1,
+      "modelCalls": 0
+    },
+    "P4-A3": {
+      "staleActions": 0,
+      "switchProbe": "two projects with identical topic, object, digest and root; one simulated model assessment in A, zero in B; one dispatch per project",
+      "mainWindowChecks": true
+    },
+    "P4-A4": {
+      "seconds": 1800,
+      "heartbeatSeconds": [
+        60,
+        120,
+        180,
+        240,
+        300,
+        360,
+        420,
+        480,
+        540,
+        600,
+        660,
+        720,
+        780,
+        840,
+        900,
+        960,
+        1020,
+        1080,
+        1140,
+        1200,
+        1260,
+        1320,
+        1380,
+        1440,
+        1500,
+        1560,
+        1620,
+        1680,
+        1740,
+        1800
+      ],
+      "idleAttempts": 0,
+      "idleWouldSend": 0,
+      "idleDispatches": 0,
+      "progressEvents": 1000,
+      "progressAttempts": 0,
+      "progressWouldSend": 0,
+      "latestStep": 1000,
+      "lateStepRejected": 43,
+      "criticalDispatches": 1
+    },
+    "P4-A5": {
+      "V1.1": "accepted",
+      "V1.2BeforeAuthorization": "draft, no Lead request, no execution",
+      "V1.2AfterAuthorization": "ready, task and plan unbound",
+      "dispatchCountsIncludingPauseFixture": {
+        "milestone_accepted": 1,
+        "milestone_integration_passed": 1,
+        "milestone_ready_for_integration": 1,
+        "product_feedback": 3,
+        "rework_exhausted": 1
+      },
+      "primaryDirty": false
+    }
+  },
+  "checks": {
+    "frontend": {
+      "files": 56,
+      "passed": 495,
+      "typecheck": true,
+      "lint": true,
+      "workers": 1
+    },
+    "storage": {
+      "passed": 174,
+      "ignored": 2
+    },
+    "sync": {
+      "passed": 25
+    },
+    "desktop": {
+      "passed": 209,
+      "ignored": 11
+    },
+    "optIn": {
+      "P3CargoChromium": "passed",
+      "localBenchmarks": 3
+    },
+    "macAppStore": "cargo check",
+    "rustfmt": "passed",
+    "clippy": [
+      "default",
+      "lead-desktop-qa"
+    ],
+    "sqlite": {
+      "schema": 19,
+      "integrity": "ok",
+      "foreignKeyViolations": 0,
+      "pendingOrLeased": 0
+    },
+    "native": {
+      "binarySha256": "db257fcc6bfed85e3df3ff4a01dc6e3df6c1ae82cab32d7969cf06394ff4c110",
+      "results": [
+        "P2_DEMO tasks=3 lead_requests=3 test_fail_recovered=true conflict_recovered=true test_status=passed review_status=passed real_reviewer=false primary_dirty=0",
+        "STRESS p2_demo Ok(Ok(()))",
+        "P4_DEMO mode=p4_demo phase1_idle_secs=3 phase1_attempts=0 phase1_would_send=0 phase2_1000_progress_attempts=0 phase2_would_send=0 phase2_critical_dispatches=1 a2_rework_ledger=ok a3_governance_demand=ok a5_p3_delivery_feedback=ok a5_v12_zero_exec_until_auth=ok primary_dirty=0",
+        "STRESS p4_demo Ok(Ok(()))",
+        "P4_DEMO mode=p4_idle_30m phase1_idle_secs=1800 phase1_attempts=0 phase1_would_send=0 phase2_1000_progress_attempts=0 phase2_would_send=0 phase2_critical_dispatches=1 a2_rework_ledger=ok a3_governance_demand=ok a5_p3_delivery_feedback=ok a5_v12_zero_exec_until_auth=ok primary_dirty=0",
+        "STRESS p4_idle_30m Ok(Ok(()))"
+      ]
+    },
+    "perfMs": {
+      "P3": {
+        "echoP95": [
+          16.542,
+          16.793,
+          16.752
+        ],
+        "switchP95": [
+          28.62,
+          29.191,
+          29.347
+        ]
+      },
+      "P4": {
+        "echoP95": [
+          18.775,
+          16.369,
+          17.029
+        ],
+        "switchP95": [
+          31.309,
+          28.791,
+          28.868
+        ]
+      }
+    }
+  },
+  "tests": [
+    "default_advisory_only_makes_zero_model_attempts_even_on_critical_events",
+    "finish_pipeline_run_enforces_single_rework_ownership_and_root_ledger_across_replacements",
+    "freeze_milestone_mid_flight_blocks_stale_commit_with_zero_dispatches",
+    "mid_flight_model_revoke_engine_change_decision_revoke_and_old_paused_plan_isolation",
+    "dual_window_20_round_contention_and_peer_window_control_budget_blocked",
+    "p4_a1_single_rework_ownership_and_no_double_dispatch_on_100_dups",
+    "p4_a3_policy_change_and_pause_mid_assessment_block_stale_commit_and_advisory_blocks_actions",
+    "p4_a5_v11_acceptance_and_feedback_never_auto_executes_unauthorized_v12",
+    "p4_a4_foreground_demand_yields_and_failure_and_empty_replies_are_billed",
+    "p4_a2_1000_routine_progress_events_zero_model_calls_and_critical_preserved",
+    "stale_milestone_revision_deferred_ready_resolved_alerts_and_trigger_copy_regression",
+    "claim_then_crash_before_begin_assessment_recovers_with_out_of_order_replay",
+    "concurrent_different_milestones_sharing_root_never_overspend_and_missing_root_blocked",
+    "live_other_process_assessment_survives_reconcile_and_stale_worker_cannot_commit_after_pause",
+    "root_requirement_cost_ledger_accumulates_across_plan_versions_and_replacement_tasks",
+    "migrates_v18_database_to_v19_with_advisory_only_default_and_local_isolation",
+    "real_sqlite_reopen_crash_and_100_dup_out_of_order_replay_produces_single_dispatch",
+    "routine_outbox_never_regresses_on_out_of_order_or_after_ack_and_isolates_rework",
+    "coalesces_1000_routine_progress_events_without_overwriting_critical_failure",
+    "two_sqlite_connections_never_double_claim_outbox_or_action",
+    "root_start_budget_blocks_lead_run_cleanly_and_recovers_after_extra_budget_without_weakening_task_limit"
+  ],
+  "notTested": [
+    "external model assessment and billing",
+    "interactive GUI walkthrough on two real windows",
+    "Windows",
+    "CI and release packages",
+    "real provider integration review"
+  ],
+  "sourceNote": "SHA-256 of isolated P3 + P4 files. For en.ts and zh-CN.ts append only leadFollowUp.* entries before the closing brace in P3. Excludes reports, temporary probes, unrelated terminal and dialog changes.",
+  "sha256": {
+    "apps/desktop/src-tauri/src/code_view/review.rs": "d2a0d1ef3f8a36187616945332405612ea98b87cf7a1f1c9fa3689718de12c0f",
+    "apps/desktop/src-tauri/src/commands/agent_cli_driver.rs": "256036d1281d08b08558b0999e798f3d0ffa58e1e403eea805bf78cc5dcbc239",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp.rs": "f7b29b0aed0b89448cff29ee1f6794a81963eee52059327743648603173a2c15",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline.rs": "3643b8155d7c6d810b2a443163bb46c5320866da83f3c9dab862e9b2e071803a",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/follow_up.rs": "d258f7e73e920f71c05b6d386da5745f3e3ebeb77fbc9490c2443356a7e9a1f8",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/stress.rs": "001085c64073ecea059a4f3e5bc9f06ddc392ad1caefcb8c198cbf8d3221d3d3",
+    "apps/desktop/src-tauri/src/commands/project_memory.rs": "ffed2791ed16fd1dd29dc2de67a227a3b088c7b3f0edd1c35074013dc910a660",
+    "apps/desktop/src-tauri/src/lib.rs": "089d3d5795e65568df05a9570edbb89f03dd6db075166b247e5a780ec0780abc",
+    "apps/frontend/src/components/agents/LeadDiscussion.tsx": "393c5b5ea2afe535e1eeea7754789b3ed4296a6e57c79117bacc77d78d6ea9a8",
+    "apps/frontend/src/components/agents/LeadFollowUpPanel.test.tsx": "11428cd7b32203cf81a16629363e78ec049dce6aa150d4e44a0885478b667d50",
+    "apps/frontend/src/components/agents/LeadFollowUpPanel.tsx": "79745991f917e9dcac129e21119d395249162e83a9df4669d190a20405d6bc20",
+    "apps/frontend/src/components/agents/PipelineActivity.tsx": "d8f34f989f474719f285ef95b5dbe1e5067126e202ea94df580533110859b954",
+    "apps/frontend/src/components/agents/lead-follow-up.css": "ca2aa9a9937f4db20457743eeeb8c9ef127a575ca37efb03c3f62fa9c6a73b27",
+    "apps/frontend/src/i18n/messages/en.ts": "9af1e662dc178fe83be3f6a9c21ef713868b2f1b632357a58cb757c29cf35f3f",
+    "apps/frontend/src/i18n/messages/zh-CN.ts": "95c954f0640a5784803a99b890add7ba58d613a57e257585962ef54555037a72",
+    "apps/frontend/src/platform/agent-pipeline.ts": "b80cf10931106178ad16a38b7d90ad324280b5f4db451223230752300e7529fd",
+    "apps/frontend/src/platform/lead-execution.ts": "c85e1b3b57eb50748cae5140c21d3955104c469ea7752371ab9ad9ef888081e2",
+    "apps/frontend/src/platform/lead-follow-up.ts": "e3c2b1473a0a6747dd5bc5f9fe7cb511748aba0f858869d9c0444da717253570",
+    "crates/snapshot-store/src/delivery_evidence.rs": "a99f7c2c520aa02698235f6ed4540706e788799b035c8ce4905a8af0bf93082a",
+    "crates/snapshot-store/src/lead_follow_up.rs": "84632eb622e83f1475da48f50dbc1e3634d54aed8b15fb42cdac185ea6512655",
+    "crates/snapshot-store/src/lead_requests.rs": "d206085846cffaf043255b2b1d2eccf9705ed7281588bc3ca246aec65942663f",
+    "crates/snapshot-store/src/lib.rs": "9744b691f312d64ee4c9cae88798ed345f96f4dd92f04c4d14cde7c7fbe82b1a",
+    "crates/snapshot-store/src/milestones.rs": "7b8fea273ed3cf7c99931993b08986fc6719ba22df4a2cbe5126f050dbe79c3e",
+    "crates/snapshot-store/src/orchestrator_store.rs": "21c16b9305e61f88dace940cb6ea68e02d7828385c37f4576db743582f12fc33",
+    "crates/snapshot-store/src/pipeline_store.rs": "5dcc0b4b074382a6c70c00d90c63d7134bc8059d7a4a7473a88d4c9df34fb3d7",
+    "crates/snapshot-store/src/project_memory.rs": "e4118b1d25a571563739663c5d62557ce88072874c0409fadaa95b3ecce8b572"
+  }
+}

@@ -1,0 +1,187 @@
+{
+  "date": "2026-12-19",
+  "platform": "macOS 27.3 arm64",
+  "application": "Nodal Studio 1.9.7 Community debug",
+  "baseCommit": "a3cf82726305b3d4c5bcb89934f46b8bcad4cf62",
+  "branch": "codex/agent-project-lead-p3",
+  "localChanges": true,
+  "result": "passed locally",
+  "acceptance": {
+    "P3-A1": "p3_a1_single_file_read_cannot_satisfy_test_runtime_or_real_device_and_legacy_records_block",
+    "P3-A2": "p3_a2_rejects_downgrade_forged_ids_replayed_reports_and_deleted_artifacts",
+    "P3-A3": "p3_a3_real_synthetic_macos_projects_unittest_gt_24k_node_tap_fail_cargo_and_playwright_vault",
+    "P3-A4": "p3_a4_build_bound_experience_history_expires_on_new_build_and_links_p1_decision_and_defect_todo",
+    "P3-A5": "p3_a5_all_5_reports_cas_export_concurrency_and_external_unverified_import",
+    "P3-A6": "p3_a6_worktree_mutation_invalidates_every_backend_gate_consistently"
+  },
+  "checks": {
+    "frontend": {
+      "isolated": true,
+      "files": 55,
+      "passed": 489,
+      "workers": 1,
+      "performanceEnabled": true
+    },
+    "snapshotStore": {
+      "passed": 164,
+      "defaultIgnored": 2
+    },
+    "syncEngine": {
+      "passed": 25
+    },
+    "desktopScoped": {
+      "passed": 198,
+      "defaultIgnored": 11,
+      "outsideFilter": 572
+    },
+    "additional": {
+      "realCargoPlaywright": 1,
+      "benchmarks": 3
+    },
+    "ignoredRemaining": 9,
+    "concurrencyRepetitions": {
+      "rounds": 20,
+      "casesPerRound": 4,
+      "tests": [
+        "atomic_dual_window_authorization_lead_permits_and_stale_write_rejection",
+        "concurrent_two_store_handles_cas_opposite_edges_on_temp_sqlite",
+        "p3_a5_all_5_reports_cas_export_concurrency_and_external_unverified_import",
+        "p3_rework_r3_no_clobber_export_idempotent_reports_retest_and_artifact_preview"
+      ]
+    },
+    "static": [
+      "TypeScript",
+      "ESLint",
+      "Stylelint",
+      "cargo fmt",
+      "git diff --check",
+      "Clippy -D warnings (default and lead-desktop-qa)",
+      "mac-app-store check",
+      "Tauri lead-desktop-qa macOS debug build"
+    ]
+  },
+  "tests": [
+    "p3_a1_single_file_read_cannot_satisfy_test_runtime_or_real_device_and_legacy_records_block",
+    "p3_a2_rejects_downgrade_forged_ids_replayed_reports_and_deleted_artifacts",
+    "p3_a3_real_synthetic_macos_projects_unittest_gt_24k_node_tap_fail_cargo_and_playwright_vault",
+    "p3_a4_build_bound_experience_history_expires_on_new_build_and_links_p1_decision_and_defect_todo",
+    "p3_a5_all_5_reports_cas_export_concurrency_and_external_unverified_import",
+    "p3_a6_worktree_mutation_invalidates_every_backend_gate_consistently",
+    "p3_opt_in_real_fixture_acceptance",
+    "p3_rework_a_strict_adjudication_and_verification_reject_all_bypasses",
+    "p3_rework_b1_auto_archive_requires_exact_original_digest_coverage_and_revisions",
+    "p3_rework_b2_milestone_revokes_when_required_p3_evidence_lost_after_integration",
+    "p3_rework_b3_interactive_store_end_to_end_verdict_and_freeze_errors",
+    "p3_rework_r3_feedback_binding_and_human_deadlock_regressions",
+    "p3_rework_r3_no_clobber_export_idempotent_reports_retest_and_artifact_preview",
+    "p3_rework_r5_inline_rust_test_tampering_and_adapter_edge_cases",
+    "p3_rework_r5_png_zip_structure_controlled_report_integrity_and_milestone_evidence",
+    "p3_rework_r5_pr_gate_unknown_step_and_legacy_strict_blocking"
+  ],
+  "realFixtures": {
+    "runner": "p3_opt_in_real_fixture_acceptance",
+    "cargo": {
+      "command": "cargo test --offline --lib --color never",
+      "passed": [
+        "recall_negative",
+        "recall_positive"
+      ],
+      "mapping": "The first passing case is matched to its normalized identifier. AC-UNMAPPED must remain blocked."
+    },
+    "web": {
+      "command": "node node_modules/playwright/cli.js test --reporter=json",
+      "version": "Playwright 1.60.0 / local headless Chromium 1228",
+      "name": "AC-UI opens delivery evidence",
+      "action": "Click Inspect evidence and verify hidden details become visible",
+      "positive": "AC-UI",
+      "negative": "AC-OTHER-UI",
+      "unavailable": "Missing Chromium executable classified separately",
+      "attachments": {
+        "trace.zip": "b835eaa140dc97561974af9467d7c2c1464678b050a5906284a11143b82718a5",
+        "test-finished-1.png": "0533cdc9472b7666a020ce155762bb6ccacfd39a3618ad98e552fad48609f675"
+      }
+    },
+    "standaloneInputDigests": {
+      "cargo-raw.txt": "e690ecdee67908f9b044a39250fb0168526404bdbb1fd3cef55754641567b62d",
+      "playwright-raw.json": "be4c08a554e463eeb2ea25b70ffec8044ff4123aec1c5ff4063686a42e644633",
+      "playwright-unavailable.json": "da16752bb5a6d32f0f0bc89826886fdb8e3e6fbc6efa1cb6f9f85ac015f62fe1"
+    }
+  },
+  "panel": {
+    "mode": "real React component in Chromium with synthetic IPC",
+    "viewWidths": [
+      780,
+      410
+    ],
+    "overflowPxAt410": 0,
+    "action": "Retest then record feedback",
+    "criterionId": "AC-02",
+    "taskRevision": 2,
+    "planVersion": 1,
+    "screenshots": {
+      "panel.png": "1cdbc8c7a7dae2529c1c5d63c705a9ef21602c7ff906b52fb636fe0d440b27c5",
+      "narrow.png": "e409e3519f7b8695e1b162ff2d2b677df1d506131f69b6138aa45ce8447ea79d"
+    }
+  },
+  "desktopOfflineRegression": [
+    "P2_DEMO tasks=3 lead_requests=3 test_fail_recovered=true conflict_recovered=true test_status=passed review_status=passed real_reviewer=false primary_dirty=0",
+    "STRESS p2_demo Ok(Ok(()))"
+  ],
+  "notTested": [
+    "Windows",
+    "remote CI",
+    "real multi-provider dispatch",
+    "full native UI walkthrough",
+    "live PR operations",
+    "XCTest or Unity device runs",
+    "production release"
+  ],
+  "sourceNote": "45 P3 files only. Translation hashes are from the isolated frontend that excludes all concurrent edits. Raw logs and test artifacts are kept outside the repository.",
+  "sha256": {
+    "Cargo.lock": "e2ba23af31a744ed506272f2488d1d430a0f2e1a673a5a4786c5c36538ddef73",
+    "apps/desktop/src-tauri/src/commands/agent_cli_driver.rs": "f8cb566a75d07ee6487d5b5c7d6210aa45d48613be8f4914873e45e1815b6bff",
+    "apps/desktop/src-tauri/src/commands/agent_cli_driver/native_runtime/worker.rs": "3fff4a52f99fa6fe6805133d5cfdcf35e6fddff5d089b8de01102e12b96b7a09",
+    "apps/desktop/src-tauri/src/commands/agent_cli_driver/pipeline_test.rs": "62a5e91eebc557ce178b1f235b4241bd367724750673db03091387db86b6d592",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp.rs": "179b06baf0b884ffb97460b46377613c91106e247726fa7e73cb1a42645eb9bf",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline.rs": "d13114366b03bbf165775f05a8fe61458eeb1b91f5ad07167b4d3b166f746970",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/adapters.rs": "142a6045fcd4b0089029868a5525ca431e742304938e5b11e9b8ef07cb9f2619",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/adjudication.rs": "3d29bf1ce9fb9a8b0a7d164168b8562e71cd26d9d47474a302ccd0d9898b94c5",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/criteria.rs": "8c22ca9d64fe1e51eaf9e6d62c6972515f5fea79eb2920b25d9fbe64d61bac0b",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/delivery.rs": "eed674a291db13f1a6a19b676c88b0528b58701a74ee42cb752895abf8f3e378",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/feedback.rs": "4ef852006cadd5174b26f48e04fee90addafdf861306d63140563c46ef729867",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/milestones.rs": "3548a794d76db1ae6b09728ab4d9dd7c41ff93f889cea820c66a8cf06457345e",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/p3_acceptance_tests.rs": "fb189ce94e7cc3a87919e78ecfb938ed76e637210db0a5117ccb82bbd93ce192",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/projection.rs": "a9f4e3c8d789214f330513bce1387b0f8a77af66aa362bded65e7f2517291235",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/reports.rs": "86e3d4dde9aa2d167b00f8e20fc97f031271e88707808ecebb395b410905fc59",
+    "apps/desktop/src-tauri/src/commands/agent_orchestrator_mcp/pipeline/verification.rs": "df7a4e5884d23b1eb80252e3f06a9681b91192d23d63af46f647d31df4fcb0f3",
+    "apps/desktop/src-tauri/src/lib.rs": "25dec43a21eaff43a6c68724812aa70ead97f6f49a018eaebb039f935a580ca6",
+    "apps/frontend/src/components/agents/DeliveryEvidencePanel.tsx": "00b3a6151b193ef32d5f315ec22185cbfee1147696a680d218048d271607e949",
+    "apps/frontend/src/components/agents/LeadExecution.tsx": "61b5746c1ddf6b972dc5e1bd2658a3e8e7100c9ce1de22c32511fc7b4a876c35",
+    "apps/frontend/src/components/agents/MilestonePlanner.test.tsx": "3ba485d6a8e5451b14e520cea79ec461d5278ea5503d9f84e79a675f76808fdf",
+    "apps/frontend/src/components/agents/MilestonePlanner.tsx": "9cd5a1885b4c34f26d6e9c89f45ed588c4ae04c4e6a28ef7586cedfc666d3766",
+    "apps/frontend/src/components/agents/MissionPipeline.test.tsx": "6ac4856934f4d3d9294aa641512f91cb32604f1251d9ba2263f1f6b45b26e78a",
+    "apps/frontend/src/components/agents/MissionPipeline.tsx": "13609f313bc8225774a7e6a8edadb11d1c07be5eb6ac61868c2357b0a4e930b4",
+    "apps/frontend/src/components/agents/TaskAcceptance.tsx": "4d79c29b0a5e19876875317114772d21623c401ae3022c18a32dd20292fae4a6",
+    "apps/frontend/src/components/agents/delivery-evidence.css": "92522e6282614fab104170ec814c593ba8a117c6be98fb22a608c4f6b0566ea0",
+    "apps/frontend/src/components/agents/document-evidence.ts": "7d560b7cb5eb5982ff920efdefa0caaddc29da62e522cc1ab739ecd970a2ca7a",
+    "apps/frontend/src/components/agents/lead-proposal.ts": "ffbf7c43d6810c44fb1655fdc9dc2ef4bf91319bd5913574e8eef91972f924ff",
+    "apps/frontend/src/components/agents/p3-delivery-evidence.test.tsx": "c4b1a8ed4b808189f1e92df0e163d86efcf1b1b7a3663246dde2743d3764e24d",
+    "apps/frontend/src/components/agents/pipeline-archive.test.ts": "53167b94042eecce7cc798e53b714df658b8b0da632f381a2bd3d6bce3067b92",
+    "apps/frontend/src/components/agents/pipeline-archive.ts": "d42920cdb508087cfa8d0bf4365b312575e29c542fbfbbada9a1c1c6e835926e",
+    "apps/frontend/src/components/agents/pipeline-progress.test.ts": "20da0eb01fafc0a26289197019778cc3e8e10ff5e150054b3f2f54aa94c657ab",
+    "apps/frontend/src/components/agents/pipeline-progress.ts": "69078bcd2e3a4da7399544c22b59d9bd77b405f2be5a990af034ab555d830e7f",
+    "apps/frontend/src/components/agents/proposal-document.ts": "7448ee5898750a5ad5543794c49880b82aa79ad707eda2be64515004fc81f404",
+    "apps/frontend/src/components/agents/task-acceptance.test.ts": "f914d584cf38b4a3190b297a131b5b50a00761ef4367c87e8eb95e31ef4882ac",
+    "apps/frontend/src/components/agents/task-acceptance.ts": "a49e353b73054508816aa6fffa58c00d2a57fd367a631902b9839c8fa1f4f8f4",
+    "apps/frontend/src/i18n/messages/en.ts": "c3664a3bce6816a440ef817c65a36dce467ad741922440d817918ab1b87c4379",
+    "apps/frontend/src/i18n/messages/zh-CN.ts": "c6eebfefdf0e4c36d17cd0b9110035c83204caa152178cc8ae5946a4d29b1b39",
+    "apps/frontend/src/platform/agent-pipeline.ts": "5c29989534598beec8daad02164a26c34c4f1d10ddfaf77dd4d86ea27b791940",
+    "apps/frontend/src/platform/delivery-evidence.ts": "dc9d49c90d09e50491e7987397c391199db776283f18900ac0c2b0ac88361673",
+    "crates/snapshot-store/Cargo.toml": "f0af222a6ab3d452d83b074fa438cb5a1ea9cb09a2bd5eccd02ef33ef898bbf8",
+    "crates/snapshot-store/src/delivery_evidence.rs": "21c45c870141a6ae4371c9712aae7033f2ac319ca185fd26898697e0cc4868c0",
+    "crates/snapshot-store/src/lib.rs": "d09e2a8eed50685bf07eca6ab905995ac693dfc5f68da3a72dea371c1093ba8c",
+    "crates/snapshot-store/src/milestones.rs": "9cd2a08fcd5cd9573d26d640248caf78bbcb71854580a4b713fe6b593b5264ec",
+    "crates/snapshot-store/src/orchestrator_store.rs": "8189529548e80317127c57a0c9537b89131d25b2f22ca75ac3eff20e9619b259",
+    "crates/snapshot-store/src/project_memory.rs": "219cc6dbe1a996dd66b12eb0a50f3c3cdf2c617e027e314fadcae0595b7e2dd0"
+  }
+}

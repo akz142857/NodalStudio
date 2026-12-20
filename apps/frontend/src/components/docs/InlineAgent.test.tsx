@@ -22,7 +22,7 @@ const response = (proposal: unknown): models.AgentChatResponse => ({
 async function setup(fromSelection = false) {
   const forward = vi.fn().mockReturnValue(true);
   const send = vi.spyOn(models, "sendAgentChatCompletion").mockResolvedValue(response(task));
-  const save = vi.spyOn(storage, "saveAgentTask").mockResolvedValue();
+  const save = vi.spyOn(storage, "saveAgentTask").mockImplementation(task => Promise.resolve(task));
   const links = vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [] });
   const read = vi.spyOn(docs, "read").mockResolvedValue({ text: "# Notes\n\n> " + quote + "\n\nPRIVATE", version: "1" });
   vi.spyOn(storage, "listAgentConnections").mockResolvedValue([{

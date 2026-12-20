@@ -188,6 +188,7 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
   const body = useRef<HTMLDivElement>(null);
   const pathInput = useRef<HTMLInputElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLElement>(null);
   const treePanelId = useId();
   const [treeWidth, setTreeWidth] = useState(() => readPanelWidth(TREE.key, TREE.initial, TREE.min, TREE.max));
   const [treeHeight, setTreeHeight] = useState(() => readPanelWidth(STACKED_TREE.key, STACKED_TREE.initial, STACKED_TREE.min, STACKED_TREE.max));
@@ -234,8 +235,6 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
       reportDropLimit(transferStore, sessionId, directory);
     }
   }, [sessionId, startTransfer, transferStore]);
-  const dropDirectory = useTerminalRemoteDrop({ platform: transferPlatform, root, tree: treeRef,
-    enabled: visible && !transferring, onDrop: dropFiles });
 
   const uploadActions = useCallback((directory: string) => [
     { label: t("terminal.transfer.chooseFiles"), disabled: transferring, run: () => startTransfer({ kind: "uploadFiles", directory }) },
@@ -334,6 +333,10 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
     : projectId && directoryRefreshError === projectId ? "terminal.remoteFiles.directoryRefreshFailed" : undefined;
   const selectedFolder = request.treeFolder ? request.path : undefined;
   const directory = selectedFolder ?? root;
+  const emptyPreviewDropDirectory = root && !preview && !pending && !failureMessage ? directory : undefined;
+  const dropDirectory = useTerminalRemoteDrop({ platform: transferPlatform, root, tree: treeRef,
+    preview: previewRef, previewDirectory: emptyPreviewDropDirectory,
+    enabled: visible && !transferring, onDrop: dropFiles });
   const rootPrefix = root && joinPath(root, "");
   const relativePreviewPath = rootPrefix && preview?.path.startsWith(rootPrefix) ? preview.path.slice(rootPrefix.length) : undefined;
   const selectedPath = rootPrefix && selectedFolder?.startsWith(rootPrefix) ? selectedFolder.slice(rootPrefix.length) : relativePreviewPath;
@@ -439,7 +442,8 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
             type="button"
             size="small"
             variant="ghost"
-            title={t("terminal.remoteFiles.cdInTerminalHint", { value0: directory })}
+            disabled={!quotePosixShellWord(directory)}
+            title={quotePosixShellWord(directory) ? t("terminal.remoteFiles.cdInTerminalHint", { value0: directory }) : t("terminal.remoteFiles.invalidPath")}
             onClick={cdCurrentDirectoryInTerminal}
           >
             {t("terminal.remoteFiles.cdInTerminal")}
@@ -495,7 +499,7 @@ export function TerminalRemoteFiles({ id, sessionId, terminalDirectory, focusPat
           onResize={stacked ? setTreeHeight : setTreeWidth}
           onResizeCommit={(size) => { if (size >= tree.min) writePanelWidth(tree.key, size); }} />
       </>}
-      <section className="terminal-remote-files-document" aria-label={t("terminal.remoteFiles.preview")}>
+      <section ref={previewRef} className="terminal-remote-files-document" aria-label={t("terminal.remoteFiles.preview")}>
         {reading && <RemotePathLoading floating={Boolean(root)} />}
         {failureMessage && <div className="terminal-remote-files-error">
           <p className="terminal-remote-files-status" role="alert">{t(failureMessage)}</p>

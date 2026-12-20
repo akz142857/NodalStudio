@@ -253,14 +253,16 @@ struct Baseline {
 }
 
 impl LocalSnapshotStore {
-    pub(super) async fn initialize_change_review(&self) -> Result<()> {
+    pub(super) async fn initialize_change_review_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<()> {
         for sql in [
             "CREATE TABLE IF NOT EXISTS change_review_baselines(source_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS change_review_events(id TEXT PRIMARY KEY, source_id TEXT NOT NULL, round_id TEXT NOT NULL, request_digest TEXT NOT NULL, payload_json TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS change_review_events_source ON change_review_events(source_id,round_id)",
             "CREATE TABLE IF NOT EXISTS change_review_receipts(source_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)",
         ] {
-            sqlx::query(sql).execute(&self.pool).await?;
+            sqlx::query(sql).execute(&mut *conn).await?;
         }
         Ok(())
     }

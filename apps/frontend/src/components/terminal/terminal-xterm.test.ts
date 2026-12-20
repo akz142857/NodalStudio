@@ -2,7 +2,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as WorkspaceTerminal } from "@xterm/xterm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen as ui, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen as ui, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -18,6 +18,7 @@ import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionK
 import { attachTerminalInputPerf } from "./terminal-input-perf";
 import { terminalPathAtPoint, terminalPathAtText } from "./terminal-paths";
 import { terminalCompositionAnchor } from "./terminal-xterm-core";
+import { saveQuickBarVisible, saveQuickCommands, type QuickCommand } from "./terminal-quick-commands";
 import { parseOsc7Path } from "./terminal-tree";
 
 function key(target: HTMLTextAreaElement, type: "keydown" | "keypress" | "keyup", key: string, keyCode: number, modifiers?: KeyboardEventInit) {
@@ -82,6 +83,11 @@ afterEach(() => {
   cleanup();
   clearSavedTerminalWorkspaceLayout();
   document.body.replaceChildren();
+  // jsdom 28 keeps the sheets of nested <style> nodes when xterm removes
+  // their parent. Release detached sheets before the next test's role queries.
+  for (const { ownerNode } of Array.from(document.styleSheets)) {
+    if (ownerNode?.nodeName === "STYLE" && !ownerNode.isConnected) ownerNode.textContent = "";
+  }
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -442,8 +448,14 @@ function TerminalWorkspaceHarness(props: TerminalWorkspaceProps) {
   return createElement(I18nProvider, { value: useI18n("en"), children: createElement(TerminalWorkspace, props) });
 }
 
-async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verifyCursor = false,
-  suggestInlineAiCommand?: TerminalPlatform["suggestInlineAiCommand"]) {
+async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
+  verifyCursor = false, suggestInlineAiCommand, classifyCommand, sessionKind = "local",
+}: {
+  verifyCursor?: boolean;
+  classifyCommand?: TerminalPlatform["classifyCommand"];
+  suggestInlineAiCommand?: TerminalPlatform["suggestInlineAiCommand"];
+  sessionKind?: "local" | "ssh";
+} = {}) {
   configureTerminalTestEnvironment(true);
   vi.stubGlobal("OffscreenCanvas", undefined);
   vi.spyOn(FitAddon.prototype, "fit").mockImplementation(() => {});
@@ -457,9 +469,11 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verif
   let stream: ((event: TerminalStreamEvent) => void) | undefined;
   const spawn = vi.fn<TerminalPlatform["spawn"]>((_, onEvent) => {
     stream = onEvent;
-    return Promise.resolve({ sessionId: "running-cli", shellName: "zsh", initialCwd: "/project", pid: 1000, sessionKind: "local" });
+    const index = terminalOpen.mock.contexts.length;
+    return Promise.resolve({ sessionId: index === 1 ? "running-cli" : `pane-${index}`, shellName: "zsh", initialCwd: "/project", pid: 1000, sessionKind });
   });
   const writeToPty = vi.fn<TerminalPlatform["write"]>().mockResolvedValue(undefined);
+  const writeClipboardText = vi.fn<NonNullable<TerminalPlatform["writeClipboardText"]>>().mockResolvedValue(undefined);
   const kill = vi.fn<TerminalPlatform["kill"]>().mockResolvedValue(undefined);
   const openUrl = vi.fn<TerminalPlatform["openUrl"]>().mockResolvedValue(undefined);
   const openLocalPath = vi.fn<NonNullable<TerminalPlatform["openLocalPath"]>>().mockResolvedValue(undefined);
@@ -473,6 +487,7 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verif
     listProfiles: vi.fn<TerminalPlatform["listProfiles"]>().mockResolvedValue([]),
     spawn,
     write: writeToPty,
+    writeClipboardText,
     resize: vi.fn<TerminalPlatform["resize"]>().mockResolvedValue(undefined),
     kill,
     ack: vi.fn<TerminalPlatform["ack"]>().mockResolvedValue(undefined),
@@ -480,6 +495,7 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verif
     openLocalPath,
     resolveLocalPath,
     suggestInlineAiCommand,
+    classifyCommand,
     getCwd: vi.fn<TerminalPlatform["getCwd"]>().mockResolvedValue("/project"),
   };
   const openInCode = vi.fn();
@@ -498,9 +514,11 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verif
     document.head.append(styles);
     onTestFinished(() => styles.remove());
   }
-  const { unmount } = render(createElement(QueryClientProvider, { client: queryClient, children: createElement(TerminalWorkspaceHarness, {
-    api, visible: true, codeReview: { file }, codeNavigation: { projectId: "project", resolve, open: openInCode },
-  }) }));
+  const workspace = (detailsOpen: boolean) => createElement(QueryClientProvider, { client: queryClient, children: createElement(TerminalWorkspaceHarness, {
+    api, visible: true, detailsOpen, codeReview: { file }, codeNavigation: { projectId: "project", resolve, open: openInCode },
+  }) });
+  const { unmount, rerender } = render(workspace(false));
+  const details = (open: boolean) => rerender(workspace(open));
   onTestFinished(() => {
     unmount();
     queryClient.clear();
@@ -544,15 +562,316 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", verif
     if (verifyCursor) expect(getComputedStyle(element).cursor).not.toBe("pointer");
   };
 
-  return { term, element, write, pointAt, click, hover, release, openUrl, openLocalPath, resolveLocalPath, openInCode, file, spawn, kill, writeToPty };
+  return { term, details, terminals: terminalOpen.mock.contexts, element, write, pointAt, click, hover, release, openUrl, openLocalPath, resolveLocalPath, openInCode, file, spawn, kill, writeToPty, writeClipboardText };
 }
+
+const programSelection = (text: string) => `\x1b]52;c;${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}\x07`;
+
+it.each(["local", "ssh"] as const)("copies a foreground program selection once with Command+C in %s", async (sessionKind) => {
+  const { term, write, writeToPty, writeClipboardText } = await openLiveTerminal("alternate", { sessionKind });
+  const input = term.textarea!;
+  term.focus();
+  await write(programSelection("older") + programSelection("当前分支\nworktree"));
+  expect(writeClipboardText).not.toHaveBeenCalled();
+  expect(ui.queryByText(/Right-click and choose Copy Program Selection/)).toBeNull();
+  const copy = { key: "c", code: "KeyC", metaKey: true, keyCode: 67 };
+  expect(fireEvent.keyDown(input, copy)).toBe(false);
+  fireEvent.keyDown(input, copy);
+  await act(() => Promise.resolve());
+  fireEvent.keyDown(input, copy);
+  expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith("当前分支\nworktree");
+  expect(writeToPty).not.toHaveBeenCalled();
+  expect(input).toHaveFocus();
+  fireEvent.keyDown(input, { key: "c", keyCode: 67, ctrlKey: true });
+  expect(writeToPty).toHaveBeenCalledExactlyOnceWith("running-cli", new Uint8Array([3]));
+});
+
+it("handles native Copy once without a second write through the desktop bridge", async () => {
+  const { term, write, writeClipboardText } = await openLiveTerminal("alternate");
+  term.focus();
+  await write(programSelection("program text"));
+  const clipboardData = { setData: vi.fn() };
+  expect(fireEvent.copy(term.textarea!, { clipboardData })).toBe(false);
+  expect(fireEvent.copy(term.textarea!, { clipboardData })).toBe(true);
+  expect(clipboardData.setData).toHaveBeenCalledExactlyOnceWith("text/plain", "program text");
+  expect(writeClipboardText).not.toHaveBeenCalled();
+});
+
+it("allows retry after clipboard failure and keeps newer program selections during an in-flight copy", async () => {
+  const { term, write, writeClipboardText } = await openLiveTerminal("alternate");
+  const copy = () => fireEvent.keyDown(term.textarea!, { key: "Process", code: "KeyC", metaKey: true, keyCode: 229 });
+  term.focus();
+  writeClipboardText.mockRejectedValueOnce(new Error("unavailable"));
+  await write(programSelection("first"));
+  copy();
+  expect(await ui.findByText("Could not copy to the clipboard")).toBeVisible();
+  let finish!: () => void;
+  writeClipboardText.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+  copy();
+  await write(programSelection("second"));
+  finish();
+  await act(() => Promise.resolve());
+  copy();
+  expect(writeClipboardText.mock.calls).toEqual([["first"], ["first"], ["second"]]);
+});
+
+it("prioritizes the terminal selection and never copies stale or replaced program text", async () => {
+  const { term, write, writeClipboardText } = await openLiveTerminal();
+  const input = term.textarea!;
+  const copy = { key: "c", code: "KeyC", metaKey: true, keyCode: 67 };
+  term.focus();
+  await write("\r\nlocal" + programSelection("remote"));
+  term.select(0, term.buffer.active.baseY + term.buffer.active.cursorY, 5);
+  fireEvent.keyDown(input, copy);
+  expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith("local");
+  term.clearSelection();
+  fireEvent.keyDown(input, copy);
+  expect(writeClipboardText).toHaveBeenCalledTimes(1);
+  await write(programSelection("expired"));
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+  fireEvent.keyDown(input, copy);
+  expect(writeClipboardText).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["normal", "Tab", 9],
+  ["normal", "Tab", 229],
+  ["alternate", "Process", 229],
+  ["alternate", "Tab", 0],
+] as const)("sends one completion Tab to the SSH CLI (%s, %s, %i)", async (buffer, key, keyCode) => {
+  const { term, write, writeToPty } = await openLiveTerminal(buffer, { sessionKind: "ssh" });
+  await write("\x1b[?2004h> \x1b[2msuggestion\x1b[0m");
+  const textarea = term.textarea!;
+  term.focus();
+  const options = { key, code: "Tab", keyCode };
+  const allowDefault = fireEvent.keyDown(textarea, options);
+  fireEvent.keyPress(textarea, { key: "Tab", code: "Tab", charCode: 9 });
+  fireEvent.keyUp(textarea, options);
+  // Let any duplicate queued behind the first asynchronous write drain.
+  await Promise.resolve();
+  expect(writeToPty).toHaveBeenCalledExactlyOnceWith("running-cli", new Uint8Array([9]));
+  expect(allowDefault).toBe(false);
+  expect(textarea).toHaveFocus();
+});
+
+it("leaves Tab to active IME candidates and preserves Ctrl+Tab and Shift+Tab", async () => {
+  const { term, writeToPty } = await openLiveTerminal("normal", { sessionKind: "ssh" });
+  const textarea = term.textarea!;
+  const tab = { key: "Tab", code: "Tab", keyCode: 9 };
+  fireEvent.compositionStart(textarea);
+  fireEvent.compositionUpdate(textarea, { data: "zhong" });
+  fireEvent.keyDown(textarea, { ...tab, keyCode: 229 });
+  fireEvent.compositionEnd(textarea, { data: "" });
+  expect(fireEvent.keyDown(textarea, { ...tab, ctrlKey: true })).toBe(false);
+  expect(writeToPty).not.toHaveBeenCalled();
+  fireEvent.keyDown(textarea, { ...tab, shiftKey: true });
+  expect(writeToPty).toHaveBeenCalledExactlyOnceWith("running-cli", new Uint8Array([27, 91, 90]));
+});
+
+describe("terminal input boundaries", () => {
+  const safe = { level: "readOnly", categories: [], reasons: [], requiresExplicitConfirmation: false } as const;
+  async function setup(overrides: Partial<QuickCommand> = {}, split = false) {
+    saveQuickCommands([{ id: "fixture", name: "Fixture", category: "Test", command: "echo test", sendEnter: true, parameters: [], ...overrides }]);
+    saveQuickBarVisible(true);
+    onTestFinished(() => {
+      localStorage.removeItem("nodalstudio:terminal:quick-commands-v1");
+      localStorage.removeItem("nodalstudio:terminal:quick-bar-visible-v1");
+    });
+    const classify = vi.fn<NonNullable<TerminalPlatform["classifyCommand"]>>().mockResolvedValue({ ...safe, categories: [], reasons: [] });
+    const { term, spawn, write, writeToPty, terminals } = await openLiveTerminal("normal", { classifyCommand: classify });
+    await write(`\x1b[?1000l\x1b[?1006l${osc133("D;0")}${osc133("A")}project> `);
+    if (split) {
+      fireEvent.keyDown(term.textarea!, { key: "d", code: "KeyD", keyCode: 68, metaKey: true });
+      await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+      fireEvent.click(ui.getByRole("button", { name: /Toggle Broadcast Sync/ }));
+    }
+    const active = terminals.at(-1) as WorkspaceTerminal;
+    writeToPty.mockClear();
+    const writes = () => writeToPty.mock.calls.map(([id, data]) =>
+      [id, typeof data === "string" ? data : new TextDecoder().decode(data)]);
+    const chip = () => fireEvent.click(ui.getByRole("button", { name: "Fixture" }));
+    return { active, classify, chip, writes, writeToPty, spawn };
+  }
+
+  it.each(["Insert only", "Run command"])("keeps a secret in the source pane for %s", async (action) => {
+    const { chip, writes, classify } = await setup({
+      command: "echo {{param.note}}", parameters: [{ name: "note", label: "Note", kind: "secret", required: true }],
+    }, true);
+    chip();
+    fireEvent.change(ui.getByLabelText(/Note/), { target: { value: "fixture-only" } });
+    fireEvent.click(ui.getByRole("button", { name: action }));
+    await waitFor(() => expect(writes()).toEqual([["pane-2", "echo fixture-only" + (action === "Run command" ? "\r" : "")]]));
+    if (action === "Run command") expect(classify).toHaveBeenCalledWith("echo fixture-only", false, false);
+    else {
+      expect(classify).not.toHaveBeenCalled();
+      expect(ui.getByText("Isolated (not syncing)")).toBeVisible();
+    }
+  });
+
+  it("sends a non-secret command once to each pane after the source acknowledges it", async () => {
+    const { chip, writes, writeToPty } = await setup({}, true);
+    let finish!: () => void;
+    writeToPty.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    chip();
+    await waitFor(() => expect(writes()).toEqual([["pane-2", "echo test\r"]]));
+    finish();
+    await waitFor(() => expect(writes()).toEqual([["pane-2", "echo test\r"], ["running-cli", "echo test\r"]]));
+  });
+
+  it("invalidates the previous risk decision after editing a parameter", async () => {
+    const { chip, classify, writes } = await setup({
+      command: "echo {{param.note}}", parameters: [{ name: "note", label: "Note", kind: "text", defaultValue: "before" }],
+    });
+    classify.mockResolvedValueOnce({ level: "highRisk", requiresExplicitConfirmation: true, reasons: [], categories: [] });
+    chip();
+    await act(async () => {
+      fireEvent.click(ui.getByRole("button", { name: "Run command" }));
+      await classify.mock.results[0].value;
+    });
+    expect(ui.getByRole("button", { name: "Confirm execution" })).toBeVisible();
+    expect(writes()).toEqual([]);
+    fireEvent.change(ui.getByLabelText("Note"), { target: { value: "after" } });
+    expect(ui.queryByRole("button", { name: "Confirm execution" })).toBeNull();
+    fireEvent.click(ui.getByRole("button", { name: "Run command" }));
+    await waitFor(() => expect(writes()).toEqual([["running-cli", "echo after\r"]]));
+    expect(classify.mock.calls.map(([command]) => command)).toEqual(["echo before", "echo after"]);
+  });
+
+  it("cancels a pending check when the selected terminal changes", async () => {
+    const { classify, chip, spawn, writes } = await setup();
+    let finish!: () => void;
+    classify.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ...safe, categories: [], reasons: [] });
+    }));
+    chip();
+    expect(classify).toHaveBeenCalledOnce();
+    fireEvent.click(ui.getByRole("button", { name: "New Terminal" }));
+    await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+    await act(() => { finish(); return Promise.resolve(); });
+    expect(writes()).toEqual([]);
+  });
+
+  it("keeps a draft intact and never submits a failed assessment", async () => {
+    const { classify, chip, writes, active } = await setup();
+    classify.mockRejectedValueOnce(new Error("offline"));
+    chip();
+    expect(await ui.findByText(/Could not check command risk/)).toBeVisible();
+    expect(writes()).toEqual([]);
+    fireEvent.click(ui.getByRole("button", { name: "Cancel" }));
+    await act(() => { commitText(active.textarea!, "draft"); return Promise.resolve(); });
+    chip();
+    expect(await ui.findByText(/draft present/)).toBeVisible();
+    expect(writes()).toEqual([["running-cli", "draft"]]);
+  });
+
+  it("respects confirmation and risk checks from the palette", async () => {
+    const { active, classify, writes } = await setup({ confirmAlways: true });
+    classify.mockResolvedValue({ level: "highRisk", requiresExplicitConfirmation: true, reasons: ["Review fixture"], categories: [] });
+    fireEvent.keyDown(active.textarea!, { key: "p", keyCode: 80, metaKey: true, shiftKey: true });
+    const palette = ui.getByRole("textbox", { name: "Terminal Command Palette" });
+    fireEvent.change(palette, { target: { value: "!Fixture" } });
+    fireEvent.keyDown(palette, { key: "Enter", keyCode: 13 });
+    expect(writes()).toEqual([]);
+    fireEvent.click(ui.getByRole("button", { name: "Run command" }));
+    expect(await ui.findByText("Review fixture")).toBeVisible();
+    expect(writes()).toEqual([]);
+    fireEvent.click(ui.getByRole("button", { name: "Confirm execution" }));
+    expect(writes()).toEqual([["running-cli", "echo test\r"]]);
+  });
+
+  it("requires bracketed paste for Insert only with a line break", async () => {
+    const { active, chip, writes } = await setup({ command: "echo one\r\necho two", sendEnter: false });
+    chip();
+    expect(ui.getByText(/cannot safely insert/)).toBeVisible();
+    expect(writes()).toEqual([]);
+    await act(() => new Promise<void>((done) => active.write("\x1b[?2004h", done)));
+    fireEvent.click(ui.getByRole("button", { name: "Insert only" }));
+    expect(writes()).toEqual([["running-cli", "\x1b[200~echo one\recho two\x1b[201~"]]);
+  });
+
+  it("mirrors Mac editing keys but keeps automatic cursor replies in their originating pane", async () => {
+    const { active, writes } = await setup({}, true);
+    await act(() => new Promise<void>((done) => active.write("\x1b[6n", done)));
+    expect(writes()).toEqual([["pane-2", "\x1b[1;1R"]]);
+    for (const [key, mods] of [["ArrowLeft", { altKey: true }], ["Backspace", { metaKey: true }]] as const) {
+      fireEvent.keyDown(active.textarea!, { key, ...mods });
+      await act(() => Promise.resolve());
+    }
+    expect(writes().slice(1)).toEqual([["pane-2", "\x1bb"], ["running-cli", "\x1bb"], ["pane-2", "\x15"], ["running-cli", "\x15"]]);
+  });
+
+  it("keeps reviewed pastes and follow-up keys out of sibling shells", async () => {
+    const { active, writes } = await setup({}, true);
+    await act(async () => {
+      fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "one\ntwo", items: [], files: [] } });
+      await Promise.resolve();
+    });
+    const review = within(ui.getByRole("dialog", { name: "Review terminal paste" }));
+    const paste = review.getByRole("button", { name: "Paste text" });
+    await waitFor(() => expect(paste).toBeEnabled());
+    fireEvent.click(paste);
+    await waitFor(() => expect(ui.getByText("Isolated (not syncing)")).toBeVisible());
+    fireEvent.keyDown(active.textarea!, { key: "Enter", keyCode: 13 });
+    await act(() => Promise.resolve());
+    expect(writes()).toEqual([["pane-2", "one\rtwo"], ["pane-2", "\r"]]);
+  });
+
+  it("stops a slow line sender when the user leaves the pane before the first ACK", async () => {
+    const { active, writes, writeToPty, spawn } = await setup();
+    let finish!: () => void;
+    writeToPty.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    await act(async () => {
+      fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "first\nsecond", items: [], files: [] } });
+      await Promise.resolve();
+    });
+    const review = within(ui.getByRole("dialog", { name: "Review terminal paste" }));
+    const line = review.getByRole("button", { name: "Send line by line" });
+    await waitFor(() => expect(line).toBeEnabled());
+    fireEvent.click(line);
+    await waitFor(() => expect(writes()).toEqual([["running-cli", "first\r"]]));
+    fireEvent.click(ui.getByRole("button", { name: "New Terminal" }));
+    await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+    await act(async () => { finish(); await new Promise(resolve => setTimeout(resolve, 130)); });
+    expect(writes()).toEqual([["running-cli", "first\r"]]);
+  });
+
+  it("never broadcasts a queued or subsequent Return after the source fails", async () => {
+    const { active, writeToPty, writes } = await setup({}, true);
+    writeToPty.mockRejectedValueOnce(new Error("fixture"));
+    const enter = () => fireEvent.keyDown(active.textarea!, { key: "Enter", keyCode: 13 });
+    fireEvent.keyDown(active.textarea!, { key: "a", keyCode: 65 });
+    enter();
+    await act(() => Promise.resolve());
+    enter();
+    expect(writes()).toEqual([["pane-2", "a"]]);
+  });
+
+  it.each([229, 0])("recovers idle IME keys with code %i but preserves candidate selection", async (keyCode) => {
+    const { term, writeToPty, write } = await openLiveTerminal("alternate", { sessionKind: "ssh" });
+    const field = term.textarea!;
+    const press = (code: string, shiftKey = false) => fireEvent.keyDown(field, { key: "Process", code, keyCode, shiftKey });
+    fireEvent.compositionStart(field);
+    fireEvent.compositionUpdate(field, { data: "pin" });
+    for (const code of ["Tab", "ArrowDown", "Escape"]) press(code, code === "Tab");
+    fireEvent.compositionEnd(field, { data: "" });
+    press("Enter");
+    expect(writeToPty).not.toHaveBeenCalled();
+    press("Tab", true);
+    for (const code of ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Escape"]) press(code);
+    await write("\x1b[?1h");
+    press("ArrowUp");
+    await act(() => Promise.resolve());
+    expect(writeToPty.mock.calls.map(([, bytes]) => typeof bytes === "string" ? bytes : new TextDecoder().decode(bytes)).join(""))
+      .toBe("\x1b[Z\x1b[A\x1b[B\x1b[D\x1b[C\x1b\x1bOA");
+  });
+});
 
 it("runs an inline AI command only into the original terminal at a confirmed empty prompt", async () => {
   const suggest = vi.fn<NonNullable<TerminalPlatform["suggestInlineAiCommand"]>>().mockResolvedValue({
     command: "pwd", explanation: "Print the working directory", model: "fixture",
     risk: { level: "readOnly", requiresExplicitConfirmation: false, reasons: [], categories: [] },
   });
-  const { term, write, writeToPty } = await openLiveTerminal("normal", false, suggest);
+  const { term, write, writeToPty } = await openLiveTerminal("normal", { suggestInlineAiCommand: suggest });
   act(() => key(term.textarea!, "keydown", "i", 73, { metaKey: true }));
   const prompt = await ui.findByRole("textbox", { name: /Describe a command/ });
   fireEvent.change(prompt, { target: { value: "Show my directory" } });
@@ -642,7 +961,7 @@ it("leaves a missing file without a link", async () => {
 
 it.each(["normal", "alternate"] as const)("opens Markdown from the live %s buffer and restores the terminal viewport", async (buffer) => {
   const { term, element, write, pointAt, click, hover, release, resolveLocalPath, openInCode, file, spawn, kill, writeToPty } =
-    await openLiveTerminal(buffer, true);
+    await openLiveTerminal(buffer, { verifyCursor: true });
   await write("中文 docs/development/plan.md\r\n");
   const viewport = term.buffer.active.viewportY;
   const point = pointAt("docs/development/");
@@ -1231,4 +1550,92 @@ describe("Terminal IME input", () => {
       term.dispose();
     }
   });
+});
+
+it.runIf(process.env.NODAL_TERMINAL_BENCH)("measures paste transforms and bounded history", async () => {
+  const { collapsePasteToSingleLine, stripTrailingNewlines } = await import("./terminal-clipboard");
+  const { term, history, write } = await openHistory();
+  try {
+    term.options.scrollback = 25000;
+    await write(osc133("A") + "build\r\n" + osc133("C") + "HEADER\r\n" + "x".repeat(1_600_000)
+      + "\r\nTAIL\r\n" + osc133("D;1"));
+    const id = history.latestFailedCommand()!.id;
+    const cases: [string, () => string][] = [
+      ["single-line, 16k spaces", () => collapsePasteToSingleLine("a" + " ".repeat(16384) + "b\nc")],
+      ["trim, 16k newlines", () => stripTrailingNewlines("a" + "\n".repeat(16384) + "b\n")],
+      ["single-line, typical", () => collapsePasteToSingleLine("echo one\n  echo two\n".repeat(20))],
+      ["8k excerpt, 20k wrapped rows", () => {
+        const output = history.readCommandOutput(id, { maxChars: 8000 });
+        if (!output.ok) throw Error(output.reason);
+        return output.text;
+      }],
+    ];
+    for (const [name, run] of cases) {
+      let sink = 0;
+      const result = run();
+      const samples = Array.from({ length: 7 }, () => {
+        let n = 0;
+        const start = performance.now();
+        do { sink += run().length; n++; } while (performance.now() - start < 10);
+        return (performance.now() - start) / n;
+      }).sort((a, b) => a - b);
+      process.stdout.write(JSON.stringify({ name, medianMs: samples[3], length: result.length }) + "\n");
+      expect(sink).toBeGreaterThan(0);
+    }
+  } finally { term.dispose(); }
+}, 60_000);
+
+it("omits a huge soft-wrapped logical line without leaking its tail or affecting full copy", async () => {
+  const { term, history, write } = await openHistory();
+  try {
+    term.options.scrollback = 4000;
+    const line = "PASSWORD=" + "z".repeat(100000);
+    await write(osc133("A") + "test\r\n" + osc133("C") + "first\r\n" + line + "\r\nlast\r\n" + osc133("D;1"));
+    const id = history.latestFailedCommand()!.id;
+    const readLine = vi.spyOn(term.buffer.normal, "getLine");
+    const output = history.readCommandOutput(id, { maxChars: 1000 });
+    expect(readLine.mock.calls.length).toBeLessThan(100);
+    if (!output.ok) throw Error(output.reason);
+    expect(output.text).toMatch(/^first\n… .*lines omitted.*\nlast/);
+    expect(output.text.length).toBeLessThanOrEqual(1000);
+    expect(output.text).not.toContain("zzz");
+    expect(history.copyLastOutput()).toContain(line);
+  } finally { term.dispose(); }
+});
+
+it("reviews an embedded end-of-paste marker even when bracketed paste is enabled", async () => {
+  const { term, write, writeToPty } = await openLiveTerminal("alternate", { sessionKind: "ssh" });
+  await write("\x1b[?2004h");
+  fireEvent.paste(term.textarea!, { clipboardData: { getData: () => "safe\x1b[201~\rnext", items: [], files: [] } });
+  expect(await ui.findByText(/Hidden control characters/)).toBeVisible();
+  expect(writeToPty).not.toHaveBeenCalled();
+});
+
+it.runIf(process.env.NODAL_TERMINAL_BENCH)("measures a live workspace parsing 500 short commands", async () => {
+  const { term, write } = await openLiveTerminal();
+  const batch = (osc133("A") + "$ echo ok\r\n" + osc133("C;cmd=echo%20ok") + "ok\r\n" + osc133("D;0")).repeat(500);
+  await write(osc133("D;0") + batch);
+  const samples: number[] = [];
+  for (let i = 0; i < 7; i++) {
+    const start = performance.now();
+    await write(batch);
+    samples.push(performance.now() - start);
+  }
+  expect(term.buffer.active.getLine(term.buffer.active.baseY + term.buffer.active.cursorY - 1)?.translateToString(true)).toBe("ok");
+  process.stdout.write(JSON.stringify({ name: "500 commands", medianMs: samples.sort((a, b) => a - b)[3] }) + "\n");
+}, 60_000);
+
+it("refreshes history when details reopens and never shows another tab's commands", async () => {
+  const { details, write, spawn } = await openLiveTerminal();
+  await write(osc133("D;0") + osc133("A") + "$ inspect\r\n" + osc133("C;cmd=inspect") + "hello\r\n" + osc133("D;0"));
+  expect(ui.queryByText("inspect", { selector: ".terminal-command-history-label" })).toBeNull();
+  details(true);
+  expect(await ui.findByText("inspect", { selector: ".terminal-command-history-label" })).toBeVisible();
+  fireEvent.click(ui.getByRole("button", { name: "New Terminal" }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+  expect(ui.queryByText("inspect", { selector: ".terminal-command-history-label" })).toBeNull();
+  fireEvent.click(ui.getAllByRole("tab")[0]);
+  expect(await ui.findByText("inspect", { selector: ".terminal-command-history-label" })).toBeVisible();
+  details(false);
+  expect(ui.queryByText("inspect", { selector: ".terminal-command-history-label" })).toBeNull();
 });

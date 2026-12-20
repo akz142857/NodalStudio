@@ -14,7 +14,7 @@ export interface DetectedLocalPreviewPort {
 // Strips ANSI CSI / OSC escape sequences before scanning terminal text.
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[@-Z\\-_])/g;
-const LOCAL_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0):(\d{2,5})(?:\/[^\s"'<>)\]}]*|)/gi;
+const LOCAL_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0):(\d{2,5})(?![\w@])(?:\/[^\s"'<>)\]}]*|)/gi;
 const TRAILING_PUNCT_RE = /[.,;:!?)'"\]}>]+$/;
 const MAX_TRACKED_PORTS = 24;
 
@@ -29,16 +29,19 @@ export function stripAnsiSequences(text: string): string {
 }
 
 export function extractLocalPreviewUrlsFromText(text: string): Array<{ url: string; port: number }> {
-  if (!text || (!text.includes("http://") && !text.includes("https://") && !text.includes("HTTP://"))) {
-    return [];
-  }
-  const clean = stripAnsiSequences(text);
+  return extractCleanUrls(stripAnsiSequences(text), 0);
+}
+
+function extractCleanUrls(clean: string, previousLength: number) {
+  if (!/https?:\/\//i.test(clean)) return [];
   const results: Array<{ url: string; port: number }> = [];
   const seen = new Set<string>();
   LOCAL_URL_RE.lastIndex = 0;
 
   let match: RegExpExecArray | null;
   while ((match = LOCAL_URL_RE.exec(clean)) !== null) {
+    // A previous URL must not resurrect a failed probe on unrelated output.
+    if (LOCAL_URL_RE.lastIndex <= previousLength) continue;
     const raw = match[0].replace(TRAILING_PUNCT_RE, "");
     const port = Number.parseInt(match[1] ?? "", 10);
     if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
@@ -68,7 +71,7 @@ export function createLocalPreviewStreamScanner(): {
       if (!chunk) return [];
       const windowText = tail + chunk;
       const cleanWindow = stripAnsiSequences(windowText);
-      const found = extractLocalPreviewUrlsFromText(cleanWindow);
+      const found = extractCleanUrls(cleanWindow, tail.length);
       tail = cleanWindow.length > STREAM_SCANNER_TAIL_CHARS
         ? cleanWindow.slice(-STREAM_SCANNER_TAIL_CHARS)
         : cleanWindow;
@@ -112,7 +115,7 @@ class LocalPreviewPortsStore {
     const next = [...this.entries];
 
     for (const item of urls) {
-      const key = `${item.port}:${normWorktree ?? meta.terminalSessionId}`;
+      const key = `${item.port}:${meta.terminalSessionId}`;
       const existingIdx = next.findIndex((e) => e.port === item.port && e.terminalSessionId === meta.terminalSessionId);
       if (existingIdx >= 0) {
         const existing = next[existingIdx];
@@ -136,12 +139,13 @@ class LocalPreviewPortsStore {
           detectedAt: now,
           alive: true,
         });
+        if (next.length > MAX_TRACKED_PORTS) next.pop();
         changed = true;
       }
     }
 
     if (changed) {
-      this.entries = next.slice(0, MAX_TRACKED_PORTS);
+      this.entries = next;
       this.emit();
     }
   }

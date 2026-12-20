@@ -965,7 +965,8 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 .terminal-remote-files-error > .ds-button { margin: 0 var(--ds-space-2) var(--ds-space-1); }
 
 .terminal-remote-files-tree[data-remote-drop-active],
-.terminal-remote-files-tree [data-remote-drop-active] {
+.terminal-remote-files-tree [data-remote-drop-active],
+.terminal-remote-files-document[data-remote-drop-active] {
   outline: 2px solid var(--ds-accent);
   outline-offset: -2px;
   background: var(--ds-accent-soft);
@@ -2373,6 +2374,8 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 .terminal-palette-row {
   display: flex;
+  flex-shrink: 0;
+  scroll-margin-block: var(--ds-space-1);
   align-items: center;
   gap: var(--ds-space-2);
   width: 100%;
@@ -2387,6 +2390,13 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 .terminal-palette-row[data-selected="true"] {
   background: color-mix(in srgb, var(--ds-accent) 14%, var(--ds-surface));
+}
+
+@media (forced-colors: active) {
+  .terminal-palette-row[aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 .terminal-palette-row-body {

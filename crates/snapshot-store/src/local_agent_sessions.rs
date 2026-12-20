@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+#[cfg(test)]
+use sqlx::SqlitePool;
+use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::{LocalSnapshotStore, SnapshotStoreError};
@@ -51,7 +53,17 @@ pub struct SessionUpdate {
     pub verified_native_age: bool,
 }
 
-pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStoreError> {
+#[cfg(test)]
+async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStoreError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    ensure_tables_in(&mut tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn ensure_tables_in(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<(), SnapshotStoreError> {
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS local_agent_sessions (
             local_session_id TEXT PRIMARY KEY NOT NULL, repository_id TEXT NOT NULL,
@@ -84,34 +96,33 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
          CREATE TABLE IF NOT EXISTS local_agent_legacy_claims (
             legacy_key TEXT PRIMARY KEY NOT NULL, repository_id TEXT NOT NULL
          );",
-    ).execute(pool).await?;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    ).execute(&mut **tx).await?;
     let has_identity: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_agent_sessions') WHERE name='worktree_id')")
-        .fetch_one(&mut *tx).await?;
+        .fetch_one(&mut **tx).await?;
     if !has_identity {
         sqlx::query("ALTER TABLE local_agent_sessions ADD COLUMN worktree_id TEXT")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("UPDATE local_agent_sessions SET source='history'")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     let has_state: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_agent_sessions') WHERE name='state')",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     if !has_state {
         sqlx::query("ALTER TABLE local_agent_sessions ADD COLUMN state INTEGER NOT NULL DEFAULT 0")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
     let has_pipeline_mode: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_agent_sessions') WHERE name='pipeline_read_only')",
-    ).fetch_one(&mut *tx).await?;
+    ).fetch_one(&mut **tx).await?;
     if !has_pipeline_mode {
         sqlx::query("ALTER TABLE local_agent_sessions ADD COLUMN pipeline_read_only INTEGER NOT NULL DEFAULT 0")
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
         // Older releases opened native conversations without linking the originating run.
         sqlx::query(
             "UPDATE local_agent_sessions AS s SET pipeline_read_only=1
@@ -123,15 +134,14 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), SnapshotStore
                   AND json_extract(r.start_json, '$.profile')=s.profile
                   AND json_extract(r.result_json, '$.providerSessionId')=s.provider_session_id
              )"
-        ).execute(&mut *tx).await?;
+        ).execute(&mut **tx).await?;
     }
     let has_native_archive: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_agent_sessions') WHERE name='native_archived')")
-        .fetch_one(&mut *tx).await?;
+        .fetch_one(&mut **tx).await?;
     if !has_native_archive {
         sqlx::query("ALTER TABLE local_agent_sessions ADD COLUMN native_archived INTEGER NOT NULL DEFAULT 0")
-            .execute(&mut *tx).await?;
+            .execute(&mut **tx).await?;
     }
-    tx.commit().await?;
     Ok(())
 }
 
@@ -806,8 +816,53 @@ async fn replace_observed_session(
         .await?;
     sqlx::query("UPDATE local_agent_handoffs SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
         .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
-    sqlx::query("UPDATE local_project_memory SET source_session_id=? WHERE repository_id=? AND source_session_id=?")
-        .bind(to).bind(&retained.repository_id).bind(from).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE local_project_memory SET source_session_id=?
+         WHERE repository_id=? AND source_session_id=? AND source_session_id<>''
+           AND NOT EXISTS (
+             SELECT 1 FROM local_project_memory_sources AS ms
+             WHERE ms.memory_id = local_project_memory.id
+               AND ms.repository_id = local_project_memory.repository_id
+               AND ms.source_kind <> 'session'
+           )",
+    )
+    .bind(to)
+    .bind(&retained.repository_id)
+    .bind(from)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE local_project_memory_sources SET source_ref=?
+         WHERE repository_id=? AND source_kind='session' AND source_ref=?",
+    )
+    .bind(to)
+    .bind(&retained.repository_id)
+    .bind(from)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM local_project_context_sessions
+         WHERE repository_id=? AND local_session_id=?
+           AND EXISTS (
+             SELECT 1 FROM local_project_context_sessions
+             WHERE repository_id=? AND local_session_id=?
+           )",
+    )
+    .bind(&retained.repository_id)
+    .bind(from)
+    .bind(&retained.repository_id)
+    .bind(to)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE local_project_context_sessions SET local_session_id=?
+         WHERE repository_id=? AND local_session_id=?",
+    )
+    .bind(to)
+    .bind(&retained.repository_id)
+    .bind(from)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("DELETE FROM local_agent_sessions WHERE local_session_id=?")
         .bind(from)
         .execute(&mut **tx)

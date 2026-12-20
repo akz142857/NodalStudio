@@ -135,13 +135,19 @@ impl ProviderFailure {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativeToolOutcome {
-    category: String,
-    phase: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    exit_code: Option<i32>,
+    pub(crate) event_id: Option<String>,
+    pub(crate) category: String,
+    pub(crate) phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail_digest: Option<String>,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -159,12 +165,24 @@ impl NativeTurnEvidence {
     }
 
     fn record_tools(&mut self, activities: &[AgentCliToolActivity]) {
+        use sha2::{Digest as _, Sha256};
         self.tool_outcomes = activities
             .iter()
-            .map(|activity| NativeToolOutcome {
-                category: activity.category.clone(),
-                phase: activity.phase,
-                exit_code: activity.exit_code,
+            .map(|activity| {
+                let detail_digest = activity
+                    .detail
+                    .as_deref()
+                    .or(activity.output.as_deref())
+                    .filter(|text| !text.is_empty())
+                    .map(|text| format!("{:x}", Sha256::digest(text.as_bytes())));
+                NativeToolOutcome {
+                    event_id: (!activity.id.is_empty()).then(|| activity.id.clone()),
+                    category: activity.category.clone(),
+                    phase: activity.phase,
+                    exit_code: activity.exit_code,
+                    label: (!activity.label.is_empty()).then(|| activity.label.clone()),
+                    detail_digest,
+                }
             })
             .collect();
     }
@@ -514,6 +532,9 @@ pub(crate) struct RunAgentCliTurnInput {
     pub handoff_id: Option<String>,
     #[cfg(not(feature = "mac-app-store"))]
     pub project_memory_repo_key: Option<String>,
+    #[cfg(not(feature = "mac-app-store"))]
+    #[serde(default)]
+    pub project_context_binding: Option<super::project_context::ProjectContextTurnBinding>,
     #[serde(default)]
     pub sandbox_mode: Option<String>,
     #[serde(default)]
@@ -2985,18 +3006,39 @@ pub(crate) async fn prepare_agent_chat(
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn set_lead_demand(
+    app: AppHandle,
     state: tauri::State<'_, crate::AppState>,
+    project_path: String,
     repo: String,
     tool: AgentNativeToolKind,
     request_id: String,
     waiting: bool,
 ) -> Result<(), String> {
+    #[cfg(not(feature = "mac-app-store"))]
+    {
+        super::agent_orchestrator_mcp::pipeline::verify_project(&app, &project_path, &repo)?;
+        if waiting {
+            let _ = super::agent_orchestrator_mcp::pipeline::follow_up::cancel_active_assessments_for_repo(
+                Some(&app),
+                &repo,
+                None,
+            );
+        }
+    }
+    #[cfg(feature = "mac-app-store")]
+    let _ = (&app, &project_path);
     state
         .store
         .pipeline_demand(&repo, tool.id(), &request_id, waiting)
         .await
-        .map_err(crate::safe_store_error)
+        .map_err(crate::safe_store_error)?;
+    #[cfg(not(feature = "mac-app-store"))]
+    if !waiting && let Some(orch) = app.try_state::<AgentOrchestratorState>() {
+        orch.wake_follow_up();
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -3029,6 +3071,14 @@ async fn admit_lead_turn(
     };
     if !input.tool.supports_pipeline() {
         return Err("invalid_input::Unsupported pipeline engine.".into());
+    }
+    if kind == "chat" {
+        let _ =
+            super::agent_orchestrator_mcp::pipeline::follow_up::cancel_active_assessments_for_repo(
+                Some(app),
+                repo,
+                None,
+            );
     }
     let state = app.state::<AppState>();
     let reserve = || {
@@ -3273,6 +3323,38 @@ async fn run_admitted_turn(
             } else {
                 None
             };
+            let trusted_repo_key = input
+                .discussion_repo
+                .clone()
+                .or_else(|| input.project_memory_repo_key.clone())
+                .or_else(|| {
+                    target_handoff
+                        .as_ref()
+                        .map(|pack| pack.task_repo_key.clone())
+                })
+                .or_else(|| {
+                    let project_dir = input.native_session.as_ref().map_or_else(
+                        || Path::new(&input.worktree_path),
+                        |b| Path::new(&b.project_path),
+                    );
+                    app.state::<crate::code_view::review::ReviewState>()
+                        .agent_project_repo_key(&app, project_dir)
+                });
+            verify_outbound_project_context(
+                &store,
+                &OutboundContextCheck {
+                    tool: input.tool,
+                    worktree_path: &input.worktree_path,
+                    repo_key: trusted_repo_key.as_deref(),
+                    native_session: input.native_session.as_ref(),
+                    project_memory_repo_key: input.project_memory_repo_key.as_deref(),
+                    project_context_binding: input.project_context_binding.as_ref(),
+                    attached_database_source_id: input.attached_database_source_id,
+                    verified_session: verified_session.as_ref(),
+                    target_handoff: target_handoff.as_ref(),
+                },
+            )
+            .await?;
             if handoff_delivery.is_none()
                 && let Some(target) = &verified_session
                 && target.provider_session_id.is_none()
@@ -3463,6 +3545,162 @@ async fn run_admitted_turn(
         }
         result
     }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+struct OutboundContextCheck<'a> {
+    tool: AgentNativeToolKind,
+    worktree_path: &'a str,
+    repo_key: Option<&'a str>,
+    native_session: Option<&'a NativeSessionExecution>,
+    project_memory_repo_key: Option<&'a str>,
+    project_context_binding: Option<&'a super::project_context::ProjectContextTurnBinding>,
+    attached_database_source_id: Option<Uuid>,
+    verified_session: Option<&'a LocalAgentSession>,
+    target_handoff: Option<&'a snapshot_store::agent_handoffs::LocalAgentHandoff>,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn verify_resumed_session_context(
+    store: &snapshot_store::LocalSnapshotStore,
+    check: &OutboundContextCheck<'_>,
+    target: &LocalAgentSession,
+    project_dir: &Path,
+    policy_revision: i64,
+) -> Result<(), String> {
+    let repo_key_opt = check
+        .project_memory_repo_key
+        .or_else(|| check.target_handoff.map(|pack| pack.task_repo_key.as_str()))
+        .or(check.repo_key);
+    let task_paths =
+        if let (Some(repo_key), Some(task_id)) = (repo_key_opt, target.task_id.as_deref()) {
+            // Fail closed when a task-bound session's task cannot be loaded; never widen scope to `[]`.
+            super::agent_handoffs::task_context_paths(store, repo_key, task_id).await?
+        } else if let Some(ctx_binding) = check.project_context_binding {
+            super::project_context::normalize_focus_paths(&ctx_binding.paths)
+        } else {
+            Vec::new()
+        };
+    let current_scope_key = super::project_context::encode_scope_key(&task_paths);
+    let live = super::project_context::compute_task_material_snapshot(
+        store,
+        &target.repository_id,
+        repo_key_opt,
+        project_dir,
+        &task_paths,
+    )
+    .await?;
+    if let Some(pack) = check.target_handoff
+        && store
+            .handoff_has_revoked_memory(pack)
+            .await
+            .map_err(crate::safe_store_error)?
+    {
+        return Err(
+            "session_context_invalidated::Cannot resume this handoff conversation because a referenced project decision changed or was revoked. Start a new constrained conversation."
+                .into(),
+        );
+    }
+    if live.has_applicable_needs_review {
+        return Err(
+            "session_context_invalidated::Cannot resume this conversation because a confirmed project decision or source needs re-verification. Start a new constrained conversation."
+                .into(),
+        );
+    }
+    if let Some(reason) = store
+        .check_project_context_session_invalidated(
+            &target.repository_id,
+            &target.local_session_id,
+            &current_scope_key,
+            policy_revision,
+            Some(&live.task_material_digest),
+        )
+        .await
+        .map_err(crate::safe_store_error)?
+    {
+        return Err(format!(
+            "session_context_invalidated::Cannot resume this conversation because its bound project context changed ({reason}). Start a new constrained conversation."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn verify_outbound_project_context(
+    store: &snapshot_store::LocalSnapshotStore,
+    check: &OutboundContextCheck<'_>,
+) -> Result<(), String> {
+    let target_engine = engine_name(check.tool);
+    if let Some(target) = check.verified_session {
+        let project_dir = check.native_session.map_or_else(
+            || Path::new(check.worktree_path),
+            |b| Path::new(&b.project_path),
+        );
+        if let Some(ctx_binding) = check.project_context_binding {
+            super::project_context::verify_turn_context_binding(
+                store,
+                &super::project_context::TurnContextTarget {
+                    repository_id: &target.repository_id,
+                    repo_key: check.repo_key,
+                    root: project_dir,
+                    target_engine,
+                },
+                ctx_binding,
+                check.attached_database_source_id,
+            )
+            .await?;
+        }
+        let policy = super::project_context::ensure_engine_sharing_allowed(
+            store,
+            &target.repository_id,
+            target_engine,
+            check.attached_database_source_id,
+        )
+        .await?;
+        if target.provider_session_id.is_some() {
+            verify_resumed_session_context(store, check, target, project_dir, policy.revision)
+                .await?;
+        }
+        return Ok(());
+    }
+
+    // Enforce per-engine sharing policy and live context binding on EVERY non-session outbound
+    // turn (including discussion_only, proposal_stage, and direct worktree turns).
+    let worktree_dir = Path::new(check.worktree_path);
+    if worktree_dir.is_dir() {
+        let scope = super::local_agent_sessions::project_scope(worktree_dir)?;
+        if let Some(ctx_binding) = check.project_context_binding {
+            super::project_context::verify_turn_context_binding(
+                store,
+                &super::project_context::TurnContextTarget {
+                    repository_id: &scope.repository_id,
+                    repo_key: check.repo_key,
+                    root: worktree_dir,
+                    target_engine,
+                },
+                ctx_binding,
+                check.attached_database_source_id,
+            )
+            .await?;
+        } else {
+            let _ = super::project_context::ensure_engine_sharing_allowed(
+                store,
+                &scope.repository_id,
+                target_engine,
+                check.attached_database_source_id,
+            )
+            .await?;
+        }
+    } else {
+        if check.project_context_binding.is_some() {
+            return Err(
+                "context_stale::Cannot verify project context binding because the project directory is unavailable."
+                    .into(),
+            );
+        }
+        ensure_remote_ai_allowed(store, check.attached_database_source_id).await?;
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -4324,14 +4562,46 @@ mod tests {
         assert_eq!(calls[2].detail.as_deref(), Some("false"));
         let mut evidence = NativeTurnEvidence::default();
         evidence.record_tools(&calls);
-        assert_eq!(
-            serde_json::to_value(evidence.tool_outcomes).unwrap(),
-            serde_json::json!([
-                { "category": "file_read", "phase": "completed" },
-                { "category": "command_execution", "phase": "completed", "exitCode": 0 },
-                { "category": "command_execution", "phase": "failed", "exitCode": 1 },
-            ])
-        );
+        let serialized = serde_json::to_value(&evidence.tool_outcomes).unwrap();
+        let arr = serialized.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        let raw_json = serialized.to_string();
+        assert!(!raw_json.contains("README.md"));
+        assert!(!raw_json.contains("pwd"));
+        assert!(!raw_json.contains("/tmp/nodal-tool-qa"));
+        for (idx, (category, phase, exit_code, event_id, label)) in [
+            ("file_read", "completed", None, "agy:agy-1:2", "read_file"),
+            (
+                "command_execution",
+                "completed",
+                Some(0),
+                "agy:agy-1:4",
+                "run_command",
+            ),
+            (
+                "command_execution",
+                "failed",
+                Some(1),
+                "agy:agy-1:6",
+                "run_command",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = &arr[idx];
+            assert_eq!(item["category"], category);
+            assert_eq!(item["phase"], phase);
+            assert_eq!(
+                item.get("exitCode").and_then(serde_json::Value::as_i64),
+                exit_code
+            );
+            assert_eq!(item["eventId"], event_id);
+            assert_eq!(item["label"], label);
+            let digest = item["detailDigest"].as_str().unwrap();
+            assert_eq!(digest.len(), 64);
+            assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 
     #[test]
@@ -5600,5 +5870,220 @@ mod tests {
         interrupt_then_kill_child(&mut stubborn, std::time::Duration::from_millis(120), false)
             .await;
         assert!(stubborn.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    async fn seed_context_policy_and_brief(
+        store: &LocalSnapshotStore,
+        repo: &str,
+    ) -> snapshot_store::project_memory::ProjectBrief {
+        use snapshot_store::project_memory::{ProjectBrief, ProjectSharingPolicy};
+
+        store
+            .save_project_sharing_policy(
+                &ProjectSharingPolicy {
+                    allowed_engines: vec!["codex".into()],
+                    allow_project_docs: true,
+                    updated_at: 100,
+                    ..ProjectSharingPolicy::default_for(repo)
+                },
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let brief = ProjectBrief {
+            repository_id: repo.to_owned(),
+            repo_key: Some("proj".into()),
+            goal: "Initial goal".into(),
+            principles: "Keep invariant A".into(),
+            scope_summary: "src/".into(),
+            exclusions: String::new(),
+            revision: 0,
+            updated_at: 100,
+        };
+        store.save_project_brief(&brief, Some(0)).await.unwrap();
+        brief
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[tokio::test]
+    async fn outbound_context_check_blocks_ts_race_drift_and_revocation() {
+        use snapshot_store::project_memory::{ProjectBrief, ProjectSharingPolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let root_str = root.to_string_lossy().into_owned();
+        let repo = crate::commands::local_agent_sessions::project_scope(root)
+            .unwrap()
+            .repository_id;
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let brief = seed_context_policy_and_brief(&store, &repo).await;
+
+        let resolved = crate::commands::project_context::resolve_project_context_core(
+            &store,
+            &repo,
+            root,
+            &crate::commands::project_context::ResolveProjectContextInput {
+                project_root: root_str.clone(),
+                repo_key: Some("proj".into()),
+                topic: Some("t1".into()),
+                task_id: None,
+                task_revision: None,
+                paths: vec!["src/app.ts".into()],
+                purpose: crate::commands::project_context::ContextPurpose::Discussion,
+                engine: "codex".into(),
+                budget_bytes: None,
+                local_session_id: None,
+                current_instruction: Some("Discuss".into()),
+                required_constraints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let binding = crate::commands::project_context::ProjectContextTurnBinding {
+            task_material_digest: resolved.task_material_digest.clone(),
+            policy_revision: resolved.policy_revision,
+            paths: vec!["src/app.ts".into()],
+        };
+        let check = OutboundContextCheck {
+            tool: AgentNativeToolKind::Codex,
+            worktree_path: &root_str,
+            repo_key: Some("proj"),
+            native_session: None,
+            project_memory_repo_key: None,
+            project_context_binding: Some(&binding),
+            attached_database_source_id: None,
+            verified_session: None,
+            target_handoff: None,
+        };
+        verify_outbound_project_context(&store, &check)
+            .await
+            .expect("matching non-session binding must succeed");
+
+        store
+            .save_project_brief(
+                &ProjectBrief {
+                    goal: "Changed goal".into(),
+                    updated_at: 200,
+                    ..brief
+                },
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let drift_err = verify_outbound_project_context(&store, &check)
+            .await
+            .expect_err("stale TS binding after brief edit must block send");
+        assert!(drift_err.starts_with("context_stale::"));
+
+        store
+            .save_project_sharing_policy(
+                &ProjectSharingPolicy {
+                    allowed_engines: Vec::new(),
+                    updated_at: 300,
+                    ..ProjectSharingPolicy::default_for(&repo)
+                },
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let revoked_err = verify_outbound_project_context(&store, &check)
+            .await
+            .expect_err("policy revocation between resolve and send must block");
+        assert!(revoked_err.starts_with("sharing_blocked::"));
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[tokio::test]
+    async fn outbound_context_check_invalidates_resumed_session_on_material_drift() {
+        use snapshot_store::local_agent_sessions::LocalAgentSessionState;
+        use snapshot_store::project_memory::ProjectBrief;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let root_str = root.to_string_lossy().into_owned();
+        let repo = crate::commands::local_agent_sessions::project_scope(root)
+            .unwrap()
+            .repository_id;
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let brief = seed_context_policy_and_brief(&store, &repo).await;
+
+        let resolved = crate::commands::project_context::resolve_project_context_core(
+            &store,
+            &repo,
+            root,
+            &crate::commands::project_context::ResolveProjectContextInput {
+                project_root: root_str.clone(),
+                repo_key: Some("proj".into()),
+                topic: None,
+                task_id: None,
+                task_revision: None,
+                paths: Vec::new(),
+                purpose: crate::commands::project_context::ContextPurpose::Implementation,
+                engine: "codex".into(),
+                budget_bytes: None,
+                local_session_id: Some("sess-resume-1".into()),
+                current_instruction: None,
+                required_constraints: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::commands::project_context::record_session_context_binding(
+            &store,
+            "sess-resume-1",
+            &[],
+            &resolved,
+        )
+        .await
+        .unwrap();
+        let session = LocalAgentSession {
+            local_session_id: "sess-resume-1".into(),
+            repository_id: repo,
+            engine: "codex".into(),
+            profile: "default".into(),
+            provider_session_id: Some("prov-1".into()),
+            source: "nodal".into(),
+            title: "Resume check".into(),
+            cwd: Some(root_str.clone()),
+            worktree_path: Some(root_str.clone()),
+            worktree_id: None,
+            branch: None,
+            role_id: None,
+            task_id: None,
+            compare_run_id: None,
+            pipeline_read_only: false,
+            updated_at: 200,
+            state: LocalAgentSessionState::Active,
+        };
+        let resume_check = OutboundContextCheck {
+            tool: AgentNativeToolKind::Codex,
+            worktree_path: &root_str,
+            repo_key: Some("proj"),
+            native_session: None,
+            project_memory_repo_key: None,
+            project_context_binding: None,
+            attached_database_source_id: None,
+            verified_session: Some(&session),
+            target_handoff: None,
+        };
+        verify_outbound_project_context(&store, &resume_check)
+            .await
+            .expect("unchanged bound session must resume");
+        store
+            .save_project_brief(
+                &ProjectBrief {
+                    goal: "Changed goal".into(),
+                    updated_at: 300,
+                    ..brief
+                },
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let resume_err = verify_outbound_project_context(&store, &resume_check)
+            .await
+            .expect_err("resumed session must invalidate when bound material digest drifts");
+        assert!(resume_err.starts_with("session_context_invalidated::"));
     }
 }

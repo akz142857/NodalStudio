@@ -1,0 +1,131 @@
+{
+  "date": "2026-12-18",
+  "platform": "macOS 27.3 arm64",
+  "application": "Nodal Studio 1.9.7 Community debug",
+  "baseCommit": "8bc89ed8ffc7db01517ccfdcb2c72ef8320fbefa",
+  "localChanges": true,
+  "windowsTested": false,
+  "simulated": [
+    "50-turn renderer discussion and proposal IPC",
+    "model replies in unit tests"
+  ],
+  "nativeRuns": {
+    "beforeFinalHardening": [
+      "P1_QA seeded=true dev=antigravity reviewer=codex",
+      "P0_QA dual_window=verified main_redeemed=true peer_rejected=true lead_requests=1 chat_task=lead-76117bb1-567d-419b-8ad5-d730ad82f5ae",
+      "P0_QA ENQUEUED entry=p0_chat task=lead-76117bb1-567d-419b-8ad5-d730ad82f5ae dev=antigravity reviewer=codex",
+      "P0_QA ENQUEUED entry=p0_board task=task-bf81e362-4eb3-4803-8b45-1a746080ab52 dev=antigravity reviewer=codex",
+      "P1_QA engine=antigravity mode=write confirmed_present=true candidate_absent=true",
+      "RUNTIME Antigravity reused=false",
+      "P1_QA engine=antigravity mode=write confirmed_present=true candidate_absent=true",
+      "RUNTIME Antigravity reused=false",
+      "P1_QA engine=codex mode=read_only confirmed_present=true candidate_absent=true",
+      "RUNTIME Codex reused=false",
+      "P1_QA engine=codex mode=read_only confirmed_present=true candidate_absent=true",
+      "RUNTIME Codex reused=false",
+      "P0_QA chat_task=lead-76117bb1-567d-419b-8ad5-d730ad82f5ae board_task=task-bf81e362-4eb3-4803-8b45-1a746080ab52 dev=antigravity reviewer=codex budget=2 primary_dirty=0 verified=true",
+      "P1_QA_SUMMARY writer_verified=true reviewer_verified=true",
+      "STRESS p0_qa Ok(Ok(()))"
+    ],
+    "finalBuild": [
+      "P1_QA seeded=true dev=antigravity reviewer=codex",
+      "P0_QA dual_window=verified main_redeemed=true peer_rejected=true lead_requests=1 chat_task=lead-1760a4d3-8118-4a2d-984a-b34acb03d9fc",
+      "P0_QA ENQUEUED entry=p0_chat task=lead-1760a4d3-8118-4a2d-984a-b34acb03d9fc dev=antigravity reviewer=codex",
+      "P0_QA ENQUEUED entry=p0_board task=task-36331f36-ce5d-4d10-961c-300cd2e86318 dev=antigravity reviewer=codex",
+      "P1_QA engine=antigravity mode=write confirmed_present=true candidate_absent=true",
+      "RUNTIME Antigravity reused=false",
+      "P1_QA engine=antigravity mode=write confirmed_present=true candidate_absent=true",
+      "RUNTIME Antigravity reused=false",
+      "P1_QA engine=codex mode=read_only confirmed_present=true candidate_absent=true",
+      "RUNTIME Codex reused=false",
+      "P1_QA engine=codex mode=read_only confirmed_present=true candidate_absent=true",
+      "RUNTIME Codex reused=false",
+      "P0_QA chat_task=lead-1760a4d3-8118-4a2d-984a-b34acb03d9fc board_task=task-36331f36-ce5d-4d10-961c-300cd2e86318 dev=antigravity reviewer=codex budget=2 primary_dirty=0 verified=true",
+      "P1_QA_SUMMARY writer_verified=true reviewer_verified=true",
+      "STRESS p0_qa Ok(Ok(()))"
+    ]
+  },
+  "testSummary": {
+    "isolatedFrontend": {
+      "files": 53,
+      "passed": 475,
+      "skipped": 0
+    },
+    "snapshotStore": {
+      "passed": 146,
+      "ignored": 2
+    },
+    "syncEngine": {
+      "passed": 25,
+      "ignored": 0
+    },
+    "desktopFiltered": {
+      "passed": 168,
+      "ignored": 10,
+      "filteredOut": 572
+    },
+    "totalPassedExcludingRepeats": 814
+  },
+  "passedRustCases": [
+    "commands::agent_cli_driver::tests::outbound_context_check_blocks_ts_race_drift_and_revocation",
+    "commands::agent_cli_driver::tests::outbound_context_check_invalidates_resumed_session_on_material_drift",
+    "commands::agent_handoffs::tests::handoff_signature_blocks_disabled_docs_and_brief_edits_and_allows_unchanged_and_legacy_p0",
+    "commands::agent_handoffs::tests::handoff_strict_redaction_scrubs_task_checkpoint_commands_and_paths",
+    "commands::project_context::tests::p1_a1_persisted_decision_survives_restart_engine_switch_and_reaches_four_production_prompts",
+    "commands::project_context::tests::p1_a2_same_basename_projects_path_scoping_unconfigured_and_explicit_empty_revocation",
+    "commands::project_context::tests::p1_a3_revoke_evicts_cache_blocks_session_resume_doc_drift_and_no_hot_swap_after_approval",
+    "commands::project_context::tests::p1_a3_same_task_revision_switches_engines_across_impl_review_rework_and_blocks_approval_and_midflight_drift",
+    "commands::project_context::tests::p1_a3_ts_to_cli_race_window_and_deleted_discussion_source_are_caught_natively",
+    "commands::project_context::tests::p1_a4_bounded_docs_block_external_and_internal_symlinks_nested_ignore_oversized_and_mandatory_budget_overflow",
+    "commands::project_context::tests::p1_a4_locator_header_and_docs_scoping_block_heading_leaks_and_unrelated_docs",
+    "commands::project_context::tests::p1_a4_strict_redaction_overrides_absolute_paths_and_strips_raw_diagnostics_and_scope_key_is_unambiguous",
+    "commands::project_memory::tests::rejects_candidate_supersede_missing_expected_revision_and_self_reported_verified_result",
+    "commands::project_memory::tests::rejects_fabricated_or_cross_repo_discussion_and_verification_refs_while_allowing_manual",
+    "project_memory::tests::p1_02_legacy_insert_project_memory_keeps_v1_compat_without_bypassing_cas",
+    "project_memory::tests::p1_02_model_suggestion_cannot_supersede_or_self_promote",
+    "project_memory::tests::p1_02_supersede_requires_matching_expected_revision",
+    "project_memory::tests::p1_a3_dual_connection_concurrent_cas_supersede_has_single_winner",
+    "project_memory::tests::p1_a5_brief_does_not_consume_memory_budget_and_factory_reset_clears_p1_tables",
+    "project_memory::tests::p1_a5_legacy_v15_upgrade_preserves_memories_handoffs_and_validates_vacuum_backup",
+    "project_memory::tests::p1_a5_non_session_decisions_never_fake_sessions_and_work_with_handoffs_and_session_replace"
+  ],
+  "uiBenchmark": {
+    "environment": "jsdom, alternating isolated exports, corrected topic index on both versions",
+    "topics": 100,
+    "messages": 10000,
+    "samplesPerRun": 40,
+    "unit": "ms",
+    "runs": [
+      {
+        "version": "p0",
+        "echoP95": 16.0606,
+        "switchP95": 28.8621
+      },
+      {
+        "version": "p1",
+        "echoP95": 16.4121,
+        "switchP95": 29.5482
+      },
+      {
+        "version": "p1",
+        "echoP95": 16.5954,
+        "switchP95": 29.51
+      },
+      {
+        "version": "p0",
+        "echoP95": 18.737,
+        "switchP95": 31.355
+      },
+      {
+        "version": "p0",
+        "echoP95": 16.2706,
+        "switchP95": 29.2626
+      },
+      {
+        "version": "p1",
+        "echoP95": 16.0608,
+        "switchP95": 28.5503
+      }
+    ]
+  }
+}

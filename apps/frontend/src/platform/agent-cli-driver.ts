@@ -210,12 +210,19 @@ export interface AgentCliTurnEvent {
   providerSessionId?: string | null;
 }
 
+export interface ProjectContextTurnBinding {
+  taskMaterialDigest: string;
+  policyRevision: number;
+  paths: string[];
+}
+
 export interface RunAgentCliTurnInput {
   discussionOnly?: boolean;
   discussionRepo?: string;
   proposalStage?: boolean;
   handoffId?: string;
   projectMemoryRepoKey?: string;
+  projectContextBinding?: ProjectContextTurnBinding;
   localSessionId?: string;
   runtimeRoleId?: string;
   codexAppServerRunId?: string;

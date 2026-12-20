@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { AgentToolActivity } from "@nodalstudio/agent-renderer";
 import type { AgentNativeTool } from "../components/code-view/agents/agent-types";
 import type { WorkspaceFingerprint } from "./agent-cli-driver";
+import type { UnifiedDeliveryVerdict } from "./delivery-evidence";
 import type { GitHubCheckItem } from "./github";
 import { invoke } from "./desktop-invoke";
 import type { LocalAgentSession } from "./local-agent-sessions";
@@ -59,7 +60,8 @@ interface PipelineContextSource {
 }
 
 export type VerificationStatus = "incomplete" | "environment" | "passed" | "existing" | "regression" | "mixed" | "unstable"
-  | "baseline_failure" | "uncertain" | "missing_evidence" | "reviewed" | "unconfigured" | "unknown";
+  | "baseline_failure" | "uncertain" | "missing_evidence" | "reviewed" | "unconfigured" | "unknown"
+  | "compile_failed" | "skipped";
 export interface PipelinePolicy {
   revision: number;
   autonomy: "L1" | "L2" | "L3" | "L4" | null;
@@ -105,6 +107,8 @@ export interface PipelineEvent {
 
 export interface ProjectPipeline {
   leadRequests?: import("./lead-execution").LeadRequest[];
+  milestones?: import("./agent-milestones").MilestoneGraph[];
+  followUp?: import("./lead-follow-up").LeadFollowUpSnapshot;
   policy?: PipelinePolicy;
   limits: PipelineProjectLimits;
   testCommand?: PipelineTestCommand | null;
@@ -146,6 +150,7 @@ export interface PipelineHandoff {
   headSha: string | null;
   criteria: string[];
   localTestRequired: boolean;
+  verdict?: UnifiedDeliveryVerdict | null;
   steps: {
     runId: string;
     stepId: string;
@@ -203,8 +208,20 @@ export function getAgentPipeline(projectPath: string, repoKey: string, after: nu
   return invoke("get_agent_pipeline", { projectPath, repoKey, after });
 }
 
+// Single-flight deduplication prevents N concurrent callers from triggering
+// duplicate Git worktree scans for the same (projectPath, repoKey, taskId).
+const inFlightHandoffs = new Map<string, Promise<PipelineHandoff | null>>();
+
 export function getAgentPipelineHandoff(projectPath: string, repoKey: string, taskId: string): Promise<PipelineHandoff | null> {
-  return invoke("get_agent_pipeline_handoff", { projectPath, repoKey, taskId });
+  const key = JSON.stringify([projectPath, repoKey, taskId]);
+  const existing = inFlightHandoffs.get(key);
+  if (existing) return existing;
+  const promise = invoke<PipelineHandoff | null>("get_agent_pipeline_handoff", { projectPath, repoKey, taskId })
+    .finally(() => {
+      if (inFlightHandoffs.get(key) === promise) inFlightHandoffs.delete(key);
+    });
+  inFlightHandoffs.set(key, promise);
+  return promise;
 }
 
 export function openAgentPipelineConversation(projectPath: string, repoKey: string, runId: string): Promise<LocalAgentSession> {

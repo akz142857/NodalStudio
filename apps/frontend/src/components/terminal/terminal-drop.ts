@@ -4,11 +4,12 @@ const SAFE_POSIX_WORD_RE = /^[A-Za-z0-9_./:@%+=,-]+$/u;
 
 /**
  * Quotes a local filesystem path for POSIX shells (sh/zsh/bash/fish) using single quotes.
- * Control characters (NUL/CR/LF) are rejected by returning undefined so corrupted paths
+ * Control characters (including tabs and terminal escape sequences) are rejected by returning undefined so corrupted paths
  * are never injected into a live terminal.
  */
 export function quotePosixShellWord(value: string): string | undefined {
-  if (!value || /[\0\r\n]/u.test(value)) return undefined;
+  // eslint-disable-next-line no-control-regex
+  if (!value || /[\x00-\x1f\x7f-\x9f]/u.test(value)) return undefined;
   if (SAFE_POSIX_WORD_RE.test(value)) return value;
   return `'${value.replaceAll("'", "'\\''")}'`;
 }

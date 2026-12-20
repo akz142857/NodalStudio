@@ -1,3 +1,4 @@
+import { createTerminalOutputAcks } from "../terminal/terminal-output";
 import { DIRECT_SUBMIT_ENGINES, engineDefinition } from "../../platform/agent-engine-registry";
 import { createPortal } from "react-dom";
 import type { FitAddon } from "@xterm/addon-fit";
@@ -23,8 +24,9 @@ import {
   type InteractiveCliRuntimeOptions,
 } from "./agent-cli-command";
 import type { TerminalCodeNavigation } from "../terminal/TerminalPane";
-import { attachTerminalContextClick, attachTerminalPointerCopy, registerTerminalProgramClipboard, writeTerminalClipboard } from "../terminal/terminal-clipboard";
-import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult } from "../terminal/terminal-input";
+import { TerminalPasteReview } from "../terminal/TerminalPasteReview";
+import { terminalPasteNeedsReview, attachTerminalContextClick, attachTerminalPointerCopy, registerTerminalProgramClipboard, writeTerminalClipboard } from "../terminal/terminal-clipboard";
+import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult, terminalFallbackKey } from "../terminal/terminal-input";
 import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
 import { TerminalInputPausedBanner } from "../terminal/TerminalInputPausedBanner";
 import { terminalCellAtPoint, terminalPathAtPoint, terminalTextAtRow, type TerminalPath } from "../terminal/terminal-paths";
@@ -128,10 +130,15 @@ export function AgentSessionTerminal({
   const visibleRef = useRef(visible);
   const programClipboardSession = useRef<string | undefined>(undefined);
   const [allowProgramClipboard, setAllowProgramClipboard] = useState(false);
-  const [clipboardFeedback, setClipboardFeedback] = useState<"failed" | "programCopied">();
+  const [clipboardFeedback, setClipboardFeedback] = useState<"failed" | "programCopied" | "pasteFailed" | "changed">();
+  const pasteGeneration = useRef(0);
+  const [pasteReview, setPasteReview] = useState<{ text: string; current: () => boolean }>();
+  const classifyPaste = useCallback((value: string) => terminalApi!.classifyCommand!(value, false, false), [terminalApi]);
 
+  if (!visible && pasteReview) setPasteReview(undefined);
   useLayoutEffect(() => {
     visibleRef.current = visible;
+    if (!visible) pasteGeneration.current++;
   }, [visible]);
 
   useEffect(() => {
@@ -206,6 +213,7 @@ export function AgentSessionTerminal({
     if (!safeText.trim()) return;
     const payload = `\x1b[200~${safeText}\x1b[201~`;
     const writtenRevision = writer.revision;
+    const generation = ++pasteGeneration.current;
     if (composeSubmitTimerRef.current !== null) {
       window.clearTimeout(composeSubmitTimerRef.current);
       composeSubmitTimerRef.current = null;
@@ -216,6 +224,7 @@ export function AgentSessionTerminal({
       if (!mountedRef.current || sessionIdRef.current !== activeSid || inputWriterRef.current !== writer || writer.paused || writer.revision !== writtenRevision) {
         return;
       }
+      if (generation !== pasteGeneration.current || !visibleRef.current) return;
       setComposeDraft("");
       setComposeOpen(false);
       terminalRef.current?.focus();
@@ -225,7 +234,7 @@ export function AgentSessionTerminal({
         if (!mountedRef.current || sessionIdRef.current !== activeSid || inputWriterRef.current !== writer || writer.paused || writer.revision !== writtenRevision) {
           return;
         }
-        writer.write("\r");
+        if (generation === pasteGeneration.current && visibleRef.current) writer.write("\r");
       }, 24);
     });
     if (!queued) {
@@ -249,16 +258,23 @@ export function AgentSessionTerminal({
     }
   }
 
-  const pasteFromClipboard = useCallback(async () => {
+  const pasteFromClipboard = useCallback(async (snapshot?: string) => {
     const term = terminalRef.current;
     const writer = inputWriterRef.current;
-    if (!term || !writer || writer.paused || !sessionIdRef.current || !navigator.clipboard?.readText) return;
+    const sid = sessionIdRef.current;
+    if (!term || !writer || writer.paused || !sid || !visibleRef.current) return;
     const revision = writer.revision;
+    const generation = ++pasteGeneration.current;
+    const current = () => visibleRef.current && sessionIdRef.current === sid && terminalRef.current === term
+      && inputWriterRef.current === writer && writer.revision === revision && pasteGeneration.current === generation;
     try {
-      const text = await navigator.clipboard.readText();
-      if (text && inputWriterRef.current === writer && writer.revision === revision) term.paste(text);
+      const text = snapshot ?? await navigator.clipboard.readText();
+      if (!current()) return;
+      if (!text) setClipboardFeedback("pasteFailed");
+      else if (terminalPasteNeedsReview(text, term)) setPasteReview({ text, current });
+      else term.paste(text);
     } catch {
-      // Clipboard read may be denied.
+      if (current()) setClipboardFeedback("pasteFailed");
     }
   }, []);
 
@@ -333,10 +349,14 @@ export function AgentSessionTerminal({
     const inputWriter = createTerminalInputWriter((bytes) => {
       const sid = sessionIdRef.current;
       return sid ? inputPerf.measureWrite(() => terminalApi.write(sid, bytes)) : Promise.resolve();
-    }, () => setInputPaused(true));
+    }, () => {
+      composeDeliveringRef.current = false;
+      setInputPaused(true);
+    });
     inputWriterRef.current = inputWriter;
 
-    const inputDisposable = listenForTerminalInput(term, apple, (data) => {
+    const inputDisposable = listenForTerminalInput(term, apple, (data, fromKey) => {
+      if (fromKey || !data.startsWith("\x1b")) pasteGeneration.current++;
       if (composeSubmitTimerRef.current !== null) {
         window.clearTimeout(composeSubmitTimerRef.current);
         composeSubmitTimerRef.current = null;
@@ -353,6 +373,12 @@ export function AgentSessionTerminal({
       () => visibleRef.current && settingsRef.current.copyOnSelect, copyText);
 
     term.attachCustomKeyEventHandler((event) => {
+      const fallback = terminalFallbackKey(event, term.modes.applicationCursorKeysMode);
+      if (fallback) {
+        event.preventDefault();
+        term.input(fallback);
+        return false;
+      }
       const composition = terminalCompositionKeyResult(event);
       if (composition !== undefined) return composition;
       if (event.type !== "keydown") return true;
@@ -437,32 +463,7 @@ export function AgentSessionTerminal({
 
     const contextClick = attachTerminalContextClick(container, apple);
 
-    let pendingAckBytes = 0;
-    let ackFlushTimer: ReturnType<typeof setTimeout> | undefined;
-    const ACK_BATCH_THRESHOLD = 16 * 1024;
-    const ACK_BATCH_DELAY_MS = 80;
-    const flushPendingAck = () => {
-      if (ackFlushTimer !== undefined) {
-        clearTimeout(ackFlushTimer);
-        ackFlushTimer = undefined;
-      }
-      if (disposed || pendingAckBytes <= 0) return;
-      const sid = sessionIdRef.current;
-      if (!sid) return;
-      const bytesToAck = pendingAckBytes;
-      pendingAckBytes = 0;
-      void terminalApi.ack(sid, bytesToAck).catch(() => undefined);
-    };
-    const queueAck = (count: number) => {
-      if (disposed || count <= 0) return;
-      pendingAckBytes += count;
-      if (!sessionIdRef.current) return;
-      if (pendingAckBytes >= ACK_BATCH_THRESHOLD) {
-        flushPendingAck();
-      } else if (ackFlushTimer === undefined) {
-        ackFlushTimer = setTimeout(flushPendingAck, ACK_BATCH_DELAY_MS);
-      }
-    };
+    const acks = createTerminalOutputAcks((sid, count, total) => terminalApi.ack(sid, count, total));
 
     const start = async () => {
       setStatus("starting");
@@ -489,10 +490,12 @@ export function AgentSessionTerminal({
                 ? event.bytes
                 : new Uint8Array(event.bytes);
               term.write(bytes, () => {
-                queueAck(bytes.length);
+                acks.parsed(bytes.length);
               });
             } else if (event.kind === "exit") {
               stoppedDuringSpawn = true;
+              acks.dispose();
+              setPasteReview(undefined);
               sessionIdRef.current = null;
               setStatus("exited");
               statusCallbackRef.current?.("exited");
@@ -513,7 +516,7 @@ export function AgentSessionTerminal({
           return;
         }
         sessionIdRef.current = result.sessionId;
-        if (pendingAckBytes > 0) flushPendingAck();
+        acks.bind(result.sessionId);
         setStatus("running");
         statusCallbackRef.current?.("running");
         safeFit();
@@ -538,10 +541,9 @@ export function AgentSessionTerminal({
 
     return () => {
       disposed = true;
-      if (ackFlushTimer !== undefined) {
-        clearTimeout(ackFlushTimer);
-        ackFlushTimer = undefined;
-      }
+      acks.dispose();
+      setPasteReview(undefined);
+      composeDeliveringRef.current = false;
       contextClick.dispose();
       container.removeEventListener(SCOPED_SELECT_ALL_EVENT, handleScopedSelectAll);
       resizeObserver.disconnect();
@@ -661,6 +663,7 @@ export function AgentSessionTerminal({
     const writer = inputWriterRef.current;
     if (!sessionIdRef.current || !writer) return;
     lastInjectSeqRef.current = pendingInject.seq;
+    pasteGeneration.current++;
     const safeText = stripTerminalControlChars(pendingInject.text);
     if (writer.write(`\x1b[200~${safeText}\x1b[201~`)) terminalRef.current?.focus();
   }, [pendingInject]);
@@ -907,9 +910,30 @@ export function AgentSessionTerminal({
           </button>
         </div>
       )}
-      <div ref={hostRef} className="agent-session-xterm" />
+      <div ref={hostRef} className="agent-session-xterm"
+        onCompositionStartCapture={() => { pasteGeneration.current++; }}
+        onPasteCapture={(event) => {
+          const text = event.clipboardData?.getData("text/plain");
+          if (!text) return;
+          event.preventDefault();
+          event.stopPropagation();
+          void pasteFromClipboard(text);
+        }} />
+      {visible && pasteReview && <TerminalPasteReview
+        text={pasteReview.text} image={false} target={cliCommand} allowLineByLine={false}
+        classifyText={terminalApi?.classifyCommand ? classifyPaste : undefined}
+        onChoose={choice => {
+          setPasteReview(undefined);
+          if (choice?.kind === "text") {
+            if (pasteReview.current()) terminalRef.current?.paste(choice.text);
+            else setClipboardFeedback("changed");
+          }
+          terminalRef.current?.focus();
+        }} />}
       {clipboardFeedback && visible && <div className="terminal-toast" role="status">
-        {t(clipboardFeedback === "failed" ? "terminal.copyMode.failed" : "terminal.clipboard.programCopied")}
+        {t(clipboardFeedback === "pasteFailed" ? "terminal.screenshot.clipboardText"
+          : clipboardFeedback === "changed" ? "terminal.screenshot.retryText"
+            : clipboardFeedback === "failed" ? "terminal.copyMode.failed" : "terminal.clipboard.programCopied")}
       </div>}
       {status === "running" && !terminalBlocked && (
         <div className="agent-session-compose-dock" data-open={composeOpen ? "true" : "false"}>
@@ -922,7 +946,10 @@ export function AgentSessionTerminal({
                 value={composeDraft}
                 placeholder={t("agentsWorkspace.cliCompose.placeholder", { tool: cliCommand })}
                 aria-label={t("agentsWorkspace.cliCompose.toggle")}
-                onChange={(event) => setComposeDraft(event.currentTarget.value)}
+                onChange={(event) => {
+                  pasteGeneration.current++;
+                  setComposeDraft(event.currentTarget.value);
+                }}
                 onKeyDown={(event) => {
                   if (isKeyboardComposing(event.nativeEvent, event.currentTarget)) return;
                   const mod = usesAppleKeyboard() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;

@@ -94,10 +94,12 @@ struct Model {
 }
 
 impl LocalSnapshotStore {
-    pub(super) async fn initialize_relationship_batches(&self) -> Result<()> {
-        sqlx::query("CREATE TABLE IF NOT EXISTS relationship_review_batches (id TEXT PRIMARY KEY NOT NULL, source_id TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL)").execute(&self.pool).await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS relationship_review_batches_source ON relationship_review_batches(source_id, created_at DESC)").execute(&self.pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS relationship_review_versions (source_id TEXT NOT NULL, item_key TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(source_id,item_key))").execute(&self.pool).await?;
+    pub(super) async fn initialize_relationship_batches_in(
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<()> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS relationship_review_batches (id TEXT PRIMARY KEY NOT NULL, source_id TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT NOT NULL)").execute(&mut *conn).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS relationship_review_batches_source ON relationship_review_batches(source_id, created_at DESC)").execute(&mut *conn).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS relationship_review_versions (source_id TEXT NOT NULL, item_key TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(source_id,item_key))").execute(&mut *conn).await?;
         // Cover every writer, including individual edits, imports, and delete/recreate cycles.
         for (table, column, prefix) in [
             ("logical_relationships", "id", "logical:"),
@@ -108,7 +110,7 @@ impl LocalSnapshotStore {
             ),
         ] {
             for (event, record) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
-                sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER IF NOT EXISTS review_version_{table}_{event} AFTER {event} ON {table} BEGIN INSERT INTO relationship_review_versions(source_id,item_key,version) VALUES ({record}.source_id,'{prefix}' || {record}.{column},1) ON CONFLICT(source_id,item_key) DO UPDATE SET version=version+1; END"))).execute(&self.pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER IF NOT EXISTS review_version_{table}_{event} AFTER {event} ON {table} BEGIN INSERT INTO relationship_review_versions(source_id,item_key,version) VALUES ({record}.source_id,'{prefix}' || {record}.{column},1) ON CONFLICT(source_id,item_key) DO UPDATE SET version=version+1; END"))).execute(&mut *conn).await?;
             }
         }
         Ok(())

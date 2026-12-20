@@ -4,7 +4,7 @@ import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRe
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { DOCS_CONTEXT_LIMIT } from "../docs/sources";
 import { useDocSuggestions } from "./use-doc-suggestions";
-import { checkDocs, snapshotDoc, type DocSource, DocsContext } from "../docs/handoff";
+import { checkDocs, snapshotDoc, type DocSource, type DocTaskReturnTarget, DocsContext } from "../docs/handoff";
 import { HandoffReview } from "./HandoffReview";
 import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -69,7 +69,7 @@ import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
 import { isDesktopRecordStoreAvailable } from "../../platform/workspace-records";
 import { codeReviewCreateManagedWorktree } from "../../platform/github";
-import { getAgentPipeline, getAgentPipelineHandoff, updateAgentPipeline, type PipelineCiFailure, type PipelineHandoff } from "../../platform/agent-pipeline";
+import { getAgentPipeline, getAgentPipelineHandoff, onAgentPipelineChange, updateAgentPipeline, type PipelineCiFailure, type PipelineHandoff } from "../../platform/agent-pipeline";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import type { SearchChoice } from "../SearchSelect";
 import { isKeyboardComposing } from "../keyboard-composition";
@@ -210,7 +210,7 @@ import { TaskMission } from "./TaskMission";
 import { PipelineAutonomyMenu, PipelineSettings } from "./PipelineSettings";
 import { LeadDiscussion, LeadTopics } from "./LeadDiscussion";
 import { execution, type LeadRequest } from "../../platform/lead-execution";
-import { LeadExecution } from "./lead-execution-context";
+import { LeadExecutionBridge } from "./LeadExecutionBridge";
 import { additionalTurns, plannerSlots, applyDiscussionEvent, useDiscussionStatus, useLeadDiscussion } from "./lead-discussion";
 import { confirmedPlanningPrompt } from "./lead-proposal";
 import { ProjectPipelineActivity } from "./PipelineActivity";
@@ -522,6 +522,8 @@ export function AgentsWorkspace({
   onConsumeCreatedDatabase,
   openConversationRequest,
   onConsumeOpenConversation,
+  openTaskRequest,
+  onConsumeOpenTask,
   isLatestSnapshot = true,
   historyPreview = false,
   semantics: workspaceSemantics,
@@ -537,6 +539,7 @@ export function AgentsWorkspace({
   onConsumeWorktreeInspect,
   onOpenWorktreeChanges,
   onOpenModelComparison,
+  onOpenModelSettings,
   onOpenInTerminal,
   onOpenSqlInQuery: onOpenWorkspaceSql,
   onRunInTerminal,
@@ -571,6 +574,8 @@ export function AgentsWorkspace({
   onConsumeCreatedDatabase?: (nonce: number) => void;
   openConversationRequest?: { session: LocalAgentSession; nonce: number } | null;
   onConsumeOpenConversation?: (nonce: number) => void;
+  openTaskRequest?: { repoKey: string; taskId: string; revision: number; title?: string; nonce: number } | null;
+  onConsumeOpenTask?: (nonce: number) => void;
   isLatestSnapshot?: boolean;
   historyPreview?: boolean;
   semantics?: SemanticBundle;
@@ -585,7 +590,11 @@ export function AgentsWorkspace({
   onDismissCheck?: () => void;
   worktreeInspectRequest?: WorktreeInspectRequest | null;
   onConsumeWorktreeInspect?: (nonce: number) => void;
-  onOpenWorktreeChanges?: (path: string, view: "local" | "branch" | "auto") => void;
+  onOpenWorktreeChanges?: (
+    path: string,
+    view: "local" | "branch" | "auto",
+    originTask?: DocTaskReturnTarget,
+  ) => void;
   onOpenModelComparison?: (after: DatabaseSnapshot, changes: SchemaChangeSet) => void;
   onOpenModelSettings?: () => void;
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
@@ -954,6 +963,44 @@ export function AgentsWorkspace({
   if (pipelineView.repoKey !== repoKey) setPipelineView({ repoKey, workers: false, engine: "", status: "" });
   if (pipelineLocation && pipelineLocation.repoKey !== repoKey) setPipelineLocation(null);
   if (locatedConversation && (!visible || locatedConversation.repoKey !== repoKey)) setLocatedConversation(null);
+  const [pipelineSettingsRequest, setPipelineSettingsRequest] = useState<{ section: "tests"; nonce: number } | null>(null);
+  const pipelineSettingsNonce = useRef(0);
+  const openPipelineTestSettings = useCallback(() => {
+    pipelineSettingsNonce.current += 1;
+    setPipelineSettingsRequest({ section: "tests", nonce: pipelineSettingsNonce.current });
+  }, []);
+  const [taskReplanRequest, setTaskReplanRequest] = useState<{ taskId: string; nonce: number } | null>(null);
+  const taskReplanNonce = useRef(0);
+  const [milestoneInspectRequest, setMilestoneInspectRequest] = useState<{
+    repoKey: string;
+    milestoneId: string;
+    nonce: number;
+  } | null>(null);
+  const milestoneInspectNonce = useRef(0);
+  if (milestoneInspectRequest && milestoneInspectRequest.repoKey !== repoKey) {
+    setMilestoneInspectRequest(null);
+  }
+  useEffect(() => {
+    if (!visible || !openTaskRequest) return;
+    onConsumeOpenTask?.(openTaskRequest.nonce);
+    if (openTaskRequest.repoKey !== repoKey) {
+      showToast(t("leadUx.trace.crossProjectBlocked"), "error");
+      return;
+    }
+    const matched = activeRepoTasks.find(
+      (task) => task.repoKey === repoKey && task.id === openTaskRequest.taskId,
+    );
+    if (!matched) {
+      showToast(t("leadUx.trace.missingTarget"), "error");
+      return;
+    }
+    if (matched.revision !== openTaskRequest.revision) {
+      showToast(t("leadUx.trace.revisionChanged"), "ok");
+    }
+    showConversationCanvas(null);
+    selectTask(matched);
+    setPipelineLocation({ repoKey: matched.repoKey, taskId: matched.id });
+  }, [activeRepoTasks, onConsumeOpenTask, openTaskRequest, repoKey, selectTask, showConversationCanvas, showToast, t, visible]);
   const showPipeline = pipelineSupported || (nativeSessionsEnabled && pipelineRuntime.isLoading);
   const pipelineOpen = showPipeline && conversationCanvasRepoKey !== repoKey;
   const pipelineTask = pipelineAvailable && pipelineLocation?.repoKey === repoKey
@@ -1019,6 +1066,23 @@ export function AgentsWorkspace({
     setPipelineLocation(null);
     setDiscussionPref({ key: discussionKey, enabled });
     localStorage.setItem(discussionKey, enabled ? "1" : "0");
+  }
+  function openMilestoneFromActivity(milestoneId?: string | null) {
+    if (!milestoneId) return;
+    const matched = projectPipeline.data?.milestones?.find(
+      item => item.milestone.id === milestoneId && item.milestone.repoKey === repoKey,
+    );
+    if (!matched) {
+      showToast(t("leadUx.milestone.targetMissing"), "error");
+      return;
+    }
+    milestoneInspectNonce.current += 1;
+    setMilestoneInspectRequest({
+      repoKey,
+      milestoneId: matched.milestone.id,
+      nonce: milestoneInspectNonce.current,
+    });
+    switchDiscussion(true, true);
   }
   const pageOffsets = useRef(new Map<string, number>());
   const pageKey = JSON.stringify([repoKey, pipelineTask?.id, pipelineView.workers, pipelineView.archived]);
@@ -3246,13 +3310,14 @@ export function AgentsWorkspace({
     } catch (error) { showToast(parseAgentError(error).message, "error"); }
   }
 
-  async function createConversation(role: AgentRoleRecord, cwd: string, task?: AgentTaskRecord, reveal = true) {
+  async function createConversation(role: AgentRoleRecord, cwd: string, task?: AgentTaskRecord, reveal = true, projectRootOverride?: string) {
     const engine = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
     if (legacyEngines.data?.includes(engine)) { if (reveal) openRoleConversation(role.id); return null; }
-    const session = await saveLocalAgentSession(sessionProjectRoot, { source: "nodal", title: task?.title ?? t("agentsWorkspace.sessions.new"),
+    const targetRoot = projectRootOverride ?? sessionProjectRoot;
+    const session = await saveLocalAgentSession(targetRoot, { source: "nodal", title: task?.title ?? t("agentsWorkspace.sessions.new"),
       engine, roleId: role.id, cwd, worktreePath: cwd, taskId: task?.id, updatedAt: Date.now() });
     if (reveal) selectConversation(session, true);
-    void conversations.reloadLocal();
+    if (!projectRootOverride || projectRootOverride === sessionProjectRoot) void conversations.reloadLocal();
     return session;
   }
 
@@ -3325,11 +3390,12 @@ export function AgentsWorkspace({
     await conversations.reloadLocal();
   }
 
-  async function workerProviderIds(taskId: string | null, path: string, scope: string) {
+  async function workerProviderIds(taskId: string | null, path: string, scope: string, projectRootOverride?: string) {
     const ids: Record<string, string> = {};
     if (!taskId) return ids;
+    const targetRoot = projectRootOverride ?? sessionProjectRoot;
     await Promise.all(availableSpecialists.map(async role => {
-      const worker = await findTaskLocalSession(sessionProjectRoot, taskId, role.id, path, true);
+      const worker = await findTaskLocalSession(targetRoot, taskId, role.id, path, true);
       const tool = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
       if (worker?.engine === tool && worker.providerSessionId) {
         ids[`${scope}:${role.id}:${tool}`] = worker.providerSessionId;
@@ -3355,9 +3421,22 @@ export function AgentsWorkspace({
     catalogs: modelCatalogs, load: loadModelCatalog,
   };
 
-  async function handleStartTaskPipeline(task: AgentTaskRecord, previousPlan?: string, handoff?: PipelineHandoff | null, ci?: PipelineCiFailure, note?: string, revision?: PipelineRevision, leadRun?: string) {
+  async function handleStartTaskPipeline(
+    task: AgentTaskRecord,
+    previousPlan?: string,
+    handoff?: PipelineHandoff | null,
+    ci?: PipelineCiFailure,
+    note?: string,
+    revision?: PipelineRevision,
+    leadRun?: string,
+    projectOverride?: { root: string; repo: string; projectId: string; policyRevision?: number; backgroundMilestone?: boolean },
+  ) {
     if (task.id.startsWith("lead-") && !leadRun) throw new Error(t("execution.bound"));
-    if (task.interactionMode === "review" || !leadSession || !activeProject || task.repoKey !== repoKey) {
+    const targetRoot = projectOverride?.root ?? sessionProjectRoot;
+    const targetRepo = projectOverride?.repo ?? repoKey;
+    const targetProjectId = projectOverride?.projectId ?? activeProject?.id;
+    const isBackgroundMilestone = Boolean(projectOverride?.backgroundMilestone);
+    if (task.interactionMode === "review" || !leadSession || !targetProjectId || !targetRoot || task.repoKey !== targetRepo) {
       throw new Error(t("agentsWorkspace.sessions.leadUnavailable"));
     }
     const leadTool = resolveEffectiveAgentRuntime(leadSession, workspaceDefaults, defaultNativeTool).tool;
@@ -3368,15 +3447,17 @@ export function AgentsWorkspace({
     if (intended && !validCollaboration(intended, teamChoices.engines)) {
       throw new Error(t("agentPipeline.pair.unavailable"));
     }
-    const queue = await getAgentPipeline(sessionProjectRoot, repoKey, 0);
+    const queue = await getAgentPipeline(targetRoot, targetRepo, 0);
     const previousSubmission = queue.plans.find(plan => plan.taskId === task.id);
     if (handoff && (previousSubmission?.planId !== handoff.planId || previousSubmission.planVersion !== handoff.planVersion)) {
       throw new Error(t("agentPipeline.publishStale"));
     }
     let boundTask = task;
     // Code handoffs may already point at the primary checkout. It is never a queue worktree.
-    const primary = changesQuery.data?.git?.worktrees?.find(tree => tree.primary
-      && worktreePathKey(tree.path) === worktreePathKey(task.deviceWorktreePath ?? ""));
+    const primary = !isBackgroundMilestone
+      ? changesQuery.data?.git?.worktrees?.find(tree => tree.primary
+        && worktreePathKey(tree.path) === worktreePathKey(task.deviceWorktreePath ?? ""))
+      : undefined;
     let baseRef = task.baseCommit ?? "HEAD";
     if (primary) {
       if (previousPlan || previousSubmission || task.isWorktreeSnapshot) throw new Error(t("agentPipeline.separateTree"));
@@ -3386,16 +3467,16 @@ export function AgentsWorkspace({
       baseRef = task.targetCommit ?? current.headCommit;
     }
     if (revision) {
-      const latest = (await listAgentTasks(repoKey)).find(item => item.id === task.id);
+      const latest = (await listAgentTasks(targetRepo)).find(item => item.id === task.id);
       const attempts = currentPipelineRuns(queue.runs.filter(run =>
         run.planId === previousPlan && run.planVersion === previousSubmission?.planVersion));
       const safeToEdit = previousSubmission
         ? previousPlan === previousSubmission.planId && handoff && !!latest && !!task.deviceWorktreePath
-          && inCheckout(latest, repoKey, previousSubmission.worktreePath)
+          && inCheckout(latest, targetRepo, previousSubmission.worktreePath)
           && matchesPipelineSubmission(previousSubmission, attempts, handoff)
-          && canEditPipelineRevision(attempts, orchestrationStore.getState().byRepo[repoKey]?.plansById[previousPlan])
+          && canEditPipelineRevision(attempts, orchestrationStore.getState().byRepo[targetRepo]?.plansById[previousPlan])
         : !handoff;
-      if (!safeToEdit || !latest || latest.repoKey !== repoKey || repoKeyRef.current !== repoKey || latest.revision !== task.revision
+      if (!safeToEdit || !latest || latest.repoKey !== targetRepo || (!isBackgroundMilestone && repoKeyRef.current !== targetRepo) || latest.revision !== task.revision
         || latest.stage === "done" || latest.stage !== task.stage || latest.deviceWorktreePath !== task.deviceWorktreePath
         || latest.goal !== task.goal || latest.acceptanceCriteria !== task.acceptanceCriteria
         || JSON.stringify(latest.options) !== JSON.stringify(task.options)) {
@@ -3409,8 +3490,9 @@ export function AgentsWorkspace({
       if (boundTask.deviceWorktreePath && !primary) await saveAgentTask(boundTask);
     }
     if (!boundTask.deviceWorktreePath || primary) {
+      if (isBackgroundMilestone) throw new Error(t("taskEvidence.missingTree"));
       const name = `task-${task.id.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(-48)}`;
-      const worktree = await codeReviewCreateManagedWorktree(activeProject.id, {
+      const worktree = await codeReviewCreateManagedWorktree(targetProjectId, {
         worktreeName: name,
         branchName: `nodal/${name}`,
         baseRef,
@@ -3426,7 +3508,7 @@ export function AgentsWorkspace({
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
     }
     const conversation = leadRun && boundTask.deviceWorktreePath
-      ? await createConversation(leadSession, boundTask.deviceWorktreePath, boundTask, false)
+      ? await createConversation(leadSession, boundTask.deviceWorktreePath, boundTask, false, targetRoot)
       : await handleStartTaskConversation(boundTask, leadSession, false);
     if (!conversation) throw new Error(t("taskEvidence.missingTree"));
     const evidence = previousPlan && handoff?.planId === previousPlan
@@ -3462,14 +3544,16 @@ export function AgentsWorkspace({
         : taskGoalPrompt(boundTask) + checks + guidance,
       forceReadOnlySandbox: true,
       orchestratorModeOverride: "orchestrate",
-      backgroundProjectPath: sessionProjectRoot,
+      backgroundProjectPath: targetRoot,
+      backgroundRepoKey: targetRepo,
+      backgroundPolicyRevision: projectOverride?.policyRevision ?? queue.policy?.revision,
     });
-    const submitted = (await getAgentPipeline(sessionProjectRoot, repoKey, 0)).plans.find(plan => plan.taskId === task.id);
+    const submitted = (await getAgentPipeline(targetRoot, targetRepo, 0)).plans.find(plan => plan.taskId === task.id);
     if (submitted && (submitted.planId !== previousSubmission?.planId || submitted.planVersion !== previousSubmission.planVersion)) return;
     if (result !== "completed") {
       throw new Error(planningError ?? t("agentPipeline.planningRunFailed"));
     }
-    const latestPlans = orchestrationStore.getState().byRepo[repoKey]?.plansById;
+    const latestPlans = orchestrationStore.getState().byRepo[targetRepo]?.plansById;
     const latest = Object.values(latestPlans ?? {}).filter(plan => plan.taskId === task.id)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     if (leadRun) {
@@ -3481,8 +3565,23 @@ export function AgentsWorkspace({
     }
   }
 
-  function openPipelineTask(task: AgentTaskRecord) {
+  function openPipelineTask(task: AgentTaskRecord, intent?: { tab?: "steps" | "verification" | "activity"; openReplan?: boolean }) {
     selectTask(task);
+    if (intent?.tab) {
+      const scope = pipelineDetailScope(repoKey, task.id, pipelineSubmissions.get(task.id)?.submission);
+      setPipelineView(previous => ({
+        ...previous,
+        detail: {
+          scope,
+          tab: intent.tab!,
+          expanded: previous.detail?.scope === scope ? previous.detail.expanded : {},
+        },
+      }));
+    }
+    if (intent?.openReplan) {
+      taskReplanNonce.current += 1;
+      setTaskReplanRequest({ taskId: task.id, nonce: taskReplanNonce.current });
+    }
     setPipelineLocation({ repoKey, taskId: task.id });
   }
 
@@ -3559,31 +3658,57 @@ export function AgentsWorkspace({
   }, [visible, docOffer, docsBridge, waitingForProjectScope, repoKey, pipelineAvailable, pipelineRuntime.isLoading, showToast, t]);
 
   const launching = useRef(new Set<string>());
-  async function launchConfirmed(row: LeadRequest, retry: boolean) {
-    if (!activeProject || pipelineStartBlockedReason || launching.current.has(row.proposal)
-      || repoKeyRef.current !== repoKey) return;
-    const scope = repoKey + ":" + row.taskId;
-    const api = execution(sessionProjectRoot, repoKey, row.proposal);
+  async function launchConfirmed(
+    row: LeadRequest,
+    retry: boolean,
+    projectOverride?: { root: string; repo: string; projectId: string; policyRevision?: number; backgroundMilestone?: boolean },
+  ) {
+    const isMilestone = row.proposal.startsWith("msprop-");
+    const targetRoot = projectOverride?.root ?? sessionProjectRoot;
+    const targetRepo = projectOverride?.repo ?? repoKey;
+    const targetProjectId = projectOverride?.projectId ?? activeProject?.id;
+    const backgroundMilestone = Boolean(projectOverride?.backgroundMilestone && isMilestone);
+    if (!targetProjectId || !targetRoot || pipelineStartBlockedReason || launching.current.has(row.proposal)
+      || (!isMilestone && repoKeyRef.current !== targetRepo)) return;
+    const scope = targetRepo + ":" + row.taskId;
+    const api = execution(targetRoot, targetRepo, row.proposal);
     launching.current.add(row.proposal);
     setPlanningTasks(current => [...current, scope]);
     let attempt: string | undefined;
     let waiting = false;
     try {
-      const { task, run } = await api.start(activeProject.id, retry);
+      const { task, run } = await api.start(targetProjectId, retry);
       attempt = run;
       notifyAgentRecordsChanged();
       void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
-      if (repoKeyRef.current !== repoKey || task.id !== row.taskId || task.revision !== row.taskRevision
+      if ((!isMilestone && repoKeyRef.current !== targetRepo) || task.id !== row.taskId || task.revision !== row.taskRevision
         || !task.deviceWorktreePath || task.options?.autonomy !== pipelineTaskLevel(task.options)) {
         throw new Error(t("execution.stale"));
       }
-      waiting = await handleStartTaskPipeline(task, undefined, undefined, undefined, undefined, undefined, run) === "waiting";
+      waiting = await handleStartTaskPipeline(
+        task,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        run,
+        isMilestone
+          ? {
+            root: targetRoot,
+            repo: targetRepo,
+            projectId: targetProjectId,
+            policyRevision: projectOverride?.policyRevision,
+            backgroundMilestone: backgroundMilestone || repoKeyRef.current !== targetRepo,
+          }
+          : undefined,
+      ) === "waiting";
     } catch (error) {
       setPipelineStartErrors(current => ({ ...current, [scope]: parseAgentError(error).message }));
     } finally {
       if (attempt) await api.finish(attempt, waiting).catch(() => showToast(t("execution.stale"), "error"));
       setPlanningTasks(current => current.filter(item => item !== scope));
-      await projectPipeline.refetch();
+      if (repoKeyRef.current === targetRepo) await projectPipeline.refetch();
       launching.current.delete(row.proposal);
     }
   }
@@ -3603,6 +3728,67 @@ export function AgentsWorkspace({
     for (const row of pending.slice(0, slots)) void resumeConfirmed.current(row, false);
   }, [pipelineAvailable, pipelineStartBlockedReason, legacyEngines.isSuccess, activeProject, projectPipeline.data,
     projectLiveTurns, planningEngine, planningTasks, repoKey, discussion.data, discussionStatus]);
+
+  // Keep authorized milestone subtasks progressing across saved background projects
+  // even after switching the active Code project (never affects normal non-milestone tasks).
+  const planningTasksRef = useRef(planningTasks);
+  useLayoutEffect(() => { planningTasksRef.current = planningTasks; });
+  useEffect(() => {
+    if (!pipelineAvailable || pipelineStartBlockedReason || !legacyEngines.isSuccess || !planningEngine || !supportsPipelineLead(planningEngine)) return;
+    const leadEngine = planningEngine;
+    const backgroundProjects = savedProjects.filter(
+      project => Boolean(project.path && project.reviewKey && project.reviewKey !== repoKey),
+    );
+    if (!backgroundProjects.length) return;
+    let cancelled = false;
+    async function pollBackgroundMilestones(targetRepoFilter?: string) {
+      for (const saved of backgroundProjects) {
+        if (cancelled) return;
+        const savedRepo = saved.reviewKey;
+        if (!savedRepo || (targetRepoFilter && targetRepoFilter !== savedRepo)) continue;
+        try {
+          const pipeline = await getAgentPipeline(saved.path, savedRepo, 0);
+          if (cancelled) return;
+          const hasAuthorizedMilestone = pipeline.milestones?.some(
+            m => m.milestone.authorizedRevision != null && !m.milestone.paused && !m.milestone.cancelled && !m.milestone.frozen,
+          );
+          if (!hasAuthorizedMilestone) continue;
+          const pending = pipeline.leadRequests?.filter(
+            row => row.proposal.startsWith("msprop-") && row.state === "pending" && !launching.current.has(row.proposal),
+          );
+          if (!pending?.length) continue;
+          const planning = planningTasksRef.current.filter(scope => scope.startsWith(savedRepo + ":")).length;
+          const slots = plannerSlots(pipeline, leadEngine, [], planning, undefined);
+          for (const row of pending.slice(0, slots)) {
+            void resumeConfirmed.current(row, false, {
+              root: saved.path,
+              repo: savedRepo,
+              projectId: saved.id,
+              policyRevision: pipeline.policy?.revision,
+              backgroundMilestone: true,
+            });
+          }
+        } catch {
+          // Ignore temporarily inaccessible background project folders.
+        }
+      }
+    }
+    void pollBackgroundMilestones();
+    let unlisten: (() => void) | undefined;
+    void onAgentPipelineChange(changedRepo => {
+      if (cancelled) return;
+      if (!changedRepo || changedRepo !== repoKey) {
+        void pollBackgroundMilestones(changedRepo || undefined);
+      }
+    }).then(fn => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [pipelineAvailable, pipelineStartBlockedReason, legacyEngines.isSuccess, planningEngine, savedProjects, repoKey]);
 
   function renderPipelineDecisions(taskId: string) {
     const decisions = pipelineDecisions.get(taskId);
@@ -3627,9 +3813,17 @@ export function AgentsWorkspace({
     const decisions = pipelineDecisions.get(task.id);
     const approvalId = decisions?.find(decision => decision.kind === "plan_approval")?.planId;
     const humanQuestion = decisions?.some(decision => decision.kind === "human_question");
+    const taskOrigin: DocTaskReturnTarget = {
+      repo: task.repoKey,
+      taskId: task.id,
+      revision: task.revision,
+      title: task.title,
+    };
     return <TaskMission key={task.id} task={task} repoKey={repoKey} runs={runs} fullPage={fullPage}
       worktreeName={selectedLocalSession?.taskId === task.id ? sessionGitWorktree?.branch ?? selectedLocalSession.branch : undefined}
-      onOpenCodeDiff={inProject ? onOpenWorktreeChanges : undefined}
+      onOpenCodeDiff={inProject && onOpenWorktreeChanges
+        ? (path, view) => onOpenWorktreeChanges(path, view, taskOrigin)
+        : undefined}
       onOpenModelComparison={onOpenModelComparison}
       pipeline={pipelineAvailable && inProject ? {
         pipeline: projectPipeline,
@@ -3657,7 +3851,14 @@ export function AgentsWorkspace({
             showTaskConversation(target.roleId, target.activity);
           };
         },
-        onOpenChanges: onOpenWorktreeChanges ? path => onOpenWorktreeChanges(path, "auto") : undefined,
+        onOpenChanges: onOpenWorktreeChanges
+          ? path => onOpenWorktreeChanges(path, "auto", taskOrigin)
+          : undefined,
+        onOpenTestSettings: openPipelineTestSettings,
+        onOpenModelSettings,
+        onRedetectTools: () => void redetectTools(),
+        initialReplanNonce: taskReplanRequest?.taskId === task.id ? taskReplanRequest.nonce : undefined,
+        onConsumeReplan: nonce => setTaskReplanRequest(current => current?.nonce === nonce ? null : current),
         onOpenDraftPr: task.externalRef?.kind === "issue" && !task.externalRef.linkedPrNumber && !offlineMode
           ? proof => openDraftPr(task, proof) : undefined,
         onRelatedTask: fullPage ? (created, start) => {
@@ -3879,12 +4080,16 @@ Task: `
     leadRun?: string;
     onPlanningResult?: (run: AgentRunRecord) => void;
     backgroundProjectPath?: string;
+    backgroundRepoKey?: string;
+    backgroundPolicyRevision?: number;
     compareBaseCommit?: string;
     compareRunId?: string;
     queued?: QueuedTurnContext;
     reviewedDocsPrompt?: string;
     composerDraft?: QueuedMessageDraft;
   }): Promise<QueuedTurnResult | undefined> {
+    const turnRepoKey = params.backgroundRepoKey ?? repoKey;
+    const turnProjectRoot = params.backgroundProjectPath ?? sessionProjectRoot;
     const queued = params.queued;
     const turnRuntime = resolveEffectiveAgentRuntime(params.session, workspaceDefaults, defaultNativeTool);
     if (!queued && !installedTools.includes(turnRuntime.tool)) return;
@@ -4008,7 +4213,7 @@ Task: `
     const effectiveExternalRef = turnGitHubMeta?.externalRef ?? activeRole.externalRef ?? null;
     const initialRun: GitHubLinkedAgentRunRecord = {
       id: runId,
-      repoKey,
+      repoKey: turnRepoKey,
       taskId: turnTaskId,
       taskRevision: turnTask?.revision ?? turnGitHubMeta?.taskRevision ?? null,
       ...(effectiveExternalRef ? { externalRef: effectiveExternalRef } : {}),
@@ -4047,9 +4252,9 @@ Task: `
     const turnStartedAtMs = Date.now();
     if (isLeadRole) {
       activeLeadRunsRef.current.set(runId, {
-        projectRoot: useIndex ? sessionProjectRoot : undefined,
+        projectRoot: useIndex ? turnProjectRoot : undefined,
         runId,
-        repoKey,
+        repoKey: turnRepoKey,
         worktreePath: effectiveWorktreePath,
         leadSessionId: liveId,
         taskId: turnTaskId,
@@ -4090,7 +4295,7 @@ Task: `
     turnsStore.getState().startTurn({
       requestId,
       runId,
-      repoKey,
+      repoKey: turnRepoKey,
       workspaceScopeKey: effectiveScopeKey,
       sessionId: liveId, roleId: activeRole.id,
       pipelinePlanningTaskId: params.backgroundProjectPath ? turnTaskId ?? undefined : undefined,
@@ -4103,7 +4308,7 @@ Task: `
       toolsUsed: [],
       startedAtMs: turnStartedAtMs,
     });
-    if (repoKeyRef.current === repoKey) setRuns((prev) => [...prev, initialRun]);
+    if (repoKeyRef.current === turnRepoKey) setRuns((prev) => [...prev, initialRun]);
     let waitingForCliResult = false;
     let turnResult: QueuedTurnResult = "failed";
     let preflightFailure: QueuePauseReason | undefined;
@@ -4172,7 +4377,7 @@ Task: `
         }
       }
       if (turnTaskId && (conversation?.taskId || queued)) {
-        turnTask = await findSessionTask(sessionProjectRoot, turnTask?.repoKey ?? repoKey, turnTaskId, conversation?.localSessionId);
+        turnTask = await findSessionTask(turnProjectRoot, turnTask?.repoKey ?? turnRepoKey, turnTaskId, conversation?.localSessionId);
         if (!turnTask) {
           preflightFailure = "worktree";
           throw new Error(t("taskEvidence.missingTask"));
@@ -4246,15 +4451,15 @@ Task: `
           compareRunId: conversation?.compareRunId ?? params.compareRunId ?? repoCompareRuns.find(run => run.candidates.some(c => c.sessionId === activeRole.id))?.id,
           repoKey: initialRun.repoKey, runId, updatedAt: turnStartedAtMs,
         };
-        const saved = await saveLocalAgentSession(sessionProjectRoot, input);
+        const saved = await saveLocalAgentSession(turnProjectRoot, input);
         input.localSessionId = saved.localSessionId;
         if (!conversation && !queued && !turnTaskId && !params.handoffId && !params.reviewHandoff
           && !params.compareRunId && !params.backgroundProjectPath && !turnDbSourceId && !enableBrowserMcp
           && !isLeadOrchestrated && !docAttachments.length && effectiveCliSandbox !== "full_access"
           && !stopRequested.current.has(requestId)) {
-          prepareAgentChat(sessionProjectRoot, saved.localSessionId, requestId, effectiveTurnTool, launchOptions, codexPilot);
+          prepareAgentChat(turnProjectRoot, saved.localSessionId, requestId, effectiveTurnTool, launchOptions, codexPilot);
         }
-        runBindings.current.set(runId, { root: sessionProjectRoot, input });
+        runBindings.current.set(runId, { root: turnProjectRoot, input });
         if (!conversation && params.consumeComposerDraft) {
           const persistedKey = `${repoKey}:session:${saved.localSessionId}`;
           setLeadPrefs(prefs => {
@@ -4312,12 +4517,12 @@ Task: `
         if (!validCollaboration(collaboration, teamChoices.engines)) throw new Error(t("agentPipeline.pair.unavailable"));
         orchestrationTeam = [activeRole, ...assignedWorkers(turnTask, t)];
       } else if (params.backgroundProjectPath && supportsEnforcedReadOnly(effectiveTurnTool)) {
-        const stored = await listAgentRoles(repoKey);
+        const stored = await listAgentRoles(turnRepoKey);
         const freshWorkers = stored.filter(role => role.createdBy === "system" && role.id.startsWith("nodal-pipeline-")
           && !availableTeam.some(member => member.id === role.id)
           && installedTools.includes(resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool));
         orchestrationTeam = [...orchestrationTeam, ...freshWorkers];
-        const missing = missingPipelineRoles(orchestrationTeam, stored, repoKey, effectiveTurnTool, workspaceDefaults, t);
+        const missing = missingPipelineRoles(orchestrationTeam, stored, turnRepoKey, effectiveTurnTool, workspaceDefaults, t);
         await Promise.all(missing.map(role => saveAgentRole(role)));
         orchestrationTeam = [...orchestrationTeam, ...missing];
       }
@@ -4332,7 +4537,7 @@ Task: `
           nativeTools,
           defaultNativeTool,
           workspaceDefaults,
-          providerSessionIdBySession: useIndex ? await workerProviderIds(turnTaskId, effectiveWorktreePath, effectiveScopeKey) : providerSessionIdBySession,
+          providerSessionIdBySession: useIndex ? await workerProviderIds(turnTaskId, effectiveWorktreePath, effectiveScopeKey, turnProjectRoot) : providerSessionIdBySession,
           sessionScopeKey: (id) => `${effectiveScopeKey}:${id}`,
           orchestratorMode: effectiveOrchestratorMode,
           autonomyLevel: params.backgroundProjectPath ? pipelineTaskLevel(turnTask?.options) : autonomyLevel,
@@ -4344,7 +4549,7 @@ Task: `
       if (orchestrationConfig && params.backgroundProjectPath) {
         if (collaboration) orchestrationConfig.collaboration = collaboration;
         orchestrationConfig.backgroundTaskRevision = turnTask?.revision;
-        orchestrationConfig.backgroundPolicyRevision = policy?.revision;
+        orchestrationConfig.backgroundPolicyRevision = params.backgroundPolicyRevision ?? policy?.revision;
       }
 
       const hasStaticDbContext = Boolean(turnDbContext?.markdown.trim() && turnDbSourceId);
@@ -4381,7 +4586,7 @@ Task: `
         prompt: fullPrompt,
         providerSessionId: useIndex ? conversation?.providerSessionId ?? null
           : queued ? queued.providerSessionId() : providerSessionIdBySession[`${scopedSessionKey}:${effectiveTurnTool}`] ?? null,
-        nativeSession: conversation && (conversation.providerSessionId || conversation.taskId) ? { projectPath: sessionProjectRoot, localSessionId: conversation.localSessionId } : undefined,
+        nativeSession: conversation && (conversation.providerSessionId || conversation.taskId) ? { projectPath: turnProjectRoot, localSessionId: conversation.localSessionId } : undefined,
         ...launchOptions,
         orchestration: orchestrationConfig,
         attachedDatabaseSourceId,
@@ -6139,18 +6344,44 @@ Task: `
               pending={changePolicy.isPending} onChange={changeProjectLevel} />
             {changePolicy.isError && <span role="alert">{t("agentPipeline.settings.notSaved")}</span>}
             <PipelineSettings key={repoKey} projectName={projectName} projectPath={sessionProjectRoot}
-              installedTools={nativeToolsLoaded ? installedTools : undefined} repoKey={repoKey} pipeline={projectPipeline} />
+              installedTools={nativeToolsLoaded ? installedTools : undefined} repoKey={repoKey} pipeline={projectPipeline}
+              requestedSection={pipelineSettingsRequest}
+              onConsumeRequest={nonce => setPipelineSettingsRequest(current => current?.nonce === nonce ? null : current)} />
           </div>}
         </header>}
         {/* Session Canvas */}
         {showPipeline && <div className="agents-pipeline-slot" inert={drawerCoversStage}>
-          <LeadExecution.Provider value={pipelineAvailable && projectPipeline.data && policy ? {
-            repo: repoKey, root: sessionProjectRoot, pipeline: projectPipeline.data, level: pipelineLevel,
-            current: () => repoKeyRef.current === repoKey, tasks: pipelineTasksById, open: openPipelineTask,
-            approvals: new Set([...pipelineDecisions].filter(([, decisions]) => decisions.some(d => d.kind === "plan_approval")).map(([id]) => id)),
-            retry: row => void launchConfirmed(row, true), refresh: () => void projectPipeline.refetch(),
-            errors: pipelineStartErrors, changes: onOpenWorktreeChanges ? path => onOpenWorktreeChanges(path, "auto") : undefined,
-          } : null}>
+          <LeadExecutionBridge
+            enabled={pipelineAvailable}
+            repoKey={repoKey}
+            root={sessionProjectRoot}
+            pipeline={projectPipeline.data}
+            policy={policy}
+            level={pipelineLevel}
+            allRepoTasks={activeRepoTasks}
+            approvals={new Set([...pipelineDecisions].filter(([, decisions]) => decisions.some(d => d.kind === "plan_approval")).map(([id]) => id))}
+            availableEngines={teamChoices.engines}
+            teamChoices={teamChoices}
+            isCurrentRepo={() => repoKeyRef.current === repoKey}
+            onOpenTask={openPipelineTask}
+            onRetryRequest={row => void launchConfirmed(row, true)}
+            onRefresh={() => void projectPipeline.refetch()}
+            errors={pipelineStartErrors}
+            onOpenChanges={onOpenWorktreeChanges
+              ? (path, originTask) => onOpenWorktreeChanges(path, "auto", originTask)
+              : undefined}
+            onOpenModelSettings={onOpenModelSettings}
+            onOpenTestSettings={openPipelineTestSettings}
+            onOpenProjectSelector={() => {
+              if (library) {
+                setSidebarOpen?.(true);
+                openProjectsView();
+              } else {
+                void handleOpenProjectFolder();
+              }
+            }}
+            onRedetectTools={() => void redetectTools()}
+          >
           {canDiscuss && discussion.data && <LeadDiscussion key={discussionKey} store={discussion.data} open={discussionOpen}
             repoKey={repoKey} engines={installedTools.filter(tool => !legacyEngines.data?.includes(tool))}
             inputId={discussionInputId} name={leadSession?.label ?? t("lead.chat")} lead={pipelineLeadAvailable && legacyEngines.isSuccess ? teamChoices.lead : undefined}
@@ -6158,8 +6389,12 @@ Task: `
             git={activeProject?.git === "ready"} unavailable={pipelineAvailable && projectPipeline.isError}
             blocked={remoteAiBlocked} visible={visible && !drawerOpen} root={sessionProjectRoot}
             pipeline={pipelineAvailable ? projectPipeline.data : undefined} loading={pipelineAvailable && !projectPipeline.data}
+            milestoneRequest={milestoneInspectRequest?.repoKey === repoKey ? milestoneInspectRequest : null}
+            onConsumeMilestoneRequest={nonce =>
+              setMilestoneInspectRequest(current => (current?.nonce === nonce ? null : current))
+            }
             onCopy={text => handleCopy(text, t("codeReview.copied"))} />}
-          </LeadExecution.Provider>
+          </LeadExecutionBridge>
           {pipelineRuntime.isLoading || projectLoading || waitingForProjectRoot
             ? <div className="agents-pipeline-page"><div className="agents-pipeline-content" role="status">
               {t("agentPipeline.progress.loading")}
@@ -7425,7 +7660,8 @@ Task: `
             onClick={() => openPipelineFromHub(item.taskId)}>{item.title}</Button>)}
         </section>}
         {workflowDrawerOpen && <ProjectPipelineActivity key={repoKey} tasks={activeRepoTasks}
-          pipeline={pipelineAvailable ? projectPipeline : undefined} onOpenTask={openPipelineTask} />}
+          pipeline={pipelineAvailable ? projectPipeline : undefined} onOpenTask={openPipelineTask}
+          onOpenMilestone={canDiscuss && pipelineAvailable ? openMilestoneFromActivity : undefined} />}
       </aside>
 
       {visible && failedCheck && nativeToolsLoaded && !legacyEngines.isPending && (
@@ -7473,6 +7709,7 @@ Task: `
 
       {visible && memorySessionId && selectedLocalSession?.localSessionId === memorySessionId && (
         <ProjectMemoryDialog projectRoot={sessionProjectRoot} sourceSessionId={memorySessionId}
+          engine={selectedLocalSession.engine} repoKey={repoKey || undefined}
           paths={selectedTask?.contextPaths ?? []} entries={projectMemory.data ?? []}
           onChange={async () => { clearHandoffStatus(); await projectMemory.refetch(); }} onDismiss={() => setMemorySessionId(undefined)} />
       )}

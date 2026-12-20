@@ -25,6 +25,13 @@ pub(super) fn for_board(raw: &str) -> Option<String> {
             "baselineFailed",
             "progress",
             "covered",
+            "coveredIds",
+            "rejectedIds",
+            "adapter",
+            "evidenceId",
+            "artifactIds",
+            "invalidReferences",
+            "methodMismatches",
         ] {
             if let Some(value) = check.get(key) {
                 display["verification"][key] = value.clone();

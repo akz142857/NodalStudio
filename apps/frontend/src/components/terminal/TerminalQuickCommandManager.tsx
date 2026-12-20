@@ -285,17 +285,23 @@ function QuickCommandEditor({ placement, original, tags, onCommit, onCancel }: {
                   <select className="ds-select" value={param.kind} aria-label={t("terminal.quickCommands.paramType")}
                     onChange={e => updateParameter(index, {
                       kind: e.target.value as QuickCommandParameter["kind"], choices: undefined, defaultValue: undefined,
+                      required: e.target.value === "secret" || param.required,
                     })}>
                     <option value="text">{t("terminal.quickCommands.paramKindText")}</option>
                     <option value="choice">{t("terminal.quickCommands.paramKindChoice")}</option>
                     <option value="secret">{t("terminal.quickCommands.paramKindSecret")}</option>
                   </select>
-                  <input {...fieldProps(`value-${index}`)} type={param.kind === "secret" ? "password" : "text"}
+                  {param.kind === "secret" ? (
+                    param.defaultValue ? <Button size="small" variant="secondary"
+                      onClick={() => updateParameter(index, { defaultValue: undefined, required: true })}>
+                      {t("terminal.quickCommands.clearSecret")}
+                    </Button> : <span className="qc-hint">{t("terminal.quickCommands.runtimeSecret")}</span>
+                  ) : <input {...fieldProps(`value-${index}`)} type="text"
                     aria-label={param.kind === "choice" ? t("terminal.quickCommands.choices") : t("terminal.quickCommands.paramDefaultPlaceholder")}
                     placeholder={param.kind === "choice" ? t("terminal.quickCommands.choices") : t("terminal.quickCommands.paramDefaultPlaceholder")}
                     value={param.kind === "choice" ? param.choices?.join(",") ?? "" : param.defaultValue ?? ""}
                     onChange={e => updateParameter(index, param.kind === "choice"
-                      ? { choices: e.target.value.split(/[,，]/u) } : { defaultValue: e.target.value || undefined })} />
+                      ? { choices: e.target.value.split(/[,，]/u) } : { defaultValue: e.target.value || undefined })} />}
                   <Button className="qc-icon" variant="ghost" aria-label={t("terminal.quickCommands.removeParam", { name: param.name })}
                     onClick={() => update({ parameters: parameters.filter((_, i) => i !== index) })}>
                     <ActionIcon name="remove" />

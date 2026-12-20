@@ -7,8 +7,10 @@ use snapshot_store::pipeline_store::{PipelinePlan, PipelineRun, PipelineRunState
 use tauri::{AppHandle, State};
 
 use super::{
-    AppState, ExecutionConfig, TEST_STEP_ID, checkout_identity, safe_store_error, task_binding,
-    verify_project,
+    AppState, ExecutionConfig, TEST_STEP_ID,
+    adapters::default_vault_root,
+    adjudication::{UnifiedDeliveryVerdict, VerdictStatus, compute_delivery_verdict},
+    checkout_identity, safe_store_error, task_binding, verify_project,
 };
 use crate::commands::agent_orchestrator_mcp::{
     OrchestratorArtifact, OrchestratorPlan, StepExecutionMode, WorkspaceFingerprint,
@@ -19,7 +21,7 @@ const MAX_REWORK_LOG_CHARS: usize = 2400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase {
+pub(super) enum Phase {
     Waiting,
     Blocked,
     Cancelled,
@@ -147,6 +149,7 @@ pub(crate) struct PipelineHandoff {
     task_cancelled: bool,
     starts: i64,
     corrections: i64,
+    verdict: UnifiedDeliveryVerdict,
 }
 
 impl PipelineHandoff {
@@ -156,10 +159,70 @@ impl PipelineHandoff {
     ) -> bool {
         i64::try_from(self.task_revision).ok() == Some(proof.task_revision)
             && self.phase == Phase::ReadyForPr
+            && self.verdict.can_create_pr
+            && self.verdict.overall_status == VerdictStatus::Passed
+            && !self.verdict.legacy_record_needs_reverification
             && self.plan_id == proof.plan_id
             && self.plan_version == proof.plan_version
             && self.head_sha.as_ref() == Some(&proof.head_sha)
     }
+}
+
+pub(super) async fn inspect_branch_state(
+    submission: &PipelinePlan,
+    checkout: &WorkspaceFingerprint,
+) -> Result<Option<(String, String)>, String> {
+    inspect_branch(submission, checkout).await
+}
+
+pub(super) fn latest_runs_map<'a>(
+    runs: &'a [PipelineRun],
+    submission: &PipelinePlan,
+) -> HashMap<&'a str, &'a PipelineRun> {
+    latest_runs(runs, submission)
+}
+
+pub(super) fn assess_delivery_state(
+    plan: &OrchestratorPlan,
+    submission: &PipelinePlan,
+    runs: &HashMap<&str, &PipelineRun>,
+    checkout: &WorkspaceFingerprint,
+    task_changed: bool,
+    local_test_required: bool,
+    can_publish_branch: bool,
+) -> Phase {
+    assess_delivery(
+        plan,
+        submission,
+        runs,
+        checkout,
+        task_changed,
+        local_test_required,
+        can_publish_branch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_current_state(
+    plan: &OrchestratorPlan,
+    submission: &PipelinePlan,
+    config: &ExecutionConfig,
+    checkout: &WorkspaceFingerprint,
+    runs: &HashMap<&str, &PipelineRun>,
+    revision: u64,
+    phase: Phase,
+    task_cancelled: bool,
+) -> (Phase, bool, String) {
+    verify_current(
+        plan,
+        submission,
+        config,
+        checkout,
+        runs,
+        revision,
+        phase,
+        task_cancelled,
+    )
 }
 
 fn latest_runs<'a>(
@@ -328,6 +391,7 @@ pub(super) fn tail(text: &str) -> String {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn get_agent_pipeline_handoff(
     app: AppHandle,
     app_state: State<'_, AppState>,
@@ -397,6 +461,21 @@ pub(crate) async fn get_agent_pipeline_handoff(
         phase,
         task_cancelled,
     );
+    let verdict = compute_delivery_verdict(
+        store,
+        &default_vault_root(),
+        &plan,
+        &submission,
+        &config,
+        &checkout,
+        &runs,
+        task.revision,
+        phase,
+        goal_verified,
+        &project_status,
+        task_cancelled,
+    )
+    .await;
     let steps = handoff_steps(store, &plan, &submission, &runs).await?;
     let (branch, head_sha) =
         branch_head.map_or((None, None), |(branch, sha)| (Some(branch), Some(sha)));
@@ -427,7 +506,62 @@ pub(crate) async fn get_agent_pipeline_handoff(
         corrections,
         steps,
         local_test_required,
+        verdict,
     }))
+}
+
+fn failed_project_classification(
+    step: &super::super::OrchestratorPlanStep,
+    runs: &HashMap<&str, &PipelineRun>,
+    checkout: &WorkspaceFingerprint,
+    fresh: bool,
+) -> Option<&'static str> {
+    let run = runs.get(step.id.as_str())?;
+    let proof = result(run)?;
+    let failed_or_blocked = matches!(
+        (run.state, step.state.as_str()),
+        (PipelineRunState::Failed, "failed") | (PipelineRunState::Blocked, "blocked")
+    );
+    if !(fresh
+        && failed_or_blocked
+        && !step.stale
+        && !step.contract_violation
+        && step.artifact_id.is_some()
+        && proof.artifact_id == step.artifact_id
+        && bound_to_checkout(&proof, checkout))
+    {
+        return None;
+    }
+    // Only surface explicit non-passing failure classifications; a failed/blocked run
+    // can never grant "passed".
+    match proof.verification["classification"].as_str()? {
+        "regression" => Some("regression"),
+        "mixed" => Some("mixed"),
+        "existing" => Some("existing"),
+        "unstable" => Some("unstable"),
+        "baseline_failure" => Some("baseline_failure"),
+        "environment" => Some("environment"),
+        "incomplete" => Some("incomplete"),
+        "uncertain" => Some("uncertain"),
+        _ => None,
+    }
+}
+
+fn expected_engineering_criteria(config: &ExecutionConfig) -> usize {
+    if config.criterion_rules.is_empty() {
+        config.criteria.len()
+    } else {
+        config
+            .criterion_rules
+            .iter()
+            .filter(|r| {
+                r.required_evidence_types.is_empty()
+                    || r.required_evidence_types
+                        .iter()
+                        .any(|t| t != "human_experience")
+            })
+            .count()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,6 +604,7 @@ fn verify_current(
             && bound_to_checkout(&proof, checkout))
         .then_some(proof)
     };
+    let expected_engineering = expected_engineering_criteria(config);
     let goal_verified = !task_cancelled
         && plan.steps.iter().any(|step| {
             step.mode == StepExecutionMode::ReadOnly
@@ -483,19 +618,21 @@ fn verify_current(
                         && (!config.strict()
                             || (proof.verification["classification"] == "reviewed"
                                 && proof.verification["covered"].as_array().is_some_and(|v| {
-                                    !v.is_empty() && v.len() == config.criteria.len()
+                                    (expected_engineering == 0 || !v.is_empty())
+                                        && v.len() >= expected_engineering
                                 })))
                 })
         });
-    let project = plan
-        .steps
-        .iter()
-        .find(|s| s.id == TEST_STEP_ID)
-        .and_then(current);
+    let project_step = plan.steps.iter().find(|s| s.id == TEST_STEP_ID);
+    let project = project_step.and_then(current);
     let project_status = if local_test_required {
         project
             .as_ref()
             .and_then(|check| check.verification["classification"].as_str())
+            .or_else(|| {
+                project_step
+                    .and_then(|step| failed_project_classification(step, runs, checkout, fresh))
+            })
             .unwrap_or("unknown")
             .to_owned()
     } else {
@@ -518,6 +655,119 @@ fn verify_current(
         }
     }
     (phase, goal_verified, project_status)
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedSubmissionHandoff {
+    pub observed_dirty_files: std::collections::BTreeSet<String>,
+    pub verified_fingerprint: String,
+    pub task_id: String,
+    pub task_revision: i64,
+    pub plan_id: String,
+    pub plan_version: i64,
+    pub worktree_path: String,
+}
+
+/// Strictly verifies a completed pipeline submission using P0's `assess_delivery` +
+/// `verify_current` gates (requiring independent read-only review `APPROVE`, matching live
+/// checkout fingerprint, non-cancelled task revision, and passing project tests whenever
+/// configured) before allowing a milestone handoff artifact to be captured.
+///
+/// NOTE: `observed_dirty_files` is strictly informational (what the reviewer saw); callers MUST
+/// NEVER treat all dirty files as implicitly authorized untracked files — new untracked files
+/// must still be explicitly declared in the approved task scope or confirmation allowlist.
+pub(super) async fn verify_submission_for_milestone_handoff(
+    store: &crate::LocalSnapshotStore,
+    submission: &PipelinePlan,
+) -> Result<VerifiedSubmissionHandoff, String> {
+    let task = task_binding(store, submission, true).await?;
+    let config: ExecutionConfig = serde_json::from_str(&submission.execution_json)
+        .map_err(|_| "invalid_execution_config::The saved execution configuration is invalid.")?;
+    let plan = store
+        .get_orchestrator_plan(&submission.plan_id)
+        .await
+        .map_err(safe_store_error)?
+        .and_then(|row| serde_json::from_str::<OrchestratorPlan>(&row.payload_json).ok())
+        .ok_or_else(|| "plan_missing::Approved orchestrator plan was not found.".to_owned())?;
+    let checkout = compute_workspace_fingerprint(&submission.worktree_path).await;
+    if checkout.issue.is_some() || checkout.fingerprint == "unavailable" {
+        return Err("checkout_unavailable::Worktree fingerprint could not be verified.".into());
+    }
+    let runs_all = store
+        .pipeline_submission_runs(submission)
+        .await
+        .map_err(safe_store_error)?;
+    let runs = latest_runs(&runs_all, submission);
+    let local_test_required =
+        config.test_command.is_some() && plan.steps.iter().any(|step| step.id == TEST_STEP_ID);
+    let phase = assess_delivery(
+        &plan,
+        submission,
+        &runs,
+        &checkout,
+        task.revision != config.task_revision,
+        local_test_required,
+        false,
+    );
+    let (_, _, task_cancelled) = store
+        .pipeline_usage(submission)
+        .await
+        .map_err(safe_store_error)?;
+    let (phase, goal_verified, project_status) = verify_current(
+        &plan,
+        submission,
+        &config,
+        &checkout,
+        &runs,
+        task.revision,
+        phase,
+        task_cancelled,
+    );
+    if task_cancelled || !matches!(phase, Phase::Verified | Phase::ReadyForPr) || !goal_verified {
+        return Err(format!(
+            "verification_incomplete::Task is not ready for handoff (phase={phase:?}, goal_verified={goal_verified}, project_status={project_status})."
+        ));
+    }
+    if local_test_required && project_status != "passed" {
+        return Err(format!(
+            "tests_not_passed::Configured project tests did not pass (status={project_status})."
+        ));
+    }
+    let verdict = compute_delivery_verdict(
+        store,
+        &default_vault_root(),
+        &plan,
+        submission,
+        &config,
+        &checkout,
+        &runs,
+        task.revision,
+        phase,
+        goal_verified,
+        &project_status,
+        task_cancelled,
+    )
+    .await;
+    if !verdict.criteria.is_empty() && !verdict.can_advance_milestone {
+        return Err(format!(
+            "p3_verdict_blocked::Milestone handoff blocked by unified delivery adjudication ({:?}): {}",
+            verdict.overall_status,
+            verdict.blocking_reasons.join("; ")
+        ));
+    }
+    let verified_fingerprint = checkout.fingerprint;
+    let observed_dirty_files = checkout.dirty_files.into_iter().collect();
+    let task_revision = i64::try_from(config.task_revision)
+        .map_err(|_| "invalid_task_revision::Task revision overflows i64.".to_owned())?;
+    Ok(VerifiedSubmissionHandoff {
+        observed_dirty_files,
+        verified_fingerprint,
+        task_id: submission.task_id.clone(),
+        task_revision,
+        plan_id: submission.plan_id.clone(),
+        plan_version: submission.plan_version,
+        worktree_path: submission.worktree_path.clone(),
+    })
 }
 
 async fn handoff_steps(
@@ -739,6 +989,7 @@ mod tests {
             started_at_ms: Some(1),
             start_json: None,
             process_id: None,
+            process_identity: None,
             updated_at_ms: 1,
             recovered_at_ms: None,
             result_json: Some(data.to_string()),
@@ -838,5 +1089,114 @@ mod tests {
         assert_eq!(test.depends_on, ["write"]);
         assert!(test.goal.contains("\"argument with spaces\""));
         assert!(plan.steps[1].depends_on.iter().any(|id| id == TEST_STEP_ID));
+    }
+
+    fn fixture_execution_config() -> ExecutionConfig {
+        serde_json::from_value(json!({
+            "projectPath": "/worktrees/task", "taskRevision": 1, "planningContextId": "ctx",
+            "leadTool": "codex",
+            "testCommand": { "program": "python3", "args": ["-m", "unittest"] },
+            "turn": {
+                "repoKey": "repo", "taskId": "task", "leadSessionId": "ctx",
+                "leadRoleId": "lead", "leadLabel": "Lead", "autonomyLevel": "L2", "roster": []
+            },
+            "attachedDatabaseSourceId": null,
+            "allowDynamicDbTools": false,
+            "allowFullSchemaDbMcp": false,
+            "selectedDbTableKeys": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn failed_project_test_reports_explicit_regression_without_granting_pass_or_stale_evidence() {
+        let (mut plan, submission) = fixture_plan();
+        plan.worktree_path = "/worktrees/task".into();
+        plan.steps[1].state = "failed".into();
+        plan.steps[1].artifact_id = Some("art-test".into());
+        plan.steps[2].state = "pending".into();
+        plan.approved_snapshot = Some(super::super::build_plan_snapshot(
+            &plan.repo_key,
+            &plan.worktree_path,
+            &plan.acceptance_criteria,
+            &plan.constraints,
+            &plan.steps,
+        ));
+        let config = fixture_execution_config();
+        let checkout = WorkspaceFingerprint {
+            issue: None,
+            head_commit: Some("first-head".into()),
+            fingerprint: "verified".into(),
+            dirty_files: vec![],
+        };
+        let mut failed_test = completed(
+            TEST_STEP_ID,
+            &json!({
+                "headCommit": "first-head", "afterFingerprint": "verified", "artifactId": "art-test",
+                "specialistVerdict": "FAIL", "localTest": { "exitCode": 1, "passed": false },
+                "verification": { "classification": "regression" }
+            }),
+        );
+        failed_test.state = PipelineRunState::Failed;
+        let runs = vec![completed("write", &json!({})), failed_test.clone()];
+        let latest = latest_runs(&runs, &submission);
+        let initial_phase =
+            assess_delivery(&plan, &submission, &latest, &checkout, false, true, false);
+        let (phase, goal_verified, project_status) = verify_current(
+            &plan,
+            &submission,
+            &config,
+            &checkout,
+            &latest,
+            1,
+            initial_phase,
+            false,
+        );
+        assert_eq!(phase, Phase::NeedsChanges);
+        assert!(!goal_verified);
+        assert_eq!(project_status, "regression");
+
+        // A failed test run claiming "passed" MUST NEVER surface as "passed" or Verified.
+        let mut forged_pass = failed_test;
+        forged_pass.result_json = Some(
+            json!({
+                "headCommit": "first-head", "afterFingerprint": "verified", "artifactId": "art-test",
+                "specialistVerdict": "FAIL", "localTest": { "exitCode": 1, "passed": false },
+                "verification": { "classification": "passed" }
+            })
+            .to_string(),
+        );
+        let forged_runs = vec![completed("write", &json!({})), forged_pass];
+        let forged_latest = latest_runs(&forged_runs, &submission);
+        let (forged_phase, forged_goal, forged_status) = verify_current(
+            &plan,
+            &submission,
+            &config,
+            &checkout,
+            &forged_latest,
+            1,
+            Phase::NeedsChanges,
+            false,
+        );
+        assert_eq!(forged_phase, Phase::NeedsChanges);
+        assert!(!forged_goal);
+        assert_eq!(forged_status, "unknown");
+
+        // Stale checkout fingerprint MUST reject failed classification as "unknown".
+        let stale_checkout = WorkspaceFingerprint {
+            fingerprint: "changed".into(),
+            ..checkout
+        };
+        let (_, _, stale_status) = verify_current(
+            &plan,
+            &submission,
+            &config,
+            &stale_checkout,
+            &latest,
+            1,
+            Phase::NeedsChanges,
+            false,
+        );
+        assert_eq!(stale_status, "unknown");
     }
 }

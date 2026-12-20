@@ -267,6 +267,81 @@ pub(crate) fn proposal_baseline(worktree_path: &str, document: &Path) -> Workspa
     scan_with_document(worktree_path, None, Some(document), None)
 }
 
+fn is_same_canonical_dir(root: &Path, toplevel: &str) -> bool {
+    let top = Path::new(toplevel.trim());
+    match (std::fs::canonicalize(root), std::fs::canonicalize(top)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => root == top,
+    }
+}
+
+enum GitRootProbe {
+    Committed(String),
+    Unborn,
+    NotGitRoot,
+    BrokenGitRoot,
+}
+
+fn probe_git_root(root: &Path) -> GitRootProbe {
+    // In a committed checkout a single rev-parse provides work-tree status,
+    // repository top-level, and HEAD. Require --show-toplevel == root so a
+    // subdirectory inside a parent Git repo is never misclassified as its own repo.
+    if let Ok(out) = std::process::Command::new("git")
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--short",
+            "HEAD",
+        ])
+        .current_dir(root)
+        .output()
+        && out.status.success()
+        && let Ok(value) = std::str::from_utf8(&out.stdout)
+    {
+        let mut fields = value.lines();
+        if fields.next() == Some("true")
+            && let Some(toplevel) = fields.next()
+            && let Some(id) = fields.next()
+            && fields.next().is_none()
+            && !id.is_empty()
+            && id.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return if is_same_canonical_dir(root, toplevel) {
+                GitRootProbe::Committed(id.to_owned())
+            } else {
+                GitRootProbe::NotGitRoot
+            };
+        }
+    }
+
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree", "--show-toplevel"])
+        .current_dir(root)
+        .output()
+        && out.status.success()
+        && let Ok(value) = std::str::from_utf8(&out.stdout)
+    {
+        let mut fields = value.lines();
+        if fields.next() == Some("true")
+            && let Some(toplevel) = fields.next()
+            && fields.next().is_none()
+        {
+            return if is_same_canonical_dir(root, toplevel) {
+                GitRootProbe::Unborn
+            } else {
+                GitRootProbe::NotGitRoot
+            };
+        }
+    }
+
+    if root.join(".git").symlink_metadata().is_ok() {
+        GitRootProbe::BrokenGitRoot
+    } else {
+        GitRootProbe::NotGitRoot
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn scan_with_document(
     worktree_path: &str,
@@ -275,39 +350,14 @@ fn scan_with_document(
     review: Option<&mut String>,
 ) -> WorkspaceFingerprint {
     let root = Path::new(worktree_path);
-    // In a committed checkout a single rev-parse provides both answers.
-    // Keep the separate probe on failure to distinguish unborn and non-Git roots.
-    let head_commit = std::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree", "--short", "HEAD"])
-        .current_dir(root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|out| {
-            let value = std::str::from_utf8(&out.stdout).ok()?;
-            let mut fields = value.lines();
-            if fields.next() != Some("true") {
-                return None;
-            }
-            let id = fields.next()?;
-            (!id.is_empty() && id.bytes().all(|c| c.is_ascii_hexdigit()) && fields.next().is_none())
-                .then(|| id.to_owned())
-        });
-    if head_commit.is_none()
-        && !std::process::Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(root)
-            .output()
-            .is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"true"))
-    {
-        if root
-            .ancestors()
-            .any(|p| p.join(".git").symlink_metadata().is_ok())
-        {
-            return unavailable(None, FingerprintIssue::Git);
+    let head_commit = match probe_git_root(root) {
+        GitRootProbe::Committed(id) => Some(id),
+        GitRootProbe::Unborn => None,
+        GitRootProbe::BrokenGitRoot => return unavailable(None, FingerprintIssue::Git),
+        GitRootProbe::NotGitRoot => {
+            return non_git_workspace(root, omit).unwrap_or_else(|issue| unavailable(None, issue));
         }
-        return non_git_workspace(root, omit).unwrap_or_else(|issue| unavailable(None, issue));
-    }
+    };
 
     // Read-only, no optional index writes. Always reap the diff process even
     // on an invalid status record. Never reuse a snapshot as authorization.
@@ -598,5 +648,74 @@ mod tests {
             non_git_workspace(&path.join("absent"), None).unwrap_err(),
             FingerprintIssue::Unreadable
         );
+    }
+
+    #[test]
+    fn subdirectory_of_parent_git_repo_is_not_treated_as_git_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        std::fs::write(dir.path().join("parent.txt"), "parent-base").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("parent.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("QA", "test@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "parent commit", &tree, &[])
+            .unwrap();
+        // Dirty the parent repo outside the subdirectory
+        std::fs::write(dir.path().join("parent-dirty.txt"), "dirty").unwrap();
+
+        let sub = dir.path().join("nested-project");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("app.txt"), "hello").unwrap();
+
+        let fp = compute_workspace_fingerprint_sync(sub.to_str().unwrap());
+        assert!(fp.issue.is_none());
+        // Must NOT inherit parent HEAD or parent dirty files
+        assert_eq!(fp.head_commit, None);
+        assert_eq!(fp.dirty_files, vec!["app.txt".to_string()]);
+        assert_ne!(fp.fingerprint, "unavailable");
+    }
+
+    #[test]
+    fn empty_unborn_repo_and_dirty_repo_preflight_fingerprints_are_distinguished() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let root = dir.path().to_str().unwrap();
+
+        // 1. Clean unborn Git repo (0 commits, 0 files).
+        let clean_unborn = compute_workspace_fingerprint_sync(root);
+        assert!(clean_unborn.issue.is_none());
+        assert_eq!(clean_unborn.head_commit, None);
+        assert!(clean_unborn.dirty_files.is_empty());
+        assert_ne!(clean_unborn.fingerprint, "unavailable");
+
+        // 2. Unborn Git repo with an untracked user file is flagged as dirty without losing the filename.
+        std::fs::write(dir.path().join("draft.txt"), "user work").unwrap();
+        let dirty_unborn = compute_workspace_fingerprint_sync(root);
+        assert!(dirty_unborn.issue.is_none());
+        assert_eq!(dirty_unborn.head_commit, None);
+        assert_eq!(dirty_unborn.dirty_files, vec!["draft.txt".to_string()]);
+        assert_ne!(dirty_unborn.fingerprint, clean_unborn.fingerprint);
+
+        // 3. Committed clean repo has a non-null HEAD and empty dirty_files; editing makes it dirty.
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("draft.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("QA", "test@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "initial", &tree, &[])
+            .unwrap();
+        let clean_committed = compute_workspace_fingerprint_sync(root);
+        assert!(clean_committed.issue.is_none());
+        assert!(clean_committed.head_commit.is_some());
+        assert!(clean_committed.dirty_files.is_empty());
+
+        std::fs::write(dir.path().join("draft.txt"), "modified").unwrap();
+        let dirty_committed = compute_workspace_fingerprint_sync(root);
+        assert!(dirty_committed.issue.is_none());
+        assert_eq!(dirty_committed.head_commit, clean_committed.head_commit);
+        assert_eq!(dirty_committed.dirty_files, vec!["draft.txt".to_string()]);
+        assert_ne!(dirty_committed.fingerprint, clean_committed.fingerprint);
     }
 }

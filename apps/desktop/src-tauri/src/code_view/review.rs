@@ -56,24 +56,24 @@ pub(crate) struct ReviewState(Mutex<ReviewSession>);
 
 impl ReviewState {
     pub(crate) fn matches_agent_project(&self, app: &AppHandle, root: &Path, key: &str) -> bool {
+        self.agent_project_repo_key(app, root).as_deref() == Some(key)
+    }
+
+    pub(crate) fn agent_project_repo_key(&self, app: &AppHandle, root: &Path) -> Option<String> {
+        let normalized = crate::file_access::normalize_path(root);
         if let Ok(Some(project)) = self.current()
-            && crate::file_access::normalize_path(&project.root) == root
-            && project.info.repo_key == key
+            && crate::file_access::normalize_path(&project.root) == normalized
         {
-            return true;
+            return Some(project.info.repo_key.clone());
         }
-        let Ok((dir, identity)) = Repository::open_directory(root, None) else {
-            return false;
-        };
+        let (dir, identity) = Repository::open_directory(&normalized, None).ok()?;
         let folder = ProjectFolderIdentity::from_directory(&dir, identity);
-        let Ok(_lock) = CATALOG_LOCK.lock() else {
-            return false;
-        };
+        let _lock = CATALOG_LOCK.lock().ok()?;
         app.path()
             .app_data_dir()
             .ok()
             .and_then(|dir| ProjectCatalog::load(&dir.join("code-review-projects.json")).ok())
-            .is_some_and(|catalog| catalog.review_key(root, &folder) == Some(key))
+            .and_then(|catalog| catalog.review_key(&normalized, &folder).map(str::to_owned))
     }
 
     #[cfg(not(feature = "mac-app-store"))]
@@ -82,6 +82,27 @@ impl ReviewState {
             .lock()
             .ok()
             .and_then(|session| session.project.as_ref().map(|project| project.root.clone()))
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn root_for_repo_key(&self, app: &AppHandle, key: &str) -> Option<PathBuf> {
+        if let Ok(Some(project)) = self.current()
+            && project.info.repo_key == key
+        {
+            return Some(project.root.clone());
+        }
+        let file = app
+            .path()
+            .app_data_dir()
+            .ok()?
+            .join("code-review-projects.json");
+        let roots = {
+            let _lock = CATALOG_LOCK.lock().ok()?;
+            ProjectCatalog::load(&file).ok()?.roots()
+        };
+        roots
+            .into_iter()
+            .find(|root| self.matches_agent_project(app, root, key))
     }
 
     // Code can be displaying a task checkout while Lead still reads the saved
@@ -2254,6 +2275,39 @@ pub(super) async fn register_created_task_checkout(
 ) -> Result<(), String> {
     with_project_catalog(app, move |_, file, mut catalog| {
         register_task_checkout(&current, path, &mut catalog)?;
+        catalog.save(file)
+    })
+    .await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn register_registered_project_task_checkout(
+    app: AppHandle,
+    project_root: PathBuf,
+    repo_key: String,
+    worktree_path: PathBuf,
+) -> Result<(), String> {
+    with_project_catalog(app, move |_, file, mut catalog| {
+        let project = Project::open(project_root)?;
+        if catalog
+            .review_key(&project.root, &project.folder)
+            .is_none_or(|key| key != repo_key)
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        let repo = open_git(&project.directory()?, &project.root)?;
+        let candidate = Project::open(worktree_path)?;
+        let linked = open_git(&candidate.directory()?, &candidate.root)?;
+        if !linked.is_worktree()
+            || linked.commondir().canonicalize().map_err(|_| UNAVAILABLE)?
+                != repo.commondir().canonicalize().map_err(|_| UNAVAILABLE)?
+            || !review_worktrees(&repo)
+                .iter()
+                .any(|tree| Path::new(&tree.path) == candidate.root)
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        catalog.register_task_checkout(&candidate.root, &candidate.folder, &repo_key)?;
         catalog.save(file)
     })
     .await

@@ -34,7 +34,7 @@ async function fixture() {
   };
   vi.spyOn(docs, "read").mockResolvedValue(disk);
   const links = vi.spyOn(docs, "links").mockResolvedValue({ projects: [], sources: [] });
-  const save = vi.spyOn(storage, "saveAgentTask").mockResolvedValue();
+  const save = vi.spyOn(storage, "saveAgentTask").mockImplementation(task => Promise.resolve(task));
   const source = await snapshotDoc(session, repo, "private-name.md");
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>

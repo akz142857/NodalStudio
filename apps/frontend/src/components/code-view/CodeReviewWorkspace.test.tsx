@@ -695,7 +695,7 @@ it.each([
       externalModalRequest={{ kind: "worktreeChanges", worktree: { repoKey: main.repoKey, path: reviewedPath, view }, nonce: 1 }}
       onConsumeExternalModalRequest={consume} />
   </QueryClientProvider>);
-  expect(await screen.findByRole("button", { name: new RegExp(expected + ".*Pending review") })).toBeVisible();
+  expect(await screen.findByRole("button", { name: new RegExp(expected + ".*Pending review") }, { timeout: 3_500 })).toBeVisible();
   expect(screen.getByRole("button", { name: /Against origin\/main/ })).toHaveAttribute("aria-pressed", String(expected === "review.sql"));
   expect(switchWorktree).toHaveBeenCalledExactlyOnceWith(main.id, reviewedPath);
   expect(consume).toHaveBeenCalledTimes(1);

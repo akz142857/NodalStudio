@@ -37,15 +37,25 @@ use crate::{
     terminal::TerminalState,
 };
 
+pub(crate) mod adapters;
+pub(crate) mod adjudication;
 mod autonomy;
 mod collaboration;
+pub(crate) mod criteria;
+pub(crate) mod feedback;
+pub(crate) mod follow_up;
+pub(crate) mod handoff_git;
 pub(crate) mod lead;
+pub(crate) mod milestones;
 mod packages;
+pub(crate) mod reports;
 #[cfg(all(debug_assertions, feature = "lead-desktop-qa"))]
 pub(crate) mod stress;
 pub(crate) use collaboration::Collaboration;
 pub(crate) mod continuity;
 pub(crate) mod delivery;
+#[cfg(test)]
+mod p3_acceptance_tests;
 mod projection;
 mod rework;
 mod verification;
@@ -141,6 +151,8 @@ struct ExecutionConfig {
     options: Options,
     #[serde(default)]
     criteria: Vec<String>,
+    #[serde(default)]
+    pub(crate) criterion_rules: Vec<criteria::FrozenCriterionRule>,
     attached_database_source_id: Option<Uuid>,
     allow_dynamic_db_tools: bool,
     allow_full_schema_db_mcp: bool,
@@ -423,9 +435,15 @@ impl ProcessLaunch<'_> {
     pub(crate) async fn record_process(&self, process_id: Option<u32>) -> Result<(), String> {
         let process_id = process_id.ok_or("launch_failed::The process ID is unavailable.")?;
         let execution = self.execution;
+        let identity = read_os_process_identity(i64::from(process_id)).await;
         if execution
             .store
-            .set_pipeline_process(&execution.run_id, &execution.lease, process_id)
+            .set_pipeline_process_with_identity(
+                &execution.run_id,
+                &execution.lease,
+                process_id,
+                identity.as_deref(),
+            )
             .await
             .map_err(safe_store_error)?
         {
@@ -552,6 +570,25 @@ impl ProcessLaunch<'_> {
         if execution.cancel.is_cancelled() {
             return Err("cancelled::The pipeline step was cancelled.".into());
         }
+        // Tight pre-start live upstream re-verification immediately before committing
+        // start_pipeline_run (closing the gap after earlier validate_launch async waits).
+        if let Some((milestone, ms_task)) = execution
+            .store
+            .get_milestone_task_by_task_id(
+                &execution.submission.repo_key,
+                &execution.submission.task_id,
+            )
+            .await
+            .map_err(safe_store_error)?
+        {
+            milestones::verify_upstream_artifacts_live(
+                &execution.store,
+                &execution.submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+            )
+            .await?;
+        }
         let baseline = json!({ "checkout": current, "model": self.model, "cwd": checkout, "profile": profile });
         let orchestrator = app.state::<AgentOrchestratorState>();
         execution
@@ -563,6 +600,9 @@ impl ProcessLaunch<'_> {
 }
 
 fn emit_change(app: &AppHandle, repo_key: &str) {
+    if let Some(state) = app.try_state::<AgentOrchestratorState>() {
+        state.wake_follow_up();
+    }
     let _ = app.emit(CHANGE_EVENT, repo_key);
 }
 
@@ -576,7 +616,11 @@ fn queue_changed(app: &AppHandle, repo_key: &str) {
     emit_change(app, repo_key);
 }
 
-fn verify_project(app: &AppHandle, project_path: &str, repo_key: &str) -> Result<PathBuf, String> {
+pub(crate) fn verify_project(
+    app: &AppHandle,
+    project_path: &str,
+    repo_key: &str,
+) -> Result<PathBuf, String> {
     let review = app.state::<ReviewState>();
     let root = authorized_root(app, &review, project_path)?;
     if !review.matches_agent_project(app, &root, repo_key) {
@@ -746,6 +790,54 @@ async fn resolve_policy(
     Ok((policy, criteria))
 }
 
+fn validate_approved_plan(
+    ctx: &OrchestratorContext,
+    plan: &OrchestratorPlan,
+) -> Result<(), String> {
+    if !ctx.lead_tool.supports_pipeline()
+        || !supports_enforced_read_only(ctx.lead_tool)
+        || !plan.approved
+        || plan.approved_version != Some(plan.version)
+        || plan.approved_snapshot.as_ref()
+            != Some(&build_plan_snapshot(
+                &plan.repo_key,
+                &plan.worktree_path,
+                &plan.acceptance_criteria,
+                &plan.constraints,
+                &plan.steps,
+            ))
+    {
+        return Err(
+            "approval_required::A supported Lead and the current approved plan are required."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+async fn pin_approved_plan_context(
+    store: &LocalSnapshotStore,
+    project_path: &str,
+    checkout: &Path,
+    repo_key: &str,
+    task_id: &str,
+    config: &ExecutionConfig,
+) -> Result<(), String> {
+    let root_path = Path::new(project_path);
+    let scope = project_scope(root_path).or_else(|_| project_scope(checkout))?;
+    crate::commands::project_context::pin_approved_task_context(
+        store,
+        &scope.repository_id,
+        Some(repo_key),
+        root_path,
+        task_id,
+        i64::try_from(config.task_revision).unwrap_or(0),
+        &config.turn.context_files,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) async fn queue_approved_plan(
     state: &McpInner,
     ctx: &OrchestratorContext,
@@ -770,24 +862,7 @@ pub(super) async fn queue_approved_plan(
         .ok_or("No project was selected.")?;
     let task_id = plan.task_id.clone().ok_or("A project task is required.")?;
     let plan_version = i64::try_from(plan.version).map_err(|_| "The plan version is invalid.")?;
-    if !ctx.lead_tool.supports_pipeline()
-        || !supports_enforced_read_only(ctx.lead_tool)
-        || !plan.approved
-        || plan.approved_version != Some(plan.version)
-        || plan.approved_snapshot.as_ref()
-            != Some(&build_plan_snapshot(
-                &plan.repo_key,
-                &plan.worktree_path,
-                &plan.acceptance_criteria,
-                &plan.constraints,
-                &plan.steps,
-            ))
-    {
-        return Err(
-            "approval_required::A supported Lead and the current approved plan are required."
-                .into(),
-        );
-    }
+    validate_approved_plan(ctx, plan)?;
     let checkout = normalize_path(Path::new(&plan.worktree_path));
     let identity = checkout_identity(&app, project_path, &plan.repo_key, &checkout).await?;
     if ctx.background_worktree_identity.as_deref() != Some(&identity) {
@@ -817,6 +892,47 @@ pub(super) async fn queue_approved_plan(
         member.provider_session_id = None;
     }
     let (policy, criteria) = resolve_policy(&store, ctx, plan, &task).await?;
+    let criterion_rules = criteria::parse_acceptance_criteria_rules(&criteria);
+    let task_rev_i64 = i64::try_from(task.revision).unwrap_or(0);
+    let existing_for_rev = store
+        .list_acceptance_criteria_for_task(
+            &submission.repo_key,
+            &submission.task_id,
+            Some(task_rev_i64),
+        )
+        .await
+        .map_err(safe_store_error)?;
+    if !existing_for_rev.is_empty() {
+        let max_prev_ver = existing_for_rev
+            .iter()
+            .map(|r| r.plan_version)
+            .max()
+            .unwrap_or(0);
+        let prior_rules: Vec<_> = existing_for_rev
+            .iter()
+            .filter(|r| r.plan_version == max_prev_ver)
+            .map(criteria::FrozenCriterionRule::from_stored)
+            .collect();
+        criteria::validate_criteria_not_downgraded(&prior_rules, &criterion_rules)?;
+    }
+    let frozen_at_ms = Utc::now().timestamp_millis();
+    let stored_criteria: Vec<_> = criterion_rules
+        .iter()
+        .map(|rule| {
+            rule.to_stored(
+                &submission.repo_key,
+                &submission.task_id,
+                task_rev_i64,
+                &submission.plan_id,
+                submission.plan_version,
+                frozen_at_ms,
+            )
+        })
+        .collect();
+    store
+        .freeze_acceptance_criteria(&stored_criteria)
+        .await
+        .map_err(safe_store_error)?;
     let config = ExecutionConfig {
         task_goal: Some(task.goal),
         approved_plan_rework: rework::inherits_default(&policy, &turn)
@@ -829,6 +945,7 @@ pub(super) async fn queue_approved_plan(
         policy: Some(policy),
         options: task.options,
         criteria,
+        criterion_rules,
         project_path: project_path.clone(),
         task_revision: task.revision,
         planning_context_id: ctx.context_id.clone(),
@@ -843,12 +960,47 @@ pub(super) async fn queue_approved_plan(
     submission.execution_json = serde_json::to_string(&config)
         .map_err(|_| "The queue configuration could not be saved.")?;
     let steps = approved_steps(plan, &config)?;
+    pin_approved_plan_context(
+        &store,
+        project_path,
+        &checkout,
+        &submission.repo_key,
+        &submission.task_id,
+        &config,
+    )
+    .await?;
     store
         .enqueue_pipeline(&submission, &steps)
         .await
         .map_err(safe_store_error)?;
+    bind_milestone_plan_if_linked(&store, &submission, config.task_revision).await;
     queue_changed(&app, &plan.repo_key);
     Ok(())
+}
+
+async fn bind_milestone_plan_if_linked(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    task_revision: u64,
+) {
+    if let Ok(Some((milestone, ms_task))) = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+    {
+        let _ = store
+            .bind_milestone_task_execution(
+                &submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+                &submission.task_id,
+                i64::try_from(task_revision).unwrap_or(1),
+                None,
+                Some(&submission.plan_id),
+                Some(submission.plan_version),
+                None,
+            )
+            .await;
+    }
 }
 
 fn approved_steps(
@@ -931,6 +1083,17 @@ pub(crate) fn start_scheduler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         *inner.app_handle.write().await = Some(app.clone());
         *inner.store.write().await = Some(store.clone());
+        // Startup restart recovery in strict order: interrupt expired claims first,
+        // then reconcile any stuck milestone subtasks whose runs are no longer active.
+        if let Ok(count) = store.interrupt_expired_pipeline_runs().await {
+            let reconciled = store
+                .reconcile_all_milestones_after_restart()
+                .await
+                .unwrap_or(0);
+            if count > 0 || reconciled > 0 {
+                emit_change(&app, "");
+            }
+        }
         let mut clock = tokio::time::interval(POLL_INTERVAL);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -946,6 +1109,7 @@ pub(crate) fn start_scheduler(app: AppHandle) {
             if let Ok(count) = store.interrupt_expired_pipeline_runs().await
                 && count > 0
             {
+                let _ = store.reconcile_all_milestones_after_restart().await;
                 emit_change(&app, "");
             }
             for engine in registered_tools()
@@ -1025,7 +1189,7 @@ async fn run_claim(
     let (mut outcome, mut details) = summarize_result(result);
     if let Ok(Some(active)) = store.get_pipeline_run(&submission.repo_key, &run.id).await
         && let Some(pid) = active.process_id
-        && !wait_for_process_exit(pid, PROCESS_EXIT_GRACE).await
+        && !wait_for_process_exit(pid, active.process_identity.as_deref(), PROCESS_EXIT_GRACE).await
     {
         outcome = PipelineOutcome::Interrupted;
         details["recoveryReason"] =
@@ -1041,7 +1205,7 @@ async fn run_claim(
     } else {
         None
     };
-    if let Err(error) = store
+    match store
         .finish_pipeline_run_with_recovery(
             &run.id,
             lease,
@@ -1052,9 +1216,254 @@ async fn run_claim(
         )
         .await
     {
-        eprintln!("[agent-pipeline] {}", safe_store_error(error));
+        Ok(true) => {
+            reconcile_milestone_after_run(
+                &store,
+                &submission,
+                outcome,
+                correction.is_some(),
+                &details,
+            )
+            .await;
+            refresh_in_app_reports_after_run(&store, &submission, &run, outcome).await;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("[agent-pipeline] {}", safe_store_error(error));
+        }
     }
     queue_changed(&app, &submission.repo_key);
+}
+
+async fn capture_completed_milestone_handoff(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    milestone: &snapshot_store::milestones::MilestoneRecord,
+    ms_task: &snapshot_store::milestones::MilestoneTaskRecord,
+) {
+    let Ok(runs) = store.pipeline_submission_runs(submission).await else {
+        return;
+    };
+    let mut latest_by_step: std::collections::BTreeMap<&str, &PipelineRun> =
+        std::collections::BTreeMap::new();
+    for r in &runs {
+        latest_by_step
+            .entry(r.step_id.as_str())
+            .and_modify(|cur| {
+                if r.attempt > cur.attempt {
+                    *cur = r;
+                }
+            })
+            .or_insert(r);
+    }
+    let all_completed = !latest_by_step.is_empty()
+        && latest_by_step
+            .values()
+            .all(|r| r.state == PipelineRunState::Completed);
+    if !all_completed {
+        return;
+    }
+    match delivery::verify_submission_for_milestone_handoff(store, submission).await {
+        Ok(verified) => {
+            let base_commit = ms_task
+                .synthetic_base_commit
+                .as_deref()
+                .or(milestone.base_commit.as_deref());
+            // Never implicitly bless all dirty files: only explicitly declared
+            // files in the approved task scope that were observed in the verified
+            // checkout are permitted as new untracked files.
+            let approved_scope = milestones::explicit_allowed_new_files_for_task(ms_task);
+            let allowed_new: std::collections::BTreeSet<String> = approved_scope
+                .intersection(&verified.observed_dirty_files)
+                .cloned()
+                .collect();
+            let binding = milestones::VerifiedHandoffBinding {
+                verified_fingerprint: verified.verified_fingerprint,
+                task_id: verified.task_id,
+                task_revision: verified.task_revision,
+                plan_id: verified.plan_id,
+                plan_version: verified.plan_version,
+                worktree_path: PathBuf::from(&verified.worktree_path),
+            };
+            if let Err(err) = milestones::capture_verified_milestone_artifact_core(
+                store,
+                &submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+                &binding,
+                base_commit,
+                Some(allowed_new),
+            )
+            .await
+            {
+                let _ = store
+                    .set_milestone_task_state(
+                        &submission.repo_key,
+                        &milestone.id,
+                        &ms_task.task_key,
+                        "failed",
+                        Some(&format!("Handoff artifact capture rejected: {err}")),
+                    )
+                    .await;
+            }
+        }
+        Err(err) => {
+            let _ = store
+                .set_milestone_task_state(
+                    &submission.repo_key,
+                    &milestone.id,
+                    &ms_task.task_key,
+                    "failed",
+                    Some(&format!("Delivery verification incomplete: {err}")),
+                )
+                .await;
+        }
+    }
+}
+
+async fn reconcile_milestone_after_run(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    outcome: PipelineOutcome,
+    has_rework: bool,
+    details: &Value,
+) {
+    let Ok(Some((milestone, ms_task))) = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+    else {
+        return;
+    };
+    match outcome {
+        PipelineOutcome::Completed => {
+            capture_completed_milestone_handoff(store, submission, &milestone, &ms_task).await;
+        }
+        PipelineOutcome::Cancelled => {
+            let _ = store
+                .invalidate_milestone_task(
+                    &submission.repo_key,
+                    &submission.task_id,
+                    "pipeline_run_cancelled",
+                )
+                .await;
+        }
+        PipelineOutcome::Interrupted => {
+            let _ = store
+                .reconcile_milestones_after_restart(&submission.repo_key)
+                .await;
+        }
+        PipelineOutcome::Failed | PipelineOutcome::Blocked if !has_rework => {
+            let reason = details["error"]
+                .as_str()
+                .unwrap_or("Pipeline step failed or blocked.");
+            let _ = store
+                .set_milestone_task_state(
+                    &submission.repo_key,
+                    &milestone.id,
+                    &ms_task.task_key,
+                    "failed",
+                    Some(reason),
+                )
+                .await;
+        }
+        _ => {}
+    }
+}
+
+/// Automatically creates or refreshes in-app reports on execution, review, and delivery transitions.
+/// Idempotent by content digest: never writes to the repository and never creates duplicate
+/// revisions when nothing changed, while preserving every prior revision.
+async fn refresh_in_app_reports_after_run(
+    store: &LocalSnapshotStore,
+    submission: &PipelinePlan,
+    run: &PipelineRun,
+    outcome: PipelineOutcome,
+) {
+    let project_path = serde_json::from_str::<ExecutionConfig>(&submission.execution_json)
+        .map_or_else(|_| submission.worktree_path.clone(), |cfg| cfg.project_path);
+    let project_root = Path::new(&project_path);
+    let vault_root = adapters::default_vault_root();
+    let milestone_id = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|(ms, _)| ms.id);
+
+    if run.writes && matches!(outcome, PipelineOutcome::Completed) {
+        let _ = reports::generate_delivery_report_idempotent_core(
+            store,
+            &vault_root,
+            project_root,
+            &submission.repo_key,
+            "dev_report",
+            &submission.task_id,
+            None,
+            milestone_id.as_deref(),
+        )
+        .await;
+    }
+
+    if !run.writes
+        && matches!(
+            outcome,
+            PipelineOutcome::Completed | PipelineOutcome::Failed | PipelineOutcome::Blocked
+        )
+    {
+        let _ = reports::generate_delivery_report_idempotent_core(
+            store,
+            &vault_root,
+            project_root,
+            &submission.repo_key,
+            "review_report",
+            &submission.task_id,
+            None,
+            milestone_id.as_deref(),
+        )
+        .await;
+    }
+
+    let all_terminal = store
+        .pipeline_submission_runs(submission)
+        .await
+        .ok()
+        .is_some_and(|runs| {
+            let mut latest: std::collections::BTreeMap<&str, &PipelineRun> =
+                std::collections::BTreeMap::new();
+            for item in &runs {
+                latest
+                    .entry(item.step_id.as_str())
+                    .and_modify(|cur| {
+                        if item.attempt > cur.attempt {
+                            *cur = item;
+                        }
+                    })
+                    .or_insert(item);
+            }
+            !latest.is_empty()
+                && latest.values().all(|item| {
+                    matches!(
+                        item.state,
+                        PipelineRunState::Completed
+                            | PipelineRunState::Failed
+                            | PipelineRunState::Blocked
+                    )
+                })
+        });
+
+    if all_terminal || (!run.writes && matches!(outcome, PipelineOutcome::Completed)) {
+        let _ = reports::generate_delivery_report_idempotent_core(
+            store,
+            &vault_root,
+            project_root,
+            &submission.repo_key,
+            "delivery_report",
+            &submission.task_id,
+            None,
+            milestone_id.as_deref(),
+        )
+        .await;
+    }
 }
 
 async fn monitor_claim(store: &LocalSnapshotStore, run_id: &str, lease: &str) {
@@ -1153,8 +1562,8 @@ async fn run_baseline(
         .test_command
         .as_ref()
         .ok_or("Missing baseline command")?;
-    let output = Box::pin(
-        crate::commands::agent_cli_driver::pipeline_test::run_configured_test(
+    let (output, capture) = Box::pin(
+        crate::commands::agent_cli_driver::pipeline_test::run_configured_test_captured(
             app,
             &run.id,
             &submission.worktree_path,
@@ -1173,17 +1582,26 @@ async fn run_baseline(
     .await?;
     let after = compute_workspace_fingerprint(&submission.worktree_path).await;
     if execution.begin_result().await != Some(false) {
+        capture.cleanup();
         return Err("cancelled::Baseline stopped.".into());
     }
     if after.fingerprint != before.fingerprint
         || after.head_commit != before.head_commit
         || after.fingerprint == "unavailable"
     {
+        capture.cleanup();
         return Err("contract_violation::Project tests changed the initial workspace.".into());
     }
     let check = execution
-        .sample(&output.content, output.exit_code, &after, true)
+        .sample_controlled(
+            &output.content,
+            output.exit_code,
+            &after,
+            true,
+            Some(&capture),
+        )
         .await;
+    capture.cleanup();
     let status = if config.strict()
         && !matches!(
             check["classification"].as_str(),
@@ -1231,10 +1649,19 @@ fn worker_goal(
         step.goal.clone()
     };
     if step.mode == StepExecutionMode::ReadOnly && strict {
-        goal.push_str("\nIndependently reproduce the following task checks. Do not change files or weaken tests. For each verified criterion output one line EVIDENCE <number>: <method and observable result>. For a reproduced failure output FAILED <number>: <expected and actual result> and request changes. Never approve missing evidence. Report unrelated project failures separately.\n");
-        for (index, item) in criteria.iter().enumerate() {
+        let rules = criteria::parse_acceptance_criteria_rules(criteria);
+        goal.push_str("\nIndependently reproduce the following task checks. Do not change files or weaken tests. For each verified criterion output one line EVIDENCE <criterionId>: <method and observable result> (or EVIDENCE <number>: ...). For a reproduced failure output FAILED <criterionId>: <expected and actual result> and request changes. Never approve missing evidence or claim unexecuted test/runtime/real-device/human checks from file reads alone. Report unrelated project failures separately.\n");
+        for rule in &rules {
             use std::fmt::Write;
-            let _ = writeln!(goal, "{}: {item}", index + 1);
+            let _ = writeln!(
+                goal,
+                "{} [{}] (method: {}, build: {}): {}",
+                rule.display_order,
+                rule.criterion_id,
+                rule.method.as_str(),
+                rule.applicable_build.as_str(),
+                rule.statement
+            );
         }
     }
     if run.attempt > 1 && step.mode == StepExecutionMode::Write && step.state != "blocked" {
@@ -1276,6 +1703,47 @@ async fn validate_launch(
         {
             return Err("policy_changed::Automatic dispatch has been disabled.".into());
         }
+    }
+    if let Some((milestone, ms_task)) = store
+        .get_milestone_task_by_task_id(&submission.repo_key, &submission.task_id)
+        .await
+        .map_err(safe_store_error)?
+    {
+        if milestone.paused
+            || milestone.cancelled
+            || milestone.frozen
+            || milestone.authorized_revision.is_none()
+        {
+            return Err(
+                "milestone_paused::Milestone is paused, cancelled, frozen, or unauthorized.".into(),
+            );
+        }
+        if matches!(
+            ms_task.state.as_str(),
+            "cancelled" | "frozen" | "invalidated"
+        ) {
+            return Err(format!(
+                "dependency_invalidated::Milestone task '{}' is '{}' and cannot launch.",
+                ms_task.task_key, ms_task.state
+            ));
+        }
+        // Re-verify upstream artifacts exist AND match live source worktrees on disk right before launch.
+        let _ = milestones::verify_upstream_artifacts_live(
+            store,
+            &submission.repo_key,
+            &milestone.id,
+            &ms_task.task_key,
+        )
+        .await?;
+        let _ = store
+            .set_milestone_task_state(
+                &submission.repo_key,
+                &milestone.id,
+                &ms_task.task_key,
+                "running",
+                None,
+            )
+            .await;
     }
     Ok(())
 }
@@ -1319,7 +1787,7 @@ async fn prepare_execution(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_step(
     app: &AppHandle,
     state: &McpInner,
@@ -1400,6 +1868,97 @@ async fn run_step(
         None
     };
     execution.prepare_fallback(step, &mut member, &mut context)?;
+    let resolved_project_context = if test_command.is_none() {
+        let context_purpose = match step.mode {
+            StepExecutionMode::Write if run.attempt > 1 => {
+                crate::commands::project_context::ContextPurpose::Rework
+            }
+            StepExecutionMode::Write => {
+                crate::commands::project_context::ContextPurpose::Implementation
+            }
+            StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
+                crate::commands::project_context::ContextPurpose::CodeReview
+            }
+        };
+        let actual_tool = execution
+            .fallback
+            .as_ref()
+            .and_then(|f| f.engine)
+            .unwrap_or(target_tool);
+        let actual_engine = engine_name(actual_tool);
+        let root_path = Path::new(&config.project_path);
+        let scope =
+            project_scope(root_path).or_else(|_| project_scope(Path::new(&plan.worktree_path)))?;
+        let _ = crate::commands::project_context::ensure_engine_sharing_allowed(
+            store,
+            &scope.repository_id,
+            actual_engine,
+            ctx.attached_database_source_id,
+        )
+        .await?;
+        let session_binding_key = member
+            .provider_session_id
+            .as_deref()
+            .filter(|sid| !sid.is_empty())
+            .map(|sid| format!("provider:{actual_engine}:{sid}"));
+        let task_rev_i64 = i64::try_from(config.task_revision).unwrap_or(0);
+        let resolved = crate::commands::project_context::resolve_project_context_core(
+            store,
+            &scope.repository_id,
+            root_path,
+            &crate::commands::project_context::ResolveProjectContextInput {
+                project_root: config.project_path.clone(),
+                repo_key: Some(submission.repo_key.clone()),
+                topic: None,
+                task_id: Some(submission.task_id.clone()),
+                task_revision: Some(task_rev_i64),
+                paths: ctx.config.context_files.clone(),
+                purpose: context_purpose,
+                engine: actual_engine.to_owned(),
+                budget_bytes: None,
+                local_session_id: session_binding_key,
+                current_instruction: Some(goal.clone()),
+                required_constraints: plan.constraints.clone(),
+            },
+        )
+        .await?;
+        if resolved.has_critical_gaps {
+            return Err(
+                "context_blocked::Project context has unresolved critical gaps (decisions needing review, budget overflow, or sharing policy restriction)."
+                    .into(),
+            );
+        }
+        // Verify the stable task material fingerprint pinned at approval time (catching drift
+        // between approval and first dispatch or mid-flight) while allowing same-revision
+        // implementation -> review -> rework transitions across engines.
+        crate::commands::project_context::pin_or_verify_task_context(
+            store,
+            &submission.task_id,
+            task_rev_i64,
+            &resolved,
+        )
+        .await?;
+        if member.provider_session_id.is_some() && !resolved.session_reusable {
+            member.provider_session_id = None;
+            if let Some(ctx_val) = context.as_mut() {
+                ctx_val["resumed"] = Value::Null;
+                ctx_val["sessionInvalidatedReason"] = json!(resolved.session_invalidation_reason);
+            }
+        }
+        if let Some(ctx_val) = context.as_mut() {
+            ctx_val["projectContextDigest"] = json!(resolved.context_digest);
+            ctx_val["projectContextDecisionIds"] = json!(
+                resolved
+                    .decisions
+                    .iter()
+                    .map(|d| d.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        Some(resolved)
+    } else {
+        None
+    };
     let mut result = execute_prepared_step(
         state,
         &ctx,
@@ -1415,11 +1974,29 @@ async fn run_step(
             acceptance_criteria: worker_criteria(&plan, step, strict, &config.criteria),
             constraints: plan.constraints.clone(),
             focus_paths: ctx.config.context_files.clone(),
+            project_context: resolved_project_context
+                .as_ref()
+                .map(|item| item.rendered_prompt_block.clone())
+                .filter(|block| !block.is_empty()),
             compare_engine: ctx.lead_tool,
             pipeline: Some(&execution),
         },
     )
     .await?;
+    if let Some(resolved) = resolved_project_context.as_ref()
+        && let Some(provider_sid) = result["providerSessionId"]
+            .as_str()
+            .filter(|sid| !sid.is_empty())
+    {
+        let binding_key = format!("provider:{}:{provider_sid}", resolved.engine);
+        crate::commands::project_context::record_session_context_binding(
+            store,
+            &binding_key,
+            &ctx.config.context_files,
+            resolved,
+        )
+        .await?;
+    }
     if let Some(context) = context {
         result["context"] = context;
     }
@@ -1459,6 +2036,16 @@ fn checked_worker(
         return Err(
             "approval_required::The role or step approval cannot authorize this run.".into(),
         );
+    }
+    if !local_test
+        && alternate.is_none()
+        && let Some(team) = execution.collaboration.as_ref()
+    {
+        team.verify_launch_identity(
+            step.mode == StepExecutionMode::Write,
+            target_tool,
+            member.model.as_deref(),
+        )?;
     }
     member.cli_sandbox = Some(
         if step.mode == StepExecutionMode::Write {
@@ -1567,6 +2154,7 @@ fn launch_model(start: &str) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectPipeline {
     lead_requests: Vec<snapshot_store::lead_requests::LeadRequest>,
+    milestones: Vec<snapshot_store::milestones::MilestoneGraph>,
     policy: PipelinePolicy,
     limits: PipelineProjectLimits,
     test_command: Option<PipelineTestCommand>,
@@ -1574,6 +2162,7 @@ pub(crate) struct ProjectPipeline {
     plans: Vec<snapshot_store::pipeline_store::PipelineBoardPlan>,
     runs: Vec<BoardRun>,
     events: Vec<PipelineEvent>,
+    follow_up: follow_up::LeadFollowUpSnapshot,
 }
 
 #[tauri::command]
@@ -1586,11 +2175,28 @@ pub(crate) async fn get_agent_pipeline(
 ) -> Result<ProjectPipeline, String> {
     verify_project(&app, &project_path, &repo_key)?;
     let store = &app_state.store;
-    let (plans, runs, events) = store
+    let (plans, raw_runs, events) = store
         .pipeline_snapshot(&repo_key, after)
         .await
         .map_err(safe_store_error)?;
-    let runs = runs
+    let policy = store
+        .pipeline_policy(&repo_key)
+        .await
+        .map_err(safe_store_error)?;
+    let lead_requests = lead::requests(store, &repo_key).await?;
+    let milestones = milestones::list_live_milestones_for_ui(store, &repo_key).await?;
+    let follow_up = follow_up::build_follow_up_snapshot_with_inputs(
+        store,
+        &repo_key,
+        follow_up::FollowUpSnapshotInputs {
+            milestones: &milestones,
+            plans: &plans,
+            runs: &raw_runs,
+            lead_requests: &lead_requests,
+        },
+    )
+    .await?;
+    let runs = raw_runs
         .into_iter()
         .map(|mut run| {
             let model = run.start_json.as_deref().and_then(launch_model);
@@ -1598,12 +2204,9 @@ pub(crate) async fn get_agent_pipeline(
             BoardRun { run, model }
         })
         .collect();
-    let policy = store
-        .pipeline_policy(&repo_key)
-        .await
-        .map_err(safe_store_error)?;
     let snapshot = ProjectPipeline {
-        lead_requests: lead::requests(store, &repo_key).await?,
+        lead_requests,
+        milestones,
         packaging: store
             .pipeline_packaging(&repo_key)
             .await
@@ -1620,6 +2223,7 @@ pub(crate) async fn get_agent_pipeline(
         runs,
         events,
         policy,
+        follow_up,
     };
     if store
         .pipeline_policy(&repo_key)
@@ -1773,45 +2377,198 @@ pub(crate) async fn update_agent_pipeline(
     Ok(changed)
 }
 
-#[cfg(unix)]
-#[allow(clippy::unused_async)]
-async fn process_has_exited(pid: i64) -> bool {
-    use rustix::{
-        io::Errno,
-        process::{Pid, test_kill_process, test_kill_process_group},
-    };
-    i32::try_from(pid)
+#[cfg(target_os = "linux")]
+async fn read_os_process_identity(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let stat = tokio::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .await
+        .ok()?;
+    let close_paren = stat.rfind(')')?;
+    let after_comm = stat.get(close_paren + 2..)?;
+    let starttime = after_comm.split_whitespace().nth(19)?;
+    let comm = tokio::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .await
         .ok()
-        .and_then(Pid::from_raw)
-        .is_some_and(|pid| {
-            test_kill_process(pid) == Err(Errno::SRCH)
-                && test_kill_process_group(pid) == Err(Errno::SRCH)
-        })
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    Some(format!("linux:{starttime}:{comm}"))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn read_os_process_identity(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let output = tokio::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart=,comm="])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let info = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!info.is_empty()).then(|| format!("unix:{info}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessLiveness {
+    Exited,
+    Alive,
+    Unknown,
+}
+
+#[cfg(any(windows, test))]
+fn evaluate_windows_probe(
+    stdout: &str,
+    success: bool,
+    expected_identity: Option<&str>,
+) -> ProcessLiveness {
+    if !success {
+        return ProcessLiveness::Unknown;
+    }
+    let trimmed = stdout.trim();
+    if trimmed == "MISSING" {
+        return ProcessLiveness::Exited;
+    }
+    let Some(rest) = trimmed.strip_prefix("ALIVE|") else {
+        return ProcessLiveness::Unknown;
+    };
+    if rest.is_empty() {
+        return ProcessLiveness::Unknown;
+    }
+    let actual = format!("win:{rest}");
+    match expected_identity {
+        Some(expected) if actual != expected => ProcessLiveness::Exited,
+        _ => ProcessLiveness::Alive,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn evaluate_unix_liveness(
+    main_gone: bool,
+    group_gone: bool,
+    expected_identity: Option<&str>,
+    actual_identity: Option<&str>,
+) -> ProcessLiveness {
+    if main_gone && group_gone {
+        return ProcessLiveness::Exited;
+    }
+    if main_gone {
+        return ProcessLiveness::Alive;
+    }
+    match expected_identity {
+        Some(expected) => match actual_identity {
+            Some(actual) if actual != expected => {
+                // Only treat a reused PID as exited if the original process group is also gone.
+                if group_gone {
+                    ProcessLiveness::Exited
+                } else {
+                    ProcessLiveness::Unknown
+                }
+            }
+            Some(_) => ProcessLiveness::Alive,
+            None => ProcessLiveness::Unknown,
+        },
+        None => ProcessLiveness::Alive,
+    }
 }
 
 #[cfg(windows)]
-async fn process_has_exited(pid: i64) -> bool {
+async fn read_os_process_identity(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
     let script = format!(
-        "$ErrorActionPreference='Stop'; if (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}') {{ exit 1 }}; exit 0"
+        "$ErrorActionPreference='Stop'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; if ($p) {{ Write-Output \"ALIVE|$($p.CreationDate)|$($p.Name)\" }} else {{ Write-Output 'MISSING' }}"
     );
-    tokio::process::Command::new("powershell.exe")
+    let output = tokio::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .kill_on_drop(true)
-        .status()
+        .output()
         .await
-        .is_ok_and(|status| status.success())
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .trim()
+        .strip_prefix("ALIVE|")
+        .filter(|rest| !rest.is_empty())
+        .map(|rest| format!("win:{rest}"))
 }
 
 #[cfg(not(any(unix, windows)))]
 #[allow(clippy::unused_async)]
-async fn process_has_exited(_pid: i64) -> bool {
-    false
+async fn read_os_process_identity(_pid: i64) -> Option<String> {
+    None
 }
 
-async fn wait_for_process_exit(pid: i64, grace: Duration) -> bool {
+#[cfg(unix)]
+async fn check_process_liveness(pid: i64, expected_identity: Option<&str>) -> ProcessLiveness {
+    use rustix::{
+        io::Errno,
+        process::{Pid, test_kill_process, test_kill_process_group},
+    };
+    let Some(raw_pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return ProcessLiveness::Unknown;
+    };
+    let main_gone = test_kill_process(raw_pid) == Err(Errno::SRCH);
+    let group_gone = test_kill_process_group(raw_pid) == Err(Errno::SRCH);
+    if main_gone {
+        return evaluate_unix_liveness(main_gone, group_gone, expected_identity, None);
+    }
+    let actual_identity = if expected_identity.is_some() {
+        read_os_process_identity(pid).await
+    } else {
+        None
+    };
+    evaluate_unix_liveness(
+        main_gone,
+        group_gone,
+        expected_identity,
+        actual_identity.as_deref(),
+    )
+}
+
+#[cfg(windows)]
+async fn check_process_liveness(pid: i64, expected_identity: Option<&str>) -> ProcessLiveness {
+    if pid <= 0 {
+        return ProcessLiveness::Unknown;
+    }
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; if ($p) {{ Write-Output \"ALIVE|$($p.CreationDate)|$($p.Name)\" }} else {{ Write-Output 'MISSING' }}"
+    );
+    let Ok(output) = tokio::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .kill_on_drop(true)
+        .output()
+        .await
+    else {
+        return ProcessLiveness::Unknown;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    evaluate_windows_probe(&stdout, output.status.success(), expected_identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+#[allow(clippy::unused_async)]
+async fn check_process_liveness(_pid: i64, _expected_identity: Option<&str>) -> ProcessLiveness {
+    ProcessLiveness::Unknown
+}
+
+async fn process_has_exited(pid: i64, expected_identity: Option<&str>) -> bool {
+    check_process_liveness(pid, expected_identity).await == ProcessLiveness::Exited
+}
+
+async fn wait_for_process_exit(pid: i64, expected_identity: Option<&str>, grace: Duration) -> bool {
     // Native CLIs can reap their main process before helpers in its group finish shutting down.
     tokio::time::timeout(grace, async {
-        while !process_has_exited(pid).await {
+        while !process_has_exited(pid, expected_identity).await {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -1863,7 +2620,7 @@ async fn verify_recoverable_run(
         })
         .ok_or("The run is no longer awaiting recovery.")?;
     match run.process_id {
-        Some(pid) if process_has_exited(pid).await => {}
+        Some(pid) if process_has_exited(pid, run.process_identity.as_deref()).await => {}
         None if run.started_at_ms.is_none() || run.state == PipelineRunState::Cancelled => {}
         _ => return Err("The previous CLI process could not be confirmed stopped.".into()),
     }
@@ -2236,9 +2993,46 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = i64::from(child.id().unwrap());
-        assert!(!process_has_exited(pid).await);
+        let identity = read_os_process_identity(pid).await;
+        assert!(identity.is_some());
+        assert!(!process_has_exited(pid, identity.as_deref()).await);
+        // While the original process group is still alive, a mismatched stored identity MUST stay
+        // Unknown and block recovery rather than treating the writer as exited.
+        assert_eq!(
+            check_process_liveness(pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other")).await,
+            ProcessLiveness::Unknown
+        );
+        assert!(!process_has_exited(pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other")).await);
         child.kill().await.unwrap();
-        assert!(process_has_exited(pid).await);
+        assert_eq!(
+            check_process_liveness(pid, identity.as_deref()).await,
+            ProcessLiveness::Exited
+        );
+        assert!(process_has_exited(pid, identity.as_deref()).await);
+
+        // Simulate OS PID reuse after the original process group is gone: a child inheriting the
+        // parent's PGID has no live process group matching its own PID (`group_gone == true`).
+        let mut reused = tokio::process::Command::new("/bin/sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let reused_pid = i64::from(reused.id().unwrap());
+        let reused_identity = read_os_process_identity(reused_pid).await;
+        assert!(reused_identity.is_some());
+        assert_eq!(
+            check_process_liveness(reused_pid, reused_identity.as_deref()).await,
+            ProcessLiveness::Alive
+        );
+        assert_eq!(
+            check_process_liveness(reused_pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other"))
+                .await,
+            ProcessLiveness::Exited
+        );
+        assert!(
+            process_has_exited(reused_pid, Some("unix:Thu Jan  1 00:00:00 1970 /bin/other")).await
+        );
+        reused.kill().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -2252,6 +3046,102 @@ mod tests {
             .unwrap();
         let pid = i64::from(child.id().unwrap());
         assert!(child.wait().await.unwrap().success());
-        assert!(wait_for_process_exit(pid, PROCESS_EXIT_GRACE).await);
+        assert!(wait_for_process_exit(pid, None, PROCESS_EXIT_GRACE).await);
+    }
+
+    #[test]
+    fn collaboration_launch_identity_blocks_antigravity_reviewer_and_model_mismatch() {
+        let invalid: Collaboration = serde_json::from_value(json!({
+            "developer": { "engine": "codex", "model": null },
+            "reviewer": { "engine": "antigravity", "model": null }
+        }))
+        .unwrap();
+        assert!(invalid.validate_assignment_only().is_err());
+        assert!(
+            invalid
+                .verify_launch_identity(false, AgentNativeToolKind::Antigravity, None)
+                .is_err()
+        );
+
+        let valid: Collaboration = serde_json::from_value(json!({
+            "developer": { "engine": "antigravity", "model": null },
+            "reviewer": { "engine": "codex", "model": "gpt-5.4" }
+        }))
+        .unwrap();
+        assert!(valid.validate_assignment_only().is_ok());
+        assert!(
+            valid
+                .verify_launch_identity(true, AgentNativeToolKind::Antigravity, None)
+                .is_ok()
+        );
+        assert!(
+            valid
+                .verify_launch_identity(false, AgentNativeToolKind::Codex, Some("gpt-5.4"))
+                .is_ok()
+        );
+        assert!(
+            valid
+                .verify_launch_identity(false, AgentNativeToolKind::Codex, Some("o3"))
+                .is_err()
+        );
+        assert!(
+            valid
+                .verify_launch_identity(false, AgentNativeToolKind::ClaudeCode, Some("gpt-5.4"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn three_state_os_liveness_blocks_restart_on_probe_failure_or_live_process_group() {
+        // Windows: PowerShell / CIM failure or empty output must be Unknown, NEVER Exited.
+        assert_eq!(
+            evaluate_windows_probe("", false, Some("win:2026|codex.exe")),
+            ProcessLiveness::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_probe("", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_probe("unexpected error output", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Unknown
+        );
+        assert_eq!(
+            evaluate_windows_probe("MISSING\r\n", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Exited
+        );
+        assert_eq!(
+            evaluate_windows_probe("ALIVE|2026|codex.exe\r\n", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Alive
+        );
+        assert_eq!(
+            evaluate_windows_probe("ALIVE|2027|other.exe\r\n", true, Some("win:2026|codex.exe")),
+            ProcessLiveness::Exited
+        );
+
+        // Unix: main+group both gone -> Exited; residual group -> Alive.
+        assert_eq!(
+            evaluate_unix_liveness(true, true, Some("unix:1"), None),
+            ProcessLiveness::Exited
+        );
+        assert_eq!(
+            evaluate_unix_liveness(true, false, Some("unix:1"), None),
+            ProcessLiveness::Alive
+        );
+        // Unix: PID reused while original process group still alive -> Unknown (blocks restart).
+        assert_eq!(
+            evaluate_unix_liveness(false, false, Some("unix:old"), Some("unix:new")),
+            ProcessLiveness::Unknown
+        );
+        // Unix: PID reused AND process group gone -> Exited.
+        assert_eq!(
+            evaluate_unix_liveness(false, true, Some("unix:old"), Some("unix:new")),
+            ProcessLiveness::Exited
+        );
+        // Unix: OS identity read failed -> Unknown (blocks restart).
+        assert_eq!(
+            evaluate_unix_liveness(false, true, Some("unix:old"), None),
+            ProcessLiveness::Unknown
+        );
     }
 }

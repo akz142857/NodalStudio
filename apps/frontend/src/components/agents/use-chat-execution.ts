@@ -1,25 +1,45 @@
 import { useContext, useLayoutEffect, useRef } from "react";
 import { useI18n } from "../../i18n";
-import { execution } from "../../platform/lead-execution";
+import { execution, type LeadEvidenceSpan } from "../../platform/lead-execution";
 import { inspectAgentPipelineRecovery, updateAgentPipeline } from "../../platform/agent-pipeline";
-import type { ReviewEngine } from "../../platform/agent-engine-registry";
-import { notifyAgentRecordsChanged } from "../code-view/agents/agent-storage";
+import { NATIVE_TOOL_LABELS, type PipelineEngine, type ReviewEngine } from "../../platform/agent-engine-registry";
+import type { PipelineCollaboration } from "../code-view/agents/agent-types";
 import { DocsContext } from "../docs/handoff";
 import { LeadExecution, type Project } from "./lead-execution-context";
+import { segmentUserMessage, type ConfirmationReason } from "./lead-action";
 import type { Discussion, DiscussionTurn } from "./lead-discussion";
-import { busyProposal, currentProposal, latestProposal, queuedProposal, reviewerFor, verifiedProposal, type Proposal, type ProposalAgent } from "./lead-proposal";
+import { busyProposal, currentProposal, ensureLocalRequirementSnapshot, latestProposal, queuedProposal, reviewerFor, verifiedProposal, type Proposal, type ProposalAgent } from "./lead-proposal";
 import { checkProposalDocument } from "./proposal-document";
 import { currentPipelineRuns, reviewChangesRequested } from "./pipeline-progress";
+import { formatCollaborationSummary, resolveTeamAndBudgetFromHistory } from "./pipeline-team";
+import { buildChatTerms, useLeadIntent } from "./useLeadIntent";
 
 type Intent = {
-  id: string; topic: string; plan: string; project: Project; author: ProposalAgent;
-  policy: number; submitting: boolean;
+  id: string;
+  intentId: string;
+  requestId: string;
+  topic: string;
+  plan: string;
+  project: Project;
+  author: ProposalAgent;
+  policy: number;
+  submitting: boolean;
   standalone: boolean;
+  previous: string | null;
+  collaboration?: PipelineCollaboration | null;
+  budget?: number | null;
+  evidenceSpan?: LeadEvidenceSpan | null;
+  confirmationReasons: readonly ConfirmationReason[];
 };
 
-async function confirmChat(store: Discussion, plan: Proposal, intent: Intent,
-  docs: React.ContextType<typeof DocsContext>, live: () => boolean) {
-  const { project, id } = intent;
+async function previewChatExecution(
+  store: Discussion,
+  plan: Proposal,
+  intent: Intent,
+  docs: React.ContextType<typeof DocsContext>,
+  live: () => boolean,
+) {
+  const { project } = intent;
   function check() {
     if (!live() || !project.current() || store.snapshot().saveFailed || !store.isCurrent(plan)
       || !store.snapshot().proposals.includes(plan)) throw new Error("lead_changed");
@@ -27,10 +47,22 @@ async function confirmChat(store: Discussion, plan: Proposal, intent: Intent,
   await store.save();
   check();
   if (!plan.digest || !await verifiedProposal(plan)) throw new Error("invalid");
-  const terms = {
-    chat: id, digest: plan.digest, document: plan.document?.digest ?? null, level: project.level,
-    policy: intent.policy, previous: null, online: false, cross: false, standalone: intent.standalone,
-  } as const;
+  const requirementSnapshot = await ensureLocalRequirementSnapshot(plan, store.snapshot().turns);
+  const terms = buildChatTerms({
+    turnId: intent.id,
+    intentId: intent.intentId,
+    plan,
+    project,
+    policy: intent.policy,
+    standalone: intent.standalone,
+    previous: intent.previous,
+    requestId: intent.requestId,
+    collaboration: intent.collaboration,
+    budget: intent.budget,
+    requirementDigest: plan.requirementDigest ?? null,
+    requirementSnapshot,
+    evidenceSpan: intent.evidenceSpan,
+  });
   const api = execution(project.root, project.repo, plan.id);
   async function verify() {
     if (plan.document) {
@@ -40,12 +72,9 @@ async function confirmChat(store: Discussion, plan: Proposal, intent: Intent,
     check();
   }
   await verify();
-  const ticket = await api.review(terms);
+  const preview = await api.preview(terms);
   await verify();
-  if (!ticket.ticket || ticket.files?.length) throw new Error("lead_changed");
-  await api.confirm(terms, ticket.ticket);
-  notifyAgentRecordsChanged();
-  project.refresh();
+  return { terms, files: preview?.files ?? null };
 }
 
 export function useChatExecution(store: Discussion, author: ProposalAgent | undefined,
@@ -53,6 +82,7 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
   const project = useContext(LeadExecution);
   const docs = useContext(DocsContext);
   const { t } = useI18n();
+  const leadIntent = useLeadIntent(store, project, docs);
   // Only live, completed CLI calls can dispatch. Restoring a discussion never
   // recreates these capabilities, even if a response contains valid JSON.
   const active = useRef(new Map<string, Intent>());
@@ -77,20 +107,37 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
     const reviewedRevision = !turn.standalone && last?.status === "passed" && last.author.tool === turn.tool && last.author.model === turn.model
       && currentProposal(last, state.proposals, state.turns.filter(item => item.id !== id)) ? last.revision : undefined;
     const policy = project?.pipeline.policy?.revision;
-    const steps = prior?.plan && project ? currentPipelineRuns(project.pipeline.runs.filter(
+    const initialSteps = prior?.plan && project ? currentPipelineRuns(project.pipeline.runs.filter(
       run => run.planId === prior.plan && run.planVersion === prior.version,
     )) : [];
+    const canReplacePrevious = prior?.state === "frozen" && !turn.standalone;
     const call = await store.run(id, {
-      reviewedRevision, level: project?.level, canExecute: !!project && policy !== undefined && !prior,
-      steps: steps.filter(step => step.engine !== "local_test").map(step => ({ stepId: step.stepId, state: step.state, writes: step.writes, changesRequested: reviewChangesRequested(step) })),
-      task: prior && { state: prior.state, revision: prior.revision, taskRevision: prior.taskRevision,
-        title: task?.title, stage: task?.stage, waitingApproval: !!project?.approvals.has(prior.taskId) },
+      reviewedRevision,
+      level: project?.level,
+      canExecute: !!project && policy !== undefined && (!prior || canReplacePrevious),
+      canReplacePrevious,
+      // Keep local_test visible to Lead context so progress summaries reflect project tests.
+      steps: initialSteps.map(step => ({
+        stepId: step.stepId,
+        state: step.state,
+        writes: step.writes,
+        changesRequested: step.engine !== "local_test" ? reviewChangesRequested(step) : false,
+      })),
+      task: prior && {
+        state: prior.state,
+        revision: prior.revision,
+        taskRevision: prior.taskRevision,
+        title: task?.title,
+        stage: task?.stage,
+        waitingApproval: !!project?.approvals.has(prior.taskId),
+      },
     });
     if (!call) return;
     await store.save();
     const now = store.snapshot();
     const latest = now.turns.filter(item => item.topic === topic).at(-1);
     if (latest?.id !== id || latest.status !== "done" || now.saveFailed) return;
+    const evaluation = store.evaluationFor(id);
     const answer = (text: string) => store.notice(id, text);
     const current = live.current;
     if (!current.enabled || !current.author || current.author.tool !== turn.tool || current.author.model !== turn.model) {
@@ -116,7 +163,11 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
         || row.state === "frozen") return answer(t("lead.taskChanged"));
       if (call.tool === "retry_review" || call.tool === "repair_review") {
         const repair = call.tool === "repair_review";
-        const failed = steps.filter(step => !step.writes && step.state === "failed" && step.engine !== "local_test");
+        // Re-read fresh pipeline runs after await store.save() instead of reusing pre-run steps.
+        const freshSteps = row.plan ? currentPipelineRuns(target.pipeline.runs.filter(
+          step => step.planId === row.plan && step.planVersion === row.version,
+        )) : [];
+        const failed = freshSteps.filter(step => !step.writes && step.state === "failed" && step.engine !== "local_test");
         if (failed.length !== 1 || row.state !== "queued" || row.plan !== prior.plan || row.version !== prior.version
           || target.approvals.has(row.taskId)) return answer(t("lead.taskChanged"));
         if (repair && !reviewChangesRequested(failed[0])) return answer(t("lead.taskChanged"));
@@ -146,15 +197,90 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
       }
       return;
     }
-    if (row || prior) return answer(t(row?.state === "frozen" ? "execution.frozenHelp" : "lead.alreadyStarted"));
-    if (active.current.has(topic)) return answer(t("lead.preparing"));
+
+    const replacingFrozen = call.tool === "implement" && row?.state === "frozen" && !turn.standalone;
+    if ((row || prior) && !replacingFrozen) {
+      return answer(t(row?.state === "frozen" ? "execution.frozenHelp" : "lead.alreadyStarted"));
+    }
+    const existingActive = active.current.get(topic);
+    if (existingActive) {
+      const existingPlan = now.proposals.find(item => item.id === existingActive.plan);
+      if (!existingPlan || !store.isCurrent(existingPlan)) {
+        active.current.delete(topic);
+      } else {
+        return answer(t("lead.preparing"));
+      }
+    }
+    const existingConfirmation = leadIntent.confirmationForTopic(topic);
+    if (existingConfirmation) {
+      if (!store.isCurrent(existingConfirmation.plan)) {
+        leadIntent.clearConfirmation(topic);
+      } else {
+        return answer(t("lead.preparing"));
+      }
+    }
     if (call.tool === "execute_reviewed" && (!last || latest.reuses !== last.id || !store.isCurrent(last))) {
       return answer(t("lead.topicChanged"));
     }
+
+    const topicInstructions = now.turns
+      .filter(item => item.topic === topic && item.status !== "stopped" && item.turnKind !== "progress_query")
+      .map(item => (item.id === id ? (evaluation?.segmentation.instructionText ?? segmentUserMessage(item.prompt).instructionText) : segmentUserMessage(item.prompt).instructionText));
+    const availableEngines: readonly PipelineEngine[] = target.availableEngines ?? current.engines;
+    const { team: teamResolution, budget: budgetResolution } = resolveTeamAndBudgetFromHistory(
+      topicInstructions,
+      availableEngines,
+      target.defaultCollaboration,
+      task?.options,
+    );
+    if (teamResolution.source === "invalid") {
+      const engineName = teamResolution.invalidEngine ? NATIVE_TOOL_LABELS[teamResolution.invalidEngine] : "";
+      const alternatives = teamResolution.alternatives.map(formatCollaborationSummary).join(" / ");
+      if (teamResolution.reason === "reviewer_unsupported") {
+        return answer(t("agentPipeline.pair.invalidReviewer", {
+          engine: engineName,
+          alternatives: alternatives || t("agentPipeline.pair.chooseOther"),
+        }));
+      }
+      return answer(alternatives ? `${t("agentPipeline.pair.chooseOther")} (${alternatives})` : t("agentPipeline.pair.chooseOther"));
+    }
+    if (budgetResolution.specified && !budgetResolution.valid) {
+      return answer(t("agentPipeline.settings.budgetHelp"));
+    }
+
+    // Never stamp an "auto" recommendation into explicit collaboration; preserve explicit/default/ambiguous pairs only.
+    const collaboration = (teamResolution.source === "explicit" || teamResolution.source === "default" || teamResolution.source === "ambiguous")
+      ? teamResolution.pair
+      : undefined;
+    const budget = budgetResolution.specified ? budgetResolution.budget : undefined;
     const plan = call.tool === "execute_reviewed" ? last : draft();
     if (!plan) return answer(t("proposal.agentChanged"));
-    active.current.set(topic, { id, topic, plan: plan.id, author: current.author, project: target, policy, submitting: false,
-      standalone: turn.standalone === true });
+
+    const reasons = new Set<ConfirmationReason>(evaluation?.confirmationReasons ?? ["discussion_to_execution"]);
+    if (replacingFrozen) reasons.add("replace_previous_revision");
+    if (teamResolution.source === "explicit" || teamResolution.source === "ambiguous") {
+      reasons.add("team_or_permission_change");
+    }
+
+    active.current.set(topic, {
+      id,
+      intentId: crypto.randomUUID(),
+      requestId: crypto.randomUUID(),
+      topic,
+      plan: plan.id,
+      author: current.author,
+      project: target,
+      policy,
+      submitting: false,
+      standalone: turn.standalone === true,
+      previous: replacingFrozen && row ? row.proposal : null,
+      collaboration,
+      budget,
+      evidenceSpan: evaluation?.evidenceSpan
+        ? { startByte: evaluation.evidenceSpan.startByte, endByte: evaluation.evidenceSpan.endByte }
+        : null,
+      confirmationReasons: [...reasons],
+    });
     answer(t("lead.preparing"));
   }
 
@@ -188,9 +314,27 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
           const issues = plan.review?.issues.filter(issue => issue.severity === "choice").map(issue => issue.problem);
           finish(plan.status === "decision" ? [t("lead.needDecision"), ...(issues ?? [])].join(" ") : t("lead.reviewStopped"));
         } else {
+          // Every chat execution previews terms first (no ticket issued yet) and stages the desktop confirmation card.
           active.current.set(topic, { ...intent, plan: plan.id, submitting: true });
-          void confirmChat(store, plan, intent, docs, valid).then(
-            () => finish(t("lead.submitted")),
+          void previewChatExecution(store, plan, intent, docs, valid).then(
+            async ({ terms, files }) => {
+              if (!valid()) return;
+              active.current.delete(topic);
+              const staged = await leadIntent.stageConfirmation({
+                id: intent.id,
+                intentId: intent.intentId,
+                topic,
+                plan,
+                projectRoot: intent.project.root,
+                repoKey: intent.project.repo,
+                policy: intent.policy,
+                terms,
+                files,
+                reasons: intent.confirmationReasons,
+                submitting: false,
+              });
+              if (staged) store.notice(intent.id, t("lead.confirmCard.waiting"));
+            },
             error => {
               if (!valid()) return;
               const reason = error instanceof Error ? error.message : String(error);
@@ -203,5 +347,11 @@ export function useChatExecution(store: Discussion, author: ProposalAgent | unde
       }
     }
   });
-  return { run, pending: (topic: string) => active.current.has(topic) };
+  return {
+    run,
+    pending: (topic: string) => active.current.has(topic) || Boolean(leadIntent.confirmationForTopic(topic)),
+    confirmationForTopic: leadIntent.confirmationForTopic,
+    confirmPending: leadIntent.confirmPending,
+    cancelConfirmation: leadIntent.cancelConfirmation,
+  };
 }

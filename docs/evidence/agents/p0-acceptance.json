@@ -1,0 +1,68 @@
+{
+  "date": "2026-12-18",
+  "platform": "macOS 27.3 arm64",
+  "application": "Nodal Studio 1.9.7 Community debug",
+  "baseCommit": "00baa9f3373983414a404ed0efc9d3f6c86d14c3",
+  "localChanges": true,
+  "windowsTested": false,
+  "modelFixtures": [
+    "Lead tool response",
+    "draft proposal",
+    "proposal review"
+  ],
+  "nativeRuns": {
+    "default": [
+      "P0_QA dual_window=verified main_redeemed=true peer_rejected=true lead_requests=1 chat_task=lead-f8fb4f7c-841d-431e-8ad6-92a3822bfc8d",
+      "P0_QA ENQUEUED entry=p0_chat task=lead-f8fb4f7c-841d-431e-8ad6-92a3822bfc8d dev=antigravity reviewer=codex",
+      "P0_QA ENQUEUED entry=p0_board task=task-c314c05b-3aff-4565-8e49-a99f7cfeeb8d dev=antigravity reviewer=codex",
+      "RUNTIME Antigravity reused=false",
+      "RUNTIME Antigravity reused=false",
+      "RUNTIME Codex reused=false",
+      "RUNTIME Codex reused=false",
+      "P0_QA chat_task=lead-f8fb4f7c-841d-431e-8ad6-92a3822bfc8d board_task=task-c314c05b-3aff-4565-8e49-a99f7cfeeb8d dev=antigravity reviewer=codex budget=2 primary_dirty=0 verified=true",
+      "STRESS p0_qa Ok(Ok(()))"
+    ],
+    "unconfigured": [
+      "P0_QA ENQUEUED entry=p0_chat task=lead-94ef533d-36f4-4a97-9d97-8773d0f5ad19 dev=antigravity reviewer=codex",
+      "RUNTIME Antigravity reused=false",
+      "RUNTIME Codex reused=false",
+      "P0_QA case=unconfigured chat_task=lead-94ef533d-36f4-4a97-9d97-8773d0f5ad19 dev=antigravity reviewer=codex local_tests=0 project_status=unconfigured primary_dirty=0 verified=true",
+      "STRESS p0_qa Ok(Ok(()))"
+    ],
+    "regression": [
+      "P0_QA ENQUEUED entry=p0_chat task=lead-30d6b595-b0d5-4af5-9cc0-01a2735eb200 dev=antigravity reviewer=codex",
+      "RUNTIME Antigravity reused=false",
+      "P0_QA case=regression chat_task=lead-30d6b595-b0d5-4af5-9cc0-01a2735eb200 dev=antigravity test_exit=1 classification=regression build_runs=1 handoff_phase=needs_changes project_status=regression primary_dirty=0",
+      "STRESS p0_qa Ok(Ok(()))"
+    ]
+  },
+  "liveCorrection": {
+    "writer": "antigravity/gemini-4-neon",
+    "reviewer": "codex/gpt-6.1-terra",
+    "verdictAssertions": [
+      "REQUEST_CHANGES",
+      "APPROVE"
+    ],
+    "evidence": [
+      "test commands::agent_orchestrator_mcp::pipeline::collaboration::live::live_review_correction ... ok",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 735 filtered out; finished in 130.47s"
+    ]
+  },
+  "regressionResults": [
+    "Test Files  51 passed (51)",
+    "Tests  466 passed | 2 skipped (468)",
+    "test result: ok. 139 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 14.80s",
+    "test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+    "test result: ok. 153 passed; 0 failed; 10 ignored; 0 measured; 573 filtered out; finished in 1.17s"
+  ],
+  "additionalQaFeatureTest": [
+    "test result: ok. 153 passed; 0 failed; 10 ignored; 0 measured; 573 filtered out; finished in 1.18s"
+  ],
+  "benchmarks": [
+    "tasks=50 old p50/p95=316 / 353 us, new=37 / 56 us",
+    "tasks=1000 old p50/p95=5614 / 5808 us, new=54 / 58 us",
+    "scan count=0 bytes_per_file=8192 p50=17.467166ms p95=19.490792ms",
+    "scan count=1000 bytes_per_file=8192 p50=254.888167ms p95=263.632667ms"
+  ],
+  "qaBinarySha256": "7f01c603b95b77b1891932153333daf33d43587dc39835ab9cce69db5f296003"
+}

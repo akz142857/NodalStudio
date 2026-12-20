@@ -1,29 +1,53 @@
-import type { Translate } from "../../i18n/messages";
+import { createTranslator, type Translate } from "../../i18n/messages";
 import { docs, type Root } from "../../platform/docs";
 import { contentDigest } from "../code-view/code-review-checks";
 import type { Session } from "../docs/session";
 import { agentLabel, baselineOf, checkBaseline, proposalDigest, publicText, readBaseline, verifiedProposal, type Proposal } from "./lead-proposal";
 
+export type FixedDocumentLanguage = "zh-CN" | "en";
+
+const CJK_PATTERN = /[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
+
+/**
+ * Locks a proposal document's language to its persisted document language or the
+ * project/requirement content language so switching UI locale never changes rendered
+ * Markdown headings or SHA-256 digests.
+ */
+export function detectDocumentLanguage(plan: Proposal): FixedDocumentLanguage {
+  if (plan.document?.language === "zh-CN" || plan.document?.language === "en") {
+    return plan.document.language;
+  }
+  const body = plan.candidate;
+  const sample = body
+    ? [body.title, body.goal, body.scope, body.approach, ...body.checks.map(c => c.condition)].join("\n")
+    : "";
+  return CJK_PATTERN.test(sample) ? "zh-CN" : "en";
+}
+
 export function proposalPath(plan: Proposal, draft = plan.status !== "passed") {
   return `Nodal-Plans/${plan.topic}/${draft ? "draft-" : ""}v${String(plan.revision).padStart(3, "0")}.md`;
 }
 
-export function proposalText(plan: Proposal, t: Translate) {
+export function proposalText(plan: Proposal, legacyUiTranslate?: Translate) {
+  // Intentionally ignore UI locale translator so proposal Markdown stays language-locked.
+  void legacyUiTranslate;
   const body = plan.candidate;
   if (!body || !plan.digest) throw new Error("invalid");
+  const lang = detectDocumentLanguage(plan);
+  const fixedT = createTranslator(lang);
   const sections = (["goal", "scope", "approach", "evidence", "risk", "delivery", "decisions"] as const)
-    .map(key => `## ${t(`proposal.${key}`)}\n\n${body[key]}`);
+    .map(key => `## ${fixedT(`proposal.${key}`)}\n\n${body[key]}`);
   return [
     `# ${body.title} · v${plan.revision}`,
-    t(plan.status === "outdated" ? "proposal.outdated" : plan.status === "passed" ? "proposal.reviewed" : "proposal.draftOnly"),
-    `${t("lead.topics")} · ${plan.topic} · ${plan.baseline?.head ?? "local"} · ${plan.baseline?.fingerprint}`,
+    fixedT(plan.status === "outdated" ? "proposal.outdated" : plan.status === "passed" ? "proposal.reviewed" : "proposal.draftOnly"),
+    `${fixedT("lead.topics")} · ${plan.topic} · ${plan.baseline?.head ?? "local"} · ${plan.baseline?.fingerprint}`,
     `Lead · ${agentLabel(plan.author)}`,
     ...sections.slice(0, 4),
-    `## ${t("proposal.checks")}`,
+    `## ${fixedT("proposal.checks")}`,
     ...body.checks.map(item => `- **${item.id}** ${item.condition}\n  - ${item.method}`),
     ...sections.slice(4),
-    `## ${t("proposal.review")}`,
-    plan.review ? `${agentLabel(plan.reviewer)} · ${body.focus}\n\n${plan.review.evidence}` : t("proposal.incomplete"),
+    `## ${fixedT("proposal.review")}`,
+    plan.review ? `${agentLabel(plan.reviewer)} · ${body.focus}\n\n${plan.review.evidence}` : fixedT("proposal.incomplete"),
     ...(plan.review?.issues ?? []).map(issue => `- ${issue.problem} · ${issue.evidence} · ${issue.recommendation}`),
     `SHA-256 · ${plan.digest}`,
   ].join("\n\n") + "\n";
@@ -63,7 +87,14 @@ export async function writeProposal(plan: Proposal, session: Session, folder: Ro
   checkBaseline({ ...plan, baseline: before }, after);
   check();
   session.reload();
-  return { path, version: disk.version, folder: folder.key, digest: await contentDigest(text), draft };
+  return {
+    path,
+    version: disk.version,
+    folder: folder.key,
+    digest: await contentDigest(text),
+    draft,
+    language: detectDocumentLanguage(plan),
+  };
 }
 
 export class ProposalConflict extends Error {

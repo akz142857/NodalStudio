@@ -8,7 +8,7 @@ import { AgentEngineBrandIcon } from "./model-picker/AgentEngineBrandIcon";
 import { ActionIcon } from "../ActionIcon";
 import { getCatalogForTool } from "./model-picker/engine-capabilities";
 import { reviewChangesRequested } from "./pipeline-progress";
-import { validCollaboration } from "./pipeline-team";
+import { formatCollaborationSummary, validateTeamAssignment } from "./pipeline-team";
 
 export interface PipelineTeamChoices {
   lead?: { tool: AgentNativeTool; model: string | null };
@@ -81,8 +81,20 @@ export function PipelineAssignments({ choices, pair, onChange }: {
       })}
     </div>}
     <p id={id} className="agents-task-meta" aria-live="polite">
-      {t(!pair ? "agentPipeline.pair.auto" : !engines.includes(pair.developer.engine) || !reviewers.some(engine => engine === pair.reviewer.engine)
-        ? "agentPipeline.pair.unavailable" : !validCollaboration(pair, engines) ? "agentPipeline.pair.distinct" : "agentPipeline.pair.hint")}
+      {(() => {
+        if (!pair) return t("agentPipeline.pair.auto");
+        const check = validateTeamAssignment(pair, engines);
+        if (check.ok) return t("agentPipeline.pair.hint");
+        if (check.reason === "reviewer_unsupported" && check.invalidEngine) {
+          const alternatives = check.alternatives.map(formatCollaborationSummary).join(" / ");
+          return t("agentPipeline.pair.invalidReviewer", {
+            engine: NATIVE_TOOL_LABELS[check.invalidEngine],
+            alternatives: alternatives || t("agentPipeline.pair.chooseOther"),
+          });
+        }
+        if (check.reason === "same_engine_same_model") return t("agentPipeline.pair.distinct");
+        return t("agentPipeline.pair.unavailable");
+      })()}
     </p>
   </div>;
 }

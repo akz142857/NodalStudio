@@ -1012,6 +1012,8 @@ pub(crate) struct AgentOrchestratorState {
     #[cfg(not(feature = "mac-app-store"))]
     pipeline_ready: Arc<tokio::sync::Notify>,
     #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) follow_up_ready: Arc<tokio::sync::Notify>,
+    #[cfg(not(feature = "mac-app-store"))]
     pub(crate) seat_changed: tokio::sync::Notify,
 }
 
@@ -1296,7 +1298,13 @@ impl AgentOrchestratorState {
     #[cfg(not(feature = "mac-app-store"))]
     pub(crate) fn wake_pipeline(&self) {
         self.pipeline_ready.notify_one();
+        self.follow_up_ready.notify_one();
         self.seat_changed.notify_waiters();
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn wake_follow_up(&self) {
+        self.follow_up_ready.notify_one();
     }
 
     pub(crate) async fn reset_local_data(
@@ -1306,6 +1314,8 @@ impl AgentOrchestratorState {
         #[cfg(any(test, not(feature = "mac-app-store")))]
         {
             self.inner.lifecycle.read().await.cancel();
+            #[cfg(not(feature = "mac-app-store"))]
+            pipeline::follow_up::cancel_all_active_assessments(None);
             let mut lifecycle = self.inner.lifecycle.write().await;
             self.inner.contexts.write().await.clear();
             self.inner.db_contexts.write().await.clear();
@@ -2410,7 +2420,7 @@ async fn process_single_jsonrpc(
                     biased;
                     () = lifecycle.cancelled() => Err("Agent session closed for factory reset.".into()),
                     () = ctx.cancel_token.cancelled() => Err("Lead agent session was cancelled.".into()),
-                    result = execute_mcp_tool(state, ctx, tool_name, args) => result,
+                    result = Box::pin(execute_mcp_tool(state, ctx, tool_name, args)) => result,
                 }
             } else {
                 Err("Orchestrator context not found or expired.".into())
@@ -2684,8 +2694,8 @@ async fn execute_mcp_tool(
 ) -> Result<Value, String> {
     match tool_name {
         "nodal_roster_list" => handle_tool_roster_list(state, ctx).await,
-        "nodal_plan_upsert" => handle_tool_plan_upsert(state, ctx, args).await,
-        "nodal_step_dispatch" => handle_tool_step_dispatch(state, ctx, args).await,
+        "nodal_plan_upsert" => Box::pin(handle_tool_plan_upsert(state, ctx, args)).await,
+        "nodal_step_dispatch" => Box::pin(handle_tool_step_dispatch(state, ctx, args)).await,
         "nodal_artifact_read" => handle_tool_artifact_read(state, ctx, args).await,
         "nodal_ask_human" => handle_tool_ask_human(state, ctx, args).await,
         "nodal_task_verdict" => handle_tool_task_verdict(state, ctx, args).await,
@@ -3478,6 +3488,22 @@ async fn handle_tool_plan_upsert(
         #[cfg(not(feature = "mac-app-store"))]
         if plan.background {
             pipeline::queue_approved_plan(state, ctx, &plan).await?;
+        } else if let Some(store) = state.store.read().await.clone()
+            && !plan.acceptance_criteria.is_empty()
+            && let Err(err) = freeze_plan_acceptance_criteria(&store, &plan).await
+        {
+            plan.approved = false;
+            plan.approved_version = None;
+            plan.approved_snapshot = None;
+            plan.status = "blocked".to_string();
+            plan.updated_at = Utc::now().to_rfc3339();
+            state
+                .plans
+                .write()
+                .await
+                .insert(plan.id.clone(), plan.clone());
+            persist_plan(state, &plan).await;
+            return Err(err);
         }
         let mut ev = base_event(ctx, "plan_updated");
         ev.plan = Some(plan.clone());
@@ -3566,8 +3592,30 @@ async fn handle_tool_plan_upsert(
         }
         is_current
     };
+    #[cfg(not(feature = "mac-app-store"))]
+    let mut freeze_result: Result<(), String> = Ok(());
     if should_persist {
         persist_plan(state, &plan).await;
+        #[cfg(not(feature = "mac-app-store"))]
+        if plan.approved
+            && !plan.background
+            && let Some(store) = state.store.read().await.clone()
+            && !plan.acceptance_criteria.is_empty()
+            && let Err(err) = freeze_plan_acceptance_criteria(&store, &plan).await
+        {
+            plan.approved = false;
+            plan.approved_version = None;
+            plan.approved_snapshot = None;
+            plan.status = "blocked".to_string();
+            plan.updated_at = Utc::now().to_rfc3339();
+            state
+                .plans
+                .write()
+                .await
+                .insert(plan.id.clone(), plan.clone());
+            persist_plan(state, &plan).await;
+            freeze_result = Err(err);
+        }
     }
 
     #[cfg(not(feature = "mac-app-store"))]
@@ -3583,7 +3631,7 @@ async fn handle_tool_plan_upsert(
         resolved.decision_id = Some(decision_id);
         resolved.plan_id = Some(plan_id.clone());
         resolved.plan_version = Some(plan.version);
-        resolved.approved = Some(should_persist && decision.approved);
+        resolved.approved = Some(should_persist && decision.approved && plan.approved);
         if should_persist {
             resolved.answer = decision.answer.clone();
             resolved.plan = Some(plan.clone());
@@ -3603,7 +3651,10 @@ async fn handle_tool_plan_upsert(
     }
 
     #[cfg(not(feature = "mac-app-store"))]
-    queue_result?;
+    {
+        freeze_result?;
+        queue_result?;
+    }
     Ok(json!({
         "planId": plan.id,
         "version": plan.version,
@@ -3616,9 +3667,8 @@ async fn handle_tool_plan_upsert(
     }))
 }
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(feature = "mac-app-store", allow(dead_code))]
 fn build_specialist_prompt(
     member: &OrchestratorRosterMember,
     lead_label: &str,
@@ -3629,6 +3679,35 @@ fn build_specialist_prompt(
     constraints: &[String],
     focus_paths: &[String],
     fp: &WorkspaceFingerprint,
+) -> String {
+    build_specialist_prompt_with_context(
+        member,
+        lead_label,
+        mode,
+        title,
+        goal,
+        acceptance_criteria,
+        constraints,
+        focus_paths,
+        fp,
+        None,
+    )
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "mac-app-store", allow(dead_code))]
+pub(crate) fn build_specialist_prompt_with_context(
+    member: &OrchestratorRosterMember,
+    lead_label: &str,
+    mode: StepExecutionMode,
+    title: &str,
+    goal: &str,
+    acceptance_criteria: &[String],
+    constraints: &[String],
+    focus_paths: &[String],
+    fp: &WorkspaceFingerprint,
+    project_context: Option<&str>,
 ) -> String {
     let mut sections = vec![super::agent_cli_driver::OWNERSHIP.to_owned()];
     sections.push(format!(
@@ -3657,7 +3736,7 @@ fn build_specialist_prompt(
                  1. DO NOT create, edit, format, rename, or delete ANY file in the workspace.\n\
                  2. DO NOT run git commit, git checkout, git reset, or any command that mutates tracked/untracked files.\n\
                  3. Stay within this task checkout and the supplied handoff. Never inspect other sessions, transcripts, app storage or unrelated paths. Use local checks and the supplied records for history. Report any evidence gap. Inspect the actual files/diff directly and report concrete, grounded findings grouped by severity (`P0` blocker, `P1` major, `P2` minor/suggestion) with exact file paths and line numbers.\n\
-                 4. If a fix is needed, include one concise REWORK: line describing the observed defect for the implementation agent, without secrets or commands. End with an explicit verdict line: `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`."
+                 4. For each acceptance criterion include a concrete `EVIDENCE <AC-ID>: <file/symbol observation>` or `FAILED <AC-ID>: <defect>` line. If a fix is needed, include one concise REWORK: line describing the observed defect for the implementation agent, without secrets or commands. End with an explicit verdict line: `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES`."
                     .to_string(),
             );
         }
@@ -3723,6 +3802,10 @@ fn build_specialist_prompt(
             .collect::<Vec<_>>()
             .join("\n");
         sections.push(format!("### Focus Files / Scope\n{list}"));
+    }
+
+    if let Some(context_block) = project_context.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("### Project Context & Decisions\n{context_block}"));
     }
 
     sections.join("\n\n")
@@ -3891,6 +3974,7 @@ struct PreparedStepDispatch<'a> {
     acceptance_criteria: Vec<String>,
     constraints: Vec<String>,
     focus_paths: Vec<String>,
+    project_context: Option<String>,
     compare_engine: AgentNativeToolKind,
     #[cfg(not(feature = "mac-app-store"))]
     pipeline: Option<&'a pipeline::Execution>,
@@ -4166,6 +4250,89 @@ async fn handle_tool_step_dispatch(
         emit_orchestrator_event(state, resolved).await;
     }
 
+    #[cfg(not(feature = "mac-app-store"))]
+    let resolved_project_context = {
+        let store = state.store.read().await.clone();
+        let root_path = Path::new(&ctx.worktree_path);
+        if let Some(store) = store
+            && root_path.is_dir()
+        {
+            let repo_id = super::local_agent_sessions::project_scope(root_path)?.repository_id;
+            let engine_name = target_tool.id();
+            super::project_context::ensure_engine_sharing_allowed(
+                &store,
+                &repo_id,
+                engine_name,
+                ctx.attached_database_source_id,
+            )
+            .await?;
+            let purpose = match mode {
+                StepExecutionMode::Write => super::project_context::ContextPurpose::Implementation,
+                StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
+                    super::project_context::ContextPurpose::CodeReview
+                }
+            };
+            let session_binding_key = member
+                .provider_session_id
+                .as_deref()
+                .filter(|sid| !sid.is_empty())
+                .map(|sid| format!("provider:{engine_name}:{sid}"));
+            let task_rev_opt = dispatch_plan_version.and_then(|v| i64::try_from(v).ok());
+            let resolved = super::project_context::resolve_project_context_core(
+                &store,
+                &repo_id,
+                root_path,
+                &super::project_context::ResolveProjectContextInput {
+                    project_root: ctx.worktree_path.clone(),
+                    repo_key: Some(ctx.config.repo_key.clone()),
+                    topic: None,
+                    task_id: plan_id.clone(),
+                    task_revision: task_rev_opt,
+                    paths: focus_paths.clone(),
+                    purpose,
+                    engine: engine_name.to_owned(),
+                    budget_bytes: None,
+                    local_session_id: session_binding_key,
+                    current_instruction: Some(goal.clone()),
+                    required_constraints: constraints.clone(),
+                },
+            )
+            .await?;
+            if resolved.has_critical_gaps {
+                let summary = resolved
+                    .gaps
+                    .iter()
+                    .filter(|gap| gap.severity == "critical")
+                    .map(|gap| format!("{}: {}", gap.code, gap.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!("context_blocked::{summary}"));
+            }
+            if let (Some(pid), Some(rev)) = (plan_id.as_deref(), task_rev_opt) {
+                super::project_context::pin_or_verify_task_context(&store, pid, rev, &resolved)
+                    .await?;
+            }
+            if member.provider_session_id.is_some() && !resolved.session_reusable {
+                return Err(format!(
+                    "session_context_invalidated::Cannot reuse specialist session because project context changed ({}).",
+                    resolved
+                        .session_invalidation_reason
+                        .as_deref()
+                        .unwrap_or("context_changed")
+                ));
+            }
+            if resolved.rendered_prompt_block.trim().is_empty() {
+                None
+            } else {
+                Some(resolved.rendered_prompt_block)
+            }
+        } else {
+            None
+        }
+    };
+    #[cfg(feature = "mac-app-store")]
+    let resolved_project_context: Option<String> = None;
+
     execute_prepared_step(
         state,
         ctx,
@@ -4181,6 +4348,7 @@ async fn handle_tool_step_dispatch(
             acceptance_criteria,
             constraints,
             focus_paths,
+            project_context: resolved_project_context,
             compare_engine,
             #[cfg(not(feature = "mac-app-store"))]
             pipeline: None,
@@ -4231,6 +4399,7 @@ async fn execute_prepared_step(
         acceptance_criteria,
         constraints,
         focus_paths,
+        project_context,
         compare_engine,
         #[cfg(not(feature = "mac-app-store"))]
         pipeline,
@@ -4374,6 +4543,23 @@ async fn execute_prepared_step(
     let target_tool = pipeline
         .and_then(|p| p.fallback.as_ref()?.engine)
         .unwrap_or(target_tool);
+    #[cfg(not(feature = "mac-app-store"))]
+    if !local_test {
+        let store = state.store.read().await.clone();
+        let root_path = Path::new(&ctx.worktree_path);
+        if let Some(store) = store
+            && root_path.is_dir()
+        {
+            let repo_id = super::local_agent_sessions::project_scope(root_path)?.repository_id;
+            let _ = super::project_context::ensure_engine_sharing_allowed(
+                &store,
+                &repo_id,
+                target_tool.id(),
+                ctx.attached_database_source_id,
+            )
+            .await?;
+        }
+    }
     let cross_engine = target_tool != compare_engine;
 
     let delegation_id = format!("dlg_{}", Uuid::new_v4().simple());
@@ -4409,27 +4595,33 @@ async fn execute_prepared_step(
     let native_evidence = super::agent_cli_driver::NativeTurnEvidence::default();
 
     #[cfg(not(feature = "mac-app-store"))]
-    let turn_result = if let Some(execution) = pipeline
+    let (turn_result, controlled_capture) = if let Some(execution) = pipeline
         && let Some(command) = execution.test_command.as_ref()
     {
-        Box::pin(super::agent_cli_driver::pipeline_test::run_configured_test(
-            &app,
-            &request_id,
-            &ctx.worktree_path,
-            command,
-            pipeline::ProcessLaunch {
-                #[cfg(unix)]
-                worker_role: None,
-                execution,
-                before: &before_fp,
-                model: None,
-                evidence: None,
-            },
-            Duration::from_secs(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
-        ))
+        match Box::pin(
+            super::agent_cli_driver::pipeline_test::run_configured_test_captured(
+                &app,
+                &request_id,
+                &ctx.worktree_path,
+                command,
+                pipeline::ProcessLaunch {
+                    #[cfg(unix)]
+                    worker_role: None,
+                    execution,
+                    before: &before_fp,
+                    model: None,
+                    evidence: None,
+                },
+                Duration::from_secs(DEFAULT_STEP_EXECUTION_TIMEOUT_SECS),
+            ),
+        )
         .await
+        {
+            Ok((res, capture)) => (Ok(res), Some(capture)),
+            Err(err) => (Err(err), None),
+        }
     } else {
-        let mut specialist_prompt = build_specialist_prompt(
+        let mut specialist_prompt = build_specialist_prompt_with_context(
             member,
             &ctx.config.lead_label,
             mode,
@@ -4439,6 +4631,7 @@ async fn execute_prepared_step(
             &constraints,
             &focus_paths,
             &before_fp,
+            project_context.as_deref(),
         );
         let sandbox_mode = match mode {
             StepExecutionMode::ReadOnly | StepExecutionMode::Verify => {
@@ -4463,6 +4656,17 @@ async fn execute_prepared_step(
                  {specialist_prompt}"
             );
         }
+        #[cfg(all(
+            debug_assertions,
+            feature = "lead-desktop-qa",
+            not(feature = "mac-app-store")
+        ))]
+        pipeline::stress::verify_p1_qa_specialist_prompt(
+            &app,
+            target_tool.id(),
+            mode,
+            &specialist_prompt,
+        )?;
         let mut specialist_drop_guard = SpecialistCancelDropGuard {
             app: app.clone(),
             inner: state.clone(),
@@ -4533,7 +4737,7 @@ async fn execute_prepared_step(
         ))
         .await;
         specialist_drop_guard.disarm();
-        res
+        (res, None)
     };
 
     #[cfg(feature = "mac-app-store")]
@@ -4623,16 +4827,34 @@ async fn execute_prepared_step(
         && !contract_violation
         && status_str == "completed"
     {
-        execution
-            .evaluation(
+        let origin_role = if local_test {
+            "test_runner"
+        } else if mode == StepExecutionMode::Write {
+            "implementer"
+        } else {
+            "reviewer"
+        };
+        let eval = execution
+            .evaluation_with_context(
                 mode,
                 &raw_content,
                 native_evidence.observed_check(),
+                &native_evidence.tool_outcomes,
                 exit_code,
                 &after_fp,
+                controlled_capture.as_ref(),
+                origin_role,
+                step_id.as_deref(),
             )
-            .await
+            .await;
+        if let Some(cap) = controlled_capture.as_ref() {
+            cap.cleanup();
+        }
+        eval
     } else {
+        if let Some(cap) = controlled_capture.as_ref() {
+            cap.cleanup();
+        }
         (serde_json::Value::Null, false)
     };
     #[cfg(feature = "mac-app-store")]
@@ -4692,6 +4914,40 @@ async fn execute_prepared_step(
         .await
         .insert(artifact_id.clone(), artifact.clone());
     persist_artifact(state, &ctx.config.repo_key, &artifact).await;
+
+    #[cfg(not(feature = "mac-app-store"))]
+    if pipeline.is_none()
+        && !contract_violation
+        && status_str == "completed"
+        && matches!(
+            mode,
+            StepExecutionMode::ReadOnly | StepExecutionMode::Verify
+        )
+        && let Some(store) = state.store.read().await.clone()
+        && let Some(ref pid) = plan_id
+        && let Some(plan_ver) = dispatch_plan_version
+    {
+        let plan_opt = state.plans.read().await.get(pid).cloned();
+        if let Some(ref active_plan) = plan_opt {
+            record_interactive_step_evidence(
+                &store,
+                state,
+                active_plan,
+                plan_ver,
+                step_id.as_deref(),
+                &delegation_id,
+                &artifact_id,
+                mode,
+                &member.id,
+                &ctx.worktree_path,
+                &raw_content,
+                specialist_verdict.as_deref(),
+                &native_evidence.tool_outcomes,
+                &after_fp,
+            )
+            .await?;
+        }
+    }
 
     // Evidence collected before a write does not verify what that write did, even if it left the same fingerprint.
     let updated_plan = if owns_result && let Some(ref pid) = plan_id {
@@ -5184,6 +5440,265 @@ async fn handle_tool_task_verdict(
                         missing_criteria.join("; ")
                     ));
                 }
+
+                // P3-01 / P3-03: Validate frozen rules, real task revision, latest step attempt,
+                // live worktree fingerprint, method-to-evidence matching, and cited IDs.
+                #[cfg(not(feature = "mac-app-store"))]
+                {
+                    let store_opt = state.store.read().await.clone();
+                    let plan_ver_i64 = i64::try_from(plan.version).unwrap_or(1);
+                    let effective_task_id = plan.task_id.as_deref().unwrap_or(&plan.id);
+                    let expected_task_rev = if let Some(ref store) = store_opt {
+                        resolve_task_revision_from_store(store, &plan.repo_key, effective_task_id)
+                            .await
+                            .unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    let stored_rules = if let Some(ref store) = store_opt {
+                        store
+                            .list_acceptance_criteria_for_plan(
+                                &plan.repo_key,
+                                &plan.id,
+                                plan_ver_i64,
+                            )
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let frozen_rules: Vec<pipeline::criteria::FrozenCriterionRule> =
+                        if stored_rules.is_empty() {
+                            pipeline::criteria::parse_acceptance_criteria_rules(
+                                &plan.acceptance_criteria,
+                            )
+                        } else {
+                            stored_rules
+                                .iter()
+                                .map(pipeline::criteria::FrozenCriterionRule::from_stored)
+                                .collect()
+                        };
+                    let plan_evidence = if let Some(ref store) = store_opt {
+                        store
+                            .list_verification_evidence_for_plan(
+                                &plan.repo_key,
+                                &plan.id,
+                                Some(plan_ver_i64),
+                            )
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let latest_queue_runs: std::collections::HashMap<String, String> =
+                        if let Some(ref store) = store_opt {
+                            if let Ok(Some(sub)) =
+                                store.get_pipeline_plan(&plan.id, plan_ver_i64).await
+                            {
+                                store
+                                    .pipeline_submission_runs(&sub)
+                                    .await
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .fold(
+                                        std::collections::HashMap::<String, (i64, String)>::new(),
+                                        |mut acc, r| {
+                                            let replace = acc
+                                                .get(&r.step_id)
+                                                .is_none_or(|(att, _)| r.attempt >= *att);
+                                            if replace {
+                                                acc.insert(r.step_id, (r.attempt, r.id));
+                                            }
+                                            acc
+                                        },
+                                    )
+                                    .into_iter()
+                                    .map(|(k, (_, id))| (k, id))
+                                    .collect()
+                            } else {
+                                std::collections::HashMap::new()
+                            }
+                        } else {
+                            std::collections::HashMap::new()
+                        };
+
+                    // Reject forged ev_* or art_* IDs cited in verifiedCriteria.
+                    let in_memory_arts = state.artifacts.read().await;
+                    for item in &verified_criteria {
+                        let (cited_evs, cited_arts) =
+                            pipeline::criteria::extract_cited_ids(&item.evidence);
+                        for ev_id in cited_evs {
+                            let valid_ev = if let Some(ref store) = store_opt {
+                                store
+                                    .get_verification_evidence(&plan.repo_key, &ev_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|ev| {
+                                        ev.task_revision == expected_task_rev
+                                            && ev.plan_id.as_deref() == Some(plan.id.as_str())
+                                            && ev.plan_version == Some(plan_ver_i64)
+                                            && ev.fingerprint.as_deref()
+                                                == Some(current_fp.fingerprint.as_str())
+                                            && (current_fp.head_commit.is_none()
+                                                || ev.head_commit == current_fp.head_commit)
+                                    })
+                            } else {
+                                false
+                            };
+                            if !valid_ev {
+                                gate_failures.push(format!(
+                                    "Objective gate failed: cited evidence ID '{ev_id}' is missing, cross-project, or stale."
+                                ));
+                            }
+                        }
+                        for art_id in cited_arts {
+                            let exists_mem = in_memory_arts
+                                .get(&art_id)
+                                .is_some_and(|a| a.repo_key.as_deref() == Some(&plan.repo_key));
+                            let exists_store = if let Some(ref store) = store_opt {
+                                store
+                                    .get_controlled_artifact(&plan.repo_key, &art_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                                    || store
+                                        .get_orchestrator_artifact(&art_id)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|a| a.repo_key == plan.repo_key)
+                            } else {
+                                false
+                            };
+                            if !exists_mem && !exists_store {
+                                gate_failures.push(format!(
+                                    "Objective gate failed: cited artifact ID '{art_id}' does not exist in this project."
+                                ));
+                            }
+                        }
+                    }
+                    drop(in_memory_arts);
+
+                    // Enforce native evidence per frozen rule (strict task_revision + criterion_id +
+                    // definition_digest + latest step attempt + live worktree + intersection of all
+                    // required_evidence_types) when SQLite store is present.
+                    for rule in &frozen_rules {
+                        let requires_strict_always = rule.method
+                            == pipeline::criteria::CriterionMethod::HumanExperience
+                            || rule.applicable_build
+                                == pipeline::criteria::ApplicableBuild::RealDevice;
+                        if store_opt.is_none() && !requires_strict_always {
+                            continue;
+                        }
+                        let missing_req_types: Vec<&str> = rule
+                            .required_evidence_types
+                            .iter()
+                            .filter(|req_type| {
+                                !plan_evidence.iter().any(|ev| {
+                                    if ev.status != "passed" || ev.evidence_type != **req_type {
+                                        return false;
+                                    }
+                                    if ev.task_id != effective_task_id
+                                        || ev.task_revision != expected_task_rev
+                                        || ev.plan_id.as_deref() != Some(plan.id.as_str())
+                                        || ev.plan_version != Some(plan_ver_i64)
+                                    {
+                                        return false;
+                                    }
+                                    if ev.fingerprint.as_deref()
+                                        != Some(current_fp.fingerprint.as_str())
+                                    {
+                                        return false;
+                                    }
+                                    if current_fp.head_commit.is_some()
+                                        && ev.head_commit != current_fp.head_commit
+                                    {
+                                        return false;
+                                    }
+                                    // Verify latest step attempt in both interactive and queued modes.
+                                    if let Some(ref sid) = ev.step_id {
+                                        if let Some(latest_run_id) = latest_queue_runs.get(sid)
+                                            && ev.run_id.as_deref() != Some(latest_run_id.as_str())
+                                        {
+                                            return false;
+                                        }
+                                        if let Some(step) = plan.steps.iter().find(|s| s.id == *sid)
+                                        {
+                                            if step.state != "completed"
+                                                || step.stale
+                                                || step.contract_violation
+                                                || step.bound_diff_fingerprint.as_deref()
+                                                    != Some(current_fp.fingerprint.as_str())
+                                            {
+                                                return false;
+                                            }
+                                            if !plan.background
+                                                && let Some(ref latest_art) = step.artifact_id
+                                            {
+                                                let ev_artifact_ids: Vec<String> =
+                                                    serde_json::from_str(&ev.artifact_ids_json)
+                                                        .unwrap_or_default();
+                                                if !ev_artifact_ids.iter().any(|a| a == latest_art)
+                                                {
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let cid_ok = ev.criterion_id.as_deref().is_some_and(|cid| {
+                                        cid.eq_ignore_ascii_case(&rule.criterion_id)
+                                    }) && ev.criterion_digest.as_deref()
+                                        == Some(rule.definition_digest.as_str());
+                                    if !cid_ok {
+                                        return false;
+                                    }
+                                    if matches!(
+                                        req_type.as_str(),
+                                        "automated_test"
+                                            | "runtime_interaction"
+                                            | "performance_sample"
+                                    ) {
+                                        let cases: Vec<String> =
+                                            serde_json::from_str(&ev.case_ids_json)
+                                                .unwrap_or_default();
+                                        if cases.is_empty() {
+                                            return false;
+                                        }
+                                    }
+                                    let is_sim = serde_json::from_str::<Value>(&ev.detail_json)
+                                        .ok()
+                                        .and_then(|v| v["isSimulator"].as_bool())
+                                        .unwrap_or(false);
+                                    pipeline::criteria::evidence_satisfies_rule(
+                                        rule,
+                                        &ev.evidence_type,
+                                        &ev.origin_role,
+                                        is_sim,
+                                    )
+                                    .is_ok()
+                                })
+                            })
+                            .map(String::as_str)
+                            .collect();
+                        if !missing_req_types.is_empty() || rule.required_evidence_types.is_empty()
+                        {
+                            gate_failures.push(format!(
+                                "Objective gate failed: frozen criterion '{}' ({}, build={}) lacks matching native '{}' evidence bound to definition digest for current fingerprint '{}'.",
+                                rule.criterion_id,
+                                rule.method.as_str(),
+                                rule.applicable_build.as_str(),
+                                if missing_req_types.is_empty() {
+                                    rule.required_evidence_types.join(", ")
+                                } else {
+                                    missing_req_types.join(", ")
+                                },
+                                current_fp.fingerprint
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -5233,6 +5748,376 @@ async fn handle_tool_task_verdict(
         "objectiveChecksPassed": verdict == "accepted",
         "diffFingerprint": current_fp.fingerprint,
     }))
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+async fn resolve_task_revision_from_store(
+    store: &snapshot_store::LocalSnapshotStore,
+    repo_key: &str,
+    task_id: &str,
+) -> Result<i64, String> {
+    let raw = store
+        .agent_task_payload(repo_key, task_id, true)
+        .await
+        .map_err(|err| format!("task_revision_lookup_failed::{err}"))?;
+    let rev = raw
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .and_then(|v| v["revision"].as_i64())
+        .filter(|r| *r > 0)
+        .unwrap_or(1);
+    Ok(rev)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn freeze_plan_acceptance_criteria(
+    store: &snapshot_store::LocalSnapshotStore,
+    plan: &OrchestratorPlan,
+) -> Result<Vec<pipeline::criteria::FrozenCriterionRule>, String> {
+    let task_id = plan.task_id.as_deref().unwrap_or(&plan.id);
+    let task_rev = resolve_task_revision_from_store(store, &plan.repo_key, task_id).await?;
+    let plan_version =
+        i64::try_from(plan.version).map_err(|_| "invalid_plan_version::Plan version overflow.")?;
+    let rules = pipeline::criteria::parse_acceptance_criteria_rules(&plan.acceptance_criteria);
+
+    let existing = store
+        .list_acceptance_criteria_for_task(&plan.repo_key, task_id, Some(task_rev))
+        .await
+        .map_err(|err| format!("freeze_criteria_lookup_failed::{err}"))?;
+    if !existing.is_empty() {
+        let max_prev_ver = existing.iter().map(|r| r.plan_version).max().unwrap_or(0);
+        let prior_rules: Vec<_> = existing
+            .iter()
+            .filter(|r| r.plan_version == max_prev_ver)
+            .map(pipeline::criteria::FrozenCriterionRule::from_stored)
+            .collect();
+        pipeline::criteria::validate_criteria_not_downgraded(&prior_rules, &rules)?;
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    let stored: Vec<_> = rules
+        .iter()
+        .map(|r| {
+            r.to_stored(
+                &plan.repo_key,
+                task_id,
+                task_rev,
+                &plan.id,
+                plan_version,
+                now_ms,
+            )
+        })
+        .collect();
+    store
+        .freeze_acceptance_criteria(&stored)
+        .await
+        .map_err(|err| format!("freeze_criteria_failed::{err}"))?;
+    Ok(rules)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn record_interactive_step_evidence(
+    store: &snapshot_store::LocalSnapshotStore,
+    state: &McpInner,
+    plan: &OrchestratorPlan,
+    plan_version_u64: u64,
+    step_id: Option<&str>,
+    delegation_id: &str,
+    artifact_id: &str,
+    mode: StepExecutionMode,
+    member_id: &str,
+    worktree_path: &str,
+    raw_content: &str,
+    specialist_verdict: Option<&str>,
+    tool_outcomes: &[super::agent_cli_driver::NativeToolOutcome],
+    after_fp: &WorkspaceFingerprint,
+) -> Result<Vec<String>, String> {
+    let plan_ver_i64 = i64::try_from(plan_version_u64)
+        .map_err(|_| "invalid_plan_version::Plan version overflow.")?;
+    let task_id = plan.task_id.as_deref().unwrap_or(&plan.id);
+    let task_revision = resolve_task_revision_from_store(store, &plan.repo_key, task_id).await?;
+    let stored_rules = store
+        .list_acceptance_criteria_for_plan(&plan.repo_key, &plan.id, plan_ver_i64)
+        .await
+        .map_err(|err| format!("criteria_lookup_failed::{err}"))?;
+    if stored_rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rules: Vec<_> = stored_rules
+        .iter()
+        .map(pipeline::criteria::FrozenCriterionRule::from_stored)
+        .collect();
+
+    let independent =
+        is_independent_verifier(member_id, &plan.steps, &plan.workspace_writer_role_ids);
+    let completed_outcomes: Vec<_> = tool_outcomes
+        .iter()
+        .filter(|t| t.phase == "completed" && t.exit_code.is_none_or(|c| c == 0))
+        .collect();
+    let completed_file_reads = completed_outcomes
+        .iter()
+        .filter(|t| t.category == "file_read")
+        .count();
+    let completed_commands = completed_outcomes
+        .iter()
+        .filter(|t| t.category == "command_execution")
+        .count();
+    let categories: Vec<&str> = completed_outcomes
+        .iter()
+        .map(|t| t.category.as_str())
+        .collect();
+    let artifact_ids_json = serde_json::to_string(std::slice::from_ref(&artifact_id))
+        .unwrap_or_else(|_| "[]".to_owned());
+    let now_ms = Utc::now().timestamp_millis();
+    let mut issued_ids = Vec::new();
+
+    if mode == StepExecutionMode::ReadOnly {
+        let origin_role = if independent {
+            "reviewer"
+        } else {
+            "implementer"
+        };
+        let claims = pipeline::criteria::parse_structured_proof_claims(raw_content, &rules);
+        let in_memory_arts = state.artifacts.read().await;
+        let mut minted_code_reviews = 0usize;
+
+        for rule in &rules {
+            if !rule
+                .required_evidence_types
+                .iter()
+                .any(|req| req == "code_review")
+                || rule.applicable_build == pipeline::criteria::ApplicableBuild::RealDevice
+            {
+                continue;
+            }
+            let matching_claims: Vec<_> = claims
+                .iter()
+                .filter(|c| c.criterion_id == rule.criterion_id)
+                .collect();
+            if matching_claims.iter().any(|c| c.kind == "FAILED") {
+                let ev_id = format!("ev_{}", Uuid::new_v4().simple());
+                store
+                    .append_verification_evidence(
+                        &snapshot_store::delivery_evidence::StoredVerificationEvidence {
+                            id: ev_id.clone(),
+                            repo_key: plan.repo_key.clone(),
+                            task_id: task_id.to_owned(),
+                            task_revision,
+                            plan_id: Some(plan.id.clone()),
+                            plan_version: Some(plan_ver_i64),
+                            step_id: step_id.map(str::to_owned),
+                            run_id: Some(delegation_id.to_owned()),
+                            criterion_id: Some(rule.criterion_id.clone()),
+                            criterion_digest: Some(rule.definition_digest.clone()),
+                            evidence_type: "code_review".to_owned(),
+                            source_kind: "native_cli_tool".to_owned(),
+                            adapter: None,
+                            status: "failed".to_owned(),
+                            origin_role: origin_role.to_owned(),
+                            build_id: Some(after_fp.fingerprint.clone()),
+                            head_commit: after_fp.head_commit.clone(),
+                            fingerprint: Some(after_fp.fingerprint.clone()),
+                            report_digest: Some(snapshot_store::delivery_evidence::sha256_hex(
+                                raw_content,
+                            )),
+                            case_ids_json: "[]".to_owned(),
+                            artifact_ids_json: artifact_ids_json.clone(),
+                            summary: format!("{} failed independent review", rule.criterion_id),
+                            detail_json: json!({
+                                "observedCategories": categories,
+                                "specialistVerdict": specialist_verdict,
+                            })
+                            .to_string(),
+                            created_at_ms: now_ms,
+                        },
+                    )
+                    .await
+                    .map_err(|err| format!("evidence_persist_failed::{err}"))?;
+                issued_ids.push(ev_id);
+                continue;
+            }
+            let Some(proof) = matching_claims.iter().find(|c| c.kind == "EVIDENCE") else {
+                continue;
+            };
+            if specialist_verdict != Some("APPROVE") || completed_file_reads == 0 {
+                continue;
+            }
+            if completed_file_reads == 1
+                && completed_outcomes.len() == 1
+                && minted_code_reviews >= 1
+            {
+                continue;
+            }
+            let mut refs_ok = true;
+            for cited_ev in &proof.cited_evidence_ids {
+                let valid = store
+                    .get_verification_evidence(&plan.repo_key, cited_ev)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ev| {
+                        ev.task_revision == task_revision
+                            && ev.fingerprint.as_deref() == Some(after_fp.fingerprint.as_str())
+                    });
+                if !valid {
+                    refs_ok = false;
+                }
+            }
+            for cited_art in &proof.cited_artifact_ids {
+                let exists_mem = in_memory_arts
+                    .get(cited_art)
+                    .is_some_and(|a| a.repo_key.as_deref() == Some(plan.repo_key.as_str()));
+                let exists_store = store
+                    .get_controlled_artifact(&plan.repo_key, cited_art)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                    || store
+                        .get_orchestrator_artifact(cited_art)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|a| a.repo_key == plan.repo_key);
+                if !exists_mem && !exists_store {
+                    refs_ok = false;
+                }
+            }
+            if !refs_ok {
+                continue;
+            }
+
+            let ev_id = format!("ev_{}", Uuid::new_v4().simple());
+            store
+                .append_verification_evidence(
+                    &snapshot_store::delivery_evidence::StoredVerificationEvidence {
+                        id: ev_id.clone(),
+                        repo_key: plan.repo_key.clone(),
+                        task_id: task_id.to_owned(),
+                        task_revision,
+                        plan_id: Some(plan.id.clone()),
+                        plan_version: Some(plan_ver_i64),
+                        step_id: step_id.map(str::to_owned),
+                        run_id: Some(delegation_id.to_owned()),
+                        criterion_id: Some(rule.criterion_id.clone()),
+                        criterion_digest: Some(rule.definition_digest.clone()),
+                        evidence_type: "code_review".to_owned(),
+                        source_kind: "native_cli_tool".to_owned(),
+                        adapter: None,
+                        status: "passed".to_owned(),
+                        origin_role: origin_role.to_owned(),
+                        build_id: Some(after_fp.fingerprint.clone()),
+                        head_commit: after_fp.head_commit.clone(),
+                        fingerprint: Some(after_fp.fingerprint.clone()),
+                        report_digest: Some(snapshot_store::delivery_evidence::sha256_hex(
+                            &proof.text,
+                        )),
+                        case_ids_json: "[]".to_owned(),
+                        artifact_ids_json: artifact_ids_json.clone(),
+                        summary: proof.text.chars().take(240).collect(),
+                        detail_json: json!({
+                            "observedCategories": categories,
+                            "specialistVerdict": specialist_verdict,
+                            "fileReadCount": completed_file_reads,
+                        })
+                        .to_string(),
+                        created_at_ms: now_ms,
+                    },
+                )
+                .await
+                .map_err(|err| format!("evidence_persist_failed::{err}"))?;
+            minted_code_reviews += 1;
+            issued_ids.push(ev_id);
+        }
+        return Ok(issued_ids);
+    }
+
+    // Verify mode: NEVER treat arbitrary command_execution as passing tests; require a complete
+    // structured/native test report parsed by adapters and explicitly mapped to frozen ACs.
+    if mode == StepExecutionMode::Verify
+        && specialist_verdict == Some("PASS")
+        && completed_commands > 0
+    {
+        let parsed =
+            pipeline::adapters::parse_test_report(None, raw_content, Some(0), worktree_path, false);
+        if parsed.status != pipeline::adapters::ParsedStatus::Passed
+            || parsed.passed_case_names.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let origin_role = if independent {
+            "test_runner"
+        } else {
+            "implementer"
+        };
+        let ev_type = parsed.adapter.evidence_type();
+        for rule in &rules {
+            if !rule
+                .required_evidence_types
+                .iter()
+                .any(|req| req == ev_type)
+            {
+                continue;
+            }
+            let matched_cases: Vec<String> = parsed
+                .passed_case_names
+                .iter()
+                .filter(|name| {
+                    pipeline::criteria::case_matches_criterion_id(name, &rule.criterion_id)
+                })
+                .cloned()
+                .collect();
+            if matched_cases.is_empty() {
+                continue;
+            }
+            let ev_id = format!("ev_{}", Uuid::new_v4().simple());
+            store
+                .append_verification_evidence(
+                    &snapshot_store::delivery_evidence::StoredVerificationEvidence {
+                        id: ev_id.clone(),
+                        repo_key: plan.repo_key.clone(),
+                        task_id: task_id.to_owned(),
+                        task_revision,
+                        plan_id: Some(plan.id.clone()),
+                        plan_version: Some(plan_ver_i64),
+                        step_id: step_id.map(str::to_owned),
+                        run_id: Some(delegation_id.to_owned()),
+                        criterion_id: Some(rule.criterion_id.clone()),
+                        criterion_digest: Some(rule.definition_digest.clone()),
+                        evidence_type: ev_type.to_owned(),
+                        source_kind: "native_test_runner".to_owned(),
+                        adapter: Some(parsed.adapter.as_str().to_owned()),
+                        status: "passed".to_owned(),
+                        origin_role: origin_role.to_owned(),
+                        build_id: Some(after_fp.fingerprint.clone()),
+                        head_commit: after_fp.head_commit.clone(),
+                        fingerprint: Some(after_fp.fingerprint.clone()),
+                        report_digest: Some(parsed.report_digest.clone()),
+                        case_ids_json: serde_json::to_string(&matched_cases)
+                            .unwrap_or_else(|_| "[]".to_owned()),
+                        artifact_ids_json: artifact_ids_json.clone(),
+                        summary: format!(
+                            "{} mapped {} case(s) for {}",
+                            parsed.adapter.as_str(),
+                            matched_cases.len(),
+                            rule.criterion_id
+                        ),
+                        detail_json: json!({
+                            "observedCategories": categories,
+                            "specialistVerdict": specialist_verdict,
+                            "isSimulator": parsed.is_simulator,
+                        })
+                        .to_string(),
+                        created_at_ms: now_ms,
+                    },
+                )
+                .await
+                .map_err(|err| format!("evidence_persist_failed::{err}"))?;
+            issued_ids.push(ev_id);
+        }
+    }
+
+    Ok(issued_ids)
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -5710,6 +6595,7 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
     #[cfg(not(feature = "mac-app-store"))]
     if let Some(state) = tauri::Manager::try_state::<AgentOrchestratorState>(app) {
         state.pipeline_shutdown.cancel();
+        pipeline::follow_up::cancel_all_active_assessments(Some(app));
         if let Ok(mut pending) = state.inner.pending_decisions.lock() {
             for (_, entry) in pending.drain() {
                 let _ = entry.sender.send(OrchestratorDecisionPayload {
