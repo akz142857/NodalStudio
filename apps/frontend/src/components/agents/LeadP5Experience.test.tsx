@@ -482,6 +482,47 @@ describe("P5 Lead UX & Error Recovery (A1–A6)", () => {
     expect(within(activityLog).getByText(/Running · Claude Code/)).toBeVisible();
   });
 
+  it("A2: reserves space for the floating composer as it grows and shrinks without moving the reader", async () => {
+    const store = await loadDiscussion("repo-1", "/workspace/demo");
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal("ResizeObserver", class {
+      readonly callback: () => void;
+      constructor(callback: () => void) { this.callback = callback; }
+      observe(node: Element, options?: ResizeObserverOptions) {
+        if (options?.box === "border-box") observers.set(node, this.callback);
+      }
+      disconnect() {
+        for (const [node, callback] of observers) {
+          if (callback === this.callback) observers.delete(node);
+        }
+      }
+    });
+    try {
+      const { container, unmount } = render(
+        <QueryClientProvider client={new QueryClient()}>
+          <LeadDiscussion store={store} name="Lead" repoKey="repo-1" engines={["codex"]} lead={LEAD_RUNTIME}
+            open visible git pipeline={makePipeline()} blocked={false} loading={false} unavailable={false}
+            otherTurns={[]} root="/workspace/demo" inputId="lead-floating" onCopy={vi.fn()} />
+        </QueryClientProvider>,
+      );
+      const log = container.querySelector<HTMLDivElement>(".lead-log")!;
+      const footer = container.querySelector<HTMLElement>(".lead-discussion > footer")!;
+      const measure = vi.spyOn(footer, "getBoundingClientRect");
+      log.scrollTop = 125;
+      fireEvent.scroll(log);
+      for (const height of [152.5, 280, 152]) {
+        measure.mockReturnValue(new DOMRect(0, 0, 820, height));
+        observers.get(footer)!();
+        expect(log.style.getPropertyValue("--lead-footer-space")).toBe(`${Math.ceil(height)}px`);
+        expect(log.scrollTop).toBe(125);
+      }
+      unmount();
+      expect(observers.has(footer)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("A2 + A6: LeadDiscussion preserves draft, selection, scroll offset, and focus across member switch, never steals focus on background updates, and respects IME composition", async () => {
     const store = await loadDiscussion("repo-1", "/workspace/demo");
     const queryClient = new QueryClient({
@@ -525,6 +566,13 @@ describe("P5 Lead UX & Error Recovery (A1–A6)", () => {
     if (logEl) {
       Object.defineProperty(logEl, "scrollHeight", { value: 1200, configurable: true });
       Object.defineProperty(logEl, "clientHeight", { value: 400, configurable: true });
+      // Editing draft when there are no turns MUST NOT auto-scroll to the bottom past top alerts.
+      fireEvent.change(composer, { target: { value: "Keep draft selection intact!" } });
+      expect(logEl.scrollTop).toBe(0);
+      fireEvent.change(composer, { target: { value: "Keep draft selection intact" } });
+      expect(logEl.scrollTop).toBe(0);
+      composer.setSelectionRange(5, 10);
+      fireEvent.select(composer);
       logEl.scrollTop = 320;
       fireEvent.scroll(logEl);
     }

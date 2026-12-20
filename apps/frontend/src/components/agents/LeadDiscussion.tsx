@@ -179,6 +179,7 @@ export function LeadDiscussion({
   const [history, setHistory] = useState({ view, limit: 50 });
   const limit = history.view === view ? history.limit : 50;
   const log = useRef<HTMLDivElement>(null);
+  const footer = useRef<HTMLElement>(null);
   const previousHeight = useRef(0);
   useLayoutEffect(() => {
     if (previousHeight.current && log.current) {
@@ -245,6 +246,29 @@ export function LeadDiscussion({
     return () => observer.disconnect();
   }, [draft, visible, open]);
   const last = active.at(-1);
+  const hasActiveTurns = active.length > 0;
+  // The log extends behind the composer. Reserve its measured height only at the end.
+  useLayoutEffect(() => {
+    const footerNode = footer.current;
+    const logNode = log.current;
+    if (!open || !visible || !footerNode || !logNode) return;
+
+    const syncFooterSpace = () => {
+      const height = Math.ceil(footerNode.getBoundingClientRect().height);
+      logNode.style.setProperty("--lead-footer-space", `${height}px`);
+    };
+
+    syncFooterSpace();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      syncFooterSpace();
+      if (hasActiveTurns && follow.current) logNode.scrollTop = logNode.scrollHeight;
+    });
+    // Changing the bottom padding resizes the content box, not the scroll viewport.
+    observer.observe(footerNode, { box: "border-box" });
+    observer.observe(logNode, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [open, visible, hasActiveTurns]);
   useEffect(() => {
     if (disabled || loading) return;
     if (pending) void chat.run(pending);
@@ -288,14 +312,17 @@ export function LeadDiscussion({
       const restored = savedViewState.current.get(targetView);
       if (!restored) {
         follow.current = true;
+        if (!hasActiveTurns && log.current) {
+          log.current.scrollTop = 0;
+        }
         return;
       }
       follow.current = restored.follow;
-      if (!restored.follow && log.current) {
+      if ((!restored.follow || !hasActiveTurns) && log.current) {
         log.current.scrollTop = restored.scrollTop;
         liveScrollByView.current.set(targetView, {
           scrollTop: restored.scrollTop,
-          follow: false,
+          follow: restored.follow,
         });
       }
       const node = input.current;
@@ -336,10 +363,12 @@ export function LeadDiscussion({
     if (!wasShown && isShown) {
       restoreView(view, true);
     }
-  }, [view, visible, open]);
+  }, [view, visible, open, hasActiveTurns]);
   useLayoutEffect(() => {
-    if (visible && open && log.current && follow.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [visible, open, view, last, active.length, state.proposals, draft]);
+    if (visible && open && hasActiveTurns && log.current && follow.current) {
+      log.current.scrollTop = log.current.scrollHeight;
+    }
+  }, [visible, open, view, last, active.length, hasActiveTurns, state.proposals, draft]);
 
   function submit() {
     if (!tool || disabled || !draft.trim()) return;
@@ -383,6 +412,10 @@ export function LeadDiscussion({
           subreason: blocked ? "offline_or_blocked" : !tool ? "not_installed" : "offline_or_blocked",
         })
       : null;
+
+  const hasFooterNotices = Boolean(
+    saveFailed || unavailable || !tool || blocked || engineRecovery || baselineRecovery,
+  );
 
   return <section className="lead-discussion" data-empty={!active.length} aria-label={t("lead.chat")}>
     <header>
@@ -560,43 +593,47 @@ export function LeadDiscussion({
         </article>;
       })}
     </div>
-    <footer>
-      {saveFailed && <div role="alert">{t("lead.saveFailed")} <Button size="small" onClick={() => void store.save()}>{t("docs.retry")}</Button></div>}
-      {unavailable && <p role="alert">{t("lead.checkFailed")}</p>}
-      {(!tool || blocked) && <p role="status">{t(blocked ? "lead.offline" : "lead.noLead")}</p>}
-      {engineRecovery && (() => {
-        const activeReq = activeTopicId && activeTopicId !== "new"
-          ? leadProject?.pipeline.leadRequests?.find(row => row.topic === activeTopicId)
-          : undefined;
-        const activeTopicTask = activeReq ? leadProject?.tasks.get(activeReq.taskId) : undefined;
-        return (
-          <LeadRecoveryStrip
-            compact
-            scenario={engineRecovery}
-            handlers={{
-              onCheckConnections: leadProject?.openModelSettings,
-              onRetryCheck: leadProject?.redetectTools,
-              onReviewAlternativeAssignment:
-                activeTopicTask && leadProject
-                  ? () => leadProject.open(activeTopicTask, { openReplan: true })
-                  : undefined,
-            }}
-          />
-        );
-      })()}
-      {baselineRecovery && (
-        <LeadRecoveryStrip
-          compact
-          scenario={baselineRecovery}
-          handlers={{
-            onOpenGitStatus: leadProject?.changes ? () => leadProject.changes?.(root) : undefined,
-            onReselectBaseline: leadProject?.openProjectSelector,
-            onKeepReadOnly: () => {
-              setDismissedBaselineKey(baselineKey);
-              input.current?.focus();
-            },
-          }}
-        />
+    <footer ref={footer}>
+      {hasFooterNotices && (
+        <div className="lead-footer-notices">
+          {saveFailed && <div role="alert">{t("lead.saveFailed")} <Button size="small" onClick={() => void store.save()}>{t("docs.retry")}</Button></div>}
+          {unavailable && <p role="alert">{t("lead.checkFailed")}</p>}
+          {(!tool || blocked) && <p role="status">{t(blocked ? "lead.offline" : "lead.noLead")}</p>}
+          {engineRecovery && (() => {
+            const activeReq = activeTopicId && activeTopicId !== "new"
+              ? leadProject?.pipeline.leadRequests?.find(row => row.topic === activeTopicId)
+              : undefined;
+            const activeTopicTask = activeReq ? leadProject?.tasks.get(activeReq.taskId) : undefined;
+            return (
+              <LeadRecoveryStrip
+                compact
+                scenario={engineRecovery}
+                handlers={{
+                  onCheckConnections: leadProject?.openModelSettings,
+                  onRetryCheck: leadProject?.redetectTools,
+                  onReviewAlternativeAssignment:
+                    activeTopicTask && leadProject
+                      ? () => leadProject.open(activeTopicTask, { openReplan: true })
+                      : undefined,
+                }}
+              />
+            );
+          })()}
+          {baselineRecovery && (
+            <LeadRecoveryStrip
+              compact
+              scenario={baselineRecovery}
+              handlers={{
+                onOpenGitStatus: leadProject?.changes ? () => leadProject.changes?.(root) : undefined,
+                onReselectBaseline: leadProject?.openProjectSelector,
+                onKeepReadOnly: () => {
+                  setDismissedBaselineKey(baselineKey);
+                  input.current?.focus();
+                },
+              }}
+            />
+          )}
+        </div>
       )}
       <div className="lead-composer">
         <textarea id={inputId} ref={input} value={draft} rows={2} wrap="soft" aria-label={t("lead.message")} placeholder={t("lead.placeholder")}
@@ -674,22 +711,22 @@ export function LeadDiscussion({
               strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20V4m-7 7 7-7 7 7" /></svg>
           </Button>
         </div>
+        <small className="lead-context">
+          <span title={location} aria-label={location}><ActionIcon name="folder" />
+            <span>{root.split(/[\\/]/).filter(Boolean).at(-1) || root}</span>
+          </span>
+          {gitStatus && <span title={gitStatus}><ActionIcon name="git" /><span>{gitStatus}</span></span>}
+          {!git && pipeline && !baseline.data?.headCommit && !pipeline.leadRequests?.some(row => row.topic === current?.id) &&
+            <label key={activeTopicId} className="lead-standalone" title={t("lead.standaloneHelp")}>
+              <input type="checkbox" checked={standaloneChecked} disabled={disabled}
+                onChange={event => {
+                  const checked = event.target.checked;
+                  setStandaloneByView(prev => ({ ...prev, [activeTopicId]: checked }));
+                }} />
+              {t("lead.standalone")}
+            </label>}
+        </small>
       </div>
-      <small className="lead-context">
-        <span title={location} aria-label={location}><ActionIcon name="folder" />
-          <span>{root.split(/[\\/]/).filter(Boolean).at(-1) || root}</span>
-        </span>
-        {gitStatus && <span title={gitStatus}><ActionIcon name="git" /><span>{gitStatus}</span></span>}
-        {!git && pipeline && !baseline.data?.headCommit && !pipeline.leadRequests?.some(row => row.topic === current?.id) &&
-          <label key={activeTopicId} className="lead-standalone" title={t("lead.standaloneHelp")}>
-            <input type="checkbox" checked={standaloneChecked} disabled={disabled}
-              onChange={event => {
-                const checked = event.target.checked;
-                setStandaloneByView(prev => ({ ...prev, [activeTopicId]: checked }));
-              }} />
-            {t("lead.standalone")}
-          </label>}
-      </small>
     </footer>
   </section>;
 }

@@ -72,14 +72,15 @@
 .lead-discussion:not([hidden]) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
   min-height: 0;
   flex: 1;
   background: var(--ds-sidebar);
   color: var(--ds-text);
-  container-type: inline-size;
+  container: lead-chat / size;
 }
 .lead-discussion > header {
+  grid-area: 1 / 1;
   padding: 12px 20px;
   border-bottom: 1px solid var(--ds-separator);
 }
@@ -89,20 +90,39 @@
 .lead-pending,
 .lead-welcome p,
 .lead-discussion > header > span { color: var(--ds-secondary); }
-.lead-log { overflow: auto; scroll-padding: 16px; }
+.lead-log {
+  --lead-end-space: calc(var(--lead-footer-space, 0px) + var(--ds-space-3));
+
+  grid-area: 2 / 1;
+  min-height: 0;
+  padding-bottom: var(--lead-end-space);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: var(--ds-space-4) var(--ds-space-4) var(--lead-end-space);
+}
 .lead-exchange, .lead-discussion > footer, .lead-welcome {
   width: min(820px, calc(100% - 48px));
   margin-inline: auto;
   overflow-wrap: anywhere;
 }
-/* Keep the first prompt beside the introduction, then dock it below the history. */
-.lead-discussion[data-empty="true"] {
-  grid-template-rows: auto minmax(0, 1fr) auto minmax(0, 1.12fr);
+/* Keep the first prompt beside the introduction only when welcome is the sole log child. */
+.lead-discussion:not([hidden]):has(> .lead-log > .lead-welcome:only-child) {
+  grid-template-rows: auto minmax(0, 1fr) max-content minmax(0, 1.12fr);
 }
-.lead-discussion[data-empty="true"] .lead-log { display: flex; flex-direction: column; }
+.lead-discussion:not([hidden]):has(> .lead-log > .lead-welcome:only-child) > .lead-log {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+  scroll-padding-bottom: var(--ds-space-4);
+}
+.lead-discussion:not([hidden]):has(> .lead-log > .lead-welcome:only-child) > footer {
+  grid-area: 3 / 1;
+  align-self: start;
+}
+.lead-log > .lead-welcome:not(:only-child) { display: none; }
 .lead-welcome { margin-block-start: auto; text-align: center; padding-top: 16px; }
 .lead-welcome h2 { margin: 0; font-size: var(--ds-text-title); }
-.lead-welcome p { max-width: 60ch; margin: 8px auto 12px; line-height: 1.65; text-wrap: balance; }
+.lead-welcome p { max-width: 60ch; margin: 8px auto 16px; line-height: 1.65; text-wrap: balance; }
 .lead-exchange { padding: 22px 0; }
 .lead-exchange + .lead-exchange { border-top: 1px solid var(--ds-separator); }
 .ds-surface .lead-exchange > header > button:first-child {
@@ -130,12 +150,51 @@
 }
 .lead-reply > strong { margin-right: 6px; }
 .lead-reply > small { margin-right: 10px; }
-.lead-discussion > footer { padding: 10px 0 14px; }
+/* Only the centered cards intercept input. The log owns the surrounding space. */
+.lead-discussion > footer {
+  grid-area: 2 / 1;
+  align-self: end;
+  justify-self: center;
+  z-index: 2;
+  padding-bottom: var(--ds-space-3);
+  pointer-events: none;
+}
+.lead-footer-notices {
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 6px;
+  max-height: min(24cqh, 180px);
+  margin-bottom: var(--ds-space-2);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-floating);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.lead-footer-notices > :is(p, div) {
+  margin: 0;
+  padding: var(--ds-space-2) var(--ds-space-3);
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-surface);
+  font-size: var(--ds-text-control);
+}
+.lead-footer-notices > .lead-recovery-strip {
+  border-radius: var(--ds-radius-group);
+  background: color-mix(in srgb, var(--ds-warning) 10%, var(--ds-surface));
+}
+.lead-footer-notices > .lead-recovery-strip[data-category="write_interrupted_or_residual"] {
+  background: color-mix(in srgb, var(--ds-danger) 10%, var(--ds-surface));
+}
 .lead-composer {
-  padding: 14px 12px 10px;
+  pointer-events: auto;
+  padding: var(--ds-space-3) var(--ds-space-3) var(--ds-space-2);
   border: 1px solid var(--ds-border);
   border-radius: var(--ds-radius-dialog);
-  background: color-mix(in srgb, var(--ds-text) 4%, var(--ds-field));
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-floating);
 }
 .ds-surface .lead-composer textarea {
   display: block;
@@ -143,7 +202,7 @@
   padding: 0 4px;
   width: 100%;
   min-height: 2lh;
-  max-height: min(26vh, 12lh);
+  max-height: min(26cqh, 12lh);
   field-sizing: content;
   resize: none;
   overflow: hidden auto;
@@ -160,7 +219,7 @@
 @media (forced-colors: active), (prefers-contrast: more) {
   .ds-surface .lead-composer textarea:focus-visible { outline: var(--ds-focus-ring); }
 }
-.lead-composer-tools { margin-top: 10px; gap: 12px; }
+.lead-composer-tools { margin-top: var(--ds-space-2); gap: var(--ds-space-2); }
 .lead-topic-picker { position: relative; min-width: 0; max-width: 50%; }
 .ds-surface .lead-topic-picker select {
   appearance: none;
@@ -206,8 +265,10 @@
 }
 .lead-context {
   flex-wrap: wrap;
-  margin: 9px 4px 0;
-  gap: 16px;
+  margin: var(--ds-space-2) 0 0;
+  padding: 6px var(--ds-space-1) 0;
+  border-top: 1px solid var(--ds-separator);
+  gap: var(--ds-space-1) var(--ds-space-3);
   font-size: var(--ds-text-caption);
 }
 .lead-standalone {
@@ -222,12 +283,17 @@
 .lead-discussion [role="alert"] { color: var(--ds-danger); }
 .lead-progress { display: grid; gap: 6px; margin: 12px; }
 @container (max-width: 520px) {
-  .lead-composer-tools { gap: 8px; }
   .lead-exchange, .lead-discussion > footer, .lead-welcome { width: calc(100% - 24px); }
 }
 
 @container (max-width: 360px) {
   .lead-composer-model > span { display: none; }
   .lead-topic-picker { max-width: 62%; }
-  .lead-context { gap: 8px; }
+  .lead-context { gap: var(--ds-space-1) var(--ds-space-2); }
+}
+
+@container lead-chat (max-height: 540px) {
+  .lead-discussion > footer { padding-bottom: var(--ds-space-2); }
+  .lead-footer-notices { max-height: min(20cqh, 108px); }
+  .ds-surface .lead-composer textarea { max-height: min(16cqh, 8lh); }
 }
