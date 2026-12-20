@@ -742,16 +742,20 @@ describe("Query Agent and AI Canvas", () => {
     fireEvent.change(input1, { target: { value: "Show public.orders IDs" } });
     fireEvent.keyDown(input1, { key: "Enter" });
     await waitFor(() => expect(screen.getAllByRole("alert").some((el) => /Unable to verify/i.test(el.textContent ?? ""))).toBe(true));
+    // The alert can render before the effect settles the pending turn.
+    await waitFor(() => {
+      expect(queryAgentStore.getSession(failed.snapshot.sourceId)?.turns.at(-1)?.blockedCode).toBe("historicalSnapshot");
+    });
     expect(failed.mocks.prepareDiscovery).not.toHaveBeenCalled();
     expect(failed.mocks.runDiscovery).not.toHaveBeenCalled();
-    expect(queryAgentStore.getSession(failed.snapshot.sourceId)?.turns.at(-1)?.blockedCode).toBe("historicalSnapshot");
     view1.unmount();
 
     clearQuerySessions();
     const empty = setup();
     empty.mocks.listRecentSnapshotIds.mockResolvedValue([]);
     render(<QueryDraftPanel {...empty} onUseSql={vi.fn()} onOpenSettings={vi.fn()} />);
-    await waitFor(() => expect(empty.mocks.listRecentSnapshotIds).toHaveBeenCalled());
+    await screen.findByText(/^Historical snapshot /);
+    expect(empty.mocks.listRecentSnapshotIds).toHaveBeenCalled();
 
     const input2 = screen.getByLabelText("Question");
     fireEvent.change(input2, { target: { value: "Show public.orders IDs" } });
