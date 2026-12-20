@@ -261,6 +261,39 @@ describe("AgentsWorkspace Agent Roster", () => {
     await waitFor(() => expect(agents.getByRole("button", { name: /Switch project/ })).toHaveFocus());
   });
 
+  it("keeps the toolbar model menu outside the clipped conversation and within the viewport", async () => {
+    const query = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const workspace = (visible: boolean) => (
+      <QueryClientProvider client={query}>
+        <AgentsWorkspace visible={visible} sidebarOpen onOpenModelSettings={vi.fn()} />
+      </QueryClientProvider>
+    );
+    const view = render(workspace(true));
+    const trigger = await screen.findByRole("button", { name: /Engine: Codex/ });
+    const triggerBounds = vi.spyOn(trigger, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(250, 80, 96, 28));
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("dialog", { name: /Codex · Model/ });
+    expect(menu.closest(".agents-workspace-main")).toBeNull();
+    expect(menu).toHaveAttribute("data-floating");
+    expect(menu.closest(".ds-surface")).not.toBeNull();
+    vi.spyOn(menu, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 352, 428));
+    fireEvent.resize(window);
+    expect(menu.style.left).toBe("12px");
+    expect(menu.style.top).toBe("114px");
+    triggerBounds.mockReturnValue(new DOMRect(420, window.innerHeight - 220, 96, 28));
+    fireEvent.resize(window);
+    expect(menu.style.left).toBe("164px");
+    expect(menu.style.top).toBe(`${window.innerHeight - 220 - 6 - 428}px`);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(menu).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    fireEvent.click(trigger);
+    const reopened = screen.getByRole("dialog", { name: /Codex · Model/ });
+    view.rerender(workspace(false));
+    expect(reopened).not.toBeInTheDocument();
+  });
+
   it("creates a new agent in 1 click named after its avatar, filters by search, keeps toolbar free of handoff clutter, and mounts DB context", async () => {
     renderWorkspace();
 
@@ -275,11 +308,8 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(screen.queryByRole("button", { name: "Handoff" })).toBeNull();
 
     const modelTrigger = screen.getByRole("button", { name: /Engine: Codex/ });
-    const triggerBounds = vi.spyOn(modelTrigger, "getBoundingClientRect")
-      .mockReturnValue(new DOMRect(16, window.innerHeight - 220, 120, 32));
     fireEvent.click(modelTrigger);
     const modelMenu = screen.getByRole("dialog", { name: /Codex · Model/ });
-    expect(modelMenu.style.getPropertyValue("--agent-cap-available-height")).toBe("168px");
     const modelList = within(modelMenu).getByRole("listbox", { name: "Codex" });
     const moreModels = within(modelMenu).getByRole("button", { name: /More models/ });
     expect(modelList).not.toContainElement(moreModels);
@@ -289,7 +319,6 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(within(modelMenu).getByRole("radiogroup", { name: "Reasoning effort" })).toBeVisible();
     // Selecting a model within the agent's bound engine updates the trigger and closes the menu
     fireEvent.click(screen.getByRole("option", { name: "GPT-5.4" }));
-    triggerBounds.mockRestore();
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Engine: Codex · GPT-5\.4/ })).toBeTruthy();
     });

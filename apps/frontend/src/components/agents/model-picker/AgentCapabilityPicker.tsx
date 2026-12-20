@@ -357,7 +357,7 @@ export function AgentCapabilityPicker({
 
   const popup = open ? (
     <div
-      className="agent-cap-menu"
+      className="agent-cap-menu ds-surface"
       id={popupId}
       ref={menuRef}
       role="dialog"
