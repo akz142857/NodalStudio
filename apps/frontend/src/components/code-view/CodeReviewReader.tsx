@@ -1,9 +1,10 @@
 import type { CodeEditStore } from "./code-edit-store";
 import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { sql } from "@codemirror/lang-sql";
 import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, simplifySelection, standardKeymap } from "@codemirror/commands";
-import { Compartment, EditorState, StateEffect, Text, type Extension } from "@codemirror/state";
+import { Compartment, countColumn, type EditorSelection, EditorState, StateEffect, Text, type Extension } from "@codemirror/state";
 import { foldGutter, syntaxHighlighting } from "@codemirror/language";
 import { getChunks, goToNextChunk, goToPreviousChunk, uncollapseUnchanged, unifiedMergeView } from "@codemirror/merge";
 import { setDiagnostics, type Diagnostic } from "@codemirror/lint";
@@ -15,11 +16,12 @@ import type { CodeDefinitionPosition, CodeDocumentHighlightRange, CodeExtension,
 import { IconButton } from "../IconButton";
 import { selectAllInCodeMirror } from "../editor-selection";
 import { CODE_SHORTCUTS, formatCommandShortcut } from "../command-shortcuts";
+import { codeColumnSelection, copyColumnBlock, selectedText } from "./code-column-selection";
 import { codeDefinitionLinks } from "./code-definition-links";
 import { contentDigest, normalizeReviewText, reviewDiffCollapse, reviewDiffConfig, type CheckRange } from "./code-review-checks";
 import type { CheckedFile } from "./use-code-review-checks";
 import { codeFileType, fileExtension } from "./code-review-file-types";
-import { createCodeFindPanel } from "./code-review-find";
+import { createCodeFindPanel, replaceKeys } from "./code-review-find";
 import { codeReferenceHighlights } from "./code-review-references";
 import { diffHunkNavigationExtension, diskUpdateDecorations, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
 import { addLineComment, deleteLineComment, LINE_COMMENTS_CHANGED_EVENT, loadLineComments, type LineComment } from "./code-review-line-comments";
@@ -50,8 +52,10 @@ const vsixMarks: Record<string, Decoration> = {
   property: Decoration.mark({ class: "cm-vsix-variable" }),
   function: Decoration.mark({ class: "cm-vsix-variable" }),
 };
+const sourcePairing = [closeBrackets(), keymap.of(closeBracketsKeymap)];
 const readerSearchKeys: readonly KeyBinding[] = [
   { key: "Ctrl-g", scope: "editor search-panel", run: openLinePrompt },
+  ...replaceKeys,
   ...searchKeymap,
 ];
 
@@ -122,6 +126,13 @@ const sourceTheme = EditorView.theme({
 
 function readerPhrases(t: Translate) {
   return EditorState.phrases.of({
+    "Toggle replace": t("codeReview.editor.toggleReplace"),
+    "Replace with": t("codeReview.editor.replaceWith"),
+    "Replace": t("codeReview.editor.replace"),
+    "replaced match on line $": t("codeReview.editor.replacedMatch"),
+    "Replace all": t("codeReview.editor.replaceAll"),
+    "Replace in selection": t("codeReview.editor.replaceInSelection"),
+    "replaced $ matches": t("codeReview.editor.replacedMatches"),
     "Find in file": t("codeReview.editor.findInFile"),
     "Search options": t("codeReview.editor.searchOptions"),
     "Match case": t("codeReview.editor.matchCase"),
@@ -160,6 +171,7 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
   const phrases = useRef(new Compartment());
   const contentAttrs = useRef(new Compartment());
   const wrapping = useRef(new Compartment());
+  const [caret] = useState(createCaret);
   const draft = useRef({ text, onEdit, title, t });
   useLayoutEffect(() => { draft.current = { text, onEdit, title, t }; }, [text, onEdit, title, t]);
   useImperativeHandle(readerRef, () => ({
@@ -175,18 +187,20 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
       doc: draft.current.text,
       extensions: [
         attrsSlot.of(EditorView.contentAttributes.of({ "aria-label": draft.current.title, role: "textbox", spellcheck: "false" })),
-        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, vscodeSelection(), lineNumbers(), history(),
+        phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, vscodeSelection(), codeColumnSelection, sourcePairing, lineNumbers(), history(),
         highlightActiveLine(), highlightActiveLineGutter(),
         search({ createPanel: createCodeFindPanel }), keymap.of([...readerSearchKeys, ...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
+          if (update.selectionSet || update.docChanged) caret.update(update.state);
           if (update.docChanged) draft.current.onEdit(update.state.doc.toString());
         }),
       ],
     });
     editor.current = view;
+    caret.update(view.state);
     view.focus();
     return () => { editor.current = null; view.destroy(); };
-  }, []);
+  }, [caret]);
   useLayoutEffect(() => {
     editor.current?.dispatch({
       effects: [
@@ -208,15 +222,17 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
     {dock}
     <div className="code-review-reading-status">
       {footer}
-      <button type="button" className="code-review-position" data-code-go-to-line="" aria-keyshortcuts="Control+G"
-        title={formatCommandShortcut(CODE_SHORTCUTS["go-to-line"])}
-        onClick={() => { if (editor.current) openLinePrompt(editor.current); }}>{t("codeReview.goToLine")}</button>
+      <ReaderPosition caret={caret} onClick={() => { if (editor.current) openLinePrompt(editor.current); }} />
       <span>{t("codeReview.plainText")}</span>
     </div>
   </>;
 }
 
 export interface ReadingPosition {
+  /** Every range, kept only with a multi-range selection and only reused on the same text (see `stamp`). */
+  selection?: EditorSelection;
+  /** Content stamp of the document `selection` belongs to. Equal length alone is not equal text. */
+  stamp?: number;
   anchor: number;
   head: number;
   length: number;
@@ -230,6 +246,23 @@ export interface DefinitionGesture {
   position: CodeDefinitionPosition;
   text: string;
   viewport: ReadingPosition;
+}
+
+// FNV-1a over the UTF-16 text. Collisions only cost a misplaced multi-cursor
+// restore (positions are still within bounds), never an edit.
+function textStamp(doc: Text) {
+  let hash = 0x811c9dc5;
+  for (const iter = doc.iter(); !iter.next().done;) {
+    const chunk = iter.value;
+    // `iter` yields line breaks as their own chunks, so the hash does not
+    // depend on how the rope happens to be split.
+    for (let i = 0; i < chunk.length; i++) hash = Math.imul(hash ^ chunk.charCodeAt(i), 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function sameText(saved: ReadingPosition, doc: Text) {
+  return saved.length === doc.length && saved.stamp !== undefined && saved.stamp === textStamp(doc);
 }
 
 function diagnosticSpan(doc: EditorState["doc"], range: CheckRange) {
@@ -259,7 +292,7 @@ function expandCheckLine(view: EditorView, lineNumber: number) {
 // A caret move should only repaint the position and (when present) the
 // breakpoint button, not the editor, diff overview or sticky scope list.
 function createCaret() {
-  let position = { line: 1, column: 1, selectedChars: 0, selectedLines: 0 };
+  let position = { line: 1, column: 1, cursors: 1, selectedChars: 0, selectedLines: 0 };
   const listeners = new Set<() => void>();
   return {
     read: () => position,
@@ -270,13 +303,14 @@ function createCaret() {
     update(state: EditorState) {
       const head = state.selection.main.head;
       const line = state.doc.lineAt(head);
-      const column = head - line.from + 1;
+      const column = countColumn(line.text, state.tabSize, head - line.from) + 1;
+      const cursors = state.selection.ranges.length;
       const stats = getSelectionStats(state);
       const selectedChars = stats?.chars ?? 0;
       const selectedLines = stats?.lines ?? 0;
-      if (position.line === line.number && position.column === column
+      if (position.line === line.number && position.column === column && position.cursors === cursors
         && position.selectedChars === selectedChars && position.selectedLines === selectedLines) return;
-      position = { line: line.number, column, selectedChars, selectedLines };
+      position = { line: line.number, column, cursors, selectedChars, selectedLines };
       for (const listener of listeners) listener();
     },
   };
@@ -295,7 +329,7 @@ function ReaderPosition({ caret, onClick }: { caret: Caret; onClick: () => void 
   return <button type="button" className="code-review-position" data-code-go-to-line="" aria-keyshortcuts="Control+G"
     title={`${t("codeReview.goToLine")} (${formatCommandShortcut(CODE_SHORTCUTS["go-to-line"])})`} aria-label={t("codeReview.goToLine")}
     onClick={onClick}>
-    {t("codeReview.caret", cursor)}
+    {cursor.cursors > 1 ? t("codeReview.cursors", cursor) : t("codeReview.caret", cursor)}
     {selectionSummary && <span className="code-review-selection-count"> ({selectionSummary})</span>}
   </button>;
 }
@@ -438,7 +472,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     const autoFirstChange = !saved && normalizedOriginal === undefined && changesRef.current.length > 0
       ? initialDoc.line(Math.min(changesRef.current[0].from, initialDoc.lines)).from
       : undefined;
-    const selection = saved ? {
+    const selection = saved?.selection && sameText(saved, initialDoc) ? saved.selection : saved ? {
       anchor: Math.min(saved.anchor, initialDoc.length),
       head: Math.min(saved.head, initialDoc.length),
     } : autoFirstChange !== undefined ? { anchor: autoFirstChange, head: autoFirstChange } : undefined;
@@ -450,7 +484,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     });
     const extensions: Extension[] = [
       EditorState.readOnly.of(!editable),
-      ...(store ? [history(), EditorView.domEventHandlers({
+      ...(store ? [history(), sourcePairing, EditorView.domEventHandlers({
         compositionstart: () => store.setComposing(path, true),
         compositionend: () => store.setComposing(path, false),
       })] : []),
@@ -461,7 +495,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
       wrapping.current.of([]),
       lineNumbers(),
       lineCommentsSlot.current.of([]),
-      ...(normalizedOriginal === undefined ? [foldGutter()] : []),
+      ...(normalizedOriginal === undefined ? [foldGutter(), codeColumnSelection] : []),
       highlightActiveLine(),
       highlightActiveLineGutter(),
       sourceChangesSlot.current.of([]),
@@ -518,12 +552,17 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     return () => {
       active = false;
       setScopes([]);
-      const { anchor, head } = view.state.selection.main;
+      const selection = view.state.selection;
+      const { anchor, head } = selection.main;
       store?.setComposing(path, false);
       if (store?.snapshot().has(path)) {
-        store.detach(path, view.state.update({ effects: StateEffect.reconfigure.of([history()]) }).state);
+        const detached = [history(), EditorState.allowMultipleSelections.of(true)];
+        store.detach(path, view.state.update({ effects: StateEffect.reconfigure.of(detached) }).state);
       }
-      remember?.({ anchor, head, length: view.state.doc.length, scroll: view.scrollSnapshot() });
+      remember?.({
+        anchor, head, ...(selection.ranges.length > 1 ? { selection, stamp: textStamp(view.state.doc) } : {}),
+        length: view.state.doc.length, scroll: view.scrollSnapshot(),
+      });
       editor.current = null;
       view.destroy();
     };
@@ -639,7 +678,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
       const saved = arrival.viewport;
       const head = Math.min(saved.head, doc.length);
       view.dispatch({
-        selection: { anchor: Math.min(saved.anchor, doc.length), head },
+        selection: saved.selection && sameText(saved, doc) ? saved.selection : { anchor: Math.min(saved.anchor, doc.length), head },
         effects: saved.length === doc.length ? saved.scroll : EditorView.scrollIntoView(head, { y: "center" }),
       });
     } else if ("check" in arrival) {
@@ -693,13 +732,16 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     const view = editor.current;
     if (!view || !(event.target instanceof Element)) return;
     if (!event.target.closest(".cm-scroller") || event.target.closest(".cm-gutters")) return;
-    const { from, to, head } = view.state.selection.main;
+    const { head } = view.state.selection.main;
+    const selection = selectedText(view.state);
     const point = "clientX" in event && (event.clientX !== 0 || event.clientY !== 0)
       ? view.posAtCoords({ x: event.clientX, y: event.clientY }, false) : head;
     const offset = event.target.closest(".cm-deletedChunk, .cm-collapsedLines") ? null : point;
     const line = offset === null ? undefined : view.state.doc.lineAt(offset);
     contextMenu.show(event, path, [
-      { label: t("codeReview.menu.copySelection"), disabled: from === to, run: () => onCopy(view.state.sliceDoc(from, to)) },
+      { label: t("codeReview.menu.copySelection"), disabled: !selection, run: () => {
+        if (!copyColumnBlock(view)) onCopy(selection);
+      } },
       { label: t("codeReview.menu.selectAll"), disabled: view.state.doc.length === 0, run: () => { selectAllInCodeMirror(view); } },
       ...(line ? [{ label: t("codeReview.menu.copyLocation"), run: () => onCopy(`${path}:${line.number}`) }] : []),
       { label: t("codeReview.menu.findInFile"), separatorBefore: true, run: () => openSearchPanel(view) },

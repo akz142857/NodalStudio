@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
+import { installTextInputDefaults } from "../platform/text-input";
+
+installTextInputDefaults();
 
 // Vitest runs without `globals`, so Testing Library never registers its own
 // auto-cleanup: without this every render leaks into the next test in the file,
