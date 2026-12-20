@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useI18n } from "../../i18n";
 import { useUpdateBlocker } from "../../platform/update-guard";
 import { RelationshipEndpoints } from "./RelationshipPresentation";
@@ -143,6 +144,7 @@ export function RelationshipCreatePopover({
           <button type="button" onClick={onCancel}>{bt("business.cancel")}</button>
           <button type="submit" className="ds-primary" disabled={!canSave}>{status === "saving" ? bt("business.saving") : existing ? bt("business.saveChanges") : bt("business.create")}</button>
         </footer>
+        <DialogGrip windowKey="relationship-editor" minWidth={420} contained />
       </form>
     </div>
   );

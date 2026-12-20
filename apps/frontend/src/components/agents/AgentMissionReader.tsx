@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { orderedPlanSteps } from "./pipeline-progress";
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
@@ -336,6 +337,7 @@ export function AgentMissionReader({
           ) : null}
         </div>
 
+        {!isFullscreen && <DialogGrip windowKey="mission-reader" minWidth={460} />}
       </section>
     </div>
   );

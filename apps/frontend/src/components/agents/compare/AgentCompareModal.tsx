@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -321,6 +322,7 @@ export function AgentCompareModal({
               </Button>
             </div>
           </footer>
+          <DialogGrip windowKey="agent-compare" minWidth={560} />
         </div>
       </div>
     </ModalSurface>

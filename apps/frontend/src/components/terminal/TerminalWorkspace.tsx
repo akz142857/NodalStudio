@@ -1372,8 +1372,9 @@ export function TerminalWorkspace({
           tags={opsCatalog.tags}
           onExecute={handleExecuteQuickCommand}
           onSaveCommands={(next) => {
+            if (!saveQuickCommands(next)) return false;
             setQuickCommands(next);
-            saveQuickCommands(next);
+            return true;
           }}
           classifyCommand={api.classifyCommand
             ? (cmd) => api.classifyCommand!(

@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { NodalStudioPlatform } from "../../platform";
@@ -88,6 +89,7 @@ export function ProjectSqlSave({ platform, sourceId, sql, generatedFrom, disable
           <Button disabled={saving} onClick={() => setPreview(undefined)}>{t("business.cancel")}</Button>
           <Button type="submit" variant="primary" busy={saving} disabled={!preview.path.trim()}>{t("savedQueries.saveAction")}</Button>
         </div>
+        <DialogGrip windowKey="project-sql" />
       </form></div>
     </ModalSurface>}
   </>;

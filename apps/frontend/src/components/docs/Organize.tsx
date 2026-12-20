@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useState, useRef } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -538,6 +539,7 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
               </>
             )}
           </footer>
+          <DialogGrip windowKey="docs-organize" />
         </section>
       </div>
     </ModalSurface>

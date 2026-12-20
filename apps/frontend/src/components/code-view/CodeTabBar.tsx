@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import {
   useContext,
   useEffect,
@@ -1060,6 +1061,7 @@ function GroupEditorPopover({
           {t(editor.mode === "edit" ? "codeReview.tabs.saveGroup" : "codeReview.tabs.createGroup")}
         </Button>
       </div>
+      <DialogGrip windowKey="code-tab-group" minWidth={268} minHeight={168} />
     </form>
   );
 }

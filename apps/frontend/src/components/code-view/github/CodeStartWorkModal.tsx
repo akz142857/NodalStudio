@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -363,6 +364,7 @@ export function CodeStartWorkModal({
             {t("codeReview.tasks.createWorktreeConfirm")}
           </Button>
         </div>
+        <DialogGrip windowKey="code-start-work" titleSelector=".code-task-modal-header" />
       </form>
     </ModalSurface>
   );

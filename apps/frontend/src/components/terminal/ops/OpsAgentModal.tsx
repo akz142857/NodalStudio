@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../../design-system/DialogGrip";
 import { memo, useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
@@ -289,6 +290,7 @@ export function OpsAgentModal({ agent, hosts, runtimes, testHost, onClose }: {
         <section role="tabpanel" className="ops-modal-body" hidden={tab !== "hosts"} id={id + "hosts-panel"} aria-labelledby={id + "hosts"}>
           {visitedHosts && <HostIdentities agentRevision={agentRevision} hosts={hosts} runtimes={runtimes} testHost={testHost} />}
         </section>
+        <DialogGrip windowKey="ssh-agent" minWidth={480} />
       </div>
     </div>
   </ModalSurface>;

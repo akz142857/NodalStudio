@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { QueryClientContext } from "@tanstack/react-query";
 import { discardAdaptationForSource, LocalAdaptationEnabled, recordAdaptation, serverAdaptation, useAdaptation } from "../platform/local-adaptation";
 import { useI18n } from "../i18n";
@@ -1009,6 +1010,7 @@ export function ConnectionPanel({ enabled, createRequest, activeSourceId, initia
                 </div>
               </footer>
             </form>
+            <DialogGrip windowKey="connection-editor" minWidth={496} />
           </section>
         </div>
         </ModalSurface>

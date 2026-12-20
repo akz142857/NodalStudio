@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button } from "../../design-system/Button";
@@ -34,6 +35,7 @@ export function CodeRenameEntryDialog({ currentName, path, rename, onRenamed, on
         <Button disabled={mutation.isPending} onClick={onDismiss}>{t("codeReview.cancel")}</Button>
         <Button type="submit" variant="primary" busy={mutation.isPending} disabled={!trimmed || trimmed === currentName}>{t("codeReview.files.renameAction")}</Button>
       </div>
+      <DialogGrip windowKey="code-new-entry" />
     </form>
   </ModalSurface>;
 }

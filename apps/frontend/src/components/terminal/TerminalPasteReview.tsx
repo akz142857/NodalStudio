@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -235,6 +236,7 @@ export function TerminalPasteReview({
               {t("terminal.pasteReview.pasteText")}
             </Button>
           </div>
+          <DialogGrip windowKey="terminal-paste" />
         </div>
       </div>
     </ModalSurface>

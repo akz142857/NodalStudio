@@ -2493,13 +2493,6 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   margin-block: var(--ds-space-2);
 }
 
-.terminal-qc-param-editor-row {
-  display: grid;
-  grid-template-columns: minmax(90px, 1fr) 92px minmax(110px, 1.3fr) auto;
-  gap: var(--ds-space-1);
-  align-items: center;
-}
-
 .terminal-qc-field {
   display: flex;
   flex-direction: column;
@@ -2521,13 +2514,6 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   display: flex;
   flex-wrap: wrap;
   gap: var(--ds-space-1);
-}
-
-.terminal-qc-checkbox {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: var(--ds-text-caption);
 }
 
 .terminal-qc-preview,

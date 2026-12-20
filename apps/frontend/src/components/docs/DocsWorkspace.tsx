@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { UpdateDocument } from "./UpdateDocument";
 import { type DocUpdate, DocsContext, matchesTaskSource, snapshotDoc, useDocLinks, type DocSource } from "./handoff";
 import { DocTransfer } from "./DocTransfer";
@@ -1436,6 +1437,7 @@ export default function DocsWorkspace({
                 </>
               )}
               <Button onClick={() => linkTo(undefined)}>{t("docs.cancel")}</Button>
+              <DialogGrip windowKey="docs-choose" />
             </section>
           </div>
         </ModalSurface>

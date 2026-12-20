@@ -1,3 +1,4 @@
+import { DialogGrip } from "../../design-system/DialogGrip";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -95,6 +96,7 @@ export function TerminalCommandPalette({ items, onClose }: TerminalCommandPalett
               ))
             )}
           </div>
+          <DialogGrip windowKey="terminal-palette" titleSelector=".terminal-palette-input-row" />
         </div>
       </div>
     </ModalSurface>

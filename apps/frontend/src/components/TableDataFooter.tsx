@@ -1,3 +1,4 @@
+import { DialogGrip } from "../design-system/DialogGrip";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "../design-system/Button";
 import { ModalSurface } from "../design-system/ModalSurface";
@@ -46,6 +47,7 @@ export function TableDataFooter({ actions, statement, reserveStatementSpace, chi
           <header><h3>{sqlLabel}</h3><Button variant="ghost" onClick={close}>{t("business.close")}</Button></header>
           {inspected.sqlite && <p>{t("tableData.sqliteSqlParameters")}</p>}
           <pre tabIndex={0} data-modal-focus><code>{inspected.sql}</code></pre>
+          <DialogGrip windowKey="table-statement" />
         </section>
       </div>
     </ModalSurface>}

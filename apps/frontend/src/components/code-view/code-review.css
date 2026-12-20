@@ -2491,7 +2491,6 @@
   min-height: 160px;
   max-width: calc(100% - var(--code-quick-open-left, 12px) - 12px);
   max-height: min(580px, calc(100% - var(--code-quick-open-top, 8px) - 12px));
-  resize: both;
   overflow: hidden;
   border: 1px solid var(--ds-border);
   border-radius: var(--ds-radius-dialog);
