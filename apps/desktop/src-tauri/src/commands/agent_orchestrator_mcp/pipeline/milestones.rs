@@ -3730,7 +3730,13 @@ mod tests {
         let dedup_b: Vec<String> = serde_json::from_str(&art_b.dedup_sources_json).unwrap();
         assert_eq!(dedup_b, vec!["A".to_owned()]);
 
-        check_integration_reports(&store, &primary_root, repo_key, &draft.milestone.id).await;
+        Box::pin(check_integration_reports(
+            &store,
+            &primary_root,
+            repo_key,
+            &draft.milestone.id,
+        ))
+        .await;
 
         // 4. Integration still merges ALL required tasks (A, E, B) cleanly!
         store
