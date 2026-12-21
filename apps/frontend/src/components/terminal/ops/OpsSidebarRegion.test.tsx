@@ -10,6 +10,7 @@ import type {
   SshConfigCandidate,
   SshHostProfile,
 } from "../../../platform/ops";
+import { createOpsStore } from "./ops-store";
 import { OpsSidebarRegion } from "./OpsSidebarRegion";
 import type { SshHostSession } from "../terminal-types";
 
@@ -226,11 +227,13 @@ function Harness({
   onNotify?: (message: string) => void;
 }) {
   const i18n = useI18n("en");
+  const [store] = useState(createOpsStore);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   return (
     <I18nProvider value={i18n}>
       <div className="ds-surface">
         <OpsSidebarRegion
+          store={store}
           api={api}
           sandboxed={sandboxed}
           sidebarId="test-ops-sidebar"
@@ -253,6 +256,20 @@ afterEach(() => {
 });
 
 describe("OpsSidebarRegion", () => {
+  it("reveals restored routes in Active Tunnels and lets the user collapse them", async () => {
+    const { api } = createMockOpsApi({
+      runtimes: [{ hostId: "host-prod", state: "connected", activeRuleIds: ["rule-1"], recentLogs: [] }],
+    });
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Active Tunnels (1)" }));
+    expect(screen.getByText("Admin Web")).toBeVisible();
+    const summary = screen.getByRole("button", { name: "1/2 active" });
+    fireEvent.click(summary);
+    expect(screen.queryByText("Admin Web")).toBeNull();
+    fireEvent.click(summary);
+    expect(screen.getByText("Admin Web")).toBeVisible();
+  });
+
   it("loads SSH Agent only on request and removes one fingerprint after native confirmation", async () => {
     const { api, mocks } = createMockOpsApi({ agentManagement: true });
     const key = { algorithm: "ED25519", bits: 256, fingerprint: "SHA256:" + "B".repeat(43) };

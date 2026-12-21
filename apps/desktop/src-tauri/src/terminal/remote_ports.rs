@@ -18,8 +18,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_PROBE_BYTES: u64 = 64 * 1024;
 
 // Single-line POSIX probe executed inside `sh -c '...' sh <nonce>`.
-// Works even if the remote login shell is csh/tcsh/fish and handles Linux (ss/netstat) & macOS/BSD (lsof).
-const PORT_PROBE_SCRIPT: &str = r#"printf "%s\n" "$1"; if command -v ss >/dev/null 2>&1; then ss -tlnp 2>/dev/null || ss -tln 2>/dev/null; elif command -v netstat >/dev/null 2>&1; then netstat -tlnp 2>/dev/null || netstat -tln 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null; fi"#;
+// BSD netstat uses host.port and different flags. Try the next tool on failure.
+const PORT_PROBE_SCRIPT: &str = concat!(
+    r#"printf "%s\n" "$1"; "#,
+    r#"case "$(uname -s)" in "#,
+    // Keep established connections out of the bounded SSH response.
+    r#"Darwin|*BSD) netstat -an -p tcp 2>/dev/null | grep -E "^Proto|LISTEN" ;; "#,
+    "*) ss -tlnp 2>/dev/null || ss -tln 2>/dev/null || ",
+    "netstat -tlnp 2>/dev/null || netstat -tln 2>/dev/null ;; ",
+    "esac || lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null",
+);
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -80,13 +88,13 @@ fn parse_endpoint_host_port(raw: &str) -> Option<(String, u16)> {
     if trimmed.is_empty() {
         return None;
     }
-    let colon = trimmed.rfind(':')?;
-    let port_str = &trimmed[colon + 1..];
+    let separator = trimmed.rfind([':', '.'])?;
+    let port_str = &trimmed[separator + 1..];
     let port = port_str.parse::<u16>().ok()?;
     if port == 0 || port == 22 {
         return None;
     }
-    let host_part = trimmed[..colon]
+    let host_part = trimmed[..separator]
         .trim_start_matches('[')
         .trim_end_matches(']');
     let bind = if host_part.is_empty()
@@ -136,11 +144,9 @@ fn extract_netstat_process(field: &str) -> (Option<String>, Option<u32>) {
     (name, pid)
 }
 
-fn strip_before_nonce<'a>(output: &'a str, nonce: &str) -> &'a str {
+fn strip_before_nonce<'a>(output: &'a str, nonce: &str) -> Option<&'a str> {
     let marker = format!("{nonce}\n");
-    output
-        .find(&marker)
-        .map_or(output, |idx| &output[idx + marker.len()..])
+    output.split_once(&marker).map(|(_, body)| body)
 }
 
 /// Parses output from `ss -tlnp`, `netstat -tlnp`, or `lsof -iTCP -sTCP:LISTEN -nP`.
@@ -254,14 +260,20 @@ pub(crate) async fn terminal_discover_remote_ports(
             return Err("Remote port discovery channel had no stdout.".to_owned());
         };
         let mut buf = Vec::new();
-        let mut reader = stdout.take(MAX_PROBE_BYTES);
+        let mut reader = stdout.take(MAX_PROBE_BYTES + 1);
         reader
             .read_to_end(&mut buf)
             .await
             .map_err(|_| "Failed reading remote listening ports.".to_owned())?;
-        let _ = child.wait().await;
+        if buf.len() as u64 > MAX_PROBE_BYTES {
+            return Err("Remote port listing exceeded the size limit.".to_owned());
+        }
+        if !child.wait().await.is_ok_and(|status| status.success()) {
+            return Err("Remote port discovery failed. Check SSH access and availability of ss, netstat or lsof.".to_owned());
+        }
         let text = String::from_utf8_lossy(&buf);
-        let body = strip_before_nonce(&text, &nonce);
+        let body = strip_before_nonce(&text, &nonce)
+            .ok_or_else(|| "Missing remote port discovery marker.".to_owned())?;
         Ok(parse_listening_ports(body))
     };
 
@@ -279,6 +291,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_bsd_netstat_listeners_and_ignores_established_connections() {
+        let output = "tcp4 0 0 127.0.0.1.8080 *.* LISTEN
+tcp6 0 0 ::1.8888 *.* LISTEN
+tcp46 0 0 *.22 *.* LISTEN
+tcp4 0 0 127.0.0.1.5432 127.0.0.1.53671 ESTABLISHED";
+        assert!(strip_before_nonce(output, "missing").is_none());
+        let ports = parse_listening_ports(output);
+        assert_eq!(ports.len(), 2);
+        assert_eq!(
+            (ports[0].bind_address.as_str(), ports[0].port),
+            ("127.0.0.1", 8080)
+        );
+        assert_eq!(
+            (ports[1].bind_address.as_str(), ports[1].port),
+            ("::1", 8888)
+        );
+    }
+
+    #[test]
     fn parses_ss_netstat_lsof_and_ignores_motd_before_nonce() {
         let with_motd = "\
 LISTEN 0 128 0.0.0.0:9999 0.0.0.0:* fake-motd-line
@@ -288,7 +319,8 @@ LISTEN  0      128    0.0.0.0:22         0.0.0.0:*         users:((\"sshd\",pid=
 LISTEN  0      128    127.0.0.1:5432     0.0.0.0:*         users:((\"postgres\",pid=901,fd=5))
 LISTEN  0      511    [::]:8888          [::]:*            users:((\"jupyter-lab\",pid=902,fd=7))
 ";
-        let ports = parse_listening_ports(strip_before_nonce(with_motd, "NS_PORTS_abc123"));
+        let ports =
+            parse_listening_ports(strip_before_nonce(with_motd, "NS_PORTS_abc123").unwrap());
         assert_eq!(ports.len(), 2);
         assert_eq!(ports[0].port, 5432);
         assert_eq!(ports[0].process.as_deref(), Some("postgres"));
@@ -296,6 +328,10 @@ LISTEN  0      511    [::]:8888          [::]:*            users:((\"jupyter-lab
         assert_eq!(ports[0].service_hint.as_deref(), Some("PostgreSQL"));
         assert_eq!(ports[1].port, 8888);
         assert_eq!(ports[1].service_hint.as_deref(), Some("Jupyter"));
+
+        let linux = parse_listening_ports("tcp 0 0 127.0.0.1:8080 0.0.0.0:* LISTEN 123/node");
+        assert_eq!(linux[0].port, 8080);
+        assert_eq!(linux[0].process.as_deref(), Some("node"));
 
         let lsof_output = "\
 COMMAND  PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
