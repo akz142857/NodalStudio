@@ -234,10 +234,10 @@ describe("createOpsStore", () => {
     store.getState().setSidebarWidth(999);
     expect(store.getState().sidebarWidth).toBe(420);
 
-    // Toggle host expanded state
-    store.getState().toggleHostExpanded("app");
+    // Store explicit expansion preferences
+    store.getState().setHostExpanded("app", true);
     expect(store.getState().expandedHostIds["app"]).toBe(true);
-    store.getState().toggleHostExpanded("app");
+    store.getState().setHostExpanded("app", false);
     expect(store.getState().expandedHostIds["app"]).toBe(false);
   });
 });

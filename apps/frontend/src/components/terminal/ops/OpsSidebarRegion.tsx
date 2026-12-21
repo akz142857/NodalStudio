@@ -20,7 +20,8 @@ import { OpsTagEditorModal } from "./OpsTagEditorModal";
 import {
   OPS_SIDEBAR_MAX_WIDTH,
   OPS_SIDEBAR_MIN_WIDTH,
-  createOpsStore,
+  startHostTunnels,
+  type OpsStore,
   isTunnelActive,
   resolveHostColor,
   useOpsStore,
@@ -45,7 +46,7 @@ export interface OpsSidebarRegionProps {
   onCloseSshSession: (tabId: string, paneId: string) => void;
   onRetrySshSession: (tabId: string, paneId: string) => void;
   onNotify: (message: string) => void;
-  onCatalogChange?: (catalog: { hosts: SshHostProfile[]; tags: OpsTag[] }) => void;
+  store: OpsStore;
 }
 
 function makeUuid(): string {
@@ -67,10 +68,9 @@ export function OpsSidebarRegion({
   onCloseSshSession,
   onRetrySshSession,
   onNotify,
-  onCatalogChange,
+  store,
 }: OpsSidebarRegionProps) {
   const { t } = useI18n();
-  const [store] = useState(createOpsStore);
   const tags = useOpsStore(store, (state) => state.tags);
   const hosts = useOpsStore(store, (state) => state.hosts);
   const runtimes = useOpsStore(store, (state) => state.runtimes);
@@ -103,10 +103,6 @@ export function OpsSidebarRegion({
     onNotifyRef.current = onNotify;
     tRef.current = t;
   }, [onNotify, t]);
-
-  useEffect(() => {
-    onCatalogChange?.({ hosts, tags });
-  }, [hosts, onCatalogChange, tags]);
 
   // Initial load + live tunnel status event subscription
   useEffect(() => {
@@ -224,11 +220,8 @@ export function OpsSidebarRegion({
 
   const handleStartTunnels = useCallback(
     async (hostId: string, ruleIds?: string[]) => {
-      const before = store.getState().runtimes[hostId];
       try {
-        const runtime = await api.connectTunnel(hostId, ruleIds);
-        // A live event may already have delivered the result of the connection attempt.
-        if (store.getState().runtimes[hostId] === before) store.getState().setRuntime(runtime);
+        await startHostTunnels(store, api, hostId, ruleIds);
         return true;
       } catch (err) {
         onNotify(err instanceof Error ? err.message : String(err));
@@ -350,7 +343,7 @@ export function OpsSidebarRegion({
         search={search}
         expandedHostIds={expandedHostIds}
         onSearchChange={(value) => store.getState().setSearch(value)}
-        onToggleExpandHost={(hostId) => store.getState().toggleHostExpanded(hostId)}
+        onExpandHost={store.getState().setHostExpanded}
         onSelectSshSession={onSelectSshSession}
         onCloseSshSession={onCloseSshSession}
         onRetrySshSession={onRetrySshSession}

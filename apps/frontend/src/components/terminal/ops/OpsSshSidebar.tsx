@@ -42,7 +42,7 @@ export interface OpsSshSidebarProps {
   search: string;
   expandedHostIds: Record<string, boolean>;
   onSearchChange: (search: string) => void;
-  onToggleExpandHost: (hostId: string) => void;
+  onExpandHost: (hostId: string, expanded: boolean) => void;
   onOpenSsh: (host: SshHostProfile, inSplit?: boolean) => void;
   onSelectSshSession: (tabId: string, paneId: string) => void;
   onCloseSshSession: (tabId: string, paneId: string) => void;
@@ -132,7 +132,7 @@ export function OpsSshSidebar({
   search,
   expandedHostIds,
   onSearchChange,
-  onToggleExpandHost,
+  onExpandHost,
   onOpenSsh,
   onSelectSshSession,
   onCloseSshSession,
@@ -527,7 +527,7 @@ export function OpsSshSidebar({
     const canStopTunnels = running && !hasSelection;
     const showTunnelAction = hasSelection || canStopTunnels;
     const startingTunnels = (startingTunnelHosts[host.id] ?? 0) > 0;
-    const expanded = Boolean(expandedHostIds[host.id]);
+    const expanded = expandedHostIds[host.id] ?? filter.kind === "active";
     const envColor = resolveHostColor(host, tags);
     const endpoint = `${host.username}@${host.host}${host.port !== 22 ? `:${host.port}` : ""}`;
     const stateLabel = t(`ops.status.${state}`);
@@ -659,7 +659,7 @@ export function OpsSshSidebar({
         {host.tunnels.length > 0 && (
           <div className="ops-host-group">
             <div className="ops-host-group-head ops-tunnel-group-head">
-              <button type="button" className="ops-host-group-summary" aria-expanded={expanded} onClick={() => onToggleExpandHost(host.id)}>
+              <button type="button" className="ops-host-group-summary" aria-expanded={expanded} onClick={() => onExpandHost(host.id, !expanded)}>
                 <ActionIcon name={expanded ? "chevronDown" : "chevronRight"} />
                 <span>
                   {connectedRuleIds.length > 0

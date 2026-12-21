@@ -2438,8 +2438,160 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   font-size: var(--ds-text-caption);
 }
 
-.terminal-qc-manager,
 .terminal-remote-ports-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 44rem);
+  max-height: min(100%, 48rem);
+  padding: 0;
+  border-radius: var(--ds-radius-dialog);
+  font-size: var(--ds-text-body);
+}
+
+.terminal-remote-ports-dialog > header,
+.terminal-remote-ports-dialog > footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: var(--ds-space-3);
+  padding: var(--ds-space-3) var(--ds-dialog-padding);
+}
+
+.terminal-remote-ports-dialog > header > div {
+  min-width: 0;
+}
+
+.terminal-remote-ports-dialog h2 {
+  margin: 0;
+  font-size: var(--ds-text-subheading);
+}
+
+.terminal-remote-ports-dialog > header span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-control);
+  margin-top: var(--ds-space-1);
+}
+
+.terminal-ports-content {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-block: 1px solid var(--ds-separator);
+  background: var(--ds-window);
+  padding: var(--ds-space-4) var(--ds-dialog-padding);
+}
+
+.terminal-ports-content section + section {
+  margin-top: var(--ds-space-4);
+}
+
+.terminal-ports-content h3 {
+  font-size: var(--ds-text-control);
+  margin: 0 0 var(--ds-space-2);
+  font-weight: 600;
+}
+
+.terminal-ports-content p,
+.terminal-remote-ports-dialog > footer span {
+  margin: 0;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-control);
+  overflow-wrap: anywhere;
+}
+
+.terminal-remote-ports-dialog > footer span {
+  min-width: 0;
+  max-height: 4lh;
+  overflow: auto;
+}
+
+.terminal-ports-content ul {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--ds-space-3);
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-separator);
+  background: var(--ds-field);
+}
+
+.terminal-ports-content ul + p {
+  margin-top: var(--ds-space-2);
+}
+
+.terminal-port-row,
+.terminal-port-actions,
+.terminal-port-service {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  min-width: 0;
+}
+
+.terminal-port-row,
+.terminal-port-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.terminal-port-row {
+  padding-block: var(--ds-space-2);
+}
+
+.terminal-port-row + .terminal-port-row {
+  border-top: 1px solid var(--ds-separator);
+}
+
+.terminal-port-service {
+  flex: 1 1 10rem;
+  overflow-wrap: anywhere;
+}
+
+.terminal-port-service > svg,
+.terminal-remote-ports-dialog .ds-button {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.terminal-port-service > svg {
+  color: var(--ds-secondary);
+}
+
+.terminal-port-service strong {
+  font-weight: 500;
+}
+
+.terminal-port-row code {
+  font: var(--ds-text-control) var(--ds-font-mono);
+}
+
+.terminal-port-service code,
+.terminal-port-service small,
+.terminal-port-row > [role="status"] {
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+}
+
+.terminal-port-service small {
+  display: block;
+  margin-top: var(--ds-space-1);
+}
+
+.terminal-port-connected {
+  color: var(--ds-positive);
+  font-size: var(--ds-text-control);
+}
+
+.terminal-remote-ports-dialog [role="alert"] {
+  color: var(--ds-danger);
+}
+
+.terminal-qc-manager {
   width: min(100%, 44rem);
 }
 
@@ -2526,8 +2678,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   gap: var(--ds-space-1);
 }
 
-.terminal-qc-preview,
-.terminal-remote-ports-section {
+.terminal-qc-preview {
   display: flex;
   flex-direction: column;
   gap: var(--ds-space-1);
@@ -4022,6 +4173,8 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .ops-tunnel-rule-map {
+  width: 100%;
+  container: tunnel-route / inline-size;
   color: var(--ds-secondary);
   font-family: var(--ds-font-mono);
   font-size: var(--ds-text-caption);
@@ -4039,7 +4192,8 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   display: none;
 }
 
-@container ops-sidebar (max-width: 20rem) {
+/* Measure the space left after row controls so both port numbers stay visible. */
+@container tunnel-route (width < 33ch) {
   .ops-tunnel-route-full {
     display: none;
   }

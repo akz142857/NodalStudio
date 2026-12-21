@@ -12,7 +12,7 @@ import { readPanelWidth, writePanelWidth } from "../../design-system/workspace-l
 import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import { defaultAppSettings } from "../../platform/settings-defaults";
-import type { OpsPlatform, OpsTag, PrivilegeSecretKind, PrivilegeSecretStatus, SshHostProfile } from "../../platform/ops";
+import type { OpsPlatform, PrivilegeSecretKind, PrivilegeSecretStatus, SshHostProfile } from "../../platform/ops";
 import type { BrowserBridgeSettings, TerminalSettings } from "../../platform/settings-types";
 import type { TerminalCommandRiskAssessment, TerminalPlatform, TerminalShellProfile } from "../../platform/terminal";
 import { ActionIcon } from "../ActionIcon";
@@ -65,7 +65,7 @@ import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
-import { isProductionSshHost } from "./ops/ops-store";
+import { createOpsStore, isProductionSshHost, startHostTunnels, useOpsStore } from "./ops/ops-store";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
 import {
   clearSavedTerminalWorkspaceLayout,
@@ -229,46 +229,27 @@ export function TerminalWorkspace({
   const [tabScope, setTabScope] = useState<string>("all");
   const [syncGroupsStore] = useState(createTerminalSyncGroupsStore);
   const syncGroups = useTerminalSyncGroupsStore(syncGroupsStore, (state) => state.groups);
-  const [opsCatalog, setOpsCatalog] = useState<{ hosts: SshHostProfile[]; tags: OpsTag[] }>({ hosts: [], tags: [] });
-  const [activeTunnelRulesByHost, setActiveTunnelRulesByHost] = useState<Record<string, string[]>>({});
+  const [opsStore] = useState(createOpsStore);
+  const hosts = useOpsStore(opsStore, (state) => state.hosts);
+  const tags = useOpsStore(opsStore, (state) => state.tags);
+  const portRuntime = useOpsStore(opsStore, (state) =>
+    remotePortsOpen && activePane?.sshHostId ? state.runtimes[activePane.sshHostId] : undefined);
+  const [forwarding, setForwarding] = useState<Record<string, number | undefined>>({});
   const productionHostIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const host of opsCatalog.hosts) {
-      if (isProductionSshHost(host, opsCatalog.tags)) {
+    for (const host of hosts) {
+      if (isProductionSshHost(host, tags)) {
         ids.add(host.id);
       }
     }
     return ids;
-  }, [opsCatalog]);
+  }, [hosts, tags]);
 
   const hostById = useMemo(
-    () => new Map(opsCatalog.hosts.map((h) => [h.id, h])),
-    [opsCatalog.hosts],
+    () => new Map(hosts.map((h) => [h.id, h])),
+    [hosts],
   );
 
-  useEffect(() => {
-    if (!opsApi || !visible) return;
-    let active = true;
-    const syncStatuses = () => {
-      void Promise.resolve(opsApi.getTunnelStatuses?.()).then((list) => {
-        if (!active || !Array.isArray(list)) return;
-        const map: Record<string, string[]> = {};
-        for (const rt of list) {
-          map[rt.hostId] = rt.activeRuleIds;
-        }
-        setActiveTunnelRulesByHost(map);
-      }).catch(() => {});
-    };
-    syncStatuses();
-    const unlisten = Promise.resolve(opsApi.onTunnelStatus?.((rt) => {
-      if (!active) return;
-      setActiveTunnelRulesByHost((prev) => ({ ...prev, [rt.hostId]: rt.activeRuleIds }));
-    }));
-    return () => {
-      active = false;
-      void unlisten.then((fn) => fn?.(), () => {});
-    };
-  }, [opsApi, visible]);
   const [toast, setToast] = useState<string | undefined>(undefined);
   const historyId = detailsOpen && visible ? activePane?.paneId : undefined;
   const historyTarget = useMemo(() => historyId ? { id: historyId, restart: activePane?.restartNonce } : undefined,
@@ -1004,47 +985,44 @@ export function TerminalWorkspace({
   }
   const quickCommandContext = commandContextFor(activePane?.paneId ?? "");
 
-  const handleForwardDiscoveredPort = useCallback(async (remotePort: number, label: string) => {
-    if (!opsApi || !activeHostProfile) return;
-    const existing = activeHostProfile.tunnels.find((r) => r.kind === "local" && r.targetPort === remotePort);
-    const ruleId = existing?.id ?? crypto.randomUUID();
-    const usedBindPorts = new Set(
-      activeHostProfile.tunnels
-        .filter((r) => r.enabled && (r.kind === "local" || r.kind === "dynamic"))
-        .map((r) => r.bindPort),
-    );
-    let bindPort = remotePort;
-    while (!existing && usedBindPorts.has(bindPort) && bindPort < 65535) {
-      bindPort += 1;
-    }
-    const nextTunnels = existing
-      ? activeHostProfile.tunnels.map((r) => (r.id === existing.id ? { ...r, enabled: true } : r))
-      : [
-          ...activeHostProfile.tunnels,
-          {
-            id: ruleId,
-            name: label,
-            kind: "local" as const,
-            enabled: true,
-            bindHost: "127.0.0.1",
-            bindPort,
-            targetHost: "127.0.0.1",
-            targetPort: remotePort,
-          },
-        ];
+  const openPreviewUrl = useCallback(async (url: string) => {
+    const bridge = getPlatform().browserBridge;
+    if (!bridge) return api.openUrl(url);
+    await bridge.openUrl({
+      url,
+      profileMode: browserBridgeSettings?.profileMode ?? "ephemeral",
+      binaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
+    }).catch(() => api.openUrl(url));
+  }, [api, browserBridgeSettings]);
+
+  const handleForwardDiscoveredPort = useCallback(async (remotePort: number, label: string, targetHost: string, existingId?: string) => {
+    if (!opsApi || !activeHostProfile || forwarding[activeHostProfile.id] !== undefined) return;
+    const host = activeHostProfile;
+    setForwarding((current) => ({ ...current, [host.id]: remotePort }));
     try {
-      const saved = await opsApi.saveHost({ profile: { ...activeHostProfile, tunnels: nextTunnels } });
-      setOpsCatalog((prev) => ({
-        ...prev,
-        hosts: prev.hosts.map((h) => (h.id === saved.id ? saved : h)),
-      }));
-      const rt = await opsApi.connectTunnel(saved.id, [ruleId]);
-      setActiveTunnelRulesByHost((prev) => ({ ...prev, [saved.id]: rt.activeRuleIds }));
-      showToast(t("terminal.remotePorts.forwardedToast", { port: remotePort }));
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
+      const ruleId = existingId ?? crypto.randomUUID();
+      const existing = host.tunnels.find((rule) => rule.id === ruleId);
+      if (!existing?.enabled) {
+        const used = new Set(host.tunnels
+          .filter((rule) => rule.enabled && rule.kind !== "remote")
+          .map((rule) => rule.bindPort));
+        let bindPort = remotePort;
+        while (used.has(bindPort) && bindPort < 65535) bindPort++;
+        const tunnels = existing
+          ? host.tunnels.map((rule) => rule.id === ruleId ? { ...rule, enabled: true } : rule)
+          : [...host.tunnels, {
+              id: ruleId, name: label, kind: "local" as const, enabled: true,
+              bindHost: "127.0.0.1", bindPort, targetHost, targetPort: remotePort,
+            }];
+        const saved = await opsApi.saveHost({ profile: { ...host, tunnels } });
+        opsStore.getState().upsertHost(saved);
+      }
+      opsStore.getState().setHostExpanded(host.id, true);
+      await startHostTunnels(opsStore, opsApi, host.id, [ruleId]);
+    } finally {
+      setForwarding((current) => ({ ...current, [host.id]: undefined }));
     }
-  }, [activeHostProfile, opsApi, showToast, t]);
+  }, [activeHostProfile, forwarding, opsApi, opsStore]);
 
   const activeTabBroadcastCount = useMemo(() => {
     if (activeTab?.kind !== "terminal") return 0;
@@ -1266,7 +1244,7 @@ export function TerminalWorkspace({
           onCloseSshSession={handleClosePane}
           onRetrySshSession={handleRetrySshSession}
           onNotify={showToast}
-          onCatalogChange={setOpsCatalog}
+          store={opsStore}
         />
       )}
 
@@ -1339,20 +1317,7 @@ export function TerminalWorkspace({
             paneId: activePane.paneId, sessionId: activeRemoteSession, focusPathOnOpen: event.detail === 0,
           }),
         } : undefined}
-        onOpenPreviewUrl={(url) => {
-          const bridge = getPlatform().browserBridge;
-          if (bridge) {
-            void bridge
-              .openUrl({
-                url,
-                profileMode: browserBridgeSettings?.profileMode ?? "ephemeral",
-                binaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
-              })
-              .catch(() => api.openUrl(url).catch(() => {}));
-          } else {
-            void api.openUrl(url).catch(() => {});
-          }
-        }}
+        onOpenPreviewUrl={(url) => void openPreviewUrl(url).catch((error) => showToast(String(error)))}
       />
 
       {visible && activePane && (
@@ -1362,7 +1327,7 @@ export function TerminalWorkspace({
           launcher={launchQuickCommand}
           commands={quickCommands}
           context={quickCommandContext}
-          tags={opsCatalog.tags}
+          tags={tags}
           prepare={(cmd) => prepareQuickCommand(cmd, activePane.paneId, store, syncGroupsStore,
             controllersRef.current, commandContextFor, productionHostIds, api)}
           onSaveCommands={(next) => {
@@ -1711,7 +1676,7 @@ export function TerminalWorkspace({
                       }];
                     })
               )),
-              ...opsCatalog.hosts.map((host): TerminalPaletteItem => ({
+              ...hosts.map((host): TerminalPaletteItem => ({
                 id: `host-${host.id}`,
                 category: "host",
                 title: host.name,
@@ -1743,24 +1708,15 @@ export function TerminalWorkspace({
 
         {remotePortsOpen && visible && activeHostProfile && activeRemoteSession && api.discoverRemotePorts && (
           <TerminalRemotePortsPopover
+            key={activeRemoteSession}
             host={activeHostProfile}
             sessionId={activeRemoteSession}
             discoverPorts={api.discoverRemotePorts}
-            activeRuleIds={activeTunnelRulesByHost[activeHostProfile.id] ?? []}
+            runtime={portRuntime}
+            forwardingPort={forwarding[activeHostProfile.id] ?? null}
             onForwardPort={handleForwardDiscoveredPort}
-            onCopyAddress={(address) => copyWorkspaceText(address, t("ops.toast.commandCopied"))}
-            onOpenPreviewUrl={(url) => {
-              const bridge = getPlatform().browserBridge;
-              if (bridge) {
-                void bridge.openUrl({
-                  url,
-                  profileMode: browserBridgeSettings?.profileMode ?? "ephemeral",
-                  binaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
-                }).catch(() => api.openUrl(url).catch(() => {}));
-              } else {
-                void api.openUrl(url).catch(() => {});
-              }
-            }}
+            onCopyAddress={(address) => writeTerminalClipboard(address, api)}
+            onOpenPreviewUrl={openPreviewUrl}
             onClose={() => setRemotePortsOpen(false)}
           />
         )}

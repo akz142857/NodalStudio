@@ -3,6 +3,7 @@ import { useStore } from "zustand";
 import type {
   HostTunnelRuntime,
   OpsCatalogSnapshot,
+  OpsPlatform,
   OpsTag,
   SshHostProfile,
   TunnelProbeResult,
@@ -72,7 +73,7 @@ export interface OpsStoreState {
   setFilter: (filter: OpsFilter) => void;
   setSearch: (search: string) => void;
   setSidebarWidth: (width: number) => void;
-  toggleHostExpanded: (hostId: string) => void;
+  setHostExpanded: (hostId: string, expanded: boolean) => void;
 }
 
 export function createOpsStore() {
@@ -204,11 +205,11 @@ export function createOpsStore() {
       set({ sidebarWidth: clamped });
     },
 
-    toggleHostExpanded(hostId) {
+    setHostExpanded(hostId, expanded) {
       set((state) => ({
         expandedHostIds: {
           ...state.expandedHostIds,
-          [hostId]: !state.expandedHostIds[hostId],
+          [hostId]: expanded,
         },
       }));
     },
@@ -219,6 +220,13 @@ export type OpsStore = ReturnType<typeof createOpsStore>;
 
 export function useOpsStore<T>(store: OpsStore, selector: (state: OpsStoreState) => T): T {
   return useStore(store, selector);
+}
+
+export async function startHostTunnels(store: OpsStore, api: OpsPlatform, hostId: string, ruleIds?: string[]) {
+  const before = store.getState().runtimes[hostId];
+  const runtime = await api.connectTunnel(hostId, ruleIds);
+  // A live event can already have advanced the session past the initial connecting reply.
+  if (store.getState().runtimes[hostId] === before) store.getState().setRuntime(runtime);
 }
 
 export function isTunnelActive(runtime?: HostTunnelRuntime): boolean {
