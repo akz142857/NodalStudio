@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, 'codex/windows-*']
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -11,7 +12,7 @@ permissions:
 
 concurrency:
   group: windows-test-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   frontend:
@@ -39,7 +40,7 @@ jobs:
           pnpm test
           exit $LASTEXITCODE
 
-  windows:
+  windows-rust:
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -62,7 +63,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
+          cache-on-failure: false
       - run: pnpm install --frozen-lockfile
       - name: Windows Rust validation (including real Credential Manager)
         run: |
@@ -72,28 +73,76 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --workspace --locked
           exit $LASTEXITCODE
-      - name: Restore release compilation cache
+
+  windows-package:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: clippy,rustfmt
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fingerprint locked release dependencies and compiler
+        id: deps
+        run: |
+          $key = python -B Scripts/release_cache.py key
+          if ($LASTEXITCODE -ne 0 -or $key -notmatch '^[0-9a-f]{64}$') { throw 'Invalid dependency key.' }
+          "key=$key" >> $env:GITHUB_OUTPUT
+      - name: Restore Cargo intermediates only
         id: release-cache
         uses: actions/cache/restore@v4
         with:
-          path: target/x86_64-pc-windows-msvc/release
-          key: windows-release-v1-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}-${{ github.sha }}
-          restore-keys: windows-release-v1-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}-
+          path: target/release-deps
+          key: windows-msvc-deps-v2-${{ steps.deps.outputs.key }}
       - name: Build unsigned installer and checksum
+        env:
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target/release-deps
         run: ./Scripts/build_windows_test.ps1
-      - name: Save release compilation cache before lifecycle checks
+      - name: Install, launch WebView2, verify persistence and uninstall
+        run: ./Scripts/test_windows_package.ps1
+      - name: Remove workspace outputs before caching
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target/release-deps
+        run: python -B Scripts/release_cache.py clean-windows
+      - name: Save dependency cache after lifecycle checks
         if: steps.release-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: target/x86_64-pc-windows-msvc/release
+          path: target/release-deps
           key: ${{ steps.release-cache.outputs.cache-primary-key }}
-      - name: Install, launch WebView2, verify persistence and uninstall
-        run: ./Scripts/test_windows_package.ps1
       - name: Upload test package and evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Nodal-Studio-windows-x64-unsigned-${{ github.sha }}
           path: dist/releases/windows-*-test/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30
+
+  # Preserve the existing required check after parallelizing its work.
+  windows:
+    needs: [frontend, windows-rust, windows-package]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all Windows validation and packaging checks
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: test "$RESULTS" = 'success,success,success'

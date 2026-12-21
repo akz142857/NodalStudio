@@ -38,6 +38,7 @@ jobs:
       - name: Validate release inputs
         run: |
           if ($env:BUILD_RUN -notmatch '^\d+$' -or $env:SOURCE_COMMIT -notmatch '^[a-f0-9]{40}$') { throw 'Invalid build provenance inputs.' }
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -or $env:GITHUB_SHA -ne $env:SOURCE_COMMIT) { throw 'Run acceptance on main at the exact package commit.' }
           foreach ($version in @($env:RELEASE_VERSION, $env:BASELINE_VERSION)) {
             if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version.' }
           }
@@ -50,8 +51,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $run = gh run view $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --json conclusion,headSha | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.conclusion -ne 'success' -or $run.headSha -ne $env:SOURCE_COMMIT) { throw 'Build run must pass at the expected commit.' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.conclusion -ne 'success' -or $run.head_sha -ne $env:SOURCE_COMMIT -or
+              $run.path -ne '.github/workflows/windows-test.yml' -or $run.event -ne 'push' -or
+              $run.head_branch -ne 'main' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw 'Expected a passing Windows package run from a main push at the exact commit.'
+          }
           gh run download $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --name "Nodal-Studio-windows-x64-unsigned-$env:SOURCE_COMMIT" --dir dist/releases
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $manifest = Get-Content "dist/releases/windows-$env:RELEASE_VERSION-test/manifest.json" -Raw | ConvertFrom-Json
