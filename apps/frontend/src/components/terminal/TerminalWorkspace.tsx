@@ -235,6 +235,7 @@ export function TerminalWorkspace({
   const portRuntime = useOpsStore(opsStore, (state) =>
     remotePortsOpen && activePane?.sshHostId ? state.runtimes[activePane.sshHostId] : undefined);
   const [forwarding, setForwarding] = useState<Record<string, number | undefined>>({});
+  const [stoppingRule, setStoppingRule] = useState<Record<string, string | undefined>>({});
   const productionHostIds = useMemo(() => {
     const ids = new Set<string>();
     for (const host of hosts) {
@@ -995,21 +996,34 @@ export function TerminalWorkspace({
     }).catch(() => api.openUrl(url));
   }, [api, browserBridgeSettings]);
 
-  const handleForwardDiscoveredPort = useCallback(async (remotePort: number, label: string, targetHost: string, existingId?: string) => {
+  const handleForwardDiscoveredPort = useCallback(async (
+    remotePort: number,
+    label: string,
+    targetHost: string,
+    existingId?: string,
+    requestedLocalPort?: number,
+  ) => {
     if (!opsApi || !activeHostProfile || forwarding[activeHostProfile.id] !== undefined) return;
     const host = activeHostProfile;
     setForwarding((current) => ({ ...current, [host.id]: remotePort }));
     try {
       const ruleId = existingId ?? crypto.randomUUID();
       const existing = host.tunnels.find((rule) => rule.id === ruleId);
-      if (!existing?.enabled) {
+      const needsUpdate = !existing?.enabled
+        || (requestedLocalPort !== undefined && existing.bindPort !== requestedLocalPort)
+        || (existing !== undefined && existing.targetHost !== targetHost);
+      if (needsUpdate) {
         const used = new Set(host.tunnels
-          .filter((rule) => rule.enabled && rule.kind !== "remote")
+          .filter((rule) => rule.id !== ruleId && rule.enabled && rule.kind !== "remote")
           .map((rule) => rule.bindPort));
-        let bindPort = remotePort;
-        while (used.has(bindPort) && bindPort < 65535) bindPort++;
+        let bindPort = requestedLocalPort ?? existing?.bindPort ?? remotePort;
+        if (requestedLocalPort === undefined) {
+          while (used.has(bindPort) && bindPort < 65535) bindPort++;
+        }
         const tunnels = existing
-          ? host.tunnels.map((rule) => rule.id === ruleId ? { ...rule, enabled: true } : rule)
+          ? host.tunnels.map((rule) => rule.id === ruleId
+              ? { ...rule, enabled: true, bindPort, targetHost, name: label || rule.name }
+              : rule)
           : [...host.tunnels, {
               id: ruleId, name: label, kind: "local" as const, enabled: true,
               bindHost: "127.0.0.1", bindPort, targetHost, targetPort: remotePort,
@@ -1023,6 +1037,29 @@ export function TerminalWorkspace({
       setForwarding((current) => ({ ...current, [host.id]: undefined }));
     }
   }, [activeHostProfile, forwarding, opsApi, opsStore]);
+
+  const handleStopDiscoveredPort = useCallback(async (ruleId: string) => {
+    if (!opsApi || !activeHostProfile || stoppingRule[activeHostProfile.id] !== undefined) return;
+    const host = activeHostProfile;
+    setStoppingRule((current) => ({ ...current, [host.id]: ruleId }));
+    try {
+      if (typeof opsApi.disconnectTunnelRule === "function") {
+        const runtime = await opsApi.disconnectTunnelRule(host.id, ruleId);
+        opsStore.getState().setRuntime(runtime);
+      } else {
+        await opsApi.disconnectTunnel(host.id);
+      }
+    } finally {
+      setStoppingRule((current) => ({ ...current, [host.id]: undefined }));
+    }
+  }, [activeHostProfile, opsApi, opsStore, stoppingRule]);
+
+  const handleCopyRuleSshCommand = useCallback(async (ruleId: string) => {
+    if (!opsApi || !activeHostProfile) return;
+    const cmd = await opsApi.buildSshCommand(activeHostProfile.id, true, ruleId);
+    const copied = await writeTerminalClipboard(cmd, api);
+    if (!copied) throw new Error(t("terminal.copyMode.failed"));
+  }, [activeHostProfile, api, opsApi, t]);
 
   const activeTabBroadcastCount = useMemo(() => {
     if (activeTab?.kind !== "terminal") return 0;
@@ -1714,8 +1751,11 @@ export function TerminalWorkspace({
             discoverPorts={api.discoverRemotePorts}
             runtime={portRuntime}
             forwardingPort={forwarding[activeHostProfile.id] ?? null}
+            stoppingRuleId={stoppingRule[activeHostProfile.id] ?? null}
             onForwardPort={handleForwardDiscoveredPort}
+            onStopPort={opsApi ? handleStopDiscoveredPort : undefined}
             onCopyAddress={(address) => writeTerminalClipboard(address, api)}
+            onCopySshCommand={opsApi ? handleCopyRuleSshCommand : undefined}
             onOpenPreviewUrl={openPreviewUrl}
             onClose={() => setRemotePortsOpen(false)}
           />

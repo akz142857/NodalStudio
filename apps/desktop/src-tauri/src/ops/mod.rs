@@ -559,6 +559,21 @@ pub(crate) fn ops_disconnect_tunnel(app: AppHandle, state: State<'_, OpsState>, 
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+pub(crate) async fn ops_disconnect_tunnel_rule(
+    app: AppHandle,
+    state: State<'_, OpsState>,
+    host_id: Uuid,
+    rule_id: Uuid,
+) -> Result<HostTunnelRuntime, String> {
+    let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
+    state
+        .tunnels
+        .disconnect_rule(&app, &host, &all_hosts, rule_id)
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn ops_disconnect_all_tunnels(app: AppHandle, state: State<'_, OpsState>) {
     state.tunnels.disconnect_all(Some(&app));
 }

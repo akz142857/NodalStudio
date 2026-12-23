@@ -2441,154 +2441,768 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 .terminal-remote-ports-dialog {
   display: flex;
   flex-direction: column;
-  width: min(100%, 44rem);
-  max-height: min(100%, 48rem);
+  width: min(100%, 45rem);
+  max-height: min(100%, 42rem);
   padding: 0;
   border-radius: var(--ds-radius-dialog);
   font-size: var(--ds-text-body);
+  overflow: hidden;
 }
 
-.terminal-remote-ports-dialog > header,
-.terminal-remote-ports-dialog > footer {
+.terminal-remote-ports-dialog > header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex: none;
   gap: var(--ds-space-3);
-  padding: var(--ds-space-3) var(--ds-dialog-padding);
+  padding: var(--ds-space-3) var(--ds-space-4);
+  background: var(--ds-surface);
 }
 
-.terminal-remote-ports-dialog > header > div {
-  min-width: 0;
-}
-
-.terminal-remote-ports-dialog h2 {
-  margin: 0;
-  font-size: var(--ds-text-subheading);
-}
-
-.terminal-remote-ports-dialog > header span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ds-secondary);
-  font-size: var(--ds-text-control);
-  margin-top: var(--ds-space-1);
-}
-
-.terminal-ports-content {
-  min-height: 0;
-  flex: 1 1 auto;
-  overflow: auto;
-  overscroll-behavior: contain;
-  border-block: 1px solid var(--ds-separator);
-  background: var(--ds-window);
-  padding: var(--ds-space-4) var(--ds-dialog-padding);
-}
-
-.terminal-ports-content section + section {
-  margin-top: var(--ds-space-4);
-}
-
-.terminal-ports-content h3 {
-  font-size: var(--ds-text-control);
-  margin: 0 0 var(--ds-space-2);
-  font-weight: 600;
-}
-
-.terminal-ports-content p,
-.terminal-remote-ports-dialog > footer span {
-  margin: 0;
-  color: var(--ds-secondary);
-  font-size: var(--ds-text-control);
-  overflow-wrap: anywhere;
-}
-
-.terminal-remote-ports-dialog > footer span {
-  min-width: 0;
-  max-height: 4lh;
-  overflow: auto;
-}
-
-.terminal-ports-content ul {
-  list-style: none;
-  margin: 0;
-  padding: 0 var(--ds-space-3);
-  border-radius: var(--ds-radius-group);
-  border: 1px solid var(--ds-separator);
-  background: var(--ds-field);
-}
-
-.terminal-ports-content ul + p {
-  margin-top: var(--ds-space-2);
-}
-
-.terminal-port-row,
-.terminal-port-actions,
-.terminal-port-service {
+.terminal-ports-title-group {
   display: flex;
   align-items: center;
   gap: var(--ds-space-2);
   min-width: 0;
 }
 
-.terminal-port-row,
-.terminal-port-actions {
-  flex-wrap: wrap;
+.terminal-remote-ports-dialog h2 {
+  margin: 0;
+  font-size: var(--ds-text-heading);
+  font-weight: var(--ds-weight-emphasis);
+  white-space: nowrap;
+}
+
+.terminal-ports-host-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 12rem;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-field);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+}
+
+.terminal-ports-host-pill > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminal-ports-header-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  flex: none;
+}
+
+.terminal-ports-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-menu);
+  background: var(--ds-field);
+}
+
+.terminal-ports-segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+  font: inherit;
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--ds-motion-fast) var(--ds-ease-out),
+    color var(--ds-motion-fast) var(--ds-ease-out);
+}
+
+.terminal-ports-segmented button:hover {
+  color: var(--ds-text);
+}
+
+.terminal-ports-segmented button[aria-selected="true"] {
+  background: var(--ds-selected-control);
+  color: var(--ds-text);
+  box-shadow: var(--ds-shadow);
+}
+
+.terminal-ports-tab-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--ds-tertiary);
+  font-size: var(--ds-text-caption);
+}
+
+.terminal-ports-tab-count[data-positive="true"] {
+  color: var(--ds-positive);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.terminal-ports-refresh-btn {
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+}
+
+@keyframes terminal-ports-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.terminal-ports-spin {
+  animation: terminal-ports-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-ports-spin {
+    animation: none;
+  }
+}
+
+.terminal-ports-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  flex: none;
+  padding: 0 var(--ds-space-4) var(--ds-space-3);
+  background: var(--ds-surface);
+}
+
+.terminal-ports-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.terminal-ports-search-icon {
+  position: absolute;
+  left: 9px;
+  width: 14px;
+  height: 14px;
+  color: var(--ds-tertiary);
+  pointer-events: none;
+}
+
+.terminal-ports-search input {
+  width: 100%;
+  min-width: 0;
+  height: var(--ds-control-height);
+  padding: 0 28px;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-control);
+  outline: none;
+  transition: border-color var(--ds-motion-fast) var(--ds-ease-out),
+    background-color var(--ds-motion-fast) var(--ds-ease-out);
+}
+
+.terminal-ports-search input:focus {
+  border-color: var(--ds-focus-color);
+  background: var(--ds-field-focus-fill);
+}
+
+.terminal-ports-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.terminal-ports-search-clear {
+  position: absolute;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ds-radius-pill);
+  background: transparent;
+  color: var(--ds-secondary);
+  cursor: pointer;
+}
+
+.terminal-ports-search-clear:hover {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.terminal-ports-search-clear svg {
+  width: 12px;
+  height: 12px;
+}
+
+.terminal-ports-filter-chip {
+  flex: none;
+  height: var(--ds-control-height);
+  padding: 0 10px;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  background: transparent;
+  color: var(--ds-secondary);
+  font: inherit;
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--ds-motion-fast) var(--ds-ease-out),
+    border-color var(--ds-motion-fast) var(--ds-ease-out),
+    color var(--ds-motion-fast) var(--ds-ease-out);
+}
+
+.terminal-ports-filter-chip:hover {
+  background: var(--ds-hover);
+  color: var(--ds-text);
+}
+
+.terminal-ports-filter-chip[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--ds-accent) 45%, transparent);
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent);
+}
+
+.terminal-ports-add-btn {
+  flex: none;
+}
+
+.terminal-ports-custom-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-2);
+  flex: none;
+  padding: var(--ds-space-3) var(--ds-space-4);
+  border-top: 1px solid var(--ds-separator);
+  background: var(--ds-subtle);
+}
+
+.terminal-ports-custom-fields {
+  display: grid;
+  grid-template-columns: 6.5rem 6.5rem minmax(0, 1fr) 6.5rem;
+  gap: var(--ds-space-2);
+}
+
+.terminal-ports-custom-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.terminal-ports-custom-fields label > span {
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+}
+
+.terminal-ports-custom-fields input,
+.terminal-ports-custom-fields select {
+  width: 100%;
+  min-width: 0;
+  height: var(--ds-control-height-small);
+  padding: 0 8px;
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-field);
+  color: var(--ds-text);
+  font: inherit;
+  font-size: var(--ds-text-control);
+  font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
+}
+
+.terminal-ports-custom-actions {
+  display: flex;
+  align-items: center;
   justify-content: flex-end;
+  gap: var(--ds-space-2);
+}
+
+.terminal-ports-custom-error {
+  margin-inline-end: auto;
+  color: var(--ds-danger);
+  font-size: var(--ds-text-caption);
+}
+
+.terminal-ports-content {
+  --ports-scroll-thumb: color-mix(in srgb, var(--ds-text) 20%, transparent);
+  --ports-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 52%, transparent);
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  border-block: 1px solid var(--ds-separator);
+  background: var(--ds-window);
+  padding: var(--ds-space-3) var(--ds-space-4);
+  container-type: inline-size;
+}
+
+.terminal-ports-content::-webkit-scrollbar {
+  width: 10px;
+  background: transparent;
+}
+
+.terminal-ports-content::-webkit-scrollbar-track {
+  margin-block: var(--ds-space-1);
+  background: transparent;
+}
+
+.terminal-ports-content::-webkit-scrollbar-thumb {
+  border-inline: 2px solid transparent;
+  border-radius: var(--ds-radius-pill);
+  background-color: var(--ports-scroll-thumb);
+  background-clip: padding-box;
+}
+
+.terminal-ports-content::-webkit-scrollbar-thumb:hover,
+.terminal-ports-content::-webkit-scrollbar-thumb:active {
+  background-color: var(--ports-scroll-thumb-hover);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .terminal-ports-content {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ports-scroll-thumb) transparent;
+  }
+
+  .terminal-ports-content:hover {
+    scrollbar-color: var(--ports-scroll-thumb-hover) transparent;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .terminal-ports-content {
+    --ports-scroll-thumb: color-mix(in srgb, var(--ds-text) 60%, transparent);
+    --ports-scroll-thumb-hover: color-mix(in srgb, var(--ds-text) 85%, transparent);
+  }
+}
+
+@media (forced-colors: active) {
+  .terminal-ports-content {
+    scrollbar-color: CanvasText Canvas;
+  }
+}
+
+.terminal-ports-alert-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  margin-bottom: var(--ds-space-3);
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--ds-danger) 30%, transparent);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-danger-soft);
+  color: var(--ds-danger);
+  font-size: var(--ds-text-control);
+}
+
+.terminal-ports-alert-banner > svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+
+.terminal-ports-alert-banner > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.terminal-ports-content section + section {
+  margin-top: var(--ds-space-4);
+}
+
+.terminal-ports-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding-inline: 4px;
+}
+
+.terminal-ports-section-head h3 {
+  margin: 0;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+  letter-spacing: 0.01em;
+}
+
+.terminal-ports-section-count {
+  padding: 0 6px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-subtle);
+  color: var(--ds-tertiary);
+  font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+
+.terminal-ports-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--ds-radius-group);
+  border: 1px solid var(--ds-separator);
+  background: var(--ds-field);
 }
 
 .terminal-port-row {
-  padding-block: var(--ds-space-2);
+  display: grid;
+  grid-template-columns: 5.75rem minmax(0, 1fr) 12.75rem 5.75rem;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 5px 12px;
+  transition: background-color var(--ds-motion-panel) var(--ds-ease-apple);
+}
+
+.terminal-port-row:first-child {
+  border-start-start-radius: var(--ds-radius-group);
+  border-start-end-radius: var(--ds-radius-group);
+}
+
+.terminal-port-row:last-child {
+  border-end-start-radius: var(--ds-radius-group);
+  border-end-end-radius: var(--ds-radius-group);
 }
 
 .terminal-port-row + .terminal-port-row {
   border-top: 1px solid var(--ds-separator);
 }
 
-.terminal-port-service {
-  flex: 1 1 10rem;
+.terminal-port-row:hover {
+  background: color-mix(in srgb, var(--ds-hover) 55%, transparent);
+}
+
+.terminal-port-row[data-selected="true"] {
+  background: var(--ds-selection);
+}
+
+.terminal-port-row[data-stage="connecting"] {
+  background: color-mix(in srgb, var(--ds-warning-soft) 55%, transparent);
+}
+
+.terminal-port-row[data-stage="connected"] {
+  background: color-mix(in srgb, var(--ds-positive-soft) 72%, transparent);
+}
+
+@keyframes terminal-port-arrive {
+  0% {
+    background: color-mix(in srgb, var(--ds-positive-soft) 78%, transparent);
+  }
+
+  100% {
+    background: transparent;
+  }
+}
+
+.terminal-port-row[data-promoted="true"] {
+  animation: terminal-port-arrive 720ms var(--ds-ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-port-row[data-promoted="true"] {
+    animation: none;
+  }
+}
+
+.terminal-port-col-port {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.terminal-port-kind-icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--ds-secondary);
+}
+
+.terminal-port-row[data-active="true"] .terminal-port-kind-icon {
+  color: var(--ds-accent);
+}
+
+.terminal-port-number {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+  font-variant-numeric: tabular-nums;
+  color: var(--ds-text);
+  white-space: nowrap;
+}
+
+.terminal-port-col-service {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.terminal-port-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-medium);
+  color: var(--ds-text);
+}
+
+.terminal-port-meta {
+  flex: 0 2 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-port-col-endpoint {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.terminal-port-endpoint-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--ds-positive) 28%, transparent);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-positive-soft);
+  color: var(--ds-text);
+  font: inherit;
+  cursor: pointer;
+  transition: border-color var(--ds-motion-fast) var(--ds-ease-out),
+    background-color var(--ds-motion-fast) var(--ds-ease-out);
+}
+
+.terminal-port-endpoint-pill:hover {
+  border-color: color-mix(in srgb, var(--ds-positive) 55%, transparent);
+}
+
+.terminal-port-endpoint-pill code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-port-copy-icon {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--ds-secondary);
+}
+
+@keyframes terminal-port-pill-confirm {
+  0% {
+    background: var(--ds-warning-soft);
+    border-color: color-mix(in srgb, var(--ds-warning) 42%, transparent);
+    transform: scale(0.97);
+  }
+
+  55% {
+    transform: scale(1.02);
+  }
+
+  100% {
+    background: var(--ds-positive-soft);
+    border-color: color-mix(in srgb, var(--ds-positive) 28%, transparent);
+    transform: scale(1);
+  }
+}
+
+.terminal-port-endpoint-pill[data-stage="connected"] {
+  animation: terminal-port-pill-confirm 280ms var(--ds-ease-apple);
+}
+
+.terminal-port-endpoint-pill[data-copied="true"] .terminal-port-copy-icon {
+  color: var(--ds-positive);
+}
+
+.terminal-port-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--ds-warning) 35%, transparent);
+  border-radius: var(--ds-radius-control);
+  background: var(--ds-warning-soft);
+  color: var(--ds-warning);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-medium);
+  white-space: nowrap;
+  transition: background-color var(--ds-motion-ui) var(--ds-ease-apple),
+    border-color var(--ds-motion-ui) var(--ds-ease-apple),
+    color var(--ds-motion-ui) var(--ds-ease-apple);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-port-endpoint-pill[data-stage="connected"] {
+    animation: none;
+  }
+}
+
+.terminal-port-scope {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-subtle);
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.terminal-port-scope[data-exposed="true"] {
+  background: var(--ds-warning-soft);
+  color: var(--ds-warning);
+}
+
+.terminal-port-col-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+
+.terminal-remote-ports-dialog .terminal-port-open-btn,
+.terminal-remote-ports-dialog .terminal-port-forward-btn {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  font-size: var(--ds-text-caption);
+}
+
+.terminal-remote-ports-dialog .terminal-port-forward-btn {
+  border-color: transparent;
+  background: var(--ds-subtle);
+  color: var(--ds-text);
+}
+
+.terminal-port-row:is(:hover, [data-selected="true"]) .terminal-port-forward-btn {
+  border-color: var(--ds-border);
+  background: var(--ds-control);
+}
+
+.terminal-port-stop-btn {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: var(--ds-radius-control);
+  color: var(--ds-secondary);
+}
+
+.terminal-port-stop-btn:hover:not(:disabled) {
+  background: var(--ds-danger-soft);
+  color: var(--ds-danger);
+}
+
+.terminal-ports-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-6) var(--ds-space-4);
+  color: var(--ds-secondary);
+  text-align: center;
+}
+
+.terminal-ports-empty-state > svg {
+  width: 20px;
+  height: 20px;
+  color: var(--ds-tertiary);
+}
+
+.terminal-ports-empty-state > p,
+.terminal-ports-muted-note {
+  margin: 0;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
   overflow-wrap: anywhere;
 }
 
-.terminal-port-service > svg,
-.terminal-remote-ports-dialog .ds-button {
-  flex-shrink: 0;
-  max-width: 100%;
+.terminal-ports-list + .terminal-ports-muted-note {
+  margin-top: 6px;
+  padding-inline: 4px;
 }
 
-.terminal-port-service > svg {
+.terminal-remote-ports-dialog > footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: var(--ds-space-3);
+  padding: 8px var(--ds-space-4);
+  background: var(--ds-surface);
+}
+
+.terminal-ports-footer-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--ds-secondary);
+  font-size: var(--ds-text-caption);
+  font-variant-numeric: tabular-nums;
 }
 
-.terminal-port-service strong {
-  font-weight: 500;
-}
+@container (max-width: 34rem) {
+  .terminal-port-row {
+    grid-template-columns: 5.25rem minmax(0, 1fr) auto;
+    row-gap: 4px;
+  }
 
-.terminal-port-row code {
-  font: var(--ds-text-control) var(--ds-font-mono);
-}
+  .terminal-port-col-endpoint {
+    grid-column: 2 / 3;
+    justify-content: flex-start;
+  }
 
-.terminal-port-service code,
-.terminal-port-service small,
-.terminal-port-row > [role="status"] {
-  font-size: var(--ds-text-control);
-  color: var(--ds-secondary);
-}
-
-.terminal-port-service small {
-  display: block;
-  margin-top: var(--ds-space-1);
-}
-
-.terminal-port-connected {
-  color: var(--ds-positive);
-  font-size: var(--ds-text-control);
-}
-
-.terminal-remote-ports-dialog [role="alert"] {
-  color: var(--ds-danger);
+  .terminal-port-col-actions {
+    grid-column: 3 / 4;
+    grid-row: 1 / 3;
+  }
 }
 
 .terminal-qc-manager {
