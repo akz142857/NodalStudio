@@ -18,12 +18,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_PROBE_BYTES: u64 = 64 * 1024;
 
 // Single-line POSIX probe executed inside `sh -c '...' sh <nonce>`.
-// BSD netstat uses host.port and different flags. Try the next tool on failure.
+// On macOS/BSD, prefer `lsof` so process names and PIDs are captured, then supplement with
+// `netstat` for root/system listeners that non-root `lsof` cannot see.
 const PORT_PROBE_SCRIPT: &str = concat!(
     r#"printf "%s\n" "$1"; "#,
     r#"case "$(uname -s)" in "#,
     // Keep established connections out of the bounded SSH response.
-    r#"Darwin|*BSD) netstat -an -p tcp 2>/dev/null | grep -E "^Proto|LISTEN" ;; "#,
+    r#"Darwin|*BSD) ok=0; lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null && ok=1; netstat -an -p tcp 2>/dev/null | grep -E "^Proto|LISTEN" && ok=1; [ "$ok" -eq 1 ] ;; "#,
     "*) ss -tlnp 2>/dev/null || ss -tln 2>/dev/null || ",
     "netstat -tlnp 2>/dev/null || netstat -tln 2>/dev/null ;; ",
     "esac || lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null",
@@ -66,6 +67,30 @@ fn known_service_hint(port: u16, process: Option<&str>) -> Option<&'static str> 
         if lower.contains("nginx") || lower.contains("caddy") || lower.contains("traefik") {
             return Some("HTTP Proxy");
         }
+        if lower.contains("ollama") {
+            return Some("Ollama");
+        }
+        if lower.contains("grafana") {
+            return Some("Grafana");
+        }
+        if lower.contains("prometheus") {
+            return Some("Prometheus");
+        }
+        if lower.contains("minio") {
+            return Some("MinIO");
+        }
+        if lower.contains("clickhouse") {
+            return Some("ClickHouse");
+        }
+        if lower.contains("screensharingd") {
+            return Some("Screen Sharing");
+        }
+        if lower.contains("controlce") {
+            return Some("Control Center");
+        }
+        if lower.contains("mihomo") || lower.contains("clash") || lower.contains("sing-box") {
+            return Some("Proxy");
+        }
     }
     match port {
         5432 => Some("PostgreSQL"),
@@ -74,11 +99,15 @@ fn known_service_hint(port: u16, process: Option<&str>) -> Option<&'static str> 
         27017 => Some("MongoDB"),
         8888 => Some("Jupyter"),
         6006 => Some("TensorBoard"),
-        5173 | 4173 => Some("Vite"),
+        5173 | 5174 | 4173 => Some("Vite"),
         3000 | 3001 | 4000 | 8000 | 8080 | 8443 | 9000 => Some("Web / API"),
         5672 => Some("RabbitMQ"),
+        15672 => Some("RabbitMQ UI"),
+        9090 => Some("Prometheus"),
         9092 => Some("Kafka"),
         9200 => Some("Elasticsearch"),
+        11434 => Some("Ollama"),
+        5900 => Some("VNC"),
         _ => None,
     }
 }
@@ -193,7 +222,7 @@ pub(crate) fn parse_listening_ports(output: &str) -> Vec<RemoteListeningPort> {
             endpoint
                 .and_then(parse_endpoint_host_port)
                 .map(|(bind, port)| {
-                    let proc_name = Some(cols[0].to_owned());
+                    let proc_name = Some(cols[0].replace("\\x20", " "));
                     let pid = cols[1].parse::<u32>().ok();
                     (bind, port, proc_name, pid)
                 })
@@ -209,6 +238,11 @@ pub(crate) fn parse_listening_ports(output: &str) -> Vec<RemoteListeningPort> {
         by_port
             .entry(port)
             .and_modify(|existing| {
+                if existing.bind_address == "::1"
+                    && (bind_address == "127.0.0.1" || bind_address == "0.0.0.0")
+                {
+                    existing.bind_address.clone_from(&bind_address);
+                }
                 if existing.process.is_none() && process.is_some() {
                     existing.process.clone_from(&process);
                 }
@@ -342,5 +376,32 @@ node    4812 dev  22u IPv4 0x1234 0t0      TCP 127.0.0.1:3000 (LISTEN)
         assert_eq!(lsof_ports[0].port, 3000);
         assert_eq!(lsof_ports[0].process.as_deref(), Some("node"));
         assert_eq!(lsof_ports[0].pid, Some(4812));
+    }
+
+    #[test]
+    fn merges_macos_lsof_processes_with_netstat_system_listeners() {
+        let combined = "\
+COMMAND      PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+node        5104 ziy  23u IPv6 0x1111 0t0      TCP [::1]:5174 (LISTEN)
+mihomo      1120 ziy  12u IPv4 0x2222 0t0      TCP 127.0.0.1:7890 (LISTEN)
+Control\\x20Center 512 ziy 10u IPv4 0x3333 0t0 TCP *:5000 (LISTEN)
+Proto Recv-Q Send-Q Local Address Foreign Address (state)
+tcp4 0 0 127.0.0.1.5174 *.* LISTEN
+tcp4 0 0 *.5900 *.* LISTEN
+";
+        let ports = parse_listening_ports(combined);
+        assert_eq!(ports.len(), 4);
+        assert_eq!(ports[0].port, 5000);
+        assert_eq!(ports[0].process.as_deref(), Some("Control Center"));
+        assert_eq!(ports[1].port, 5174);
+        assert_eq!(ports[1].bind_address, "127.0.0.1");
+        assert_eq!(ports[1].process.as_deref(), Some("node"));
+        assert_eq!(ports[1].pid, Some(5104));
+        assert_eq!(ports[1].service_hint.as_deref(), Some("Vite"));
+        assert_eq!(ports[2].port, 5900);
+        assert_eq!(ports[2].service_hint.as_deref(), Some("VNC"));
+        assert_eq!(ports[3].port, 7890);
+        assert_eq!(ports[3].process.as_deref(), Some("mihomo"));
+        assert_eq!(ports[3].service_hint.as_deref(), Some("Proxy"));
     }
 }

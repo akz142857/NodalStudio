@@ -335,6 +335,8 @@ export class TauriPlatform implements NodalStudioPlatform {
     pickPrivateKey: () => invoke("ops_pick_private_key"),
     connectTunnel: (hostId, ruleIds) => invoke("ops_connect_tunnel", { hostId, ruleIds }),
     disconnectTunnel: (hostId) => invoke("ops_disconnect_tunnel", { hostId }),
+    disconnectTunnelRule: (hostId, ruleId) =>
+      invoke("ops_disconnect_tunnel_rule", { hostId, ruleId }),
     disconnectAllTunnels: () => invoke("ops_disconnect_all_tunnels"),
     getTunnelStatuses: () => invoke("ops_get_tunnel_statuses"),
     probeTunnel: (hostId, sessionId, ruleId, tls) =>

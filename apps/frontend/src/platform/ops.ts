@@ -175,6 +175,7 @@ export interface OpsPlatform {
   pickPrivateKey(): Promise<string | null>;
   connectTunnel(hostId: string, ruleIds?: string[]): Promise<HostTunnelRuntime>;
   disconnectTunnel(hostId: string): Promise<void>;
+  disconnectTunnelRule?(hostId: string, ruleId: string): Promise<HostTunnelRuntime>;
   disconnectAllTunnels(): Promise<void>;
   getTunnelStatuses(): Promise<HostTunnelRuntime[]>;
   probeTunnel?: (hostId: string, sessionId: string, ruleId: string, tls: boolean) => Promise<TunnelProbeResult>;

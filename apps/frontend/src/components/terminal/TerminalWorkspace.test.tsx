@@ -1054,6 +1054,118 @@ describe("TerminalWorkspace", () => {
     expect(dialog.queryByRole("button", { name: "Open" })).toBeNull();
   });
 
+  it("pins active tunnels first, filters by search and scope, supports custom local ports and per-rule stop", async () => {
+    window.localStorage.removeItem("nodalstudio:terminal:remote-ports:local-only");
+    const rule5174: PortForwardRule = {
+      id: "rule-5174", kind: "local", enabled: true, name: "Vite",
+      bindHost: "127.0.0.1", bindPort: 5174, targetHost: "::1", targetPort: 5174,
+    };
+    const { api, opsApi, onTunnelStatus, connectTunnel, saveHost } = createSshFixture([rule5174]);
+    const disconnectTunnelRule = vi.fn<NonNullable<OpsPlatform["disconnectTunnelRule"]>>(() =>
+      Promise.resolve({ hostId: "home-mini", state: "disconnected", activeRuleIds: [], connectedRuleIds: [], recentLogs: [] }));
+    opsApi.disconnectTunnelRule = disconnectTunnelRule;
+    api.discoverRemotePorts = vi.fn().mockResolvedValue([
+      { port: 5000, bindAddress: "0.0.0.0", process: "Control Center", pid: 512 },
+      { port: 5174, bindAddress: "::1", process: "node", pid: 5104, serviceHint: "Vite" },
+      { port: 7890, bindAddress: "127.0.0.1", process: "mihomo", pid: 1120, serviceHint: "Proxy" },
+    ]);
+    connectTunnel.mockImplementation((hostId, ids = []) =>
+      Promise.resolve({ hostId, state: "connected", activeRuleIds: ids, connectedRuleIds: ids, recentLogs: [] }));
+
+    render(<Harness api={api} opsApi={opsApi} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
+    const [[publish]] = onTunnelStatus.mock.calls;
+    act(() => publish({ hostId: "home-mini", state: "connected", activeRuleIds: ["rule-5174"], connectedRuleIds: ["rule-5174"], recentLogs: [] }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Remote Listening Ports" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Remote Listening Ports" }));
+
+    // Active tunnel :5174 is pinned in Active Tunnels ahead of listening :5000, and exposes Open + Stop.
+    const activeSection = within(await dialog.findByRole("region", { name: "Active Tunnels" }));
+    expect(activeSection.getByText(":5174")).toBeVisible();
+    expect(activeSection.getByRole("button", { name: "Open" })).toBeEnabled();
+    const listeningSection = within(dialog.getByRole("region", { name: "Listening on Server" }));
+    expect(listeningSection.getByText(":5000")).toBeVisible();
+    expect(listeningSection.getByText(":7890")).toBeVisible();
+
+    // Local only hides 0.0.0.0 listeners while retaining 127.0.0.1 listeners.
+    fireEvent.click(dialog.getByRole("button", { name: "Local only" }));
+    expect(listeningSection.queryByText(":5000")).toBeNull();
+    expect(listeningSection.getByText(":7890")).toBeVisible();
+    fireEvent.click(dialog.getByRole("button", { name: "Local only" }));
+    expect(listeningSection.getByText(":5000")).toBeVisible();
+
+    // Search filters by process name, then clears cleanly.
+    const search = dialog.getByRole("searchbox", { name: "Search port, process, or service…" });
+    fireEvent.change(search, { target: { value: "mihomo" } });
+    expect(listeningSection.getByText(":7890")).toBeVisible();
+    expect(listeningSection.queryByText(":5000")).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Clear search" }));
+    expect(listeningSection.getByText(":5000")).toBeVisible();
+
+    // Stop forwards only that single rule via disconnectTunnelRule.
+    const liveActiveSection = within(dialog.getByRole("region", { name: "Active Tunnels" }));
+    fireEvent.click(liveActiveSection.getByRole("button", { name: "Stop forwarding Vite port 5174" }));
+    await waitFor(() => expect(disconnectTunnelRule).toHaveBeenCalledWith("home-mini", "rule-5174"));
+
+    // Custom forward form binds remote 9001 to explicit local port 19001.
+    fireEvent.click(dialog.getByRole("button", { name: "Forward Port" }));
+    fireEvent.change(dialog.getByLabelText("Remote Port"), { target: { value: "9001" } });
+    fireEvent.change(dialog.getByLabelText("Local Port"), { target: { value: "19001" } });
+    fireEvent.change(dialog.getByLabelText("Label"), { target: { value: "Metrics" } });
+    fireEvent.submit(dialog.getByLabelText("Remote Port").closest("form")!);
+    await waitFor(() => expect(saveHost).toHaveBeenCalledTimes(1));
+    const savedRules = saveHost.mock.calls[0][0].profile.tunnels;
+    expect(savedRules.at(-1)).toMatchObject({
+      name: "Metrics",
+      bindPort: 19001,
+      targetPort: 9001,
+      targetHost: "127.0.0.1",
+    });
+  });
+
+  it("keeps a forwarded port in place from connecting to connected before promoting it to Active Tunnels", async () => {
+    const { api, opsApi, onTunnelStatus, connectTunnel } = createSshFixture();
+    api.discoverRemotePorts = vi.fn().mockResolvedValue([
+      { port: 6379, bindAddress: "127.0.0.1", process: "redis-server", pid: 777, serviceHint: "Redis" },
+    ]);
+    connectTunnel.mockImplementation((hostId, ids = []) =>
+      Promise.resolve({ hostId, state: "connecting", activeRuleIds: ids, connectedRuleIds: [], recentLogs: [] }));
+
+    render(<Harness api={api} opsApi={opsApi} />);
+    fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remote Listening Ports" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Remote Listening Ports" }));
+
+    fireEvent.click(await dialog.findByRole("button", { name: "Forward Redis port 6379" }));
+    await waitFor(() => expect(connectTunnel).toHaveBeenCalledTimes(1));
+
+    // Phase 1: stays inside Listening on Server in amber connecting state (does not vanish immediately).
+    const listening = within(dialog.getByRole("region", { name: "Listening on Server" }));
+    expect(listening.getByText("Connecting…")).toBeVisible();
+    expect(listening.getByText(":6379").closest("li")).toHaveAttribute("data-stage", "connecting");
+    expect(dialog.queryByRole("region", { name: "Active Tunnels" })).toBeNull();
+
+    // Phase 2: transitions to green connected state IN PLACE before sliding up.
+    const ruleId = connectTunnel.mock.calls[0][1]![0];
+    const [[publish]] = onTunnelStatus.mock.calls;
+    act(() => publish({
+      hostId: "home-mini",
+      state: "connected",
+      activeRuleIds: [ruleId],
+      connectedRuleIds: [ruleId],
+      recentLogs: [],
+    }));
+    expect(listening.getByRole("button", { name: "Copy 127.0.0.1:6379" })).toBeVisible();
+    expect(listening.getByText(":6379").closest("li")).toHaveAttribute("data-stage", "connected");
+    expect(dialog.queryByRole("region", { name: "Active Tunnels" })).toBeNull();
+
+    // Phase 3: after the green confirmation beat, promotes smoothly into Active Tunnels.
+    const active = within(await dialog.findByRole("region", { name: "Active Tunnels" }));
+    expect(active.getByText(":6379")).toBeVisible();
+    expect(active.getByRole("button", { name: "Copy 127.0.0.1:6379" })).toBeVisible();
+  });
+
   it("filters with inline host groups and numbers only the visible sessions", async () => {
     const { api, opsApi, mocks } = createSshFixture();
     const switchWorkspace = vi.fn();

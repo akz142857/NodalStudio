@@ -291,6 +291,39 @@ impl HostTunnels {
         self.publish(app, TunnelConnectionState::Disconnected, None, Vec::new());
         runs
     }
+
+    fn stop_rule(&mut self, app: Option<&AppHandle>, rule_id: Uuid) -> (bool, Vec<Uuid>) {
+        let matching_ids: Vec<u64> = self
+            .runs
+            .iter()
+            .filter(|(_, run)| run.rule_ids.contains(&rule_id))
+            .map(|(&id, _)| id)
+            .collect();
+        if matching_ids.is_empty() {
+            return (false, Vec::new());
+        }
+        self.stopping.retain(|done| !done.is_cancelled());
+        let mut sibling_rules = Vec::new();
+        for run_id in matching_ids {
+            if let Some(run) = self.runs.remove(&run_id) {
+                run.cancel.cancel();
+                self.stopping.push(run.done);
+                for other in run.rule_ids {
+                    if other != rule_id
+                        && !sibling_rules.contains(&other)
+                        && !self
+                            .runs
+                            .values()
+                            .any(|active| active.rule_ids.contains(&other))
+                    {
+                        sibling_rules.push(other);
+                    }
+                }
+            }
+        }
+        self.publish(app, TunnelConnectionState::Disconnected, None, Vec::new());
+        (true, sibling_rules)
+    }
 }
 
 #[derive(Default)]
@@ -1019,6 +1052,35 @@ impl OpsTunnelManager {
         }
     }
 
+    pub(crate) async fn disconnect_rule(
+        &self,
+        app: &AppHandle,
+        host: &SshHostProfile,
+        all_hosts: &[SshHostProfile],
+        rule_id: Uuid,
+    ) -> Result<HostTunnelRuntime, String> {
+        let (sibling_rules, runtime) = {
+            let mut hosts = self
+                .hosts
+                .lock()
+                .map_err(|_| "Tunnel manager lock was poisoned.".to_owned())?;
+            let entry = hosts
+                .entry(host.id)
+                .or_insert_with(|| HostTunnels::new(host.id));
+            let (removed, siblings) = entry.stop_rule(Some(app), rule_id);
+            if removed && let Ok(mut sup) = self.suppression.lock() {
+                sup.record_stop(host.id, rule_id);
+            }
+            (siblings, entry.runtime.clone())
+        };
+        if !sibling_rules.is_empty() {
+            return self
+                .connect(app.clone(), host, all_hosts, Some(&sibling_rules))
+                .await;
+        }
+        Ok(runtime)
+    }
+
     pub(crate) fn disconnect_all(&self, app: Option<&AppHandle>) {
         if let Ok(mut hosts) = self.hosts.lock() {
             let mut stopped_entries: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
@@ -1348,4 +1410,50 @@ fn authentication_requires_final_public_key_success_in_the_same_attempt() {
         check(&["debug1: Server accepts key: /a RSA SHA256:fake", success]),
         None
     );
+}
+
+#[test]
+fn stop_rule_cancels_only_matching_runs_and_reports_siblings() {
+    let host_id = Uuid::new_v4();
+    let rule_a = Uuid::new_v4();
+    let rule_b = Uuid::new_v4();
+    let rule_c = Uuid::new_v4();
+    let mut host = HostTunnels::new(host_id);
+    let make_run = |rule_ids: Vec<Uuid>| {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let done = CancellationToken::new();
+        let run = RunningTunnel {
+            access: SessionAccess::new(&[], tx),
+            authenticated_key: None,
+            explicit: true,
+            rule_ids,
+            state: TunnelConnectionState::Connected,
+            connected_at: Some(1_000),
+            cancel: cancel.clone(),
+            done,
+        };
+        (run, cancel)
+    };
+
+    let (run_1, cancel_1) = make_run(vec![rule_a]);
+    let (run_2, cancel_2) = make_run(vec![rule_b, rule_c]);
+    host.runs.insert(1, run_1);
+    host.runs.insert(2, run_2);
+    host.publish(None, TunnelConnectionState::Connected, None, Vec::new());
+
+    let (removed, siblings) = host.stop_rule(None, rule_a);
+    assert!(removed);
+    assert!(siblings.is_empty());
+    assert!(cancel_1.is_cancelled());
+    assert!(!cancel_2.is_cancelled());
+    assert_eq!(host.runtime.active_rule_ids, vec![rule_b, rule_c]);
+    assert_eq!(host.runtime.state, TunnelConnectionState::Connected);
+
+    let (removed, siblings) = host.stop_rule(None, rule_b);
+    assert!(removed);
+    assert_eq!(siblings, vec![rule_c]);
+    assert!(cancel_2.is_cancelled());
+    assert!(host.runtime.active_rule_ids.is_empty());
+    assert_eq!(host.runtime.state, TunnelConnectionState::Disconnected);
 }

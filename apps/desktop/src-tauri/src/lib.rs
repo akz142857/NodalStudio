@@ -3192,6 +3192,7 @@ pub fn run() {
                 ops::ops_pick_private_key,
                 ops::ops_connect_tunnel,
                 ops::ops_disconnect_tunnel,
+                ops::ops_disconnect_tunnel_rule,
                 ops::ops_disconnect_all_tunnels,
                 ops::ops_get_tunnel_statuses,
                 ops::tunnel::inspect::ops_probe_tunnel,
