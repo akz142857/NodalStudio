@@ -282,7 +282,14 @@ pub(super) fn copy_entry(
             entries: MAX_COPY_ENTRIES,
             bytes: MAX_COPY_BYTES,
         };
-        match copy_recursive(&src_parent, &src_name, &dest_dir, &candidate, 0, &mut budget) {
+        match copy_recursive(
+            &src_parent,
+            &src_name,
+            &dest_dir,
+            &candidate,
+            0,
+            &mut budget,
+        ) {
             Ok(()) => {
                 return Ok(if target_dir.is_empty() {
                     candidate

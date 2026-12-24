@@ -495,8 +495,7 @@ async fn paste_finder_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Va
             let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
             let (repo, _) = Repository::open_directory(&s.grant.path, Some(&s.grant.identity))
                 .map_err(|_| "access")?;
-            let rel =
-                crate::code_view::files::relative_path(path, true).map_err(|_| "invalid")?;
+            let rel = crate::code_view::files::relative_path(path, true).map_err(|_| "invalid")?;
             let destination = crate::code_view::files::open_nested_directory(&repo.dir, &rel)
                 .map_err(|_| "missing")?;
             let dest_path = s
@@ -508,8 +507,7 @@ async fn paste_finder_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Va
             (destination, dest_path, s.search.clone(), s.revision.clone())
         };
         let result =
-            crate::code_view::finder::paste_clipboard_into_dir(app, destination, dest_path)
-                .await?;
+            crate::code_view::finder::paste_clipboard_into_dir(app, destination, dest_path).await?;
         search.invalidate(None);
         revision.fetch_add(1, Ordering::Release);
         Ok(json!(result))
