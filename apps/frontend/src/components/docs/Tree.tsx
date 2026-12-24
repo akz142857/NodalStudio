@@ -1,3 +1,5 @@
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { treeNavigation } from "../code-view/code-directory-tree-utils";
 import { navigateFileResults, parseFileTarget } from "../code-view/file-search-shortcuts";
 import {
@@ -7,17 +9,27 @@ import {
   QuickFileOption,
   type FileSearchMode,
 } from "../code-view/FileSearch";
+import { useTreeMove } from "../code-view/use-tree-move";
+import { usesAppleKeyboard } from "../command-shortcuts";
 import { usePopupPointerFocus } from "../use-popup-pointer-focus";
 import { revealListItem } from "../popup-layout";
-import { useLayoutEffect, useId, useRef, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
-import { docs, type Entry, type Root, type Results } from "../../platform/docs";
+import { docs, type DocsListOptions, type Entry, type Root, type Results } from "../../platform/docs";
+import { ActionIcon } from "../ActionIcon";
 import { FileTreeRow, InlineEntryField, type InlineEntryEdit } from "../code-view/FileTreeEntry";
 import { CodeFileIcon } from "../code-view/CodeFileIcon";
 import { isKeyboardComposing } from "../keyboard-composition";
-import { leaf, parent, under, isText } from "./session";
+import { leaf, parent, topLevelPaths, under, isText } from "./session";
 import { errorText } from "./error";
+
+export type TreeShortcutAction =
+  | { kind: "rename"; entry: Entry; row: number }
+  | { kind: "trash"; paths: string[] }
+  | { kind: "cut"; paths: string[] }
+  | { kind: "copy"; paths: string[] }
+  | { kind: "paste"; targetDir: string }
+  | { kind: "selectAll"; paths: string[] }
+  | { kind: "clearSelection" };
 
 interface TreeProps {
   root: Root;
@@ -31,6 +43,17 @@ interface TreeProps {
   keep?: (path: string) => void;
   reveal?: { path: string; active?: string };
   revealParent: (path: string) => void;
+  expanded?: string[];
+  onExpandedChange?: (next: string[] | ((prev: string[]) => string[])) => void;
+  listOptions?: DocsListOptions;
+  autoReveal?: boolean;
+  dirtyPaths?: ReadonlySet<string>;
+  cutPaths?: ReadonlySet<string>;
+  onSelectChange?: (paths: string[]) => void;
+  onFocusEntry?: (entry: Entry | undefined, row: number) => void;
+  onMove?: (sources: string[], targetDir: string) => void;
+  onShortcutAction?: (action: TreeShortcutAction) => void;
+  movable?: boolean;
 }
 
 const rowHeight = 28;
@@ -38,6 +61,19 @@ function pageAt(top: number) {
   // Native pages hold 128 rows. Recenter in 32-row steps, with overlap in both directions.
   return Math.max(0, Math.floor(top / rowHeight / 32) * 32 - 32);
 }
+
+function ancestorDirs(path: string): string[] {
+  if (!path.includes("/")) return [];
+  const parts = path.split("/");
+  return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
+}
+
+function folderAncestors(dir: string): string[] {
+  if (!dir) return [];
+  const parts = dir.split("/");
+  return parts.map((_, i) => parts.slice(0, i + 1).join("/"));
+}
+
 export function Tree({
   root,
   revision,
@@ -50,31 +86,67 @@ export function Tree({
   keep,
   reveal,
   revealParent,
+  expanded: controlledExpanded,
+  onExpandedChange,
+  listOptions,
+  autoReveal = true,
+  dirtyPaths,
+  cutPaths,
+  onSelectChange,
+  onFocusEntry,
+  onMove,
+  onShortcutAction,
+  movable = false,
 }: TreeProps) {
   const { t } = useI18n();
   const id = useId();
-  const [expanded, toggle] = useState<string[]>([]);
+  const [localExpanded, setLocalExpanded] = useState<string[]>([]);
+  const expanded = controlledExpanded ?? localExpanded;
+  const toggle = onExpandedChange ?? setLocalExpanded;
   const [prior, remember] = useState<string>();
   const [cursor, move] = useState<number>();
-  const focus = reveal && reveal.active === active ? reveal.path : active;
+  const [typeahead, setTypeahead] = useState("");
+  const typeaheadTimer = useRef<number | undefined>(undefined);
+  const anchorRef = useRef<number | undefined>(undefined);
+
+  const focus = reveal && reveal.active === active ? reveal.path : autoReveal ? active : undefined;
   const [request, requested] = useState(reveal);
   if (focus !== prior || request !== reveal) {
     requested(reveal);
     move(undefined);
     remember(focus);
-    if (focus?.includes("/")) {
-      const parts = focus.split("/");
-      const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
-      const next = [...new Set([...parents, ...expanded])];
-      if (next.length > expanded.length && next.length <= 256) toggle(next);
-    }
   }
+
+  const editDirectory = edit?.directory;
+  useLayoutEffect(() => {
+    const needed = [
+      ...(focus?.includes("/") ? ancestorDirs(focus) : []),
+      ...(editDirectory ? folderAncestors(editDirectory) : []),
+    ];
+    if (needed.length === 0) return;
+    toggle((prev) => {
+      const next = [...new Set([...needed, ...prev])];
+      return next.length > prev.length && next.length <= 256 ? next : prev;
+    });
+  }, [focus, reveal, editDirectory, toggle]);
+
   const [offset, shift] = useState(0);
   const pane = useRef<HTMLDivElement>(null);
+
+  const compactFolders = listOptions?.compactFolders ?? true;
+  const showHidden = listOptions?.showHidden ?? false;
+  const sortOrder = listOptions?.sortOrder ?? "name";
+  const isDefaultListOptions = !listOptions || (compactFolders && !showHidden && sortOrder === "name");
+
   const { data, error, isFetching, isPlaceholderData, refetch } = useQuery({
     enabled: !hidden,
-    queryKey: ["docs-tree", root.id, revision, expanded, offset, focus],
-    queryFn: async () => ({ ...(await docs.list(root, offset, expanded, focus)), offset }),
+    queryKey: ["docs-tree", root.id, revision, expanded, offset, focus, compactFolders, showHidden, sortOrder],
+    queryFn: async () => ({
+      ...(isDefaultListOptions
+        ? await docs.list(root, offset, expanded, focus)
+        : await docs.list(root, offset, expanded, focus, { compactFolders, showHidden, sortOrder })),
+      offset,
+    }),
     placeholderData: keepPreviousData,
     networkMode: "always",
     retry: false,
@@ -82,15 +154,21 @@ export function Tree({
     gcTime: 0,
     refetchOnWindowFocus: false,
   });
+
   const revealed = useRef<string | undefined>(undefined);
-  const editDirectory = edit?.directory;
-  if (editDirectory && !expanded.includes(editDirectory) && expanded.length < 256) {
-    toggle([...expanded, editDirectory]);
-  }
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(typeaheadTimer.current);
+    },
+    [],
+  );
+
   useLayoutEffect(() => {
     revealed.current = undefined;
     if (reveal) pane.current?.focus({ preventScroll: true });
   }, [reveal]);
+
   useLayoutEffect(() => {
     const host = pane.current;
     if (!focus) {
@@ -104,23 +182,68 @@ export function Tree({
       host.scrollTop = Math.max(0, top - Math.floor(host.clientHeight / 2));
     }
   }, [focus, hidden, data?.position, isPlaceholderData, reveal, edit]);
+
   const total = data?.total ?? 0;
   const inserting = edit && !edit.rename;
   const editRow = Math.min(edit?.row ?? 0, total);
-  const depth = editDirectory ? editDirectory.split("/").length : 0;
+  const editDepth = editDirectory ? editDirectory.split("/").length : 0;
   const position = Math.max(0, Math.min(cursor ?? data?.position ?? 0, total - 1));
   const current = data?.entries[position - data.offset];
+
+  useEffect(() => {
+    onFocusEntry?.(current, position);
+  }, [current, position, onFocusEntry]);
+
+  const treeMove = useTreeMove(
+    Boolean(movable && onMove && !edit),
+    (folder) => {
+      toggle((prev) => (prev.includes(folder) || prev.length >= 256 ? prev : [...prev, folder]));
+    },
+    (source, targetDir) => {
+      onMove?.([source], targetDir);
+    },
+    {
+      resolveSources: (source) =>
+        selected.includes(source) && selected.length > 1 ? topLevelPaths(selected) : [source],
+      moveMany: (sources, targetDir) => {
+        onMove?.(topLevelPaths(sources), targetDir);
+      },
+      formatMultiLabel: (count) => t("docs.clipboardCount", { count }),
+    },
+  );
+
   function activate(entry: Entry, multi = false) {
     if (isPlaceholderData) return;
+    if (multi && onSelectChange) {
+      const next = selected.includes(entry.path)
+        ? selected.filter((item) => item !== entry.path)
+        : [...selected, entry.path];
+      onSelectChange(next);
+      return;
+    }
     if (!entry.folder) {
       choose(entry.path, multi);
       return;
     }
+    if (onSelectChange && selected.length > 1) onSelectChange([entry.path]);
     if (!expanded.includes(entry.path) && expanded.length >= 256) return;
     toggle((prev) =>
       prev.includes(entry.path) ? prev.filter((path) => !under(path, entry.path)) : [...prev, entry.path],
     );
   }
+
+  function selectRange(from: number, to: number) {
+    if (!onSelectChange || !data) return;
+    const start = Math.min(from, to);
+    const end = Math.max(from, to);
+    const range: string[] = [];
+    for (let i = 0; i < data.entries.length; i++) {
+      const idx = data.offset + i;
+      if (idx >= start && idx <= end) range.push(data.entries[i].path);
+    }
+    if (range.length > 0) onSelectChange(range);
+  }
+
   function jump(index: number) {
     const host = pane.current;
     if (!host) return;
@@ -131,6 +254,29 @@ export function Tree({
       host.scrollTop = (next + 1) * rowHeight - host.clientHeight;
     shift(pageAt(host.scrollTop));
   }
+
+  function triggerTypeahead(nextQuery: string) {
+    setTypeahead(nextQuery);
+    window.clearTimeout(typeaheadTimer.current);
+    if (!nextQuery) return;
+    typeaheadTimer.current = window.setTimeout(() => setTypeahead(""), 900);
+    if (!data || data.entries.length === 0) return;
+    const lower = nextQuery.toLowerCase();
+    const startIdx = nextQuery.length === 1 && current ? position - data.offset + 1 : 0;
+    const order = [
+      ...data.entries.slice(Math.max(0, startIdx)),
+      ...data.entries.slice(0, Math.max(0, startIdx)),
+    ];
+    const match =
+      order.find((entry) => leaf(entry.path).toLowerCase().startsWith(lower)) ??
+      order.find((entry) => leaf(entry.path).toLowerCase().includes(lower));
+    if (!match) return;
+    const matchIdx = data.entries.indexOf(match);
+    if (matchIdx >= 0) jump(data.offset + matchIdx);
+  }
+
+  const activeDir = active ? parent(active) : "";
+
   return (
     <>
       {expanded.length >= 256 && <p role="status">{t("docs.treeLimit")}</p>}
@@ -150,6 +296,11 @@ export function Tree({
       )}
       {!data && !error && <p role="status">{t("docs.loading")}</p>}
       {data && !edit && total === 0 && <p role="status">{t("docs.emptyFolder")}</p>}
+      {typeahead && (
+        <div className="docs-tree-typeahead" role="status" aria-live="polite">
+          {t("docs.typeahead", { query: typeahead })}
+        </div>
+      )}
       <div
         ref={pane}
         className="docs-tree docs-scroll code-review-tree"
@@ -160,30 +311,111 @@ export function Tree({
         aria-busy={isFetching}
         aria-activedescendant={!edit && current ? id + "-" + position : undefined}
         onScroll={(e) => shift(pageAt(e.currentTarget.scrollTop))}
+        {...treeMove}
         onKeyDown={(e) => {
           if (
             e.defaultPrevented ||
             e.target instanceof HTMLInputElement ||
             !data ||
-            isKeyboardComposing(e.nativeEvent) ||
-            e.altKey ||
-            e.metaKey ||
-            e.ctrlKey
+            isKeyboardComposing(e.nativeEvent)
           )
             return;
+
+          const apple = usesAppleKeyboard();
+          const mod = apple ? e.metaKey : e.ctrlKey;
+          const targetPaths = () =>
+            current && selected.includes(current.path) && selected.length > 0
+              ? selected
+              : current
+                ? [current.path]
+                : [];
+
+          if (mod && !e.altKey && !e.shiftKey) {
+            const lower = e.key.toLowerCase();
+            if (onShortcutAction && lower === "c" && current) {
+              e.preventDefault();
+              onShortcutAction({ kind: "copy", paths: targetPaths() });
+              return;
+            }
+            if (onShortcutAction && lower === "x" && current) {
+              e.preventDefault();
+              onShortcutAction({ kind: "cut", paths: targetPaths() });
+              return;
+            }
+            if (onShortcutAction && lower === "v") {
+              e.preventDefault();
+              const targetDir = current ? (current.folder ? current.path : parent(current.path)) : "";
+              onShortcutAction({ kind: "paste", targetDir });
+              return;
+            }
+            if (onShortcutAction && lower === "a") {
+              e.preventDefault();
+              onShortcutAction({ kind: "selectAll", paths: data.entries.map((entry) => entry.path) });
+              return;
+            }
+            if (onShortcutAction && apple && e.key === "Backspace" && current) {
+              e.preventDefault();
+              onShortcutAction({ kind: "trash", paths: targetPaths() });
+              return;
+            }
+            return;
+          }
+          if (e.altKey || e.metaKey || e.ctrlKey) return;
+
+          if (e.key === "F2" && !e.shiftKey && onShortcutAction && current) {
+            e.preventDefault();
+            onShortcutAction({ kind: "rename", entry: current, row: position });
+            return;
+          }
+          if (e.key === "Delete" && !e.shiftKey && onShortcutAction && current) {
+            e.preventDefault();
+            onShortcutAction({ kind: "trash", paths: targetPaths() });
+            return;
+          }
+          if (e.key === "Escape") {
+            if (typeahead) {
+              e.preventDefault();
+              triggerTypeahead("");
+              return;
+            }
+            if (selected.length > 1 && onShortcutAction) {
+              e.preventDefault();
+              onShortcutAction({ kind: "clearSelection" });
+              return;
+            }
+            return;
+          }
+          if (e.key === "Backspace" && typeahead) {
+            e.preventDefault();
+            triggerTypeahead(typeahead.slice(0, -1));
+            return;
+          }
+          if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && onSelectChange) {
+            e.preventDefault();
+            if (anchorRef.current === undefined) anchorRef.current = position;
+            const next = Math.max(0, Math.min(position + (e.key === "ArrowDown" ? 1 : -1), total - 1));
+            jump(next);
+            selectRange(anchorRef.current, next);
+            return;
+          }
+
           const step = Math.max(1, Math.floor(e.currentTarget.clientHeight / rowHeight) - 1);
           const action = treeNavigation(e.key, current?.folder ? expanded.includes(current.path) : undefined);
           switch (action ?? e.key) {
             case "next":
+              anchorRef.current = Math.min(position + 1, total - 1);
               jump(position + 1);
               break;
             case "previous":
+              anchorRef.current = Math.max(position - 1, 0);
               jump(position - 1);
               break;
             case "first":
+              anchorRef.current = 0;
               jump(0);
               break;
             case "last":
+              anchorRef.current = Math.max(0, total - 1);
               jump(total - 1);
               break;
             case "stay":
@@ -219,24 +451,27 @@ export function Tree({
             case "F10": {
               if (e.key === "F10" && !e.shiftKey) return;
               const item = document.getElementById(id + "-" + position);
-              if (item) {
-                if (current) menu(e, current, position);
-              }
+              if (item && current) menu(e, current, position);
               break;
             }
-            default:
+            default: {
+              if (e.key.length === 1 && !e.repeat) {
+                e.preventDefault();
+                triggerTypeahead(typeahead + e.key);
+              }
               return;
+            }
           }
           e.preventDefault();
         }}
       >
-        <div role="presentation" style={{ height: (total + (inserting ? 1 : 0)) * rowHeight, position: "relative" }}>
+        <div role="presentation" style={{ height: (total + (inserting ? 1 : 0)) * rowHeight, position: "relative", flex: "none" }}>
           {edit && (
             <div
               key={edit.id}
               role="treeitem"
               className="code-review-tree code-review-tree-inline-edit"
-              style={{ top: editRow * rowHeight, "--code-tree-depth": depth } as React.CSSProperties}
+              style={{ top: editRow * rowHeight, "--code-tree-depth": editDepth } as React.CSSProperties}
             >
               <InlineEntryField entry={edit} expanded={!!edit.rename && expanded.includes(edit.rename.path)} />
               {root.git && (
@@ -248,16 +483,36 @@ export function Tree({
             </div>
           )}
           {data?.entries.map((entry, i) => {
-            const index = data.offset + i,
-              level = entry.path.split("/").length;
+            const index = data.offset + i;
             if (edit?.rename?.path === entry.path) return null;
+            const segments =
+              entry.folder && entry.compactSegments && entry.compactSegments.length > 1
+                ? entry.compactSegments
+                : undefined;
+            const allParts = entry.path.split("/");
+            const prefixParts = segments ? allParts.slice(0, allParts.length - segments.length) : [];
+            const segmentPaths = segments
+              ? segments.map((_, idx) => [...prefixParts, ...segments.slice(0, idx + 1)].join("/"))
+              : undefined;
+            const rowDepth = entry.depth ?? allParts.length - 1;
+            const level = rowDepth + 1;
             const open = expanded.includes(entry.path);
+            const isDirty = !entry.folder && Boolean(dirtyPaths?.has(entry.path));
+            const isCut = Boolean(cutPaths?.has(entry.path));
+            const inActiveBranch = Boolean(
+              activeDir &&
+                (entry.path === activeDir ||
+                  activeDir.startsWith(entry.path + "/") ||
+                  parent(entry.path) === activeDir),
+            );
+            const rowLabel = segments ? segments.join("/") : leaf(entry.path);
+
             return (
               <FileTreeRow
                 key={entry.path}
                 path={entry.path}
                 folder={entry.folder}
-                label={leaf(entry.path)}
+                label={rowLabel}
                 open={open}
                 current={active === entry.path}
                 id={id + "-" + index}
@@ -265,28 +520,86 @@ export function Tree({
                 tabIndex={-1}
                 className="docs-tree-item"
                 aria-level={level}
-                aria-selected={selected.length > 1 ? selected.includes(entry.path) : active === entry.path}
+                aria-selected={
+                  selected.length > 1
+                    ? selected.includes(entry.path)
+                    : active === entry.path || (selected.length === 1 && selected[0] === entry.path)
+                }
                 data-cursor={index === position}
+                data-depth={rowDepth}
+                data-cut={isCut ? "true" : undefined}
+                data-in-active-branch={inActiveBranch ? "true" : undefined}
+                data-code-move-path={movable && !edit ? entry.path : undefined}
+                data-code-drop-folder={entry.folder ? entry.path : undefined}
                 style={
                   {
                     top: (index + (inserting && index >= editRow ? 1 : 0)) * rowHeight,
-                    "--code-tree-depth": level - 1,
+                    "--code-tree-depth": rowDepth,
                   } as React.CSSProperties
+                }
+                nameContent={
+                  segments && segmentPaths ? (
+                    <span className="code-review-compact-name" aria-hidden="true">
+                      <span className="code-review-filename code-review-compact-prefix">
+                        {segments.slice(0, -1).map((seg, idx) => (
+                          <Fragment key={segmentPaths[idx]}>
+                            {idx ? " / " : ""}
+                            <span
+                              data-code-move-path={movable && !edit ? segmentPaths[idx] : undefined}
+                              data-code-folder-path={segmentPaths[idx]}
+                            >
+                              {seg}
+                            </span>
+                          </Fragment>
+                        ))}
+                      </span>
+                      <span className="code-review-compact-separator">/</span>
+                      <span
+                        className="code-review-filename code-review-compact-tail"
+                        data-code-folder-path={entry.path}
+                      >
+                        {segments.at(-1)}
+                      </span>
+                    </span>
+                  ) : undefined
                 }
                 onKeep={() => keep?.(entry.path)}
                 onMenu={(e) => {
                   move(index);
-                  menu(e, entry, index);
+                  const segHit =
+                    e.target instanceof Element
+                      ? e.target.closest<HTMLElement>("[data-code-folder-path]")?.dataset.codeFolderPath
+                      : undefined;
+                  const menuEntry =
+                    segHit && segHit !== entry.path ? { path: segHit, folder: true } : entry;
+                  menu(e, menuEntry, index);
                 }}
                 focusTree={() => pane.current?.focus({ preventScroll: true })}
                 onActivate={(e) => {
+                  if (e.shiftKey && onSelectChange) {
+                    const anchor = anchorRef.current ?? position;
+                    move(index);
+                    selectRange(anchor, index);
+                    return;
+                  }
+                  anchorRef.current = index;
                   move(index);
                   activate(entry, e.metaKey || e.ctrlKey);
                 }}
-              />
+              >
+                {isDirty && (
+                  <span className="docs-tree-dirty-dot" title={t("docs.unsavedChanges")} aria-hidden="true" />
+                )}
+              </FileTreeRow>
             );
           })}
         </div>
+        {Boolean(movable && onMove) && (
+          <div data-tree-root-drop="" aria-hidden="true">
+            <ActionIcon name="folder" />
+            <span>{t("docs.moveToRoot")}</span>
+          </div>
+        )}
       </div>
     </>
   );
@@ -460,7 +773,7 @@ export function DocsQuickOpen({
   const term = target?.name ?? query;
   const { results, error } = useMatches(root, composing ? "" : term, files);
   const choices: Results["hits"] = composing ? [] : term.trim() ? (results?.hits ?? []) : files ? opened : [];
-  const hits = destination ? choices.filter(hit => isText(hit.path)) : choices;
+  const hits = destination ? choices.filter((hit) => isText(hit.path)) : choices;
   const active = Math.min(hits.length - 1, selected);
   const choose = (index: number) => {
     const hit = hits[index];
@@ -486,7 +799,11 @@ export function DocsQuickOpen({
   );
   return (
     <QuickOpenDialog onDismiss={dismiss}>
-      {destination && <strong>{t("docs.choose")} · {root.path}</strong>}
+      {destination && (
+        <strong>
+          {t("docs.choose")} · {root.path}
+        </strong>
+      )}
       {!files && scope}
       <FileSearchField
         ref={input}

@@ -7,7 +7,7 @@ import { docs, type Root } from "../../platform/docs";
 import { errorText } from "./error";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { Editor } from "./Editor";
-import { isMedia, isText, leaf, type Session, type Tab } from "./session";
+import { isMedia, isText, leaf, topLevelPaths, type Session, type Tab } from "./session";
 import { citations } from "./links";
 import { checkSources, type Source } from "./sources";
 
@@ -15,6 +15,7 @@ export type Operation = "width" | "move" | "trash" | "saveAs" | "discard" | "com
 export interface Task {
   kind: Operation;
   path: string;
+  paths?: string[];
   tab?: Tab;
   text?: string;
   sources?: Source[];
@@ -71,6 +72,8 @@ export function FileDialog({
   const { t } = useI18n();
   const root = session.root!;
   const { kind, path, tab } = task;
+  const trashPaths = kind === "trash" && task.paths && task.paths.length > 0 ? topLevelPaths(task.paths) : [path];
+  const isBatchTrash = kind === "trash" && trashPaths.length > 1;
   const [width, setWidth] = useState(String(tab?.contentWidth ?? ""));
   const [compared] = useState(tab?.conflict);
   const [name, rename] = useState(path);
@@ -80,19 +83,21 @@ export function FileDialog({
   const [running, busy] = useState(false);
   const target = session.folders.find((folder) => folder.key === destination) ?? root;
   const hasName = kind === "move" || kind === "saveAs";
-  const title = t(
-    (
-      {
-        width: "docs.contentWidth",
-        move: "docs.move",
-        trash: "docs.trash",
-        saveAs: "docs.saveAs",
-        discard: "docs.discard",
-        compare: "docs.compare",
-        review: "docs.review",
-      } as const
-    )[kind],
-  );
+  const title = isBatchTrash
+    ? t("docs.trashMany", { count: trashPaths.length })
+    : t(
+        (
+          {
+            width: "docs.contentWidth",
+            move: "docs.move",
+            trash: "docs.trash",
+            saveAs: "docs.saveAs",
+            discard: "docs.discard",
+            compare: "docs.compare",
+            review: "docs.review",
+          } as const
+        )[kind],
+      );
   const filename = kind === "saveAs" && !isText(name) ? name + ".md" : name;
   const invalid =
     kind === "width"
@@ -132,7 +137,11 @@ export function FileDialog({
           await session.manage(path, filename);
           break;
         case "trash":
-          await session.manage(path);
+          if (trashPaths.length > 1) {
+            await session.manageBatch(trashPaths.map((item) => ({ path: item })));
+          } else {
+            await session.manage(trashPaths[0] ?? path);
+          }
           break;
         case "discard":
           await session.close(tab!, true);
@@ -233,12 +242,27 @@ export function FileDialog({
                 }}
               />
             </label>
+          ) : isBatchTrash ? (
+            <ul className="docs-batch-list">
+              {trashPaths.slice(0, 20).map((item) => (
+                <li key={item} title={item}>
+                  {item}
+                </li>
+              ))}
+              {trashPaths.length > 20 && <li>+{trashPaths.length - 20}</li>}
+            </ul>
           ) : (
             <strong>{path}</strong>
           )}
           {kind === "review" && <p>{t("docs.grant")}</p>}
-          {kind === "trash" && <p>{t("docs.trashWarning")}</p>}
-          {(kind === "move" || kind === "trash") && <LinkWarning root={root} path={path} />}
+          {kind === "trash" && (
+            <p>{isBatchTrash ? t("docs.trashWarningMany", { count: trashPaths.length }) : t("docs.trashWarning")}</p>
+          )}
+          {kind === "move" || (kind === "trash" && !isBatchTrash) ? (
+            <LinkWarning root={root} path={trashPaths[0] ?? path} />
+          ) : isBatchTrash ? (
+            <p>{t("docs.linksWarning")}</p>
+          ) : null}
           {target.git && hasName && (
             <p>
               {t("docs.git")} {target.git.root}

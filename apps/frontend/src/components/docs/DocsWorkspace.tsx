@@ -8,10 +8,12 @@ import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
 import { createFileActions, fileEditActions, filePathActions } from "../code-view/file-menu-actions";
 import { FileToolbarActions } from "../code-view/FileActions";
 import {
+  useCallback,
   useContext,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -19,6 +21,7 @@ import {
   type CSSProperties,
 } from "react";
 import { flushSync } from "react-dom";
+import { isTauri } from "@tauri-apps/api/core";
 import type { EditorView } from "@codemirror/view";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
@@ -48,9 +51,22 @@ import "../code-view/code-review.css";
 import { codeReviewSidebarMaxWidth as max, codeReviewSidebarMinWidth as min } from "../code-view/code-review-store";
 import { Editor, Media, Preview } from "./Editor";
 import type { SelectionStats } from "../code-view/vscode-selection";
-import { Session, leaf, parent, isText, type Tab } from "./session";
+import { canMoveInto } from "../code-view/use-tree-move";
+import {
+  Session,
+  leaf,
+  parent,
+  isText,
+  topLevelPaths,
+  loadDocsTreePrefs,
+  saveDocsTreePrefs,
+  loadDocsExpanded,
+  saveDocsExpanded,
+  type DocsTreePrefs,
+  type Tab,
+} from "./session";
 import { FileDialog, type Task } from "./FileDialog";
-import { Tree, Matches, DocsQuickOpen } from "./Tree";
+import { Tree, Matches, DocsQuickOpen, type TreeShortcutAction } from "./Tree";
 import { SelectionAgent, type DocumentSelection } from "./SelectionAgent";
 import { InlineAgent, type InlineRequest } from "./InlineAgent";
 import { Organize } from "./Organize";
@@ -127,6 +143,102 @@ function navigateMatches(event: React.KeyboardEvent<HTMLElement>) {
 }
 
 const widthKey = "nodalstudio:docs-width";
+
+function DocsTreeViewOptions({
+  prefs,
+  onChange,
+  canRevealActive,
+  onRevealActive,
+}: {
+  prefs: DocsTreePrefs;
+  onChange: (patch: Partial<DocsTreePrefs>) => void;
+  canRevealActive: boolean;
+  onRevealActive: () => void;
+}) {
+  const { t } = useI18n();
+  const [anchor, setAnchor] = useState<HTMLButtonElement>();
+  const label = t("codeReview.fileViewOptions");
+  return (
+    <>
+      <IconButton
+        icon="sliders"
+        label={label}
+        className="code-review-tool"
+        aria-haspopup="menu"
+        aria-expanded={Boolean(anchor)}
+        onClick={(event) => setAnchor(anchor ? undefined : event.currentTarget)}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowDown") return;
+          event.preventDefault();
+          setAnchor(event.currentTarget);
+        }}
+      />
+      {anchor && (
+        <SchemaObjectMenu
+          anchor={anchor}
+          name={label}
+          showName={false}
+          className="code-review-view-options"
+          actions={[
+            {
+              label: t("codeReview.compactFolders"),
+              checked: prefs.compactFolders,
+              checkbox: true,
+              run: () => onChange({ compactFolders: !prefs.compactFolders }),
+            },
+            {
+              label: t("codeReview.showHidden"),
+              checked: prefs.showHidden,
+              checkbox: true,
+              run: () => onChange({ showHidden: !prefs.showHidden }),
+            },
+            {
+              label: t("docs.autoReveal"),
+              checked: prefs.autoReveal,
+              checkbox: true,
+              run: () => onChange({ autoReveal: !prefs.autoReveal }),
+            },
+            {
+              label: t("docs.sortBy"),
+              separatorBefore: true,
+              children: [
+                {
+                  label: t("docs.sort.name"),
+                  checked: prefs.sortOrder === "name",
+                  run: () => onChange({ sortOrder: "name" }),
+                },
+                {
+                  label: t("docs.sort.modified"),
+                  checked: prefs.sortOrder === "modified",
+                  run: () => onChange({ sortOrder: "modified" }),
+                },
+                {
+                  label: t("docs.sort.type"),
+                  checked: prefs.sortOrder === "type",
+                  run: () => onChange({ sortOrder: "type" }),
+                },
+              ],
+            },
+            ...(canRevealActive
+              ? [
+                  {
+                    label: t("docs.revealActiveFile"),
+                    separatorBefore: true,
+                    run: onRevealActive,
+                  },
+                ]
+              : []),
+          ]}
+          onClose={(restoreFocus) => {
+            setAnchor(undefined);
+            if (restoreFocus && anchor.isConnected) anchor.focus({ preventScroll: true });
+          }}
+        />
+      )}
+    </>
+  );
+}
+
 export default function DocsWorkspace({
   sidebarId,
   sidebar,
@@ -172,7 +284,23 @@ export default function DocsWorkspace({
   const [filter, setFilter] = useState("");
   const projectScroll = useRef(0);
   const [reveal, setReveal] = useState<{ path: string; active?: string }>();
-  const [cut, setCut] = useState<string>();
+  const [treePrefs, setTreePrefs] = useState<DocsTreePrefs>(() => loadDocsTreePrefs());
+  const updateTreePrefs = useCallback((patch: Partial<DocsTreePrefs>) => {
+    setTreePrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveDocsTreePrefs(next);
+      return next;
+    });
+  }, []);
+  const [expandedState, setExpandedState] = useState<{ key?: string; paths: string[] }>(() => ({
+    key: s.root?.key,
+    paths: s.root ? loadDocsExpanded(s.root.key) : [],
+  }));
+  const [clipboard, setClipboard] = useState<{ mode: "cut" | "copy"; paths: string[] }>();
+  const focusedEntryRef = useRef<{ entry?: Entry; row: number }>({ row: 0 });
+  const onFocusEntry = useCallback((entry: Entry | undefined, row: number) => {
+    focusedEntryRef.current = { entry, row };
+  }, []);
   const [inline, editInline] = useState<InlineEntryEdit & { row: number }>();
   const [menu, popup] = useState<Menu>();
   const [task, show] = useState<Task>();
@@ -186,6 +314,30 @@ export default function DocsWorkspace({
   const [editorHost] = useState(() => new EditorHost());
   const root = s.root,
     tab = s.active;
+  if (expandedState.key !== root?.key) {
+    setExpandedState({ key: root?.key, paths: root ? loadDocsExpanded(root.key) : [] });
+  }
+  const expanded = expandedState.paths;
+  const setExpanded = useCallback((update: string[] | ((prev: string[]) => string[])) => {
+    setExpandedState((prev) => {
+      const next = typeof update === "function" ? update(prev.paths) : update;
+      if (next === prev.paths) return prev;
+      if (prev.key) saveDocsExpanded(prev.key, next);
+      return { key: prev.key, paths: next };
+    });
+  }, []);
+  const cutPaths = useMemo(
+    () => new Set(clipboard?.mode === "cut" ? clipboard.paths : []),
+    [clipboard],
+  );
+  const treeListOptions = useMemo(
+    () => ({
+      compactFolders: treePrefs.compactFolders,
+      showHidden: treePrefs.showHidden,
+      sortOrder: treePrefs.sortOrder,
+    }),
+    [treePrefs.compactFolders, treePrefs.showHidden, treePrefs.sortOrder],
+  );
   useEffect(() => {
     if (!tab?.preview) return;
     const syncPreviewSelection = () => {
@@ -308,7 +460,7 @@ export default function DocsWorkspace({
     s.nextEntry();
     setReveal(undefined);
     editInline(undefined);
-    setCut(undefined);
+    setClipboard(undefined);
     manage(false);
     select([]);
     resetSearch();
@@ -370,15 +522,35 @@ export default function DocsWorkspace({
       rename: rename ? { path: rename, name: leaf(rename) } : undefined,
       failure: (err) => errorText(t, err),
       save: async (name) => {
-        if (root !== s.root || name === "." || name === ".." || name.includes("/") || name.includes("\\"))
-          throw new Error("invalid");
+        if (root !== s.root || name.includes("\\")) throw new Error("invalid");
+        if (rename) {
+          if (name === "." || name === ".." || name.includes("/")) throw new Error("invalid");
+        } else {
+          const parts = name.split("/");
+          if (parts.some((seg) => !seg || seg === "." || seg === "..")) throw new Error("invalid");
+        }
         let path = directory ? directory + "/" + name : name;
         if (!folder && !isText(path) && (!rename || isText(rename))) path += ".md";
         if (rename) {
           if (path !== rename) await s.manage(rename, path);
-        } else if (folder) await docs.mkdir(root, path);
-        else await docs.copy(root, root, path, "");
-        if (s.root === root) s.reload();
+        } else if (folder) {
+          await docs.mkdir(root, path);
+        } else if (name.includes("/")) {
+          await docs.createFile(root, path, "");
+        } else {
+          await docs.copy(root, root, path, "");
+        }
+        if (s.root === root) {
+          if (!rename && path.includes("/")) {
+            const parts = path.split("/");
+            const dirs = parts.slice(0, -1).map((_, idx) => parts.slice(0, idx + 1).join("/"));
+            setExpanded((prev) => {
+              const next = [...new Set([...prev, ...dirs])];
+              return next.length > prev.length && next.length <= 256 ? next : prev;
+            });
+          }
+          s.reload();
+        }
         return path;
       },
       onSaved: (path) => {
@@ -578,8 +750,8 @@ export default function DocsWorkspace({
     if (native === "new") return startEntry();
     if (native === "close" && tab) return closeTab(tab);
     if (!e) return;
-    if (cut && !menu && e.key === "Escape") {
-      setCut(undefined);
+    if (clipboard && !menu && e.key === "Escape") {
+      setClipboard(undefined);
       return;
     }
     const digit = tabIndexShortcutDigit(e);
@@ -762,34 +934,131 @@ export default function DocsWorkspace({
     host.className = "docs-inline-host";
     setAssistant({ host, anchor, source: file, collapsed: false });
   }
+  async function moveEntries(sources: readonly string[], targetDir: string) {
+    if (!root) return;
+    const movableSources = topLevelPaths(sources).filter((src) => canMoveInto(src, targetDir));
+    if (movableSources.length === 0) return;
+    await s.manageBatch(
+      movableSources.map((src) => ({
+        path: src,
+        target: targetDir ? `${targetDir}/${leaf(src)}` : leaf(src),
+      })),
+    );
+    select([]);
+    if (targetDir) {
+      setExpanded((prev) => (prev.includes(targetDir) || prev.length >= 256 ? prev : [...prev, targetDir]));
+    }
+  }
+  async function pasteInto(targetDir: string) {
+    if (!root) return;
+    if (clipboard && clipboard.paths.length > 0) {
+      const top = topLevelPaths(clipboard.paths);
+      if (clipboard.mode === "cut") {
+        await moveEntries(top, targetDir);
+        setClipboard(undefined);
+      } else {
+        await s.copyEntries(top, targetDir, false);
+        if (targetDir) {
+          setExpanded((prev) => (prev.includes(targetDir) || prev.length >= 256 ? prev : [...prev, targetDir]));
+        }
+      }
+      return;
+    }
+    if (isTauri() && usesAppleKeyboard()) {
+      try {
+        await docs.pasteFinder(root, targetDir);
+        if (s.root === root) s.reload();
+      } catch (err) {
+        if (String(err) !== "empty") throw err;
+      }
+    }
+  }
+  async function duplicateEntries(paths: readonly string[]) {
+    if (!root) return;
+    const top = topLevelPaths(paths);
+    if (top.length === 0) return;
+    for (const src of top) {
+      await s.copyEntries([src], parent(src), true);
+    }
+    select([]);
+  }
+  function activeTargetFolder() {
+    const focused = focusedEntryRef.current.entry;
+    if (focused) return focused.folder ? focused.path : parent(focused.path);
+    if (tab?.path) return parent(tab.path);
+    return "";
+  }
+  function handleTreeShortcut(action: TreeShortcutAction) {
+    if (!root || s.busy) return;
+    switch (action.kind) {
+      case "rename":
+        startEntry(parent(action.entry.path), action.entry.folder, action.row, action.entry.path);
+        break;
+      case "trash": {
+        const top = topLevelPaths(action.paths);
+        if (top.length > 0) show({ kind: "trash", path: top[0], paths: top });
+        break;
+      }
+      case "cut": {
+        const top = topLevelPaths(action.paths);
+        if (top.length > 0) setClipboard({ mode: "cut", paths: top });
+        break;
+      }
+      case "copy": {
+        const top = topLevelPaths(action.paths);
+        if (top.length > 0) setClipboard({ mode: "copy", paths: top });
+        break;
+      }
+      case "paste":
+        run(pasteInto(action.targetDir));
+        break;
+      case "selectAll":
+        select(action.paths);
+        break;
+      case "clearSelection":
+        select([]);
+        break;
+    }
+  }
   function actions(m: Menu): SchemaObjectMenuAction[] {
     const entry = m.entry;
     const path = entry?.path ?? tab?.path ?? "";
     const folder = entry?.folder ? path : parent(path);
-    const paths = !m.selection && selected.includes(path) && selected.length > 1 ? selected : [path];
+    const paths = !m.selection && selected.includes(path) && selected.length > 1 ? selected : path ? [path] : [];
+    const textPaths = paths.filter(isText);
     const items: SchemaObjectMenuAction[] = [];
     const assistant: SchemaObjectMenuAction[] = [];
+    const apple = usesAppleKeyboard();
+    const shortcutHint = (keys: string) => (
+      <kbd className="schema-menu-shortcut" aria-hidden="true">
+        {keys}
+      </kbd>
+    );
     if (!entry?.folder && isText(path)) {
       if (entry || path === tab?.path) {
         assistant.push(
           {
             label: t(entry ? "docs.ask" : "docs.lookup"),
             leading: <ActionIcon name="comment" />,
-            run: () => run(entry && paths.length === 1 ? askHere(undefined, undefined, path, true) : prepare("ask", paths, m.selection)),
+            run: () =>
+              run(
+                entry && textPaths.length === 1
+                  ? askHere(undefined, undefined, path, true)
+                  : prepare("ask", textPaths.length ? textPaths : [path], m.selection),
+              ),
           },
           {
             label: t("docs.compose"),
             leading: <ActionIcon name="documents" />,
-            run: () => run(prepare("compose", paths, m.selection)),
+            run: () => run(prepare("compose", textPaths.length ? textPaths : [path], m.selection)),
           },
         );
-        if (tab && isText(tab.path) && (m.selection?.range || paths.some((p) => p !== tab.path)))
+        if (tab && isText(tab.path) && (m.selection?.range || textPaths.some((p) => p !== tab.path)))
           assistant.push({
             label: t(m.selection?.range ? "docs.rewrite" : "docs.update"),
             leading: <ActionIcon name="edit" />,
-            run: () => run(prepare("update", paths, m.selection)),
+            run: () => run(prepare("update", textPaths.length ? textPaths : [path], m.selection)),
           });
-
       }
       if (!entry && path === tab?.path) {
         items.push(
@@ -798,7 +1067,6 @@ export default function DocsWorkspace({
             leading: <ActionIcon name="save" />,
             run: () => show({ kind: "saveAs", path, text: tab.text }),
           },
-
           {
             label: t("docs.contentWidth"),
             leading: <ActionIcon name="sliders" />,
@@ -819,41 +1087,74 @@ export default function DocsWorkspace({
       }
     }
     if (entry && !entry.folder && isText(path)) items.push(openSourceAction(path));
+    if (entry && isTauri()) {
+      if (!entry.folder && path) {
+        items.push({
+          label: t("docs.openInDefaultApp"),
+          run: () => run(docs.openExternal(root!, path)),
+        });
+      }
+      if (apple) {
+        items.push({
+          label: t("codeReview.files.revealFinder"),
+          separatorBefore: items.length > 0 && entry.folder,
+          run: () => run(docs.reveal(root!, path)),
+        });
+      }
+    }
     const row = entry ? (m.row ?? 0) + (entry.folder && path ? 1 : 0) : 0;
     if (entry)
       items.push(...createFileActions(t, (kind) => startEntry(folder, kind === "folder", row), !!items.length));
     items.push(...pathActions(path));
+    const trashTargets = topLevelPaths(paths);
     const trash: SchemaObjectMenuAction = {
-      label: t("docs.trash"),
+      label: trashTargets.length > 1 ? t("docs.trashMany", { count: trashTargets.length }) : t("docs.trash"),
       leading: <ActionIcon name="trash" />,
+      trailing: entry ? shortcutHint(apple ? "⌘⌫" : "Del") : undefined,
       separatorBefore: true,
       danger: true,
-      run: () => show({ kind: "trash", path }),
+      run: () => show({ kind: "trash", path: trashTargets[0] ?? path, paths: trashTargets }),
     };
-    if (entry)
-      items.push(
-        ...fileEditActions(t, path, entry.folder, {
-          source: cut,
-          cut: () => setCut(path),
-          paste: cut
-            ? () =>
-                run(
-                  s.manage(cut, folder ? folder + "/" + leaf(cut) : leaf(cut)).then(() => {
-                    setCut(undefined);
-                    select([]);
-                  }),
-                )
-            : undefined,
-          rename: () => startEntry(parent(path), entry.folder, m.row, path),
-          remove: trash,
-        }),
-      );
-    else if (path)
+    if (entry) {
+      const clipboardSource = clipboard?.paths[0];
+      const editItems = fileEditActions(t, path, entry.folder, {
+        source: clipboardSource,
+        pasteMode: clipboard?.mode ?? "cut",
+        cut: () => setClipboard({ mode: "cut", paths: topLevelPaths(paths) }),
+        copy: () => setClipboard({ mode: "copy", paths: topLevelPaths(paths) }),
+        duplicate: () => run(duplicateEntries(paths)),
+        paste: clipboard ? () => run(pasteInto(folder)) : undefined,
+        rename: () => startEntry(parent(path), entry.folder, m.row, path),
+        remove: trash,
+        trailing: {
+          cut: shortcutHint(modifier + "X"),
+          copy: shortcutHint(modifier + "C"),
+          paste: shortcutHint(modifier + "V"),
+          rename: shortcutHint("F2"),
+        },
+      });
+      items.push(...editItems);
+      if (!clipboard && entry.folder && isTauri() && apple) {
+        items.push({
+          label: t("docs.pasteFromFinder"),
+          separatorBefore: editItems.length === 0,
+          run: () => run(pasteInto(folder)),
+        });
+      }
+      if (!path && expanded.length > 0) {
+        items.push({
+          label: t("docs.collapseAll"),
+          separatorBefore: true,
+          run: () => setExpanded([]),
+        });
+      }
+    } else if (path) {
       items.push({
         label: t("docs.move"),
         leading: <ActionIcon name="edit" />,
         run: () => show({ kind: "move", path }),
       });
+    }
     if (assistant.length) {
       assistant[0].separatorBefore = true;
       items.push(...assistant);
@@ -1024,8 +1325,28 @@ export default function DocsWorkspace({
                       disabled={s.busy}
                       onRefresh={() => run(s.poll(true))}
                       shortcut={modifier + "N"}
-                      onCreate={(kind) => startEntry("", kind === "folder")}
-                    />
+                      onCreate={(kind) => {
+                        const dir = activeTargetFolder();
+                        const focused = focusedEntryRef.current;
+                        const row =
+                          focused.entry &&
+                          (focused.entry.folder ? focused.entry.path === dir : parent(focused.entry.path) === dir)
+                            ? focused.row + (focused.entry.folder ? 1 : 0)
+                            : 0;
+                        startEntry(dir, kind === "folder", row);
+                      }}
+                      onCollapseAll={() => setExpanded([])}
+                      collapseDisabled={expanded.length === 0}
+                    >
+                      <DocsTreeViewOptions
+                        prefs={treePrefs}
+                        onChange={updateTreePrefs}
+                        canRevealActive={Boolean(tab?.path)}
+                        onRevealActive={() => {
+                          if (tab?.path) revealInTree(tab.path, tab.path);
+                        }}
+                      />
+                    </FileToolbarActions>
                   </div>
                 </header>
               </div>
@@ -1084,6 +1405,17 @@ export default function DocsWorkspace({
                   edit={inline}
                   reveal={reveal}
                   revealParent={(path) => setReveal({ path, active: tab?.path })}
+                  expanded={expanded}
+                  onExpandedChange={setExpanded}
+                  listOptions={treeListOptions}
+                  autoReveal={treePrefs.autoReveal}
+                  dirtyPaths={s.dirtyPaths}
+                  cutPaths={cutPaths}
+                  onSelectChange={select}
+                  onFocusEntry={onFocusEntry}
+                  movable={!s.busy}
+                  onMove={(sources, targetDir) => run(moveEntries(sources, targetDir))}
+                  onShortcutAction={handleTreeShortcut}
                   keep={(path) => {
                     const item = s.tabs.find((t) => t.path === path);
                     if (item) s.keep(item);
@@ -1120,23 +1452,42 @@ export default function DocsWorkspace({
                   />
                 </div>
               )}
-              {cut && (
+              {clipboard && clipboard.paths.length > 0 && (
                 <div className="docs-row docs-selection ds-surface">
-                  <span role="status" title={cut}>
-                    {t("codeReview.files.cutNotice", { name: leaf(cut) })}
+                  <span role="status" title={clipboard.paths.join(", ")}>
+                    {clipboard.mode === "cut"
+                      ? clipboard.paths.length === 1
+                        ? t("codeReview.files.cutNotice", { name: leaf(clipboard.paths[0]) })
+                        : t("docs.cutNoticeMany", { count: clipboard.paths.length })
+                      : clipboard.paths.length === 1
+                        ? t("docs.copyNotice", { name: leaf(clipboard.paths[0]) })
+                        : t("docs.copyNoticeMany", { count: clipboard.paths.length })}
                   </span>
-                  <IconButton icon="close" label={t("docs.cancel")} onClick={() => setCut(undefined)} />
+                  <IconButton icon="close" label={t("docs.cancel")} onClick={() => setClipboard(undefined)} />
                 </div>
               )}
-              {selected.length > 1 && (
-                <div className="docs-row docs-selection ds-surface">
-                  <Button onClick={() => run(prepare("compose", selected))}>
-                    <ActionIcon name="agent" />
-                    {t("docs.compose")} · {selected.length}
-                  </Button>
-                  <IconButton icon="close" label={t("docs.clearSelection")} onClick={() => select([])} />
-                </div>
-              )}
+              {selected.length > 1 && (() => {
+                const textSelected = selected.filter(isText);
+                const trashSelected = topLevelPaths(selected);
+                return (
+                  <div className="docs-row docs-selection ds-surface">
+                    {textSelected.length > 0 ? (
+                      <Button onClick={() => run(prepare("compose", textSelected))}>
+                        <ActionIcon name="agent" />
+                        {t("docs.compose")} · {textSelected.length}
+                      </Button>
+                    ) : (
+                      <span role="status">{t("docs.clipboardCount", { count: selected.length })}</span>
+                    )}
+                    <IconButton
+                      icon="trash"
+                      label={t("docs.trashMany", { count: trashSelected.length })}
+                      onClick={() => show({ kind: "trash", path: trashSelected[0], paths: trashSelected })}
+                    />
+                    <IconButton icon="close" label={t("docs.clearSelection")} onClick={() => select([])} />
+                  </div>
+                );
+              })()}
               {root.git && (
                 <button
                   className="docs-git docs-row"

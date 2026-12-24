@@ -194,7 +194,7 @@ impl LocatedItem {
     }
 }
 
-pub(super) async fn reveal(
+pub(crate) async fn reveal(
     app: &AppHandle,
     path: &Path,
     is_directory: bool,
@@ -219,6 +219,28 @@ async fn on_main_thread<T: Send + 'static>(
     })
     .map_err(|_| UNAVAILABLE)?;
     result.await.map_err(|_| UNAVAILABLE)?
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn paste_clipboard_into_dir(
+    app: &AppHandle,
+    destination: Dir,
+    destination_path: PathBuf,
+) -> Result<PasteResult, String> {
+    let (_, sources) = clipboard_snapshot(app, None).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut result = PasteResult::default();
+        for source in sources {
+            if copy_into(&source, &destination, &destination_path).is_ok() {
+                result.added += 1;
+            } else {
+                result.skipped += 1;
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
 #[cfg(not(feature = "mac-app-store"))]

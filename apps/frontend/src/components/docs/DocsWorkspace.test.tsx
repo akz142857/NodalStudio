@@ -795,3 +795,94 @@ describe("Docs trace recovery and isolation", () => {
     expect(screen.queryByRole("button", { name: "Return to task" })).toBeNull();
   });
 });
+
+describe("Docs Explorer VS Code parity", () => {
+  it("supports nested path creation, copy/paste/duplicate, batch trash, view options, and Collapse All persistence", async () => {
+    const createFile = vi.spyOn(docs, "createFile").mockResolvedValue();
+    const copyEntry = vi.spyOn(docs, "copyEntry").mockResolvedValue("合同/目录.md");
+    const trash = vi.spyOn(docs, "trash").mockResolvedValue();
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => new DOMRect() });
+    onTestFinished(() => {
+      Reflect.deleteProperty(Range.prototype, "getClientRects");
+      Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+    });
+    await openWorkspace([], true);
+
+    // 1. Smart active-folder + nested path creation via inline input ("guides/2026/spec") -> docs.createFile
+    fireEvent.click(screen.getByRole("button", { name: "New File…" }));
+    const field = screen.getByRole("textbox", { name: "New File…" });
+    fireEvent.change(field, { target: { value: "guides/2026/spec" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(createFile).toHaveBeenCalledWith(root, "合同/guides/2026/spec.md", ""));
+
+    // 2. Copy -> Paste into folder + Duplicate
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "目录.md" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+    expect(screen.getByText("Copied 目录.md")).toBeVisible();
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "合同" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+    await waitFor(() => expect(copyEntry).toHaveBeenCalledWith(root, "目录.md", "合同", false));
+
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "目录.md" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Duplicate" }));
+    await waitFor(() => expect(copyEntry).toHaveBeenCalledWith(root, "目录.md", "", true));
+
+    // 3. Batch trash via multi-select + Delete
+    const folderItem = screen.getByRole("treeitem", { name: "合同" });
+    const fileItem = screen.getByRole("treeitem", { name: "目录.md" });
+    fireEvent.click(folderItem);
+    fireEvent.click(fileItem, { shiftKey: true });
+    const tree = screen.getByRole("tree");
+    fireEvent.keyDown(tree, { key: "Delete" });
+    expect(await screen.findByRole("heading", { name: "Move 2 Items to Trash" })).toBeVisible();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Move 2 Items to Trash" }));
+    await waitFor(() => expect(trash).toHaveBeenCalledWith(root, "合同"));
+    await waitFor(() => expect(trash).toHaveBeenCalledWith(root, "目录.md"));
+
+    // 4. View options toggle + persistence & Collapse All
+    fireEvent.click(screen.getByRole("button", { name: "View options" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Show hidden files" }));
+    await waitFor(() =>
+      expect(docs.list).toHaveBeenCalledWith(root, 0, expect.any(Array), undefined, {
+        compactFolders: true,
+        showHidden: true,
+        sortOrder: "name",
+      }),
+    );
+    expect(JSON.parse(localStorage.getItem("nodalstudio:docs:tree-prefs") ?? "{}")).toMatchObject({
+      showHidden: true,
+      compactFolders: true,
+      sortOrder: "name",
+    });
+
+    // Expanding folder persists, Collapse All clears it
+    await waitFor(() => expect(screen.getByRole("tree")).toHaveAttribute("aria-busy", "false"));
+    fireEvent.click(screen.getByRole("treeitem", { name: "合同" }));
+    expect(JSON.parse(localStorage.getItem(`nodalstudio:docs:${root.key}:expanded`) ?? "[]")).toContain("合同");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse All" }));
+    expect(JSON.parse(localStorage.getItem(`nodalstudio:docs:${root.key}:expanded`) ?? "[]")).toEqual([]);
+  });
+
+  it("moves a document into a folder via pointer drag-and-drop", async () => {
+    const move = vi.spyOn(docs, "move").mockResolvedValue();
+    await openWorkspace([], true);
+    const fileItem = screen.getByRole("treeitem", { name: "目录.md" });
+    const folderItem = screen.getByRole("treeitem", { name: "合同" });
+    const origElementFromPoint = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: vi.fn().mockReturnValue(folderItem),
+    });
+    onTestFinished(() => {
+      if (origElementFromPoint) Object.defineProperty(document, "elementFromPoint", origElementFromPoint);
+      else Reflect.deleteProperty(document, "elementFromPoint");
+    });
+
+    fireEvent.pointerDown(fileItem, { button: 0, pointerId: 1, clientX: 10, clientY: 40, pointerType: "mouse" });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 10, clientY: 12 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 10, clientY: 12 });
+
+    await waitFor(() => expect(move).toHaveBeenCalledWith(root, "目录.md", "合同/目录.md"));
+  });
+});

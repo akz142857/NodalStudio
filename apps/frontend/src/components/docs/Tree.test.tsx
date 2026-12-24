@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { docs, type Root } from "../../platform/docs";
+import { usesAppleKeyboard } from "../command-shortcuts";
 import { DocsQuickOpen, Matches, Tree } from "./Tree";
 import { MarkdownContent } from "../code-view/CodeMarkdownPreview";
 import { Media, Preview } from "./Editor";
@@ -269,4 +270,114 @@ it("uses Files line and column notation without sending coordinates to the index
   expect(docs.search).toHaveBeenCalledWith(root, expect.any(String), "合同.md", true, false, expect.any(Function));
   fireEvent.keyDown(field, { key: "Enter" });
   expect(open).toHaveBeenCalledWith("合同.md", 12, 3);
+});
+
+it("renders compact folder segments with visual depths and targets clicked segments for context menus", async () => {
+  const menu = vi.fn();
+  vi.spyOn(docs, "list").mockResolvedValue({
+    total: 2,
+    entries: [
+      { path: "guides/2026/q4", folder: true, compactSegments: ["guides", "2026", "q4"], depth: 0 },
+      { path: "guides/2026/q4/spec.md", folder: false, depth: 1 },
+    ],
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Tree
+        root={root}
+        revision={1}
+        selected={[]}
+        dirtyPaths={new Set(["guides/2026/q4/spec.md"])}
+        cutPaths={new Set(["guides/2026/q4"])}
+        revealParent={vi.fn()}
+        choose={vi.fn()}
+        menu={menu}
+      />
+    </QueryClientProvider>,
+  );
+  const compactRow = await screen.findByRole("treeitem", { name: "guides/2026/q4" });
+  const fileRow = screen.getByRole("treeitem", { name: "spec.md" });
+  expect(compactRow).toHaveAttribute("aria-level", "1");
+  expect(compactRow).toHaveAttribute("data-cut", "true");
+  expect(fileRow).toHaveAttribute("aria-level", "2");
+  expect(fileRow.querySelector(".docs-tree-dirty-dot")).toBeTruthy();
+
+  const prefixSegment = compactRow.querySelector<HTMLElement>('[data-code-folder-path="guides"]')!;
+  expect(prefixSegment).toBeTruthy();
+  fireEvent.contextMenu(prefixSegment);
+  expect(menu).toHaveBeenCalledWith(expect.anything(), { path: "guides", folder: true }, 0);
+});
+
+it("supports Shift range selection, Explorer shortcuts, Type-to-Select, and IME guards", async () => {
+  const onSelectChange = vi.fn();
+  const onShortcutAction = vi.fn();
+  vi.spyOn(docs, "list").mockResolvedValue({
+    total: 3,
+    entries: [
+      { path: "alpha.md", folder: false },
+      { path: "beta", folder: true },
+      { path: "spec.md", folder: false },
+    ],
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Tree
+        root={root}
+        revision={1}
+        selected={["alpha.md", "beta"]}
+        onSelectChange={onSelectChange}
+        onShortcutAction={onShortcutAction}
+        revealParent={vi.fn()}
+        choose={vi.fn()}
+        menu={vi.fn()}
+      />
+    </QueryClientProvider>,
+  );
+  const alpha = await screen.findByRole("treeitem", { name: "alpha.md" });
+  const spec = screen.getByRole("treeitem", { name: "spec.md" });
+  const tree = screen.getByRole("tree");
+  const mod = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
+
+  // Shift+Click range selection covers files and folders alike
+  fireEvent.click(alpha);
+  fireEvent.click(spec, { shiftKey: true });
+  expect(onSelectChange).toHaveBeenCalledWith(["alpha.md", "beta", "spec.md"]);
+
+  // Explorer shortcuts: F2 rename, Cmd/Ctrl+C/X/V, Delete, Cmd/Ctrl+A
+  fireEvent.keyDown(tree, { key: "F2", isComposing: true });
+  expect(onShortcutAction).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(tree, { key: "F2" });
+  expect(onShortcutAction).toHaveBeenCalledWith({
+    kind: "rename",
+    entry: { path: "spec.md", folder: false },
+    row: 2,
+  });
+
+  fireEvent.keyDown(tree, { ...mod, key: "c" });
+  expect(onShortcutAction).toHaveBeenCalledWith({ kind: "copy", paths: ["spec.md"] });
+
+  fireEvent.keyDown(tree, { ...mod, key: "x" });
+  expect(onShortcutAction).toHaveBeenCalledWith({ kind: "cut", paths: ["spec.md"] });
+
+  fireEvent.keyDown(tree, { ...mod, key: "v" });
+  expect(onShortcutAction).toHaveBeenCalledWith({ kind: "paste", targetDir: "" });
+
+  fireEvent.keyDown(tree, { key: "Delete" });
+  expect(onShortcutAction).toHaveBeenCalledWith({ kind: "trash", paths: ["spec.md"] });
+
+  fireEvent.keyDown(tree, { ...mod, key: "a" });
+  expect(onShortcutAction).toHaveBeenCalledWith({
+    kind: "selectAll",
+    paths: ["alpha.md", "beta", "spec.md"],
+  });
+
+  // Type-to-Select quick locate respects IME composition and clears on Escape
+  fireEvent.keyDown(tree, { key: "a", isComposing: true });
+  expect(document.querySelector(".docs-tree-typeahead")).toBeNull();
+  fireEvent.keyDown(tree, { key: "a" });
+  expect(document.querySelector(".docs-tree-typeahead")).toHaveTextContent("a");
+  expect(tree).toHaveAttribute("aria-activedescendant", alpha.id);
+  fireEvent.keyDown(tree, { key: "Escape" });
+  expect(document.querySelector(".docs-tree-typeahead")).toBeNull();
 });
