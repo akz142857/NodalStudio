@@ -92,7 +92,9 @@ impl Tree {
         if let Some(found) = self.dirs.get(path) {
             return Ok(found.clone());
         }
-        let entries = Arc::new(files::list_with_options(dir, path, self.options, &|| false)?);
+        let entries = Arc::new(files::list_with_options(dir, path, self.options, &|| {
+            false
+        })?);
         let bytes: usize = entries.iter().map(|e| e.path.len()).sum();
         if self.entries + entries.len() > files::MAX_ENTRIES
             || self.bytes + bytes > files::MAX_PATH_BYTES
@@ -366,7 +368,10 @@ mod tests {
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0]["path"], "guides/2026/q4");
-        assert_eq!(entries[0]["compactSegments"], json!(["guides", "2026", "q4"]));
+        assert_eq!(
+            entries[0]["compactSegments"],
+            json!(["guides", "2026", "q4"])
+        );
         assert_eq!(entries[0]["depth"], 0);
         assert_eq!(entries[1]["path"], "guides/2026/q4/spec.md");
         assert_eq!(entries[1]["depth"], 1);
