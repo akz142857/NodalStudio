@@ -10,7 +10,73 @@ import {
 } from "../code-view/code-review-tabs";
 import { previewableMediaKind } from "../code-view/code-review-file-types";
 import { DocsProjects } from "./projects";
-import { docs, type Root, type Draft, type DocumentText, type Folder, type TaskSource } from "../../platform/docs";
+import { docs, type DocsSortOrder, type Root, type Draft, type DocumentText, type Folder, type TaskSource } from "../../platform/docs";
+
+export interface DocsTreePrefs {
+  compactFolders: boolean;
+  showHidden: boolean;
+  sortOrder: DocsSortOrder;
+  autoReveal: boolean;
+}
+
+const TREE_PREFS_KEY = "nodalstudio:docs:tree-prefs";
+const DEFAULT_TREE_PREFS: DocsTreePrefs = {
+  compactFolders: true,
+  showHidden: false,
+  sortOrder: "name",
+  autoReveal: true,
+};
+
+export function loadDocsTreePrefs(): DocsTreePrefs {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TREE_PREFS_KEY) ?? "null") as Partial<DocsTreePrefs> | null;
+    if (!raw || typeof raw !== "object") return { ...DEFAULT_TREE_PREFS };
+    return {
+      compactFolders: typeof raw.compactFolders === "boolean" ? raw.compactFolders : DEFAULT_TREE_PREFS.compactFolders,
+      showHidden: typeof raw.showHidden === "boolean" ? raw.showHidden : DEFAULT_TREE_PREFS.showHidden,
+      sortOrder: raw.sortOrder === "modified" || raw.sortOrder === "type" ? raw.sortOrder : "name",
+      autoReveal: typeof raw.autoReveal === "boolean" ? raw.autoReveal : DEFAULT_TREE_PREFS.autoReveal,
+    };
+  } catch {
+    return { ...DEFAULT_TREE_PREFS };
+  }
+}
+
+export function saveDocsTreePrefs(prefs: DocsTreePrefs) {
+  try {
+    localStorage.setItem(TREE_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota failures.
+  }
+}
+
+export function loadDocsExpanded(rootKey: string): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(`nodalstudio:docs:${rootKey}:expanded`) ?? "[]") as unknown;
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((item): item is string => typeof item === "string" && item.length > 0).slice(0, 256);
+  } catch {
+    return [];
+  }
+}
+
+export function saveDocsExpanded(rootKey: string, expanded: readonly string[]) {
+  try {
+    localStorage.setItem(`nodalstudio:docs:${rootKey}:expanded`, JSON.stringify(expanded.slice(0, 256)));
+  } catch {
+    // Ignore storage quota failures.
+  }
+}
+
+/** Drop child paths already covered by an ancestor folder in a multi-selection. */
+export function topLevelPaths(paths: readonly string[]): string[] {
+  const unique = [...new Set(paths.filter(Boolean))].sort((a, b) => a.length - b.length);
+  const kept: string[] = [];
+  for (const path of unique) {
+    if (!kept.some((ancestor) => under(path, ancestor))) kept.push(path);
+  }
+  return kept;
+}
 
 export const leaf = (path: string) => path.split("/").at(-1) ?? path;
 export const parent = (path: string) => path.substring(0, path.lastIndexOf("/"));
@@ -163,6 +229,13 @@ export class Session {
   };
   get pending() {
     return this.busy || this.tabs.some((tab) => tab.dirty || tab.saving);
+  }
+  get dirtyPaths(): ReadonlySet<string> {
+    const set = new Set<string>();
+    for (const tab of this.tabs) {
+      if (tab.dirty) set.add(tab.path);
+    }
+    return set;
   }
   get key() {
     return "nodalstudio:docs:" + this.root?.key;
@@ -542,30 +615,57 @@ export class Session {
     }
   }
   async manage(path: string, target?: string) {
+    return this.manageBatch([{ path, target }]);
+  }
+
+  async manageBatch(operations: readonly { path: string; target?: string }[]) {
+    if (operations.length === 0) return;
     if (!(await this.flush()) || this.pending) throw new Error("pending");
     this.busy = true;
     this.emit();
     try {
-      if (target) await docs.move(this.root!, path, target);
-      else await docs.trash(this.root!, path);
-      for (const [name, width] of [...this.widths]) {
-        if (!under(name, path)) continue;
-        this.widths.delete(name);
-        if (target) this.widths.set(target + name.slice(path.length), width);
+      for (const { path, target } of operations) {
+        if (target) await docs.move(this.root!, path, target);
+        else await docs.trash(this.root!, path);
+        for (const [name, width] of [...this.widths]) {
+          if (!under(name, path)) continue;
+          this.widths.delete(name);
+          if (target) this.widths.set(target + name.slice(path.length), width);
+        }
+        if (target) {
+          this.tabState = renameFileTabs(this.tabState, (name) =>
+            under(name, path) ? target + name.slice(path.length) : name,
+          );
+        }
+        for (const tab of [...this.tabs]) {
+          if (!under(tab.path, path)) continue;
+          if (target) tab.path = target + tab.path.slice(path.length);
+          else await this.close(tab);
+        }
       }
       this.persistWidths();
-      if (target) {
-        this.tabState = renameFileTabs(this.tabState, (name) =>
-          under(name, path) ? target + name.slice(path.length) : name,
-        );
-      }
-      for (const tab of [...this.tabs]) {
-        if (!under(tab.path, path)) continue;
-        if (target) tab.path = target + tab.path.slice(path.length);
-        else await this.close(tab);
-      }
       this.persist();
       this.refresh++;
+    } finally {
+      this.busy = false;
+      this.emit();
+    }
+  }
+
+  async copyEntries(sources: readonly string[], targetDir: string, duplicate = false): Promise<string[]> {
+    const top = topLevelPaths(sources);
+    if (top.length === 0 || !this.root) return [];
+    if (!(await this.flush()) || this.pending) throw new Error("pending");
+    this.busy = true;
+    this.emit();
+    const created: string[] = [];
+    try {
+      for (const source of top) {
+        const dest = await docs.copyEntry(this.root, source, targetDir, duplicate);
+        created.push(dest);
+      }
+      this.refresh++;
+      return created;
     } finally {
       this.busy = false;
       this.emit();

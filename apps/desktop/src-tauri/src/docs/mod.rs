@@ -319,19 +319,41 @@ pub(crate) async fn docs_open(
     .map_err(|_| "access")?
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Action {
     List {
         offset: usize,
         expanded: Vec<String>,
+        #[serde(default = "default_true", rename = "compactFolders")]
+        compact_folders: bool,
+        #[serde(default, rename = "showHidden")]
+        show_hidden: bool,
+        #[serde(default, rename = "sortOrder")]
+        sort_order: files::SortOrder,
     },
     Read,
     Media,
     OpenPdf,
+    OpenExternal,
+    Reveal,
     Revision,
     Close,
     Mkdir,
+    CreateFile {
+        text: String,
+    },
+    CopyEntry {
+        #[serde(rename = "targetDir")]
+        target_dir: String,
+        #[serde(default)]
+        duplicate: bool,
+    },
+    PasteFinder,
     Trash,
     Move {
         target: String,
@@ -407,6 +429,112 @@ fn open_pdf(dir: &cap_std::fs::Dir, root: &std::path::Path, path: &str) -> Resul
     crate::code_view::files::open_in_default_editor(&root.join(path)).map_err(|_| "media".into())
 }
 
+async fn reveal_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Value, String> {
+    let (full, is_dir) = {
+        let state = app.state::<Workspace>();
+        let slot = state.current.lock().map_err(|_| "access")?;
+        let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
+        let (repo, _) = Repository::open_directory(&s.grant.path, Some(&s.grant.identity))
+            .map_err(|_| "access")?;
+        if path.is_empty() {
+            (s.grant.path.clone(), true)
+        } else {
+            let rel = files::valid(path)?;
+            let meta = repo.dir.symlink_metadata(&rel).map_err(|_| "missing")?;
+            let full = s.grant.path.join(&rel);
+            if full.canonicalize().map_err(|_| "missing")? != full {
+                return Err("invalid".into());
+            }
+            (full, meta.is_dir())
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        crate::code_view::finder::reveal(app, &full, is_dir).await?;
+        Ok(Value::Null)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let target = full;
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new("explorer.exe");
+            if is_dir {
+                cmd.arg(&target);
+            } else {
+                cmd.arg("/select,").arg(&target);
+            }
+            cmd.spawn().map_err(|_| "access".to_owned())?;
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| "access")??;
+        Ok(Value::Null)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let target = if is_dir {
+            full
+        } else {
+            full.parent().unwrap_or(&full).to_path_buf()
+        };
+        crate::code_view::files::open_in_default_editor(&target).map_err(|_| "access")?;
+        Ok(Value::Null)
+    }
+}
+
+#[cfg_attr(
+    not(all(target_os = "macos", not(feature = "mac-app-store"))),
+    allow(clippy::unused_async)
+)]
+async fn paste_finder_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Value, String> {
+    #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+    {
+        let (destination, dest_path, search, revision) = {
+            let state = app.state::<Workspace>();
+            let slot = state.current.lock().map_err(|_| "access")?;
+            let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
+            let (repo, _) = Repository::open_directory(&s.grant.path, Some(&s.grant.identity))
+                .map_err(|_| "access")?;
+            let rel =
+                crate::code_view::files::relative_path(path, true).map_err(|_| "invalid")?;
+            let destination = crate::code_view::files::open_nested_directory(&repo.dir, &rel)
+                .map_err(|_| "missing")?;
+            let dest_path = s
+                .grant
+                .path
+                .join(&rel)
+                .canonicalize()
+                .map_err(|_| "missing")?;
+            (destination, dest_path, s.search.clone(), s.revision.clone())
+        };
+        let result =
+            crate::code_view::finder::paste_clipboard_into_dir(app, destination, dest_path)
+                .await?;
+        search.invalidate(None);
+        revision.fetch_add(1, Ordering::Release);
+        Ok(json!(result))
+    }
+    #[cfg(not(all(target_os = "macos", not(feature = "mac-app-store"))))]
+    {
+        let _ = (app, id, path);
+        Err("unavailable".into())
+    }
+}
+
+fn open_external_file(dir: &cap_std::fs::Dir, root: &Path, path: &str) -> Result<(), String> {
+    let rel = files::valid(path)?;
+    let meta = dir.symlink_metadata(&rel).map_err(|_| "missing")?;
+    if !meta.is_file() {
+        return Err("invalid".into());
+    }
+    let full = root.join(&rel);
+    if full.canonicalize().map_err(|_| "missing")? != full {
+        return Err("invalid".into());
+    }
+    crate::code_view::files::open_in_default_editor(&full).map_err(|_| "access".to_owned())
+}
+
+#[allow(clippy::too_many_lines)]
 #[tauri::command]
 pub(crate) async fn docs_action(
     app: AppHandle,
@@ -414,6 +542,12 @@ pub(crate) async fn docs_action(
     path: String,
     action: Action,
 ) -> Result<Value, String> {
+    if matches!(action, Action::Reveal) {
+        return reveal_action(&app, id, &path).await;
+    }
+    if matches!(action, Action::PasteFinder) {
+        return paste_finder_action(&app, id, &path).await;
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Workspace>();
         let mut slot = state.current.lock().map_err(|_| "access")?;
@@ -429,7 +563,14 @@ pub(crate) async fn docs_action(
         if matches!(action, Action::Drafts | Action::Draft { .. }) {
             return drafts(&app, s.grant.id, &path, action);
         }
-        if let Action::List { offset, expanded } = action {
+        if let Action::List {
+            offset,
+            expanded,
+            compact_folders,
+            show_hidden,
+            sort_order,
+        } = action
+        {
             let grant = s.grant.clone();
             let tree = s.tree.clone();
             let revision = s.revision.load(Ordering::Acquire);
@@ -441,7 +582,18 @@ pub(crate) async fn docs_action(
             if !watching {
                 *cache = tree::Tree::default();
             }
-            return cache.page(&repo.dir, revision, offset, &expanded, &path);
+            return cache.page(
+                &repo.dir,
+                revision,
+                offset,
+                &expanded,
+                &path,
+                files::ListOptions {
+                    show_hidden,
+                    compact_folders,
+                    sort_order,
+                },
+            );
         }
         let root = &s.grant.path;
         let (repo, _) =
@@ -452,6 +604,10 @@ pub(crate) async fn docs_action(
             Action::Media => return files::media(dir, &path),
             Action::OpenPdf => {
                 open_pdf(dir, root, &path)?;
+            }
+            Action::OpenExternal => {
+                open_external_file(dir, root, &path)?;
+                return Ok(Value::Null);
             }
             #[cfg(not(feature = "mac-app-store"))]
             Action::ProposalBaseline { project } => {
@@ -469,6 +625,16 @@ pub(crate) async fn docs_action(
                 ));
             }
             Action::Mkdir => files::mkdir(dir, &path)?,
+            Action::CreateFile { text } => files::create_file(dir, &path, &text)?,
+            Action::CopyEntry {
+                target_dir,
+                duplicate,
+            } => {
+                let created = files::copy_entry(dir, &path, &target_dir, duplicate)?;
+                s.search.invalidate(None);
+                s.revision.fetch_add(1, Ordering::Release);
+                return Ok(json!(created));
+            }
             Action::Move { target } => {
                 files::change(dir, root, &path, Some(&target))?;
                 let _ = links::moved(&app, s.grant.id, &path, &target);

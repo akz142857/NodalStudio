@@ -993,7 +993,16 @@ mod tests {
         let mut tree = super::super::tree::Tree::default();
         for offset in [0, 50000, 99999] {
             let start = std::time::Instant::now();
-            let result = tree.page(&dir, 0, offset, &[], "资料-99999.md").unwrap();
+            let result = tree
+                .page(
+                    &dir,
+                    0,
+                    offset,
+                    &[],
+                    "资料-99999.md",
+                    files::ListOptions::default(),
+                )
+                .unwrap();
             eprintln!(
                 "Tree offset={offset} took {:?}, total={}",
                 start.elapsed(),

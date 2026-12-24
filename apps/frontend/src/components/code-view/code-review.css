@@ -738,10 +738,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--ds-on-accent);
-  background: var(--ds-accent-fill);
-  border-radius: var(--ds-radius-control);
-  padding: 4px 8px;
+  background: color-mix(in srgb, var(--ds-accent-fill) 92%, transparent);
+  border-radius: var(--ds-radius-pill);
+  padding: 3px 10px;
   font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-medium);
+  box-shadow: var(--ds-shadow-popover);
 }
 .code-review-file-list [data-code-move-path] {
   -webkit-user-drag: none;

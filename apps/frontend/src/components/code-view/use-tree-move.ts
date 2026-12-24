@@ -5,19 +5,31 @@ export function canMoveInto(source: string, folder: string) {
   return folder !== parent && folder !== source && !folder.startsWith(source + "/");
 }
 
-function destination(list: HTMLElement, source: string, hit: Element | null) {
+function destination(list: HTMLElement, sources: readonly string[], hit: Element | null) {
   if (!hit || !list.contains(hit)) return;
   const row = hit.closest<HTMLElement>("[data-code-drop-folder]");
   const segment = row && hit.closest<HTMLElement>("[data-code-folder-path]");
   const root = hit === list || hit.closest("[data-tree-root-drop]");
   const folder = root ? "" : segment?.dataset.codeFolderPath ?? row?.dataset.codeDropFolder;
-  if (folder === undefined || !canMoveInto(source, folder)) return;
+  if (folder === undefined || !sources.some((source) => canMoveInto(source, folder))) return;
+  if (sources.some((source) => folder === source || folder.startsWith(source + "/"))) return;
   return { folder, row, highlight: segment ?? row ?? list };
+}
+
+export interface UseTreeMoveOptions {
+  resolveSources?: (source: string) => string[];
+  moveMany?: (sources: string[], folder: string) => void;
+  formatMultiLabel?: (count: number) => string;
 }
 
 // Use pointer events like the tab bar. Only a press inside this tree can
 // initiate a move; there is no external drag payload to trust.
-export function useTreeMove(enabled: boolean, expand: (folder: string) => void, move: (source: string, folder: string) => void) {
+export function useTreeMove(
+  enabled: boolean,
+  expand: (folder: string) => void,
+  move: (source: string, folder: string) => void,
+  options?: UseTreeMoveOptions,
+) {
   const cancel = useRef<(() => void) | undefined>(undefined);
   const dragged = useRef(false);
   useEffect(() => () => cancel.current?.(), [enabled]);
@@ -30,6 +42,8 @@ export function useTreeMove(enabled: boolean, expand: (folder: string) => void, 
     if (!hit || !hit.dataset.codeMovePath) return;
     const item = hit;
     const source = hit.dataset.codeMovePath;
+    const resolved = options?.resolveSources?.(source);
+    const sources = resolved && resolved.length > 0 ? resolved : [source];
     const list = event.currentTarget;
     const { pointerId, clientX, clientY } = event;
     let highlight: HTMLElement | undefined;
@@ -47,7 +61,7 @@ export function useTreeMove(enabled: boolean, expand: (folder: string) => void, 
     }
     function updateTarget() {
       const hit = document.elementFromPoint(x, y);
-      const target = destination(list, source, hit);
+      const target = destination(list, sources, hit);
       if (highlight === target?.highlight) return;
       clearTarget();
       if (!target) return;
@@ -87,11 +101,13 @@ export function useTreeMove(enabled: boolean, expand: (folder: string) => void, 
         dragged.current = true;
         list.setPointerCapture?.(pointerId);
         item.dataset.treeDragging = "";
-        if (canMoveInto(source, "")) list.dataset.treeCanRoot = "";
+        if (sources.some((entry) => canMoveInto(entry, ""))) list.dataset.treeCanRoot = "";
         ghost = document.createElement("div");
         ghost.className = "code-tree-move-ghost";
         ghost.style.transform = "translateX(-100%)";
-        ghost.textContent = source.slice(source.lastIndexOf("/") + 1);
+        ghost.textContent = sources.length > 1
+          ? (options?.formatMultiLabel?.(sources.length) ?? `${sources.length} items`)
+          : source.slice(source.lastIndexOf("/") + 1);
         ghost.setAttribute("aria-hidden", "true");
         document.body.append(ghost);
       }
@@ -119,9 +135,14 @@ export function useTreeMove(enabled: boolean, expand: (folder: string) => void, 
     }
     function onUp(e: PointerEvent) {
       if (e.pointerId !== pointerId) return;
-      const target = ghost && destination(list, source, document.elementFromPoint(e.clientX, e.clientY));
+      const target = ghost && destination(list, sources, document.elementFromPoint(e.clientX, e.clientY));
       reset();
-      if (target) move(source, target.folder);
+      if (!target) return;
+      if (sources.length > 1 && options?.moveMany) {
+        options.moveMany(sources, target.folder);
+      } else {
+        move(source, target.folder);
+      }
     }
     cancel.current = reset;
     window.addEventListener("pointermove", onMove);

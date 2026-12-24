@@ -1,4 +1,4 @@
-use super::{Path, PathBuf, Serialize, Value, json};
+use super::{Deserialize, Path, PathBuf, Serialize, Value, json};
 use crate::code_view::files::{
     compare_file_names, open_nested_directory, open_regular_file_nofollow, read_document_media,
     relative_path,
@@ -6,7 +6,9 @@ use crate::code_view::files::{
 use crate::text_file::{self, Document, MAX_TEXT, publish_new};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cap_fs_ext::MetadataExt;
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, OpenOptions};
+use std::io;
+use std::time::UNIX_EPOCH;
 
 pub(super) fn is_text(path: &str) -> bool {
     matches!(
@@ -94,15 +96,212 @@ pub(super) fn save(
     text_file::save(&folder, &name, text, expected, MAX_TEXT)
 }
 
+fn ensure_parent_dirs(dir: &Dir, relative: &Path) -> Result<(Dir, String), String> {
+    let mut current = dir.try_clone().map_err(|_| "access")?;
+    let parent_rel = relative.parent().ok_or("invalid")?;
+    for component in parent_rel.components() {
+        let name = component.as_os_str();
+        match current.symlink_metadata(name) {
+            Ok(meta) if meta.is_dir() => {
+                current = current.open_dir(name).map_err(|_| "access")?;
+            }
+            Ok(_) => return Err("invalid".into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                current.create_dir(name).map_err(|_| "write")?;
+                current = current.open_dir(name).map_err(|_| "access")?;
+            }
+            Err(_) => return Err("access".into()),
+        }
+    }
+    let name = relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid")?
+        .to_owned();
+    Ok((current, name))
+}
+
+pub(super) fn create_file(dir: &Dir, path: &str, text: &str) -> Result<(), String> {
+    if !is_text(path) || text.contains('\0') {
+        return Err("invalid".into());
+    }
+    let relative = valid(path)?;
+    let (parent_dir, name) = ensure_parent_dirs(dir, &relative)?;
+    text_file::save(&parent_dir, &name, text, None, MAX_TEXT)?;
+    Ok(())
+}
+
 pub(super) fn mkdir(dir: &Dir, path: &str) -> Result<(), String> {
-    let (parent, name) = parent(dir, path)?;
-    parent.create_dir(name).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
+    let relative = valid(path)?;
+    let (parent_dir, name) = ensure_parent_dirs(dir, &relative)?;
+    parent_dir.create_dir(name).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
             "exists".into()
         } else {
             "write".into()
         }
     })
+}
+
+const MAX_COPY_ENTRIES: usize = 10_000;
+const MAX_COPY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_COPY_DEPTH: usize = 64;
+
+struct CopyBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+fn copy_candidate_name(name: &str, is_dir: bool, attempt: usize) -> String {
+    if attempt == 0 {
+        return name.to_owned();
+    }
+    let (stem, ext) = if is_dir {
+        (name, None)
+    } else {
+        match name.rfind('.') {
+            Some(dot) if dot > 0 => (&name[..dot], Some(&name[dot..])),
+            _ => (name, None),
+        }
+    };
+    let suffix = if attempt == 1 {
+        " copy".to_owned()
+    } else {
+        format!(" copy {attempt}")
+    };
+    match ext {
+        Some(ext) => format!("{stem}{suffix}{ext}"),
+        None => format!("{stem}{suffix}"),
+    }
+}
+
+fn copy_recursive(
+    src_dir: &Dir,
+    src_name: &str,
+    dst_dir: &Dir,
+    dst_name: &str,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> Result<(), String> {
+    if depth > MAX_COPY_DEPTH || src_name.eq_ignore_ascii_case(".git") {
+        return Err("invalid".into());
+    }
+    if budget.entries == 0 {
+        return Err("large".into());
+    }
+    budget.entries -= 1;
+    let meta = src_dir.symlink_metadata(src_name).map_err(|_| "missing")?;
+    if meta.is_dir() {
+        let child_src = src_dir.open_dir(src_name).map_err(|_| "access")?;
+        if child_src.symlink_metadata(".git").is_ok() {
+            return Err("invalid".into());
+        }
+        dst_dir.create_dir(dst_name).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                "exists".to_owned()
+            } else {
+                "write".to_owned()
+            }
+        })?;
+        let child_dst = dst_dir.open_dir(dst_name).map_err(|_| "write")?;
+        for entry in child_src.entries().map_err(|_| "access")? {
+            let entry = entry.map_err(|_| "access")?;
+            let Ok(child_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if child_name.eq_ignore_ascii_case(".git") || child_name.starts_with(".nodal-doc-") {
+                continue;
+            }
+            copy_recursive(
+                &child_src,
+                &child_name,
+                &child_dst,
+                &child_name,
+                depth + 1,
+                budget,
+            )?;
+        }
+        Ok(())
+    } else if meta.is_file() && meta.nlink() == 1 {
+        let (reader, opened_meta) =
+            open_regular_file_nofollow(src_dir, Path::new(src_name), budget.bytes)
+                .map_err(|_| "access")?;
+        if opened_meta.len() > budget.bytes {
+            return Err("large".into());
+        }
+        let mut writer = dst_dir
+            .open_with(dst_name, OpenOptions::new().write(true).create_new(true))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    "exists".to_owned()
+                } else {
+                    "write".to_owned()
+                }
+            })?;
+        let mut limited = io::Read::take(reader, budget.bytes.saturating_add(1));
+        let copied = io::copy(&mut limited, &mut writer).map_err(|_| "write")?;
+        if copied > budget.bytes {
+            let _ = dst_dir.remove_file(dst_name);
+            return Err("large".into());
+        }
+        budget.bytes -= copied;
+        Ok(())
+    } else {
+        Err("invalid".into())
+    }
+}
+
+pub(super) fn copy_entry(
+    dir: &Dir,
+    source_path: &str,
+    target_dir: &str,
+    duplicate: bool,
+) -> Result<String, String> {
+    let (src_parent, src_name) = parent(dir, source_path)?;
+    let meta = src_parent
+        .symlink_metadata(&src_name)
+        .map_err(|_| "missing")?;
+    if !(meta.is_dir() || (meta.is_file() && meta.nlink() == 1)) {
+        return Err("invalid".into());
+    }
+    if meta.is_dir()
+        && (target_dir == source_path || target_dir.starts_with(&format!("{source_path}/")))
+    {
+        return Err("invalid".into());
+    }
+    let dest_rel = relative_path(target_dir, true).map_err(|_| "invalid")?;
+    let dest_dir = open_nested_directory(dir, &dest_rel).map_err(|_| "missing")?;
+    let same_dir = source_path.rsplit_once('/').map_or("", |p| p.0) == target_dir;
+    let start_attempt = usize::from(duplicate || same_dir);
+    for attempt in start_attempt..1000 {
+        let candidate = copy_candidate_name(&src_name, meta.is_dir(), attempt);
+        if dest_dir.symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        let mut budget = CopyBudget {
+            entries: MAX_COPY_ENTRIES,
+            bytes: MAX_COPY_BYTES,
+        };
+        match copy_recursive(&src_parent, &src_name, &dest_dir, &candidate, 0, &mut budget) {
+            Ok(()) => {
+                return Ok(if target_dir.is_empty() {
+                    candidate
+                } else {
+                    format!("{target_dir}/{candidate}")
+                });
+            }
+            Err(err) if err == "exists" => {}
+            Err(err) => {
+                if meta.is_dir() {
+                    let _ = dest_dir.remove_dir_all(&candidate);
+                } else {
+                    let _ = dest_dir.remove_file(&candidate);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err("exists".into())
 }
 pub(super) fn change(
     dir: &Dir,
@@ -147,25 +346,89 @@ pub(super) fn change(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SortOrder {
+    #[default]
+    Name,
+    Modified,
+    Type,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ListOptions {
+    pub show_hidden: bool,
+    pub compact_folders: bool,
+    pub sort_order: SortOrder,
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Entry {
     pub path: String,
     pub folder: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_segments: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
+    #[serde(skip)]
+    pub modified_ms: u64,
 }
 pub(super) const MAX_ENTRIES: usize = 200_000;
 pub(super) const MAX_PATH_BYTES: usize = 64 * 1024 * 1024;
-pub(super) fn list(dir: &Dir, path: &str) -> Result<Vec<Entry>, String> {
-    list_cancellable(dir, path, &|| false)
+
+fn file_ext(leaf: &str) -> &str {
+    leaf.rfind('.')
+        .filter(|&i| i > 0)
+        .map_or("", |i| &leaf[i + 1..])
 }
+
+pub(super) fn compare_entries(a: &Entry, b: &Entry, sort_order: SortOrder) -> std::cmp::Ordering {
+    let a_leaf = a.path.rsplit_once('/').map_or(a.path.as_str(), |(_, n)| n);
+    let b_leaf = b.path.rsplit_once('/').map_or(b.path.as_str(), |(_, n)| n);
+    b.folder.cmp(&a.folder).then_with(|| match sort_order {
+        SortOrder::Name => compare_file_names(a_leaf, b_leaf),
+        SortOrder::Modified => b
+            .modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| compare_file_names(a_leaf, b_leaf)),
+        SortOrder::Type => {
+            if a.folder {
+                compare_file_names(a_leaf, b_leaf)
+            } else {
+                compare_file_names(file_ext(a_leaf), file_ext(b_leaf))
+                    .then_with(|| compare_file_names(a_leaf, b_leaf))
+            }
+        }
+    })
+}
+
 pub(super) fn list_cancellable(
     dir: &Dir,
     path: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<Entry>, String> {
+    list_with_options(
+        dir,
+        path,
+        ListOptions {
+            show_hidden: true,
+            compact_folders: false,
+            sort_order: SortOrder::Name,
+        },
+        cancelled,
+    )
+}
+pub(super) fn list_with_options(
+    dir: &Dir,
+    path: &str,
+    options: ListOptions,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<Entry>, String> {
     let mut bytes = 0;
     let relative = relative_path(path, true).map_err(|_| "invalid")?;
     let folder = open_nested_directory(dir, &relative).map_err(|_| "missing")?;
+    let need_mtime = options.sort_order == SortOrder::Modified;
     let mut entries = vec![];
     for entry in folder.entries().map_err(|_| "missing")? {
         if cancelled() {
@@ -175,6 +438,9 @@ pub(super) fn list_cancellable(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        if name.starts_with(".nodal-doc-") || (!options.show_hidden && name.starts_with('.')) {
+            continue;
+        }
         let child = if path.is_empty() {
             name
         } else {
@@ -187,24 +453,31 @@ pub(super) fn list_cancellable(
             continue;
         };
         if kind.is_dir() || kind.is_file() {
+            let modified_ms = if need_mtime {
+                entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             bytes += child.len();
             entries.push(Entry {
                 path: child,
                 folder: kind.is_dir(),
+                compact_segments: None,
+                depth: None,
+                modified_ms,
             });
         }
         if entries.len() > MAX_ENTRIES || bytes > MAX_PATH_BYTES {
             return Err("large".into());
         }
     }
-    // Preserve folder-first, VS Code-style natural case-insensitive order.
-    entries.sort_unstable_by(|a, b| {
-        let a_leaf = a.path.rsplit_once('/').map_or(a.path.as_str(), |(_, n)| n);
-        let b_leaf = b.path.rsplit_once('/').map_or(b.path.as_str(), |(_, n)| n);
-        b.folder
-            .cmp(&a.folder)
-            .then_with(|| compare_file_names(a_leaf, b_leaf))
-    });
+    entries.sort_unstable_by(|a, b| compare_entries(a, b, options.sort_order));
     Ok(entries)
 }
 
@@ -323,5 +596,29 @@ mod tests {
             assert!(read(&dir, "link/b.md").is_err());
             assert!(change(&dir, temp.path(), "link", None).is_err());
         }
+    }
+
+    #[test]
+    fn nested_create_and_safe_copy_with_conflict_suffixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        create_file(&dir, "guides/2026/spec.md", "hello").unwrap();
+        assert_eq!(read(&dir, "guides/2026/spec.md").unwrap().text, "hello");
+        assert!(create_file(&dir, "guides/2026/spec.md", "dup").is_err());
+        mkdir(&dir, "archive/q1/notes").unwrap();
+
+        let dup1 = copy_entry(&dir, "guides/2026/spec.md", "guides/2026", true).unwrap();
+        assert_eq!(dup1, "guides/2026/spec copy.md");
+        let dup2 = copy_entry(&dir, "guides/2026/spec.md", "guides/2026", true).unwrap();
+        assert_eq!(dup2, "guides/2026/spec copy 2.md");
+
+        let copied_dir = copy_entry(&dir, "guides", "archive/q1", false).unwrap();
+        assert_eq!(copied_dir, "archive/q1/guides");
+        assert_eq!(
+            read(&dir, "archive/q1/guides/2026/spec.md").unwrap().text,
+            "hello"
+        );
+        // Copying a directory into itself is rejected.
+        assert!(copy_entry(&dir, "guides", "guides/2026", false).is_err());
     }
 }

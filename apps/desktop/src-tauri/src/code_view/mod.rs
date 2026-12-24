@@ -12,7 +12,7 @@ mod file_index;
 )]
 pub(crate) mod files;
 #[cfg(target_os = "macos")]
-mod finder;
+pub(crate) mod finder;
 #[cfg_attr(
     feature = "mac-app-store",
     allow(

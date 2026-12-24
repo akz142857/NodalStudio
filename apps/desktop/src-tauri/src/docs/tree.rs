@@ -2,24 +2,29 @@
 use super::{Value, files, json};
 use crate::code_view::files::compare_file_names;
 use cap_std::fs::Dir;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const PAGE: usize = 128;
 const MAX_EXPANDED: usize = 256;
+const MAX_COMPACT_DEPTH: usize = 16;
+
 #[derive(Default)]
 pub(super) struct Tree {
     revision: u64,
+    options: files::ListOptions,
     dirs: HashMap<String, Arc<Vec<files::Entry>>>,
     entries: usize,
     bytes: usize,
 }
+
 struct Window<'a> {
     offset: usize,
     rows: Vec<Value>,
     total: usize,
     focus: &'a str,
     position: Option<usize>,
+    expanded: HashSet<&'a str>,
     children: HashMap<&'a str, Vec<&'a str>>,
 }
 
@@ -32,7 +37,15 @@ impl Window<'_> {
             .extend(segment[start..start + take].iter().map(|e| json!(e)));
         self.total += segment.len();
     }
+
+    fn append_one(&mut self, entry: &files::Entry) {
+        if self.total >= self.offset && self.rows.len() < PAGE {
+            self.rows.push(json!(entry));
+        }
+        self.total += 1;
+    }
 }
+
 impl Tree {
     pub(super) fn page(
         &mut self,
@@ -41,13 +54,15 @@ impl Tree {
         offset: usize,
         expanded: &[String],
         focus: &str,
+        options: files::ListOptions,
     ) -> Result<Value, String> {
         if expanded.len() > MAX_EXPANDED || offset > files::MAX_ENTRIES {
             return Err("treeLimit".into());
         }
-        if revision != self.revision {
+        if revision != self.revision || options != self.options {
             *self = Self {
                 revision,
+                options,
                 ..Default::default()
             };
         }
@@ -57,56 +72,137 @@ impl Tree {
             position: None,
             rows: vec![],
             total: 0,
+            expanded: HashSet::new(),
             children: HashMap::new(),
         };
         for path in expanded {
             files::valid(path)?;
+            window.expanded.insert(path.as_str());
             window
                 .children
                 .entry(path.rsplit_once('/').map_or("", |v| v.0))
                 .or_default()
                 .push(path);
         }
-        self.walk(dir, "", &mut window)?;
+        self.walk(dir, "", 0, &mut window)?;
         Ok(json!({"total":window.total,"entries":window.rows,"position":window.position}))
     }
-    fn walk(&mut self, dir: &Dir, path: &str, window: &mut Window<'_>) -> Result<(), String> {
-        let entries = if let Some(found) = self.dirs.get(path) {
-            found.clone()
-        } else {
-            let entries = Arc::new(files::list(dir, path)?);
-            let bytes: usize = entries.iter().map(|e| e.path.len()).sum();
-            if self.entries + entries.len() > files::MAX_ENTRIES
-                || self.bytes + bytes > files::MAX_PATH_BYTES
-                || self.dirs.len() >= 512
-            {
-                self.dirs.clear();
-                self.entries = 0;
-                self.bytes = 0;
+
+    fn load_dir(&mut self, dir: &Dir, path: &str) -> Result<Arc<Vec<files::Entry>>, String> {
+        if let Some(found) = self.dirs.get(path) {
+            return Ok(found.clone());
+        }
+        let entries = Arc::new(files::list_with_options(dir, path, self.options, &|| false)?);
+        let bytes: usize = entries.iter().map(|e| e.path.len()).sum();
+        if self.entries + entries.len() > files::MAX_ENTRIES
+            || self.bytes + bytes > files::MAX_PATH_BYTES
+            || self.dirs.len() >= 512
+        {
+            self.dirs.clear();
+            self.entries = 0;
+            self.bytes = 0;
+        }
+        self.entries += entries.len();
+        self.bytes += bytes;
+        self.dirs.insert(path.to_owned(), entries.clone());
+        Ok(entries)
+    }
+
+    fn compact_entry(&mut self, dir: &Dir, entry: &files::Entry) -> Result<files::Entry, String> {
+        if !self.options.compact_folders || !entry.folder {
+            return Ok(entry.clone());
+        }
+        let mut current = entry.path.clone();
+        let first_leaf = entry
+            .path
+            .rsplit_once('/')
+            .map_or(entry.path.as_str(), |(_, n)| n);
+        let mut segments = vec![first_leaf.to_owned()];
+        for _ in 0..MAX_COMPACT_DEPTH {
+            let children = self.load_dir(dir, &current)?;
+            let [only] = children.as_slice() else {
+                break;
+            };
+            if !only.folder {
+                break;
             }
-            self.entries += entries.len();
-            self.bytes += bytes;
-            self.dirs.insert(path.to_owned(), entries.clone());
-            entries
-        };
+            let leaf = only
+                .path
+                .rsplit_once('/')
+                .map_or(only.path.as_str(), |(_, n)| n);
+            segments.push(leaf.to_owned());
+            current.clone_from(&only.path);
+        }
+        if segments.len() <= 1 {
+            return Ok(entry.clone());
+        }
+        let mut compacted = entry.clone();
+        compacted.path = current;
+        compacted.compact_segments = Some(segments);
+        Ok(compacted)
+    }
+
+    fn walk(
+        &mut self,
+        dir: &Dir,
+        path: &str,
+        depth: usize,
+        window: &mut Window<'_>,
+    ) -> Result<(), String> {
+        let entries = self.load_dir(dir, path)?;
         if window.total + entries.len() > files::MAX_ENTRIES {
             return Err("large".into());
         }
-        // Folder breadcrumbs and file selections both use the same sorted snapshot.
-        // Resolve the local index once, then count only expanded siblings before it.
+
+        if self.options.compact_folders {
+            let focus = window.focus;
+            for entry in entries.iter() {
+                let mut display = self.compact_entry(dir, entry)?;
+                display.depth = Some(depth);
+                let matches_focus = !focus.is_empty()
+                    && (display.path == focus
+                        || (display.compact_segments.is_some()
+                            && focus.starts_with(&entry.path)
+                            && (focus == entry.path
+                                || (focus.as_bytes().get(entry.path.len()) == Some(&b'/')
+                                    && display.path.starts_with(focus)
+                                    && display.path.as_bytes().get(focus.len()) == Some(&b'/')))));
+                if matches_focus {
+                    window.position = Some(window.total);
+                }
+                window.append_one(&display);
+                if display.folder && window.expanded.contains(display.path.as_str()) {
+                    self.walk(dir, &display.path, depth + 1, window)?;
+                }
+            }
+            if window.total > files::MAX_ENTRIES {
+                return Err("large".into());
+            }
+            return Ok(());
+        }
+
+        // Non-compact fast path: preserve O(log N) binary search for Name order
+        // and slice appends so 200k-entry directories stay bounded and instant.
+        let use_binary = self.options.sort_order == files::SortOrder::Name;
         let locate = |name: &str, file: bool| {
-            let target_leaf = name.rsplit_once('/').map_or(name, |(_, leaf)| leaf);
-            entries
-                .binary_search_by(|entry| {
-                    let entry_leaf = entry
-                        .path
-                        .rsplit_once('/')
-                        .map_or(entry.path.as_str(), |(_, leaf)| leaf);
-                    (!entry.folder)
-                        .cmp(&file)
-                        .then_with(|| compare_file_names(entry_leaf, target_leaf))
-                })
-                .ok()
+            if use_binary {
+                let target_leaf = name.rsplit_once('/').map_or(name, |(_, leaf)| leaf);
+                entries
+                    .binary_search_by(|entry| {
+                        let entry_leaf = entry
+                            .path
+                            .rsplit_once('/')
+                            .map_or(entry.path.as_str(), |(_, leaf)| leaf);
+                        (!entry.folder)
+                            .cmp(&file)
+                            .then_with(|| compare_file_names(entry_leaf, target_leaf))
+                    })
+                    .ok()
+            } else {
+                entries
+                    .iter()
+                    .position(|entry| entry.folder != file && entry.path == name)
+            }
         };
         let focus = window.focus;
         let local = if !focus.is_empty() && focus.rsplit_once('/').map_or("", |pair| pair.0) == path
@@ -128,7 +224,7 @@ impl Tree {
                     window.position = Some(window.total + index - start);
                 }
                 window.append(&entries[start..=i]);
-                self.walk(dir, &entries[i].path, window)?;
+                self.walk(dir, &entries[i].path, depth + 1, window)?;
                 start = i + 1;
             }
         }
@@ -142,9 +238,19 @@ impl Tree {
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_opts() -> files::ListOptions {
+        files::ListOptions {
+            show_hidden: true,
+            compact_folders: false,
+            sort_order: files::SortOrder::Name,
+        }
+    }
+
     #[test]
     fn every_window_matches_the_preorder_including_repeated_expansion() {
         let root = tempfile::tempdir().unwrap();
@@ -163,12 +269,14 @@ mod tests {
         let mut tree = Tree::default();
         let expanded = ["A/inner".into(), "A".into(), "A".into()];
         for (index, name) in expected.iter().enumerate() {
-            let value = tree.page(&dir, 1, 0, &expanded, name).unwrap();
+            let value = tree
+                .page(&dir, 1, 0, &expanded, name, default_opts())
+                .unwrap();
             assert_eq!(value["position"], index);
         }
         for offset in 0..=expected.len() {
             let value = tree
-                .page(&dir, 1, offset, &expanded, "A/inner/139.md")
+                .page(&dir, 1, offset, &expanded, "A/inner/139.md", default_opts())
                 .unwrap();
             assert_eq!(value["position"], 141);
             assert_eq!(value["total"], expected.len());
@@ -180,9 +288,15 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected[offset..expected.len().min(offset + PAGE)]);
         }
-        assert!(tree.page(&dir, 1, 0, &["../no".into()], "").is_err());
+        assert!(
+            tree.page(&dir, 1, 0, &["../no".into()], "", default_opts())
+                .is_err()
+        );
         dir.write("new.md", "").unwrap();
-        assert_eq!(tree.page(&dir, 2, 0, &[], "").unwrap()["total"], 4);
+        assert_eq!(
+            tree.page(&dir, 2, 0, &[], "", default_opts()).unwrap()["total"],
+            4
+        );
     }
 
     #[test]
@@ -202,7 +316,14 @@ mod tests {
         let mut tree = Tree::default();
         let expanded = vec!["migration".to_string()];
         let page = tree
-            .page(&dir, 1, 0, &expanded, "migration/V10__lock.sql")
+            .page(
+                &dir,
+                1,
+                0,
+                &expanded,
+                "migration/V10__lock.sql",
+                default_opts(),
+            )
             .unwrap();
         let actual: Vec<_> = page["entries"]
             .as_array()
@@ -222,5 +343,34 @@ mod tests {
             ]
         );
         assert_eq!(page["position"], 4);
+    }
+
+    #[test]
+    fn compacts_single_child_folders_filters_hidden_and_sorts_by_type() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        dir.create_dir_all("guides/2026/q4").unwrap();
+        dir.write("guides/2026/q4/spec.md", "hi").unwrap();
+        dir.write("guides/2026/q4/diagram.png", "png").unwrap();
+        dir.write(".hidden.md", "secret").unwrap();
+        let mut tree = Tree::default();
+        let opts = files::ListOptions {
+            show_hidden: false,
+            compact_folders: true,
+            sort_order: files::SortOrder::Type,
+        };
+        let expanded = vec!["guides/2026/q4".to_string()];
+        let page = tree
+            .page(&dir, 1, 0, &expanded, "guides/2026/q4/spec.md", opts)
+            .unwrap();
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["path"], "guides/2026/q4");
+        assert_eq!(entries[0]["compactSegments"], json!(["guides", "2026", "q4"]));
+        assert_eq!(entries[0]["depth"], 0);
+        assert_eq!(entries[1]["path"], "guides/2026/q4/spec.md");
+        assert_eq!(entries[1]["depth"], 1);
+        assert_eq!(entries[2]["path"], "guides/2026/q4/diagram.png");
+        assert_eq!(page["position"], 1);
     }
 }

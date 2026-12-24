@@ -13,9 +13,17 @@ export interface Root extends Folder {
   name: string | null;
   watching: boolean;
 }
+export type DocsSortOrder = "name" | "modified" | "type";
+export interface DocsListOptions {
+  compactFolders?: boolean;
+  showHidden?: boolean;
+  sortOrder?: DocsSortOrder;
+}
 export interface Entry {
   path: string;
   folder: boolean;
+  compactSegments?: string[];
+  depth?: number;
 }
 export interface DocumentText {
   text: string;
@@ -66,13 +74,25 @@ export const docs = {
   open: (key?: string, newDocument = false) => invoke<Root | null>("docs_open", { key: key ?? null, newDocument }),
   close: (root: Root) => action(root, "", "close"),
   revision: (root: Root) => action<number>(root, "", "revision"),
-  list: (root: Root, offset: number, expanded: string[], focus = "") =>
-    action<{ total: number; entries: Entry[]; position?: number | null }>(root, focus, "list", { offset, expanded }),
+  list: (root: Root, offset: number, expanded: string[], focus = "", options?: DocsListOptions) =>
+    action<{ total: number; entries: Entry[]; position?: number | null }>(root, focus, "list", {
+      offset,
+      expanded,
+      ...(options
+        ? {
+            compactFolders: options.compactFolders ?? true,
+            showHidden: options.showHidden ?? false,
+            sortOrder: options.sortOrder ?? "name",
+          }
+        : {}),
+    }),
   read: (root: Root, path: string) => action<DocumentText>(root, path, "read"),
   proposalBaseline: (root: Root, path: string, project: string) =>
     action<import("./agent-cli-driver").WorkspaceFingerprint>(root, path, "proposalBaseline", { project }),
   media: (root: Root, path: string) => action<CodeReviewMedia>(root, path, "media"),
   pdf: (root: Root, path: string) => action(root, path, "openPdf"),
+  openExternal: (root: Root, path: string) => action(root, path, "openExternal"),
+  reveal: (root: Root, path: string) => action(root, path, "reveal"),
   drafts: (root: Root) => action<Draft[]>(root, "", "drafts"),
   backup: (root: Root, path: string, text: string | null, version: string) =>
     action(root, path, "draft", { text, version }),
@@ -80,6 +100,11 @@ export const docs = {
     action<DocumentText>(root, path, "save", { text, version }),
   copy: (root: Root, to: Folder, path: string, text: string) =>
     action(root, path, "copyTo", { key: to.key, text, repository: to.git?.root ?? null }),
+  createFile: (root: Root, path: string, text = "") => action(root, path, "createFile", { text }),
+  copyEntry: (root: Root, path: string, targetDir: string, duplicate = false) =>
+    action<string>(root, path, "copyEntry", { targetDir, duplicate }),
+  pasteFinder: (root: Root, targetDir: string) =>
+    action<{ added: number; skipped: number }>(root, targetDir, "pasteFinder"),
   mkdir: (root: Root, path: string) => action(root, path, "mkdir"),
   move: (root: Root, path: string, target: string) => action(root, path, "move", { target }),
   trash: (root: Root, path: string) => action(root, path, "trash"),
