@@ -317,6 +317,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     } : undefined,
     resolveLocalPath: (sessionId, path, cwd) => invoke("terminal_resolve_local_path", { sessionId, path, cwd }),
     openLocalPath: (sessionId, path) => invoke("terminal_open_local_path", { sessionId, path }),
+    reportFocus: (input) => invoke("terminal_report_focus", { input }),
   };
 
   readonly ops: OpsPlatform = {

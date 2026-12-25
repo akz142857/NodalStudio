@@ -1,5 +1,12 @@
-//! Safe access to the macOS volume UUID of an open file descriptor.
+//! Safe access to macOS filesystem primitives without leaking `unsafe` into callers.
 #![cfg(target_os = "macos")]
+
+mod private_file;
+
+pub use private_file::{
+    MAX_PRIVATE_FILE_BYTES, darwin_user_temp_dir, pty_slave_name, remove_private_file,
+    write_private_file_atomic,
+};
 
 use std::os::fd::{AsRawFd, BorrowedFd};
 

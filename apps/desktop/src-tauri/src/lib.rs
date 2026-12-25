@@ -3175,6 +3175,7 @@ pub fn run() {
                 terminal::remote_transfer::terminal_cancel_remote_transfer,
                 terminal::terminal_resolve_local_path,
                 terminal::terminal_open_local_path,
+                terminal::terminal_report_focus,
                 ops::ops_get_catalog,
                 ops::ops_save_host,
                 ops::ops_delete_host,

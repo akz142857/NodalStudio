@@ -29,6 +29,7 @@ import { terminalPasteNeedsReview, attachTerminalContextClick, attachTerminalPoi
 import { createTerminalInputWriter, listenForTerminalInput, terminalCompositionKeyResult, terminalFallbackKey } from "../terminal/terminal-input";
 import { attachTerminalInputPerf } from "../terminal/terminal-input-perf";
 import { TerminalInputPausedBanner } from "../terminal/TerminalInputPausedBanner";
+import { useRegisterTerminalFocusTarget } from "../terminal/terminal-focus-bridge";
 import { terminalCellAtPoint, terminalPathAtPoint, terminalTextAtRow, type TerminalPath } from "../terminal/terminal-paths";
 import {
   applyTerminalSettings,
@@ -164,6 +165,7 @@ export function AgentSessionTerminal({
 
   const [restartToken, setRestartToken] = useState(0);
   const [closing, setClosing] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
   const [status, setStatus] = useState<"starting" | "running" | "exited" | "error">("starting");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [inputPaused, setInputPaused] = useState(false);
@@ -200,6 +202,11 @@ export function AgentSessionTerminal({
   const cliCommand = engineDefinition(tool).binaryName;
   const cliSandbox = runtime?.cliSandbox;
   const terminalBlocked = offlineMode || !remoteAiAllowed;
+  useRegisterTerminalFocusTarget(hostRef, {
+    terminalId: activeSessionId ?? localSessionId ?? `agent-${tool}`,
+    sessionId: activeSessionId,
+    interactive: visible && status === "running" && !terminalBlocked && Boolean(activeSessionId),
+  });
   const supportsDirectSubmit = DIRECT_SUBMIT_ENGINES.some(engine => engine === tool);
 
   const deliverComposeDraft = useCallback((submitAfterWrite: boolean) => {
@@ -249,6 +256,7 @@ export function AgentSessionTerminal({
       const session = sessionIdRef.current;
       if (session) await terminalApi?.kill(session);
       sessionIdRef.current = null;
+      setActiveSessionId(undefined);
       onClose();
     } catch (error) {
       setClosing(false);
@@ -497,6 +505,7 @@ export function AgentSessionTerminal({
               acks.dispose();
               setPasteReview(undefined);
               sessionIdRef.current = null;
+              setActiveSessionId(undefined);
               setStatus("exited");
               statusCallbackRef.current?.("exited");
             } else if (event.kind === "error") {
@@ -516,6 +525,7 @@ export function AgentSessionTerminal({
           return;
         }
         sessionIdRef.current = result.sessionId;
+        setActiveSessionId(result.sessionId);
         acks.bind(result.sessionId);
         setStatus("running");
         statusCallbackRef.current?.("running");
@@ -557,6 +567,7 @@ export function AgentSessionTerminal({
       webglAddonRef.current = null;
       const sid = sessionIdRef.current;
       sessionIdRef.current = null;
+      setActiveSessionId(undefined);
       programClipboardSession.current = undefined;
       if (sid) {
         void terminalApi.kill(sid).catch(() => undefined);

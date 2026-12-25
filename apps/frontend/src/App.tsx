@@ -9,6 +9,7 @@ import { createCodeReviewStore, useCodeReviewLayout } from "./components/code-vi
 import { WORKSPACE_LEFT_WIDTH } from "./design-system/workspace-layout";
 import { WorkspaceVisibleContext } from "./design-system/workspace-visibility";
 import type { TerminalCodeNavigation } from "./components/terminal/TerminalPane";
+import { useTerminalFocusBridge } from "./components/terminal/terminal-focus-bridge";
 import type { TerminalOpenRequest } from "./components/terminal/terminal-types";
 import { hasActiveKeyboardComposition, isKeyboardComposing, observeKeyboardComposition } from "./components/keyboard-composition";
 import { performScopedSelectAll } from "./components/editor-selection";
@@ -1882,6 +1883,10 @@ export function App() {
   };
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
   const hasTerminalWorkspace = Boolean(platform.terminal && desktopShortcuts && runtime.data?.terminalAvailable);
+  useTerminalFocusBridge(
+    platform.terminal,
+    Boolean(hasTerminalWorkspace && runtime.data?.distribution !== "macAppStore" && usesAppleKeyboard()),
+  );
   const codeVisible = mode === "code" && hasCodeWorkspace;
   const terminalVisible = mode === "terminal" && hasTerminalWorkspace;
   const [quickTerminalDrawerOpen, setQuickTerminalDrawerOpen] = useState(false);

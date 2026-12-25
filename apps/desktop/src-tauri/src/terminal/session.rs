@@ -235,11 +235,29 @@ pub(crate) fn clamp_size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
+pub(crate) fn valid_macos_tty_path(path: Option<PathBuf>) -> Option<String> {
+    let raw = path?.to_str()?.to_owned();
+    let suffix = raw.strip_prefix("/dev/ttys")?;
+    (!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(raw)
+}
+
+fn resolve_master_tty_name(master: &dyn MasterPty) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(tty) = master.as_raw_fd().and_then(macos_fs::pty_slave_name) {
+            return Some(tty);
+        }
+    }
+    valid_macos_tty_path(master.tty_name())
+}
+
 pub(crate) struct PtySession {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
+    session_kind: TerminalSessionKind,
+    tty_name: Option<String>,
     initial_cwd: PathBuf,
     reported_cwd: Mutex<Option<PathBuf>>,
     terminal_home: Option<PathBuf>,
@@ -393,6 +411,9 @@ impl PtySession {
         let pair = pty_system
             .openpty(size)
             .map_err(|error| format!("Failed to open PTY: {error}"))?;
+        let tty_name = (metadata.session_kind == TerminalSessionKind::Local)
+            .then(|| resolve_master_tty_name(pair.master.as_ref()))
+            .flatten();
 
         #[cfg(all(unix, not(feature = "mac-app-store")))]
         let (command, shell_startup) = {
@@ -462,6 +483,8 @@ impl PtySession {
             writer: Mutex::new(Some(writer)),
             killer: Mutex::new(killer),
             pid,
+            session_kind,
+            tty_name,
             initial_cwd: cwd,
             reported_cwd: Mutex::new(None),
             terminal_home,
@@ -638,6 +661,18 @@ impl PtySession {
 
     pub(crate) fn is_reaped(&self) -> bool {
         self.reaped.load(Ordering::Acquire)
+    }
+
+    /// Returns `(tty, shell_pid)` for active local PTY sessions.
+    /// SSH and sandboxed sessions intentionally omit local PTY metadata.
+    pub(crate) fn focus_metadata(&self) -> (Option<String>, Option<u32>) {
+        if self.session_kind != TerminalSessionKind::Local
+            || self.closed.load(Ordering::Acquire)
+            || self.is_reaped()
+        {
+            return (None, None);
+        }
+        (self.tty_name.clone(), self.pid.filter(|&pid| pid > 1))
     }
 
     pub(crate) fn ssh_host_id(&self) -> Option<Uuid> {

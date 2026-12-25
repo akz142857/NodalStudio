@@ -38,6 +38,7 @@ import { applyOsc6, parseOsc777, parseOsc9, type Osc6RgbState } from "./terminal
 import { terminalCellAtPoint, terminalLinkAtPoint, terminalPathAtPoint, terminalTextAtRow, type TerminalPath } from "./terminal-paths";
 import { applyTerminalSettings, applyTerminalTheme, attachTerminalWebgl, createTerminalInstance, recentTerminalOutput } from "./terminal-xterm-core";
 import { parseOsc7Path } from "./terminal-tree";
+import { useRegisterTerminalFocusTarget } from "./terminal-focus-bridge";
 import { TerminalInputPausedBanner } from "./TerminalInputPausedBanner";
 import { TerminalPasteReview, type TerminalPasteChoice } from "./TerminalPasteReview";
 import type {
@@ -174,6 +175,11 @@ export function TerminalPane({
     : t("terminal.identity.local", { value0: pane.shellName || t("terminal.detailsLocalShell") });
   const targetLabel = remote ? t("terminal.identity.remote", { value0: target }) : target;
   const hostRef = useRef<HTMLDivElement>(null);
+  useRegisterTerminalFocusTarget(hostRef, {
+    terminalId: pane.sessionId ?? pane.paneId,
+    sessionId: pane.sessionId,
+    interactive: visible && isActive && pane.status === "running",
+  });
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);

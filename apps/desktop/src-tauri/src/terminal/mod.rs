@@ -1,5 +1,6 @@
 //! Integrated PTY terminal manager and Tauri IPC commands.
 pub(crate) mod command_policy;
+pub(crate) mod focus;
 pub(crate) mod inline_ai;
 mod links;
 mod process;
@@ -82,6 +83,7 @@ const MAX_SESSIONS: usize = 32;
 #[derive(Default)]
 pub(crate) struct TerminalState {
     sessions: Arc<Mutex<HashMap<Uuid, Arc<PtySession>>>>,
+    focus: Arc<focus::TerminalFocusTracker>,
 }
 
 impl TerminalState {
@@ -185,6 +187,7 @@ impl TerminalState {
 
 pub(crate) fn close_on_exit(app: &AppHandle) {
     if let Some(state) = app.try_state::<TerminalState>() {
+        state.focus.clear_on_exit();
         state.close_all();
     }
 }
@@ -453,6 +456,7 @@ pub(crate) async fn terminal_spawn(
     };
     let version = app.package_info().version.to_string();
     let sessions_ref = Arc::clone(&state.sessions);
+    let focus_ref = Arc::clone(&state.focus);
     #[cfg(feature = "mac-app-store")]
     let terminal_home = app
         .path()
@@ -576,6 +580,7 @@ pub(crate) async fn terminal_spawn(
                     if let Ok(mut guard) = sessions_ref.lock() {
                         guard.remove(&finished_id);
                     }
+                    focus_ref.on_session_ended(finished_id);
                 },
             )
         })
@@ -620,6 +625,7 @@ pub(crate) async fn terminal_spawn(
                     if let Ok(mut guard) = sessions_ref.lock() {
                         guard.remove(&finished_id);
                     }
+                    focus_ref.on_session_ended(finished_id);
                 };
                 if let Some((profile, args)) = codex_args {
                     use crate::commands::agent_tools::{
@@ -704,6 +710,7 @@ pub(crate) async fn terminal_spawn(
                         if let Ok(mut guard) = sessions_ref.lock() {
                             guard.remove(&finished_id);
                         }
+                        focus_ref.on_session_ended(finished_id);
                     },
                 )
             }
@@ -858,10 +865,34 @@ pub(crate) async fn terminal_kill(
     let _worktree_gate = crate::code_view::managed_worktree::WORKTREE_ACTIVITY_GATE
         .lock()
         .await;
-    if let Some(session) = state.remove(session_id) {
-        let _ = tauri::async_runtime::spawn_blocking(move || session.kill()).await;
-    }
+    let focus = Arc::clone(&state.focus);
+    let removed = state.remove(session_id);
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        focus.on_session_ended(session_id);
+        if let Some(session) = removed {
+            session.kill();
+        }
+    })
+    .await;
     Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) async fn terminal_report_focus(
+    window: tauri::WebviewWindow,
+    state: State<'_, TerminalState>,
+    input: focus::TerminalFocusReport,
+) -> Result<(), String> {
+    let window_label = window.label().to_owned();
+    let seq = state.focus.next_seq();
+    let focus = Arc::clone(&state.focus);
+    let sessions = Arc::clone(&state.sessions);
+    tauri::async_runtime::spawn_blocking(move || {
+        focus.apply_report(seq, &window_label, &input, &sessions)
+    })
+    .await
+    .map_err(|error| format!("Failed to update terminal focus state: {error}"))?
 }
 
 #[tauri::command]
