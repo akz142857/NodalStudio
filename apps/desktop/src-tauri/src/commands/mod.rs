@@ -11,6 +11,7 @@ pub(crate) mod agent_tools;
 pub(crate) mod ai;
 pub(crate) mod backup;
 pub(crate) mod cloud;
+pub(crate) mod code_graph;
 pub(crate) mod credentials;
 pub(crate) mod external_mcp;
 pub(crate) mod git_merge;

@@ -25,6 +25,7 @@ import type {
   RelationshipValidation,
 } from "./types";
 import { createWebBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
+import { createWebCodeGraphPlatform, type CodeGraphPlatform } from "./code-graph";
 import { createWebExternalMcpPlatform, type ExternalMcpPlatform } from "./external-mcp";
 import { defaultAppSettings, defaultDataSourceSettings } from "./settings-defaults";
 import type {
@@ -123,6 +124,7 @@ function downloadFile(blob: Blob, fileName: string): Promise<FileExportReceipt> 
 
 export class WebPlatform implements NodalStudioPlatform {
   readonly browserBridge: BrowserBridgePlatform = createWebBrowserBridgePlatform();
+  readonly codeGraph: CodeGraphPlatform | undefined = createWebCodeGraphPlatform();
   readonly externalMcp: ExternalMcpPlatform = createWebExternalMcpPlatform();
   listOntology(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }
   confirmOntology(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }
