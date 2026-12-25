@@ -204,6 +204,13 @@ export interface SshRttSnapshot {
   measuredAtMs: number;
 }
 
+export interface TerminalFocusReport {
+  terminal: string;
+  sessionId?: string;
+  focused: boolean;
+  overlay: boolean;
+}
+
 export interface TerminalPlatform {
   listProfiles(): Promise<TerminalShellProfile[]>;
   spawn(
@@ -237,4 +244,5 @@ export interface TerminalPlatform {
   remoteTransfers?: TerminalRemoteTransferPlatform;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;
+  reportFocus?: (input: TerminalFocusReport) => Promise<void>;
 }
