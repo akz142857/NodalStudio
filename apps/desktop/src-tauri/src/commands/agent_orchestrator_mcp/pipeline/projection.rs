@@ -13,6 +13,43 @@ fn source(value: &Value) -> Option<Value> {
     }))
 }
 
+fn db_graph(value: &Value) -> Option<Value> {
+    let graph = value.as_object()?;
+    let tools: Vec<Value> = graph
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(16)
+        .filter_map(|tool| {
+            let name = tool.get("name").and_then(Value::as_str).filter(|name| {
+                name.starts_with("nodal_db_")
+                    && name.len() > "nodal_db_".len()
+                    && name.len() <= 64
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                    })
+            })?;
+            let calls = tool
+                .get("calls")
+                .and_then(Value::as_u64)
+                .filter(|&calls| calls > 0)?;
+            Some(json!({
+                "name": name,
+                "calls": calls,
+            }))
+        })
+        .collect();
+    if tools.is_empty() {
+        return None;
+    }
+    let table_count = graph.get("tableCount").and_then(Value::as_u64).unwrap_or(0);
+    Some(json!({
+        "tools": tools,
+        "tableCount": table_count,
+    }))
+}
+
 pub(super) fn for_board(raw: &str) -> Option<String> {
     let data: Value = serde_json::from_str(raw).ok()?;
     let fields = data.as_object()?;
@@ -99,9 +136,14 @@ pub(super) fn for_board(raw: &str) -> Option<String> {
             .take(6)
             .filter_map(source)
             .collect();
-        display["context"] = json!({
-            "resumed":context.get("resumed").and_then(source), "sources":sources,
+        let mut projected_context = json!({
+            "resumed": context.get("resumed").and_then(source),
+            "sources": sources,
         });
+        if let Some(graph) = context.get("dbGraph").and_then(db_graph) {
+            projected_context["dbGraph"] = graph;
+        }
+        display["context"] = projected_context;
     }
     Some(display.to_string())
 }
@@ -133,5 +175,91 @@ mod tests {
             json!({"classification":"existing","failed":1})
         );
         assert!(for_board("invalid").is_none());
+    }
+
+    #[test]
+    fn preserves_sanitized_db_graph_and_strips_extra_or_invalid_fields() {
+        let prior = json!({"engine":"codex","stepId":"review","attempt":1,"planVersion":2,
+            "runId":"run-1","private":"hidden"});
+        let result = json!({
+            "context": {
+                "resumed": prior,
+                "sources": [prior],
+                "dbGraph": {
+                    "tools": [
+                        {
+                            "name": "nodal_db_table_code_refs",
+                            "calls": 2,
+                            "args": { "table": "private.secrets" },
+                            "path": "/Users/alice/secret"
+                        },
+                        {
+                            "name": "nodal_db_context_hints",
+                            "calls": 1
+                        },
+                        {
+                            "name": "nodal_db_zero_calls",
+                            "calls": 0
+                        },
+                        {
+                            "name": "nodal_plan_upsert",
+                            "calls": 3
+                        },
+                        {
+                            "name": "nodal_db_/etc/passwd",
+                            "calls": 1
+                        },
+                        {
+                            "name": "nodal_db_",
+                            "calls": 1
+                        }
+                    ],
+                    "tableCount": 4,
+                    "projectPath": "/Users/alice/workspace",
+                    "rawMetadata": "secret-metadata"
+                }
+            }
+        });
+        let wire = for_board(&result.to_string()).unwrap();
+        assert!(!wire.contains("hidden"));
+        assert!(!wire.contains("private.secrets"));
+        assert!(!wire.contains("/Users/alice"));
+        assert!(!wire.contains("secret-metadata"));
+        assert!(!wire.contains("nodal_plan_upsert"));
+        assert!(!wire.contains("nodal_db_zero_calls"));
+        assert!(!wire.contains("/etc/passwd"));
+
+        let display: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(display["context"]["resumed"]["runId"], "run-1");
+        assert_eq!(
+            display["context"]["dbGraph"],
+            json!({
+                "tools": [
+                    { "name": "nodal_db_table_code_refs", "calls": 2 },
+                    { "name": "nodal_db_context_hints", "calls": 1 }
+                ],
+                "tableCount": 4
+            })
+        );
+
+        // When no valid nodal_db_* tool calls remain, dbGraph is omitted entirely.
+        let invalid_only = json!({
+            "context": {
+                "resumed": null,
+                "sources": [],
+                "dbGraph": {
+                    "tools": [
+                        { "name": "other_tool", "calls": 2 },
+                        { "name": "nodal_db_find_tables", "calls": 0 }
+                    ],
+                    "tableCount": 3,
+                    "secret": "hidden"
+                }
+            }
+        });
+        let invalid_wire = for_board(&invalid_only.to_string()).unwrap();
+        assert!(!invalid_wire.contains("hidden"));
+        let invalid_display: Value = serde_json::from_str(&invalid_wire).unwrap();
+        assert!(invalid_display["context"].get("dbGraph").is_none());
     }
 }

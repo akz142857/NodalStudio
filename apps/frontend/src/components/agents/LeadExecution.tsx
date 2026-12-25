@@ -4,7 +4,7 @@ import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { LeadExecution, type Project } from "./lead-execution-context";
 import { execution, type LeadRequest, type Terms, type Ticket } from "../../platform/lead-execution";
-import { updateAgentPipeline } from "../../platform/agent-pipeline";
+import { readPipelineResult, updateAgentPipeline } from "../../platform/agent-pipeline";
 import { notifyAgentRecordsChanged } from "../code-view/agents/agent-storage";
 import { DocsContext, useDocLinks } from "../docs/handoff";
 import { validateTraceReference } from "./lead-trace-links";
@@ -371,6 +371,7 @@ function ExecutionStatus({ project, row, visible }: { project: Project; row: Lea
       ))}
     </details>}
     {reviewer && report?.artifactId && submission && <PipelineStepDocuments run={reviewer} title={report.title}
+      context={readPipelineResult(reviewer)?.context}
       report={{ artifactId: report.artifactId, worktreePath: submission.worktreePath }} />}
     <div className="proposal-actions">
       {task && (

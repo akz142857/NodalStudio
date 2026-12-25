@@ -204,7 +204,7 @@ impl ExecutionConfig {
 pub(crate) struct Execution {
     store: LocalSnapshotStore,
     submission: PipelinePlan,
-    project_path: String,
+    pub(super) project_path: String,
     task_revision: u64,
     collaboration: Option<Collaboration>,
     pub(super) fallback: Option<autonomy::Fallback>,
@@ -1998,9 +1998,21 @@ async fn run_step(
         .await?;
     }
     if let Some(context) = context {
-        result["context"] = context;
+        merge_step_context(&mut result, context);
     }
     Ok(result)
+}
+
+fn merge_step_context(result: &mut Value, mut context: Value) {
+    if let Some(db_graph) = result
+        .get("context")
+        .and_then(|existing| existing.get("dbGraph"))
+        .cloned()
+        && let Some(obj) = context.as_object_mut()
+    {
+        obj.insert("dbGraph".to_string(), db_graph);
+    }
+    result["context"] = context;
 }
 
 fn checked_worker(
@@ -3142,6 +3154,59 @@ mod tests {
         assert_eq!(
             evaluate_unix_liveness(false, true, Some("unix:old"), None),
             ProcessLiveness::Unknown
+        );
+    }
+
+    #[test]
+    fn merging_continuity_context_preserves_db_graph_through_board_projection() {
+        let mut step_result = json!({
+            "status": "completed",
+            "mode": "read_only",
+            "specialistVerdict": "APPROVE",
+            "context": {
+                "dbGraph": {
+                    "tools": [
+                        { "name": "nodal_db_schema_diff_impact", "calls": 1 },
+                        { "name": "nodal_db_table_code_refs", "calls": 2 }
+                    ],
+                    "tableCount": 3
+                }
+            }
+        });
+        let prior = json!({
+            "stepId": "impl",
+            "brief": "handoff",
+            "engine": "codex",
+            "planVersion": 2,
+            "attempt": 1,
+            "runId": "run-prev",
+            "private": "should-be-stripped"
+        });
+        let continuity_context = json!({
+            "resumed": prior,
+            "sources": [prior],
+            "projectContextDigest": "digest-123"
+        });
+
+        merge_step_context(&mut step_result, continuity_context);
+
+        let projected_raw = projection::for_board(&step_result.to_string())
+            .expect("board projection should succeed");
+        assert!(!projected_raw.contains("should-be-stripped"));
+        assert!(!projected_raw.contains("digest-123"));
+        let projected: Value = serde_json::from_str(&projected_raw).unwrap();
+        assert_eq!(projected["context"]["resumed"]["runId"], "run-prev");
+        assert_eq!(projected["context"]["sources"][0]["stepId"], "impl");
+        assert_eq!(projected["context"]["sources"][0]["brief"], "handoff");
+        assert_eq!(
+            projected["context"]["dbGraph"],
+            json!({
+                "tools": [
+                    { "name": "nodal_db_schema_diff_impact", "calls": 1 },
+                    { "name": "nodal_db_table_code_refs", "calls": 2 }
+                ],
+                "tableCount": 3
+            })
         );
     }
 }

@@ -50,13 +50,23 @@ export function pipelineRunDisplayState(run: PipelineRun): PipelineRunState | "c
   return isPipelineImplementation(run) ? "running" : "checking";
 }
 
-interface PipelineContextSource {
+export interface PipelineContextSource {
   brief?: "handoff" | "rework" | null;
   stepId: string;
   engine: PipelineRun["engine"];
   planVersion: number;
   attempt: number;
   runId: string;
+}
+
+export interface PipelineDbGraphToolUsage {
+  name: string;
+  calls: number;
+}
+
+export interface PipelineDbGraphContext {
+  tools: PipelineDbGraphToolUsage[];
+  tableCount: number;
 }
 
 export type VerificationStatus = "incomplete" | "environment" | "passed" | "existing" | "regression" | "mixed" | "unstable"
@@ -72,7 +82,11 @@ interface PipelineRunResult {
   specialistVerdict?: "REQUEST_CHANGES" | "APPROVE" | "FAIL" | "PASS";
   verification?: { classification: VerificationStatus; count?: number; failed?: number; baselineFailed?: number; covered?: number[] };
   hasConversation?: boolean;
-  context?: { resumed: PipelineContextSource | null; sources: PipelineContextSource[] };
+  context?: {
+    resumed?: PipelineContextSource | null;
+    sources?: PipelineContextSource[];
+    dbGraph?: PipelineDbGraphContext;
+  };
   error?: unknown;
   recoveryReason?: unknown;
   artifactId?: unknown;

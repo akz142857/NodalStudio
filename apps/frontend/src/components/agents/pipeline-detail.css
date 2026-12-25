@@ -302,6 +302,73 @@ details > .pipeline-worktree { padding: 0 20px 18px; }
 .pipeline-document-meta > div { font-size: var(--ds-text-control); }
 .pipeline-document-meta > [role="status"] { color: var(--ds-warning); }
 
+.pipeline-context-db-graph {
+  margin: var(--ds-space-4) auto 0;
+  max-width: 78ch;
+  padding: var(--ds-space-3) var(--ds-space-4);
+  display: grid;
+  gap: var(--ds-space-2);
+  background: var(--ds-field);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-group);
+}
+.pipeline-context-db-graph-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-2);
+}
+.pipeline-context-db-graph-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  margin: 0;
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+  color: var(--ds-text);
+}
+.pipeline-context-db-graph-title svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--ds-accent);
+}
+.pipeline-context-db-graph-tables {
+  font-size: var(--ds-text-control);
+  color: var(--ds-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.pipeline-context-db-graph-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pipeline-context-db-graph-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-1) var(--ds-space-2);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-control);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-text);
+}
+.pipeline-context-db-graph-tool code {
+  font-family: var(--ds-font-mono);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-text);
+}
+.pipeline-context-db-graph-calls {
+  color: var(--ds-secondary);
+  font-weight: var(--ds-weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+
 .pipeline-replan-sheet header p {
   margin: 4px 22px 0;
   color: var(--ds-secondary);

@@ -5,7 +5,12 @@ import { skipToken, useQuery } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { computeWorkspaceDiffFingerprint, getAgentOrchestratorArtifact } from "../../platform/agent-cli-driver";
-import { readPipelineResult, type PipelineRun } from "../../platform/agent-pipeline";
+import {
+  readPipelineResult,
+  type PipelineContextSource,
+  type PipelineDbGraphContext,
+  type PipelineRun,
+} from "../../platform/agent-pipeline";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { isKeyboardComposing } from "../keyboard-composition";
@@ -73,6 +78,19 @@ function reportMarkdown(text: string) {
   return text.replace(/^[ \t]*::browser-complete\{title="(?:[^"\\\r\n]|\\[^\r\n])*"\}[ \t]*\r?$/gmu, "").trim();
 }
 
+function normalizeDbGraphSummary(dbGraph?: PipelineDbGraphContext): PipelineDbGraphContext | undefined {
+  if (!dbGraph) return undefined;
+  const tools = Array.isArray(dbGraph.tools)
+    ? dbGraph.tools.filter(tool => typeof tool?.name === "string" && tool.name.trim().length > 0
+      && typeof tool.calls === "number" && Number.isFinite(tool.calls) && tool.calls > 0)
+    : [];
+  const tableCount = typeof dbGraph.tableCount === "number" && Number.isFinite(dbGraph.tableCount)
+    ? Math.max(0, dbGraph.tableCount)
+    : 0;
+  if (tools.length === 0 && tableCount === 0) return undefined;
+  return { tools, tableCount };
+}
+
 function DocumentDrawer({ run, title, context, report, page, select, dismiss, onUpdate }: DocumentProps & {
   page: Page; select: (page: Page) => void; dismiss: (restoreFocus?: boolean) => void;
 }) {
@@ -127,17 +145,28 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss, on
   }));
   const reportText = artifact.data?.planId === run.planId && artifact.data.stepId === run.stepId
     ? reportMarkdown(artifact.data.content) : "";
-  const sourceLabel = (source: NonNullable<Result["context"]>["sources"][number]) =>
+  const sourceLabel = (source: PipelineContextSource) =>
     t("agentPipeline.sourceLabel", {
       step: source.stepId.replace(/[\r\n]+/g, " ").replace(/[\\[\]<>*`]/g, "\\$&"),
       engine: t(`agentPipeline.engine.${source.engine}`), version: source.planVersion, attempt: source.attempt,
     });
+  const contextSources = Array.isArray(context?.sources) ? context.sources : [];
+  const dbGraph = normalizeDbGraphSummary(context?.dbGraph);
+  const dbGraphTablesLabel = dbGraph
+    ? t(dbGraph.tableCount === 1 ? "agentPipeline.dbGraphTables.one" : "agentPipeline.dbGraphTables.other", { count: dbGraph.tableCount })
+    : "";
   const contextText = context ? [
     context.resumed ? t("agentPipeline.resumed", { source: sourceLabel(context.resumed) }) : t("agentPipeline.fresh"),
-    ...(context.sources.length ? ["", "### " + t("agentPipeline.summaries"), "",
-      ...context.sources.map(source => "- " + sourceLabel(source) + (source.brief ? " · " + t(`agentPipeline.pair.${source.brief}`) : ""))] : []),
+    ...(contextSources.length ? ["", "### " + t("agentPipeline.summaries"), "",
+      ...contextSources.map(source => "- " + sourceLabel(source) + (source.brief ? " · " + t(`agentPipeline.pair.${source.brief}`) : ""))] : []),
   ].join("\n") : "";
-  const text = activeReport ? reportText : contextText;
+  const dbGraphCopyText = dbGraph ? [
+    "### " + t("agentPipeline.dbGraph"),
+    "",
+    dbGraphTablesLabel,
+    ...(dbGraph.tools.length ? ["", ...dbGraph.tools.map(tool => `- \`${tool.name}\` ${t("agentPipeline.dbGraphCalls", { count: tool.calls })}`)] : []),
+  ].join("\n") : "";
+  const copyText = activeReport ? reportText : [contextText, dbGraphCopyText].filter(Boolean).join("\n\n");
   const labels = { report: t("agentPipeline.document.report"), context: t("agentPipeline.contextSources") };
   const tabs = report && context;
   return (
@@ -178,7 +207,7 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss, on
             <Button size="small" variant="ghost" onClick={() => { dismiss(); onUpdate(); }}>
               <ActionIcon name="edit" />{t("docs.updateExisting")}
             </Button>}
-          <IconButton icon="copy" label={t("codeReview.copy")} disabled={!text} onClick={() => void copy(text)} />
+          <IconButton icon="copy" label={t("codeReview.copy")} disabled={!copyText} onClick={() => void copy(copyText)} />
         </div>
         <div ref={reader} key={page} className="pipeline-document-reader" id={id + "-panel"} tabIndex={0}
           onScroll={event => { offsets.current[page] = event.currentTarget.scrollTop; }}
@@ -198,9 +227,32 @@ function DocumentDrawer({ run, title, context, report, page, select, dismiss, on
                 && <small>{t("agentPipeline.review.tools")}</small>}
             </>}
           </div>
-          {text ? <MarkdownImageLoadingProvider allowLinkedImages={false}>
-            <MarkdownContent headingPrefix={id} text={text} onCopy={value => void copy(value)} />
-          </MarkdownImageLoadingProvider> : <p role="status">{t(artifact.isPending ? "business.loading" : "agentPipeline.reportUnavailable")}</p>}
+          {activeReport ? (
+            reportText ? <MarkdownImageLoadingProvider allowLinkedImages={false}>
+              <MarkdownContent headingPrefix={id} text={reportText} onCopy={value => void copy(value)} />
+            </MarkdownImageLoadingProvider> : <p role="status">{t(artifact.isPending ? "business.loading" : "agentPipeline.reportUnavailable")}</p>
+          ) : <>
+            {contextText && <MarkdownImageLoadingProvider allowLinkedImages={false}>
+              <MarkdownContent headingPrefix={id} text={contextText} onCopy={value => void copy(value)} />
+            </MarkdownImageLoadingProvider>}
+            {dbGraph && <section className="pipeline-context-db-graph" aria-labelledby={id + "-db-graph"}>
+              <div className="pipeline-context-db-graph-header">
+                <h3 id={id + "-db-graph"} className="pipeline-context-db-graph-title">
+                  <ActionIcon name="database" />
+                  <span>{t("agentPipeline.dbGraph")}</span>
+                </h3>
+                <span className="pipeline-context-db-graph-tables">{dbGraphTablesLabel}</span>
+              </div>
+              {dbGraph.tools.length > 0 && <ul className="pipeline-context-db-graph-tools">
+                {dbGraph.tools.map((tool, index) => (
+                  <li key={`${tool.name}:${index}`} className="pipeline-context-db-graph-tool">
+                    <code>{tool.name}</code>
+                    <span className="pipeline-context-db-graph-calls">{t("agentPipeline.dbGraphCalls", { count: tool.calls })}</span>
+                  </li>
+                ))}
+              </ul>}
+            </section>}
+          </>}
         </div>
         <DialogGrip windowKey="pipeline-documents" minWidth={440} contained />
       </section>

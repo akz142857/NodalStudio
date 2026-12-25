@@ -556,6 +556,7 @@ impl Connection {
             native_turn_id: None,
             native_messages: vec![],
             native_approvals: vec![],
+            db_graph: None,
         })
     }
 }

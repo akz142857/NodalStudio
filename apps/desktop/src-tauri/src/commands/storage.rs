@@ -28,6 +28,8 @@ pub(crate) async fn clear_regenerable_cache(
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
     github: State<'_, github::GitHubState>,
 ) -> Result<u64, String> {
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    crate::code_view::table_links::clear_code_table_links_cache();
     let adaptation_cleared = adaptation
         .clear()
         .await
@@ -161,6 +163,9 @@ async fn delete_source_data_inner(
         )
         .await
         .map_err(safe_store_error)?;
+
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    crate::code_view::table_links::clear_code_table_links_cache();
 
     let cleared =
         if input.selection.connection && (l1_scope.is_some() || l1_server_database.is_some()) {
@@ -350,6 +355,8 @@ pub(crate) async fn factory_reset(
         delete_secret(CLOUD_REFRESH_KEYRING_SERVICE, profile.id)?;
     }
     let github_cleared = github.purge_all_for_reset().await?;
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    crate::code_view::table_links::clear_code_table_links_cache();
     code_view::review::reset_local_data(&app, &review).await;
     #[cfg(target_os = "macos")]
     code_view::extensions::remove_all_storage(&app).await;
@@ -358,6 +365,8 @@ pub(crate) async fn factory_reset(
         .reset_local_data(&state.store)
         .await
         .map_err(safe_store_error)?;
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    crate::code_view::table_links::clear_code_table_links_cache();
     let cleared = adaptation.clear().await.unwrap_or_default();
     let semantic_cleared = semantic_index.factory_reset().await.unwrap_or_default();
     let default_privacy = AppSettings::default().privacy;

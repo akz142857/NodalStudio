@@ -2,7 +2,7 @@ import { documentEvidence } from "./document-evidence";
 import { useContext, useState } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import type { PipelineHandoff, PipelineRun } from "../../platform/agent-pipeline";
+import { readPipelineResult, type PipelineHandoff, type PipelineRun } from "../../platform/agent-pipeline";
 import { retestAgentCriterion } from "../../platform/delivery-evidence";
 import { ActionIcon } from "../ActionIcon";
 import type { AgentTaskRecord } from "../code-view/agents/agent-types";
@@ -119,6 +119,7 @@ export function TaskAcceptance({
                           onUpdate={update(row)}
                           run={run}
                           title={step.title}
+                          context={readPipelineResult(run)?.context}
                           report={{ artifactId: step.artifactId, worktreePath: task.deviceWorktreePath }}
                         />
                       )}
