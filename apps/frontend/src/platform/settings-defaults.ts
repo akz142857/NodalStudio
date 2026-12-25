@@ -1,5 +1,7 @@
 import type { AiReplyPreferences, AppSettings, DataSourceSettings, EffectiveSettings, ProjectSettings } from "./settings-types";
 
+export const DEFAULT_EXTERNAL_MCP_PORT = 19847;
+
 export function defaultAiReplyPreferences(): AiReplyPreferences {
   return { language: "interface", detail: "balanced", terminology: "technical", additionalInstructions: "" };
 }
@@ -19,6 +21,7 @@ export function defaultAppSettings(): AppSettings {
     updates: { automaticChecks: true, channel: "stable", customFeedUrl: null },
     terminal: { fontFamily: "", fontSize: 13, cursorStyle: "block", cursorWidth: 1, cursorBlink: true, cursorInactiveStyle: "outline", cursorColor: "", cursorTextColor: "", palette: "application", scrollback: 5000, defaultShell: "", copyOnSelect: false, optionAsMeta: false, defaultCwd: "", customHomeDir: "", useUserShellConfig: false, restoreWorkspaceLayout: true },
     browserBridge: { customBinaryPath: "", profileMode: "ephemeral", defaultMcpMode: "observe_only" },
+    externalMcp: { enabled: false, port: DEFAULT_EXTERNAL_MCP_PORT },
     advanced: { performanceMetrics: false, layoutWorkerTimeoutMs: 15_000, renderDegradeThreshold: 500, betaFeatures: false, experimentalFeatures: { largeModelVirtualization: false, relationshipInferenceV2: false, postgresBatchReadSetup: false }, extensions: { environmentDrift: true, migrationProvenance: true, codeLineage: true } },
   };
 }

@@ -49,7 +49,41 @@ pub(crate) async fn update_app_settings(
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<EffectiveSettings, String> {
+    update_app_settings_inner(
+        Some(app),
+        settings,
+        &state,
+        &adaptation,
+        &semantic_index,
+        &external_mcp,
+        true,
+    )
+    .await
+}
+
+async fn update_app_settings_inner(
+    app: Option<tauri::AppHandle>,
+    mut settings: AppSettings,
+    state: &AppState,
+    adaptation: &local_adaptation::LocalAdaptation,
+    semantic_index: &local_semantic_index::LocalSemanticIndex,
+    external_mcp: &commands::external_mcp::ExternalMcpState,
+    preserve_external_mcp: bool,
+) -> Result<EffectiveSettings, String> {
+    if preserve_external_mcp {
+        let existing = state
+            .store
+            .get_app_settings()
+            .await
+            .map_err(safe_store_error)?;
+        settings.external_mcp = existing.external_mcp;
+    }
+    #[cfg(feature = "mac-app-store")]
+    {
+        settings.external_mcp.enabled = false;
+    }
     settings
         .validate()
         .map_err(|error| format!("Invalid settings: {error}"))?;
@@ -67,7 +101,11 @@ pub(crate) async fn update_app_settings(
         .set_enabled(effective.app.privacy.local_semantic_search)
         .await;
     state.notify_offline(effective.app.privacy.offline_mode);
-    if effective.app.privacy.local_semantic_search && !effective.app.privacy.offline_mode {
+    let _ = external_mcp.sync_with_settings(&state.store).await;
+    if effective.app.privacy.local_semantic_search
+        && !effective.app.privacy.offline_mode
+        && let Some(app) = app
+    {
         local_semantic_pack::trigger_background_download(app);
     }
     Ok(effective)
@@ -101,13 +139,16 @@ pub(crate) async fn reset_app_settings(
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<EffectiveSettings, String> {
-    update_app_settings(
-        app,
+    update_app_settings_inner(
+        Some(app),
         AppSettings::default(),
-        state,
-        adaptation,
-        semantic_index,
+        &state,
+        &adaptation,
+        &semantic_index,
+        &external_mcp,
+        false,
     )
     .await
 }
@@ -124,6 +165,7 @@ pub(crate) async fn reset_data_source_settings(
 pub(crate) async fn update_organization_policy(
     policy: OrganizationPolicy,
     state: State<'_, AppState>,
+    external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<EffectiveSettings, String> {
     state
         .store
@@ -141,6 +183,7 @@ pub(crate) async fn update_organization_policy(
     }
     let effective = apply_policy(app, None, &active_policy);
     state.notify_offline(effective.app.privacy.offline_mode);
+    let _ = external_mcp.sync_with_settings(&state.store).await;
     Ok(effective)
 }
 
@@ -148,6 +191,7 @@ pub(crate) async fn update_organization_policy(
 pub(crate) async fn refresh_organization_policy(
     input: SourceInput,
     state: State<'_, AppState>,
+    external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<EffectiveSettings, String> {
     let effective = effective_settings(&state.store, Some(input.source_id)).await?;
     if effective.app.privacy.offline_mode {
@@ -206,5 +250,88 @@ pub(crate) async fn refresh_organization_policy(
     }
     let effective = effective_settings(&state.store, Some(input.source_id)).await?;
     state.notify_offline(effective.app.privacy.offline_mode);
+    let _ = external_mcp.sync_with_settings(&state.store).await;
     Ok(effective)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{local_adaptation::LocalAdaptation, local_semantic_index::LocalSemanticIndex};
+
+    fn state_with_store(store: LocalSnapshotStore) -> AppState {
+        AppState {
+            sessions: crate::connection_sessions::ConnectionSessions::default(),
+            store,
+            ai_limiter: Arc::new(Semaphore::new(840)),
+            snapshot_captures: Arc::default(),
+            cloud_operations: Arc::default(),
+            active_queries: Arc::default(),
+            write_gates: Arc::default(),
+            global_read_only: crate::write_guard::GlobalReadOnlyState::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn update_app_settings_preserves_persisted_external_mcp_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+
+        let mut persisted = AppSettings::default();
+        persisted.external_mcp.enabled = true;
+        persisted.external_mcp.port = 19_999;
+        store.save_app_settings(&persisted).await.unwrap();
+
+        let state = state_with_store(store);
+        let adaptation = LocalAdaptation::new(dir.path(), true);
+        let semantic_index = LocalSemanticIndex::new(dir.path(), true);
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
+
+        // General settings save sends stale/default external_mcp values while toggling another field.
+        let mut incoming = AppSettings::default();
+        incoming.external_mcp.enabled = false;
+        incoming.external_mcp.port = 22_222;
+        incoming.privacy.local_adaptation = false;
+
+        let effective = update_app_settings_inner(
+            None,
+            incoming,
+            &state,
+            &adaptation,
+            &semantic_index,
+            &external_mcp,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let expected_enabled = !cfg!(feature = "mac-app-store");
+        assert_eq!(effective.app.external_mcp.enabled, expected_enabled);
+        assert_eq!(effective.app.external_mcp.port, 19_999);
+        assert!(!effective.app.privacy.local_adaptation);
+
+        let stored = state.store.get_app_settings().await.unwrap();
+        assert_eq!(stored.external_mcp.enabled, expected_enabled);
+        assert_eq!(stored.external_mcp.port, 19_999);
+
+        // Reset path (preserve_external_mcp = false) resets external_mcp back to defaults.
+        let reset_effective = update_app_settings_inner(
+            None,
+            AppSettings::default(),
+            &state,
+            &adaptation,
+            &semantic_index,
+            &external_mcp,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!reset_effective.app.external_mcp.enabled);
+        assert_eq!(
+            reset_effective.app.external_mcp.port,
+            settings_model::DEFAULT_EXTERNAL_MCP_PORT
+        );
+
+        external_mcp.shutdown_on_exit();
+    }
 }
