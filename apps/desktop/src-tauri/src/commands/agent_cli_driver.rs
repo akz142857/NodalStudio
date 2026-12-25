@@ -3382,13 +3382,16 @@ async fn run_admitted_turn(
                 }
             }
 
-            let needs_bound_project = input.allow_dynamic_db_tools
-                || input.orchestration.as_ref().is_some_and(|cfg| {
-                    matches!(
-                        cfg.orchestrator_mode,
-                        OrchestratorMode::Auto | OrchestratorMode::Orchestrate
-                    )
-                });
+            // Code refs are only served through the DB MCP, so binding (Git/filesystem work) is
+            // skipped entirely when no database is attached.
+            let needs_bound_project = input.attached_database_source_id.is_some()
+                && (input.allow_dynamic_db_tools
+                    || input.orchestration.as_ref().is_some_and(|cfg| {
+                        matches!(
+                            cfg.orchestrator_mode,
+                            OrchestratorMode::Auto | OrchestratorMode::Orchestrate
+                        )
+                    }));
             let bound_project = if needs_bound_project {
                 let background_project_path = input
                     .orchestration
@@ -3405,6 +3408,7 @@ async fn run_admitted_turn(
                         background_project_path,
                     ],
                 )
+                .await
             } else {
                 None
             };
@@ -3457,6 +3461,7 @@ async fn run_admitted_turn(
                         &input.selected_db_table_keys,
                         input.allow_full_schema_db_mcp,
                         bound_project,
+                        Some(engine_name(input.tool)),
                         local_adaptation,
                     )
                     .await?;

@@ -1,7 +1,7 @@
 # NodalStudio 跨层上下文图谱与 MCP 演进方案（近 / 中 / 远期）
 
-**状态**　Phase 1 已在分支 `feat/cross-layer-context-graph-p1` 完成实现与多角色安全/代码评审整改（Phase 2 / 3 待启动）  
-**灵感来源**　参考 [cloudspannerecosystem/spannercg](https://github.com/cloudspannerecosystem/spannercg) 的代码图谱 MCP 与 Blast Radius 思路，结合 NodalStudio 本地优先与多模式协作架构做本土化演进  
+**状态**　Phase 1 已在分支 `feat/cross-layer-context-graph-p1` 完成实现与多角色安全/代码评审整改（Phase 2 / 3 待启动）\
+**灵感来源**　参考 [cloudspannerecosystem/spannercg](https://github.com/cloudspannerecosystem/spannercg) 的代码图谱 MCP 与 Blast Radius 思路，结合 NodalStudio 本地优先与多模式协作架构做本土化演进\
 **关联文档**
 - [FIVE_MODE_PRODUCT_REVIEW_2026-12-13.md](../../FIVE_MODE_PRODUCT_REVIEW_2026-12-13.md)
 - [LOCAL_CONTEXT_INTELLIGENCE_PLAN.md](./LOCAL_CONTEXT_INTELLIGENCE_PLAN.md)
@@ -78,7 +78,7 @@ flowchart TB
 
 ## 三、近期方案（Phase 1）：扩充内置只读图谱 MCP，先让 Lead / Reviewer 直接降本提质
 
-**周期定位**：短期可落地（约 1~2 个迭代）  
+**周期定位**：短期可落地（约 1~2 个迭代）\
 **核心原则**：**几乎零新基础设施**，把 NodalStudio 已经算出来的 `table_links`、`schema-diff`、`local_adaptation` 包装成标准只读 MCP 工具，接入现有的 `/mcp-db/{db_context_id}` 通道。
 
 ### 3.1 新增只读 MCP 工具设计
@@ -113,7 +113,7 @@ flowchart TB
 
 ## 四、中期方案（Phase 2）：对外开放「本地只读 Context MCP Server」，把 NodalStudio 变成常驻上下文底座
 
-**周期定位**：中期（约 2~3 个迭代，建立在 Phase 1 稳定之后）  
+**周期定位**：中期（约 2~3 个迭代，建立在 Phase 1 稳定之后）\
 **核心原则**：借鉴 SpannerCG “一行插件接入 Claude Code / Codex / Antigravity” 的分发杠杆，把 NodalStudio 内沉淀的 Schema 快照、逻辑关系、业务语义、代码-表血缘开放给用户本机的任意外部 AI Agent——**但坚持纯本机、显式授权、随时可撤**。
 
 ### 4.1 产品形态与用户旅程
@@ -159,7 +159,7 @@ flowchart TB
 
 ## 五、远期方案（Phase 3）：本地 SQLite 符号图 + 可选 `.scip` 导入 + Worktree Overlay 跨层 Blast Radius
 
-**周期定位**：远期（中大型架构升级，在 Phase 1/2 验证真实使用频率后按需推进）  
+**周期定位**：远期（中大型架构升级，在 Phase 1/2 验证真实使用频率后按需推进）\
 **核心原则**：突破当前 `table_links.rs` 仅 600 文件启发式扫描、无法追踪多层函数调用链（callers）的精度天花板，同时守住**纯本地 SQLite、零自研编译器、多 Worktree 不重复建索引**三条工程底线。
 
 ### 5.1 分层精度策略（零配置兜底 + SCIP 精确跃迁）

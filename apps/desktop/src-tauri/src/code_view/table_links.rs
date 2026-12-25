@@ -46,6 +46,10 @@ use super::review::{ReviewState, ScannableProject, UNAVAILABLE, open_scannable_p
 const MAX_SCANNED_FILES: usize = 600;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_LINKS: usize = 800;
+/// Link cap for the cached detailed (MCP) scan. It is shared by every table lookup against
+/// the same project, so it is deliberately larger than the per-request UI cap.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+const MAX_DETAILED_LINKS: usize = 5_000;
 const MAX_TERMS_PER_LINK: usize = 6;
 const MAX_TERM_CHARS: usize = 24;
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -88,7 +92,16 @@ struct CodeLinksCacheKey {
 #[cfg(any(test, not(feature = "mac-app-store")))]
 struct CachedCodeLinksEntry {
     cached_at: Instant,
-    links: Vec<DetailedCodeTableLink>,
+    scan: CodeTableLinkScan,
+}
+
+/// Result of a detailed project scan. `truncated` is true when candidate files or links were
+/// dropped because of the scan caps, so an empty result for a table is not authoritative.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CodeTableLinkScan {
+    pub(crate) links: Vec<DetailedCodeTableLink>,
+    pub(crate) truncated: bool,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -115,17 +128,17 @@ impl CodeLinksLruCache {
         self.order.retain(|key| self.entries.contains_key(key));
     }
 
-    fn get(&mut self, key: &CodeLinksCacheKey, now: Instant) -> Option<Vec<DetailedCodeTableLink>> {
+    fn get(&mut self, key: &CodeLinksCacheKey, now: Instant) -> Option<CodeTableLinkScan> {
         self.prune_expired(now);
-        let links = self.entries.get(key)?.links.clone();
+        let scan = self.entries.get(key)?.scan.clone();
         if let Some(pos) = self.order.iter().position(|existing| existing == key) {
             self.order.remove(pos);
         }
         self.order.push_back(key.clone());
-        Some(links)
+        Some(scan)
     }
 
-    fn insert(&mut self, key: CodeLinksCacheKey, links: Vec<DetailedCodeTableLink>, now: Instant) {
+    fn insert(&mut self, key: CodeLinksCacheKey, scan: CodeTableLinkScan, now: Instant) {
         self.prune_expired(now);
         if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
             self.order.remove(pos);
@@ -142,7 +155,7 @@ impl CodeLinksLruCache {
             key,
             CachedCodeLinksEntry {
                 cached_at: now,
-                links,
+                scan,
             },
         );
     }
@@ -151,13 +164,13 @@ impl CodeLinksLruCache {
         &mut self,
         expected_generation: u64,
         key: CodeLinksCacheKey,
-        links: Vec<DetailedCodeTableLink>,
+        scan: CodeTableLinkScan,
         now: Instant,
     ) -> bool {
         if self.generation != expected_generation {
             return false;
         }
-        self.insert(key, links, now);
+        self.insert(key, scan, now);
         true
     }
 
@@ -182,11 +195,22 @@ pub(crate) fn clear_code_table_links_cache() {
 /// Queries pre-scope, comment-free, sensitive-file-filtered structural code-table links
 /// for an immutably bound authorized project and database snapshot, backed by a bounded
 /// in-memory LRU cache (16 entries, 60s TTL).
-#[cfg(any(test, not(feature = "mac-app-store")))]
+#[cfg(all(test, not(feature = "mac-app-store")))]
 pub(crate) async fn query_cached_code_table_links(
     bound: &BoundCodeProject,
     snapshot: &DatabaseSnapshot,
 ) -> Result<Vec<DetailedCodeTableLink>, String> {
+    query_cached_code_table_link_scan(bound, snapshot)
+        .await
+        .map(|scan| scan.links)
+}
+
+/// Like [`query_cached_code_table_links`], but also reports whether the scan hit its caps.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) async fn query_cached_code_table_link_scan(
+    bound: &BoundCodeProject,
+    snapshot: &DatabaseSnapshot,
+) -> Result<CodeTableLinkScan, String> {
     let bound = bound.clone();
     let snapshot_id = snapshot.id;
     let lookup = TableLookup::from_snapshot(snapshot);
@@ -196,10 +220,10 @@ pub(crate) async fn query_cached_code_table_links(
         // serving from cache or scanning, so replaced/deleted directories fail closed.
         if lookup.is_empty() {
             let _ = Repository::open_directory(&bound.canonical_root, Some(&bound.root_identity))?;
-            return Ok(Vec::new());
+            return Ok(CodeTableLinkScan::default());
         }
         let scannable = open_bound_project(&bound)?;
-        let candidates = detailed_candidate_files(&scannable);
+        let (candidates, candidates_truncated) = detailed_candidate_files(&scannable);
         let canonical_root_sha256: [u8; 32] =
             Sha256::digest(bound.canonical_root.as_os_str().as_encoded_bytes()).into();
         let workspace_digest = compute_workspace_digest(&scannable.directory, &candidates);
@@ -218,18 +242,23 @@ pub(crate) async fn query_cached_code_table_links(
             return Ok(hit);
         }
 
-        let links = scan_scannable_project_detailed(&scannable.directory, &candidates, &lookup);
+        let (links, links_truncated) =
+            scan_scannable_project_detailed(&scannable.directory, &candidates, &lookup);
+        let scan = CodeTableLinkScan {
+            links,
+            truncated: candidates_truncated || links_truncated,
+        };
         if let Some(expected_generation) = captured_generation
             && let Ok(mut cache) = CODE_LINKS_CACHE.lock()
         {
             cache.insert_if_generation(
                 expected_generation,
                 cache_key,
-                links.clone(),
+                scan.clone(),
                 Instant::now(),
             );
         }
-        Ok(links)
+        Ok(scan)
     })
     .await
     .map_err(|_| UNAVAILABLE.to_owned())?
@@ -643,7 +672,7 @@ fn scan_scannable_project(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
-fn detailed_candidate_files(scannable: &ScannableProject) -> Vec<(&str, FileKind)> {
+fn detailed_candidate_files(scannable: &ScannableProject) -> (Vec<(&str, FileKind)>, bool) {
     let mut candidates: Vec<(u8, &str, FileKind)> = scannable
         .paths
         .iter()
@@ -654,11 +683,13 @@ fn detailed_candidate_files(scannable: &ScannableProject) -> Vec<(&str, FileKind
         })
         .collect();
     candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
-    candidates
+    let truncated = candidates.len() > MAX_SCANNED_FILES;
+    let candidates = candidates
         .into_iter()
         .take(MAX_SCANNED_FILES)
         .map(|(_, path, kind)| (path, kind))
-        .collect()
+        .collect();
+    (candidates, truncated)
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -666,10 +697,12 @@ fn scan_scannable_project_detailed(
     directory: &Repository,
     candidates: &[(&str, FileKind)],
     lookup: &TableLookup,
-) -> Vec<DetailedCodeTableLink> {
+) -> (Vec<DetailedCodeTableLink>, bool) {
     let mut links = Vec::new();
+    let mut truncated = false;
     for &(rel_path, kind) in candidates {
-        if links.len() >= MAX_LINKS {
+        if links.len() >= MAX_DETAILED_LINKS {
+            truncated = true;
             break;
         }
         if !is_safe_mcp_relative_path(rel_path) {
@@ -693,7 +726,8 @@ fn scan_scannable_project_detailed(
             if !is_safe_mcp_relative_path(&link.file_path) {
                 continue;
             }
-            if links.len() >= MAX_LINKS {
+            if links.len() >= MAX_DETAILED_LINKS {
+                truncated = true;
                 break;
             }
             links.push(link);
@@ -704,7 +738,7 @@ fn scan_scannable_project_detailed(
             .cmp(&right.file_path)
             .then_with(|| left.table_key.cmp(&right.table_key))
     });
-    links
+    (links, truncated)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3543,7 +3577,7 @@ const auditQuery = "SELECT id FROM audit_log"; // class FakeAuditTrailing
         // Untouched workspace produces identical digest and hits cache on repeat call.
         let digest_before = {
             let scannable = open_bound_project(&bound).unwrap();
-            let candidates = detailed_candidate_files(&scannable);
+            let (candidates, _) = detailed_candidate_files(&scannable);
             compute_workspace_digest(&scannable.directory, &candidates)
         };
         let first = query_cached_code_table_links(&bound, &snapshot_v1)
@@ -3554,7 +3588,7 @@ const auditQuery = "SELECT id FROM audit_log"; // class FakeAuditTrailing
 
         let digest_untouched = {
             let scannable = open_bound_project(&bound).unwrap();
-            let candidates = detailed_candidate_files(&scannable);
+            let (candidates, _) = detailed_candidate_files(&scannable);
             compute_workspace_digest(&scannable.directory, &candidates)
         };
         assert_eq!(digest_before, digest_untouched);
@@ -3671,14 +3705,14 @@ const auditQuery = "SELECT id FROM audit_log"; // class FakeAuditTrailing
         let mut keys = Vec::new();
         for idx in 0..u8::try_from(MAX_CACHED_CODE_LINK_ENTRIES).unwrap() {
             let key = make_key(idx);
-            cache.insert(key.clone(), Vec::new(), base_time);
+            cache.insert(key.clone(), CodeTableLinkScan::default(), base_time);
             keys.push(key);
         }
         // Touch key 0 so key 1 becomes the least recently used.
         assert!(cache.get(&keys[0], base_time).is_some());
 
         let overflow = make_key(99);
-        cache.insert(overflow.clone(), Vec::new(), base_time);
+        cache.insert(overflow.clone(), CodeTableLinkScan::default(), base_time);
         assert_eq!(cache.entries.len(), MAX_CACHED_CODE_LINK_ENTRIES);
         assert!(cache.get(&keys[0], base_time).is_some());
         assert!(cache.get(&keys[1], base_time).is_none());
@@ -3690,15 +3724,25 @@ const auditQuery = "SELECT id FROM audit_log"; // class FakeAuditTrailing
         assert!(cache.entries.is_empty());
 
         let gen_before = cache.generation;
-        cache.insert(overflow.clone(), Vec::new(), base_time);
+        cache.insert(overflow.clone(), CodeTableLinkScan::default(), base_time);
         cache.clear();
         assert!(cache.entries.is_empty());
         assert_eq!(cache.generation, gen_before + 1);
         // Stale in-flight insert captured before clear() is rejected.
-        assert!(!cache.insert_if_generation(gen_before, overflow.clone(), Vec::new(), base_time));
+        assert!(!cache.insert_if_generation(
+            gen_before,
+            overflow.clone(),
+            CodeTableLinkScan::default(),
+            base_time
+        ));
         assert!(cache.entries.is_empty());
         // Fresh generation insert succeeds.
-        assert!(cache.insert_if_generation(cache.generation, overflow, Vec::new(), base_time));
+        assert!(cache.insert_if_generation(
+            cache.generation,
+            overflow,
+            CodeTableLinkScan::default(),
+            base_time
+        ));
         assert_eq!(cache.entries.len(), 1);
     }
 

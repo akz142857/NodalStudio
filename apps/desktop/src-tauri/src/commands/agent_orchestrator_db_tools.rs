@@ -48,7 +48,9 @@ use super::agent_skill_cards::wrap_untrusted_db_metadata;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use crate::code_view::review::BoundCodeProject;
 #[cfg(any(test, not(feature = "mac-app-store")))]
-use crate::code_view::table_links::{CodeRefSourceKind, query_cached_code_table_links};
+use crate::code_view::table_links::{
+    CodeRefSourceKind, CodeTableLinkScan, query_cached_code_table_link_scan,
+};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use crate::local_adaptation::{Kind, LocalAdaptation, Scope, SignalRequest};
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -141,8 +143,26 @@ pub(crate) struct DbReadOnlyContext {
     pub allow_local_adaptation: bool,
     pub returned_tables_budget: Arc<Mutex<HashSet<String>>>,
     pub bound_project: Option<BoundCodeProject>,
+    /// Project sharing identity of `bound_project` for the engine this context serves. Code
+    /// paths/symbols are only returned while `ensure_engine_sharing_allowed` passes for it.
+    pub code_sharing_gate: Option<CodeSharingGate>,
     pub local_adaptation: Option<LocalAdaptation>,
     pub usage_audit: Arc<Mutex<DbToolUsageAudit>>,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodeSharingGate {
+    /// A NodalStudio-launched agent engine: code refs require the project's live per-engine
+    /// sharing policy to allow `target_engine`.
+    Engine {
+        repository_id: String,
+        target_engine: &'static str,
+    },
+    /// The user explicitly bound this project to the requesting integration (for example an
+    /// external MCP profile), which is itself the sharing authorization.
+    #[allow(dead_code)]
+    ExplicitProfile,
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -166,6 +186,7 @@ impl fmt::Debug for DbReadOnlyContext {
                 "bound_project",
                 &self.bound_project.as_ref().map(|p| p.project_id),
             )
+            .field("code_sharing_gate", &self.code_sharing_gate)
             .field(
                 "local_adaptation_attached",
                 &self.local_adaptation.is_some(),
@@ -655,8 +676,41 @@ pub(crate) async fn execute_db_mcp_tool(
         }
     };
 
+    // Re-check the bound project's cross-engine sharing policy on every code-bearing call, so
+    // a project the engine is not authorized for (or one revoked mid-session) behaves as
+    // unbound. A context without a gate never returns code paths or symbols.
+    let bound_project = if matches!(
+        tool_name,
+        "nodal_db_table_code_refs" | "nodal_db_schema_diff_impact"
+    ) {
+        match (&ctx.bound_project, &ctx.code_sharing_gate) {
+            (
+                Some(bound),
+                Some(CodeSharingGate::Engine {
+                    repository_id,
+                    target_engine,
+                }),
+            ) => crate::commands::project_context::ensure_engine_sharing_allowed(
+                store,
+                repository_id,
+                target_engine,
+                // Remote-AI and per-source policy were re-checked above
+                // (`ensure_db_metadata_mcp_allowed`); this adds the per-engine sharing policy.
+                None,
+            )
+            .await
+            .ok()
+            .map(|_| bound.clone()),
+            (Some(bound), Some(CodeSharingGate::ExplicitProfile)) => Some(bound.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let effective_ctx = DbReadOnlyContext {
         allowed_tables: effective_allowed_tables,
+        bound_project,
         include_comments: ctx.include_comments && live_policy.include_comments,
         include_confirmed_semantics: ctx.include_confirmed_semantics
             && live_policy.include_confirmed_semantics,
@@ -1353,27 +1407,35 @@ fn format_confidence_label(confidence: LineageConfidence) -> &'static str {
     }
 }
 
+/// Loads the cached code-table link scan for the bound project. Callers load this *before*
+/// charging any table budget so an unreadable project never consumes the per-turn budget.
 #[cfg(any(test, not(feature = "mac-app-store")))]
-async fn collect_sanitized_code_refs(
+async fn load_code_ref_scan(
     bound: &BoundCodeProject,
+    snapshot: &DatabaseSnapshot,
+) -> Result<CodeTableLinkScan, String> {
+    query_cached_code_table_link_scan(bound, snapshot)
+        .await
+        .map_err(|_| "unavailable::Unable to inspect bound code project.".to_string())
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn collect_sanitized_code_refs(
+    scan: &CodeTableLinkScan,
     snapshot: &DatabaseSnapshot,
     allowed_canonical_tables: &HashSet<String>,
     limit: usize,
-) -> Result<Vec<SanitizedCodeRef>, String> {
+) -> Vec<SanitizedCodeRef> {
     if allowed_canonical_tables.is_empty() || limit == 0 {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let snapshot_tables: HashSet<String> = collect_all_tables(snapshot)
         .into_iter()
         .map(|t| canonical_table_key(&t.key.schema, &t.key.name))
         .collect();
-    let raw_links = query_cached_code_table_links(bound, snapshot)
-        .await
-        .map_err(|_| "unavailable::Unable to inspect bound code project.".to_string())?;
-
     let mut best_by_key: HashMap<(String, String, Option<String>, &'static str), SanitizedCodeRef> =
         HashMap::new();
-    for link in raw_links {
+    for link in &scan.links {
         let Ok([schema, name]) = serde_json::from_str::<[String; 2]>(&link.table_key) else {
             continue;
         };
@@ -1393,8 +1455,8 @@ async fn collect_sanitized_code_refs(
         };
         let dedup_key = (
             canonical,
-            link.file_path,
-            link.symbol,
+            link.file_path.clone(),
+            link.symbol.clone(),
             format_source_kind_label(link.source_kind),
         );
         match best_by_key.get_mut(&dedup_key) {
@@ -1423,7 +1485,7 @@ async fn collect_sanitized_code_refs(
             .then_with(|| left.table.cmp(&right.table))
     });
     refs.truncate(limit);
-    Ok(refs)
+    refs
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -1472,6 +1534,18 @@ fn parse_string_list_arg(
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+fn code_refs_unavailable_response(ctx: &DbReadOnlyContext) -> Value {
+    let notice = "The bound code project could not be read; table-to-code lookup is unavailable.";
+    let fenced = fence_db_metadata(&format!("{}:table_code_refs", ctx.database_name), notice);
+    json!({
+        "database": sanitize_structured_field(&ctx.database_name, MAX_STRUCTURED_FIELD_CHARS),
+        "status": "unavailable",
+        "refs": [],
+        "metadata": fenced,
+    })
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 async fn handle_table_code_refs(
     ctx: &DbReadOnlyContext,
     snapshot: &DatabaseSnapshot,
@@ -1499,6 +1573,12 @@ async fn handle_table_code_refs(
         }));
     };
 
+    // Load the project scan before charging any budget: a moved/replaced project must not
+    // burn the shared per-turn table budget on a call that can only fail.
+    let Ok(scan) = load_code_ref_scan(bound, snapshot).await else {
+        return Ok(code_refs_unavailable_response(ctx));
+    };
+
     let mut admitted_tables: HashSet<String> = HashSet::new();
     let mut budget_truncated = false;
     for raw in &requested_tables {
@@ -1516,13 +1596,13 @@ async fn handle_table_code_refs(
         admitted_tables.insert(canonical);
     }
 
-    let refs = if admitted_tables.is_empty() {
-        Vec::new()
-    } else {
-        collect_sanitized_code_refs(bound, snapshot, &admitted_tables, limit).await?
-    };
+    let refs = collect_sanitized_code_refs(&scan, snapshot, &admitted_tables, limit);
+    let scan_truncated = scan.truncated;
 
-    let body = if refs.is_empty() {
+    let body = if refs.is_empty() && scan_truncated {
+        "No code references found in the scanned portion of the project; the scan hit its file or link cap, so this result is not exhaustive."
+            .to_string()
+    } else if refs.is_empty() {
         "No code references found for the requested tables within authorized schema scope."
             .to_string()
     } else {
@@ -1565,6 +1645,7 @@ async fn handle_table_code_refs(
         "count": safe_refs.len(),
         "refs": safe_refs,
         "budgetTruncated": budget_truncated,
+        "scanTruncated": scan_truncated,
         "metadata": fenced,
     }))
 }
@@ -2305,13 +2386,24 @@ async fn handle_schema_diff_impact(
     let (code_refs_status, code_refs) = if !include_code_refs {
         ("skipped", Vec::new())
     } else if let Some(ref bound) = ctx.bound_project {
-        let refs = if admitted_changed_set.is_empty() {
-            Vec::new()
+        if admitted_changed_set.is_empty() {
+            ("ok", Vec::new())
         } else {
-            collect_sanitized_code_refs(bound, snapshot, &admitted_changed_set, MAX_CODE_REF_LIMIT)
-                .await?
-        };
-        ("ok", refs)
+            // A failed code-project read degrades this optional section instead of discarding
+            // the whole (already budget-charged) diff impact result.
+            match load_code_ref_scan(bound, snapshot).await {
+                Ok(scan) => {
+                    let refs = collect_sanitized_code_refs(
+                        &scan,
+                        snapshot,
+                        &admitted_changed_set,
+                        MAX_CODE_REF_LIMIT,
+                    );
+                    (if scan.truncated { "partial" } else { "ok" }, refs)
+                }
+                Err(_) => ("unavailable", Vec::new()),
+            }
+        }
     } else {
         ("project_unbound", Vec::new())
     };
@@ -2427,6 +2519,15 @@ async fn handle_schema_diff_impact(
     } else if code_refs_status == "project_unbound" {
         sections.push(
             "Code References: skipped (no authorized code project is bound to this task)."
+                .to_string(),
+        );
+    } else if code_refs_status == "unavailable" {
+        sections.push(
+            "Code References: unavailable (the bound code project could not be read).".to_string(),
+        );
+    } else if code_refs_status == "partial" {
+        sections.push(
+            "Code References: none found in the scanned portion of the project (scan cap reached; not exhaustive)."
                 .to_string(),
         );
     }
@@ -2789,6 +2890,7 @@ mod tests {
             allow_local_adaptation: true,
             returned_tables_budget: Arc::new(Mutex::new(HashSet::new())),
             bound_project: None,
+            code_sharing_gate: None,
             local_adaptation: None,
             usage_audit: Arc::new(Mutex::new(DbToolUsageAudit::default())),
         }
@@ -3062,6 +3164,10 @@ mod tests {
         );
         ctx.bound_project =
             Some(BoundCodeProject::bind_for_test(Uuid::new_v4(), &code_dir).unwrap());
+        ctx.code_sharing_gate = Some(CodeSharingGate::Engine {
+            repository_id: "test-repo".into(),
+            target_engine: "codex",
+        });
         ctx.local_adaptation = Some(adaptation.clone());
 
         // Before narrowing: Domain scope includes public.order_items across all 3 tools.
@@ -3312,6 +3418,10 @@ mod tests {
         let mut ctx = make_ctx(source_id, "shop", Some(allowed), selected, false);
         ctx.bound_project =
             Some(BoundCodeProject::bind_for_test(Uuid::new_v4(), &repo_dir).unwrap());
+        ctx.code_sharing_gate = Some(CodeSharingGate::Engine {
+            repository_id: "test-repo".into(),
+            target_engine: "codex",
+        });
 
         let resp = execute_db_mcp_tool(
             &store,
@@ -3322,6 +3432,48 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp["status"], "ok");
+
+        // A project whose sharing policy revokes the engine behaves as unbound, live.
+        store
+            .save_project_sharing_policy(
+                &snapshot_store::project_memory::ProjectSharingPolicy {
+                    allowed_engines: Vec::new(),
+                    updated_at: 100,
+                    ..snapshot_store::project_memory::ProjectSharingPolicy::default_for(
+                        "revoked-repo",
+                    )
+                },
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let mut revoked_ctx = ctx.clone();
+        revoked_ctx.code_sharing_gate = Some(CodeSharingGate::Engine {
+            repository_id: "revoked-repo".into(),
+            target_engine: "codex",
+        });
+        let revoked_resp = execute_db_mcp_tool(
+            &store,
+            &revoked_ctx,
+            "nodal_db_table_code_refs",
+            json!({ "tables": ["public.orders"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked_resp["status"], "project_unbound");
+        assert!(revoked_resp["refs"].as_array().unwrap().is_empty());
+        let mut ungated_ctx = ctx.clone();
+        ungated_ctx.code_sharing_gate = None;
+        let ungated_resp = execute_db_mcp_tool(
+            &store,
+            &ungated_ctx,
+            "nodal_db_table_code_refs",
+            json!({ "tables": ["public.orders"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ungated_resp["status"], "project_unbound");
+
         let refs = resp["refs"].as_array().unwrap();
         assert!(
             refs.len() >= 3,
@@ -4614,6 +4766,10 @@ mod tests {
         let mut ctx = make_ctx(source_id, "shop", None, Vec::new(), true);
         ctx.bound_project =
             Some(BoundCodeProject::bind_for_test(Uuid::new_v4(), &repo_dir).unwrap());
+        ctx.code_sharing_gate = Some(CodeSharingGate::Engine {
+            repository_id: "test-repo".into(),
+            target_engine: "codex",
+        });
         ctx.local_adaptation = Some(adaptation);
         {
             let mut budget = ctx.returned_tables_budget.lock().unwrap();

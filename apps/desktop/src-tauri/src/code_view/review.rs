@@ -265,7 +265,7 @@ fn bind_against_active_project(
 
     let git_info = open_git(&active_dir, &active.root).ok().and_then(|repo| {
         let common = repo.commondir().canonicalize().ok()?;
-        let worktrees = review_worktrees(&repo);
+        let worktrees = review_worktrees_for_binding(&repo);
         Some((common, worktrees))
     });
 
@@ -397,7 +397,7 @@ fn bind_against_project_catalog(
         if let Ok(repo) = open_git(&saved_dir, &saved.root)
             && let Ok(saved_common) = repo.commondir().canonicalize()
         {
-            for wt in review_worktrees(&repo) {
+            for wt in review_worktrees_for_binding(&repo) {
                 if let Ok(wt_canonical) = PathBuf::from(&wt.path).canonicalize()
                     && wt_canonical != saved_canonical
                     && canonical_input.starts_with(&wt_canonical)
@@ -1991,6 +1991,20 @@ fn compute_git_sync_status(repo: &git2::Repository, head: &GitHead) -> GitSyncSt
 }
 
 fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
+    collect_review_worktrees(repo, true)
+}
+
+/// Worktree enumeration for authorization/binding checks. Skips the per-worktree ahead/behind
+/// commit-graph walk, which is only needed for display.
+#[cfg(not(feature = "mac-app-store"))]
+fn review_worktrees_for_binding(repo: &git2::Repository) -> Vec<ReviewWorktree> {
+    collect_review_worktrees(repo, false)
+}
+
+fn collect_review_worktrees(
+    repo: &git2::Repository,
+    compute_ahead_behind: bool,
+) -> Vec<ReviewWorktree> {
     let Some(current) = repo.workdir().and_then(|path| path.canonicalize().ok()) else {
         return Vec::new();
     };
@@ -2003,7 +2017,11 @@ fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
             return None;
         }
         let head = GitHead::load(candidate).ok()?;
-        let (ahead, behind) = worktree_ahead_behind(candidate, &head);
+        let (ahead, behind) = if compute_ahead_behind {
+            worktree_ahead_behind(candidate, &head)
+        } else {
+            Default::default()
+        };
         Some(ReviewWorktree {
             path: path.to_str()?.to_owned(),
             name: path.file_name()?.to_string_lossy().into_owned(),

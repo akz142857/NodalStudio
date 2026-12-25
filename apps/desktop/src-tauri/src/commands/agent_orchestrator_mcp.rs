@@ -72,8 +72,8 @@ use super::agent_cli_driver::{
 };
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use super::agent_orchestrator_db_tools::{
-    DB_MCP_SERVER_NAME, DbGraphContextSummary, DbReadOnlyContext, DbToolUsageAudit,
-    compute_allowed_tables, db_mcp_tool_schemas, ensure_db_metadata_mcp_allowed,
+    CodeSharingGate, DB_MCP_SERVER_NAME, DbGraphContextSummary, DbReadOnlyContext,
+    DbToolUsageAudit, compute_allowed_tables, db_mcp_tool_schemas, ensure_db_metadata_mcp_allowed,
     execute_db_mcp_tool, sanitize_logical_database_name,
 };
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -664,27 +664,54 @@ impl Drop for DbContextRegistrationGuard {
 /// Checks `worktree_path` first, falling back ONLY to explicit task/project fallback paths
 /// (`native_session.project_path` or `background_project_path`) if `worktree_path` did not bind.
 /// Never falls back to arbitrary `ReviewState::current()`.
+///
+/// Binding canonicalizes paths and opens Git repositories (active project and saved catalog),
+/// so it runs on the blocking pool rather than an async worker.
 #[cfg(not(feature = "mac-app-store"))]
-pub(crate) fn resolve_bound_project_for_paths(
+pub(crate) async fn resolve_bound_project_for_paths(
     app: &AppHandle,
     worktree_path: &str,
     fallback_paths: &[Option<&str>],
 ) -> Option<BoundCodeProject> {
-    let review_state = app.try_state::<ReviewState>()?;
-    if !worktree_path.trim().is_empty()
-        && let Some(bound) =
-            review_state.bind_authorized_project_for_path(app, Path::new(worktree_path))
-    {
-        return Some(bound);
+    let app = app.clone();
+    let paths: Vec<String> = std::iter::once(worktree_path)
+        .chain(fallback_paths.iter().flatten().copied())
+        .filter(|path| !path.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    if paths.is_empty() {
+        return None;
     }
-    for path in fallback_paths.iter().flatten() {
-        if !path.trim().is_empty()
-            && let Some(bound) = review_state.bind_authorized_project_for_path(app, Path::new(path))
-        {
-            return Some(bound);
-        }
-    }
-    None
+    tokio::task::spawn_blocking(move || {
+        let review_state = app.try_state::<ReviewState>()?;
+        paths
+            .iter()
+            .find_map(|path| review_state.bind_authorized_project_for_path(&app, Path::new(path)))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Resolves the project-memory sharing identity of a bound code project. Returns `None` (and
+/// the caller drops the binding) when it cannot be determined, so code refs fail closed.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+async fn code_sharing_gate_for(
+    bound: &BoundCodeProject,
+    target_engine: Option<&'static str>,
+) -> Option<CodeSharingGate> {
+    let target_engine = target_engine?;
+    let root = bound.canonical_root.clone();
+    let repository_id = tokio::task::spawn_blocking(move || {
+        super::local_agent_sessions::project_scope(&root).map(|scope| scope.repository_id)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    Some(CodeSharingGate::Engine {
+        repository_id,
+        target_engine,
+    })
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -696,8 +723,14 @@ async fn register_db_context_on_inner(
     selected_table_keys: &[String],
     allow_full_schema: bool,
     bound_project: Option<BoundCodeProject>,
+    target_engine: Option<&'static str>,
     local_adaptation: Option<LocalAdaptation>,
 ) -> Result<(ScopedMcpEndpoint, DbContextRegistrationGuard), String> {
+    let code_sharing_gate = match bound_project.as_ref() {
+        Some(bound) => code_sharing_gate_for(bound, target_engine).await,
+        None => None,
+    };
+    let bound_project = bound_project.filter(|_| code_sharing_gate.is_some());
     let store = inner.store.read().await.clone().ok_or_else(|| {
         "internal::Local snapshot store unavailable for DB metadata MCP.".to_string()
     })?;
@@ -761,6 +794,7 @@ async fn register_db_context_on_inner(
         allow_local_adaptation,
         returned_tables_budget: Arc::new(Mutex::new(HashSet::new())),
         bound_project,
+        code_sharing_gate,
         local_adaptation,
         usage_audit: Arc::new(Mutex::new(DbToolUsageAudit::default())),
     };
@@ -1597,6 +1631,7 @@ impl AgentOrchestratorState {
         selected_table_keys: &[String],
         allow_full_schema: bool,
         bound_project: Option<BoundCodeProject>,
+        target_engine: Option<&'static str>,
         local_adaptation: Option<LocalAdaptation>,
     ) -> Result<(ScopedMcpEndpoint, DbContextRegistrationGuard), String> {
         let lifecycle = self.inner.lifecycle.read().await;
@@ -1611,6 +1646,7 @@ impl AgentOrchestratorState {
             selected_table_keys,
             allow_full_schema,
             bound_project,
+            target_engine,
             local_adaptation,
         )
         .await
@@ -4568,23 +4604,31 @@ async fn execute_prepared_step(
         {
             let port = *state.bound_port.read().await;
             if port > 0 {
-                let bound_project = match state
+                // Release the read guard before the (blocking-pool) fallback bind.
+                let cached_bound = state
                     .context_bound_projects
                     .read()
                     .await
                     .get(&ctx.context_id)
-                    .cloned()
-                {
+                    .cloned();
+                let bound_project = match cached_bound {
                     Some(bound) => Some(bound),
-                    None => resolve_bound_project_for_paths(
-                        &app,
-                        &ctx.worktree_path,
-                        &[
-                            pipeline.map(|execution| execution.project_path.as_str()),
-                            ctx.config.background_project_path.as_deref(),
-                        ],
-                    ),
+                    None => {
+                        resolve_bound_project_for_paths(
+                            &app,
+                            &ctx.worktree_path,
+                            &[
+                                pipeline.map(|execution| execution.project_path.as_str()),
+                                ctx.config.background_project_path.as_deref(),
+                            ],
+                        )
+                        .await
+                    }
                 };
+                // Gate code refs on the engine that will actually run this step.
+                let step_engine = pipeline
+                    .and_then(|p| p.fallback.as_ref()?.engine)
+                    .unwrap_or(target_tool);
                 let local_adaptation = app
                     .try_state::<LocalAdaptation>()
                     .map(|adaptation| (*adaptation).clone());
@@ -4595,6 +4639,7 @@ async fn execute_prepared_step(
                     &ctx.selected_db_table_keys,
                     ctx.allow_full_schema_db_mcp,
                     bound_project,
+                    Some(step_engine.id()),
                     local_adaptation,
                 )
                 .await?;
@@ -9221,7 +9266,7 @@ mod tests {
             .await
             .unwrap();
         let (db_ep, _db_guard) = state
-            .register_db_context(None, source_id, &[], true, None, None)
+            .register_db_context(None, source_id, &[], true, None, None, None)
             .await
             .unwrap();
 
@@ -9481,7 +9526,15 @@ mod tests {
         let state = AgentOrchestratorState::default();
         *state.inner.store.write().await = Some(store.clone());
         let (db_ep, _guard) = state
-            .register_db_context(None, source_id, &["public.users".into()], false, None, None)
+            .register_db_context(
+                None,
+                source_id,
+                &["public.users".into()],
+                false,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let db_ctx_id = db_ep.url.rsplit('/').next().unwrap().to_string();
@@ -9983,12 +10036,13 @@ mod tests {
                 &[],
                 true,
                 Some(bound_project),
+                Some("codex"),
                 Some(adaptation.clone()),
             )
             .await
             .unwrap();
         let (unbound_ep, unbound_guard) = state
-            .register_db_context(None, source_id, &[], true, None, Some(adaptation))
+            .register_db_context(None, source_id, &[], true, None, None, Some(adaptation))
             .await
             .unwrap();
 
@@ -10255,6 +10309,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn register_db_context_monotonically_blocks_local_adaptation_when_disabled_at_registration()
      {
         let workspace = tempfile::tempdir().unwrap();
@@ -10323,7 +10378,15 @@ mod tests {
         let state = AgentOrchestratorState::default();
         *state.inner.store.write().await = Some(store.clone());
         let (ep, _guard) = state
-            .register_db_context(None, source_id, &[], true, None, Some(adaptation.clone()))
+            .register_db_context(
+                None,
+                source_id,
+                &[],
+                true,
+                None,
+                None,
+                Some(adaptation.clone()),
+            )
             .await
             .unwrap();
         let ctx_id = ep.url.rsplit('/').next().unwrap().to_string();
