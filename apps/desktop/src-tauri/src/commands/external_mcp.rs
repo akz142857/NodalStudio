@@ -653,6 +653,7 @@ impl ProjectResolver {
 struct ExternalMcpRuntimeDeps {
     store: LocalSnapshotStore,
     local_adaptation: Option<LocalAdaptation>,
+    local_code_graph: Option<crate::local_code_graph::LocalCodeGraph>,
     project_resolver: ProjectResolver,
 }
 
@@ -738,11 +739,13 @@ impl ExternalMcpState {
         app: AppHandle,
         store: LocalSnapshotStore,
         local_adaptation: LocalAdaptation,
+        local_code_graph: crate::local_code_graph::LocalCodeGraph,
     ) {
         if let Ok(mut guard) = self.inner.runtime_deps.write() {
             *guard = Some(ExternalMcpRuntimeDeps {
                 store,
                 local_adaptation: Some(local_adaptation),
+                local_code_graph: Some(local_code_graph),
                 project_resolver: ProjectResolver::App(app),
             });
         }
@@ -2778,6 +2781,7 @@ async fn execute_external_tool_call(
             } else {
                 None
             },
+            local_code_graph: deps.local_code_graph.clone(),
             usage_audit: Arc::clone(&usage_audit),
         };
         execute_db_mcp_tool(&deps.store, &ctx, tool_name, args).await
@@ -2982,11 +2986,13 @@ mod tests {
                 load_calls: Arc::clone(&load_calls),
             };
             let state = ExternalMcpState::with_backend(backend);
+            let local_code_graph = crate::local_code_graph::LocalCodeGraph::new(dir.path());
             {
                 let mut deps = state.inner.runtime_deps.write().unwrap();
                 *deps = Some(ExternalMcpRuntimeDeps {
                     store: store.clone(),
                     local_adaptation: adaptation,
+                    local_code_graph: Some(local_code_graph),
                     project_resolver: resolver,
                 });
             }
@@ -4373,7 +4379,7 @@ mod tests {
             post_direct(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list_json: Value = serde_json::from_str(&read_body_string(list_resp).await).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 9);
 
         let call_resp = post_direct(json!({
             "jsonrpc": "2.0",
@@ -4999,6 +5005,632 @@ mod tests {
         assert_port_bound(recovered_status.bound_port.unwrap()).await;
 
         drop(occupier);
+        harness.state.shutdown_on_exit();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mcp_local_serves_code_graph_tools_enforces_security_policies_audit_and_rolling_budget()
+    {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let project_root = repo_dir.path().join("project");
+        std::fs::create_dir_all(project_root.join("src")).unwrap();
+        std::fs::write(
+            project_root.join("src/orders.ts"),
+            "export function loadTbl0() { return 'SELECT * FROM tbl_00'; }\n\
+             export function handleOrder() { return loadTbl0(); }\n",
+        )
+        .unwrap();
+
+        let (_repo_dir_handle, ident) = Repository::open_directory(&project_root, None).unwrap();
+        let project_id = Uuid::new_v4();
+        let catalog_file = repo_dir.path().join("code-review-projects.json");
+        let doc = json!({
+            "format_version": 2,
+            "projects": [{
+                "id": project_id,
+                "root": project_root,
+                "identity": ident,
+                "review_key": "code-graph-project",
+                "pinned": false
+            }],
+            "groups": []
+        });
+        std::fs::write(&catalog_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let resolver = ProjectResolver::Catalog {
+            review: Arc::new(ReviewState::default()),
+            catalog_file: Some(catalog_file),
+        };
+
+        // 65 tables so we can exhaust the 60-table rolling budget!
+        let harness = TestHarness::with_project_resolver(65, resolver, None).await;
+        let port = harness.enable_ephemeral().await;
+
+        let mut ds = DataSourceSettings::defaults_for(harness.source_id);
+        ds.cloud.project_id = "proj-ext-code-graph".into();
+        harness.store.save_data_source_settings(&ds).await.unwrap();
+
+        // 1. Bound profile calling all 3 new code graph tools succeeds and logs Ok.
+        let created_bound = harness
+            .state
+            .save_profile_inner(
+                &harness.store,
+                SaveExternalMcpProfileInput {
+                    id: None,
+                    name: "Bound Code Graph".into(),
+                    source_id: harness.source_id,
+                    project_id: Some(project_id),
+                    context_scope: AiContextScope::OneHop,
+                    allow_full_schema: true,
+                    selected_table_keys: Vec::new(),
+                    include_comments: true,
+                    include_confirmed_semantics: true,
+                    allow_local_adaptation: false,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let bound_id = created_bound.profile.id;
+        let bound_token = created_bound.token.clone().unwrap();
+
+        let post_bound = |body: Value| {
+            let inner = Arc::clone(&harness.state.inner);
+            let token = bound_token.clone();
+            let pid_str = bound_id.to_string();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("/mcp-local/{bound_id}"))
+                    .header("host", format!("127.0.0.1:{port}"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = handle_external_mcp_post(AxumState(inner), AxumPath(pid_str), req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_str::<Value>(&read_body_string(resp).await).unwrap()
+            }
+        };
+
+        let callers_resp = post_bound(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "nodal_code_callers",
+                "arguments": { "symbol": "loadTbl0" }
+            }
+        }))
+        .await;
+        assert_eq!(callers_resp["result"]["isError"], false);
+        assert_eq!(callers_resp["result"]["structuredContent"]["status"], "ok");
+        assert_eq!(
+            callers_resp["result"]["structuredContent"]["matchedSymbolCount"],
+            1
+        );
+
+        let blast_resp = post_bound(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "nodal_code_blast_radius",
+                "arguments": { "targetType": "table", "target": "public.tbl_00" }
+            }
+        }))
+        .await;
+        assert_eq!(blast_resp["result"]["isError"], false);
+        assert_eq!(blast_resp["result"]["structuredContent"]["status"], "ok");
+        assert!(
+            blast_resp["result"]["structuredContent"]["impactedTableCount"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+
+        let census_resp = post_bound(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "nodal_context_census",
+                "arguments": {}
+            }
+        }))
+        .await;
+        assert_eq!(census_resp["result"]["isError"], false);
+        assert_eq!(census_resp["result"]["structuredContent"]["status"], "ok");
+        assert_eq!(
+            census_resp["result"]["structuredContent"]["authorizedTableCount"],
+            65
+        );
+
+        let audit_ok = harness
+            .store
+            .list_external_mcp_audit_log(Some(bound_id), 10)
+            .await
+            .unwrap();
+        let tool_names: Vec<&str> = audit_ok.iter().map(|e| e.tool_name.as_str()).collect();
+        assert!(tool_names.contains(&"nodal_code_callers"));
+        assert!(tool_names.contains(&"nodal_code_blast_radius"));
+        assert!(tool_names.contains(&"nodal_context_census"));
+        assert!(
+            audit_ok
+                .iter()
+                .take(3)
+                .all(|e| e.status == ExternalMcpAuditStatus::Ok)
+        );
+
+        // 2. Unbound profile -> project_unbound + ProjectUnbound audit status for all 3 tools!
+        let (unbound_id, unbound_token) = harness
+            .create_profile("Unbound Code Graph", true, Vec::new(), None)
+            .await;
+        for (idx, (tool, args)) in [
+            ("nodal_code_callers", json!({ "symbol": "loadTbl0" })),
+            (
+                "nodal_code_blast_radius",
+                json!({ "targetType": "table", "target": "public.tbl_00" }),
+            ),
+            ("nodal_context_census", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/mcp-local/{unbound_id}"))
+                .header("host", format!("127.0.0.1:{port}"))
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("authorization", format!("Bearer {unbound_token}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 10 + idx,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": args }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = handle_external_mcp_post(
+                AxumState(Arc::clone(&harness.state.inner)),
+                AxumPath(unbound_id.to_string()),
+                req,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value = serde_json::from_str(&read_body_string(resp).await).unwrap();
+            assert_eq!(body["result"]["isError"], false);
+            assert_eq!(
+                body["result"]["structuredContent"]["status"],
+                "project_unbound"
+            );
+        }
+        let audit_unbound = harness
+            .store
+            .list_external_mcp_audit_log(Some(unbound_id), 3)
+            .await
+            .unwrap();
+        assert_eq!(audit_unbound.len(), 3);
+        assert!(
+            audit_unbound
+                .iter()
+                .all(|e| e.status == ExternalMcpAuditStatus::ProjectUnbound)
+        );
+
+        // 3. Test #8 policy denials on /mcp-local: offline_mode, org policy, project policy.
+        let mut app_settings = settings_model::AppSettings::default();
+        app_settings.privacy.offline_mode = true;
+        harness
+            .store
+            .save_app_settings(&app_settings)
+            .await
+            .unwrap();
+        for tool in [
+            "nodal_code_callers",
+            "nodal_code_blast_radius",
+            "nodal_context_census",
+        ] {
+            let res = post_bound(json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            }))
+            .await;
+            assert_eq!(res["result"]["isError"], true);
+            assert!(
+                res["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("offline_mode::")
+            );
+        }
+        app_settings.privacy.offline_mode = false;
+        harness
+            .store
+            .save_app_settings(&app_settings)
+            .await
+            .unwrap();
+
+        let mut org_policy = settings_model::OrganizationPolicy {
+            allow_remote_ai: false,
+            ..settings_model::OrganizationPolicy::default()
+        };
+        harness
+            .store
+            .save_organization_policy(&org_policy)
+            .await
+            .unwrap();
+        for tool in [
+            "nodal_code_callers",
+            "nodal_code_blast_radius",
+            "nodal_context_census",
+        ] {
+            let res = post_bound(json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            }))
+            .await;
+            assert_eq!(res["result"]["isError"], true);
+            assert!(
+                res["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("policy_blocked::")
+            );
+        }
+        org_policy.allow_remote_ai = true;
+        harness
+            .store
+            .save_organization_policy(&org_policy)
+            .await
+            .unwrap();
+
+        let mut proj_settings =
+            settings_model::ProjectSettings::defaults_for("proj-ext-code-graph");
+        proj_settings.allow_remote_ai = false;
+        harness
+            .store
+            .save_project_settings(&proj_settings)
+            .await
+            .unwrap();
+        for tool in [
+            "nodal_code_callers",
+            "nodal_code_blast_radius",
+            "nodal_context_census",
+        ] {
+            let res = post_bound(json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            }))
+            .await;
+            assert_eq!(res["result"]["isError"], true);
+            assert!(
+                res["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("policy_blocked::")
+            );
+        }
+        proj_settings.allow_remote_ai = true;
+        harness
+            .store
+            .save_project_settings(&proj_settings)
+            .await
+            .unwrap();
+
+        // 4. Rolling 60-table external budget enforcement on nodal_code_blast_radius:
+        // Consume 59 additional unique tables (tbl_00 was already admitted above = 60 total).
+        for prefix in ["tbl_0", "tbl_1", "tbl_2", "tbl_3", "tbl_4", "tbl_5"] {
+            let resp = post_bound(json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "nodal_db_find_tables",
+                    "arguments": { "query": prefix, "limit": 20 }
+                }
+            }))
+            .await;
+            assert_eq!(resp["result"]["isError"], false);
+        }
+        // Now 60 unique tables (tbl_00..tbl_59) are in the rolling window; requesting tbl_60 via
+        // nodal_code_blast_radius MUST hit budget_truncated with 0 tables/nodes/edges and log BudgetExceeded!
+        let over_budget = post_bound(json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "nodal_code_blast_radius",
+                "arguments": { "targetType": "table", "target": "public.tbl_60" }
+            }
+        }))
+        .await;
+        assert_eq!(over_budget["result"]["isError"], false);
+        assert_eq!(
+            over_budget["result"]["structuredContent"]["budgetTruncated"],
+            true
+        );
+        assert_eq!(
+            over_budget["result"]["structuredContent"]["impactedTableCount"],
+            0
+        );
+        assert_eq!(over_budget["result"]["structuredContent"]["nodeCount"], 0);
+        let latest_audit = harness
+            .store
+            .list_external_mcp_audit_log(Some(bound_id), 1)
+            .await
+            .unwrap();
+        assert_eq!(latest_audit[0].tool_name, "nodal_code_blast_radius");
+        assert_eq!(
+            latest_audit[0].status,
+            ExternalMcpAuditStatus::BudgetExceeded
+        );
+
+        // 5. Swapped RootIdentity on disk fails closed to project_unbound (zero access to spoofed dir)
+        // for all 3 new tools!
+        let moved_project = repo_dir.path().join("project_moved");
+        std::fs::rename(&project_root, &moved_project).unwrap();
+        std::fs::create_dir_all(project_root.join("src")).unwrap();
+        std::fs::write(
+            project_root.join("src/orders.ts"),
+            "export function spoofedFn() { return 'SELECT * FROM tbl_00'; }\n",
+        )
+        .unwrap();
+        for (idx, (tool, args)) in [
+            ("nodal_code_callers", json!({ "symbol": "spoofedFn" })),
+            (
+                "nodal_code_blast_radius",
+                json!({ "targetType": "symbol", "target": "spoofedFn" }),
+            ),
+            ("nodal_context_census", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = post_bound(json!({
+                "jsonrpc": "2.0",
+                "id": 40 + idx,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            }))
+            .await;
+            assert_eq!(res["result"]["isError"], false);
+            assert_eq!(
+                res["result"]["structuredContent"]["status"], "project_unbound",
+                "swapped RootIdentity must fail closed to project_unbound for {tool}"
+            );
+            assert!(!res.to_string().contains("spoofedFn"));
+        }
+
+        harness.state.shutdown_on_exit();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mcp_local_blast_radius_m1_root_fk_denial_and_symbol_git_diff_rolling_budget_audit() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let project_root = repo_dir.path().join("project");
+        std::fs::create_dir_all(project_root.join("src")).unwrap();
+
+        // Initialize a real git repo so `git_diff` overlay works cleanly!
+        let git_repo = git2::Repository::init(&project_root).unwrap();
+        std::fs::write(
+            project_root.join("src/orders.ts"),
+            "export function touchTbl61() { return 'SELECT * FROM tbl_61'; }\n",
+        )
+        .unwrap();
+        {
+            let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+            let mut index = git_repo.index().unwrap();
+            index
+                .add_path(std::path::Path::new("src/orders.ts"))
+                .unwrap();
+            index.write().unwrap();
+            let tree_id = index.write_tree().unwrap();
+            let tree = git_repo.find_tree(tree_id).unwrap();
+            git_repo
+                .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+        // Dirty edit touching tbl_61 so git_diff surfaces tbl_61 (which is over-budget and has no already-seen FK).
+        std::fs::write(
+            project_root.join("src/orders.ts"),
+            "export function touchTbl61() { return 'SELECT * FROM tbl_61 -- dirty'; }\n",
+        )
+        .unwrap();
+
+        let (_repo_dir_handle, ident) = Repository::open_directory(&project_root, None).unwrap();
+        let project_id = Uuid::new_v4();
+        let catalog_file = repo_dir.path().join("code-review-projects.json");
+        let doc = json!({
+            "format_version": 2,
+            "projects": [{
+                "id": project_id,
+                "root": project_root,
+                "identity": ident,
+                "review_key": "code-graph-m1-project",
+                "pinned": false
+            }],
+            "groups": []
+        });
+        std::fs::write(&catalog_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let resolver = ProjectResolver::Catalog {
+            review: Arc::new(ReviewState::default()),
+            catalog_file: Some(catalog_file),
+        };
+
+        // 65 tables; add FK from tbl_60 -> tbl_00 so tbl_60 has an already-seen FK neighbor!
+        let harness = TestHarness::with_project_resolver(65, resolver, None).await;
+        let mut snap = harness
+            .store
+            .latest_snapshot(harness.source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        snap.id = Uuid::new_v4();
+        if let Some(tbl_60) = snap
+            .schemas
+            .iter_mut()
+            .flat_map(|s| s.tables.iter_mut())
+            .find(|t| t.key.name == "tbl_60")
+        {
+            tbl_60
+                .foreign_keys
+                .push(schema_model::ForeignKeyDefinition {
+                    name: "fk_tbl60_tbl00".to_owned(),
+                    columns: vec!["id".to_owned()],
+                    referenced_schema: "public".to_owned(),
+                    referenced_table: "tbl_00".to_owned(),
+                    referenced_columns: vec!["id".to_owned()],
+                    on_update: schema_model::ReferentialAction::NoAction,
+                    on_delete: schema_model::ReferentialAction::NoAction,
+                    match_type: schema_model::MatchType::Simple,
+                    deferrable: false,
+                    initially_deferred: false,
+                });
+        }
+        snap.canonicalize().unwrap();
+        harness.store.save_snapshot(&snap).await.unwrap();
+
+        let port = harness.enable_ephemeral().await;
+        let created_bound = harness
+            .state
+            .save_profile_inner(
+                &harness.store,
+                SaveExternalMcpProfileInput {
+                    id: None,
+                    name: "Bound M1 Audit".into(),
+                    source_id: harness.source_id,
+                    project_id: Some(project_id),
+                    context_scope: AiContextScope::OneHop,
+                    allow_full_schema: true,
+                    selected_table_keys: Vec::new(),
+                    include_comments: true,
+                    include_confirmed_semantics: true,
+                    allow_local_adaptation: false,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let bound_id = created_bound.profile.id;
+        let bound_token = created_bound.token.clone().unwrap();
+
+        let post_bound = |body: Value| {
+            let inner = Arc::clone(&harness.state.inner);
+            let token = bound_token.clone();
+            let pid_str = bound_id.to_string();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("/mcp-local/{bound_id}"))
+                    .header("host", format!("127.0.0.1:{port}"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = handle_external_mcp_post(AxumState(inner), AxumPath(pid_str), req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                serde_json::from_str::<Value>(&read_body_string(resp).await).unwrap()
+            }
+        };
+
+        // Fill all 60 slots of the rolling budget with tbl_00..tbl_59.
+        for prefix in ["tbl_0", "tbl_1", "tbl_2", "tbl_3", "tbl_4", "tbl_5"] {
+            let resp = post_bound(json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "nodal_db_find_tables",
+                    "arguments": { "query": prefix, "limit": 20 }
+                }
+            }))
+            .await;
+            assert_eq!(resp["result"]["isError"], false);
+        }
+
+        // M-1: tbl_60 has an FK to already-seen tbl_00, yet requesting tbl_60 MUST break
+        // immediately on root denial with impactedTableCount=0, table_count=0, and BudgetExceeded!
+        let m1_resp = post_bound(json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "nodal_code_blast_radius",
+                "arguments": { "targetType": "table", "target": "public.tbl_60", "depth": 2 }
+            }
+        }))
+        .await;
+        assert_eq!(m1_resp["result"]["isError"], false);
+        assert_eq!(
+            m1_resp["result"]["structuredContent"]["budgetTruncated"],
+            true
+        );
+        assert_eq!(
+            m1_resp["result"]["structuredContent"]["impactedTableCount"],
+            0
+        );
+        assert_eq!(m1_resp["result"]["structuredContent"]["nodeCount"], 0);
+        let audit_m1 = harness
+            .store
+            .list_external_mcp_audit_log(Some(bound_id), 1)
+            .await
+            .unwrap();
+        assert_eq!(audit_m1[0].tool_name, "nodal_code_blast_radius");
+        assert_eq!(audit_m1[0].table_count, 0);
+        assert_eq!(audit_m1[0].status, ExternalMcpAuditStatus::BudgetExceeded);
+
+        // Rolling 60-table budget on targetType: "symbol" and "git_diff" touching over-budget tbl_61
+        for (req_id, args) in [
+            (
+                102,
+                json!({ "targetType": "symbol", "target": "touchTbl61", "depth": 2 }),
+            ),
+            (103, json!({ "targetType": "git_diff", "depth": 2 })),
+        ] {
+            let resp = post_bound(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "nodal_code_blast_radius",
+                    "arguments": args
+                }
+            }))
+            .await;
+            assert_eq!(resp["result"]["isError"], false);
+            assert_eq!(resp["result"]["structuredContent"]["budgetTruncated"], true);
+            assert_eq!(resp["result"]["structuredContent"]["impactedTableCount"], 0);
+            assert!(
+                !resp["result"]["structuredContent"]["metadata"]
+                    .as_str()
+                    .unwrap()
+                    .contains("public.tbl_61"),
+                "over-budget tbl_61 must be omitted: {resp}"
+            );
+            let audit_row = harness
+                .store
+                .list_external_mcp_audit_log(Some(bound_id), 1)
+                .await
+                .unwrap();
+            assert_eq!(audit_row[0].tool_name, "nodal_code_blast_radius");
+            assert_eq!(audit_row[0].table_count, 0);
+            assert_eq!(audit_row[0].status, ExternalMcpAuditStatus::BudgetExceeded);
+        }
+
         harness.state.shutdown_on_exit();
     }
 }

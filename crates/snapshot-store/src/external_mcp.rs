@@ -43,7 +43,8 @@ impl ExternalMcpAuditStatus {
     }
 }
 
-/// Normalizes an external MCP tool name against the closed allowlist of `nodal_db_*` tools.
+/// Normalizes an external MCP tool name against the closed allowlist of 9 read-only
+/// database, code-graph, and context MCP tools.
 ///
 /// Any unknown or untrusted value is collapsed to `"unknown"` so arbitrary caller strings
 /// are never persisted in the audit log.
@@ -56,8 +57,17 @@ pub fn normalize_external_mcp_audit_tool_name(raw: &str) -> &'static str {
         "nodal_db_table_code_refs" => "nodal_db_table_code_refs",
         "nodal_db_schema_diff_impact" => "nodal_db_schema_diff_impact",
         "nodal_db_context_hints" => "nodal_db_context_hints",
+        "nodal_code_callers" => "nodal_code_callers",
+        "nodal_code_blast_radius" => "nodal_code_blast_radius",
+        "nodal_context_census" => "nodal_context_census",
         _ => "unknown",
     }
+}
+
+/// Returns `true` when `raw` matches one of the 9 closed read-only graph MCP tools.
+#[must_use]
+pub fn is_known_graph_mcp_tool(raw: &str) -> bool {
+    normalize_external_mcp_audit_tool_name(raw) != "unknown"
 }
 
 /// Non-sensitive metadata for a local external MCP profile.
@@ -823,11 +833,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn audit_log_normalizes_tool_names_serializes_statuses_and_enforces_500_ring_limit() {
-        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        let profile_id = Uuid::new_v4();
-
+    #[test]
+    fn closed_nine_tool_allowlist_accepts_known_and_rejects_untrusted_names() {
         for allowed in [
             "nodal_db_find_tables",
             "nodal_db_inspect_table",
@@ -835,19 +842,52 @@ mod tests {
             "nodal_db_table_code_refs",
             "nodal_db_schema_diff_impact",
             "nodal_db_context_hints",
+            "nodal_code_callers",
+            "nodal_code_blast_radius",
+            "nodal_context_census",
         ] {
             assert_eq!(normalize_external_mcp_audit_tool_name(allowed), allowed);
+            assert!(is_known_graph_mcp_tool(allowed));
         }
         for untrusted in [
             "",
+            "unknown",
             "SELECT * FROM secrets",
             "nodal_db_find_tables; DROP TABLE external_mcp_audit_log;",
             " nodal_db_find_tables ",
             "/etc/passwd",
             "bearer-secret-token",
             "nodal_db_unknown_tool",
+            "nodal_db_arbitrary",
+            "nodal_code_evil",
+            "nodal_context_dump",
+            "nodal_plan_upsert",
         ] {
             assert_eq!(normalize_external_mcp_audit_tool_name(untrusted), "unknown");
+            assert!(!is_known_graph_mcp_tool(untrusted));
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_log_normalizes_tool_names_serializes_statuses_and_enforces_500_ring_limit() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let profile_id = Uuid::new_v4();
+
+        for code_or_context_tool in [
+            "nodal_code_callers",
+            "nodal_code_blast_radius",
+            "nodal_context_census",
+        ] {
+            let entry = store
+                .append_external_mcp_audit_entry(
+                    profile_id,
+                    code_or_context_tool,
+                    1,
+                    ExternalMcpAuditStatus::Ok,
+                )
+                .await
+                .unwrap();
+            assert_eq!(entry.tool_name, code_or_context_tool);
         }
 
         let statuses = [

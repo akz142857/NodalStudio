@@ -232,6 +232,74 @@ impl ReviewState {
         bind_against_project_catalog(file, &canonical_input)
     }
 
+    /// Unconditionally resolves a `CodeGraphProjectTarget` by `project_id` in both Community and
+    /// MAS builds. Re-opens and verifies the directory identity (`O_NOFOLLOW` + `RootIdentity` /
+    /// `StableFolderKey`). Fail-closed: returns `None` if removed from catalog and not active,
+    /// or if the directory was deleted, moved, or replaced on disk.
+    pub(crate) fn resolve_code_graph_target_by_id(
+        &self,
+        app: &AppHandle,
+        project_id: Uuid,
+    ) -> Option<crate::local_code_graph::CodeGraphProjectTarget> {
+        let catalog_file = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join("code-review-projects.json"));
+        self.resolve_code_graph_target_by_id_with_catalog(catalog_file.as_deref(), project_id)
+    }
+
+    pub(crate) fn resolve_code_graph_target_by_id_with_catalog(
+        &self,
+        catalog_file: Option<&Path>,
+        project_id: Uuid,
+    ) -> Option<crate::local_code_graph::CodeGraphProjectTarget> {
+        if let Some(file) = catalog_file {
+            let saved = {
+                let _lock = CATALOG_LOCK.lock().ok()?;
+                ProjectCatalog::load(file)
+                    .ok()
+                    .and_then(|catalog| catalog.get(project_id).ok().cloned())
+            };
+            if let Some(saved) = saved {
+                let (saved_dir, verified_folder) = saved.open_directory().ok()?;
+                let verified_key = verified_folder.stable_key();
+                let canonical_root = saved.root.canonicalize().ok()?;
+                let (dir, root_identity) =
+                    Repository::open_directory(&canonical_root, None).ok()?;
+                drop(saved_dir);
+                let opened_folder =
+                    ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+                if opened_folder.stable_key() != verified_key {
+                    return None;
+                }
+                return Some(crate::local_code_graph::CodeGraphProjectTarget {
+                    project_id: saved.id,
+                    canonical_root,
+                    root_identity,
+                });
+            }
+        }
+
+        let active = self.current().ok().flatten()?;
+        if active.info.saved_project_id != Some(project_id) && active.info.id != project_id {
+            return None;
+        }
+        let active_dir = active.directory().ok()?;
+        let canonical_root = active.root.canonicalize().ok()?;
+        let (dir, root_identity) = Repository::open_directory(&canonical_root, None).ok()?;
+        drop(active_dir);
+        let opened_folder = ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+        if opened_folder.stable_key() != active.folder.stable_key() {
+            return None;
+        }
+        Some(crate::local_code_graph::CodeGraphProjectTarget {
+            project_id,
+            canonical_root,
+            root_identity,
+        })
+    }
+
     /// Binds an authorized code project by `project_id` against live `ProjectCatalog` and
     /// active `ReviewState`, re-opening and verifying its directory identity (`O_NOFOLLOW` +
     /// `RootIdentity` / `StableFolderKey`). Fail-closed: returns `None` if removed from
@@ -256,49 +324,11 @@ impl ReviewState {
         catalog_file: Option<&Path>,
         project_id: Uuid,
     ) -> Option<BoundCodeProject> {
-        if let Some(file) = catalog_file {
-            let saved = {
-                let _lock = CATALOG_LOCK.lock().ok()?;
-                ProjectCatalog::load(file)
-                    .ok()
-                    .and_then(|catalog| catalog.get(project_id).ok().cloned())
-            };
-            if let Some(saved) = saved {
-                let (saved_dir, verified_folder) = saved.open_directory().ok()?;
-                let verified_key = verified_folder.stable_key();
-                drop(saved_dir);
-                let canonical_root = saved.root.canonicalize().ok()?;
-                let (dir, root_identity) =
-                    Repository::open_directory(&canonical_root, None).ok()?;
-                let opened_folder =
-                    ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
-                if opened_folder.stable_key() != verified_key {
-                    return None;
-                }
-                return Some(BoundCodeProject {
-                    project_id: saved.id,
-                    canonical_root,
-                    root_identity,
-                });
-            }
-        }
-
-        let active = self.current().ok().flatten()?;
-        if active.info.saved_project_id != Some(project_id) && active.info.id != project_id {
-            return None;
-        }
-        let active_dir = active.directory().ok()?;
-        drop(active_dir);
-        let canonical_root = active.root.canonicalize().ok()?;
-        let (dir, root_identity) = Repository::open_directory(&canonical_root, None).ok()?;
-        let opened_folder = ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
-        if opened_folder.stable_key() != active.folder.stable_key() {
-            return None;
-        }
+        let target = self.resolve_code_graph_target_by_id_with_catalog(catalog_file, project_id)?;
         Some(BoundCodeProject {
-            project_id,
-            canonical_root,
-            root_identity,
+            project_id: target.project_id,
+            canonical_root: target.canonical_root,
+            root_identity: target.root_identity,
         })
     }
 }
@@ -2879,26 +2909,99 @@ pub(crate) async fn pin_code_review_project(
     .await
 }
 
+fn code_graph_repo_key_for_root(root: &Path) -> Option<String> {
+    let _access = crate::file_access::access(root).ok()?;
+    let target = crate::local_code_graph::CodeGraphProjectTarget::open(Uuid::nil(), root).ok()?;
+    crate::local_code_graph::overlay::resolve_repo_identity(&target)
+        .ok()
+        .map(|(_, _, info)| info.repo_key)
+}
+
+fn code_graph_repo_key_for_saved(saved: &SavedProject) -> Option<String> {
+    let (saved_dir, verified_folder) = saved.open_directory().ok()?;
+    let verified_key = verified_folder.stable_key();
+    let canonical_root = saved.root.canonicalize().ok()?;
+    let (dir, root_identity) = Repository::open_directory(&canonical_root, None).ok()?;
+    drop(saved_dir);
+    let opened_folder = ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+    if opened_folder.stable_key() != verified_key {
+        return None;
+    }
+    let target = crate::local_code_graph::CodeGraphProjectTarget {
+        project_id: saved.id,
+        canonical_root,
+        root_identity,
+    };
+    crate::local_code_graph::overlay::resolve_repo_identity(&target)
+        .ok()
+        .map(|(_, _, info)| info.repo_key)
+}
+
+fn code_graph_repo_key_for_active(project: &Project) -> Option<String> {
+    let active_dir = project.directory().ok()?;
+    let canonical_root = project.root.canonicalize().ok()?;
+    let (dir, root_identity) = Repository::open_directory(&canonical_root, None).ok()?;
+    drop(active_dir);
+    let opened_folder = ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+    if opened_folder.stable_key() != project.folder.stable_key() {
+        return None;
+    }
+    let target = crate::local_code_graph::CodeGraphProjectTarget {
+        project_id: project.info.saved_project_id.unwrap_or(project.info.id),
+        canonical_root,
+        root_identity,
+    };
+    crate::local_code_graph::overlay::resolve_repo_identity(&target)
+        .ok()
+        .map(|(_, _, info)| info.repo_key)
+}
+
 #[tauri::command]
 pub(crate) async fn remove_code_review_project(
     app: AppHandle,
     id: Uuid,
 ) -> Result<Option<ProjectInfo>, String> {
-    with_project_catalog(app, move |state, file, mut catalog| {
-        let removed = catalog.remove(id)?;
-        catalog.save(file)?;
-        let _ = crate::file_access::forget(&removed.root);
-        let mut session = state.0.lock().map_err(|_| UNAVAILABLE)?;
-        if session
-            .project
-            .as_ref()
-            .is_some_and(|project| project.info.saved_project_id == Some(id))
-        {
-            session.close_project();
-        }
-        Ok(session.project.as_ref().map(|project| project.info.clone()))
-    })
-    .await
+    let (next_project, unshared_repo_key) =
+        with_project_catalog(app.clone(), move |state, file, mut catalog| {
+            let removed = catalog.remove(id)?;
+            catalog.save(file)?;
+            let removed_repo_key = code_graph_repo_key_for_saved(&removed);
+            let mut session = state.0.lock().map_err(|_| UNAVAILABLE)?;
+            if session
+                .project
+                .as_ref()
+                .is_some_and(|project| project.info.saved_project_id == Some(id))
+            {
+                session.close_project();
+            }
+            let surviving_active = session.project.clone();
+            let next_info = session.project.as_ref().map(|project| project.info.clone());
+            drop(session);
+
+            let unshared_repo_key = removed_repo_key.filter(|removed_key| {
+                let shared_with_catalog = catalog.roots().into_iter().any(|other_root| {
+                    code_graph_repo_key_for_root(&other_root).as_deref()
+                        == Some(removed_key.as_str())
+                });
+                let shared_with_active = surviving_active.as_deref().is_some_and(|active_proj| {
+                    code_graph_repo_key_for_active(active_proj).as_deref()
+                        == Some(removed_key.as_str())
+                });
+                !shared_with_catalog && !shared_with_active
+            });
+
+            let _ = crate::file_access::forget(&removed.root);
+            Ok((next_info, unshared_repo_key))
+        })
+        .await?;
+
+    if let Some(repo_key) = unshared_repo_key
+        && let Some(code_graph) = app.try_state::<crate::local_code_graph::LocalCodeGraph>()
+    {
+        let _ = code_graph.clear_repo_key(&repo_key).await;
+    }
+
+    Ok(next_project)
 }
 
 #[tauri::command]
