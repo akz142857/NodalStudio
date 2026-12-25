@@ -10530,7 +10530,7 @@ mod tests {
         *state.inner.test_local_code_graph.write().await = Some(code_graph);
 
         let (ep, _guard) = state
-            .register_db_context(None, source_id, &[], true, Some(bound), None)
+            .register_db_context(None, source_id, &[], true, Some(bound), Some("codex"), None)
             .await
             .unwrap();
         let ctx_id = ep.url.rsplit('/').next().unwrap().to_string();
@@ -10575,7 +10575,7 @@ mod tests {
 
         // 2. Unbound /mcp-db context returns project_unbound for all 3 tools.
         let (unbound_ep, _unbound_guard) = state
-            .register_db_context(None, source_id, &[], true, None, None)
+            .register_db_context(None, source_id, &[], true, None, None, None)
             .await
             .unwrap();
         let unbound_ctx_id = unbound_ep.url.rsplit('/').next().unwrap().to_string();

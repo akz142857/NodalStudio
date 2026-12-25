@@ -971,10 +971,9 @@ pub(crate) async fn execute_db_mcp_tool(
     // Re-check the bound project's cross-engine sharing policy on every code-bearing call, so
     // a project the engine is not authorized for (or one revoked mid-session) behaves as
     // unbound. A context without a gate never returns code paths or symbols.
-    let bound_project = if matches!(
-        tool_name,
-        "nodal_db_table_code_refs" | "nodal_db_schema_diff_impact"
-    ) {
+    // Every tool that can return code paths/symbols (code refs, diff impact, callers, blast
+    // radius, census) reads `bound_project`, so the gate applies to all calls.
+    let bound_project = {
         match (&ctx.bound_project, &ctx.code_sharing_gate) {
             (
                 Some(bound),
@@ -996,8 +995,6 @@ pub(crate) async fn execute_db_mcp_tool(
             (Some(bound), Some(CodeSharingGate::ExplicitProfile)) => Some(bound.clone()),
             _ => None,
         }
-    } else {
-        None
     };
 
     let effective_ctx = DbReadOnlyContext {
@@ -6218,6 +6215,7 @@ mod tests {
 
         let mut ctx = make_ctx(source_id, "shop", None, Vec::new(), true);
         ctx.bound_project = Some(bound.clone());
+        ctx.code_sharing_gate = Some(CodeSharingGate::ExplicitProfile);
         ctx.local_code_graph = Some(code_graph.clone());
 
         let tool_calls = [
@@ -6386,6 +6384,7 @@ mod tests {
             false,
         );
         scoped_ctx.bound_project = Some(bound.clone());
+        scoped_ctx.code_sharing_gate = Some(CodeSharingGate::ExplicitProfile);
         scoped_ctx.local_code_graph = Some(code_graph.clone());
 
         // 1. Byte-for-byte identical error on disallowed table, nonexistent table, and nonexistent column!
@@ -6515,6 +6514,7 @@ mod tests {
         }
         let mut budget_ctx = make_ctx(source_id, "shop", None, Vec::new(), true);
         budget_ctx.bound_project = Some(bound);
+        budget_ctx.code_sharing_gate = Some(CodeSharingGate::ExplicitProfile);
         budget_ctx.local_code_graph = Some(code_graph);
         budget_ctx.rolling_table_budget = Some(rolling);
 
@@ -6598,6 +6598,7 @@ mod tests {
             false,
         );
         ctx.bound_project = Some(bound);
+        ctx.code_sharing_gate = Some(CodeSharingGate::ExplicitProfile);
         ctx.local_code_graph = Some(code_graph);
 
         let res = execute_db_mcp_tool(&store, &ctx, "nodal_context_census", json!({}))
@@ -6762,6 +6763,7 @@ mod tests {
 
         let mut ctx = make_ctx(source_id, evil_db, None, Vec::new(), true);
         ctx.bound_project = Some(bound);
+        ctx.code_sharing_gate = Some(CodeSharingGate::ExplicitProfile);
         ctx.local_code_graph = Some(code_graph);
 
         let sanitized_sym_name = crate::local_code_graph::sanitize_short_name(evil_sym, 128);
@@ -6935,6 +6937,7 @@ mod tests {
         // M-2: symbol + filePath error parity (traversal == sensitive == nonexistent safe path)
         let mut parity_ctx = make_ctx(source_id, "shop", None, Vec::new(), true);
         parity_ctx.bound_project = Some(bound.clone());
+        parity_ctx.code_sharing_gate = Some(CodeSharingGate::ExplicitProfile);
         parity_ctx.local_code_graph = Some(code_graph.clone());
 
         let err_traversal = execute_db_mcp_tool(
@@ -6984,6 +6987,7 @@ mod tests {
             }
             let mut ctx = make_ctx(source_id, "shop", None, Vec::new(), true);
             ctx.bound_project = Some(bound.clone());
+            ctx.code_sharing_gate = Some(CodeSharingGate::ExplicitProfile);
             ctx.local_code_graph = Some(code_graph.clone());
             ctx.rolling_table_budget = Some(rolling);
             ctx

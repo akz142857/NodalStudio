@@ -2979,10 +2979,12 @@ pub(crate) async fn remove_code_review_project(
     app: AppHandle,
     id: Uuid,
 ) -> Result<Option<ProjectInfo>, String> {
-    let (next_project, unshared_repo_key) =
+    let (next_project, removed_root, removed_repo_key, referenced_repo_keys) =
         with_project_catalog(app.clone(), move |state, file, mut catalog| {
             let removed = catalog.remove(id)?;
             catalog.save(file)?;
+            // The catalog entry is gone: drop its file-access grant before anything fallible.
+            let _ = crate::file_access::forget(&removed.root);
             let removed_repo_key = code_graph_repo_key_for_saved(&removed);
             let mut session = state.0.lock().map_err(|_| UNAVAILABLE)?;
             if session
@@ -2996,27 +2998,39 @@ pub(crate) async fn remove_code_review_project(
             let next_info = session.project.as_ref().map(|project| project.info.clone());
             drop(session);
 
-            let unshared_repo_key = removed_repo_key.filter(|removed_key| {
-                let shared_with_catalog = catalog.roots().into_iter().any(|other_root| {
-                    code_graph_repo_key_for_root(&other_root).as_deref()
-                        == Some(removed_key.as_str())
-                });
-                let shared_with_active = surviving_active.as_deref().is_some_and(|active_proj| {
-                    code_graph_repo_key_for_active(active_proj).as_deref()
-                        == Some(removed_key.as_str())
-                });
-                !shared_with_catalog && !shared_with_active
-            });
-
-            let _ = crate::file_access::forget(&removed.root);
-            Ok((next_info, unshared_repo_key))
+            // Repo keys still used by surviving catalog projects or the active project.
+            let mut referenced: std::collections::HashSet<String> = catalog
+                .roots()
+                .into_iter()
+                .filter_map(|other_root| code_graph_repo_key_for_root(&other_root))
+                .collect();
+            if let Some(key) = surviving_active
+                .as_deref()
+                .and_then(code_graph_repo_key_for_active)
+            {
+                referenced.insert(key);
+            }
+            Ok((
+                next_info,
+                removed.root.clone(),
+                removed_repo_key,
+                referenced,
+            ))
         })
         .await?;
 
-    if let Some(repo_key) = unshared_repo_key
-        && let Some(code_graph) = app.try_state::<crate::local_code_graph::LocalCodeGraph>()
-    {
-        let _ = code_graph.clear_repo_key(&repo_key).await;
+    if let Some(code_graph) = app.try_state::<crate::local_code_graph::LocalCodeGraph>() {
+        // A moved/deleted folder cannot be resolved to its repo key; fall back to the hashed
+        // root recorded when its snapshots were built, so its cache is still purged.
+        let candidate_keys = match removed_repo_key {
+            Some(key) => vec![key],
+            None => code_graph.repo_keys_for_root(&removed_root).await,
+        };
+        for repo_key in candidate_keys {
+            if !referenced_repo_keys.contains(&repo_key) {
+                let _ = code_graph.clear_repo_key(&repo_key).await;
+            }
+        }
     }
 
     Ok(next_project)

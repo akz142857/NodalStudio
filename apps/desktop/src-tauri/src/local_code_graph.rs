@@ -251,6 +251,14 @@ pub(crate) fn compute_repo_key(seed: &[u8]) -> String {
     format!("repo:v1:{}", hex::encode(Sha256::digest(seed)))
 }
 
+/// Opaque key for a project root (SHA-256 of the canonical path bytes; the path is not stored).
+pub(crate) fn compute_root_key(root: &Path) -> String {
+    format!(
+        "root:v1:{}",
+        hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()))
+    )
+}
+
 pub(crate) fn compute_source_key(source_id: Uuid) -> String {
     format!(
         "src:v1:{}",
@@ -484,11 +492,42 @@ impl LocalCodeGraph {
         for sid in &snapshot_ids {
             delete_snapshot_tx(&mut tx, sid).await?;
         }
+        sqlx::query("DELETE FROM repo_roots WHERE repo_key = ?")
+            .bind(repo_key)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         if !snapshot_ids.is_empty() {
             local_sqlite_cache::reclaim_free_pages(&pool).await?;
         }
         Ok(())
+    }
+
+    /// Repo keys whose snapshots were built from `root` (matched by hashed root key).
+    pub(crate) async fn repo_keys_for_root(&self, root: &Path) -> Vec<String> {
+        let Ok(Some(pool)) = self.try_open_existing().await else {
+            return Vec::new();
+        };
+        sqlx::query_scalar("SELECT repo_key FROM repo_roots WHERE root_key = ?")
+            .bind(compute_root_key(root))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn record_repo_root(&self, expected_generation: u64, repo_key: &str, root: &Path) {
+        let _guard = self.0.mutation.lock().await;
+        if self.0.generation.load(Ordering::Acquire) != expected_generation {
+            return;
+        }
+        let Ok(Some(pool)) = self.try_open_existing().await else {
+            return;
+        };
+        let _ = sqlx::query("INSERT OR IGNORE INTO repo_roots (root_key, repo_key) VALUES (?, ?)")
+            .bind(compute_root_key(root))
+            .bind(repo_key)
+            .execute(&pool)
+            .await;
     }
 
     pub(crate) async fn clear_source_lineage(&self, source_key: &str) -> Result<(), sqlx::Error> {
@@ -549,13 +588,16 @@ impl LocalCodeGraph {
             let decoded = decode_scip_index(&bytes_owned)?;
             let scip_sha256 = hex::encode(Sha256::digest(&bytes_owned));
             let lineage = match (snapshot_owned.as_ref(), source_id) {
-                (Some(snap), Some(src_id)) => scan_lineage_for_paths(
-                    &directory,
-                    &decoded.indexed_paths,
-                    &decoded.symbols,
-                    snap,
-                    src_id,
-                ),
+                (Some(snap), Some(src_id)) => {
+                    // SCIP only covers files its indexer understood; SQL migrations, Prisma
+                    // schemas, etc. still need lineage, so scan the workspace code files too.
+                    let mut scan_paths = decoded.indexed_paths.clone();
+                    scan_paths.extend(collect_workspace_code_files(
+                        &target_owned.canonical_root,
+                        MAX_TIER0_BASE_FILES,
+                    ));
+                    scan_lineage_for_paths(&directory, &scan_paths, &decoded.symbols, snap, src_id)
+                }
                 _ => Vec::new(),
             };
             let snapshot_id = Uuid::new_v4().to_string();
@@ -611,6 +653,8 @@ impl LocalCodeGraph {
         if !persisted {
             return Err("Code graph was cleared while importing; retry the import.".to_owned());
         }
+        self.record_repo_root(expected_gen, &receipt.repo_key, &target.canonical_root)
+            .await;
         Ok(receipt)
     }
 
@@ -699,7 +743,11 @@ impl LocalCodeGraph {
         let source_key = source_id.map(compute_source_key);
         let mut min_indexed_at_ms: Option<i64> = None;
         if let Some(existing) = self
-            .load_latest_base_snapshot(&identity.repo_key, source_key.as_deref())
+            .load_latest_base_snapshot(
+                &identity.repo_key,
+                identity.head_commit_sha.as_deref(),
+                source_key.as_deref(),
+            )
             .await
             .map_err(|_| "Unable to read local code graph cache.".to_owned())?
         {
@@ -756,6 +804,7 @@ impl LocalCodeGraph {
             indexed_at_ms,
             documents_indexed: built.indexed_paths.len(),
         };
+        let built_repo_key = built.repo_key.clone();
         let payload = SnapshotWritePayload {
             snapshot_id,
             repo_key: built.repo_key,
@@ -768,9 +817,13 @@ impl LocalCodeGraph {
             edges: built.edges.clone(),
             lineage: built.table_lineage.clone(),
         };
-        let _ = self
+        if let Ok(true) = self
             .persist_snapshot_if_generation(expected_gen, payload)
-            .await;
+            .await
+        {
+            self.record_repo_root(expected_gen, &built_repo_key, &target.canonical_root)
+                .await;
+        }
         Ok(LoadedBaseSnapshot {
             meta,
             workspace_fingerprint: built.workspace_fingerprint,
@@ -795,7 +848,6 @@ impl LocalCodeGraph {
         let target_overlay = target.clone();
         let base_symbols = base.symbols.clone();
         let base_paths = base.indexed_paths.clone();
-        let base_source_kind = base.meta.source_kind;
         let base_commit_clone = base.meta.commit_sha.clone();
         let base_snapshot_id = base.meta.snapshot_id.clone();
         let snap_owned = snapshot.cloned();
@@ -811,16 +863,13 @@ impl LocalCodeGraph {
             let live_lineage = if need_live_base_lineage
                 && let (Some(snap), Some(src_id)) = (snap_owned.as_ref(), source_id)
             {
-                let scan_paths = if base_source_kind == SourceKind::Tier0Heuristic {
-                    let mut merged = base_paths.clone();
-                    merged.extend(collect_workspace_code_files(
-                        &target_overlay.canonical_root,
-                        MAX_TIER0_BASE_FILES,
-                    ));
-                    merged
-                } else {
-                    base_paths
-                };
+                // Both tiers scan base paths plus workspace code files: a SCIP base only lists
+                // files with SCIP symbols, which would drop SQL/schema-only lineage.
+                let mut scan_paths = base_paths.clone();
+                scan_paths.extend(collect_workspace_code_files(
+                    &target_overlay.canonical_root,
+                    MAX_TIER0_BASE_FILES,
+                ));
                 let scanned =
                     scan_lineage_for_paths(&directory, &scan_paths, &base_symbols, snap, src_id);
                 let lineage_key = LineageCacheKey {
@@ -980,9 +1029,13 @@ impl LocalCodeGraph {
         Ok((base, overlay, freshness))
     }
 
+    /// Loads the base snapshot for `repo_key`: the newest SCIP import if any, otherwise the Tier 0
+    /// base built at `head_commit` (so parallel worktrees on different commits each reuse their
+    /// own base instead of rebuilding over each other), otherwise the newest Tier 0 base.
     async fn load_latest_base_snapshot(
         &self,
         repo_key: &str,
+        head_commit: Option<&str>,
         source_key: Option<&str>,
     ) -> Result<Option<LoadedBaseSnapshot>, sqlx::Error> {
         let Some(pool) = self.try_open_existing().await? else {
@@ -992,10 +1045,15 @@ impl LocalCodeGraph {
             "SELECT snapshot_id, repo_key, commit_sha, source_kind, scip_sha256, indexed_at_ms, stats_json \
              FROM graph_snapshots \
              WHERE repo_key = ? \
-             ORDER BY CASE WHEN source_kind = 'scip' THEN 0 ELSE 1 END, indexed_at_ms DESC \
+             ORDER BY CASE WHEN source_kind = 'scip' THEN 0 \
+                           WHEN ? IS NOT NULL AND commit_sha = ? THEN 1 \
+                           ELSE 2 END, \
+                      indexed_at_ms DESC \
              LIMIT 1",
         )
         .bind(repo_key)
+        .bind(head_commit)
+        .bind(head_commit)
         .fetch_optional(&pool)
         .await?;
         let Some(row) = row else {
@@ -1239,16 +1297,30 @@ async fn enforce_retention_tx(
 ) -> Result<usize, sqlx::Error> {
     let mut evicted = 0usize;
 
-    // 1. Cap snapshots per repo (`MAX_SNAPSHOTS_PER_REPO = 2`).
-    let per_repo_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT snapshot_id FROM graph_snapshots \
+    // 1. Cap snapshots per repo (`MAX_SNAPSHOTS_PER_REPO = 2`). The newest SCIP import is
+    //    always retained: Tier 0 rebuilds that were in flight during an import persist later
+    //    (with newer timestamps) and must not evict the user's explicit, higher-tier index.
+    let per_repo: Vec<(String, String)> = sqlx::query_as(
+        "SELECT snapshot_id, source_kind FROM graph_snapshots \
          WHERE repo_key = ? \
          ORDER BY indexed_at_ms DESC, snapshot_id DESC",
     )
     .bind(repo_key)
     .fetch_all(&mut **tx)
     .await?;
-    for old_id in per_repo_ids.into_iter().skip(MAX_SNAPSHOTS_PER_REPO) {
+    let newest_scip = per_repo
+        .iter()
+        .find(|(_, kind)| kind == SourceKind::Scip.as_str())
+        .map(|(id, _)| id.clone());
+    let mut kept = usize::from(newest_scip.is_some());
+    for (old_id, _) in per_repo {
+        if newest_scip.as_deref() == Some(old_id.as_str()) {
+            continue;
+        }
+        if kept < MAX_SNAPSHOTS_PER_REPO {
+            kept += 1;
+            continue;
+        }
         delete_snapshot_tx(tx, &old_id).await?;
         evicted += 1;
     }
@@ -1271,6 +1343,10 @@ async fn enforce_retention_tx(
             delete_snapshot_tx(tx, &sid).await?;
             evicted += 1;
         }
+        sqlx::query("DELETE FROM repo_roots WHERE repo_key = ?")
+            .bind(&old_repo)
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(evicted)
 }
@@ -1350,6 +1426,10 @@ mod tests {
     use super::{
         CodeGraphProjectTarget, GraphTier, LocalCodeGraph, SnapshotStatsJson, SnapshotWritePayload,
         SourceKind, compute_source_key,
+        overlay::{
+            DirtyFileKind, DirtyWorktreeScan, MAX_OVERLAY_FILE_BYTES, build_tier0_base_snapshot,
+            build_worktree_overlay, collect_dirty_files, resolve_repo_identity,
+        },
         query::{BlastRadiusQuery, BlastRadiusTarget, CallersQuery},
         scip::{MAX_SCIP_FILE_BYTES, decode_scip_index, opaque_symbol_id},
     };
@@ -2415,6 +2495,221 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(repo_count, 16);
+    }
+
+    fn test_payload(
+        repo_key: &str,
+        commit_sha: Option<&str>,
+        source_kind: SourceKind,
+        indexed_at_ms: i64,
+    ) -> SnapshotWritePayload {
+        SnapshotWritePayload {
+            snapshot_id: Uuid::new_v4().to_string(),
+            repo_key: repo_key.to_owned(),
+            commit_sha: commit_sha.map(str::to_owned),
+            source_kind,
+            scip_sha256: None,
+            indexed_at_ms,
+            stats: SnapshotStatsJson::default(),
+            symbols: Vec::new(),
+            edges: Vec::new(),
+            lineage: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_newest_scip_and_base_selection_prefers_head_commit() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let graph = LocalCodeGraph::new(cache_dir.path());
+        let gen_now = graph.generation();
+        let repo = format!("repo:v1:{:064x}", 7_usize);
+
+        // In-flight Tier 0 rebuilds persisting after a SCIP import must not evict it.
+        let scip = test_payload(&repo, Some("c0"), SourceKind::Scip, 1_000);
+        let scip_id = scip.snapshot_id.clone();
+        assert!(
+            graph
+                .persist_snapshot_if_generation(gen_now, scip)
+                .await
+                .unwrap()
+        );
+        for (idx, commit) in ["a1", "b2", "c3"].iter().enumerate() {
+            let payload = test_payload(
+                &repo,
+                Some(commit),
+                SourceKind::Tier0Heuristic,
+                2_000 + i64::try_from(idx).unwrap(),
+            );
+            assert!(
+                graph
+                    .persist_snapshot_if_generation(gen_now, payload)
+                    .await
+                    .unwrap()
+            );
+        }
+        let ids: Vec<(String, String)> = {
+            let pool = graph.try_open_existing().await.unwrap().unwrap();
+            sqlx::query_as(
+                "SELECT snapshot_id, source_kind FROM graph_snapshots WHERE repo_key = ?",
+            )
+            .bind(&repo)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().any(|(id, _)| id == &scip_id));
+        let loaded = graph
+            .load_latest_base_snapshot(&repo, Some("c3"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.meta.snapshot_id, scip_id);
+
+        // Without SCIP, the Tier 0 base built at the current HEAD wins over a newer one.
+        let other = format!("repo:v1:{:064x}", 8_usize);
+        let older_commit = test_payload(&other, Some("x"), SourceKind::Tier0Heuristic, 3_000);
+        let older_commit_id = older_commit.snapshot_id.clone();
+        assert!(
+            graph
+                .persist_snapshot_if_generation(gen_now, older_commit)
+                .await
+                .unwrap()
+        );
+        let newer_commit = test_payload(&other, Some("y"), SourceKind::Tier0Heuristic, 4_000);
+        let newer_commit_id = newer_commit.snapshot_id.clone();
+        assert!(
+            graph
+                .persist_snapshot_if_generation(gen_now, newer_commit)
+                .await
+                .unwrap()
+        );
+        let for_x = graph
+            .load_latest_base_snapshot(&other, Some("x"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(for_x.meta.snapshot_id, older_commit_id);
+        let for_unknown = graph
+            .load_latest_base_snapshot(&other, Some("z"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(for_unknown.meta.snapshot_id, newer_commit_id);
+    }
+
+    #[tokio::test]
+    async fn tier0_base_uses_head_tree_and_oversized_dirty_file_keeps_base_records() {
+        let workspace = tempfile::tempdir().unwrap();
+        let big_body = format!(
+            "export function bigFn() {{\n  return 1;\n}}\n// {}\n",
+            "x".repeat(usize::try_from(MAX_OVERLAY_FILE_BYTES).unwrap() / 2)
+        );
+        let repo = init_git_repo(
+            workspace.path(),
+            &[
+                (
+                    "src/a.ts",
+                    "export function committedFn() {\n  return 1;\n}\n",
+                ),
+                ("src/big.ts", big_body.as_str()),
+            ],
+        );
+        let target = CodeGraphProjectTarget::open(Uuid::new_v4(), workspace.path()).unwrap();
+
+        // Uncommitted and untracked content never enters the HEAD-keyed base.
+        fs::write(
+            workspace.path().join("src/a.ts"),
+            "export function committedFn() {\n  return 1;\n}\nexport function tmpFn() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join("src/untracked.ts"),
+            "export function untrackedFn() {}\n",
+        )
+        .unwrap();
+        let built = build_tier0_base_snapshot(&target, None, None).unwrap();
+        let names: HashSet<&str> = built.symbols.iter().map(|sym| sym.name.as_str()).collect();
+        assert!(names.contains("committedFn"));
+        assert!(names.contains("bigFn"));
+        assert!(!names.contains("tmpFn"));
+        assert!(!names.contains("untrackedFn"));
+        assert!(!built.indexed_paths.contains("src/untracked.ts"));
+
+        // An edited file that grew past the overlay read cap stays dirty but keeps its base
+        // records instead of disappearing.
+        fs::write(
+            workspace.path().join("src/big.ts"),
+            format!(
+                "{big_body}// {}\n",
+                "y".repeat(usize::try_from(MAX_OVERLAY_FILE_BYTES).unwrap())
+            ),
+        )
+        .unwrap();
+        let dirty = collect_dirty_files(&repo);
+        assert_eq!(
+            dirty.files.get("src/big.ts"),
+            Some(&DirtyFileKind::Modified)
+        );
+        let (directory, _git, _identity) = resolve_repo_identity(&target).unwrap();
+        let overlay = build_worktree_overlay(&directory, &dirty, &built.symbols, None, None);
+        assert!(overlay.dirty_paths.contains("src/big.ts"));
+        assert!(!overlay.suppressed_paths.contains("src/big.ts"));
+        assert!(overlay.suppressed_paths.contains("src/a.ts"));
+
+        // Deleted files are still tombstoned.
+        let deleted = DirtyWorktreeScan {
+            files: std::iter::once(("src/a.ts".to_owned(), DirtyFileKind::Deleted)).collect(),
+            total_dirty_files: 1,
+            truncated: false,
+        };
+        let tombstoned = build_worktree_overlay(&directory, &deleted, &built.symbols, None, None);
+        assert!(tombstoned.suppressed_paths.contains("src/a.ts"));
+        assert!(!tombstoned.dirty_paths.contains("src/a.ts"));
+    }
+
+    #[tokio::test]
+    async fn repo_roots_allow_purging_a_missing_project_folder() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let _repo = init_git_repo(
+            workspace.path(),
+            &[(
+                "src/a.ts",
+                "export function a() {\n  return b();\n}\nexport function b() {}\n",
+            )],
+        );
+        let target = CodeGraphProjectTarget::open(Uuid::new_v4(), workspace.path()).unwrap();
+        let graph = LocalCodeGraph::new(cache_dir.path());
+        graph
+            .query_callers(
+                &target,
+                CallersQuery {
+                    symbol: "b".to_owned(),
+                    rel_path: None,
+                    depth: 1,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        let keys = graph.repo_keys_for_root(&target.canonical_root).await;
+        assert_eq!(keys.len(), 1);
+        graph.clear_repo_key(&keys[0]).await.unwrap();
+        assert!(
+            graph
+                .repo_keys_for_root(&target.canonical_root)
+                .await
+                .is_empty()
+        );
+        let remaining: i64 = {
+            let pool = graph.try_open_existing().await.unwrap().unwrap();
+            sqlx::query_scalar("SELECT COUNT(*) FROM graph_snapshots")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(remaining, 0);
     }
 
     #[tokio::test]

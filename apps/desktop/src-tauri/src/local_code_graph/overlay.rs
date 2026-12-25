@@ -468,15 +468,21 @@ pub(crate) fn build_worktree_overlay(
         if !is_safe_mcp_relative_path(rel_path) {
             continue;
         }
-        // Both modified and deleted paths tombstone stale base records for `rel_path`.
-        suppressed_paths.insert(rel_path.clone());
         match kind {
-            DirtyFileKind::Deleted => {}
+            // Deleted paths tombstone their stale base records.
+            DirtyFileKind::Deleted => {
+                suppressed_paths.insert(rel_path.clone());
+            }
             DirtyFileKind::Modified => {
+                // Every modified path is part of the diff, even when it cannot be re-read.
+                dirty_paths.insert(rel_path.clone());
+                // Only replace base records once the live content was read and re-extracted;
+                // an unreadable (e.g. oversized) file keeps its last indexed records instead
+                // of silently vanishing from callers, lineage and blast radius.
                 if let Some(content) =
                     safe_read_workspace_file(&directory.dir, rel_path, MAX_OVERLAY_FILE_BYTES)
                 {
-                    dirty_paths.insert(rel_path.clone());
+                    suppressed_paths.insert(rel_path.clone());
                     file_contents.push((rel_path.clone(), content));
                 }
             }
@@ -553,8 +559,11 @@ pub(crate) fn build_tier0_base_snapshot(
     snapshot: Option<&DatabaseSnapshot>,
     source_id: Option<Uuid>,
 ) -> Result<BuiltTier0Base, String> {
-    let (directory, _git_repo, identity) = resolve_repo_identity(target)?;
-    let workspace_fingerprint = if !identity.is_git_repo || identity.head_commit_sha.is_none() {
+    let (directory, git_repo, identity) = resolve_repo_identity(target)?;
+    let head_tree = git_repo
+        .as_ref()
+        .and_then(|repo| repo.head().ok()?.peel_to_tree().ok());
+    let workspace_fingerprint = if head_tree.is_none() {
         Some(compute_nongit_workspace_fingerprint(
             &directory,
             &target.canonical_root,
@@ -562,18 +571,24 @@ pub(crate) fn build_tier0_base_snapshot(
     } else {
         None
     };
-    let candidates = collect_workspace_code_files(&target.canonical_root, MAX_TIER0_BASE_FILES);
 
-    let mut indexed_paths = BTreeSet::new();
-    let mut loaded: Vec<(String, String)> = Vec::new();
-    for rel_path in candidates {
-        if let Some(content) =
-            safe_read_workspace_file(&directory.dir, &rel_path, MAX_OVERLAY_FILE_BYTES)
-        {
-            indexed_paths.insert(rel_path.clone());
-            loaded.push((rel_path, content));
+    // A Git base is keyed and reused by HEAD commit, so it must be built from the committed
+    // HEAD tree, never from working files: uncommitted or untracked content would otherwise be
+    // persisted into the base and outlive a revert, or leak into sibling worktrees at the same
+    // HEAD. The live overlay supplies dirty files on top.
+    let loaded: Vec<(String, String)> = match (git_repo.as_ref(), head_tree.as_ref()) {
+        (Some(repo), Some(tree)) => {
+            collect_head_tree_code_files(repo, tree, MAX_TIER0_BASE_FILES, MAX_OVERLAY_FILE_BYTES)
         }
-    }
+        _ => collect_workspace_code_files(&target.canonical_root, MAX_TIER0_BASE_FILES)
+            .into_iter()
+            .filter_map(|rel_path| {
+                safe_read_workspace_file(&directory.dir, &rel_path, MAX_OVERLAY_FILE_BYTES)
+                    .map(|content| (rel_path, content))
+            })
+            .collect(),
+    };
+    let indexed_paths: BTreeSet<String> = loaded.iter().map(|(path, _)| path.clone()).collect();
 
     let mut all_symbols = Vec::new();
     let mut symbols_by_file: HashMap<String, Vec<GraphSymbolRecord>> = HashMap::new();
@@ -765,6 +780,63 @@ pub(crate) fn collect_workspace_code_files(canonical_root: &Path, limit: usize) 
     paths.sort();
     paths.truncate(limit);
     paths
+}
+
+/// Committed code files from `tree` (the HEAD tree), filtered like
+/// [`collect_workspace_code_files`], with their blob contents (UTF-8, no NUL, `<= max_bytes`).
+fn collect_head_tree_code_files(
+    repo: &git2::Repository,
+    tree: &git2::Tree<'_>,
+    limit: usize,
+    max_bytes: u64,
+) -> Vec<(String, String)> {
+    let mut candidates: Vec<(String, git2::Oid)> = Vec::new();
+    let mut seen_entries = 0usize;
+    let _ = tree.walk(git2::TreeWalkMode::PreOrder, |parent, entry| {
+        seen_entries += 1;
+        if seen_entries > MAX_CENSUS_WALK_ENTRIES {
+            return git2::TreeWalkResult::Abort;
+        }
+        let Ok(name) = entry.name() else {
+            return git2::TreeWalkResult::Skip;
+        };
+        match entry.kind() {
+            Some(git2::ObjectType::Tree) => {
+                if is_ignored_dir_name(name) {
+                    git2::TreeWalkResult::Skip
+                } else {
+                    git2::TreeWalkResult::Ok
+                }
+            }
+            Some(git2::ObjectType::Blob) => {
+                // Regular (0o100644) and executable (0o100755) files only; never symlinks.
+                if matches!(entry.filemode(), 0o100_644 | 0o100_755) {
+                    let rel_path = format!("{parent}{name}");
+                    if is_safe_mcp_relative_path(&rel_path)
+                        && classify_language_label(&rel_path).is_some()
+                    {
+                        candidates.push((rel_path, entry.id()));
+                    }
+                }
+                git2::TreeWalkResult::Ok
+            }
+            _ => git2::TreeWalkResult::Skip,
+        }
+    });
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    candidates.truncate(limit);
+    candidates
+        .into_iter()
+        .filter_map(|(rel_path, oid)| {
+            let blob = repo.find_blob(oid).ok()?;
+            let bytes = blob.content();
+            if bytes.len() as u64 > max_bytes || bytes.contains(&0) {
+                return None;
+            }
+            let content = std::str::from_utf8(bytes).ok()?.to_owned();
+            Some((rel_path, content))
+        })
+        .collect()
 }
 
 fn is_ignored_dir_name(name: &str) -> bool {

@@ -56,3 +56,13 @@ CREATE INDEX IF NOT EXISTS table_lineage_snapshot_source_table
   ON table_lineage(snapshot_id, source_key, table_key);
 CREATE INDEX IF NOT EXISTS table_lineage_snapshot_path
   ON table_lineage(snapshot_id, rel_path);
+
+-- Hashed canonical project roots (never raw paths) that built snapshots for a repo, so removing
+-- a code project can purge its cache even after the folder itself is gone.
+CREATE TABLE IF NOT EXISTS repo_roots (
+  root_key TEXT NOT NULL,
+  repo_key TEXT NOT NULL,
+  PRIMARY KEY (root_key, repo_key)
+);
+CREATE INDEX IF NOT EXISTS repo_roots_repo
+  ON repo_roots(repo_key);
