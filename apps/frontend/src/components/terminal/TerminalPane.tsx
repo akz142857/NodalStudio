@@ -178,7 +178,7 @@ export function TerminalPane({
   useRegisterTerminalFocusTarget(hostRef, {
     terminalId: pane.sessionId ?? pane.paneId,
     sessionId: pane.sessionId,
-    interactive: visible && isActive && pane.status === "running",
+    interactive: visible && isActive && pane.status === "running" && Boolean(pane.sessionId),
   });
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);

@@ -216,7 +216,7 @@ fn resolve_payload(
 
     let (focused, tty, shell_pid, terminal_id) = if report.focused {
         match (report.session_id, session) {
-            (Some(session_id), Some(active_session)) if !active_session.is_reaped() => {
+            (Some(session_id), Some(active_session)) if active_session.is_active() => {
                 let (tty, shell_pid) = active_session.focus_metadata();
                 (true, tty, shell_pid, Some(session_id.to_string()))
             }
@@ -460,7 +460,30 @@ mod tests {
         assert!(json_ended.get("tty").is_none());
         assert!(json_ended.get("shell_pid").is_none());
 
-        local_session.kill();
+        // A session that has begun closing (even before reaping) must not be reported as focused.
+        let _ = local_session.begin_kill();
+        let seq = tracker.next_seq();
+        tracker
+            .apply_report(
+                seq,
+                "main",
+                &TerminalFocusReport {
+                    terminal: local_id.to_string(),
+                    session_id: Some(local_id),
+                    focused: true,
+                    overlay: false,
+                },
+                &sessions,
+            )
+            .expect("closing session report");
+        let raw_closing = std::fs::read_to_string(&focus_file).expect("read focus.json");
+        let json_closing: serde_json::Value =
+            serde_json::from_str(&raw_closing).expect("valid json");
+        assert_eq!(json_closing["focused"], false);
+        assert!(json_closing.get("tty").is_none());
+        assert!(json_closing.get("shell_pid").is_none());
+
+        local_session.finish_kill();
     }
 
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]

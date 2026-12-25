@@ -128,13 +128,13 @@ export function useTerminalFocusBridge(
     if (!enabled || !hasReporter || typeof document === "undefined") return;
 
     let disposed = false;
-    let scheduled = false;
+    let timerId: number | undefined;
     let lastFocusedHost: HTMLElement | null = null;
     let lastTerminalId = "";
     let lastPublished: TerminalFocusReport | undefined;
 
     const evaluateAndPublish = () => {
-      scheduled = false;
+      timerId = undefined;
       if (disposed) return;
 
       const overlay = hasBlockingTerminalOverlay(document);
@@ -197,15 +197,17 @@ export function useTerminalFocusBridge(
       void apiRef.current?.reportFocus?.(next).catch(() => {});
     };
 
+    // Coalesce into the next macrotask so focusout -> focusin (pane/tab switch) and
+    // focusout -> window.blur (OS app switch) settle before evaluation without flashing focused=false.
     const scheduleSync = () => {
-      if (disposed || scheduled) return;
-      scheduled = true;
-      queueMicrotask(evaluateAndPublish);
+      if (disposed || timerId !== undefined) return;
+      timerId = window.setTimeout(evaluateAndPublish, 0);
     };
 
     registryListeners.add(scheduleSync);
     document.addEventListener("focusin", scheduleSync, true);
     document.addEventListener("focusout", scheduleSync, true);
+    document.addEventListener("pointerdown", scheduleSync, true);
     window.addEventListener("focus", scheduleSync);
 
     const observer = typeof MutationObserver !== "undefined" && document.body
@@ -222,9 +224,14 @@ export function useTerminalFocusBridge(
 
     return () => {
       disposed = true;
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+        timerId = undefined;
+      }
       registryListeners.delete(scheduleSync);
       document.removeEventListener("focusin", scheduleSync, true);
       document.removeEventListener("focusout", scheduleSync, true);
+      document.removeEventListener("pointerdown", scheduleSync, true);
       window.removeEventListener("focus", scheduleSync);
       observer?.disconnect();
     };

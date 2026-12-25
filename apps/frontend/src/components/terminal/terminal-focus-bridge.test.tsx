@@ -65,10 +65,9 @@ function Harness({
   );
 }
 
-async function flushMicrotasks() {
+async function flushSync() {
   await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
   });
 }
 
@@ -82,7 +81,7 @@ describe("terminal-focus-bridge", () => {
     const reportFocus = vi.fn<(input: TerminalFocusReport) => Promise<void>>().mockResolvedValue();
 
     const { getByLabelText } = render(<Harness reportFocus={reportFocus} />);
-    await flushMicrotasks();
+    await flushSync();
     // Never publishes an initial unfocused payload before any terminal is focused.
     expect(reportFocus).not.toHaveBeenCalled();
 
@@ -90,7 +89,7 @@ describe("terminal-focus-bridge", () => {
     act(() => {
       termAInput.focus();
     });
-    await flushMicrotasks();
+    await flushSync();
 
     expect(reportFocus).toHaveBeenCalledTimes(1);
     expect(reportFocus).toHaveBeenLastCalledWith({
@@ -106,7 +105,7 @@ describe("terminal-focus-bridge", () => {
       fireEvent.focusOut(termAInput);
       window.dispatchEvent(new Event("blur"));
     });
-    await flushMicrotasks();
+    await flushSync();
     // Must stay focused=true with no spurious unfocused publish.
     expect(reportFocus).toHaveBeenCalledTimes(1);
 
@@ -117,7 +116,7 @@ describe("terminal-focus-bridge", () => {
       window.dispatchEvent(new Event("focus"));
       termBInput.focus();
     });
-    await flushMicrotasks();
+    await flushSync();
 
     expect(reportFocus).toHaveBeenCalledTimes(2);
     expect(reportFocus).toHaveBeenLastCalledWith({
@@ -132,7 +131,54 @@ describe("terminal-focus-bridge", () => {
     act(() => {
       searchInput.focus();
     });
-    await flushMicrotasks();
+    await flushSync();
+
+    expect(reportFocus).toHaveBeenCalledTimes(3);
+    expect(reportFocus).toHaveBeenLastCalledWith({
+      terminal: "session-b",
+      focused: false,
+      overlay: false,
+    });
+  });
+
+  it("coalesces focusout -> focusin across split panes without flashing focused=false and clears on blank-area click", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const reportFocus = vi.fn<(input: TerminalFocusReport) => Promise<void>>().mockResolvedValue();
+
+    const { getByLabelText, container } = render(<Harness reportFocus={reportFocus} />);
+    const termAInput = getByLabelText("term-a");
+    const termBInput = getByLabelText("term-b");
+
+    act(() => {
+      termAInput.focus();
+    });
+    await flushSync();
+    expect(reportFocus).toHaveBeenCalledTimes(1);
+
+    // Simulate real browser pane switch where focusout fires while activeElement is briefly body
+    // before focusin lands on Terminal B in the same event turn.
+    act(() => {
+      termAInput.blur();
+      fireEvent.focusOut(termAInput);
+      termBInput.focus();
+    });
+    await flushSync();
+
+    // Exactly one transition directly from session-a to session-b (no intermediate focused=false).
+    expect(reportFocus).toHaveBeenCalledTimes(2);
+    expect(reportFocus).toHaveBeenLastCalledWith({
+      terminal: "session-b",
+      sessionId: "session-b",
+      focused: true,
+      overlay: false,
+    });
+
+    // Clicking a non-focusable blank area blurs to body and publishes focused=false.
+    act(() => {
+      termBInput.blur();
+      fireEvent.pointerDown(container);
+    });
+    await flushSync();
 
     expect(reportFocus).toHaveBeenCalledTimes(3);
     expect(reportFocus).toHaveBeenLastCalledWith({
@@ -151,7 +197,7 @@ describe("terminal-focus-bridge", () => {
     act(() => {
       termAInput.focus();
     });
-    await flushMicrotasks();
+    await flushSync();
     expect(reportFocus).toHaveBeenLastCalledWith({
       terminal: "session-a",
       sessionId: "session-a",
@@ -162,7 +208,7 @@ describe("terminal-focus-bridge", () => {
     // Opening a modal while InputTranslator is observing immediately marks overlay=true.
     hasFocus.mockReturnValue(false);
     rerender(<Harness reportFocus={reportFocus} modalOpen />);
-    await flushMicrotasks();
+    await flushSync();
     expect(reportFocus).toHaveBeenLastCalledWith({
       terminal: "session-a",
       sessionId: "session-a",
@@ -172,7 +218,7 @@ describe("terminal-focus-bridge", () => {
 
     // Closing the modal restores overlay=false.
     rerender(<Harness reportFocus={reportFocus} modalOpen={false} />);
-    await flushMicrotasks();
+    await flushSync();
     expect(reportFocus).toHaveBeenLastCalledWith({
       terminal: "session-a",
       sessionId: "session-a",
@@ -182,7 +228,7 @@ describe("terminal-focus-bridge", () => {
 
     // Opening the non-dialog inline AI overlay also marks overlay=true.
     rerender(<Harness reportFocus={reportFocus} inlineAiOpen />);
-    await flushMicrotasks();
+    await flushSync();
     expect(reportFocus).toHaveBeenLastCalledWith({
       terminal: "session-a",
       sessionId: "session-a",
@@ -199,7 +245,7 @@ describe("terminal-focus-bridge", () => {
         paneA={{ terminalId: "pane-a", sessionId: "session-a", interactive: false }}
       />,
     );
-    await flushMicrotasks();
+    await flushSync();
     expect(reportFocus).toHaveBeenLastCalledWith({
       terminal: "session-a",
       focused: false,

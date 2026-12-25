@@ -132,7 +132,7 @@ fn open_verified_private_dir(dir: &Path, create_if_missing: bool) -> io::Result<
             "Private directory is not owned by the current user.",
         ));
     }
-    if create_if_missing && (stat.st_mode & 0o077) != 0 {
+    if create_if_missing && (stat.st_mode & 0o777) != 0o700 {
         // SAFETY: `dir_fd` is a verified directory owned by the current user.
         if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
             return Err(io::Error::last_os_error());
@@ -341,6 +341,35 @@ mod tests {
 
         let _ = fs::remove_file(&link_dir);
         let _ = fs::remove_dir_all(&real_dir);
+    }
+
+    #[test]
+    fn tightens_permissive_dir_and_replaces_target_symlink_without_following() {
+        let dir = unique_test_dir("tighten");
+        let victim = unique_test_dir("victim-file");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&victim);
+
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        fs::write(&victim, b"untouched").expect("write victim");
+        let focus_path = dir.join("focus.json");
+        symlink(&victim, &focus_path).expect("create target symlink");
+
+        write_private_file_atomic(&dir, "focus.json", br#"{"version":1}"#)
+            .expect("atomic replace over symlink");
+
+        let dir_meta = fs::symlink_metadata(&dir).expect("dir metadata");
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let file_meta = fs::symlink_metadata(&focus_path).expect("focus metadata");
+        assert!(file_meta.is_file());
+        assert!(!file_meta.file_type().is_symlink());
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        // The symlink target must never have been overwritten.
+        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+
+        let _ = fs::remove_file(&victim);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -235,6 +235,7 @@ pub(crate) fn clamp_size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn valid_macos_tty_path(path: Option<PathBuf>) -> Option<String> {
     let raw = path?.to_str()?.to_owned();
     let suffix = raw.strip_prefix("/dev/ttys")?;
@@ -244,11 +245,16 @@ pub(crate) fn valid_macos_tty_path(path: Option<PathBuf>) -> Option<String> {
 fn resolve_master_tty_name(master: &dyn MasterPty) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        if let Some(tty) = master.as_raw_fd().and_then(macos_fs::pty_slave_name) {
-            return Some(tty);
-        }
+        master
+            .as_raw_fd()
+            .and_then(macos_fs::pty_slave_name)
+            .or_else(|| valid_macos_tty_path(master.tty_name()))
     }
-    valid_macos_tty_path(master.tty_name())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = master;
+        None
+    }
 }
 
 pub(crate) struct PtySession {
@@ -663,13 +669,14 @@ impl PtySession {
         self.reaped.load(Ordering::Acquire)
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && !self.is_reaped()
+    }
+
     /// Returns `(tty, shell_pid)` for active local PTY sessions.
     /// SSH and sandboxed sessions intentionally omit local PTY metadata.
     pub(crate) fn focus_metadata(&self) -> (Option<String>, Option<u32>) {
-        if self.session_kind != TerminalSessionKind::Local
-            || self.closed.load(Ordering::Acquire)
-            || self.is_reaped()
-        {
+        if self.session_kind != TerminalSessionKind::Local || !self.is_active() {
             return (None, None);
         }
         (self.tty_name.clone(), self.pid.filter(|&pid| pid > 1))
