@@ -51,8 +51,9 @@ pub(crate) async fn delete_source_data(
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<u64, String> {
-    delete_source_data_inner(input, &state, &adaptation, &semantic_index).await
+    delete_source_data_inner(input, &state, &adaptation, &semantic_index, &external_mcp).await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -61,6 +62,7 @@ async fn delete_source_data_inner(
     state: &AppState,
     adaptation: &local_adaptation::LocalAdaptation,
     semantic_index: &local_semantic_index::LocalSemanticIndex,
+    external_mcp: &commands::external_mcp::ExternalMcpState,
 ) -> Result<u64, String> {
     if !input.selection.connection && !input.selection.history && !input.selection.semantics {
         return Err("Select at least one local data category to delete.".into());
@@ -152,6 +154,19 @@ async fn delete_source_data_inner(
         }
     }
 
+    let external_mcp_profile_ids: Vec<Uuid> = if input.selection.connection {
+        state
+            .store
+            .list_external_mcp_profiles_for_source(input.source_id)
+            .await
+            .map_err(safe_store_error)?
+            .into_iter()
+            .map(|profile| profile.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let affected = state
         .store
         .delete_source_data_with_aliases(
@@ -163,6 +178,17 @@ async fn delete_source_data_inner(
         )
         .await
         .map_err(safe_store_error)?;
+
+    let mut cleanup_err: Option<String> = None;
+
+    if !external_mcp_profile_ids.is_empty()
+        && let Err(err) = external_mcp
+            .purge_profiles_after_delete(&external_mcp_profile_ids)
+            .await
+        && cleanup_err.is_none()
+    {
+        cleanup_err = Some(err);
+    }
 
     #[cfg(any(test, not(feature = "mac-app-store")))]
     crate::code_view::table_links::clear_code_table_links_cache();
@@ -193,12 +219,25 @@ async fn delete_source_data_inner(
 
     if input.selection.connection
         && let Some(profile) = &profile
+        && let Err(err) = sqlite_source::revoke_unused_grants(state, profile).await
+        && cleanup_err.is_none()
     {
-        sqlite_source::revoke_unused_grants(state, profile).await?;
+        cleanup_err = Some(err);
     }
     if input.remove_database_credential && !sqlite_source {
-        delete_secret(KEYRING_SERVICE, input.source_id)?;
-        delete_secret(connection_credentials::SSH_SERVICE, input.source_id)?;
+        if let Err(err) = delete_secret(KEYRING_SERVICE, input.source_id)
+            && cleanup_err.is_none()
+        {
+            cleanup_err = Some(err);
+        }
+        if let Err(err) = delete_secret(connection_credentials::SSH_SERVICE, input.source_id)
+            && cleanup_err.is_none()
+        {
+            cleanup_err = Some(err);
+        }
+    }
+    if let Some(err) = cleanup_err {
+        return Err(err);
     }
     Ok(affected + cleared + semantic_cleared)
 }
@@ -335,6 +374,7 @@ pub(crate) async fn factory_reset(
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
     github: State<'_, github::GitHubState>,
     orchestrator: State<'_, super::agent_orchestrator_mcp::AgentOrchestratorState>,
+    external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<u64, String> {
     if input.confirmation != "DELETE LOCAL DATA" {
         return Err("Factory reset requires the exact confirmation phrase.".into());
@@ -342,6 +382,17 @@ pub(crate) async fn factory_reset(
     let _connection_sync =
         connection_sync::folder::prepare_factory_reset(&connection_folder, &state.store).await?;
     let _aliases = super::search_aliases::ALIAS_WRITES.lock().await;
+    let external_mcp_profile_ids: Vec<Uuid> = state
+        .store
+        .list_external_mcp_profiles()
+        .await
+        .map_err(safe_store_error)?
+        .into_iter()
+        .map(|profile| profile.id)
+        .collect();
+    external_mcp
+        .reset_for_factory_reset(&external_mcp_profile_ids)
+        .await?;
     let profiles = state
         .store
         .list_data_sources()
@@ -555,6 +606,7 @@ mod tests {
             .unwrap();
 
         let state = state_with_store(store);
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
 
         // Delete the first account; surviving writer shares both DB scope and (server, "shop").
         delete_source_data_inner(
@@ -562,6 +614,7 @@ mod tests {
             &state,
             &adaptation,
             &semantic_index,
+            &external_mcp,
         )
         .await
         .unwrap();
@@ -629,6 +682,7 @@ mod tests {
             &state,
             &adaptation,
             &semantic_index,
+            &external_mcp,
         )
         .await
         .unwrap();
@@ -754,11 +808,13 @@ mod tests {
         conn.close().await.unwrap();
 
         let state = state_with_store(store);
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
         let result = delete_source_data_inner(
             delete_connection_input(source.id),
             &state,
             &adaptation,
             &semantic_index,
+            &external_mcp,
         )
         .await;
         assert!(result.is_err());
@@ -780,5 +836,204 @@ mod tests {
             .unwrap();
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].key, r#"["public","orders"]"#);
+    }
+
+    #[tokio::test]
+    async fn delete_source_data_evicts_external_mcp_tokens_and_cleans_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = pg_profile("shop", "reader", None);
+        store.save_data_source(&source).await.unwrap();
+
+        let adaptation = LocalAdaptation::new(dir.path(), true);
+        let semantic_index = LocalSemanticIndex::new(dir.path(), true);
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
+        let created = external_mcp
+            .save_profile_inner(
+                &store,
+                commands::external_mcp::SaveExternalMcpProfileInput {
+                    id: None,
+                    name: "Shop MCP".into(),
+                    source_id: source.id,
+                    project_id: None,
+                    context_scope: settings_model::AiContextScope::OneHop,
+                    allow_full_schema: true,
+                    selected_table_keys: Vec::new(),
+                    include_comments: true,
+                    include_confirmed_semantics: true,
+                    allow_local_adaptation: false,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            external_mcp
+                .has_stored_or_cached_token(created.profile.id)
+                .await
+        );
+
+        let state = state_with_store(store);
+        delete_source_data_inner(
+            delete_connection_input(source.id),
+            &state,
+            &adaptation,
+            &semantic_index,
+            &external_mcp,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !external_mcp
+                .has_stored_or_cached_token(created.profile.id)
+                .await
+        );
+        assert!(
+            state
+                .store
+                .list_external_mcp_profiles_for_source(source.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn delete_source_data_runs_all_post_sqlite_cleanups_even_when_external_mcp_purge_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = pg_profile("shop_fail_purge", "reader", None);
+        store.save_data_source(&source).await.unwrap();
+
+        let adaptation = LocalAdaptation::new(dir.path(), true);
+        let semantic_index = LocalSemanticIndex::new(dir.path(), true);
+        let generation = adaptation.generation().unwrap();
+        assert!(
+            adaptation
+                .record(
+                    &store,
+                    vec![Observation {
+                        scope: Scope::Database {
+                            source_id: source.id,
+                        },
+                        kind: Kind::Table,
+                        group: None,
+                        key: r#"["public","orders"]"#.into(),
+                    }],
+                    generation,
+                )
+                .await
+                .unwrap()
+        );
+        let mut snapshot = DatabaseSnapshot::new(
+            source.id,
+            DatabaseInfo {
+                name: "shop_fail_purge".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "17".into(),
+            },
+            vec![SchemaDefinition {
+                name: "public".into(),
+                tables: vec![TableDefinition::empty("public", "payout_record")],
+                views: Vec::new(),
+                enums: Vec::new(),
+                programs: Vec::new(),
+                dependencies: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
+            }],
+        );
+        snapshot.canonicalize().unwrap();
+        store.save_captured_snapshot(&snapshot).await.unwrap();
+        semantic_index
+            .sync(
+                &store,
+                SemanticSyncInput {
+                    source_id: source.id,
+                    snapshot_id: snapshot.id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(semantic_index.status().await.indexed_tables, 1);
+
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
+        let p1 = external_mcp
+            .save_profile_inner(
+                &store,
+                commands::external_mcp::SaveExternalMcpProfileInput {
+                    id: None,
+                    name: "MCP 1".into(),
+                    source_id: source.id,
+                    project_id: None,
+                    context_scope: settings_model::AiContextScope::OneHop,
+                    allow_full_schema: true,
+                    selected_table_keys: Vec::new(),
+                    include_comments: true,
+                    include_confirmed_semantics: true,
+                    allow_local_adaptation: false,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        let p2 = external_mcp
+            .save_profile_inner(
+                &store,
+                commands::external_mcp::SaveExternalMcpProfileInput {
+                    id: None,
+                    name: "MCP 2".into(),
+                    source_id: source.id,
+                    project_id: None,
+                    context_scope: settings_model::AiContextScope::OneHop,
+                    allow_full_schema: true,
+                    selected_table_keys: Vec::new(),
+                    include_comments: true,
+                    include_confirmed_semantics: true,
+                    allow_local_adaptation: false,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        external_mcp.set_fail_delete_for_test(p1.profile.id);
+
+        let state = state_with_store(store);
+        let res = delete_source_data_inner(
+            delete_connection_input(source.id),
+            &state,
+            &adaptation,
+            &semantic_index,
+            &external_mcp,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "error from keychain purge should still surface"
+        );
+
+        // All subsequent cleanups MUST still have executed!
+        assert!(!external_mcp.has_stored_or_cached_token(p2.profile.id).await);
+        assert_eq!(semantic_index.status().await.indexed_tables, 0);
+
+        let recreated = pg_profile("shop_fail_purge", "new_user", None);
+        state.store.save_data_source(&recreated).await.unwrap();
+        let db_signals = adaptation
+            .signals(
+                &state.store,
+                SignalRequest {
+                    scope: Scope::Database {
+                        source_id: recreated.id,
+                    },
+                    kind: Kind::Table,
+                    group: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(db_signals.is_empty());
     }
 }

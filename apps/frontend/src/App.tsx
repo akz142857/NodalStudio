@@ -4081,6 +4081,7 @@ export function App() {
           activeSourceId={snapshot?.sourceId}
           activeDatabase={snapshot?.database}
           activeProjectId={activeCodeProject.data?.id}
+          activeSavedProjectId={activeCodeProject.data?.savedProjectId ?? undefined}
           activeRepoKey={activeCodeProject.data?.key}
           activeRepoName={activeCodeProject.data?.name}
           onOpenExternalUrl={openExternalUrl}

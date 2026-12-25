@@ -231,6 +231,76 @@ impl ReviewState {
         let file = catalog_file?;
         bind_against_project_catalog(file, &canonical_input)
     }
+
+    /// Binds an authorized code project by `project_id` against live `ProjectCatalog` and
+    /// active `ReviewState`, re-opening and verifying its directory identity (`O_NOFOLLOW` +
+    /// `RootIdentity` / `StableFolderKey`). Fail-closed: returns `None` if removed from
+    /// catalog and not active, or if the directory was deleted, moved, or replaced on disk.
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    pub(crate) fn bind_authorized_project_by_id(
+        &self,
+        app: &AppHandle,
+        project_id: Uuid,
+    ) -> Option<BoundCodeProject> {
+        let catalog_file = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join("code-review-projects.json"));
+        self.bind_authorized_project_by_id_with_catalog(catalog_file.as_deref(), project_id)
+    }
+
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    pub(crate) fn bind_authorized_project_by_id_with_catalog(
+        &self,
+        catalog_file: Option<&Path>,
+        project_id: Uuid,
+    ) -> Option<BoundCodeProject> {
+        if let Some(file) = catalog_file {
+            let saved = {
+                let _lock = CATALOG_LOCK.lock().ok()?;
+                ProjectCatalog::load(file)
+                    .ok()
+                    .and_then(|catalog| catalog.get(project_id).ok().cloned())
+            };
+            if let Some(saved) = saved {
+                let (saved_dir, verified_folder) = saved.open_directory().ok()?;
+                let verified_key = verified_folder.stable_key();
+                drop(saved_dir);
+                let canonical_root = saved.root.canonicalize().ok()?;
+                let (dir, root_identity) =
+                    Repository::open_directory(&canonical_root, None).ok()?;
+                let opened_folder =
+                    ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+                if opened_folder.stable_key() != verified_key {
+                    return None;
+                }
+                return Some(BoundCodeProject {
+                    project_id: saved.id,
+                    canonical_root,
+                    root_identity,
+                });
+            }
+        }
+
+        let active = self.current().ok().flatten()?;
+        if active.info.saved_project_id != Some(project_id) && active.info.id != project_id {
+            return None;
+        }
+        let active_dir = active.directory().ok()?;
+        drop(active_dir);
+        let canonical_root = active.root.canonicalize().ok()?;
+        let (dir, root_identity) = Repository::open_directory(&canonical_root, None).ok()?;
+        let opened_folder = ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+        if opened_folder.stable_key() != active.folder.stable_key() {
+            return None;
+        }
+        Some(BoundCodeProject {
+            project_id,
+            canonical_root,
+            root_identity,
+        })
+    }
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -5371,5 +5441,87 @@ mod tests {
         assert_eq!(bound_wt_sub.project_id, saved_a.id);
         assert_eq!(bound_wt_sub.canonical_root, bound_wt.canonical_root);
         assert_eq!(bound_wt_sub.root_identity, bound_wt.root_identity);
+    }
+
+    #[test]
+    fn bind_authorized_project_by_id_binds_catalog_project_and_enforces_revocation_and_identity() {
+        let workspace = tempfile::tempdir().unwrap();
+        let saved_dir = workspace.path().join("saved-proj");
+        let active_dir = workspace.path().join("active-proj");
+        let catalog_file = workspace.path().join("code-review-projects.json");
+
+        fs::create_dir_all(&saved_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::write(saved_dir.join("saved.sql"), "SELECT 1;\n").unwrap();
+        fs::write(active_dir.join("active.sql"), "SELECT 2;\n").unwrap();
+
+        let (saved_repo_dir, saved_ident) = Repository::open_directory(&saved_dir, None).unwrap();
+        let saved_folder = ProjectFolderIdentity::from_directory(&saved_repo_dir, saved_ident);
+        let mut catalog = ProjectCatalog::default();
+        let saved_entry = catalog
+            .register(&saved_dir, &saved_folder, "saved-key", None)
+            .unwrap();
+        catalog.save(&catalog_file).unwrap();
+
+        // Activate a different project in ReviewState.
+        let review = ReviewState::default();
+        let active_id = review.activate_for_test(active_dir.clone()).unwrap();
+        assert_ne!(active_id, saved_entry.id);
+
+        // 1. Saved catalog project binds by project_id even while another project is active.
+        let bound_saved = review
+            .bind_authorized_project_by_id_with_catalog(Some(&catalog_file), saved_entry.id)
+            .expect("saved catalog project should bind by project_id");
+        assert_eq!(bound_saved.project_id, saved_entry.id);
+        assert_eq!(
+            bound_saved.canonical_root,
+            saved_dir.canonicalize().unwrap()
+        );
+
+        // Active project also binds by its project_id when not in catalog.
+        let bound_active = review
+            .bind_authorized_project_by_id_with_catalog(Some(&catalog_file), active_id)
+            .expect("active project should bind by project_id");
+        assert_eq!(bound_active.project_id, active_id);
+        assert_eq!(
+            bound_active.canonical_root,
+            active_dir.canonicalize().unwrap()
+        );
+
+        // Unknown project_id fails closed.
+        assert!(
+            review
+                .bind_authorized_project_by_id_with_catalog(Some(&catalog_file), Uuid::new_v4())
+                .is_none()
+        );
+
+        // 2. Replacing the saved project directory on disk (changing inode / RootIdentity) fails closed.
+        let moved_saved = workspace.path().join("saved-proj-moved");
+        fs::rename(&saved_dir, &moved_saved).unwrap();
+        fs::create_dir_all(&saved_dir).unwrap();
+        fs::write(saved_dir.join("spoof.sql"), "SELECT 3;\n").unwrap();
+        assert!(
+            review
+                .bind_authorized_project_by_id_with_catalog(Some(&catalog_file), saved_entry.id)
+                .is_none()
+        );
+
+        // Restore original directory so identity matches again.
+        fs::remove_dir_all(&saved_dir).unwrap();
+        fs::rename(&moved_saved, &saved_dir).unwrap();
+        assert!(
+            review
+                .bind_authorized_project_by_id_with_catalog(Some(&catalog_file), saved_entry.id)
+                .is_some()
+        );
+
+        // 3. Removing the project from ProjectCatalog immediately revokes binding.
+        catalog.remove(saved_entry.id).unwrap();
+        catalog.save(&catalog_file).unwrap();
+        assert!(
+            review
+                .bind_authorized_project_by_id_with_catalog(Some(&catalog_file), saved_entry.id)
+                .is_none()
+        );
     }
 }

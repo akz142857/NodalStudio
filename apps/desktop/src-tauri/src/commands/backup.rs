@@ -42,8 +42,11 @@ pub(crate) async fn import_settings_file(
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<SettingsFileReceipt, String> {
-    let receipt = import_settings_file_inner(input, &state, &adaptation, &semantic_index).await?;
+    let receipt =
+        import_settings_file_inner(input, &state, &adaptation, &semantic_index, &external_mcp)
+            .await?;
     if semantic_index.generation().is_some() && !*state.subscribe_offline().borrow() {
         local_semantic_pack::trigger_background_download(app);
     }
@@ -55,6 +58,7 @@ async fn import_settings_file_inner(
     state: &AppState,
     adaptation: &local_adaptation::LocalAdaptation,
     semantic_index: &local_semantic_index::LocalSemanticIndex,
+    external_mcp: &commands::external_mcp::ExternalMcpState,
 ) -> Result<SettingsFileReceipt, String> {
     let path = validate_settings_file_path(&input.path)?;
     let _access = file_access::access(&path)?;
@@ -83,6 +87,7 @@ async fn import_settings_file_inner(
         .set_enabled(effective.app.privacy.local_semantic_search)
         .await;
     state.notify_offline(effective.app.privacy.offline_mode);
+    let _ = external_mcp.sync_with_settings(&state.store).await;
     for source in &mut bundle.sources {
         let local = state
             .store
@@ -443,6 +448,7 @@ mod tests {
         let offline_rx = state.subscribe_offline();
         let adaptation = local_adaptation::LocalAdaptation::new(dir.path(), true);
         let semantic_index = local_semantic_index::LocalSemanticIndex::new(dir.path(), false);
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
         assert!(adaptation.generation().is_some());
         assert!(semantic_index.generation().is_none());
 
@@ -453,6 +459,7 @@ mod tests {
             &state,
             &adaptation,
             &semantic_index,
+            &external_mcp,
         )
         .await
         .unwrap();
@@ -481,6 +488,7 @@ mod tests {
             &state,
             &adaptation,
             &semantic_index,
+            &external_mcp,
         )
         .await
         .unwrap();
