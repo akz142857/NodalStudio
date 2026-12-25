@@ -65,10 +65,10 @@ use zeroize::Zeroizing;
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use super::agent_orchestrator_db_tools::{
-    DB_MCP_SERVER_NAME, DbReadOnlyContext, DbToolUsageAudit, EXTERNAL_TABLE_BUDGET_WINDOW,
-    MAX_EXTERNAL_TABLES_PER_WINDOW, RollingTableBudget, compute_allowed_tables,
-    db_mcp_tool_schemas, ensure_db_metadata_mcp_allowed, execute_db_mcp_tool,
-    narrower_ai_context_scope, sanitize_logical_database_name,
+    CodeSharingGate, DB_MCP_SERVER_NAME, DbReadOnlyContext, DbToolUsageAudit,
+    EXTERNAL_TABLE_BUDGET_WINDOW, MAX_EXTERNAL_TABLES_PER_WINDOW, RollingTableBudget,
+    compute_allowed_tables, db_mcp_tool_schemas, ensure_db_metadata_mcp_allowed,
+    execute_db_mcp_tool, narrower_ai_context_scope, sanitize_logical_database_name,
 };
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use super::agent_orchestrator_mcp::SUPPORTED_MCP_VERSIONS;
@@ -167,7 +167,10 @@ pub(crate) struct ExternalMcpProfileSummary {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SetExternalMcpConfigInput {
-    pub enabled: bool,
+    /// `None` changes only the port and keeps the user's persisted `enabled` setting (the
+    /// status `enabled` the UI sees is policy-applied and must not be written back).
+    #[serde(default)]
+    pub enabled: Option<bool>,
     pub port: u16,
 }
 
@@ -946,6 +949,10 @@ impl ExternalMcpState {
 
         #[cfg(any(test, not(feature = "mac-app-store")))]
         {
+            // Restore the persisted pause before binding or pre-warming, so a user pause
+            // survives app restarts. Fail closed (paused) if it cannot be read.
+            let persisted_paused = store.get_external_mcp_paused().await.unwrap_or(true);
+            self.inner.paused.store(persisted_paused, Ordering::SeqCst);
             let should_enable = effective.app.external_mcp.enabled
                 && !blocked_by_policy
                 && !self.inner.shutdown_token.is_cancelled();
@@ -1080,10 +1087,12 @@ impl ExternalMcpState {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// Stops the server, clears all runtime caches, and deletes all profile tokens from Keychain.
+    /// Stops the server and clears all runtime caches for `factory_reset`, without touching
+    /// Keychain entries. Call [`Self::purge_tokens_after_factory_reset`] once the local store
+    /// wipe has succeeded, so a failed reset never leaves surviving profiles without tokens.
     ///
-    /// Called during `factory_reset`. Runs in all builds (including `mac-app-store`).
-    pub(crate) async fn reset_for_factory_reset(&self, profile_ids: &[Uuid]) -> Result<(), String> {
+    /// Runs in all builds (including `mac-app-store`).
+    pub(crate) async fn stop_for_factory_reset(&self) {
         let _guard = self.inner.lifecycle_lock.lock().await;
         self.inner.enabled.store(false, Ordering::SeqCst);
         self.inner.paused.store(false, Ordering::SeqCst);
@@ -1099,6 +1108,15 @@ impl ExternalMcpState {
             self.stop_running_server().await;
         }
         self.set_last_error(None);
+    }
+
+    /// Deletes the Keychain tokens of profiles removed by a successful factory reset.
+    pub(crate) async fn purge_tokens_after_factory_reset(
+        &self,
+        profile_ids: &[Uuid],
+    ) -> Result<(), String> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
+        self.clear_token_cache_sync();
         let mut first_err: Option<String> = None;
         for &profile_id in profile_ids {
             if let Err(err) = self.inner.token_backend.delete_token(profile_id).await
@@ -1108,6 +1126,13 @@ impl ExternalMcpState {
             }
         }
         first_err.map_or(Ok(()), Err)
+    }
+
+    /// Stops the server, clears all runtime caches, and deletes all profile tokens from Keychain.
+    #[cfg(test)]
+    pub(crate) async fn reset_for_factory_reset(&self, profile_ids: &[Uuid]) -> Result<(), String> {
+        self.stop_for_factory_reset().await;
+        self.purge_tokens_after_factory_reset(profile_ids).await
     }
 
     #[cfg(test)]
@@ -1374,7 +1399,8 @@ impl ExternalMcpState {
         }
         let _guard = self.inner.lifecycle_lock.lock().await;
         let mut settings = store.get_app_settings().await.map_err(safe_store_error)?;
-        if input.enabled {
+        let enabled = input.enabled.unwrap_or(settings.external_mcp.enabled);
+        if input.enabled == Some(true) {
             let policy = crate::write_guard::active_organization_policy(store).await?;
             let effective = apply_policy(settings.clone(), None, &policy);
             if policy.force_offline {
@@ -1396,7 +1422,7 @@ impl ExternalMcpState {
                 );
             }
         }
-        settings.external_mcp.enabled = input.enabled;
+        settings.external_mcp.enabled = enabled;
         settings.external_mcp.port = input.port;
         settings
             .validate()
@@ -1414,6 +1440,11 @@ impl ExternalMcpState {
         paused: bool,
     ) -> Result<ExternalMcpStatus, String> {
         let _guard = self.inner.lifecycle_lock.lock().await;
+        // Persist first so a pause survives restarts; a failed write leaves state unchanged.
+        store
+            .set_external_mcp_paused(paused)
+            .await
+            .map_err(safe_store_error)?;
         self.inner.paused.store(paused, Ordering::SeqCst);
         if paused {
             self.clear_token_cache_sync();
@@ -1594,10 +1625,27 @@ impl ExternalMcpState {
             .ok_or_else(|| "not_found::The external MCP profile no longer exists.".to_owned())?;
         let generated = generate_external_mcp_token()?;
 
+        // Record the rotation in SQLite BEFORE replacing the Keychain secret. If this fails
+        // nothing has changed and the old token keeps working; if the Keychain write below
+        // fails, only the timestamp moved (in-flight batches stop) and the old token still
+        // works. Either way the profile is never left with a secret nobody has seen.
+        let now = Utc::now();
+        let rotated_at = if now <= profile.token_rotated_at {
+            profile.token_rotated_at + chrono::Duration::microseconds(1)
+        } else {
+            now
+        };
+        let updated = store
+            .update_external_mcp_token_rotated_at(profile_id, rotated_at)
+            .await
+            .map_err(safe_store_error)?;
+        if !updated {
+            self.evict_token_sync(profile_id);
+            return Err("not_found::The external MCP profile no longer exists.".to_owned());
+        }
+
         // Evict cached token & bump cache_epoch BEFORE Keychain write (preserving profile_runtime).
         self.evict_cached_token_only_sync(profile_id);
-
-        // Write Keychain first; on failure fail-closed and evict cache again.
         if let Err(err) = self
             .inner
             .token_backend
@@ -1606,29 +1654,6 @@ impl ExternalMcpState {
         {
             self.evict_cached_token_only_sync(profile_id);
             return Err(err);
-        }
-
-        let now = Utc::now();
-        let rotated_at = if now <= profile.token_rotated_at {
-            profile.token_rotated_at + chrono::Duration::microseconds(1)
-        } else {
-            now
-        };
-        let updated = match store
-            .update_external_mcp_token_rotated_at(profile_id, rotated_at)
-            .await
-        {
-            Ok(updated) => updated,
-            Err(err) => {
-                self.evict_cached_token_only_sync(profile_id);
-                return Err(safe_store_error(err));
-            }
-        };
-        if !updated {
-            self.evict_token_sync(profile_id);
-            let _ = self.inner.token_backend.delete_token(profile_id).await;
-            self.evict_token_sync(profile_id);
-            return Err("not_found::The external MCP profile no longer exists.".to_owned());
         }
 
         if profile.enabled {
@@ -2036,14 +2061,17 @@ async fn authenticate_external_mcp_request(
             // Token cache was invalidated concurrently (rotation/disable/pause); fail closed.
             return Err(UNAUTHORIZED_ERR);
         }
-        // Verify BEFORE inserting into token_cache so unauthenticated probes never populate cache.
-        if !verify_token_constant_time(&loaded, provided_token) {
-            return Err(UNAUTHORIZED_ERR);
-        }
+        let verified = verify_token_constant_time(&loaded, provided_token);
+        // Cache the loaded secret whatever the verify result (epoch-guarded): otherwise every
+        // wrong-token probe for an uncached profile would repeat a serialized Keychain read
+        // while holding a global concurrency permit, starving legitimate clients.
         if let Ok(mut cache) = state.token_cache.write()
             && state.cache_epoch.load(Ordering::SeqCst) == epoch_before
         {
             cache.insert(profile_id, loaded);
+        }
+        if !verified {
+            return Err(UNAUTHORIZED_ERR);
         }
     }
 
@@ -2772,6 +2800,11 @@ async fn execute_external_tool_call(
             returned_tables_budget: Arc::clone(&returned_tables_budget),
             rolling_table_budget: Some(rolling_table_budget),
             profile_context_scope: Some(profile.context_scope),
+            // The user bound this project to the profile explicitly; that binding is the
+            // sharing authorization for this external client.
+            code_sharing_gate: bound_project
+                .as_ref()
+                .map(|_| CodeSharingGate::ExplicitProfile),
             bound_project,
             local_adaptation: if allow_local_adaptation {
                 deps.local_adaptation.clone()
@@ -3008,7 +3041,7 @@ mod tests {
                 .set_config_inner(
                     &self.store,
                     SetExternalMcpConfigInput {
-                        enabled: true,
+                        enabled: Some(true),
                         port: 0,
                     },
                 )
@@ -3524,6 +3557,8 @@ mod tests {
                 .contains_key(&p1)
         );
         harness.fail_save_flag.store(false, Ordering::SeqCst);
+        // The failed rotation never replaced the Keychain secret: the previous token still works.
+        assert_eq!(send_ping(p1, &rotated.token).await.status(), StatusCode::OK);
 
         // 2. Disable profile: immediately fails with identical 401
         let disabled = harness
@@ -3593,6 +3628,20 @@ mod tests {
             send_ping(p3, &tok3).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+        // The pause is persisted: a fresh state (app restart) restores it before serving.
+        {
+            let restarted = ExternalMcpState::with_backend(TokenBackend::InMemory {
+                tokens: Arc::new(StdMutex::new(HashMap::new())),
+                fail_save: Arc::new(AtomicBool::new(false)),
+                fail_delete_ids: Arc::new(StdMutex::new(HashSet::new())),
+                load_calls: Arc::new(AtomicU64::new(0)),
+            });
+            let restarted_status = restarted.sync_with_settings(&harness.store).await.unwrap();
+            assert!(restarted_status.paused);
+            assert!(!restarted_status.running);
+            assert!(restarted.inner.token_cache.read().unwrap().is_empty());
+            restarted.shutdown_on_exit();
+        }
         let resumed_status = harness
             .state
             .set_paused_inner(&harness.store, false)
@@ -3609,7 +3658,7 @@ mod tests {
             .set_config_inner(
                 &harness.store,
                 SetExternalMcpConfigInput {
-                    enabled: false,
+                    enabled: Some(false),
                     port: 0,
                 },
             )
@@ -4548,7 +4597,8 @@ mod tests {
             "malformed tokens must NEVER populate token_cache"
         );
 
-        // 2. Wrong well-formed 71-char hex token -> 401 and MUST NOT populate token_cache!
+        // 2. Wrong well-formed 71-char hex token -> 401. The stored secret is cached so repeated
+        //    wrong-token probes are answered from memory instead of serialized Keychain reads.
         let wrong_well_formed = format!("ns_mcp_{}", "0".repeat(64));
         assert!(is_valid_external_token_shape(&wrong_well_formed));
         assert_ne!(wrong_well_formed, token);
@@ -4565,14 +4615,36 @@ mod tests {
             .await;
         assert_eq!(resp_wrong.status(), StatusCode::UNAUTHORIZED);
         assert!(
-            !harness
+            harness
                 .state
                 .inner
                 .token_cache
                 .read()
                 .unwrap()
-                .contains_key(&profile_id),
-            "failed cold-cache auth must NEVER populate token_cache"
+                .get(&profile_id)
+                .is_some_and(|cached| cached.as_str() == token),
+            "a cold-cache load must cache the stored secret (never the probe value)"
+        );
+        let loads_after_first_probe = harness.load_calls.load(Ordering::SeqCst);
+        let req_wrong_again = Request::builder()
+            .method("POST")
+            .uri(format!("/mcp-local/{profile_id}"))
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {wrong_well_formed}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        assert_eq!(
+            harness
+                .dispatch_post(&profile_id.to_string(), req_wrong_again)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            harness.load_calls.load(Ordering::SeqCst),
+            loads_after_first_probe,
+            "repeated wrong-token probes must not repeat Keychain reads"
         );
 
         // 3. Pause clears cache; resume pre-warms enabled profile tokens cleanly!
@@ -4789,6 +4861,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn port_only_config_change_keeps_raw_enabled_while_policy_blocks() {
+        let harness = TestHarness::new(2).await;
+        let mut app = harness.store.get_app_settings().await.unwrap();
+        app.external_mcp.enabled = true;
+        app.privacy.offline_mode = true;
+        harness.store.save_app_settings(&app).await.unwrap();
+
+        let status = harness
+            .state
+            .set_config_inner(
+                &harness.store,
+                SetExternalMcpConfigInput {
+                    enabled: None,
+                    port: 20000,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!status.running);
+        assert_eq!(status.configured_port, 20000);
+        let stored = harness.store.get_app_settings().await.unwrap();
+        assert!(
+            stored.external_mcp.enabled,
+            "a port-only change must not persist the policy-applied enabled=false"
+        );
+        assert_eq!(stored.external_mcp.port, 20000);
+        harness.state.shutdown_on_exit();
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn set_config_enabled_fails_closed_when_blocked_without_persisting_enabled() {
         let harness = TestHarness::new(2).await;
@@ -4803,7 +4905,7 @@ mod tests {
             .set_config_inner(
                 &harness.store,
                 SetExternalMcpConfigInput {
-                    enabled: true,
+                    enabled: Some(true),
                     port: 0,
                 },
             )
@@ -4850,7 +4952,7 @@ mod tests {
             .set_config_inner(
                 &harness.store,
                 SetExternalMcpConfigInput {
-                    enabled: true,
+                    enabled: Some(true),
                     port: 0,
                 },
             )
@@ -4887,7 +4989,7 @@ mod tests {
             .set_config_inner(
                 &harness.store,
                 SetExternalMcpConfigInput {
-                    enabled: true,
+                    enabled: Some(true),
                     port: 0,
                 },
             )
@@ -4967,7 +5069,7 @@ mod tests {
             .set_config_inner(
                 &harness.store,
                 SetExternalMcpConfigInput {
-                    enabled: true,
+                    enabled: Some(true),
                     port: occupied_port,
                 },
             )
@@ -4987,7 +5089,7 @@ mod tests {
             .set_config_inner(
                 &harness.store,
                 SetExternalMcpConfigInput {
-                    enabled: true,
+                    enabled: Some(true),
                     port: 0,
                 },
             )

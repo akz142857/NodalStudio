@@ -89,7 +89,8 @@ export interface ExternalMcpAuditEntry {
 
 export interface ExternalMcpPlatform {
   getStatus(): Promise<ExternalMcpStatus>;
-  setConfig(input: { enabled: boolean; port: number }): Promise<ExternalMcpStatus>;
+  /** Omit `enabled` to change only the port and keep the persisted enabled setting. */
+  setConfig(input: { enabled?: boolean; port: number }): Promise<ExternalMcpStatus>;
   setPaused(input: { paused: boolean }): Promise<ExternalMcpStatus>;
   listProfiles(): Promise<ExternalMcpProfileSummary[]>;
   saveProfile(input: SaveExternalMcpProfileInput): Promise<ExternalMcpProfileMutationResult>;

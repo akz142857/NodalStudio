@@ -12,8 +12,11 @@ use uuid::Uuid;
 
 use crate::{LocalSnapshotStore, SnapshotStoreError};
 
-/// Maximum number of audit entries retained in `external_mcp_audit_log`.
+/// Maximum number of audit entries retained per profile in `external_mcp_audit_log`, so one
+/// noisy client cannot evict another profile's history.
 pub const MAX_EXTERNAL_MCP_AUDIT_ENTRIES: i64 = 500;
+/// Hard backstop on total audit rows across all profiles.
+pub const MAX_EXTERNAL_MCP_AUDIT_ENTRIES_TOTAL: i64 = 5_000;
 
 /// Closed outcome taxonomy for external MCP tool invocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +195,16 @@ pub(crate) async fn ensure_tables_in(
         r"
         CREATE INDEX IF NOT EXISTS external_mcp_profiles_source_idx
             ON external_mcp_profiles (source_id)
+        ",
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r"
+        CREATE TABLE IF NOT EXISTS external_mcp_service_state (
+            id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+            paused INTEGER NOT NULL DEFAULT 0
+        )
         ",
     )
     .execute(&mut **tx)
@@ -398,8 +411,7 @@ impl LocalSnapshotStore {
                 include_confirmed_semantics = excluded.include_confirmed_semantics,
                 allow_local_adaptation = excluded.allow_local_adaptation,
                 enabled = excluded.enabled,
-                updated_at = excluded.updated_at,
-                token_rotated_at = excluded.token_rotated_at
+                updated_at = excluded.updated_at
             ",
         )
         .bind(record.id.to_string())
@@ -416,6 +428,35 @@ impl LocalSnapshotStore {
         .bind(format_timestamp(record.created_at))
         .bind(format_timestamp(record.updated_at))
         .bind(format_timestamp(record.token_rotated_at))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns whether the user paused the external MCP service (persisted across restarts).
+    ///
+    /// # Errors
+    /// Returns an error when `SQLite` access fails.
+    pub async fn get_external_mcp_paused(&self) -> Result<bool, SnapshotStoreError> {
+        let paused: Option<i64> =
+            sqlx::query_scalar("SELECT paused FROM external_mcp_service_state WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(paused.is_some_and(|value| value != 0))
+    }
+
+    /// Persists the external MCP service pause flag.
+    ///
+    /// # Errors
+    /// Returns an error when `SQLite` access fails.
+    pub async fn set_external_mcp_paused(&self, paused: bool) -> Result<(), SnapshotStoreError> {
+        sqlx::query(
+            r"
+            INSERT INTO external_mcp_service_state (id, paused) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET paused = excluded.paused
+            ",
+        )
+        .bind(i64::from(paused))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -468,7 +509,8 @@ impl LocalSnapshotStore {
     }
 
     /// Appends a redacted external MCP audit entry and prunes the ring buffer to
-    /// `MAX_EXTERNAL_MCP_AUDIT_ENTRIES` in a single transaction.
+    /// `MAX_EXTERNAL_MCP_AUDIT_ENTRIES` per profile (and `MAX_EXTERNAL_MCP_AUDIT_ENTRIES_TOTAL`
+    /// overall) in a single transaction.
     ///
     /// # Errors
     /// Returns an error when the `SQLite` transaction fails.
@@ -511,6 +553,23 @@ impl LocalSnapshotStore {
         sqlx::query(
             r"
             DELETE FROM external_mcp_audit_log
+            WHERE profile_id = ?
+              AND id NOT IN (
+                SELECT id FROM external_mcp_audit_log
+                WHERE profile_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+            )
+            ",
+        )
+        .bind(entry.profile_id.to_string())
+        .bind(entry.profile_id.to_string())
+        .bind(MAX_EXTERNAL_MCP_AUDIT_ENTRIES)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r"
+            DELETE FROM external_mcp_audit_log
             WHERE id NOT IN (
                 SELECT id FROM external_mcp_audit_log
                 ORDER BY created_at DESC, rowid DESC
@@ -518,7 +577,7 @@ impl LocalSnapshotStore {
             )
             ",
         )
-        .bind(MAX_EXTERNAL_MCP_AUDIT_ENTRIES)
+        .bind(MAX_EXTERNAL_MCP_AUDIT_ENTRIES_TOTAL)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -796,6 +855,29 @@ mod tests {
             .unwrap();
         assert_eq!(after_rotate.token_rotated_at, rotated_at);
 
+        // A profile save carrying a stale `token_rotated_at` (read before a concurrent rotation)
+        // must not roll the rotation back.
+        let mut stale_edit = first.clone();
+        stale_edit.name = "edited after rotation".into();
+        stale_edit.updated_at += Duration::seconds(90);
+        store
+            .upsert_external_mcp_profile(&stale_edit)
+            .await
+            .unwrap();
+        let after_stale_edit = store
+            .get_external_mcp_profile(first.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_stale_edit.name, "edited after rotation");
+        assert_eq!(after_stale_edit.token_rotated_at, rotated_at);
+
+        assert!(!store.get_external_mcp_paused().await.unwrap());
+        store.set_external_mcp_paused(true).await.unwrap();
+        assert!(store.get_external_mcp_paused().await.unwrap());
+        store.set_external_mcp_paused(false).await.unwrap();
+        assert!(!store.get_external_mcp_paused().await.unwrap());
+
         store
             .append_external_mcp_audit_entry(
                 first.id,
@@ -824,6 +906,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn audit_log_normalizes_tool_names_serializes_statuses_and_enforces_500_ring_limit() {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let profile_id = Uuid::new_v4();
@@ -881,6 +964,18 @@ mod tests {
         assert_eq!(recent[0].tool_name, "unknown");
         assert_eq!(recent[0].status, ExternalMcpAuditStatus::Error);
 
+        // Another profile's history must survive a noisy profile filling its own ring.
+        let other_profile = Uuid::new_v4();
+        store
+            .append_external_mcp_audit_entry(
+                other_profile,
+                "nodal_db_find_tables",
+                1,
+                ExternalMcpAuditStatus::Ok,
+            )
+            .await
+            .unwrap();
+
         // Exceed the 500-entry ring buffer and confirm oldest entries are pruned.
         let mut last_inserted = None;
         for idx in 0..525_u32 {
@@ -899,6 +994,19 @@ mod tests {
                 .unwrap();
             last_inserted = Some(entry);
         }
+
+        assert_eq!(
+            store
+                .list_external_mcp_audit_log(Some(other_profile), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store
+            .clear_external_mcp_audit_log(Some(other_profile))
+            .await
+            .unwrap();
 
         let all_entries = store.list_external_mcp_audit_log(None, 999).await.unwrap();
         assert_eq!(all_entries.len(), 500);

@@ -390,9 +390,8 @@ pub(crate) async fn factory_reset(
         .into_iter()
         .map(|profile| profile.id)
         .collect();
-    external_mcp
-        .reset_for_factory_reset(&external_mcp_profile_ids)
-        .await?;
+    // Stop serving now; Keychain tokens are deleted only after the store wipe succeeds.
+    external_mcp.stop_for_factory_reset().await;
     let profiles = state
         .store
         .list_data_sources()
@@ -416,6 +415,9 @@ pub(crate) async fn factory_reset(
         .reset_local_data(&state.store)
         .await
         .map_err(safe_store_error)?;
+    external_mcp
+        .purge_tokens_after_factory_reset(&external_mcp_profile_ids)
+        .await?;
     #[cfg(any(test, not(feature = "mac-app-store")))]
     crate::code_view::table_links::clear_code_table_links_cache();
     let cleared = adaptation.clear().await.unwrap_or_default();

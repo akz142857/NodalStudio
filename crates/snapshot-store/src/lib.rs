@@ -1398,6 +1398,7 @@ impl LocalSnapshotStore {
             "DELETE FROM write_audit_log",
             "DELETE FROM external_mcp_audit_log",
             "DELETE FROM external_mcp_profiles",
+            "DELETE FROM external_mcp_service_state",
             "DELETE FROM data_source_settings",
             "DELETE FROM data_sources",
             "DELETE FROM project_settings",

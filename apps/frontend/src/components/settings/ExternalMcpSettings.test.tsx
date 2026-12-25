@@ -111,7 +111,8 @@ function createMockExternalMcp(initial?: {
   const getStatus = vi.fn<ExternalMcpPlatform["getStatus"]>(() =>
     Promise.resolve({ ...currentStatus }),
   );
-  const setConfig = vi.fn<ExternalMcpPlatform["setConfig"]>(({ enabled, port }) => {
+  const setConfig = vi.fn<ExternalMcpPlatform["setConfig"]>(({ enabled: requested, port }) => {
+    const enabled = requested ?? currentStatus.enabled;
     currentStatus = {
       ...currentStatus,
       enabled,
@@ -356,7 +357,7 @@ describe("ExternalMcpSettings", () => {
     fireEvent.change(portInput, { target: { value: "20480" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Port" }));
     await screen.findByText("Listening on 127.0.0.1:20480");
-    expect(spies.setConfig).toHaveBeenLastCalledWith({ enabled: true, port: 20480 });
+    expect(spies.setConfig).toHaveBeenLastCalledWith({ port: 20480 });
 
     // Refresh and clear audit log
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));

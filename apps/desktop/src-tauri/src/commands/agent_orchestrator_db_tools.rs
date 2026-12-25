@@ -239,7 +239,6 @@ pub(crate) enum CodeSharingGate {
     },
     /// The user explicitly bound this project to the requesting integration (for example an
     /// external MCP profile), which is itself the sharing authorization.
-    #[allow(dead_code)]
     ExplicitProfile,
 }
 

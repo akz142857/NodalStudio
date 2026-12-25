@@ -447,7 +447,9 @@ export function ExternalMcpSettings({
     setBusyAction("save-port");
     setFeedback(null);
     try {
-      const next = await externalMcp.setConfig({ enabled: serverEnabled, port: parsed });
+      // Port-only change: `status.enabled` is policy-applied (false while offline mode or
+      // org policy blocks the service), so never write it back as the user's setting.
+      const next = await externalMcp.setConfig({ port: parsed });
       if (!mountedRef.current) return;
       setStatus(next);
       setPortDraft(String(next.configuredPort));
