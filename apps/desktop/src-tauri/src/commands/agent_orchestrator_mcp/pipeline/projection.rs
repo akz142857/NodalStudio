@@ -22,14 +22,10 @@ fn db_graph(value: &Value) -> Option<Value> {
         .flatten()
         .take(16)
         .filter_map(|tool| {
-            let name = tool.get("name").and_then(Value::as_str).filter(|name| {
-                name.starts_with("nodal_db_")
-                    && name.len() > "nodal_db_".len()
-                    && name.len() <= 64
-                    && name.bytes().all(|byte| {
-                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-                    })
-            })?;
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| snapshot_store::external_mcp::is_known_graph_mcp_tool(name))?;
             let calls = tool
                 .get("calls")
                 .and_then(Value::as_u64)
@@ -187,32 +183,22 @@ mod tests {
                 "sources": [prior],
                 "dbGraph": {
                     "tools": [
-                        {
-                            "name": "nodal_db_table_code_refs",
-                            "calls": 2,
-                            "args": { "table": "private.secrets" },
-                            "path": "/Users/alice/secret"
-                        },
-                        {
-                            "name": "nodal_db_context_hints",
-                            "calls": 1
-                        },
-                        {
-                            "name": "nodal_db_zero_calls",
-                            "calls": 0
-                        },
-                        {
-                            "name": "nodal_plan_upsert",
-                            "calls": 3
-                        },
-                        {
-                            "name": "nodal_db_/etc/passwd",
-                            "calls": 1
-                        },
-                        {
-                            "name": "nodal_db_",
-                            "calls": 1
-                        }
+                        { "name": "nodal_db_find_tables", "calls": 1, "args": { "query": "private.secrets" } },
+                        { "name": "nodal_db_inspect_table", "calls": 2, "tableKey": "private.users" },
+                        { "name": "nodal_db_find_relationships", "calls": 1 },
+                        { "name": "nodal_db_table_code_refs", "calls": 2, "args": { "table": "private.secrets" }, "path": "/Users/alice/secret" },
+                        { "name": "nodal_db_schema_diff_impact", "calls": 1 },
+                        { "name": "nodal_db_context_hints", "calls": 1 },
+                        { "name": "nodal_code_callers", "calls": 3, "symbol": "secret_fn", "path": "/Users/alice/repo/src/lib.rs" },
+                        { "name": "nodal_code_blast_radius", "calls": 2, "extra": "secret-blast" },
+                        { "name": "nodal_context_census", "calls": 1, "root": "/Users/alice/workspace" },
+                        { "name": "nodal_db_arbitrary", "calls": 4 },
+                        { "name": "nodal_code_evil", "calls": 2 },
+                        { "name": "nodal_context_dump", "calls": 1 },
+                        { "name": "nodal_plan_upsert", "calls": 3 },
+                        { "name": "nodal_db_find_tables", "calls": 0 },
+                        { "name": "nodal_db_/etc/passwd", "calls": 1 },
+                        { "name": "nodal_db_", "calls": 1 }
                     ],
                     "tableCount": 4,
                     "projectPath": "/Users/alice/workspace",
@@ -221,13 +207,22 @@ mod tests {
             }
         });
         let wire = for_board(&result.to_string()).unwrap();
-        assert!(!wire.contains("hidden"));
-        assert!(!wire.contains("private.secrets"));
-        assert!(!wire.contains("/Users/alice"));
-        assert!(!wire.contains("secret-metadata"));
-        assert!(!wire.contains("nodal_plan_upsert"));
-        assert!(!wire.contains("nodal_db_zero_calls"));
-        assert!(!wire.contains("/etc/passwd"));
+        for forbidden in [
+            "hidden",
+            "private.secrets",
+            "private.users",
+            "secret_fn",
+            "secret-blast",
+            "/Users/alice",
+            "secret-metadata",
+            "nodal_db_arbitrary",
+            "nodal_code_evil",
+            "nodal_context_dump",
+            "nodal_plan_upsert",
+            "/etc/passwd",
+        ] {
+            assert!(!wire.contains(forbidden), "unexpected leak: {forbidden}");
+        }
 
         let display: Value = serde_json::from_str(&wire).unwrap();
         assert_eq!(display["context"]["resumed"]["runId"], "run-1");
@@ -235,14 +230,23 @@ mod tests {
             display["context"]["dbGraph"],
             json!({
                 "tools": [
+                    { "name": "nodal_db_find_tables", "calls": 1 },
+                    { "name": "nodal_db_inspect_table", "calls": 2 },
+                    { "name": "nodal_db_find_relationships", "calls": 1 },
                     { "name": "nodal_db_table_code_refs", "calls": 2 },
-                    { "name": "nodal_db_context_hints", "calls": 1 }
+                    { "name": "nodal_db_schema_diff_impact", "calls": 1 },
+                    { "name": "nodal_db_context_hints", "calls": 1 },
+                    { "name": "nodal_code_callers", "calls": 3 },
+                    { "name": "nodal_code_blast_radius", "calls": 2 },
+                    { "name": "nodal_context_census", "calls": 1 }
                 ],
                 "tableCount": 4
             })
         );
+    }
 
-        // When no valid nodal_db_* tool calls remain, dbGraph is omitted entirely.
+    #[test]
+    fn omits_db_graph_when_only_disallowed_or_zero_call_tools_remain() {
         let invalid_only = json!({
             "context": {
                 "resumed": null,
@@ -250,7 +254,13 @@ mod tests {
                 "dbGraph": {
                     "tools": [
                         { "name": "other_tool", "calls": 2 },
-                        { "name": "nodal_db_find_tables", "calls": 0 }
+                        { "name": "nodal_db_arbitrary", "calls": 2 },
+                        { "name": "nodal_code_evil", "calls": 2 },
+                        { "name": "nodal_context_dump", "calls": 2 },
+                        { "name": "nodal_plan_upsert", "calls": 2 },
+                        { "name": "nodal_db_find_tables", "calls": 0 },
+                        { "name": "nodal_code_callers", "calls": 0 },
+                        { "name": "nodal_context_census", "calls": 0 }
                     ],
                     "tableCount": 3,
                     "secret": "hidden"

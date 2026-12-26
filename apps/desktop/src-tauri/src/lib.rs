@@ -96,6 +96,7 @@ mod github;
 mod github_releases;
 mod knowledge;
 mod local_adaptation;
+mod local_code_graph;
 mod local_semantic_index;
 mod local_semantic_neural;
 mod local_semantic_pack;
@@ -2575,6 +2576,7 @@ pub fn run() {
                 &cache_dir,
                 semantic_enabled,
             ));
+            app.manage(local_code_graph::LocalCodeGraph::new(&cache_dir));
             app.manage(github::GitHubState::new(&cache_dir));
             app.manage(browser::BrowserBridgeState::new(&cache_dir));
             let _ = offline_watch_sender().send(initial_offline);
@@ -2599,10 +2601,12 @@ pub fn run() {
                 let ext_mcp = app.state::<commands::external_mcp::ExternalMcpState>();
                 let app_state = app.state::<AppState>();
                 let local_adaptation = app.state::<local_adaptation::LocalAdaptation>();
+                let local_code_graph = app.state::<local_code_graph::LocalCodeGraph>();
                 ext_mcp.attach_runtime(
                     app.handle().clone(),
                     app_state.store.clone(),
                     local_adaptation.inner().clone(),
+                    local_code_graph.inner().clone(),
                 );
                 let startup_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -2782,6 +2786,11 @@ pub fn run() {
                 github::commands::github_record_managed_worktree,
                 github::commands::github_delete_managed_worktree_record,
                 code_view::table_links::index_code_table_links,
+                commands::code_graph::inspect_code_graph_blast_radius,
+                commands::code_graph::inspect_code_graph_callers,
+                commands::code_graph::get_code_graph_census,
+                commands::code_graph::import_code_graph_scip,
+                commands::code_graph::pick_code_graph_scip_file,
                 commands::workspace_records::list_workspace_records,
                 commands::workspace_records::upsert_workspace_record,
                 commands::workspace_records::batch_upsert_workspace_records,

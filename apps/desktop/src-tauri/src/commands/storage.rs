@@ -26,6 +26,7 @@ pub(crate) async fn clear_layouts(
 pub(crate) async fn clear_regenerable_cache(
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    code_graph: State<'_, local_code_graph::LocalCodeGraph>,
     github: State<'_, github::GitHubState>,
 ) -> Result<u64, String> {
     #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -38,6 +39,10 @@ pub(crate) async fn clear_regenerable_cache(
         .clear()
         .await
         .map_err(|_| "Unable to clear local semantic index.".to_owned())?;
+    code_graph
+        .clear()
+        .await
+        .map_err(|_| "Unable to clear local code graph cache.".to_owned())?;
     let github_cleared = github
         .clear_all_http_cache()
         .await
@@ -51,9 +56,18 @@ pub(crate) async fn delete_source_data(
     state: State<'_, AppState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    code_graph: State<'_, local_code_graph::LocalCodeGraph>,
     external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
 ) -> Result<u64, String> {
-    delete_source_data_inner(input, &state, &adaptation, &semantic_index, &external_mcp).await
+    delete_source_data_inner(
+        input,
+        &state,
+        &adaptation,
+        &semantic_index,
+        &code_graph,
+        &external_mcp,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -62,6 +76,7 @@ async fn delete_source_data_inner(
     state: &AppState,
     adaptation: &local_adaptation::LocalAdaptation,
     semantic_index: &local_semantic_index::LocalSemanticIndex,
+    code_graph: &local_code_graph::LocalCodeGraph,
     external_mcp: &commands::external_mcp::ExternalMcpState,
 ) -> Result<u64, String> {
     if !input.selection.connection && !input.selection.history && !input.selection.semantics {
@@ -192,6 +207,15 @@ async fn delete_source_data_inner(
 
     #[cfg(any(test, not(feature = "mac-app-store")))]
     crate::code_view::table_links::clear_code_table_links_cache();
+
+    if input.selection.connection || input.selection.history {
+        let source_key = local_code_graph::compute_source_key(input.source_id);
+        if let Err(err) = code_graph.clear_source_lineage(&source_key).await
+            && cleanup_err.is_none()
+        {
+            cleanup_err = Some(format!("Unable to clear local code graph lineage: {err}"));
+        }
+    }
 
     let cleared =
         if input.selection.connection && (l1_scope.is_some() || l1_server_database.is_some()) {
@@ -372,6 +396,7 @@ pub(crate) async fn factory_reset(
     review: State<'_, code_view::review::ReviewState>,
     adaptation: State<'_, local_adaptation::LocalAdaptation>,
     semantic_index: State<'_, local_semantic_index::LocalSemanticIndex>,
+    code_graph: State<'_, local_code_graph::LocalCodeGraph>,
     github: State<'_, github::GitHubState>,
     orchestrator: State<'_, super::agent_orchestrator_mcp::AgentOrchestratorState>,
     external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
@@ -407,6 +432,7 @@ pub(crate) async fn factory_reset(
     let github_cleared = github.purge_all_for_reset().await?;
     #[cfg(any(test, not(feature = "mac-app-store")))]
     crate::code_view::table_links::clear_code_table_links_cache();
+    let _ = code_graph.factory_reset().await;
     code_view::review::reset_local_data(&app, &review).await;
     #[cfg(target_os = "macos")]
     code_view::extensions::remove_all_storage(&app).await;
@@ -420,6 +446,7 @@ pub(crate) async fn factory_reset(
         .await?;
     #[cfg(any(test, not(feature = "mac-app-store")))]
     crate::code_view::table_links::clear_code_table_links_cache();
+    let _ = code_graph.factory_reset().await;
     let cleared = adaptation.clear().await.unwrap_or_default();
     let semantic_cleared = semantic_index.factory_reset().await.unwrap_or_default();
     let default_privacy = AppSettings::default().privacy;
@@ -608,6 +635,7 @@ mod tests {
             .unwrap();
 
         let state = state_with_store(store);
+        let code_graph = local_code_graph::LocalCodeGraph::new(dir.path());
         let external_mcp = commands::external_mcp::ExternalMcpState::default();
 
         // Delete the first account; surviving writer shares both DB scope and (server, "shop").
@@ -616,6 +644,7 @@ mod tests {
             &state,
             &adaptation,
             &semantic_index,
+            &code_graph,
             &external_mcp,
         )
         .await
@@ -684,6 +713,7 @@ mod tests {
             &state,
             &adaptation,
             &semantic_index,
+            &code_graph,
             &external_mcp,
         )
         .await
@@ -810,12 +840,14 @@ mod tests {
         conn.close().await.unwrap();
 
         let state = state_with_store(store);
+        let code_graph = local_code_graph::LocalCodeGraph::new(dir.path());
         let external_mcp = commands::external_mcp::ExternalMcpState::default();
         let result = delete_source_data_inner(
             delete_connection_input(source.id),
             &state,
             &adaptation,
             &semantic_index,
+            &code_graph,
             &external_mcp,
         )
         .await;
@@ -876,11 +908,13 @@ mod tests {
         );
 
         let state = state_with_store(store);
+        let code_graph = local_code_graph::LocalCodeGraph::new(dir.path());
         delete_source_data_inner(
             delete_connection_input(source.id),
             &state,
             &adaptation,
             &semantic_index,
+            &code_graph,
             &external_mcp,
         )
         .await
@@ -1004,11 +1038,29 @@ mod tests {
         external_mcp.set_fail_delete_for_test(p1.profile.id);
 
         let state = state_with_store(store);
+        let code_graph = local_code_graph::LocalCodeGraph::new(dir.path());
+        let repo_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+        std::fs::write(
+            repo_dir.path().join("src/payout.ts"),
+            "export function fetchPayout() { return 'SELECT * FROM payout_record'; }\n",
+        )
+        .unwrap();
+        let target =
+            local_code_graph::CodeGraphProjectTarget::open(Uuid::new_v4(), repo_dir.path())
+                .unwrap();
+        let census_before = code_graph
+            .query_census(&target, Some(&snapshot), None, Some(source.id))
+            .await
+            .unwrap();
+        assert!(census_before.linked_table_count >= 1);
+
         let res = delete_source_data_inner(
             delete_connection_input(source.id),
             &state,
             &adaptation,
             &semantic_index,
+            &code_graph,
             &external_mcp,
         )
         .await;
@@ -1020,6 +1072,22 @@ mod tests {
         // All subsequent cleanups MUST still have executed!
         assert!(!external_mcp.has_stored_or_cached_token(p2.profile.id).await);
         assert_eq!(semantic_index.status().await.indexed_tables, 0);
+        // Verify code_graph table_lineage for deleted source_id was wiped despite earlier purge error!
+        let lineage_rows: i64 = {
+            let pool =
+                sqlx::SqlitePool::connect(&format!("sqlite://{}", code_graph.db_path().display()))
+                    .await
+                    .unwrap();
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM table_lineage WHERE source_key = ?")
+                    .bind(local_code_graph::compute_source_key(source.id))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+            count
+        };
+        assert_eq!(lineage_rows, 0);
 
         let recreated = pg_profile("shop_fail_purge", "new_user", None);
         state.store.save_data_source(&recreated).await.unwrap();
@@ -1037,5 +1105,96 @@ mod tests {
             .await
             .unwrap();
         assert!(db_signals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_source_history_only_clears_code_graph_table_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = pg_profile("history_lineage_db", "reader", None);
+        store.save_data_source(&source).await.unwrap();
+
+        let mut snapshot = DatabaseSnapshot::new(
+            source.id,
+            DatabaseInfo {
+                name: "history_lineage_db".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "17".into(),
+            },
+            vec![SchemaDefinition {
+                name: "public".into(),
+                tables: vec![TableDefinition::empty("public", "payout_record")],
+                views: Vec::new(),
+                enums: Vec::new(),
+                programs: Vec::new(),
+                dependencies: Vec::new(),
+                sequences: Vec::new(),
+                custom_types: Vec::new(),
+                extensions: Vec::new(),
+            }],
+        );
+        snapshot.canonicalize().unwrap();
+        store.save_captured_snapshot(&snapshot).await.unwrap();
+
+        let adaptation = LocalAdaptation::new(dir.path(), true);
+        let semantic_index = LocalSemanticIndex::new(dir.path(), true);
+        let code_graph = local_code_graph::LocalCodeGraph::new(dir.path());
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
+        let state = state_with_store(store);
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+        std::fs::write(
+            repo_dir.path().join("src/payout.ts"),
+            "export function fetchPayout() { return 'SELECT * FROM payout_record'; }\n",
+        )
+        .unwrap();
+        let target =
+            local_code_graph::CodeGraphProjectTarget::open(Uuid::new_v4(), repo_dir.path())
+                .unwrap();
+        let census_before = code_graph
+            .query_census(&target, Some(&snapshot), None, Some(source.id))
+            .await
+            .unwrap();
+        assert!(census_before.linked_table_count >= 1);
+
+        // Delete ONLY history (connection: false, history: true)
+        delete_source_data_inner(
+            DeleteSourceDataInput {
+                source_id: source.id,
+                selection: DeleteSourceSelection {
+                    connection: false,
+                    history: true,
+                    semantics: false,
+                },
+                remove_database_credential: false,
+            },
+            &state,
+            &adaptation,
+            &semantic_index,
+            &code_graph,
+            &external_mcp,
+        )
+        .await
+        .unwrap();
+
+        let lineage_rows: i64 = {
+            let pool =
+                sqlx::SqlitePool::connect(&format!("sqlite://{}", code_graph.db_path().display()))
+                    .await
+                    .unwrap();
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM table_lineage WHERE source_key = ?")
+                    .bind(local_code_graph::compute_source_key(source.id))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            pool.close().await;
+            count
+        };
+        assert_eq!(
+            lineage_rows, 0,
+            "deleting history must wipe cached table_lineage rows for that source"
+        );
     }
 }

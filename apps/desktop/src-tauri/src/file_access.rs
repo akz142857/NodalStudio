@@ -120,8 +120,24 @@ pub enum SelectionKind {
     SqliteDirectory,
     ConnectionSyncFolder,
     OpenConnectionSync,
+    CodeGraphScip,
     TerminalFolder,
     TerminalHomeFolder,
+}
+
+pub fn code_graph_scip_access(path: &Path) -> Result<Access, String> {
+    if !path.is_absolute()
+        || !SELECTED_SYNC_PATHS
+            .lock()
+            .map_err(|_| "File permissions unavailable")?
+            .contains(&(
+                SelectionKind::CodeGraphScip,
+                path.to_string_lossy().into_owned(),
+            ))
+    {
+        return Err("Choose the SCIP index file in the system picker.".into());
+    }
+    access(path)
 }
 
 pub fn connection_sync_access(path: &Path, kind: SelectionKind) -> Result<Access, String> {
@@ -144,6 +160,65 @@ pub async fn pick_workspace_path(
     pick_workspace_path_from(app, kind, None).await
 }
 
+fn run_file_picker(
+    picker: tauri_plugin_dialog::FileDialogBuilder<tauri::Wry>,
+    kind: SelectionKind,
+) -> Option<tauri_plugin_dialog::FilePath> {
+    match kind {
+        SelectionKind::OpenSqlite => picker
+            .set_title("Choose SQLite database / 选择 SQLite 数据库")
+            .blocking_pick_file(),
+        SelectionKind::SqliteDirectory => picker
+            .set_title("Allow SQLite WAL folder access / 授权 SQLite 所在文件夹")
+            .blocking_pick_folder(),
+        SelectionKind::DocsFolder => picker
+            .set_title("Open documents folder / 打开文档文件夹")
+            .blocking_pick_folder(),
+        SelectionKind::CodeReviewFolder => picker
+            .set_title("Open project folder / 打开项目文件夹")
+            .blocking_pick_folder(),
+        #[cfg(all(target_os = "macos", not(feature = "code-syntax-only")))]
+        SelectionKind::CodeExtensionVsix => picker
+            .set_title("Install from VSIX / 从 VSIX 安装")
+            .add_filter("VS Code Extension", &["vsix"])
+            .blocking_pick_file(),
+        SelectionKind::Repository => picker
+            .set_title("Choose repository folder")
+            .blocking_pick_folder(),
+        SelectionKind::OpenSettings => picker
+            .add_filter("Settings JSON", &["json"])
+            .blocking_pick_file(),
+        SelectionKind::SaveSettings => picker
+            .add_filter("Settings JSON", &["json"])
+            .set_file_name("nodal-settings.json")
+            .blocking_save_file(),
+        SelectionKind::OpenBackup => picker
+            .add_filter("Nodal model", &["nodalmodel"])
+            .blocking_pick_file(),
+        SelectionKind::SaveBackup => picker
+            .add_filter("Nodal model", &["nodalmodel"])
+            .set_file_name("model.nodalmodel")
+            .blocking_save_file(),
+        SelectionKind::ConnectionSyncFolder => picker
+            .set_title("Choose a sync folder / 选择同步文件夹")
+            .blocking_pick_folder(),
+        SelectionKind::OpenConnectionSync => picker
+            .set_title("Choose an encrypted connection file / 选择加密连接文件")
+            .add_filter("Nodal connections", &["nodalconnections"])
+            .blocking_pick_file(),
+        SelectionKind::CodeGraphScip => picker
+            .set_title("Choose SCIP code index / 选择 SCIP 代码索引")
+            .add_filter("SCIP Index", &["scip"])
+            .blocking_pick_file(),
+        SelectionKind::TerminalFolder => picker
+            .set_title("Choose terminal folder / 选择终端工作目录")
+            .blocking_pick_folder(),
+        SelectionKind::TerminalHomeFolder => picker
+            .set_title("Authorize home folder for terminal (optional) / 授权本机家目录（可选）")
+            .blocking_pick_folder(),
+    }
+}
+
 pub(crate) async fn pick_workspace_path_from(
     app: tauri::AppHandle,
     kind: SelectionKind,
@@ -156,55 +231,7 @@ pub(crate) async fn pick_workspace_path_from(
         } else {
             picker
         };
-        let result = match kind {
-            SelectionKind::OpenSqlite => picker
-                .set_title("Choose SQLite database / 选择 SQLite 数据库")
-                .blocking_pick_file(),
-            SelectionKind::SqliteDirectory => picker
-                .set_title("Allow SQLite WAL folder access / 授权 SQLite 所在文件夹")
-                .blocking_pick_folder(),
-            SelectionKind::DocsFolder => picker
-                .set_title("Open documents folder / 打开文档文件夹")
-                .blocking_pick_folder(),
-            SelectionKind::CodeReviewFolder => picker
-                .set_title("Open project folder / 打开项目文件夹")
-                .blocking_pick_folder(),
-            #[cfg(all(target_os = "macos", not(feature = "code-syntax-only")))]
-            SelectionKind::CodeExtensionVsix => picker
-                .set_title("Install from VSIX / 从 VSIX 安装")
-                .add_filter("VS Code Extension", &["vsix"])
-                .blocking_pick_file(),
-            SelectionKind::Repository => picker
-                .set_title("Choose repository folder")
-                .blocking_pick_folder(),
-            SelectionKind::OpenSettings => picker
-                .add_filter("Settings JSON", &["json"])
-                .blocking_pick_file(),
-            SelectionKind::SaveSettings => picker
-                .add_filter("Settings JSON", &["json"])
-                .set_file_name("nodal-settings.json")
-                .blocking_save_file(),
-            SelectionKind::OpenBackup => picker
-                .add_filter("Nodal model", &["nodalmodel"])
-                .blocking_pick_file(),
-            SelectionKind::SaveBackup => picker
-                .add_filter("Nodal model", &["nodalmodel"])
-                .set_file_name("model.nodalmodel")
-                .blocking_save_file(),
-            SelectionKind::ConnectionSyncFolder => picker
-                .set_title("Choose a sync folder / 选择同步文件夹")
-                .blocking_pick_folder(),
-            SelectionKind::OpenConnectionSync => picker
-                .set_title("Choose an encrypted connection file / 选择加密连接文件")
-                .add_filter("Nodal connections", &["nodalconnections"])
-                .blocking_pick_file(),
-            SelectionKind::TerminalFolder => picker
-                .set_title("Choose terminal folder / 选择终端工作目录")
-                .blocking_pick_folder(),
-            SelectionKind::TerminalHomeFolder => picker
-                .set_title("Authorize home folder for terminal (optional) / 授权本机家目录（可选）")
-                .blocking_pick_folder(),
-        };
+        let result = run_file_picker(picker, kind);
         result
             .map(|file| {
                 let path = file
@@ -212,7 +239,9 @@ pub(crate) async fn pick_workspace_path_from(
                     .map_err(|_| "Choose a local file or folder")?;
                 if matches!(
                     kind,
-                    SelectionKind::ConnectionSyncFolder | SelectionKind::OpenConnectionSync
+                    SelectionKind::ConnectionSyncFolder
+                        | SelectionKind::OpenConnectionSync
+                        | SelectionKind::CodeGraphScip
                 ) {
                     SELECTED_SYNC_PATHS
                         .lock()
@@ -299,12 +328,15 @@ mod tests {
             "openBackup",
             "saveBackup",
             "repository",
+            "codeGraphScip",
             "terminalFolder",
             "terminalHomeFolder",
         ] {
             assert!(serde_json::from_value::<SelectionKind>(serde_json::json!(kind)).is_ok());
         }
         assert!(serde_json::from_value::<SelectionKind>(serde_json::json!("shell")).is_err());
+        let unselected = std::env::temp_dir().join("unselected-index.scip");
+        assert!(code_graph_scip_access(&unselected).is_err());
     }
     #[cfg(unix)]
     #[test]

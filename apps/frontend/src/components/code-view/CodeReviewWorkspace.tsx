@@ -18,7 +18,9 @@ import {
   type CodeFileOpenRequest, type CodeFinderAction, type CodeFinderTarget, type CodeLanguageStatus, type CodeNewEntryKind, type CodePasteResult, type CodeReviewChange, type CodeReviewChanges,
   type CodeRestoreChanges, type CodeReviewDocument, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
 } from "../../platform/code-review";
+import type { CodeGraphPlatform } from "../../platform/code-graph";
 import type { RuntimeInfo } from "../../platform/types";
+import { CodeReviewCrossLayerImpact } from "../code-graph/CodeReviewCrossLayerImpact";
 import { protectClose } from "../../platform/docs";
 import { projectEdits } from "./code-edit-store";
 import { setUpdateBlocker, useUpdateBlocker } from "../../platform/update-guard";
@@ -319,7 +321,7 @@ function mapPrDiffStatus(status: string): CodeReviewChange["kind"] {
 }
 
 export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest,
+  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest,
   onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   docsReview?: { projectId: string };
@@ -332,6 +334,10 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
   extensionsOffline?: boolean;
   eslintAvailability?: EslintAvailability;
   activeDatabaseSourceId?: string;
+  activeDatabaseSnapshotId?: string;
+  codeGraphSourceId?: string;
+  codeGraphSnapshotId?: string;
+  codeGraph?: CodeGraphPlatform;
   codeTableLinks?: readonly CodeTableLink[];
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onSendToAgent?: (prompt: string, notice?: string) => void;
@@ -826,7 +832,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         animateFilesIn={explorerTransition === "to-files"} returnToFilesNonce={returnToFilesNonce}
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
-        activeDatabaseSourceId={activeDatabaseSourceId} codeTableLinks={codeTableLinks}
+        activeDatabaseSourceId={activeDatabaseSourceId} activeDatabaseSnapshotId={activeDatabaseSnapshotId} codeGraphSourceId={codeGraphSourceId} codeGraphSnapshotId={codeGraphSnapshotId} codeGraph={codeGraph} codeTableLinks={codeTableLinks}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         onOpenInTerminal={onOpenInTerminal}
         onSendToAgent={onSendToAgent}
@@ -1143,7 +1149,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
   </>;
 }
 
-function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
+function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
   changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
@@ -1177,6 +1183,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   allowDefinitions: boolean;
   eslintAvailability: EslintAvailability;
   activeDatabaseSourceId?: string;
+  activeDatabaseSnapshotId?: string;
+  codeGraphSourceId?: string;
+  codeGraphSnapshotId?: string;
+  codeGraph?: CodeGraphPlatform;
   codeTableLinks?: readonly CodeTableLink[];
   extensionsApi?: CodeExtensionPlatform;
   extensionsOffline: boolean;
@@ -2458,7 +2468,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     invalidateFiles([path]);
   };
   const openRequestedFile = useEffectEvent((request: CodeFileOpenRequest) => {
-    if (request.projectId === project.id) {
+    if (request.projectId === project.id || (project.savedProjectId != null && request.projectId === project.savedProjectId)) {
       setArrival(request.position ? { key: request.path, destination: { position: request.position } } : undefined);
       if (!request.position) pendingFocus.current = "tab";
       open(request.path, "source");
@@ -4692,6 +4702,23 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               }} placeholder={t("codeReview.filter")} aria-label={t("codeReview.filter")} />
             </div>
           </div>}
+          {view === "changes" && !activePrDiff && (codeGraphSourceId ?? activeDatabaseSourceId) && (project.savedProjectId ?? project.id) && codeGraph ? (
+            <CodeReviewCrossLayerImpact
+              codeGraph={codeGraph}
+              projectId={project.savedProjectId ?? project.id}
+              sourceId={codeGraphSourceId ?? activeDatabaseSourceId}
+              snapshotId={codeGraphSnapshotId ?? activeDatabaseSnapshotId ?? null}
+              onOpenLocation={(path, line) => {
+                setArrival(
+                  line !== null && line !== undefined && Number.isFinite(line)
+                    ? { key: path, destination: { position: { line: Math.max(0, Math.floor(line) - 1), character: 0 } } }
+                    : undefined,
+                );
+                learnFileAccess(path);
+                open(path, "source");
+              }}
+            />
+          ) : null}
           <div className="code-review-file-list" ref={list} {...treeMove} aria-busy={view === "changes" && changesBusy || undefined}
             tabIndex={view === "files" && pasteFinderFiles ? -1 : undefined}
             onFocusCapture={() => { selectedPasteFolder.current = null; }}

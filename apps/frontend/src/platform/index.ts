@@ -125,5 +125,7 @@ export { DEFAULT_EXTERNAL_MCP_PORT, defaultAppSettings, defaultDataSourceSetting
 
 export type * from "./knowledge-types";
 export type * from "./code-review";
+export type * from "./code-graph";
+export { canonicalTableKey } from "./code-graph";
 export type * from "./terminal";
 export type * from "./ops";
