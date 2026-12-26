@@ -4,18 +4,17 @@
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::{
     collections::VecDeque,
-    path::{Component, PathBuf},
+    path::PathBuf,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::ControlFlow,
-    path::Path,
+    path::{Component, Path},
     sync::OnceLock,
 };
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
 use extension_model::LineageConfidence;
 use regex::Regex;
 use schema_model::{DatabaseSnapshot, DatabaseType, ObjectKey};
@@ -57,7 +56,6 @@ const MAX_CACHED_CODE_LINK_ENTRIES: usize = 16;
 #[cfg(any(test, not(feature = "mac-app-store")))]
 const CODE_LINK_CACHE_TTL: Duration = Duration::from_mins(1);
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CodeRefSourceKind {
@@ -69,13 +67,14 @@ pub(crate) enum CodeRefSourceKind {
 /// Comment-free, snippet-free structural link from a database table to a project-relative
 /// code or SQL file for read-only MCP consumption. Never contains `terms`, comments,
 /// SQL snippets, source lines, or absolute paths.
-#[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DetailedCodeTableLink {
     pub table_key: String,
     pub file_path: String,
     pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
     pub source_kind: CodeRefSourceKind,
     pub confidence: LineageConfidence,
 }
@@ -264,7 +263,6 @@ pub(crate) async fn query_cached_code_table_link_scan(
     .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) fn is_sensitive_code_path(rel_path: &str) -> bool {
     const SENSITIVE_STEM_SUFFIXES: [&str; 6] = [
         "_secret",
@@ -301,8 +299,7 @@ pub(crate) fn is_sensitive_code_path(rel_path: &str) -> bool {
         })
 }
 
-#[cfg(any(test, not(feature = "mac-app-store")))]
-fn is_safe_mcp_relative_path(rel_path: &str) -> bool {
+pub(crate) fn is_safe_mcp_relative_path(rel_path: &str) -> bool {
     if rel_path.is_empty()
         || rel_path.contains('\\')
         || Path::new(rel_path).is_absolute()
@@ -316,6 +313,65 @@ fn is_safe_mcp_relative_path(rel_path: &str) -> bool {
         return false;
     }
     !is_sensitive_code_path(rel_path)
+}
+
+pub(crate) fn classify_language_label(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".min.js") || lower.ends_with(".d.ts") {
+        return None;
+    }
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "sql" => Some("sql"),
+        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "py" | "pyi" => Some("python"),
+        "rs" => Some("rust"),
+        "go" => Some("go"),
+        "java" => Some("java"),
+        "kt" | "kts" => Some("kotlin"),
+        "rb" => Some("ruby"),
+        "php" => Some("php"),
+        "cs" => Some("csharp"),
+        "prisma" => Some("prisma"),
+        "graphql" | "gql" => Some("graphql"),
+        "swift" => Some("swift"),
+        "c" | "h" => Some("c"),
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some("cpp"),
+        "scala" => Some("scala"),
+        "dart" => Some("dart"),
+        _ => None,
+    }
+}
+
+pub(crate) struct DetailedTableLookup(TableLookup);
+
+impl DetailedTableLookup {
+    pub(crate) fn from_snapshot(snapshot: &DatabaseSnapshot) -> Self {
+        Self(TableLookup::from_snapshot(snapshot))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn scan_file(&self, rel_path: &str, content: &str) -> Vec<DetailedCodeTableLink> {
+        if self.0.is_empty() || !is_safe_mcp_relative_path(rel_path) || content.contains('\0') {
+            return Vec::new();
+        }
+        let Some(kind) = classify_file(rel_path) else {
+            return Vec::new();
+        };
+        let mut acc = FileLinkAccumulator::new_detailed(rel_path);
+        match kind {
+            FileKind::Sql => collect_sql_file(content, &self.0, &mut acc),
+            FileKind::Code(lang) => collect_code_file(content, lang, &self.0, &mut acc),
+        }
+        acc.finish_detailed()
+            .into_iter()
+            .filter(|link| is_safe_mcp_relative_path(&link.file_path))
+            .collect()
+    }
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -755,7 +811,6 @@ impl MatchOrigin {
         matches!(self, Self::OrmDeclared | Self::OrmConvention)
     }
 
-    #[cfg(any(test, not(feature = "mac-app-store")))]
     const fn rank(self) -> u8 {
         match self {
             Self::OrmDeclared => 5,
@@ -766,7 +821,6 @@ impl MatchOrigin {
         }
     }
 
-    #[cfg(any(test, not(feature = "mac-app-store")))]
     const fn source_and_confidence(self) -> (CodeRefSourceKind, LineageConfidence) {
         match self {
             Self::OrmDeclared => (CodeRefSourceKind::Orm, LineageConfidence::Declared),
@@ -784,8 +838,8 @@ struct LinkDraft {
     symbol_from_orm: bool,
     comment_terms: Vec<String>,
     symbol_terms: Vec<String>,
-    #[cfg(any(test, not(feature = "mac-app-store")))]
     best_origin: Option<MatchOrigin>,
+    best_line: Option<u32>,
 }
 
 struct FileLinkAccumulator<'a> {
@@ -805,7 +859,6 @@ impl<'a> FileLinkAccumulator<'a> {
         }
     }
 
-    #[cfg(any(test, not(feature = "mac-app-store")))]
     fn new_detailed(file_path: &'a str) -> Self {
         Self {
             file_path,
@@ -821,18 +874,23 @@ impl<'a> FileLinkAccumulator<'a> {
         symbol: Option<String>,
         origin: MatchOrigin,
         comment_terms: &[String],
+        line: Option<u32>,
     ) {
         let Some(table_key) = table_key_json(key) else {
             return;
         };
         let from_orm = origin.is_orm();
         let draft = self.by_table.entry(table_key).or_default();
-        #[cfg(any(test, not(feature = "mac-app-store")))]
         if draft
             .best_origin
             .is_none_or(|prev| origin.rank() > prev.rank())
         {
             draft.best_origin = Some(origin);
+            if line.is_some() {
+                draft.best_line = line;
+            }
+        } else if draft.best_line.is_none() && line.is_some() {
+            draft.best_line = line;
         }
         if let Some(sym) = symbol {
             let should_replace = draft.symbol.is_none() || (from_orm && !draft.symbol_from_orm);
@@ -876,7 +934,6 @@ impl<'a> FileLinkAccumulator<'a> {
             .collect()
     }
 
-    #[cfg(any(test, not(feature = "mac-app-store")))]
     fn finish_detailed(self) -> Vec<DetailedCodeTableLink> {
         self.by_table
             .into_iter()
@@ -889,6 +946,7 @@ impl<'a> FileLinkAccumulator<'a> {
                     table_key,
                     file_path: self.file_path.to_owned(),
                     symbol: draft.symbol,
+                    line: draft.best_line,
                     source_kind,
                     confidence,
                 }
@@ -904,11 +962,13 @@ impl<'a> FileLinkAccumulator<'a> {
 struct SqlSegment {
     leading_comments: String,
     sql: String,
+    start_line: u32,
 }
 
 fn split_sql_segments(contents: &str) -> Vec<SqlSegment> {
     let bytes = contents.as_bytes();
     let len = bytes.len();
+    let line_starts = build_line_starts(contents);
     let mut index = 0;
     let mut segments = Vec::new();
     let mut pending_comments = String::new();
@@ -983,9 +1043,12 @@ fn split_sql_segments(contents: &str) -> Vec<SqlSegment> {
             if let Some(start) = stmt_start.take() {
                 let sql = contents[start..index].trim();
                 if !sql.is_empty() {
+                    let start_line =
+                        u32::try_from(line_for_offset(&line_starts, start) + 1).unwrap_or(u32::MAX);
                     segments.push(SqlSegment {
                         leading_comments: std::mem::take(&mut pending_comments),
                         sql: sql.to_owned(),
+                        start_line,
                     });
                 }
             }
@@ -1020,9 +1083,12 @@ fn split_sql_segments(contents: &str) -> Vec<SqlSegment> {
     if let Some(start) = stmt_start {
         let sql = contents[start..].trim();
         if !sql.is_empty() {
+            let start_line =
+                u32::try_from(line_for_offset(&line_starts, start) + 1).unwrap_or(u32::MAX);
             segments.push(SqlSegment {
                 leading_comments: pending_comments,
                 sql: sql.to_owned(),
+                start_line,
             });
         }
     }
@@ -1090,7 +1156,7 @@ fn collect_sql_file(contents: &str, lookup: &TableLookup, acc: &mut FileLinkAccu
             Vec::new()
         };
         for key in tables {
-            acc.record(&key, None, origin, &comment_terms);
+            acc.record(&key, None, origin, &comment_terms, Some(segment.start_line));
         }
     }
 }
@@ -2126,12 +2192,14 @@ fn extract_orm_links(
                     (sym, terms)
                 }
             };
+            let match_line = u32::try_from(line_idx + 1).ok();
             for key in resolved {
                 acc.record(
                     key,
                     symbol.clone(),
                     MatchOrigin::OrmDeclared,
                     &comment_terms,
+                    match_line,
                 );
             }
         }
@@ -2171,12 +2239,14 @@ fn extract_prisma_direct_models(
         } else {
             Vec::new()
         };
+        let match_line = u32::try_from(idx + 1).ok();
         for key in resolved {
             acc.record(
                 key,
                 Some(name.to_owned()),
                 MatchOrigin::OrmConvention,
                 &terms,
+                match_line,
             );
         }
     }
@@ -2222,12 +2292,14 @@ fn extract_embedded_sql_links(
         } else {
             Vec::new()
         };
+        let match_line = u32::try_from(span.line + 1).ok();
         for key in tables {
             acc.record(
                 &key,
                 symbol.clone(),
                 MatchOrigin::EmbeddedSql,
                 &comment_terms,
+                match_line,
             );
         }
     }
@@ -3243,7 +3315,7 @@ export class PayoutModel {
 -- 这是一个非常非常非常非常非常非常长的超过二十四个字符的业务注释短语
 -- 短词一，短词二，短词三，短词四，短词五，短词六，短词七，短词八";
         let comment_terms = extract_comment_terms(comment);
-        acc.record(&key, None, MatchOrigin::SqlAst, &comment_terms);
+        acc.record(&key, None, MatchOrigin::SqlAst, &comment_terms, Some(1));
         let links = acc.finish();
         assert_eq!(links.len(), 1);
         assert!(links[0].terms.len() <= MAX_TERMS_PER_LINK);
@@ -3324,6 +3396,7 @@ export function fetchAudit() {
             .expect("orm link");
         assert_eq!(orm_link.file_path, "src/entities/orders.ts");
         assert_eq!(orm_link.symbol.as_deref(), Some("OrderEntity"));
+        assert_eq!(orm_link.line, Some(6));
         assert_eq!(orm_link.source_kind, CodeRefSourceKind::Orm);
         assert_eq!(orm_link.confidence, LineageConfidence::Declared);
         assert_eq!(
@@ -3332,6 +3405,7 @@ export function fetchAudit() {
                 "tableKey": r#"["public","orders"]"#,
                 "filePath": "src/entities/orders.ts",
                 "symbol": "OrderEntity",
+                "line": 6,
                 "sourceKind": "orm",
                 "confidence": "declared",
             })
@@ -3341,6 +3415,7 @@ export function fetchAudit() {
             .iter()
             .find(|link| link.table_key == r#"["public","payout_record"]"#)
             .expect("sql link");
+        assert_eq!(sql_link.line, Some(2));
         assert_eq!(sql_link.source_kind, CodeRefSourceKind::Sql);
         assert_eq!(sql_link.confidence, LineageConfidence::Declared);
         assert_eq!(serde_json::to_value(sql_link.source_kind).unwrap(), "sql");
@@ -3349,6 +3424,7 @@ export function fetchAudit() {
             .iter()
             .find(|link| link.table_key == r#"["public","audit_log"]"#)
             .expect("embedded sql link");
+        assert_eq!(embedded_link.line, Some(4));
         assert_eq!(embedded_link.source_kind, CodeRefSourceKind::EmbeddedSql);
         assert_eq!(embedded_link.confidence, LineageConfidence::Inferred);
         assert_eq!(

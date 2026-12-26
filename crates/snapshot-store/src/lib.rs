@@ -21,6 +21,7 @@ pub mod agent_handoffs;
 pub mod change_review;
 mod code_view;
 pub mod delivery_evidence;
+pub mod external_mcp;
 mod import_safety;
 mod knowledge;
 pub mod lead_follow_up;
@@ -35,13 +36,17 @@ pub mod relationship_batches;
 mod snapshot_history;
 pub mod sync_state;
 pub mod workspace_records;
+pub use external_mcp::{
+    ExternalMcpAuditEntry, ExternalMcpAuditStatus, ExternalMcpProfileRecord,
+    MAX_EXTERNAL_MCP_AUDIT_ENTRIES, normalize_external_mcp_audit_tool_name,
+};
 pub use orchestrator_store::{StoredOrchestratorArtifactRow, StoredOrchestratorPlanRow};
 pub use sync_state::{
     StoredAppliedBatch, StoredPendingReview, StoredSyncEntityState, SyncTransactionBatch,
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 19;
+const LOCAL_SCHEMA_VERSION: i64 = 20;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -1267,6 +1272,13 @@ impl LocalSnapshotStore {
                     .rows_affected();
             }
         }
+        affected += external_mcp::delete_for_source_in(
+            &mut transaction,
+            &source,
+            delete_connection,
+            delete_history,
+        )
+        .await?;
         if delete_history || delete_connection {
             affected += sqlx::query("DELETE FROM write_audit_log WHERE source_id = ?")
                 .bind(&source)
@@ -1284,6 +1296,8 @@ impl LocalSnapshotStore {
             for statement in [
                 "DELETE FROM code_view_bindings WHERE source_id = ?",
                 "DELETE FROM code_view_links WHERE source_id = ?",
+                "DELETE FROM data_source_settings WHERE source_id = ?",
+                "DELETE FROM data_sources WHERE id = ?",
             ] {
                 affected += sqlx::query(statement)
                     .bind(&source)
@@ -1291,16 +1305,6 @@ impl LocalSnapshotStore {
                     .await?
                     .rows_affected();
             }
-            affected += sqlx::query("DELETE FROM data_source_settings WHERE source_id = ?")
-                .bind(&source)
-                .execute(&mut *transaction)
-                .await?
-                .rows_affected();
-            affected += sqlx::query("DELETE FROM data_sources WHERE id = ?")
-                .bind(&source)
-                .execute(&mut *transaction)
-                .await?
-                .rows_affected();
         }
         knowledge::states_in(&mut transaction, source_id).await?;
         transaction.commit().await?;
@@ -1392,6 +1396,9 @@ impl LocalSnapshotStore {
             "DELETE FROM local_pipeline_packaging",
             "DELETE FROM query_history",
             "DELETE FROM write_audit_log",
+            "DELETE FROM external_mcp_audit_log",
+            "DELETE FROM external_mcp_profiles",
+            "DELETE FROM external_mcp_service_state",
             "DELETE FROM data_source_settings",
             "DELETE FROM data_sources",
             "DELETE FROM project_settings",
@@ -2987,6 +2994,7 @@ impl LocalSnapshotStore {
         project_memory::ensure_tables(tx).await?;
         delivery_evidence::ensure_tables_in(tx).await?;
         lead_follow_up::ensure_tables_in(tx).await?;
+        external_mcp::ensure_tables_in(tx).await?;
         Self::initialize_extension_tables_in(tx).await?;
         Self::remove_retired_project_tables_in(tx).await?;
         sqlx::query(

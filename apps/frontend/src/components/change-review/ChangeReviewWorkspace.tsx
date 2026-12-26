@@ -4,21 +4,72 @@ import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n } from "../../i18n";
-import type { DatabaseSnapshot, NodalStudioPlatform, ObjectKey, SchemaChangeSet } from "../../platform";
+import { canonicalTableKey, type CodeGraphLocationTarget, type DatabaseSnapshot, type NodalStudioPlatform, type ObjectKey, type SchemaChangeSet } from "../../platform";
 import type { ChangeReviewEvent, ChangeReviewItem, ChangeReviewRequest, ChangeReviewWorkspace as Workspace } from "../../platform/change-review-types";
 import type { PaidOrdersDefinition } from "../../platform/ontology-types";
 import { runSchemaPreflight, type PreflightReport } from "../../preflight/schema-preflight";
+import { CodeBlastRadiusSection } from "../code-graph/CodeBlastRadiusSection";
 import { useActiveTask } from "../github/ActiveTaskContext";
 import { buildModelMigrationEvidenceMarkdown } from "../github/github-evidence";
 import { OntologyReviewPanel, OntologyReviewResult } from "./OntologyReviewPanel";
 import "./change-review.css";
 
-type Props = { platform: NodalStudioPlatform; sourceId: string; revision: string; onChanged: () => Promise<void>; onLocate: (key: ObjectKey) => boolean | void; onRefresh: () => void; snapshot?: DatabaseSnapshot; initialView?: "impact" | "structure"; initialItemKey?: string; onOpenOntology?: (id: string) => void; onOntologyClosed?: () => void };
+type Props = { platform: NodalStudioPlatform; sourceId: string; revision: string; onChanged: () => Promise<void>; onLocate: (key: ObjectKey) => boolean | void; onRefresh: () => void; snapshot?: DatabaseSnapshot; initialView?: "impact" | "structure"; initialItemKey?: string; onOpenOntology?: (id: string) => void; onOntologyClosed?: () => void; codeProjectId?: string | null; onOpenCodeLocation?: (target: CodeGraphLocationTarget) => void };
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function resolveReviewBlastTarget(
+  object: ObjectKey | null | undefined,
+  snapshot?: DatabaseSnapshot,
+): { targetKind: "table" | "column"; tableKey: string; column: string | null } | null {
+  if (!object || !object.schema || !object.name) return null;
+  if (object.kind === "table") {
+    return {
+      targetKind: "table",
+      tableKey: canonicalTableKey(object.schema, object.name),
+      column: null,
+    };
+  }
+  if (object.kind === "column") {
+    const matchedTable = snapshot?.schemas
+      .flatMap((schema) => schema.tables)
+      .find((table) => `${table.key.schema}.${table.key.name}` === object.schema);
+    if (matchedTable) {
+      const tableKey = canonicalTableKey(matchedTable.key.schema, matchedTable.key.name);
+      const hasColumn = matchedTable.columns.some((col) => col.name === object.name);
+      if (hasColumn) {
+        return {
+          targetKind: "column",
+          tableKey,
+          column: object.name,
+        };
+      }
+      return {
+        targetKind: "table",
+        tableKey,
+        column: null,
+      };
+    }
+    const dotIndex = object.schema.indexOf(".");
+    if (dotIndex > 0 && dotIndex < object.schema.length - 1) {
+      const schemaPart = object.schema.slice(0, dotIndex);
+      const tablePart = object.schema.slice(dotIndex + 1);
+      if (schemaPart && tablePart) {
+        return {
+          targetKind: "column",
+          tableKey: canonicalTableKey(schemaPart, tablePart),
+          column: object.name,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 export function ChangeReviewWorkspace(props: Props) {
   const initialView = props.initialItemKey ? "impact" : props.initialView ?? "impact";
   return <ReviewSession key={JSON.stringify([props.sourceId, props.initialItemKey, initialView])} {...props} initialView={initialView} />;
 }
-function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRefresh, snapshot, initialView, initialItemKey, onOpenOntology, onOntologyClosed }: Props) {
+function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRefresh, snapshot, initialView, initialItemKey, onOpenOntology, onOntologyClosed, codeProjectId, onOpenCodeLocation }: Props) {
   const { locale, formatDate, t } = useI18n();
   const workspaceVisible = useContext(WorkspaceVisibleContext);
   const { activeTask, attachModelEvidence } = useActiveTask();
@@ -90,6 +141,7 @@ function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRe
   const items = data?.items ?? [];
   const visible = currentPage ? items : [];
   const item = visible.find(i => i.key === selected) ?? visible[0];
+  const reviewBlastTarget = resolveReviewBlastTarget(item?.object, snapshot);
   const pending = data?.pendingCount ?? 0;
   const noBusinessImpact = tab === "impact" && !query.trim() && !itemKey && data?.impactCount === 0;
   const oldText = item?.kind === "annotation" ? String((item.before as { description?: string })?.description ?? "") : "";
@@ -222,6 +274,18 @@ function ReviewSession({ platform, sourceId, revision, onChanged, onLocate, onRe
                 onClose={(proofId) => prepare("confirmOntology", item, proofId)} onOpenDefinition={onOpenOntology} />
                 : <div className="review-evidence"><div><h4>{tr("Before / recorded evidence", "之前／记录依据")}</h4><Evidence value={item.before} /></div><div><h4>{tr("Current evidence", "当前依据")}</h4><Evidence value={item.after} /></div></div>}
               {item.object ? <button onClick={() => { if (onLocate(item.object!) === false) setMessage("missing"); }}>{tr("Locate in model", "在模型中定位")}</button> : null}
+              {reviewBlastTarget && codeProjectId && platform.codeGraph ? (
+                <CodeBlastRadiusSection
+                  codeGraph={platform.codeGraph}
+                  projectId={codeProjectId}
+                  sourceId={sourceId}
+                  snapshotId={snapshot?.id ?? data?.target ?? null}
+                  targetKind={reviewBlastTarget.targetKind}
+                  tableKey={reviewBlastTarget.tableKey}
+                  column={reviewBlastTarget.column ?? null}
+                  onOpenCodeLocation={onOpenCodeLocation}
+                />
+              ) : null}
               {item.kind === "ontology" ? item.actions.includes("defer") ? <details className="ontology-defer">
                 <summary>{t("ontology.defer")}</summary>
                 <label>{t("ontology.deferReason")}<textarea rows={2} maxLength={2000} disabled={busy} value={reason} onChange={e => setReason(e.target.value)} /></label>

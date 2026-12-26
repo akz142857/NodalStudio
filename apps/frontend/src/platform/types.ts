@@ -23,6 +23,7 @@ export interface RuntimeInfo {
   codeFinderReveal?: boolean;
   terminalAvailable?: boolean;
   terminalProjectCwd?: boolean;
+  readonly externalMcpAvailable?: boolean;
   githubGhCliAvailable?: boolean;
   gitNetworkCliAvailable?: boolean;
   opsSsh?: "full" | "sandboxed";
@@ -1168,9 +1169,11 @@ export interface NodalStudioPlatform {
   onWindowFullscreenChange?(callback: (fullscreen: boolean) => void): Promise<() => void>;
   readonly codeView?: CodeViewPlatform;
   readonly codeReview?: import("./code-review").CodeReviewPlatform;
+  readonly codeGraph?: import("./code-graph").CodeGraphPlatform;
   readonly terminal?: import("./terminal").TerminalPlatform;
   readonly ops?: import("./ops").OpsPlatform;
   readonly browserBridge?: import("./browser-bridge").BrowserBridgePlatform;
+  readonly externalMcp?: import("./external-mcp").ExternalMcpPlatform;
   listOntology(scope: import("./ontology-types").OntologyScope): Promise<import("./ontology-types").ConfirmedDefinition[]>;
   confirmOntology(input: import("./ontology-types").ConfirmOntologyInput): Promise<import("./ontology-types").ConfirmedDefinition>;
   saveOntologySample(input: import("./ontology-types").SaveOntologySampleInput): Promise<import("./ontology-types").ConfirmedDefinition>;

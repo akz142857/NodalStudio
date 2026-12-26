@@ -118,11 +118,14 @@ export type {
   VerifyAndRefreshDataSourceResult,
 } from "./types";
 export type * from "./settings-types";
+export type * from "./external-mcp";
 export type * from "./table-ai-types";
 export type * from "./discovery-types";
-export { defaultAppSettings, defaultDataSourceSettings, defaultEffectiveSettings, defaultProjectSettings } from "./settings-defaults";
+export { DEFAULT_EXTERNAL_MCP_PORT, defaultAppSettings, defaultDataSourceSettings, defaultEffectiveSettings, defaultProjectSettings } from "./settings-defaults";
 
 export type * from "./knowledge-types";
 export type * from "./code-review";
+export type * from "./code-graph";
+export { canonicalTableKey } from "./code-graph";
 export type * from "./terminal";
 export type * from "./ops";

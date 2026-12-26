@@ -96,6 +96,7 @@ mod github;
 mod github_releases;
 mod knowledge;
 mod local_adaptation;
+mod local_code_graph;
 mod local_semantic_index;
 mod local_semantic_neural;
 mod local_semantic_pack;
@@ -240,6 +241,7 @@ struct RuntimeInfo {
     terminal_project_cwd: bool,
     github_gh_cli_available: bool,
     git_network_cli_available: bool,
+    external_mcp_available: bool,
     ops_ssh: ops::SshMode,
     distribution: &'static str,
     kind: &'static str,
@@ -893,6 +895,7 @@ fn get_runtime_info(app: tauri::AppHandle) -> RuntimeInfo {
         terminal_project_cwd: !purchase::IS_MAS,
         github_gh_cli_available: !purchase::IS_MAS,
         git_network_cli_available: !purchase::IS_MAS,
+        external_mcp_available: !purchase::IS_MAS,
         ops_ssh: ops::SSH_MODE,
         code_extensions: if cfg!(all(target_os = "macos", feature = "code-syntax-only")) {
             CodeExtensions::Syntax
@@ -2524,6 +2527,7 @@ pub fn run() {
         .manage(commands::agent_models::AgentModelState::default())
         .manage(commands::agent_cli_driver::AgentCliState::default())
         .manage(commands::agent_orchestrator_mcp::AgentOrchestratorState::default())
+        .manage(commands::external_mcp::ExternalMcpState::default())
         .manage(discovery::DiscoveryAiState::default())
         .manage(knowledge::KnowledgeDrafts::default())
         .manage(docs::Workspace::default())
@@ -2572,6 +2576,7 @@ pub fn run() {
                 &cache_dir,
                 semantic_enabled,
             ));
+            app.manage(local_code_graph::LocalCodeGraph::new(&cache_dir));
             app.manage(github::GitHubState::new(&cache_dir));
             app.manage(browser::BrowserBridgeState::new(&cache_dir));
             let _ = offline_watch_sender().send(initial_offline);
@@ -2591,6 +2596,28 @@ pub fn run() {
             });
             #[cfg(not(feature = "mac-app-store"))]
             commands::agent_orchestrator_mcp::pipeline::start_scheduler(app.handle().clone());
+            #[cfg(not(feature = "mac-app-store"))]
+            {
+                let ext_mcp = app.state::<commands::external_mcp::ExternalMcpState>();
+                let app_state = app.state::<AppState>();
+                let local_adaptation = app.state::<local_adaptation::LocalAdaptation>();
+                let local_code_graph = app.state::<local_code_graph::LocalCodeGraph>();
+                ext_mcp.attach_runtime(
+                    app.handle().clone(),
+                    app_state.store.clone(),
+                    local_adaptation.inner().clone(),
+                    local_code_graph.inner().clone(),
+                );
+                let startup_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let (Some(ext), Some(state)) = (
+                        startup_app.try_state::<commands::external_mcp::ExternalMcpState>(),
+                        startup_app.try_state::<AppState>(),
+                    ) {
+                        let _ = ext.sync_with_settings(&state.store).await;
+                    }
+                });
+            }
             #[cfg(not(feature = "mac-app-store"))]
             commands::agent_orchestrator_mcp::pipeline::follow_up::start_consumer(
                 app.handle().clone(),
@@ -2759,6 +2786,11 @@ pub fn run() {
                 github::commands::github_record_managed_worktree,
                 github::commands::github_delete_managed_worktree_record,
                 code_view::table_links::index_code_table_links,
+                commands::code_graph::inspect_code_graph_blast_radius,
+                commands::code_graph::inspect_code_graph_callers,
+                commands::code_graph::get_code_graph_census,
+                commands::code_graph::import_code_graph_scip,
+                commands::code_graph::pick_code_graph_scip_file,
                 commands::workspace_records::list_workspace_records,
                 commands::workspace_records::upsert_workspace_record,
                 commands::workspace_records::batch_upsert_workspace_records,
@@ -2799,6 +2831,16 @@ pub fn run() {
                 browser::browser_bridge_pick_element,
                 commands::agent_orchestrator_mcp::respond_agent_orchestrator_decision,
                 commands::agent_orchestrator_mcp::get_agent_orchestrator_artifact,
+                commands::external_mcp::external_mcp_get_status,
+                commands::external_mcp::external_mcp_set_config,
+                commands::external_mcp::external_mcp_set_paused,
+                commands::external_mcp::external_mcp_list_profiles,
+                commands::external_mcp::external_mcp_save_profile,
+                commands::external_mcp::external_mcp_delete_profile,
+                commands::external_mcp::external_mcp_rotate_token,
+                commands::external_mcp::external_mcp_get_client_config,
+                commands::external_mcp::external_mcp_list_audit_log,
+                commands::external_mcp::external_mcp_clear_audit_log,
                 commands::local_agent_sessions::save_local_agent_sessions,
                 commands::agent_handoffs::prepare_agent_handoff,
                 commands::agent_handoffs::read_agent_handoff,
@@ -3218,6 +3260,7 @@ pub fn run() {
                 terminal::close_on_exit(app);
                 commands::agent_cli_driver::close_on_exit(app);
                 commands::agent_orchestrator_mcp::close_on_exit(app);
+                commands::external_mcp::close_on_exit(app);
                 browser::close_on_exit(app);
             }
             database_export::handle_app_event(app, event);

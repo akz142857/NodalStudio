@@ -11,7 +11,7 @@ export const settingsFields = {
   "data-sources": ["settings.defaultDatabaseEngine", "settings.defaultSSLMode", "settings.connectionTimeout", "settings.customRefreshInterval", "settings.automaticRefresh"],
   history: ["settings.captureSnapshots", "settings.retention", "settings.storageWarning", "settings.portableBackupPath"],
   git: ["settings.repositoryPath", "settings.commitReminder"],
-  integrations: ["settings.github.hostLabel"],
+  integrations: ["settings.github.hostLabel", "settings.externalMcp.enable", "settings.externalMcp.port"],
   ai: ["settings.enableAIExplanations", "settings.provider", "settings.reply.language", "settings.reply.detail", "settings.reply.terminology", "settings.reply.instructions", "settings.contextScope", "settings.requestTimeout"],
   "model-connections": ["settings.modelConnections.add"],
   cloud: ["connectionFolder.provider", "connectionFolder.conflictStrategy", "settings.cloudEndpoint"],

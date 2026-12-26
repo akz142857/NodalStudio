@@ -8,6 +8,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const SETTINGS_SCHEMA_VERSION: u16 = 1;
+pub const DEFAULT_EXTERNAL_MCP_PORT: u16 = 19847;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +29,8 @@ pub struct AppSettings {
     pub terminal: TerminalSettings,
     #[serde(default)]
     pub browser_bridge: BrowserBridgeSettings,
+    #[serde(default)]
+    pub external_mcp: ExternalMcpSettings,
     pub advanced: AdvancedSettings,
 }
 
@@ -47,7 +50,24 @@ impl Default for AppSettings {
             updates: UpdateSettings::default(),
             terminal: TerminalSettings::default(),
             browser_bridge: BrowserBridgeSettings::default(),
+            external_mcp: ExternalMcpSettings::default(),
             advanced: AdvancedSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExternalMcpSettings {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+impl Default for ExternalMcpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_EXTERNAL_MCP_PORT,
         }
     }
 }
@@ -863,6 +883,7 @@ pub struct SettingsExportBundle {
 
 impl SettingsExportBundle {
     pub fn sanitize(&mut self) {
+        self.app.external_mcp.enabled = false;
         for source in &mut self.sources {
             source.ai.credential_configured = false;
             source.cloud.credential_configured = false;
@@ -978,6 +999,11 @@ pub fn apply_settings_layers(
             settings.ai.enabled = false;
         }
         lock("ai.enabled", "Remote AI is disabled by privacy policy.");
+        app.external_mcp.enabled = false;
+        lock(
+            "externalMcp.enabled",
+            "External MCP is disabled by offline mode or remote AI policy.",
+        );
     }
     if let Some(settings) = &mut source {
         if !policy.allow_cloud_sync || app.privacy.offline_mode {
@@ -1032,6 +1058,8 @@ pub enum SettingsValidationError {
     InvalidProjectId,
     #[error("browser binary path must not exceed 1024 characters or contain control characters")]
     InvalidBrowserBinaryPath,
+    #[error("external MCP port must be 0 or between 1024 and 65535")]
+    InvalidExternalMcpPort,
 }
 
 impl AppSettings {
@@ -1074,6 +1102,9 @@ impl AppSettings {
                 .any(char::is_control)
         {
             return Err(SettingsValidationError::InvalidBrowserBinaryPath);
+        }
+        if self.external_mcp.port != 0 && self.external_mcp.port < 1024 {
+            return Err(SettingsValidationError::InvalidExternalMcpPort);
         }
         Ok(())
     }
@@ -1564,5 +1595,110 @@ mod reply_preferences_tests {
             invalid.validate(),
             Err(SettingsValidationError::InvalidBrowserBinaryPath)
         );
+    }
+
+    #[test]
+    fn external_mcp_defaults_backward_compatibly_and_rejects_privileged_ports() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.external_mcp.enabled);
+        assert_eq!(defaults.external_mcp.port, DEFAULT_EXTERNAL_MCP_PORT);
+        assert_eq!(DEFAULT_EXTERNAL_MCP_PORT, 19847);
+        assert!(defaults.validate().is_ok());
+
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        legacy.as_object_mut().unwrap().remove("externalMcp");
+        let restored: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.external_mcp, ExternalMcpSettings::default());
+
+        let mut app = AppSettings::default();
+        for port in [0_u16, 1024, DEFAULT_EXTERNAL_MCP_PORT, 65535] {
+            app.external_mcp.port = port;
+            assert!(app.validate().is_ok());
+        }
+        for port in [1_u16, 80, 443, 1023] {
+            app.external_mcp.port = port;
+            assert_eq!(
+                app.validate(),
+                Err(SettingsValidationError::InvalidExternalMcpPort)
+            );
+        }
+    }
+
+    #[test]
+    fn external_mcp_policy_locks_on_offline_or_disallowed_remote_ai() {
+        let mut enabled_app = AppSettings::default();
+        enabled_app.external_mcp.enabled = true;
+
+        let allowed = apply_policy(enabled_app.clone(), None, &OrganizationPolicy::default());
+        assert!(allowed.app.external_mcp.enabled);
+        assert!(
+            !allowed
+                .managed
+                .iter()
+                .any(|item| item.path == "externalMcp.enabled")
+        );
+
+        let mut user_offline = enabled_app.clone();
+        user_offline.privacy.offline_mode = true;
+        let effective_user_offline =
+            apply_policy(user_offline, None, &OrganizationPolicy::default());
+        assert!(!effective_user_offline.app.external_mcp.enabled);
+        assert!(
+            effective_user_offline
+                .managed
+                .iter()
+                .any(|item| item.path == "externalMcp.enabled")
+        );
+
+        let effective_force_offline = apply_policy(
+            enabled_app.clone(),
+            None,
+            &OrganizationPolicy {
+                source: "Corp Policy".into(),
+                force_offline: true,
+                ..OrganizationPolicy::default()
+            },
+        );
+        assert!(!effective_force_offline.app.external_mcp.enabled);
+        assert!(
+            effective_force_offline
+                .managed
+                .iter()
+                .any(|item| { item.path == "externalMcp.enabled" && item.source == "Corp Policy" })
+        );
+
+        let effective_no_remote_ai = apply_policy(
+            enabled_app,
+            None,
+            &OrganizationPolicy {
+                source: "AI Policy".into(),
+                allow_remote_ai: false,
+                ..OrganizationPolicy::default()
+            },
+        );
+        assert!(!effective_no_remote_ai.app.external_mcp.enabled);
+        assert!(
+            effective_no_remote_ai
+                .managed
+                .iter()
+                .any(|item| { item.path == "externalMcp.enabled" && item.source == "AI Policy" })
+        );
+    }
+
+    #[test]
+    fn settings_export_sanitize_disables_external_mcp() {
+        let mut app = AppSettings::default();
+        app.external_mcp.enabled = true;
+        app.external_mcp.port = 21000;
+        let mut bundle = SettingsExportBundle {
+            format_version: SETTINGS_SCHEMA_VERSION,
+            exported_at: "2026-12-25T00:00:00Z".into(),
+            app,
+            sources: Vec::new(),
+        };
+        bundle.sanitize();
+        bundle.validate().unwrap();
+        assert!(!bundle.app.external_mcp.enabled);
+        assert_eq!(bundle.app.external_mcp.port, 21000);
     }
 }
