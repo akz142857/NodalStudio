@@ -25,6 +25,7 @@ import { AGENT_RECORDS_CHANGED_EVENT } from "./components/code-view/agents/agent
 import { GITHUB_MANAGED_WORKTREES_CHANGED_EVENT } from "./platform/github";
 import { openPlatformExternalUrl } from "./platform/open-external-url";
 import { resolveCodeProjectRepoKey, type CodeFileOpenRequest, type CodeReviewProject } from "./platform/code-review";
+import type { CodeGraphLocationTarget } from "./platform/code-graph";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
 import { I18nProvider, useI18n, useEventTranslator } from "./i18n";
@@ -2121,6 +2122,23 @@ export function App() {
     setToolsOpen(false);
     switchWorkspace("code");
   }
+  function handleOpenCodeLocation(target: CodeGraphLocationTarget) {
+    if (!hasCodeWorkspace) return;
+    const currentProject = queryClient.getQueryData<CodeReviewProject | null>(codeReviewKeys.current) ?? activeCodeProject.data;
+    const resolvedProjectId =
+      currentProject && (target.projectId === currentProject.id || target.projectId === currentProject.savedProjectId)
+        ? currentProject.id
+        : target.projectId;
+    setCodeFileOpenRequest({
+      projectId: resolvedProjectId,
+      path: target.path,
+      position:
+        target.line !== null && target.line !== undefined && Number.isFinite(target.line)
+          ? { line: Math.max(0, Math.floor(target.line) - 1), character: 0 }
+          : undefined,
+    });
+    openCodeReview();
+  }
   function handleOpenGitHubUrl(ref: ParsedGitHubUrl) {
     if (!hasCodeWorkspace) return;
     setPendingGitHubTaskUrl(ref);
@@ -3735,6 +3753,10 @@ export function App() {
                 extensionsOffline={settings.app.privacy.offlineMode}
                 allowDefinitions={runtime.data?.distribution !== "macAppStore"}
                 activeDatabaseSourceId={liveAdaptation ? snapshot?.sourceId : undefined}
+                activeDatabaseSnapshotId={liveAdaptation ? snapshot?.id : undefined}
+                codeGraphSourceId={snapshot?.sourceId}
+                codeGraphSnapshotId={snapshot?.id}
+                codeGraph={platform.codeGraph}
                 codeTableLinks={liveAdaptation ? codeTableLinks : undefined}
                 fileOpenRequest={codeFileOpenRequest}
                 onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
@@ -3822,6 +3844,8 @@ export function App() {
                 }} /> : null}
               {modelMode === "changes" && reviewView === "review" && snapshot ? (
                 runtime.data?.kind === "desktop" && !historyPreview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><ChangeReviewWorkspace platform={platform} sourceId={snapshot.sourceId} revision={JSON.stringify([snapshot.id, activeProfile?.updatedAt, reviewRefresh, semantics])} onChanged={refreshSemantics} onRefresh={() => void refreshActive()}
+                  codeProjectId={activeCodeProject.data?.savedProjectId ?? activeCodeProject.data?.id ?? null}
+                  onOpenCodeLocation={hasCodeWorkspace ? handleOpenCodeLocation : undefined}
                   onOntologyClosed={() => void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) })}
                   snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialView={reviewEntryView}
                   initialItemKey={ontologyReviewSelection?.sourceId === snapshot.sourceId ? `ontology:${ontologyReviewSelection.id}` : undefined}
@@ -4048,6 +4072,8 @@ export function App() {
             historyPreview={historyPreview}
             onOpenQuery={querySupported && !historyPreview && !historicalSelection ? openTableInQuery : undefined}
             onAskAgent={desktopShortcuts && !historyPreview && !historicalSelection ? (table) => askAgentAboutTables([table.key], "model") : undefined}
+            codeProjectId={activeCodeProject.data?.savedProjectId ?? activeCodeProject.data?.id ?? null}
+            onOpenCodeLocation={hasCodeWorkspace ? handleOpenCodeLocation : undefined}
             onOpenSettings={openSettings}
             onSelectSnapshot={handleHistorySnapshot}
             onCompareSnapshots={handleComparison}

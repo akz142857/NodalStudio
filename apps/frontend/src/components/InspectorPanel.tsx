@@ -2,20 +2,23 @@ import { translateUiLabel } from "../i18n/business-labels";
 import { useI18n } from "../i18n";
 import { KnowledgeReview } from "./KnowledgeReview";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type {
-  DatabaseSnapshot,
-  EffectiveSettings,
-  ObjectAnnotation,
-  RuntimeInfo,
-  SaveAnnotationInput,
-  SavedView,
-  SchemaChangeSet,
-  SemanticBundle,
-  NodalStudioPlatform,
-  TableDefinition,
-  TableAiEvidence,
+import {
+  canonicalTableKey,
+  type CodeGraphLocationTarget,
+  type DatabaseSnapshot,
+  type EffectiveSettings,
+  type ObjectAnnotation,
+  type RuntimeInfo,
+  type SaveAnnotationInput,
+  type SavedView,
+  type SchemaChangeSet,
+  type SemanticBundle,
+  type NodalStudioPlatform,
+  type TableDefinition,
+  type TableAiEvidence,
 } from "../platform";
 import { AiAssistant } from "./AiAssistant";
+import { CodeBlastRadiusSection } from "./code-graph/CodeBlastRadiusSection";
 import { TableAiAssistant } from "./TableAiAssistant";
 import { HistoryPanel } from "./HistoryPanel";
 import { KnowledgePanel } from "./KnowledgePanel";
@@ -53,6 +56,8 @@ interface InspectorPanelProps {
   onOpenQuery?: (table: TableDefinition) => void;
   onAskAgent?: (table: TableDefinition) => void;
   onOpenCode?: (key: import("../platform").ObjectKey) => void;
+  codeProjectId?: string | null;
+  onOpenCodeLocation?: (target: CodeGraphLocationTarget) => void;
   onOpenSettings: (category: "ai" | "cloud" | "git") => void;
   onSelectSnapshot: (snapshot: DatabaseSnapshot, latest: boolean) => void;
   onCompareSnapshots: (snapshot: DatabaseSnapshot, changeSet: SchemaChangeSet) => void;
@@ -103,6 +108,8 @@ export function InspectorPanel({
   onOpenQuery,
   onAskAgent,
   onOpenCode,
+  codeProjectId,
+  onOpenCodeLocation,
   onOpenSettings,
   onSelectSnapshot,
   onCompareSnapshots,
@@ -206,6 +213,20 @@ export function InspectorPanel({
               <button type="button" onClick={() => setSegment("ai")}>{bt("business.backToAIExplanation")}</button>
             </section> : null}
             <TableStructure onOpenCode={onOpenCode} onOpenObject={onOpenObject} snapshot={snapshot} table={evidenceTable || selectedTable} columnFocus={focusedEvidence ? undefined : columnFocus} focusedEvidence={focusedEvidence} onAskAgent={historicalSelection || historyPreview ? undefined : onAskAgent} onOpenQuery={historicalSelection || historyPreview ? undefined : onOpenQuery} />
+            {codeProjectId && platform.codeGraph ? (
+              <CodeBlastRadiusSection
+                codeGraph={platform.codeGraph}
+                projectId={codeProjectId}
+                sourceId={snapshot.sourceId}
+                snapshotId={snapshot.id}
+                targetKind="table"
+                tableKey={canonicalTableKey(
+                  (evidenceTable || selectedTable).key.schema,
+                  (evidenceTable || selectedTable).key.name,
+                )}
+                onOpenCodeLocation={onOpenCodeLocation}
+              />
+            ) : null}
           </>
         ) : (
           <dl className="snapshot-summary">
