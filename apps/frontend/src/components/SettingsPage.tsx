@@ -6,6 +6,7 @@ import { clearWorkingSet } from "../platform/working-set";
 import { AiReplyPreferences } from "./settings/AiReplyPreferences";
 import { AgentModelConnectionsSettings } from "./settings/AgentModelConnectionsSettings";
 import { GitHubIntegrationSettings } from "./settings/GitHubIntegrationSettings";
+import { ExternalMcpSettings } from "./settings/ExternalMcpSettings";
 import { Button } from "../design-system/Button";
 import { ModalSurface } from "../design-system/ModalSurface";
 import { I18nProvider, useI18n, type Locale, formatDate } from "../i18n";
@@ -58,7 +59,7 @@ const categories = [
   ["data-sources", "Data Sources", "database refresh timeout ssl connection"],
   ["history", "History & Storage", "snapshot retention backup cache disk"],
   ["git", "Git", "repository merge driver conflict fingerprint"],
-  ["integrations", "Integrations", "github issues pull requests pr tasks pat oauth token cli"],
+  ["integrations", "Integrations", "github issues pull requests pr tasks pat oauth token cli mcp claude codex antigravity opencode external local context"],
   ["ai", "AI", "provider model context privacy explanation reply preferences instructions language detail terminology"],
   ["model-connections", "Model Connections", "openai claude anthropic gemini api key model connection agent provider"],
   ["cloud", "Cloud Sync", "iCloud Drive Google Drive connection folder personal team project sync offline queue conflict"],
@@ -106,7 +107,7 @@ const debugShortcutRows = [
   ["codeReview.debug.stepOut", CODE_SHORTCUTS["debug-step-out"]],
   ["settings.codeShortcut.stopDebug", CODE_SHORTCUTS["debug-stop"]],
 ] as const;
-const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","integrations":"集成 github 任务 仓库 pr issue 令牌","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","model-connections":"模型连接 多模型 供应商 openai claude gemini 密钥 智能体 agent","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全 数据库 只读 全局只读 写入 别名 个人别名 搜索 习惯 语义 离线 semantic offline","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
+const categoryAliases: Record<SettingsCategory, string> = {"general":"语言 主题 启动 日期 时间 language theme startup date time","appearance":"密度 字体 侧栏 详情 动效 对比度","canvas":"字段 外键 索引 关系 布局 注释","terminal":"终端 命令行 光标 字体 回滚 shell zsh bash powershell","data-sources":"数据库 刷新 超时 连接","history":"快照 保留 备份 缓存 磁盘","git":"仓库 合并 冲突 指纹","integrations":"集成 github 任务 仓库 pr issue 令牌 mcp claude codex antigravity opencode 外部 本地 上下文","ai":"提供方 模型 上下文 隐私 解释 回复 偏好 附加 指令 语言 详略 术语","model-connections":"模型连接 多模型 供应商 openai claude gemini 密钥 智能体 agent","cloud":"个人 连接 目录 团队 项目 同步 离线 队列 冲突","privacy":"诊断 令牌 密钥 凭据 日志 安全 数据库 只读 全局只读 写入 别名 个人别名 搜索 习惯 语义 离线 semantic offline","notifications":"结构 变更 冲突 警告 免打扰","shortcuts":"键盘 命令 聚焦 刷新 侧栏","updates":"版本 更新 通道 许可证 日志","capabilities":"支持 范围 矩阵 查询 图 导出 预检 限制","advanced":"性能 实验 重置 恢复"};
 type SettingsCategoryEntry = (typeof categories)[number];
 const categoriesById = new Map<SettingsCategory, SettingsCategoryEntry>(
   categories.map((entry) => [entry[0], entry]),
@@ -139,6 +140,7 @@ type SettingsPageProps = {
   activeRepoKey?: string;
   activeRepoName?: string;
   activeProjectId?: string;
+  activeSavedProjectId?: string;
   onOpenExternalUrl?: (url: string) => void;
   personalAliasesAvailable?: boolean;
   connectionFolderStatus?: ConnectionFolderStatus;
@@ -179,6 +181,7 @@ function SettingsContent({
   activeRepoKey,
   activeRepoName,
   activeProjectId,
+  activeSavedProjectId,
   onOpenExternalUrl,
   personalAliasesAvailable,
   connectionFolderStatus,
@@ -293,6 +296,7 @@ function SettingsContent({
       if (field === "settings.cloudEndpoint" && (!showTeamCloudSync || !hasSource)) return [];
       if (id === "cloud" && field !== "settings.cloudEndpoint" && runtime?.kind !== "desktop") return [];
       if (field === "globalReadOnly.settingsLabel" && (runtime?.kind !== "desktop" || !globalReadOnlyStatus)) return [];
+      if ((field === "settings.externalMcp.enable" || field === "settings.externalMcp.port") && (runtime?.kind === "web" || isMas || runtime?.externalMcpAvailable === false)) return [];
       const score = settingsFieldScore(field, normalized);
       return score ? [{ id, field, score }] : [];
     });
@@ -344,8 +348,8 @@ function SettingsContent({
     const commit = async (): Promise<{ error?: string }> => {
       try {
         const current = savedApp.current;
-        // Snapshot-based callers edit other categories and may predate a queued Terminal save.
-        const target = typeof next === "function" ? next(current) : { ...next, terminal: current.terminal };
+        // Snapshot-based callers edit other categories and may predate a queued Terminal or External MCP save.
+        const target = typeof next === "function" ? next(current) : { ...next, terminal: current.terminal, externalMcp: current.externalMcp };
         savedApp.current = (await onUpdateApp(target)) ?? target;
         return {};
       } catch (reason) {
@@ -988,14 +992,26 @@ function SettingsContent({
           ) : null}
 
           {visibleCategory === "integrations" ? (
-            <GitHubIntegrationSettings
-              offlineMode={app.privacy.offlineMode}
-              runtime={runtime}
-              activeProjectId={activeProjectId}
-              activeRepoKey={activeRepoKey}
-              activeRepoName={activeRepoName}
-              onOpenUrl={onOpenExternalUrl}
-            />
+            <>
+              <GitHubIntegrationSettings
+                offlineMode={app.privacy.offlineMode}
+                runtime={runtime}
+                activeProjectId={activeProjectId}
+                activeRepoKey={activeRepoKey}
+                activeRepoName={activeRepoName}
+                onOpenUrl={onOpenExternalUrl}
+              />
+              <ExternalMcpSettings
+                platform={platform}
+                runtime={runtime}
+                offlineMode={app.privacy.offlineMode}
+                dataSources={dataSources}
+                activeSourceId={activeSourceId}
+                activeSavedProjectId={activeSavedProjectId}
+                dateTimeFormat={app.general.dateTimeFormat}
+                onConfigChanged={() => void onReload()}
+              />
+            </>
           ) : null}
 
           {visibleCategory === "model-connections" ? (

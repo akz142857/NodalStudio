@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DatabaseExportProgress, DatabaseExportReceipt, DatabaseExportRequest } from "./database-export";
 import { createTauriBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
+import { createTauriExternalMcpPlatform, type ExternalMcpPlatform } from "./external-mcp";
 import { invoke } from "./desktop-invoke";
 import { discardLegacyAgentSnapshot } from "./local-agent-sessions";
 import type { SchemaDdlInput, SchemaDdlReceipt } from "./schema-ddl";
@@ -361,6 +362,7 @@ export class TauriPlatform implements NodalStudioPlatform {
   };
 
   readonly browserBridge: BrowserBridgePlatform = createTauriBrowserBridgePlatform();
+  readonly externalMcp: ExternalMcpPlatform = createTauriExternalMcpPlatform();
 
   listOntology(scope: import("./ontology-types").OntologyScope): Promise<import("./ontology-types").ConfirmedDefinition[]> { return invoke("list_ontology", { scope }); }
   confirmOntology(input: import("./ontology-types").ConfirmOntologyInput): Promise<import("./ontology-types").ConfirmedDefinition> { return invoke("confirm_ontology", { input }); }
