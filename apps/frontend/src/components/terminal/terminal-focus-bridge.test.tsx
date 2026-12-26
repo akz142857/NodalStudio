@@ -67,6 +67,9 @@ function Harness({
 
 async function flushSync() {
   await act(async () => {
+    // MutationObserver delivers overlay changes in a microtask. Let it queue
+    // the bridge's coalesced focus update before scheduling our own timer.
+    await Promise.resolve();
     await new Promise((resolve) => window.setTimeout(resolve, 0));
   });
 }
