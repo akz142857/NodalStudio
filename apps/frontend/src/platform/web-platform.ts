@@ -25,6 +25,7 @@ import type {
   RelationshipValidation,
 } from "./types";
 import { createWebBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
+import { createWebExternalMcpPlatform, type ExternalMcpPlatform } from "./external-mcp";
 import { defaultAppSettings, defaultDataSourceSettings } from "./settings-defaults";
 import type {
   AppSettings,
@@ -77,6 +78,7 @@ function readAppSettings(): AppSettings {
     browserBridge: defaults.browserBridge
       ? { ...defaults.browserBridge, ...stored.browserBridge }
       : stored.browserBridge,
+    externalMcp: { ...defaults.externalMcp, ...stored.externalMcp },
     advanced: {
       ...defaults.advanced,
       ...stored.advanced,
@@ -121,6 +123,7 @@ function downloadFile(blob: Blob, fileName: string): Promise<FileExportReceipt> 
 
 export class WebPlatform implements NodalStudioPlatform {
   readonly browserBridge: BrowserBridgePlatform = createWebBrowserBridgePlatform();
+  readonly externalMcp: ExternalMcpPlatform = createWebExternalMcpPlatform();
   listOntology(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }
   confirmOntology(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }
   saveOntologySample(): Promise<never> { return Promise.reject(new Error("Ontology requires a connected desktop source.")); }
@@ -194,6 +197,7 @@ export class WebPlatform implements NodalStudioPlatform {
       kind: "web",
       label: "Web runtime",
       version: "0.1.0",
+      externalMcpAvailable: false,
     });
   }
 

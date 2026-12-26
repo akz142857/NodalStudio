@@ -20,6 +20,8 @@ use std::fmt::Write as _;
 use std::path::{Component, Path};
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use std::sync::{Arc, Mutex};
+#[cfg(any(test, not(feature = "mac-app-store")))]
+use std::time::{Duration, Instant};
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
 use extension_model::LineageConfidence;
@@ -60,6 +62,12 @@ use crate::{LocalSnapshotStore, effective_settings};
 pub(crate) const DB_MCP_SERVER_NAME: &str = "nodal_db";
 #[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) const MAX_TABLES_PER_TURN: usize = 30;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(dead_code)]
+pub(crate) const MAX_EXTERNAL_TABLES_PER_WINDOW: usize = 60;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[allow(dead_code)]
+pub(crate) const EXTERNAL_TABLE_BUDGET_WINDOW: Duration = Duration::from_mins(5);
 #[cfg(any(test, not(feature = "mac-app-store")))]
 const MAX_DB_TOOL_RESPONSE_CHARS: usize = 16_000;
 #[cfg(any(test, not(feature = "mac-app-store")))]
@@ -129,6 +137,74 @@ pub(crate) struct DbMetadataPolicy {
 }
 
 #[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Debug)]
+pub(crate) struct RollingTableBudget {
+    window: Duration,
+    max_tables: usize,
+    seen: HashMap<String, Instant>,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+impl RollingTableBudget {
+    #[allow(dead_code)]
+    pub(crate) fn new(max_tables: usize, window: Duration) -> Self {
+        Self {
+            window,
+            max_tables,
+            seen: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn prune(&mut self, now: Instant) {
+        let window = self.window;
+        self.seen
+            .retain(|_, ts| now.saturating_duration_since(*ts) < window);
+    }
+
+    pub(crate) fn try_admit_all(&mut self, keys: &[&str], now: Instant) -> Result<(), String> {
+        self.prune(now);
+        let mut unseen: Vec<&str> = Vec::new();
+        for &key in keys {
+            if !self.seen.contains_key(key) && !unseen.contains(&key) {
+                unseen.push(key);
+            }
+        }
+        if self.seen.len().saturating_add(unseen.len()) > self.max_tables {
+            return Err(format!(
+                "budget_exceeded::External MCP rolling table budget limit reached ({} unique tables per {}s). Wait before querying more tables.",
+                self.max_tables,
+                self.window.as_secs()
+            ));
+        }
+        for key in unseen {
+            self.seen.insert(key.to_owned(), now);
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_count(&mut self, now: Instant) -> usize {
+        self.prune(now);
+        self.seen.len()
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) const fn narrower_ai_context_scope(
+    a: AiContextScope,
+    b: AiContextScope,
+) -> AiContextScope {
+    const fn rank(scope: AiContextScope) -> u8 {
+        match scope {
+            AiContextScope::CurrentTable => 0,
+            AiContextScope::OneHop => 1,
+            AiContextScope::Domain => 2,
+        }
+    }
+    if rank(a) <= rank(b) { a } else { b }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct DbReadOnlyContext {
@@ -142,6 +218,8 @@ pub(crate) struct DbReadOnlyContext {
     pub include_confirmed_semantics: bool,
     pub allow_local_adaptation: bool,
     pub returned_tables_budget: Arc<Mutex<HashSet<String>>>,
+    pub rolling_table_budget: Option<Arc<Mutex<RollingTableBudget>>>,
+    pub profile_context_scope: Option<AiContextScope>,
     pub bound_project: Option<BoundCodeProject>,
     /// Project sharing identity of `bound_project` for the engine this context serves. Code
     /// paths/symbols are only returned while `ensure_engine_sharing_allowed` passes for it.
@@ -161,7 +239,6 @@ pub(crate) enum CodeSharingGate {
     },
     /// The user explicitly bound this project to the requesting integration (for example an
     /// external MCP profile), which is itself the sharing authorization.
-    #[allow(dead_code)]
     ExplicitProfile,
 }
 
@@ -182,6 +259,8 @@ impl fmt::Debug for DbReadOnlyContext {
             )
             .field("allow_local_adaptation", &self.allow_local_adaptation)
             .field("returned_tables_budget", &self.returned_tables_budget)
+            .field("rolling_table_budget", &self.rolling_table_budget)
+            .field("profile_context_scope", &self.profile_context_scope)
             .field(
                 "bound_project",
                 &self.bound_project.as_ref().map(|p| p.project_id),
@@ -315,6 +394,112 @@ pub(crate) async fn ensure_db_metadata_mcp_allowed(
     })
 }
 
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn strip_optional_quotes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Parses a two-part `schema.table` identifier where either or both parts may be
+/// double-quoted (supporting escaped `""` inside quotes). Returns `None` when there
+/// is not exactly one unquoted `.` separator.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn parse_qualified_table_parts(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let mut in_quotes = false;
+    let mut dot_index: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = !in_quotes;
+            }
+            b'.' if !in_quotes => {
+                if dot_index.is_some() {
+                    return None;
+                }
+                dot_index = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_quotes {
+        return None;
+    }
+    let dot = dot_index?;
+    let schema = strip_optional_quotes(&trimmed[..dot]);
+    let table = strip_optional_quotes(&trimmed[dot + 1..]);
+    if schema.is_empty() || table.is_empty() {
+        return None;
+    }
+    Some((schema, table))
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn resolve_seed_table_key(
+    table_entries: &[(String, String, String, &TableDefinition)],
+    raw_key: &str,
+) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Exact canonical_table_key match.
+    if let Some((canonical, _, _, _)) = table_entries
+        .iter()
+        .find(|(canonical, _, _, _)| canonical == trimmed)
+    {
+        return Some(canonical.clone());
+    }
+
+    // 2. Case-insensitive match against canonical_table_key or `schema.name`
+    //    (stripping optional surrounding quotes). Fail closed on ambiguity.
+    let req_lower = trimmed.to_ascii_lowercase();
+    let req_unquoted = strip_optional_quotes(trimmed);
+    let req_unquoted_lower = req_unquoted.to_ascii_lowercase();
+    let parsed_parts = parse_qualified_table_parts(trimmed);
+
+    let mut ci_matches = table_entries
+        .iter()
+        .filter(|(_, canonical_lower, raw_lower, t)| {
+            *canonical_lower == req_lower
+                || *raw_lower == req_lower
+                || *canonical_lower == req_unquoted_lower
+                || *raw_lower == req_unquoted_lower
+                || parsed_parts.as_ref().is_some_and(|(req_schema, req_name)| {
+                    t.key.schema.eq_ignore_ascii_case(req_schema)
+                        && t.key.name.eq_ignore_ascii_case(req_name)
+                })
+        });
+    if let Some((first_canonical, _, _, _)) = ci_matches.next() {
+        return ci_matches.next().is_none().then(|| first_canonical.clone());
+    }
+
+    // 3. Unqualified table name (no `.`): case-insensitive match on `t.key.name`
+    //    ONLY when unambiguous across the snapshot (fail closed if 0 or >1).
+    if !trimmed.contains('.') && !req_unquoted.contains('.') {
+        let mut unqualified_matches = table_entries
+            .iter()
+            .filter(|(_, _, _, t)| t.key.name.eq_ignore_ascii_case(&req_unquoted));
+        if let Some((first_canonical, _, _, _)) = unqualified_matches.next()
+            && unqualified_matches.next().is_none()
+        {
+            return Some(first_canonical.clone());
+        }
+    }
+    None
+}
+
 /// Computes the allowed table set (`None` = full schema allowed, `Some(set)` = scoped).
 #[cfg(any(test, not(feature = "mac-app-store")))]
 pub(crate) fn compute_allowed_tables(
@@ -329,11 +514,21 @@ pub(crate) fn compute_allowed_tables(
         return None;
     }
 
-    let requested: HashSet<&str> = selected_table_keys.iter().map(String::as_str).collect();
-    let mut allowed: HashSet<String> = collect_all_tables(snapshot)
-        .into_iter()
-        .map(|table| canonical_table_key(&table.key.schema, &table.key.name))
-        .filter(|key| requested.contains(key.as_str()))
+    let table_entries: Vec<(String, String, String, &TableDefinition)> =
+        collect_all_tables(snapshot)
+            .into_iter()
+            .map(|table| {
+                let canonical = canonical_table_key(&table.key.schema, &table.key.name);
+                let canonical_lower = canonical.to_ascii_lowercase();
+                let raw_qualified_lower =
+                    format!("{}.{}", table.key.schema, table.key.name).to_ascii_lowercase();
+                (canonical, canonical_lower, raw_qualified_lower, table)
+            })
+            .collect();
+
+    let mut allowed: HashSet<String> = selected_table_keys
+        .iter()
+        .filter_map(|raw_key| resolve_seed_table_key(&table_entries, raw_key))
         .collect();
 
     if allowed.is_empty() {
@@ -535,6 +730,12 @@ fn try_consume_table_budget_all(
             "budget_exceeded::Read-only DB metadata budget limit reached ({MAX_TABLES_PER_TURN} unique tables per turn). Narrow your query."
         ));
     }
+    if let Some(ref rolling) = ctx.rolling_table_budget {
+        let mut rolling_guard = rolling
+            .lock()
+            .map_err(|_| "internal::Failed to lock rolling DB metadata budget.".to_string())?;
+        rolling_guard.try_admit_all(canonical_keys, Instant::now())?;
+    }
     for key in unseen {
         guard.insert(key.to_owned());
     }
@@ -650,6 +851,10 @@ pub(crate) async fn execute_db_mcp_tool(
         })?;
 
     // Monotonic mid-session narrowing: policy changes can only narrow scope/visibility, never widen.
+    let effective_scope = match ctx.profile_context_scope {
+        Some(profile_scope) => narrower_ai_context_scope(profile_scope, live_policy.context_scope),
+        None => live_policy.context_scope,
+    };
     let effective_allowed_tables = if ctx.allow_full_schema {
         ctx.allowed_tables.clone()
     } else {
@@ -666,7 +871,7 @@ pub(crate) async fn execute_db_mcp_tool(
             &logical_rels,
             &domains,
             &ctx.selected_table_keys,
-            live_policy.context_scope,
+            effective_scope,
             false,
         );
         match (&ctx.allowed_tables, live_allowed) {
@@ -2889,6 +3094,8 @@ mod tests {
             include_confirmed_semantics: true,
             allow_local_adaptation: true,
             returned_tables_budget: Arc::new(Mutex::new(HashSet::new())),
+            rolling_table_budget: None,
+            profile_context_scope: None,
             bound_project: None,
             code_sharing_gate: None,
             local_adaptation: None,
@@ -2925,6 +3132,84 @@ mod tests {
             canonical_table_key("reporting.stage", "orders"),
             canonical_table_key("reporting", "stage.orders")
         );
+
+        // Case-insensitive qualified match fails closed when ambiguous (`public.orders` vs `public.Orders`).
+        let ambiguous_ci = compute_allowed_tables(
+            &snapshot,
+            &[],
+            &[],
+            &["PUBLIC.ORDERS".into()],
+            AiContextScope::CurrentTable,
+            false,
+        );
+        assert_eq!(ambiguous_ci, Some(HashSet::new()));
+    }
+
+    #[test]
+    fn compute_allowed_tables_resolves_case_insensitive_quoted_and_unambiguous_unqualified_keys() {
+        let mut public_schema = SchemaDefinition::empty("public");
+        public_schema.tables.extend([
+            TableDefinition::empty("public", "orders"),
+            TableDefinition::empty("public", "customers"),
+        ]);
+        let mut billing_schema = SchemaDefinition::empty("billing");
+        billing_schema.tables.extend([
+            TableDefinition::empty("billing", "orders"),
+            TableDefinition::empty("billing", "invoices"),
+        ]);
+        let snapshot = DatabaseSnapshot::new(
+            Uuid::new_v4(),
+            DatabaseInfo {
+                name: "sample".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "16".into(),
+            },
+            vec![public_schema, billing_schema],
+        );
+
+        // Case-insensitive qualified, quoted qualified, and unambiguous unqualified resolve cleanly.
+        let allowed = compute_allowed_tables(
+            &snapshot,
+            &[],
+            &[],
+            &[
+                "PUBLIC.ORDERS".into(),
+                "\"billing\".\"INVOICES\"".into(),
+                "customers".into(),
+            ],
+            AiContextScope::CurrentTable,
+            false,
+        );
+        assert_eq!(
+            allowed,
+            Some(HashSet::from([
+                "public.orders".into(),
+                "billing.invoices".into(),
+                "public.customers".into(),
+            ]))
+        );
+
+        // Ambiguous unqualified `orders` (exists in both `public` and `billing`) fails closed!
+        let ambiguous_unqualified = compute_allowed_tables(
+            &snapshot,
+            &[],
+            &[],
+            &["orders".into()],
+            AiContextScope::CurrentTable,
+            false,
+        );
+        assert_eq!(ambiguous_unqualified, Some(HashSet::new()));
+
+        // Wrong schema qualified name does NOT fall back to unqualified match.
+        let wrong_schema = compute_allowed_tables(
+            &snapshot,
+            &[],
+            &[],
+            &["other.customers".into()],
+            AiContextScope::CurrentTable,
+            false,
+        );
+        assert_eq!(wrong_schema, Some(HashSet::new()));
     }
 
     #[tokio::test]
@@ -4879,5 +5164,253 @@ mod tests {
             1,
             "find_tables leaked unescaped closing fence in JSON: {find_pretty}"
         );
+    }
+
+    #[test]
+    fn rolling_table_budget_admits_deduplicates_rejects_atomically_and_expires() {
+        let mut budget = RollingTableBudget::new(3, Duration::from_mins(5));
+        let t0 = Instant::now();
+
+        // Admits up to max_tables (deduplicating duplicates within one call).
+        budget
+            .try_admit_all(&["public.a", "public.a", "public.b"], t0)
+            .unwrap();
+        assert_eq!(budget.active_count(t0), 2);
+
+        // Re-querying already-seen tables costs 0 extra slots and preserves original timestamp.
+        let t100 = t0 + Duration::from_secs(100);
+        budget
+            .try_admit_all(&["public.a", "public.b"], t100)
+            .unwrap();
+        assert_eq!(budget.active_count(t100), 2);
+
+        // Atomic 2-key rejection when only 1 slot remains leaves budget completely unchanged.
+        let err = budget
+            .try_admit_all(&["public.c", "public.d"], t100)
+            .unwrap_err();
+        assert!(
+            err.starts_with("budget_exceeded::"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(budget.active_count(t100), 2);
+
+        // 1 unseen + 1 already-seen still fits in the 1 remaining slot.
+        budget
+            .try_admit_all(&["public.a", "public.c"], t100)
+            .unwrap();
+        assert_eq!(budget.active_count(t100), 3);
+
+        // At t0 + 300s, keys admitted at t0 ("public.a", "public.b") expire while "public.c" (admitted at t100) stays.
+        let t300 = t0 + Duration::from_mins(5);
+        assert_eq!(budget.active_count(t300), 1);
+
+        // Two new slots are now free!
+        budget
+            .try_admit_all(&["public.d", "public.e"], t300)
+            .unwrap();
+        assert_eq!(budget.active_count(t300), 3);
+
+        // At t100 + 300s, "public.c" expires too.
+        let t400 = t100 + Duration::from_mins(5);
+        assert_eq!(budget.active_count(t400), 2);
+    }
+
+    #[test]
+    fn try_consume_table_budget_all_enforces_rolling_budget_atomically_across_fresh_calls() {
+        let source_id = Uuid::new_v4();
+        let rolling = Arc::new(Mutex::new(RollingTableBudget::new(
+            MAX_EXTERNAL_TABLES_PER_WINDOW,
+            EXTERNAL_TABLE_BUDGET_WINDOW,
+        )));
+
+        // Three fresh per-call contexts sharing the same profile rolling budget:
+        // 30 + 29 = 59 unique tables succeed across calls.
+        let mut ctx1 = make_ctx(source_id, "shop", None, Vec::new(), true);
+        ctx1.rolling_table_budget = Some(Arc::clone(&rolling));
+        for i in 0..30 {
+            let key = format!("public.t_{i:02}");
+            try_consume_table_budget_all(&ctx1, &[key.as_str()]).unwrap();
+        }
+        assert_eq!(ctx1.returned_tables_budget.lock().unwrap().len(), 30);
+
+        let mut ctx2 = make_ctx(source_id, "shop", None, Vec::new(), true);
+        ctx2.rolling_table_budget = Some(Arc::clone(&rolling));
+        for i in 30..59 {
+            let key = format!("public.t_{i:02}");
+            try_consume_table_budget_all(&ctx2, &[key.as_str()]).unwrap();
+        }
+        assert_eq!(ctx2.returned_tables_budget.lock().unwrap().len(), 29);
+
+        // Fresh 3rd call: 1 slot left in rolling budget (59/60).
+        // Asking for 2 unseen tables atomically fails with budget_exceeded:: and MUST NOT dirty ctx3's per-call budget!
+        let mut ctx3 = make_ctx(source_id, "shop", None, Vec::new(), true);
+        ctx3.rolling_table_budget = Some(Arc::clone(&rolling));
+        let err = try_consume_table_budget_all(&ctx3, &["public.t_59", "public.t_60"]).unwrap_err();
+        assert!(
+            err.starts_with("budget_exceeded::"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            ctx3.returned_tables_budget.lock().unwrap().is_empty(),
+            "rolling rejection must not dirty per-call budget"
+        );
+        assert_eq!(rolling.lock().unwrap().active_count(Instant::now()), 59);
+
+        // 60th unique table succeeds.
+        try_consume_table_budget_all(&ctx3, &["public.t_59"]).unwrap();
+        assert_eq!(ctx3.returned_tables_budget.lock().unwrap().len(), 1);
+        assert_eq!(rolling.lock().unwrap().active_count(Instant::now()), 60);
+
+        // 61st unique table fails closed even with a brand-new per-call budget!
+        let mut ctx4 = make_ctx(source_id, "shop", None, Vec::new(), true);
+        ctx4.rolling_table_budget = Some(Arc::clone(&rolling));
+        let err61 = try_consume_table_budget_all(&ctx4, &["public.t_60"]).unwrap_err();
+        assert!(
+            err61.starts_with("budget_exceeded::"),
+            "61st unique table must fail with budget_exceeded::, got: {err61}"
+        );
+        assert!(ctx4.returned_tables_budget.lock().unwrap().is_empty());
+
+        // Re-querying an already-seen table still succeeds!
+        try_consume_table_budget_all(&ctx4, &["public.t_00"]).unwrap();
+        assert_eq!(ctx4.returned_tables_budget.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn narrower_ai_context_scope_lattice_and_profile_scope_narrowing_in_execute() {
+        // Exhaustive lattice checks: CurrentTable < OneHop < Domain.
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::CurrentTable, AiContextScope::CurrentTable),
+            AiContextScope::CurrentTable
+        );
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::CurrentTable, AiContextScope::OneHop),
+            AiContextScope::CurrentTable
+        );
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::OneHop, AiContextScope::CurrentTable),
+            AiContextScope::CurrentTable
+        );
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::CurrentTable, AiContextScope::Domain),
+            AiContextScope::CurrentTable
+        );
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::Domain, AiContextScope::CurrentTable),
+            AiContextScope::CurrentTable
+        );
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::OneHop, AiContextScope::Domain),
+            AiContextScope::OneHop
+        );
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::Domain, AiContextScope::OneHop),
+            AiContextScope::OneHop
+        );
+        assert_eq!(
+            narrower_ai_context_scope(AiContextScope::Domain, AiContextScope::Domain),
+            AiContextScope::Domain
+        );
+
+        // End-to-end check in execute_db_mcp_tool:
+        // Source allows Domain, domain contains {orders, customers, invoices}, orders FK -> customers.
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_id = Uuid::new_v4();
+        store
+            .save_data_source(&pg_profile(source_id, "shop"))
+            .await
+            .unwrap();
+
+        let mut ds_settings = DataSourceSettings::defaults_for(source_id);
+        ds_settings.ai.context_scope = AiContextScope::Domain;
+        store.save_data_source_settings(&ds_settings).await.unwrap();
+
+        let mut schema = SchemaDefinition::empty("public");
+        let mut orders = TableDefinition::empty("public", "orders");
+        orders.columns.push(make_col("id", "bigint", 1));
+        orders.columns.push(make_col("customer_id", "bigint", 2));
+        orders.foreign_keys.push(ForeignKeyDefinition {
+            name: "fk_orders_customer".into(),
+            columns: vec!["customer_id".into()],
+            referenced_schema: "public".into(),
+            referenced_table: "customers".into(),
+            referenced_columns: vec!["id".into()],
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+            match_type: MatchType::Simple,
+            deferrable: false,
+            initially_deferred: false,
+        });
+        let mut customers = TableDefinition::empty("public", "customers");
+        customers.columns.push(make_col("id", "bigint", 1));
+        let mut invoices = TableDefinition::empty("public", "invoices");
+        invoices.columns.push(make_col("id", "bigint", 1));
+        schema.tables.extend([orders, customers, invoices]);
+
+        let mut snap = DatabaseSnapshot::new(
+            source_id,
+            DatabaseInfo {
+                name: "shop".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "16".into(),
+            },
+            vec![schema],
+        );
+        snap.canonicalize().unwrap();
+        store.save_snapshot(&snap).await.unwrap();
+
+        let domain = DomainGroup {
+            id: Uuid::new_v4(),
+            source_id,
+            name: "Commerce".into(),
+            description: None,
+            color: "#336699".into(),
+            table_keys: vec![
+                ObjectKey::table("public", "orders"),
+                ObjectKey::table("public", "customers"),
+                ObjectKey::table("public", "invoices"),
+            ],
+            updated_at: Utc::now(),
+        };
+        store.save_domain_group(&domain).await.unwrap();
+
+        // Profile sets OneHop while live source policy allows Domain -> effective scope MUST be OneHop
+        // (orders + customers visible, invoices excluded even though it is in the same Domain!).
+        let mut ctx_one_hop =
+            make_ctx(source_id, "shop", None, vec!["public.orders".into()], false);
+        ctx_one_hop.profile_context_scope = Some(AiContextScope::OneHop);
+        let res_one_hop =
+            execute_db_mcp_tool(&store, &ctx_one_hop, "nodal_db_find_tables", json!({}))
+                .await
+                .unwrap();
+        let names_one_hop: HashSet<String> = res_one_hop["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            names_one_hop,
+            HashSet::from(["public.orders".into(), "public.customers".into()])
+        );
+
+        // Reverse direction: Profile sets Domain while live source policy is narrowed to CurrentTable ->
+        // effective scope MUST be CurrentTable (only orders visible!).
+        ds_settings.ai.context_scope = AiContextScope::CurrentTable;
+        store.save_data_source_settings(&ds_settings).await.unwrap();
+        let mut ctx_domain = make_ctx(source_id, "shop", None, vec!["public.orders".into()], false);
+        ctx_domain.profile_context_scope = Some(AiContextScope::Domain);
+        let res_current =
+            execute_db_mcp_tool(&store, &ctx_domain, "nodal_db_find_tables", json!({}))
+                .await
+                .unwrap();
+        let names_current: HashSet<String> = res_current["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(names_current, HashSet::from(["public.orders".into()]));
     }
 }

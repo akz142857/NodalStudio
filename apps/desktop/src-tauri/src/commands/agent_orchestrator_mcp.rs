@@ -793,6 +793,8 @@ async fn register_db_context_on_inner(
         include_confirmed_semantics: policy.include_confirmed_semantics,
         allow_local_adaptation,
         returned_tables_budget: Arc::new(Mutex::new(HashSet::new())),
+        rolling_table_budget: None,
+        profile_context_scope: None,
         bound_project,
         code_sharing_gate,
         local_adaptation,

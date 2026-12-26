@@ -41,6 +41,10 @@ export interface BrowserBridgeSettings {
   profileMode: BrowserBridgeProfileMode;
   defaultMcpMode: BrowserBridgeMcpMode;
 }
+export interface ExternalMcpSettings {
+  enabled: boolean;
+  port: number;
+}
 export type AiProviderKind = "offline" | "openAiCompatible";
 export interface AiReplyPreferences {
   language: "interface" | "english" | "chinese";
@@ -147,6 +151,7 @@ export interface AppSettings {
   };
   terminal?: TerminalSettings;
   browserBridge?: BrowserBridgeSettings;
+  externalMcp: ExternalMcpSettings;
   advanced: {
     performanceMetrics: boolean;
     layoutWorkerTimeoutMs: number;
