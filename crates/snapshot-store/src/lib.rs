@@ -2120,6 +2120,94 @@ impl LocalSnapshotStore {
             .collect()
     }
 
+    /// Loads a single change set only when both its `before` and `after` snapshots
+    /// belong to `source_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` access fails or the stored payload is invalid.
+    pub async fn get_change_set_for_source(
+        &self,
+        source_id: Uuid,
+        change_set_id: Uuid,
+    ) -> Result<Option<SchemaChangeSet>, SnapshotStoreError> {
+        let source_id = source_id.to_string();
+        let row = sqlx::query(
+            r"
+            SELECT c.payload_json
+            FROM schema_change_sets c
+            JOIN schema_snapshots b ON b.id = c.before_snapshot_id
+            JOIN schema_snapshots a ON a.id = c.after_snapshot_id
+            WHERE c.id = ? AND a.source_id = ? AND b.source_id = ?
+            LIMIT 1
+            ",
+        )
+        .bind(change_set_id.to_string())
+        .bind(&source_id)
+        .bind(&source_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| serde_json::from_str(row.get("payload_json")))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// Loads the most recent change set for `source_id`, preferring one whose
+    /// `after_snapshot_id` matches `preferred_after_snapshot_id` when available.
+    /// Both `before` and `after` snapshots must belong to `source_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SQLite` access fails or the stored payload is invalid.
+    pub async fn latest_change_set_for_source(
+        &self,
+        source_id: Uuid,
+        preferred_after_snapshot_id: Option<Uuid>,
+    ) -> Result<Option<SchemaChangeSet>, SnapshotStoreError> {
+        let source_id = source_id.to_string();
+        if let Some(after_snapshot_id) = preferred_after_snapshot_id {
+            let preferred = sqlx::query(
+                r"
+                SELECT c.payload_json
+                FROM schema_change_sets c
+                JOIN schema_snapshots b ON b.id = c.before_snapshot_id
+                JOIN schema_snapshots a ON a.id = c.after_snapshot_id
+                WHERE a.source_id = ? AND b.source_id = ? AND c.after_snapshot_id = ?
+                ORDER BY c.created_at DESC, c.id DESC
+                LIMIT 1
+                ",
+            )
+            .bind(&source_id)
+            .bind(&source_id)
+            .bind(after_snapshot_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(row) = preferred {
+                return serde_json::from_str(row.get("payload_json"))
+                    .map(Some)
+                    .map_err(Into::into);
+            }
+        }
+        let row = sqlx::query(
+            r"
+            SELECT c.payload_json
+            FROM schema_change_sets c
+            JOIN schema_snapshots b ON b.id = c.before_snapshot_id
+            JOIN schema_snapshots a ON a.id = c.after_snapshot_id
+            WHERE a.source_id = ? AND b.source_id = ?
+            ORDER BY c.created_at DESC, c.id DESC
+            LIMIT 1
+            ",
+        )
+        .bind(&source_id)
+        .bind(&source_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| serde_json::from_str(row.get("payload_json")))
+            .transpose()
+            .map_err(Into::into)
+    }
+
     /// Adds a metadata-only event to the durable local synchronization queue.
     ///
     /// # Errors
@@ -3536,6 +3624,148 @@ mod tests {
         assert_eq!(
             store.change_sets_for_snapshot(after.id).await.unwrap(),
             vec![changes]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_change_set_for_source_enforces_both_snapshot_owners() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let alpha_source = Uuid::new_v4();
+        let beta_source = Uuid::new_v4();
+
+        let alpha_before = snapshot(alpha_source, "a-v1");
+        let alpha_after = snapshot(alpha_source, "a-v2");
+        let beta_before = snapshot(beta_source, "b-v1");
+        let beta_after = snapshot(beta_source, "b-v2");
+        store.save_snapshot(&alpha_before).await.unwrap();
+        store.save_snapshot(&alpha_after).await.unwrap();
+        store.save_snapshot(&beta_before).await.unwrap();
+        store.save_snapshot(&beta_after).await.unwrap();
+
+        let alpha_change = diff_snapshots(&alpha_before, &alpha_after);
+        let beta_change = diff_snapshots(&beta_before, &beta_after);
+        let cross_source = diff_snapshots(&alpha_before, &beta_after);
+        store.save_change_set(&alpha_change).await.unwrap();
+        store.save_change_set(&beta_change).await.unwrap();
+        store.save_change_set(&cross_source).await.unwrap();
+
+        assert_eq!(
+            store
+                .get_change_set_for_source(alpha_source, alpha_change.id)
+                .await
+                .unwrap(),
+            Some(alpha_change.clone())
+        );
+        assert_eq!(
+            store
+                .get_change_set_for_source(beta_source, alpha_change.id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_change_set_for_source(alpha_source, beta_change.id)
+                .await
+                .unwrap(),
+            None
+        );
+        // Cross-source change set (before=alpha_source, after=beta_source) is blocked for both sources.
+        assert_eq!(
+            store
+                .get_change_set_for_source(alpha_source, cross_source.id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_change_set_for_source(beta_source, cross_source.id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn latest_change_set_for_source_prefers_snapshot_and_isolates_sources() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let alpha_source = Uuid::new_v4();
+        let beta_source = Uuid::new_v4();
+        let empty_source = Uuid::new_v4();
+
+        let alpha_first = snapshot(alpha_source, "a-v1");
+        let alpha_second = snapshot(alpha_source, "a-v2");
+        let alpha_third = snapshot(alpha_source, "a-v3");
+        let beta_first = snapshot(beta_source, "b-v1");
+        let beta_second = snapshot(beta_source, "b-v2");
+        store.save_snapshot(&alpha_first).await.unwrap();
+        store.save_snapshot(&alpha_second).await.unwrap();
+        store.save_snapshot(&alpha_third).await.unwrap();
+        store.save_snapshot(&beta_first).await.unwrap();
+        store.save_snapshot(&beta_second).await.unwrap();
+
+        let base_time = Utc::now();
+        let mut alpha_old = diff_snapshots(&alpha_first, &alpha_second);
+        alpha_old.created_at = base_time - chrono::Duration::minutes(20);
+        let mut alpha_new = diff_snapshots(&alpha_second, &alpha_third);
+        alpha_new.created_at = base_time - chrono::Duration::minutes(10);
+        let mut beta_newest = diff_snapshots(&beta_first, &beta_second);
+        beta_newest.created_at = base_time;
+        let mut cross_source = diff_snapshots(&beta_first, &alpha_third);
+        cross_source.created_at = base_time + chrono::Duration::minutes(5);
+
+        store.save_change_set(&alpha_old).await.unwrap();
+        store.save_change_set(&alpha_new).await.unwrap();
+        store.save_change_set(&beta_newest).await.unwrap();
+        store.save_change_set(&cross_source).await.unwrap();
+
+        // Prefers the requested after_snapshot_id when owned by alpha_source.
+        assert_eq!(
+            store
+                .latest_change_set_for_source(alpha_source, Some(alpha_second.id))
+                .await
+                .unwrap(),
+            Some(alpha_old.clone())
+        );
+
+        // Falls back to newest valid change set for alpha_source (ignoring newer cross-source & beta_source).
+        assert_eq!(
+            store
+                .latest_change_set_for_source(alpha_source, None)
+                .await
+                .unwrap(),
+            Some(alpha_new.clone())
+        );
+        assert_eq!(
+            store
+                .latest_change_set_for_source(alpha_source, Some(Uuid::new_v4()))
+                .await
+                .unwrap(),
+            Some(alpha_new.clone())
+        );
+        // Requesting beta_source's snapshot while querying alpha_source must not leak beta_source's change set.
+        assert_eq!(
+            store
+                .latest_change_set_for_source(alpha_source, Some(beta_second.id))
+                .await
+                .unwrap(),
+            Some(alpha_new)
+        );
+        // Source with no change sets returns None even when other sources have change sets.
+        assert_eq!(
+            store
+                .latest_change_set_for_source(empty_source, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .latest_change_set_for_source(empty_source, Some(beta_second.id))
+                .await
+                .unwrap(),
+            None
         );
     }
 

@@ -930,6 +930,7 @@ pub(super) async fn run(
         native_turn_id: turn_id,
         native_messages: items.messages,
         native_approvals: receipts,
+        db_graph: None,
     })
 }
 

@@ -26,6 +26,8 @@ use super::definition::{
     DocumentOutlineRequest, DocumentOutlineResult, LanguageServiceStatus, SourcePosition,
     warmup_sources,
 };
+#[cfg(any(test, not(feature = "mac-app-store")))]
+use super::files::RootIdentity;
 use super::files::{
     MAX_FILE_BYTES, NewEntryKind, Repository, compare_file_names, compare_relative_paths,
     create_review_entry, delete_review_entry, move_review_entry, open_nested_directory,
@@ -179,6 +181,291 @@ impl ReviewState {
         let catalog = ProjectCatalog::load(&file).ok()?;
         catalog.authorizes_path(&requested).then_some(requested)
     }
+
+    /// Binds a caller-supplied path to an immutable authorized code project snapshot
+    /// (`project_id`, `canonical_root`, and `RootIdentity`) after verifying membership
+    /// in the active project (or its git worktrees) or a saved `ProjectCatalog` entry.
+    /// Fail-closed: returns `None` if `path` is outside authorized workspaces.
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) fn bind_authorized_project_for_path(
+        &self,
+        app: &AppHandle,
+        path: &Path,
+    ) -> Option<BoundCodeProject> {
+        let catalog_file = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join("code-review-projects.json"));
+        self.bind_authorized_project_for_path_with_catalog(catalog_file.as_deref(), path)
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    fn bind_authorized_project_for_path_with_catalog(
+        &self,
+        catalog_file: Option<&Path>,
+        path: &Path,
+    ) -> Option<BoundCodeProject> {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(raw) = path.to_str()
+            && !local_workspace_path(raw)
+        {
+            return None;
+        }
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let canonical_input = std::fs::canonicalize(path).ok()?;
+
+        if let Ok(Some(active)) = self.current()
+            && let Some(bound) = bind_against_active_project(&active, &canonical_input)
+        {
+            return Some(bound);
+        }
+
+        let file = catalog_file?;
+        bind_against_project_catalog(file, &canonical_input)
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundCodeProject {
+    pub(crate) project_id: Uuid,
+    pub(crate) canonical_root: PathBuf,
+    pub(crate) root_identity: RootIdentity,
+}
+
+#[cfg(test)]
+impl BoundCodeProject {
+    pub(crate) fn bind_for_test(project_id: Uuid, root: &Path) -> Result<Self, String> {
+        let canonical_root = std::fs::canonicalize(root).map_err(|_| UNAVAILABLE.to_owned())?;
+        let (_directory, root_identity) = Repository::open_directory(&canonical_root, None)?;
+        Ok(Self {
+            project_id,
+            canonical_root,
+            root_identity,
+        })
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn bind_against_active_project(
+    active: &Project,
+    canonical_input: &Path,
+) -> Option<BoundCodeProject> {
+    let active_dir = active.directory().ok()?;
+    let active_canonical = active.root.canonicalize().ok()?;
+    let project_id = active.info.saved_project_id.unwrap_or(active.info.id);
+
+    let git_info = open_git(&active_dir, &active.root).ok().and_then(|repo| {
+        let common = repo.commondir().canonicalize().ok()?;
+        let worktrees = review_worktrees_for_binding(&repo);
+        Some((common, worktrees))
+    });
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some((_, ref worktrees)) = git_info {
+        for wt in worktrees {
+            if let Ok(wt_canonical) = PathBuf::from(&wt.path).canonicalize()
+                && canonical_input.starts_with(&wt_canonical)
+            {
+                candidates.push(wt_canonical);
+            }
+        }
+    }
+    if canonical_input.starts_with(&active_canonical) {
+        candidates.push(active_canonical.clone());
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .components()
+            .count()
+            .cmp(&left.components().count())
+            .then_with(|| left.cmp(right))
+    });
+    candidates.dedup();
+
+    for resolved_root in candidates {
+        let Ok((dir, root_identity)) = Repository::open_directory(&resolved_root, None) else {
+            continue;
+        };
+        if resolved_root == active_canonical {
+            let opened_folder = ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+            if opened_folder.stable_key() != active.folder.stable_key() {
+                continue;
+            }
+            return Some(BoundCodeProject {
+                project_id,
+                canonical_root: resolved_root,
+                root_identity,
+            });
+        }
+        if let Some((ref active_common, _)) = git_info
+            && let Ok(wt_repo) = open_git(&dir, &resolved_root)
+            && wt_repo.commondir().canonicalize().ok().as_ref() == Some(active_common)
+        {
+            return Some(BoundCodeProject {
+                project_id,
+                canonical_root: resolved_root,
+                root_identity,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Deserialize)]
+struct CatalogProjectIdIndex {
+    #[serde(default)]
+    projects: Vec<CatalogProjectIdRow>,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Deserialize)]
+struct CatalogProjectIdRow {
+    id: Uuid,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+enum CatalogBindCandidate {
+    Direct {
+        resolved_root: PathBuf,
+        project_id: Uuid,
+        verified_key: StableFolderKey,
+    },
+    Worktree {
+        resolved_root: PathBuf,
+        project_id: Uuid,
+        saved_common: PathBuf,
+    },
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+impl CatalogBindCandidate {
+    fn resolved_root(&self) -> &Path {
+        match self {
+            Self::Direct { resolved_root, .. } | Self::Worktree { resolved_root, .. } => {
+                resolved_root.as_path()
+            }
+        }
+    }
+
+    const fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct { .. })
+    }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn bind_against_project_catalog(
+    catalog_file: &Path,
+    canonical_input: &Path,
+) -> Option<BoundCodeProject> {
+    let saved_projects: Vec<SavedProject> = {
+        let _lock = CATALOG_LOCK.lock().ok()?;
+        let catalog = ProjectCatalog::load(catalog_file).ok()?;
+        let index: CatalogProjectIdIndex =
+            serde_json::from_value(serde_json::to_value(&catalog).ok()?).ok()?;
+        index
+            .projects
+            .into_iter()
+            .filter_map(|row| catalog.get(row.id).ok().cloned())
+            .collect()
+    };
+
+    let mut candidates: Vec<CatalogBindCandidate> = Vec::new();
+    for saved in saved_projects {
+        let Ok((saved_dir, verified_folder)) = saved.open_directory() else {
+            continue;
+        };
+        let Ok(saved_canonical) = saved.root.canonicalize() else {
+            continue;
+        };
+        if canonical_input.starts_with(&saved_canonical) {
+            candidates.push(CatalogBindCandidate::Direct {
+                resolved_root: saved_canonical.clone(),
+                project_id: saved.id,
+                verified_key: verified_folder.stable_key(),
+            });
+        }
+        if let Ok(repo) = open_git(&saved_dir, &saved.root)
+            && let Ok(saved_common) = repo.commondir().canonicalize()
+        {
+            for wt in review_worktrees_for_binding(&repo) {
+                if let Ok(wt_canonical) = PathBuf::from(&wt.path).canonicalize()
+                    && wt_canonical != saved_canonical
+                    && canonical_input.starts_with(&wt_canonical)
+                {
+                    candidates.push(CatalogBindCandidate::Worktree {
+                        resolved_root: wt_canonical,
+                        project_id: saved.id,
+                        saved_common: saved_common.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|left, right| {
+        right
+            .resolved_root()
+            .components()
+            .count()
+            .cmp(&left.resolved_root().components().count())
+            .then_with(|| right.is_direct().cmp(&left.is_direct()))
+            .then_with(|| left.resolved_root().cmp(right.resolved_root()))
+    });
+
+    for candidate in candidates {
+        match candidate {
+            CatalogBindCandidate::Direct {
+                resolved_root,
+                project_id,
+                verified_key,
+            } => {
+                let Ok((dir, root_identity)) = Repository::open_directory(&resolved_root, None)
+                else {
+                    continue;
+                };
+                let opened_folder =
+                    ProjectFolderIdentity::from_directory(&dir, root_identity.clone());
+                if opened_folder.stable_key() != verified_key {
+                    continue;
+                }
+                return Some(BoundCodeProject {
+                    project_id,
+                    canonical_root: resolved_root,
+                    root_identity,
+                });
+            }
+            CatalogBindCandidate::Worktree {
+                resolved_root,
+                project_id,
+                saved_common,
+            } => {
+                let Ok((dir, root_identity)) = Repository::open_directory(&resolved_root, None)
+                else {
+                    continue;
+                };
+                if let Ok(wt_repo) = open_git(&dir, &resolved_root)
+                    && wt_repo.commondir().canonicalize().ok().as_ref() == Some(&saved_common)
+                {
+                    return Some(BoundCodeProject {
+                        project_id,
+                        canonical_root: resolved_root,
+                        root_identity,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 static CATALOG_LOCK: Mutex<()> = Mutex::new(());
@@ -581,8 +868,7 @@ impl ReviewState {
             .filter(|project| project.info.id == id || project.info.saved_project_id == Some(id)))
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
+    #[cfg(all(test, not(feature = "mac-app-store")))]
     pub(super) fn activate_for_test(&self, root: PathBuf) -> Result<Uuid, String> {
         let project = Project::open(root)?;
         let id = project.info.id;
@@ -615,6 +901,16 @@ pub(super) fn open_scannable_project(
     };
     let (directory, _) = saved.open_directory()?;
     let paths = super::file_index::FileIndex::new(saved.root)
+        .snapshot()
+        .paths;
+    Ok(ScannableProject { directory, paths })
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(super) fn open_bound_project(bound: &BoundCodeProject) -> Result<ScannableProject, String> {
+    let (directory, _) =
+        Repository::open_directory(&bound.canonical_root, Some(&bound.root_identity))?;
+    let paths = super::file_index::FileIndex::new(bound.canonical_root.clone())
         .snapshot()
         .paths;
     Ok(ScannableProject { directory, paths })
@@ -1695,6 +1991,20 @@ fn compute_git_sync_status(repo: &git2::Repository, head: &GitHead) -> GitSyncSt
 }
 
 fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
+    collect_review_worktrees(repo, true)
+}
+
+/// Worktree enumeration for authorization/binding checks. Skips the per-worktree ahead/behind
+/// commit-graph walk, which is only needed for display.
+#[cfg(not(feature = "mac-app-store"))]
+fn review_worktrees_for_binding(repo: &git2::Repository) -> Vec<ReviewWorktree> {
+    collect_review_worktrees(repo, false)
+}
+
+fn collect_review_worktrees(
+    repo: &git2::Repository,
+    compute_ahead_behind: bool,
+) -> Vec<ReviewWorktree> {
     let Some(current) = repo.workdir().and_then(|path| path.canonicalize().ok()) else {
         return Vec::new();
     };
@@ -1707,7 +2017,11 @@ fn review_worktrees(repo: &git2::Repository) -> Vec<ReviewWorktree> {
             return None;
         }
         let head = GitHead::load(candidate).ok()?;
-        let (ahead, behind) = worktree_ahead_behind(candidate, &head);
+        let (ahead, behind) = if compute_ahead_behind {
+            worktree_ahead_behind(candidate, &head)
+        } else {
+            Default::default()
+        };
         Some(ReviewWorktree {
             path: path.to_str()?.to_owned(),
             name: path.file_name()?.to_string_lossy().into_owned(),
@@ -4867,5 +5181,213 @@ mod tests {
         let original = Project::from_directory(root.clone(), &directory, folder).unwrap();
         let after_reboot = Project::from_directory(root, &directory, mutated_folder).unwrap();
         assert_eq!(original.info.key, after_reboot.info.key);
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn bind_authorized_project_validates_active_worktrees_and_catalog_fail_closed() {
+        let workspace = tempfile::tempdir().unwrap();
+        let active_dir = workspace.path().join("active-repo");
+        let saved_dir = workspace.path().join("saved-proj");
+        let rogue_dir = workspace.path().join("rogue-outside");
+        let worktree_dir = workspace.path().join("active-wt");
+        let catalog_file = workspace.path().join("code-review-projects.json");
+
+        fs::create_dir_all(active_dir.join("src")).unwrap();
+        fs::create_dir_all(saved_dir.join("models")).unwrap();
+        fs::create_dir_all(&rogue_dir).unwrap();
+
+        // Initialize git repo + initial commit + linked worktree for active_dir.
+        let repo = git2::Repository::init(&active_dir).unwrap();
+        fs::write(active_dir.join("src/app.ts"), "export const x = 1;\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("src/app.ts")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let commit_id = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let commit = repo.find_commit(commit_id).unwrap();
+        let branch = repo.branch("feature-wt", &commit, false).unwrap();
+        let mut wt_opts = git2::WorktreeAddOptions::new();
+        wt_opts.reference(Some(branch.get()));
+        repo.worktree("feature-wt", &worktree_dir, Some(&wt_opts))
+            .unwrap();
+
+        // Register saved_dir in ProjectCatalog.
+        let (saved_repo_dir, saved_ident) = Repository::open_directory(&saved_dir, None).unwrap();
+        let saved_folder = ProjectFolderIdentity::from_directory(&saved_repo_dir, saved_ident);
+        let mut catalog = ProjectCatalog::default();
+        let saved_entry = catalog
+            .register(&saved_dir, &saved_folder, "saved-key", None)
+            .unwrap();
+        catalog.save(&catalog_file).unwrap();
+
+        let review = ReviewState::default();
+        let active_id = review.activate_for_test(active_dir.clone()).unwrap();
+
+        // Active root and nested subdirectory bind to active project.
+        let bound_active = review
+            .bind_authorized_project_for_path_with_catalog(
+                Some(&catalog_file),
+                &active_dir.join("src"),
+            )
+            .expect("active subdir should bind");
+        assert_eq!(bound_active.project_id, active_id);
+        assert_eq!(
+            bound_active.canonical_root,
+            active_dir.canonicalize().unwrap()
+        );
+
+        // Active git worktree binds to worktree canonical root (not parent).
+        let bound_wt = review
+            .bind_authorized_project_for_path_with_catalog(Some(&catalog_file), &worktree_dir)
+            .expect("active worktree should bind");
+        assert_eq!(bound_wt.project_id, active_id);
+        assert_eq!(
+            bound_wt.canonical_root,
+            worktree_dir.canonicalize().unwrap()
+        );
+        assert_ne!(bound_wt.root_identity, bound_active.root_identity);
+
+        // Saved catalog project binds even when not active.
+        let bound_saved = review
+            .bind_authorized_project_for_path_with_catalog(
+                Some(&catalog_file),
+                &saved_dir.join("models"),
+            )
+            .expect("saved catalog project should bind");
+        assert_eq!(bound_saved.project_id, saved_entry.id);
+        assert_eq!(
+            bound_saved.canonical_root,
+            saved_dir.canonicalize().unwrap()
+        );
+
+        // Unauthorized directory fails closed.
+        assert!(
+            review
+                .bind_authorized_project_for_path_with_catalog(Some(&catalog_file), &rogue_dir)
+                .is_none()
+        );
+        // Parent directory traversal fails closed.
+        assert!(
+            review
+                .bind_authorized_project_for_path_with_catalog(
+                    Some(&catalog_file),
+                    &active_dir.join("..").join("rogue-outside"),
+                )
+                .is_none()
+        );
+        // Symlink inside active project pointing outside fails closed.
+        #[cfg(unix)]
+        {
+            let escape_link = active_dir.join("escape");
+            std::os::unix::fs::symlink(&rogue_dir, &escape_link).unwrap();
+            assert!(
+                review
+                    .bind_authorized_project_for_path_with_catalog(
+                        Some(&catalog_file),
+                        &escape_link,
+                    )
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn open_bound_project_stays_pinned_across_active_project_switch_and_rejects_root_swap() {
+        let workspace = tempfile::tempdir().unwrap();
+        let proj_a = workspace.path().join("project-a");
+        let proj_b = workspace.path().join("project-b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::write(proj_a.join("a.sql"), "SELECT 1;\n").unwrap();
+        fs::write(proj_b.join("b.sql"), "SELECT 2;\n").unwrap();
+
+        let review = ReviewState::default();
+        let id_a = review.activate_for_test(proj_a.clone()).unwrap();
+        let bound_a = review
+            .bind_authorized_project_for_path_with_catalog(None, &proj_a)
+            .expect("bind project A");
+        assert_eq!(bound_a.project_id, id_a);
+
+        // Switch active UI project to Project B.
+        let _id_b = review.activate_for_test(proj_b.clone()).unwrap();
+
+        // open_bound_project MUST still open Project A, never Project B!
+        let scannable = open_bound_project(&bound_a).expect("open pinned project A");
+        assert!(scannable.paths.contains(&"a.sql".to_owned()));
+        assert!(!scannable.paths.contains(&"b.sql".to_owned()));
+
+        // Replacing Project A's directory on disk changes its RootIdentity -> fail closed.
+        let moved_a = workspace.path().join("project-a-moved");
+        fs::rename(&proj_a, &moved_a).unwrap();
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::write(proj_a.join("spoof.sql"), "SELECT 3;\n").unwrap();
+        assert!(open_bound_project(&bound_a).is_err());
+    }
+
+    #[cfg(not(feature = "mac-app-store"))]
+    #[test]
+    fn bind_authorized_project_supports_linked_worktree_of_non_active_catalog_project() {
+        let workspace = tempfile::tempdir().unwrap();
+        let proj_a = workspace.path().join("proj-a");
+        let proj_a_wt = workspace.path().join("proj-a-wt");
+        let proj_b = workspace.path().join("proj-b");
+        let catalog_file = workspace.path().join("code-review-projects.json");
+
+        fs::create_dir_all(proj_a.join("src")).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        // Initialize Project A as a Git repo with a linked worktree outside proj_a.
+        let repo = git2::Repository::init(&proj_a).unwrap();
+        fs::write(proj_a.join("src/orders.sql"), "SELECT * FROM orders;\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("src/orders.sql")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let commit_id = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let commit = repo.find_commit(commit_id).unwrap();
+        let branch = repo.branch("wt-branch", &commit, false).unwrap();
+        let mut wt_opts = git2::WorktreeAddOptions::new();
+        wt_opts.reference(Some(branch.get()));
+        repo.worktree("wt-branch", &proj_a_wt, Some(&wt_opts))
+            .unwrap();
+
+        // Register Project A in ProjectCatalog, then activate Project B in ReviewState.
+        let (proj_a_dir, proj_a_ident) = Repository::open_directory(&proj_a, None).unwrap();
+        let proj_a_folder = ProjectFolderIdentity::from_directory(&proj_a_dir, proj_a_ident);
+        let mut catalog = ProjectCatalog::default();
+        let saved_a = catalog
+            .register(&proj_a, &proj_a_folder, "proj-a-key", None)
+            .unwrap();
+        catalog.save(&catalog_file).unwrap();
+
+        let review = ReviewState::default();
+        let _active_b = review.activate_for_test(proj_b).unwrap();
+
+        // Linked worktree (and its subdirectory) of non-active catalog Project A must bind directly.
+        let bound_wt = review
+            .bind_authorized_project_for_path_with_catalog(Some(&catalog_file), &proj_a_wt)
+            .expect("linked worktree of non-active catalog project should bind");
+        assert_eq!(bound_wt.project_id, saved_a.id);
+        assert_eq!(bound_wt.canonical_root, proj_a_wt.canonicalize().unwrap());
+
+        let bound_wt_sub = review
+            .bind_authorized_project_for_path_with_catalog(
+                Some(&catalog_file),
+                &proj_a_wt.join("src"),
+            )
+            .expect("subdir inside linked worktree of non-active catalog project should bind");
+        assert_eq!(bound_wt_sub.project_id, saved_a.id);
+        assert_eq!(bound_wt_sub.canonical_root, bound_wt.canonical_root);
+        assert_eq!(bound_wt_sub.root_identity, bound_wt.root_identity);
     }
 }

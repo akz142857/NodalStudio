@@ -1,6 +1,13 @@
 //! Read-only in-memory indexer linking code/SQL assets to real database tables
 //! in the current snapshot. Never persists source code text or comments to disk.
 
+#[cfg(any(test, not(feature = "mac-app-store")))]
+use std::{
+    collections::VecDeque,
+    path::{Component, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, UNIX_EPOCH},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::ControlFlow,
@@ -8,9 +15,13 @@ use std::{
     sync::OnceLock,
 };
 
+#[cfg(any(test, not(feature = "mac-app-store")))]
+use extension_model::LineageConfidence;
 use regex::Regex;
 use schema_model::{DatabaseSnapshot, DatabaseType, ObjectKey};
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, not(feature = "mac-app-store")))]
+use sha2::{Digest, Sha256};
 use snapshot_store::LocalSnapshotStore;
 use sqlparser::{
     ast::{
@@ -25,14 +36,338 @@ use uuid::Uuid;
 
 use crate::AppState;
 
+#[cfg(any(test, not(feature = "mac-app-store")))]
+use super::files::{Repository, RootIdentity, open_nested_directory};
 use super::files::{read_nested, review_relative_path};
+#[cfg(any(test, not(feature = "mac-app-store")))]
+use super::review::{BoundCodeProject, open_bound_project};
 use super::review::{ReviewState, ScannableProject, UNAVAILABLE, open_scannable_project};
 
 const MAX_SCANNED_FILES: usize = 600;
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const MAX_LINKS: usize = 800;
+/// Link cap for the cached detailed (MCP) scan. It is shared by every table lookup against
+/// the same project, so it is deliberately larger than the per-request UI cap.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+const MAX_DETAILED_LINKS: usize = 5_000;
 const MAX_TERMS_PER_LINK: usize = 6;
 const MAX_TERM_CHARS: usize = 24;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+const MAX_CACHED_CODE_LINK_ENTRIES: usize = 16;
+#[cfg(any(test, not(feature = "mac-app-store")))]
+const CODE_LINK_CACHE_TTL: Duration = Duration::from_mins(1);
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CodeRefSourceKind {
+    Sql,
+    Orm,
+    EmbeddedSql,
+}
+
+/// Comment-free, snippet-free structural link from a database table to a project-relative
+/// code or SQL file for read-only MCP consumption. Never contains `terms`, comments,
+/// SQL snippets, source lines, or absolute paths.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DetailedCodeTableLink {
+    pub table_key: String,
+    pub file_path: String,
+    pub symbol: Option<String>,
+    pub source_kind: CodeRefSourceKind,
+    pub confidence: LineageConfidence,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodeLinksCacheKey {
+    root_identity: RootIdentity,
+    canonical_root_sha256: [u8; 32],
+    workspace_digest: String,
+    snapshot_id: Uuid,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+struct CachedCodeLinksEntry {
+    cached_at: Instant,
+    scan: CodeTableLinkScan,
+}
+
+/// Result of a detailed project scan. `truncated` is true when candidate files or links were
+/// dropped because of the scan caps, so an empty result for a table is not authoritative.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CodeTableLinkScan {
+    pub(crate) links: Vec<DetailedCodeTableLink>,
+    pub(crate) truncated: bool,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+struct CodeLinksLruCache {
+    generation: u64,
+    order: VecDeque<CodeLinksCacheKey>,
+    entries: HashMap<CodeLinksCacheKey, CachedCodeLinksEntry>,
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+impl CodeLinksLruCache {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| {
+            now.saturating_duration_since(entry.cached_at) < CODE_LINK_CACHE_TTL
+        });
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+
+    fn get(&mut self, key: &CodeLinksCacheKey, now: Instant) -> Option<CodeTableLinkScan> {
+        self.prune_expired(now);
+        let scan = self.entries.get(key)?.scan.clone();
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(scan)
+    }
+
+    fn insert(&mut self, key: CodeLinksCacheKey, scan: CodeTableLinkScan, now: Instant) {
+        self.prune_expired(now);
+        if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+            self.order.remove(pos);
+        } else {
+            while self.entries.len() >= MAX_CACHED_CODE_LINK_ENTRIES {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            CachedCodeLinksEntry {
+                cached_at: now,
+                scan,
+            },
+        );
+    }
+
+    fn insert_if_generation(
+        &mut self,
+        expected_generation: u64,
+        key: CodeLinksCacheKey,
+        scan: CodeTableLinkScan,
+        now: Instant,
+    ) -> bool {
+        if self.generation != expected_generation {
+            return false;
+        }
+        self.insert(key, scan, now);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.order.clear();
+        self.entries.clear();
+    }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+static CODE_LINKS_CACHE: LazyLock<Mutex<CodeLinksLruCache>> =
+    LazyLock::new(|| Mutex::new(CodeLinksLruCache::new()));
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) fn clear_code_table_links_cache() {
+    if let Ok(mut cache) = CODE_LINKS_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+/// Queries pre-scope, comment-free, sensitive-file-filtered structural code-table links
+/// for an immutably bound authorized project and database snapshot, backed by a bounded
+/// in-memory LRU cache (16 entries, 60s TTL).
+#[cfg(all(test, not(feature = "mac-app-store")))]
+pub(crate) async fn query_cached_code_table_links(
+    bound: &BoundCodeProject,
+    snapshot: &DatabaseSnapshot,
+) -> Result<Vec<DetailedCodeTableLink>, String> {
+    query_cached_code_table_link_scan(bound, snapshot)
+        .await
+        .map(|scan| scan.links)
+}
+
+/// Like [`query_cached_code_table_links`], but also reports whether the scan hit its caps.
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) async fn query_cached_code_table_link_scan(
+    bound: &BoundCodeProject,
+    snapshot: &DatabaseSnapshot,
+) -> Result<CodeTableLinkScan, String> {
+    let bound = bound.clone();
+    let snapshot_id = snapshot.id;
+    let lookup = TableLookup::from_snapshot(snapshot);
+    let captured_generation = CODE_LINKS_CACHE.lock().ok().map(|cache| cache.generation);
+    tokio::task::spawn_blocking(move || {
+        // Always re-verify the bound project directory (O_NOFOLLOW + RootIdentity) before
+        // serving from cache or scanning, so replaced/deleted directories fail closed.
+        if lookup.is_empty() {
+            let _ = Repository::open_directory(&bound.canonical_root, Some(&bound.root_identity))?;
+            return Ok(CodeTableLinkScan::default());
+        }
+        let scannable = open_bound_project(&bound)?;
+        let (candidates, candidates_truncated) = detailed_candidate_files(&scannable);
+        let canonical_root_sha256: [u8; 32] =
+            Sha256::digest(bound.canonical_root.as_os_str().as_encoded_bytes()).into();
+        let workspace_digest = compute_workspace_digest(&scannable.directory, &candidates);
+        let cache_key = CodeLinksCacheKey {
+            root_identity: bound.root_identity.clone(),
+            canonical_root_sha256,
+            workspace_digest,
+            snapshot_id,
+        };
+        let now = Instant::now();
+        if let Some(expected_generation) = captured_generation
+            && let Ok(mut cache) = CODE_LINKS_CACHE.lock()
+            && cache.generation == expected_generation
+            && let Some(hit) = cache.get(&cache_key, now)
+        {
+            return Ok(hit);
+        }
+
+        let (links, links_truncated) =
+            scan_scannable_project_detailed(&scannable.directory, &candidates, &lookup);
+        let scan = CodeTableLinkScan {
+            links,
+            truncated: candidates_truncated || links_truncated,
+        };
+        if let Some(expected_generation) = captured_generation
+            && let Ok(mut cache) = CODE_LINKS_CACHE.lock()
+        {
+            cache.insert_if_generation(
+                expected_generation,
+                cache_key,
+                scan.clone(),
+                Instant::now(),
+            );
+        }
+        Ok(scan)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE.to_owned())?
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+pub(crate) fn is_sensitive_code_path(rel_path: &str) -> bool {
+    const SENSITIVE_STEM_SUFFIXES: [&str; 6] = [
+        "_secret",
+        "_secrets",
+        "_credentials",
+        "-secret",
+        "-secrets",
+        "-credentials",
+    ];
+    if crate::commands::project_context::is_sensitive_relative_path(rel_path) {
+        return true;
+    }
+    if rel_path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "secret" | ".secret" | "secrets" | ".secrets" | "credentials" | ".env"
+        ) || lower.starts_with(".env.")
+            || lower.contains("service-account")
+            || lower.contains("service_account")
+    }) {
+        return true;
+    }
+    Path::new(rel_path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            let lower = stem.to_ascii_lowercase();
+            SENSITIVE_STEM_SUFFIXES
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+                || lower.contains("private_key")
+                || lower.contains("private-key")
+        })
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn is_safe_mcp_relative_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path.contains('\\')
+        || Path::new(rel_path).is_absolute()
+        || Path::new(rel_path)
+            .components()
+            .any(|comp| !matches!(comp, Component::Normal(_)))
+    {
+        return false;
+    }
+    if review_relative_path(rel_path, false).is_err() {
+        return false;
+    }
+    !is_sensitive_code_path(rel_path)
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn cap_mtime_sig(meta: &cap_std::fs::Metadata) -> (u64, u32) {
+    meta.modified()
+        .ok()
+        .and_then(|ts| ts.into_std().duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |dur| (dur.as_secs(), dur.subsec_nanos()))
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn compute_workspace_digest(directory: &Repository, candidates: &[(&str, FileKind)]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"scannable-v1\0");
+    hasher.update((candidates.len() as u64).to_le_bytes());
+
+    let mut dir_cache: HashMap<PathBuf, Option<cap_std::fs::Dir>> = HashMap::new();
+    for &(rel_path, _) in candidates {
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"\0");
+        let Ok(validated_rel) = review_relative_path(rel_path, false) else {
+            hasher.update([0u8]);
+            continue;
+        };
+        let Some(file_name) = validated_rel.file_name() else {
+            hasher.update([0u8]);
+            continue;
+        };
+        let parent = validated_rel.parent().unwrap_or_else(|| Path::new(""));
+        let meta = if parent.as_os_str().is_empty() {
+            directory.dir.symlink_metadata(file_name).ok()
+        } else {
+            let parent_dir = dir_cache
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| open_nested_directory(&directory.dir, parent).ok())
+                .as_ref();
+            parent_dir.and_then(|dir| dir.symlink_metadata(file_name).ok())
+        };
+        if let Some(meta) = meta
+            && meta.is_file()
+        {
+            let (secs, nanos) = cap_mtime_sig(&meta);
+            hasher.update([1u8]);
+            hasher.update(meta.len().to_le_bytes());
+            hasher.update(secs.to_le_bytes());
+            hasher.update(nanos.to_le_bytes());
+        } else {
+            hasher.update([0u8]);
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -336,16 +671,126 @@ fn scan_scannable_project(
     links
 }
 
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn detailed_candidate_files(scannable: &ScannableProject) -> (Vec<(&str, FileKind)>, bool) {
+    let mut candidates: Vec<(u8, &str, FileKind)> = scannable
+        .paths
+        .iter()
+        .filter(|path| is_safe_mcp_relative_path(path))
+        .filter_map(|path| {
+            let kind = classify_file(path)?;
+            Some((file_priority(path, kind), path.as_str(), kind))
+        })
+        .collect();
+    candidates.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+    let truncated = candidates.len() > MAX_SCANNED_FILES;
+    let candidates = candidates
+        .into_iter()
+        .take(MAX_SCANNED_FILES)
+        .map(|(_, path, kind)| (path, kind))
+        .collect();
+    (candidates, truncated)
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn scan_scannable_project_detailed(
+    directory: &Repository,
+    candidates: &[(&str, FileKind)],
+    lookup: &TableLookup,
+) -> (Vec<DetailedCodeTableLink>, bool) {
+    let mut links = Vec::new();
+    let mut truncated = false;
+    for &(rel_path, kind) in candidates {
+        if links.len() >= MAX_DETAILED_LINKS {
+            truncated = true;
+            break;
+        }
+        if !is_safe_mcp_relative_path(rel_path) {
+            continue;
+        }
+        let Ok(validated_rel) = review_relative_path(rel_path, false) else {
+            continue;
+        };
+        let Ok(content) = read_nested(&directory.dir, &validated_rel, MAX_FILE_BYTES) else {
+            continue;
+        };
+        if content.contains('\0') {
+            continue;
+        }
+        let mut acc = FileLinkAccumulator::new_detailed(rel_path);
+        match kind {
+            FileKind::Sql => collect_sql_file(&content, lookup, &mut acc),
+            FileKind::Code(lang) => collect_code_file(&content, lang, lookup, &mut acc),
+        }
+        for link in acc.finish_detailed() {
+            if !is_safe_mcp_relative_path(&link.file_path) {
+                continue;
+            }
+            if links.len() >= MAX_DETAILED_LINKS {
+                truncated = true;
+                break;
+            }
+            links.push(link);
+        }
+    }
+    links.sort_by(|left, right| {
+        left.file_path
+            .cmp(&right.file_path)
+            .then_with(|| left.table_key.cmp(&right.table_key))
+    });
+    (links, truncated)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchOrigin {
+    OrmDeclared,
+    OrmConvention,
+    SqlAst,
+    SqlLexical,
+    EmbeddedSql,
+}
+
+impl MatchOrigin {
+    const fn is_orm(self) -> bool {
+        matches!(self, Self::OrmDeclared | Self::OrmConvention)
+    }
+
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    const fn rank(self) -> u8 {
+        match self {
+            Self::OrmDeclared => 5,
+            Self::SqlAst => 4,
+            Self::OrmConvention => 3,
+            Self::SqlLexical => 2,
+            Self::EmbeddedSql => 1,
+        }
+    }
+
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    const fn source_and_confidence(self) -> (CodeRefSourceKind, LineageConfidence) {
+        match self {
+            Self::OrmDeclared => (CodeRefSourceKind::Orm, LineageConfidence::Declared),
+            Self::OrmConvention => (CodeRefSourceKind::Orm, LineageConfidence::Convention),
+            Self::SqlAst => (CodeRefSourceKind::Sql, LineageConfidence::Declared),
+            Self::SqlLexical => (CodeRefSourceKind::Sql, LineageConfidence::Inferred),
+            Self::EmbeddedSql => (CodeRefSourceKind::EmbeddedSql, LineageConfidence::Inferred),
+        }
+    }
+}
+
 #[derive(Default)]
 struct LinkDraft {
     symbol: Option<String>,
     symbol_from_orm: bool,
     comment_terms: Vec<String>,
     symbol_terms: Vec<String>,
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    best_origin: Option<MatchOrigin>,
 }
 
 struct FileLinkAccumulator<'a> {
     file_path: &'a str,
+    collect_terms: bool,
     file_stem_terms: Vec<String>,
     by_table: BTreeMap<String, LinkDraft>,
 }
@@ -354,7 +799,18 @@ impl<'a> FileLinkAccumulator<'a> {
     fn new(file_path: &'a str) -> Self {
         Self {
             file_path,
+            collect_terms: true,
             file_stem_terms: extract_file_stem_terms(file_path),
+            by_table: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    fn new_detailed(file_path: &'a str) -> Self {
+        Self {
+            file_path,
+            collect_terms: false,
+            file_stem_terms: Vec::new(),
             by_table: BTreeMap::new(),
         }
     }
@@ -363,22 +819,34 @@ impl<'a> FileLinkAccumulator<'a> {
         &mut self,
         key: &ObjectKey,
         symbol: Option<String>,
-        from_orm: bool,
+        origin: MatchOrigin,
         comment_terms: &[String],
     ) {
         let Some(table_key) = table_key_json(key) else {
             return;
         };
+        let from_orm = origin.is_orm();
         let draft = self.by_table.entry(table_key).or_default();
+        #[cfg(any(test, not(feature = "mac-app-store")))]
+        if draft
+            .best_origin
+            .is_none_or(|prev| origin.rank() > prev.rank())
+        {
+            draft.best_origin = Some(origin);
+        }
         if let Some(sym) = symbol {
             let should_replace = draft.symbol.is_none() || (from_orm && !draft.symbol_from_orm);
             if should_replace {
                 draft.symbol = Some(sym.clone());
                 draft.symbol_from_orm = from_orm;
             }
-            draft.symbol_terms.extend(extract_identifier_terms(&sym));
+            if self.collect_terms {
+                draft.symbol_terms.extend(extract_identifier_terms(&sym));
+            }
         }
-        draft.comment_terms.extend(comment_terms.iter().cloned());
+        if self.collect_terms {
+            draft.comment_terms.extend(comment_terms.iter().cloned());
+        }
     }
 
     fn finish(self) -> Vec<CodeTableLink> {
@@ -403,6 +871,26 @@ impl<'a> FileLinkAccumulator<'a> {
                     file_path: self.file_path.to_owned(),
                     terms,
                     symbol: draft.symbol,
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(any(test, not(feature = "mac-app-store")))]
+    fn finish_detailed(self) -> Vec<DetailedCodeTableLink> {
+        self.by_table
+            .into_iter()
+            .map(|(table_key, draft)| {
+                let (source_kind, confidence) = draft
+                    .best_origin
+                    .unwrap_or(MatchOrigin::EmbeddedSql)
+                    .source_and_confidence();
+                DetailedCodeTableLink {
+                    table_key,
+                    file_path: self.file_path.to_owned(),
+                    symbol: draft.symbol,
+                    source_kind,
+                    confidence,
                 }
             })
             .collect()
@@ -581,27 +1069,44 @@ fn advance_dollar_quoted(text: &str, start: usize) -> Option<usize> {
 
 fn extract_sql_file(file_path: &str, contents: &str, lookup: &TableLookup) -> Vec<CodeTableLink> {
     let mut acc = FileLinkAccumulator::new(file_path);
-    for segment in split_sql_segments(contents) {
-        let tables = extract_sql_tables_with_fallback(&segment.sql, lookup);
-        if tables.is_empty() {
-            continue;
-        }
-        let comment_terms = extract_comment_terms(&segment.leading_comments);
-        for key in tables {
-            acc.record(&key, None, false, &comment_terms);
-        }
-    }
+    collect_sql_file(contents, lookup, &mut acc);
     acc.finish()
 }
 
-fn extract_sql_tables_with_fallback(sql: &str, lookup: &TableLookup) -> Vec<ObjectKey> {
+fn collect_sql_file(contents: &str, lookup: &TableLookup, acc: &mut FileLinkAccumulator<'_>) {
+    for segment in split_sql_segments(contents) {
+        let (tables, from_ast) = extract_sql_tables_with_source(&segment.sql, lookup);
+        if tables.is_empty() {
+            continue;
+        }
+        let origin = if from_ast {
+            MatchOrigin::SqlAst
+        } else {
+            MatchOrigin::SqlLexical
+        };
+        let comment_terms = if acc.collect_terms {
+            extract_comment_terms(&segment.leading_comments)
+        } else {
+            Vec::new()
+        };
+        for key in tables {
+            acc.record(&key, None, origin, &comment_terms);
+        }
+    }
+}
+
+fn extract_sql_tables_with_source(sql: &str, lookup: &TableLookup) -> (Vec<ObjectKey>, bool) {
     if !sql.contains("/*!")
         && !sql.contains("/*M!")
         && let Some(tables) = extract_sql_tables_ast(sql, lookup)
     {
-        return tables;
+        return (tables, true);
     }
-    extract_sql_tables_lexical(sql, lookup)
+    (extract_sql_tables_lexical(sql, lookup), false)
+}
+
+fn extract_sql_tables_with_fallback(sql: &str, lookup: &TableLookup) -> Vec<ObjectKey> {
+    extract_sql_tables_with_source(sql, lookup).0
 }
 
 fn extract_sql_tables_ast(sql: &str, lookup: &TableLookup) -> Option<Vec<ObjectKey>> {
@@ -1481,6 +1986,16 @@ fn extract_code_file(
     lookup: &TableLookup,
 ) -> Vec<CodeTableLink> {
     let mut acc = FileLinkAccumulator::new(file_path);
+    collect_code_file(content, lang, lookup, &mut acc);
+    acc.finish()
+}
+
+fn collect_code_file(
+    content: &str,
+    lang: CodeLang,
+    lookup: &TableLookup,
+    acc: &mut FileLinkAccumulator<'_>,
+) {
     let lines: Vec<&str> = content.lines().collect();
     let line_starts = build_line_starts(content);
     let lexed = lex_code_literals_and_comments(content, lang);
@@ -1493,18 +2008,24 @@ fn extract_code_file(
         &lexed.comment_ranges,
         lang,
         lookup,
-        &mut acc,
+        acc,
     );
 
     // 2. Prisma model declarations whose model name directly matches a table
     if lang == CodeLang::Prisma {
-        extract_prisma_direct_models(&lines, lookup, &mut acc);
+        extract_prisma_direct_models(&lines, &line_starts, &lexed.comment_ranges, lookup, acc);
     }
 
     // 3. Embedded SQL strings inside code
-    extract_embedded_sql_links(&lines, &lexed.strings, lang, lookup, &mut acc);
-
-    acc.finish()
+    extract_embedded_sql_links(
+        &lines,
+        &line_starts,
+        &lexed.comment_ranges,
+        &lexed.strings,
+        lang,
+        lookup,
+        acc,
+    );
 }
 
 fn extract_orm_links(
@@ -1547,49 +2068,71 @@ fn extract_orm_links(
             let line_idx = line_for_offset(line_starts, whole.start());
             let (symbol, comment_terms) = match spec.direction {
                 SymbolDirection::Forward => {
-                    let (sym, decl_line) = find_forward_symbol(lines, line_idx);
-                    let anchor = find_attribute_block_top(lines, line_idx);
-                    let comments = collect_doc_comments_above(lines, anchor);
-                    let mut extra = if lang == CodeLang::Python {
-                        collect_python_docstring_after(lines, decl_line.unwrap_or(line_idx))
+                    let (sym, decl_line) =
+                        find_forward_symbol(lines, line_starts, comment_ranges, line_idx);
+                    let terms = if acc.collect_terms {
+                        let anchor = find_attribute_block_top(lines, line_idx);
+                        let comments = collect_doc_comments_above(lines, anchor);
+                        let mut extra = if lang == CodeLang::Python {
+                            collect_python_docstring_after(lines, decl_line.unwrap_or(line_idx))
+                        } else {
+                            String::new()
+                        };
+                        if !comments.is_empty() {
+                            extra.insert(0, '\n');
+                            extra.insert_str(0, &comments);
+                        }
+                        extract_comment_terms(&extra)
                     } else {
-                        String::new()
+                        Vec::new()
                     };
-                    if !comments.is_empty() {
-                        extra.insert(0, '\n');
-                        extra.insert_str(0, &comments);
-                    }
-                    (sym, extract_comment_terms(&extra))
+                    (sym, terms)
                 }
                 SymbolDirection::Enclosing => {
-                    let (sym, sym_line) = find_enclosing_symbol(lines, line_idx, lang);
-                    let mut doc = String::new();
-                    if let Some(decl_line) = sym_line {
-                        let anchor = find_attribute_block_top(lines, decl_line);
-                        doc.push_str(&collect_doc_comments_above(lines, anchor));
-                        if lang == CodeLang::Python {
-                            let py_doc = collect_python_docstring_after(lines, decl_line);
-                            if !py_doc.is_empty() {
-                                doc.push('\n');
-                                doc.push_str(&py_doc);
+                    let (sym, sym_line) =
+                        find_enclosing_symbol(lines, line_starts, comment_ranges, line_idx, lang);
+                    let terms = if acc.collect_terms {
+                        let mut doc = String::new();
+                        if let Some(decl_line) = sym_line {
+                            let anchor = find_attribute_block_top(lines, decl_line);
+                            doc.push_str(&collect_doc_comments_above(lines, anchor));
+                            if lang == CodeLang::Python {
+                                let py_doc = collect_python_docstring_after(lines, decl_line);
+                                if !py_doc.is_empty() {
+                                    doc.push('\n');
+                                    doc.push_str(&py_doc);
+                                }
                             }
                         }
-                    }
-                    let local_comment = collect_doc_comments_above(lines, line_idx);
-                    if !local_comment.is_empty() {
-                        doc.push('\n');
-                        doc.push_str(&local_comment);
-                    }
-                    (sym, extract_comment_terms(&doc))
+                        let local_comment = collect_doc_comments_above(lines, line_idx);
+                        if !local_comment.is_empty() {
+                            doc.push('\n');
+                            doc.push_str(&local_comment);
+                        }
+                        extract_comment_terms(&doc)
+                    } else {
+                        Vec::new()
+                    };
+                    (sym, terms)
                 }
                 SymbolDirection::GoReceiver => {
                     let sym = caps.get(1).map(|m| m.as_str().to_owned());
-                    let comments = collect_doc_comments_above(lines, line_idx);
-                    (sym, extract_comment_terms(&comments))
+                    let terms = if acc.collect_terms {
+                        let comments = collect_doc_comments_above(lines, line_idx);
+                        extract_comment_terms(&comments)
+                    } else {
+                        Vec::new()
+                    };
+                    (sym, terms)
                 }
             };
             for key in resolved {
-                acc.record(key, symbol.clone(), true, &comment_terms);
+                acc.record(
+                    key,
+                    symbol.clone(),
+                    MatchOrigin::OrmDeclared,
+                    &comment_terms,
+                );
             }
         }
     }
@@ -1597,6 +2140,8 @@ fn extract_orm_links(
 
 fn extract_prisma_direct_models(
     lines: &[&str],
+    line_starts: &[usize],
+    comment_ranges: &[(usize, usize)],
     lookup: &TableLookup,
     acc: &mut FileLinkAccumulator<'_>,
 ) {
@@ -1607,23 +2152,40 @@ fn extract_prisma_direct_models(
         let Some(caps) = re.captures(line) else {
             continue;
         };
-        let Some(name) = caps.get(1).map(|m| m.as_str()) else {
+        let Some(name_match) = caps.get(1) else {
             continue;
         };
+        if let Some(&line_start) = line_starts.get(idx)
+            && offset_in_ranges(line_start + name_match.start(), comment_ranges)
+        {
+            continue;
+        }
+        let name = name_match.as_str();
         let resolved = lookup.resolve(None, name);
         if resolved.is_empty() {
             continue;
         }
-        let comments = collect_doc_comments_above(lines, idx);
-        let terms = extract_comment_terms(&comments);
+        let terms = if acc.collect_terms {
+            let comments = collect_doc_comments_above(lines, idx);
+            extract_comment_terms(&comments)
+        } else {
+            Vec::new()
+        };
         for key in resolved {
-            acc.record(key, Some(name.to_owned()), true, &terms);
+            acc.record(
+                key,
+                Some(name.to_owned()),
+                MatchOrigin::OrmConvention,
+                &terms,
+            );
         }
     }
 }
 
 fn extract_embedded_sql_links(
     lines: &[&str],
+    line_starts: &[usize],
+    comment_ranges: &[(usize, usize)],
     strings: &[StringLiteralSpan],
     lang: CodeLang,
     lookup: &TableLookup,
@@ -1637,26 +2199,36 @@ fn extract_embedded_sql_links(
         if tables.is_empty() {
             continue;
         }
-        let (symbol, sym_line) = find_enclosing_symbol(lines, span.line, lang);
-        let mut doc = collect_doc_comments_above(lines, span.line);
-        if let Some(decl_line) = sym_line {
-            let anchor = find_attribute_block_top(lines, decl_line);
-            let sym_doc = collect_doc_comments_above(lines, anchor);
-            if !sym_doc.is_empty() {
-                doc.push('\n');
-                doc.push_str(&sym_doc);
-            }
-            if lang == CodeLang::Python {
-                let py_doc = collect_python_docstring_after(lines, decl_line);
-                if !py_doc.is_empty() {
+        let (symbol, sym_line) =
+            find_enclosing_symbol(lines, line_starts, comment_ranges, span.line, lang);
+        let comment_terms = if acc.collect_terms {
+            let mut doc = collect_doc_comments_above(lines, span.line);
+            if let Some(decl_line) = sym_line {
+                let anchor = find_attribute_block_top(lines, decl_line);
+                let sym_doc = collect_doc_comments_above(lines, anchor);
+                if !sym_doc.is_empty() {
                     doc.push('\n');
-                    doc.push_str(&py_doc);
+                    doc.push_str(&sym_doc);
+                }
+                if lang == CodeLang::Python {
+                    let py_doc = collect_python_docstring_after(lines, decl_line);
+                    if !py_doc.is_empty() {
+                        doc.push('\n');
+                        doc.push_str(&py_doc);
+                    }
                 }
             }
-        }
-        let comment_terms = extract_comment_terms(&doc);
+            extract_comment_terms(&doc)
+        } else {
+            Vec::new()
+        };
         for key in tables {
-            acc.record(&key, symbol.clone(), false, &comment_terms);
+            acc.record(
+                &key,
+                symbol.clone(),
+                MatchOrigin::EmbeddedSql,
+                &comment_terms,
+            );
         }
     }
 }
@@ -1683,7 +2255,11 @@ fn looks_like_embedded_sql(text: &str) -> bool {
 // Symbol & doc comment helpers
 // =============================================================================
 
-fn type_or_fn_symbol_on_line(line: &str) -> Option<String> {
+fn type_or_fn_symbol_on_line(
+    line: &str,
+    line_start: usize,
+    comment_ranges: &[(usize, usize)],
+) -> Option<String> {
     static DECL_RE: OnceLock<Regex> = OnceLock::new();
     let re = DECL_RE.get_or_init(|| {
         Regex::new(
@@ -1691,28 +2267,55 @@ fn type_or_fn_symbol_on_line(line: &str) -> Option<String> {
         )
         .expect("valid symbol regex")
     });
-    re.captures(line)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_owned())
+    re.captures_iter(line).find_map(|caps| {
+        let whole = caps.get(0)?;
+        let name = caps.get(1)?;
+        if offset_in_ranges(line_start + whole.start(), comment_ranges)
+            || offset_in_ranges(line_start + name.start(), comment_ranges)
+        {
+            return None;
+        }
+        Some(name.as_str().to_owned())
+    })
 }
 
-fn binding_symbol_on_line(line: &str) -> Option<String> {
+fn binding_symbol_on_line(
+    line: &str,
+    line_start: usize,
+    comment_ranges: &[(usize, usize)],
+) -> Option<String> {
     static CONST_RE: OnceLock<Regex> = OnceLock::new();
     let const_re = CONST_RE.get_or_init(|| {
         Regex::new(r"\b(?:export\s+)?(?:const|let|var|val)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
             .expect("valid const regex")
     });
-    const_re
-        .captures(line)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_owned())
+    const_re.captures_iter(line).find_map(|caps| {
+        let whole = caps.get(0)?;
+        let name = caps.get(1)?;
+        if offset_in_ranges(line_start + whole.start(), comment_ranges)
+            || offset_in_ranges(line_start + name.start(), comment_ranges)
+        {
+            return None;
+        }
+        Some(name.as_str().to_owned())
+    })
 }
 
-fn declaration_symbol_on_line(line: &str) -> Option<String> {
-    type_or_fn_symbol_on_line(line).or_else(|| binding_symbol_on_line(line))
+fn declaration_symbol_on_line(
+    line: &str,
+    line_start: usize,
+    comment_ranges: &[(usize, usize)],
+) -> Option<String> {
+    type_or_fn_symbol_on_line(line, line_start, comment_ranges)
+        .or_else(|| binding_symbol_on_line(line, line_start, comment_ranges))
 }
 
-fn find_forward_symbol(lines: &[&str], start_line: usize) -> (Option<String>, Option<usize>) {
+fn find_forward_symbol(
+    lines: &[&str],
+    line_starts: &[usize],
+    comment_ranges: &[(usize, usize)],
+    start_line: usize,
+) -> (Option<String>, Option<usize>) {
     let end = (start_line + 8).min(lines.len());
     for (idx, line) in lines.iter().enumerate().take(end).skip(start_line) {
         let trimmed = line.trim();
@@ -1721,12 +2324,13 @@ fn find_forward_symbol(lines: &[&str], start_line: usize) -> (Option<String>, Op
             || trimmed.starts_with("#[")
             || trimmed.starts_with('[')
             || trimmed.starts_with("//")
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*')
         {
             continue;
         }
-        if let Some(sym) = declaration_symbol_on_line(line) {
+        let Some(&line_start) = line_starts.get(idx) else {
+            continue;
+        };
+        if let Some(sym) = declaration_symbol_on_line(line, line_start, comment_ranges) {
             return (Some(sym), Some(idx));
         }
     }
@@ -1735,25 +2339,27 @@ fn find_forward_symbol(lines: &[&str], start_line: usize) -> (Option<String>, Op
 
 fn find_enclosing_symbol(
     lines: &[&str],
+    line_starts: &[usize],
+    comment_ranges: &[(usize, usize)],
     line_idx: usize,
     lang: CodeLang,
 ) -> (Option<String>, Option<usize>) {
-    if let Some(sym) = declaration_symbol_on_line(lines.get(line_idx).copied().unwrap_or("")) {
+    if let (Some(&line), Some(&line_start)) = (lines.get(line_idx), line_starts.get(line_idx))
+        && let Some(sym) = declaration_symbol_on_line(line, line_start, comment_ranges)
+    {
         return (Some(sym), Some(line_idx));
     }
     let start = line_idx.saturating_sub(40);
     for idx in (start..line_idx).rev() {
         let line = lines[idx];
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("//")
-            || trimmed.starts_with('#')
-            || trimmed.starts_with('*')
-            || trimmed.starts_with("/*")
-        {
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(sym) = type_or_fn_symbol_on_line(line) {
+        let Some(&line_start) = line_starts.get(idx) else {
+            continue;
+        };
+        if let Some(sym) = type_or_fn_symbol_on_line(line, line_start, comment_ranges) {
             // In Django/Tortoise Python models, skip nested `class Meta:` and keep searching upward.
             if lang == CodeLang::Python && sym == "Meta" {
                 continue;
@@ -2637,7 +3243,7 @@ export class PayoutModel {
 -- 这是一个非常非常非常非常非常非常长的超过二十四个字符的业务注释短语
 -- 短词一，短词二，短词三，短词四，短词五，短词六，短词七，短词八";
         let comment_terms = extract_comment_terms(comment);
-        acc.record(&key, None, false, &comment_terms);
+        acc.record(&key, None, MatchOrigin::SqlAst, &comment_terms);
         let links = acc.finish();
         assert_eq!(links.len(), 1);
         assert!(links[0].terms.len() <= MAX_TERMS_PER_LINK);
@@ -2658,5 +3264,525 @@ export class PayoutModel {
         let _ = lex_sql_for_tables(r#"SELECT * FROM ""#);
         let _ = lex_sql_for_tables("SELECT * FROM `订单");
         let _ = lex_sql_for_tables("SELECT * FROM `");
+    }
+
+    #[tokio::test]
+    async fn detailed_links_strip_terms_comments_and_snippets_and_serialize_source_kind_camel_case()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("src/entities")).unwrap();
+        fs::create_dir_all(temp.path().join("sql")).unwrap();
+        fs::write(
+            temp.path().join("src/entities/orders.ts"),
+            r#"
+/**
+ * TOP_SECRET_INTERNAL_ALIAS_DO_NOT_LEAK
+ * 私密个人备注词条
+ */
+@Entity("orders")
+export class OrderEntity {
+  id: string;
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("sql/payout_report.sql"),
+            "-- SECRET_SQL_COMMENT_TOKEN\nSELECT id FROM payout_record;\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("src/audit_loader.ts"),
+            r#"
+// EMBEDDED_SECRET_COMMENT
+export function fetchAudit() {
+  return db.query("SELECT id FROM audit_log WHERE secret_flag = 1");
+}
+"#,
+        )
+        .unwrap();
+
+        let snapshot = test_snapshot(Uuid::new_v4());
+        let bound = BoundCodeProject::bind_for_test(Uuid::new_v4(), temp.path()).unwrap();
+        let links = query_cached_code_table_links(&bound, &snapshot)
+            .await
+            .unwrap();
+
+        assert_eq!(links.len(), 3);
+        let serialized = serde_json::to_string(&links).unwrap();
+        assert!(!serialized.contains("terms"));
+        assert!(!serialized.contains("TOP_SECRET_INTERNAL_ALIAS_DO_NOT_LEAK"));
+        assert!(!serialized.contains("私密个人备注词条"));
+        assert!(!serialized.contains("SECRET_SQL_COMMENT_TOKEN"));
+        assert!(!serialized.contains("EMBEDDED_SECRET_COMMENT"));
+        assert!(!serialized.contains("secret_flag"));
+        assert!(!serialized.contains(&bound.canonical_root.to_string_lossy().to_string()));
+
+        let orm_link = links
+            .iter()
+            .find(|link| link.table_key == r#"["public","orders"]"#)
+            .expect("orm link");
+        assert_eq!(orm_link.file_path, "src/entities/orders.ts");
+        assert_eq!(orm_link.symbol.as_deref(), Some("OrderEntity"));
+        assert_eq!(orm_link.source_kind, CodeRefSourceKind::Orm);
+        assert_eq!(orm_link.confidence, LineageConfidence::Declared);
+        assert_eq!(
+            serde_json::to_value(orm_link).unwrap(),
+            serde_json::json!({
+                "tableKey": r#"["public","orders"]"#,
+                "filePath": "src/entities/orders.ts",
+                "symbol": "OrderEntity",
+                "sourceKind": "orm",
+                "confidence": "declared",
+            })
+        );
+
+        let sql_link = links
+            .iter()
+            .find(|link| link.table_key == r#"["public","payout_record"]"#)
+            .expect("sql link");
+        assert_eq!(sql_link.source_kind, CodeRefSourceKind::Sql);
+        assert_eq!(sql_link.confidence, LineageConfidence::Declared);
+        assert_eq!(serde_json::to_value(sql_link.source_kind).unwrap(), "sql");
+
+        let embedded_link = links
+            .iter()
+            .find(|link| link.table_key == r#"["public","audit_log"]"#)
+            .expect("embedded sql link");
+        assert_eq!(embedded_link.source_kind, CodeRefSourceKind::EmbeddedSql);
+        assert_eq!(embedded_link.confidence, LineageConfidence::Inferred);
+        assert_eq!(
+            serde_json::to_value(embedded_link.source_kind).unwrap(),
+            "embeddedSql"
+        );
+    }
+
+    #[tokio::test]
+    async fn detailed_links_exclude_sensitive_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".aws")).unwrap();
+        fs::create_dir_all(temp.path().join(".ssh")).unwrap();
+        fs::create_dir_all(temp.path().join("src/secret")).unwrap();
+        fs::create_dir_all(temp.path().join("src/.secret")).unwrap();
+        fs::create_dir_all(temp.path().join("src/config")).unwrap();
+        fs::create_dir_all(temp.path().join("src/auth")).unwrap();
+        fs::create_dir_all(temp.path().join("src/models")).unwrap();
+        fs::write(
+            temp.path().join("secrets.ts"),
+            "@Entity(\"orders\")\nexport class SecretOrders {}\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("credentials.py"),
+            "class CredPayout:\n    __tablename__ = \"payout_record\"\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join(".aws/config.py"),
+            "class AwsAudit:\n    __tablename__ = \"audit_log\"\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join(".ssh/tunnel.py"),
+            "class SshOrders:\n    __tablename__ = \"orders\"\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("service-account.ts"),
+            "@Entity(\"fulfillment_orders\")\nexport class SaEntity {}\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join(".env.ts"),
+            "@Entity(\"orders\")\nexport class EnvEntity {}\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("src/secret/orders.sql"),
+            "SELECT * FROM orders;\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("src/.secret/payout.sql"),
+            "SELECT * FROM payout_record;\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("src/config/db_secrets.ts"),
+            "@Entity(\"orders\")\nexport class DbSecretsEntity {}\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("src/auth/prod_credentials.ts"),
+            "@Entity(\"orders\")\nexport class ProdCredsEntity {}\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("gcp_service_account.py"),
+            "class GcpSa:\n    __tablename__ = \"audit_log\"\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("private_key.ts"),
+            "@Entity(\"orders\")\nexport class PrivateKeyEntity {}\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("src/models/orders.ts"),
+            "@Entity(\"orders\")\nexport class SafeOrderEntity {}\n",
+        )
+        .unwrap();
+
+        let snapshot = test_snapshot(Uuid::new_v4());
+        let bound = BoundCodeProject::bind_for_test(Uuid::new_v4(), temp.path()).unwrap();
+        let links = query_cached_code_table_links(&bound, &snapshot)
+            .await
+            .unwrap();
+
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].file_path, "src/models/orders.ts");
+        assert_eq!(links[0].symbol.as_deref(), Some("SafeOrderEntity"));
+        assert!(is_sensitive_code_path("src/secret/orders.sql"));
+        assert!(is_sensitive_code_path("src/.secret/orders.sql"));
+        assert!(is_sensitive_code_path("src/config/db_secrets.ts"));
+        assert!(is_sensitive_code_path("src/config/db-secret.ts"));
+        assert!(is_sensitive_code_path("src/auth/prod_credentials.ts"));
+        assert!(is_sensitive_code_path("src/auth/prod-credentials.ts"));
+        assert!(is_sensitive_code_path("gcp_service_account.py"));
+        assert!(is_sensitive_code_path("private_key.ts"));
+        assert!(is_sensitive_code_path("rsa-private-key.ts"));
+        assert!(!is_sensitive_code_path("src/models/orders.ts"));
+        assert!(!is_safe_mcp_relative_path("../escape.ts"));
+        assert!(!is_safe_mcp_relative_path("/etc/passwd"));
+        assert!(!is_safe_mcp_relative_path("src\\orders.ts"));
+    }
+
+    #[tokio::test]
+    async fn symbol_extraction_ignores_multiline_and_inline_comments() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("src")).unwrap();
+        fs::write(
+            temp.path().join("src/block_comment.ts"),
+            r#"
+@Entity("orders")
+/*
+class FakeBlockCommentEntity
+*/
+export class RealOrderEntity {}
+
+/*
+function FakeEnclosingBlock() {
+*/
+export function realPayoutLoader() {
+  const x = 1; // class FakeTrailingComment
+  return db.query("SELECT id FROM payout_record"); // function FakeSameLineComment
+}
+
+/*
+class FakeAuditEnclosing
+*/
+const auditQuery = "SELECT id FROM audit_log"; // class FakeAuditTrailing
+"#,
+        )
+        .unwrap();
+
+        let snapshot = test_snapshot(Uuid::new_v4());
+        let bound = BoundCodeProject::bind_for_test(Uuid::new_v4(), temp.path()).unwrap();
+        let links = query_cached_code_table_links(&bound, &snapshot)
+            .await
+            .unwrap();
+
+        let orders = links
+            .iter()
+            .find(|link| link.table_key == r#"["public","orders"]"#)
+            .expect("orders link");
+        assert_eq!(orders.symbol.as_deref(), Some("RealOrderEntity"));
+
+        let payout = links
+            .iter()
+            .find(|link| link.table_key == r#"["public","payout_record"]"#)
+            .expect("payout link");
+        assert_eq!(payout.symbol.as_deref(), Some("realPayoutLoader"));
+
+        let audit = links
+            .iter()
+            .find(|link| link.table_key == r#"["public","audit_log"]"#)
+            .expect("audit link");
+        assert_eq!(audit.symbol.as_deref(), Some("auditQuery"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detailed_links_exclude_symlinks_escaping_project_root() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(
+            outside.path().join("external_orders.sql"),
+            "SELECT * FROM orders;\n",
+        )
+        .unwrap();
+        fs::create_dir_all(outside.path().join("ext_dir")).unwrap();
+        fs::write(
+            outside.path().join("ext_dir/external_payout.sql"),
+            "SELECT * FROM payout_record;\n",
+        )
+        .unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        fs::write(
+            workspace.path().join("local_audit.sql"),
+            "SELECT * FROM audit_log;\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("external_orders.sql"),
+            workspace.path().join("linked_orders.sql"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("ext_dir"),
+            workspace.path().join("linked_dir"),
+        )
+        .unwrap();
+
+        let snapshot = test_snapshot(Uuid::new_v4());
+        let bound = BoundCodeProject::bind_for_test(Uuid::new_v4(), workspace.path()).unwrap();
+        let links = query_cached_code_table_links(&bound, &snapshot)
+            .await
+            .unwrap();
+
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].file_path, "local_audit.sql");
+        assert_eq!(links[0].table_key, r#"["public","audit_log"]"#);
+    }
+
+    #[tokio::test]
+    async fn cached_code_links_hit_and_invalidate_on_workspace_digest_or_snapshot_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        fs::write(temp.path().join("orders.sql"), "SELECT * FROM orders;\n").unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        {
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("orders.sql")).unwrap();
+            index.write().unwrap();
+            let tree_id = index.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+                .unwrap();
+        }
+
+        let snapshot_v1 = test_snapshot(Uuid::new_v4());
+        let bound = BoundCodeProject::bind_for_test(Uuid::new_v4(), temp.path()).unwrap();
+
+        // Untouched workspace produces identical digest and hits cache on repeat call.
+        let digest_before = {
+            let scannable = open_bound_project(&bound).unwrap();
+            let (candidates, _) = detailed_candidate_files(&scannable);
+            compute_workspace_digest(&scannable.directory, &candidates)
+        };
+        let first = query_cached_code_table_links(&bound, &snapshot_v1)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].table_key, r#"["public","orders"]"#);
+
+        let digest_untouched = {
+            let scannable = open_bound_project(&bound).unwrap();
+            let (candidates, _) = detailed_candidate_files(&scannable);
+            compute_workspace_digest(&scannable.directory, &candidates)
+        };
+        assert_eq!(digest_before, digest_untouched);
+        let cached_hit = query_cached_code_table_links(&bound, &snapshot_v1)
+            .await
+            .unwrap();
+        assert_eq!(cached_hit, first);
+
+        // Unstaged edit to an existing tracked file invalidates cache immediately.
+        fs::write(
+            temp.path().join("orders.sql"),
+            "SELECT * FROM orders JOIN payout_record ON orders.id = payout_record.id;\n",
+        )
+        .unwrap();
+        let after_unstaged_edit = query_cached_code_table_links(&bound, &snapshot_v1)
+            .await
+            .unwrap();
+        assert_eq!(after_unstaged_edit.len(), 2);
+        assert!(
+            after_unstaged_edit
+                .iter()
+                .any(|link| link.table_key == r#"["public","payout_record"]"#)
+        );
+
+        // Creating a new untracked file invalidates cache immediately without staging/committing.
+        fs::write(temp.path().join("audit.sql"), "SELECT * FROM audit_log;\n").unwrap();
+        let after_untracked = query_cached_code_table_links(&bound, &snapshot_v1)
+            .await
+            .unwrap();
+        assert_eq!(after_untracked.len(), 3);
+        assert!(
+            after_untracked
+                .iter()
+                .any(|link| link.table_key == r#"["public","audit_log"]"#)
+        );
+
+        // Deleting a file invalidates cache immediately.
+        fs::remove_file(temp.path().join("audit.sql")).unwrap();
+        let after_delete = query_cached_code_table_links(&bound, &snapshot_v1)
+            .await
+            .unwrap();
+        assert_eq!(after_delete.len(), 2);
+        assert!(
+            !after_delete
+                .iter()
+                .any(|link| link.table_key == r#"["public","audit_log"]"#)
+        );
+
+        // Changing snapshot ID invalidates cache lookup even when workspace files are unchanged.
+        let snapshot_v2 = test_snapshot(snapshot_v1.source_id);
+        assert_ne!(snapshot_v1.id, snapshot_v2.id);
+        let after_snapshot_change = query_cached_code_table_links(&bound, &snapshot_v2)
+            .await
+            .unwrap();
+        assert_eq!(after_snapshot_change, after_delete);
+
+        // clear_code_table_links_cache() bumps monotonic cache generation.
+        let gen_before = CODE_LINKS_CACHE.lock().unwrap().generation;
+        clear_code_table_links_cache();
+        let gen_after = CODE_LINKS_CACHE.lock().unwrap().generation;
+        assert!(gen_after > gen_before);
+    }
+
+    #[tokio::test]
+    async fn cached_code_links_invalidate_on_nested_non_git_file_edit() {
+        let non_git = tempfile::tempdir().unwrap();
+        fs::create_dir_all(non_git.path().join("src/nested/deep")).unwrap();
+        fs::write(
+            non_git.path().join("src/nested/deep/orders.sql"),
+            "SELECT * FROM orders;\n",
+        )
+        .unwrap();
+        let snapshot = test_snapshot(Uuid::new_v4());
+        let non_git_bound =
+            BoundCodeProject::bind_for_test(Uuid::new_v4(), non_git.path()).unwrap();
+        let non_git_first = query_cached_code_table_links(&non_git_bound, &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(non_git_first.len(), 1);
+        assert_eq!(non_git_first[0].table_key, r#"["public","orders"]"#);
+
+        fs::write(
+            non_git.path().join("src/nested/deep/orders.sql"),
+            "SELECT * FROM orders JOIN audit_log ON orders.id = audit_log.id;\n",
+        )
+        .unwrap();
+        let non_git_refreshed = query_cached_code_table_links(&non_git_bound, &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(non_git_refreshed.len(), 2);
+        assert!(
+            non_git_refreshed
+                .iter()
+                .any(|link| link.table_key == r#"["public","audit_log"]"#)
+        );
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used_and_expires_after_ttl() {
+        let mut cache = CodeLinksLruCache::new();
+        let base_time = Instant::now();
+        let (_, root_id) = Repository::open_directory(
+            &tempfile::tempdir().unwrap().path().canonicalize().unwrap(),
+            None,
+        )
+        .unwrap();
+        let make_key = |idx: u8| CodeLinksCacheKey {
+            root_identity: root_id.clone(),
+            canonical_root_sha256: [idx; 32],
+            workspace_digest: format!("digest-{idx}"),
+            snapshot_id: Uuid::new_v4(),
+        };
+
+        let mut keys = Vec::new();
+        for idx in 0..u8::try_from(MAX_CACHED_CODE_LINK_ENTRIES).unwrap() {
+            let key = make_key(idx);
+            cache.insert(key.clone(), CodeTableLinkScan::default(), base_time);
+            keys.push(key);
+        }
+        // Touch key 0 so key 1 becomes the least recently used.
+        assert!(cache.get(&keys[0], base_time).is_some());
+
+        let overflow = make_key(99);
+        cache.insert(overflow.clone(), CodeTableLinkScan::default(), base_time);
+        assert_eq!(cache.entries.len(), MAX_CACHED_CODE_LINK_ENTRIES);
+        assert!(cache.get(&keys[0], base_time).is_some());
+        assert!(cache.get(&keys[1], base_time).is_none());
+        assert!(cache.get(&overflow, base_time).is_some());
+
+        // Entries expire once CODE_LINK_CACHE_TTL (60s) has elapsed.
+        let expired_time = base_time + CODE_LINK_CACHE_TTL;
+        assert!(cache.get(&overflow, expired_time).is_none());
+        assert!(cache.entries.is_empty());
+
+        let gen_before = cache.generation;
+        cache.insert(overflow.clone(), CodeTableLinkScan::default(), base_time);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.generation, gen_before + 1);
+        // Stale in-flight insert captured before clear() is rejected.
+        assert!(!cache.insert_if_generation(
+            gen_before,
+            overflow.clone(),
+            CodeTableLinkScan::default(),
+            base_time
+        ));
+        assert!(cache.entries.is_empty());
+        // Fresh generation insert succeeds.
+        assert!(cache.insert_if_generation(
+            cache.generation,
+            overflow,
+            CodeTableLinkScan::default(),
+            base_time
+        ));
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bound_project_query_stays_pinned_when_review_state_switches_and_fails_if_root_changes()
+    {
+        let workspace = tempfile::tempdir().unwrap();
+        let proj_a = workspace.path().join("proj-a");
+        let proj_b = workspace.path().join("proj-b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::write(proj_a.join("orders.sql"), "SELECT * FROM orders;\n").unwrap();
+        fs::write(proj_b.join("payout.sql"), "SELECT * FROM payout_record;\n").unwrap();
+
+        let review = ReviewState::default();
+        let id_a = review.activate_for_test(proj_a.clone()).unwrap();
+        let bound_a = BoundCodeProject::bind_for_test(id_a, &proj_a).unwrap();
+
+        // Switch UI active project to Project B.
+        let _id_b = review.activate_for_test(proj_b.clone()).unwrap();
+
+        let snapshot = test_snapshot(Uuid::new_v4());
+        let links = query_cached_code_table_links(&bound_a, &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].file_path, "orders.sql");
+        assert_eq!(links[0].table_key, r#"["public","orders"]"#);
+
+        // Replace Project A on disk with a new directory (different inode/RootIdentity).
+        let moved_a = workspace.path().join("proj-a-moved");
+        fs::rename(&proj_a, &moved_a).unwrap();
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::write(proj_a.join("audit.sql"), "SELECT * FROM audit_log;\n").unwrap();
+
+        // Even though cache has an entry for proj_a, re-opening checks RootIdentity and fails closed.
+        assert!(
+            query_cached_code_table_links(&bound_a, &snapshot)
+                .await
+                .is_err()
+        );
     }
 }
