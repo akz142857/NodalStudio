@@ -1862,6 +1862,7 @@ export default function DocsWorkspace({
             })()}
             {!isText(tab.path) ? (
               <Media
+                revision={s.refresh}
                 heading={heading}
                 actions={documentActions}
                 key={root.id + tab.path}

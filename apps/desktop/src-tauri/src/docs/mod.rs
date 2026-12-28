@@ -337,6 +337,7 @@ pub(crate) enum Action {
         sort_order: files::SortOrder,
     },
     Read,
+    PreviewText,
     Media,
     OpenPdf,
     OpenExternal,
@@ -599,6 +600,7 @@ pub(crate) async fn docs_action(
         let dir = &repo.dir;
         match action {
             Action::Read => return Ok(json!(files::read(dir, &path)?)),
+            Action::PreviewText => return Ok(json!(files::preview_text(dir, &path)?)),
             Action::Media => return files::media(dir, &path),
             Action::OpenPdf => {
                 open_pdf(dir, root, &path)?;

@@ -31,6 +31,16 @@
   },
   "bundle": {
     "active": true,
+    "fileAssociations": [
+      {
+        "name": "Source Code and Text",
+        "ext": ["txt", "md", "markdown", "sql", "json", "jsonc", "yaml", "yml", "toml", "xml", "csv", "log", "ini", "conf", "ts", "tsx", "js", "jsx", "mjs", "cjs", "html", "css", "scss", "vue", "py", "rs", "go", "java", "kt", "swift", "c", "h", "cpp", "hpp", "cs", "php", "rb", "sh", "zsh"],
+        "contentTypes": ["public.text", "public.source-code", "public.json", "public.xml", "net.daringfireball.markdown"],
+        "role": "Viewer",
+        "rank": "Alternate",
+        "mimeType": "text/plain"
+      }
+    ],
     "icon": [
       "icons/icon.png",
       "icons/icon.icns"

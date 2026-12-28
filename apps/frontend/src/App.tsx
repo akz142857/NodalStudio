@@ -24,6 +24,7 @@ import {
 import { AGENT_RECORDS_CHANGED_EVENT } from "./components/code-view/agents/agent-storage";
 import { GITHUB_MANAGED_WORKTREES_CHANGED_EVENT } from "./platform/github";
 import { openPlatformExternalUrl } from "./platform/open-external-url";
+import { useSystemFiles } from "./components/code-view/use-system-files";
 import { resolveCodeProjectRepoKey, type CodeFileOpenRequest, type CodeReviewProject } from "./platform/code-review";
 import type { CodeGraphLocationTarget } from "./platform/code-graph";
 import { findDocumentObject } from "./components/object-document-model";
@@ -2122,6 +2123,7 @@ export function App() {
     setToolsOpen(false);
     switchWorkspace("code");
   }
+  const systemFiles = useSystemFiles(hasCodeWorkspace ? platform.codeReview : undefined, codeVisible, openCodeReview);
   function handleOpenCodeLocation(target: CodeGraphLocationTarget) {
     if (!hasCodeWorkspace) return;
     const currentProject = queryClient.getQueryData<CodeReviewProject | null>(codeReviewKeys.current) ?? activeCodeProject.data;
@@ -3758,7 +3760,7 @@ export function App() {
                 codeGraphSnapshotId={snapshot?.id}
                 codeGraph={platform.codeGraph}
                 codeTableLinks={liveAdaptation ? codeTableLinks : undefined}
-                fileOpenRequest={codeFileOpenRequest}
+                {...systemFiles} fileOpenRequest={codeFileOpenRequest}
                 onConsumeFileOpenRequest={(request) => setCodeFileOpenRequest((current) => current === request ? undefined : current)}
                 onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                 onSendToAgent={desktopShortcuts ? (prompt, notice) => sendPromptToAgent({ source: "code-comments", prompt, notice }) : undefined}

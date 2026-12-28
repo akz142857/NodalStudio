@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { docs, type Root, type DocumentText } from "../../platform/docs";
 import { togglePinTab, createTabGroup, toggleGroupCollapsed, visualTabOrder } from "../code-view/code-review-tabs";
 import { snapshotDoc, checkDocs, taskFields } from "./handoff";
-import { Session } from "./session";
+import { loadDocsExpanded, Session } from "./session";
 import { capture, prepareMessages } from "./sources";
 import { citations, localPath, relativeLink, wikiLinks, matchesWiki } from "./links";
 
@@ -40,6 +40,39 @@ afterEach(() => {
   localStorage.clear();
 });
 describe("Docs lifecycle", () => {
+  it("rejects invalid preview paths and ignores them when restoring expanded folders", async () => {
+    const invalid = ["../secret.ts", ".git/config", "/tmp/file", "folder//file", "folder/NUL.txt"];
+    for (const path of invalid) await expect(session.open(path)).rejects.toThrow("invalid");
+    expect(session.active?.path).toBe("PRD.md");
+    localStorage.setItem("nodalstudio:docs:local:expanded", JSON.stringify(["资料", ...invalid]));
+    expect(loadDocsExpanded("local")).toEqual(["资料"]);
+  });
+
+  it("loads the actual content and version when renaming a read-only preview into a document", async () => {
+    vi.spyOn(docs, "move").mockResolvedValue();
+    const tab = (await session.open("notes.ts"))!;
+    session.edit(tab, "ignored");
+    expect(tab.dirty).toBe(false);
+    expect(docs.backup).not.toHaveBeenCalled();
+    disk = { text: "original", version: "7" };
+    await session.manage("notes.ts", "notes.md");
+    expect(session.active).toMatchObject({ path: "notes.md", preview: true, ...disk });
+    session.edit(tab, "updated");
+    await session.save(tab);
+    expect(disk).toEqual({ text: "updated", version: "8" });
+  });
+
+  it("never offers an empty editor after a binary file is renamed to markdown", async () => {
+    vi.spyOn(docs, "move").mockResolvedValue();
+    await session.open("notes.bin");
+    vi.mocked(docs.read).mockRejectedValueOnce("encoding");
+    await session.manage("notes.bin", "notes.md");
+    expect(session.tabs.map((tab) => tab.path)).toEqual(["PRD.md"]);
+    expect(session.tabState.tabs).toEqual(["PRD.md"]);
+    expect(session.error).toBe("encoding");
+    expect(docs.save).not.toHaveBeenCalled();
+  });
+
   it("previews saved documents on open and restore, keeping manual edits in the current tab", async () => {
     const tab = session.active!;
     expect(tab.preview).toBe(true);
