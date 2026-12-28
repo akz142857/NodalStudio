@@ -797,7 +797,7 @@ describe("Docs trace recovery and isolation", () => {
 });
 
 describe("Docs Explorer VS Code parity", () => {
-  it("supports nested path creation, copy/paste/duplicate, batch trash, view options, and Collapse All persistence", async () => {
+  it("supports nested path creation, copy/paste/duplicate, batch trash and view options", async () => {
     const createFile = vi.spyOn(docs, "createFile").mockResolvedValue();
     const copyEntry = vi.spyOn(docs, "copyEntry").mockResolvedValue("合同/目录.md");
     const trash = vi.spyOn(docs, "trash").mockResolvedValue();
@@ -840,7 +840,7 @@ describe("Docs Explorer VS Code parity", () => {
     await waitFor(() => expect(trash).toHaveBeenCalledWith(root, "合同"));
     await waitFor(() => expect(trash).toHaveBeenCalledWith(root, "目录.md"));
 
-    // 4. View options toggle + persistence & Collapse All
+    // 4. View options toggle and persistence
     fireEvent.click(screen.getByRole("button", { name: "View options" }));
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Show hidden files" }));
     await waitFor(() =>
@@ -855,13 +855,21 @@ describe("Docs Explorer VS Code parity", () => {
       compactFolders: true,
       sortOrder: "name",
     });
+  });
 
-    // Expanding folder persists, Collapse All clears it
+  it("persists folder expansion and clears it with Collapse All", async () => {
+    // Creating and pasting files auto-expand their parent. Start with a fresh tree.
+    await openWorkspace([], true);
     await waitFor(() => expect(screen.getByRole("tree")).toHaveAttribute("aria-busy", "false"));
-    fireEvent.click(screen.getByRole("treeitem", { name: "合同" }));
-    expect(JSON.parse(localStorage.getItem(`nodalstudio:docs:${root.key}:expanded`) ?? "[]")).toContain("合同");
+    const folder = () => screen.getByRole("treeitem", { name: "合同" });
+    const saved = () => JSON.parse(localStorage.getItem(`nodalstudio:docs:${root.key}:expanded`) ?? "null") as unknown;
+    expect(folder()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(folder());
+    expect(folder()).toHaveAttribute("aria-expanded", "true");
+    expect(saved()).toEqual(["合同"]);
     fireEvent.click(screen.getByRole("button", { name: "Collapse All" }));
-    expect(JSON.parse(localStorage.getItem(`nodalstudio:docs:${root.key}:expanded`) ?? "[]")).toEqual([]);
+    expect(folder()).toHaveAttribute("aria-expanded", "false");
+    expect(saved()).toEqual([]);
   });
 
   it("moves a document into a folder via pointer drag-and-drop", async () => {
