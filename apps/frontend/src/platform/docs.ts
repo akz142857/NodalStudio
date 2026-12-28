@@ -87,6 +87,7 @@ export const docs = {
         : {}),
     }),
   read: (root: Root, path: string) => action<DocumentText>(root, path, "read"),
+  previewText: (root: Root, path: string) => action<DocumentText>(root, path, "previewText"),
   proposalBaseline: (root: Root, path: string, project: string) =>
     action<import("./agent-cli-driver").WorkspaceFingerprint>(root, path, "proposalBaseline", { project }),
   media: (root: Root, path: string) => action<CodeReviewMedia>(root, path, "media"),

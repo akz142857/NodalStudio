@@ -13,6 +13,9 @@ import { docs, type Root } from "../../platform/docs";
 import type { CodeReviewMedia } from "../../platform/code-review";
 import { useMediaObjectUrl } from "../code-view/use-media-object-url";
 import { MarkdownFrame } from "../code-view/CodeMarkdownPreview";
+import { useQuery } from "@tanstack/react-query";
+import { CodeReviewReader } from "../code-view/CodeReviewReader";
+import { errorText } from "./error";
 import { CodeMediaPreview } from "../code-view/CodeMediaPreview";
 import { getSelectionStats, vscodeSelection, type SelectionStats } from "../code-view/vscode-selection";
 import "../code-view/code-review.css";
@@ -203,13 +206,55 @@ export function Editor({
   return <div ref={host} className={"docs-editor" + (source ? " is-source" : "")} />;
 }
 
+function SourcePreview({ root, path, heading, fail, revision }: {
+  revision: number;
+  root: Root;
+  path: string;
+  heading?: React.ReactNode;
+  fail: (err: unknown) => void;
+}) {
+  const { t } = useI18n();
+  const preview = useQuery({
+    queryKey: ["docs-preview", root.id, path],
+    queryFn: () => docs.previewText(root, path),
+    networkMode: "always",
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+  const previous = useRef(revision);
+  const { refetch } = preview;
+  useEffect(() => {
+    if (previous.current === revision) return;
+    previous.current = revision;
+    void refetch();
+  }, [revision, refetch]);
+  if (preview.isPending) return <p role="status">{t("docs.loading")}</p>;
+  if (preview.isError) return (
+    <div className="docs-empty">
+      {heading}
+      <p role="status">{errorText(t, preview.error)}</p>
+      {["encoding", "large"].includes(preview.error instanceof Error ? preview.error.message : String(preview.error)) && (
+        <button type="button" className="docs-link" onClick={() => void docs.openExternal(root, path).catch(fail)}>
+          {t("docs.openInDefaultApp")}
+        </button>
+      )}
+    </div>
+  );
+  return <CodeReviewReader path={path} text={preview.data.text} heading={heading}
+    lineCommentsEnabled={false} comparison={t("codeReview.singleFileReadOnly")}
+    onCopy={(text) => void navigator.clipboard.writeText(text).catch(fail)} />;
+}
+
 export function Media({
+  revision = 0,
   root,
   path,
   fail,
   heading,
   actions,
 }: {
+  revision?: number;
   actions?: React.ReactNode;
   heading?: React.ReactNode;
   root: Root;
@@ -218,7 +263,7 @@ export function Media({
 }) {
   const { t } = useI18n();
   const kind = documentMediaKind(path);
-  if (!kind) return null;
+  if (!kind) return <SourcePreview revision={revision} root={root} path={path} heading={heading} fail={fail} />;
   return (
     <CodeMediaPreview
       actions={actions}

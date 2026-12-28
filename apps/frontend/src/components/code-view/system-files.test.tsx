@@ -1,0 +1,162 @@
+import { EditorView } from "@codemirror/view";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import type { CodeReviewPlatform, SystemFile } from "../../platform/code-review";
+import { CodeReviewWorkspace } from "./CodeReviewWorkspace";
+import { useSystemFiles } from "./use-system-files";
+
+beforeAll(() => {
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });
+  Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => new DOMRect() });
+});
+afterAll(() => {
+  Reflect.deleteProperty(Range.prototype, "getClientRects");
+  Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+});
+
+function setup(project = false, initial: SystemFile[] = [], webviewDrop = false) {
+  let nativeOpen!: () => void;
+  let drop!: (token: string | null) => void;
+  const show = vi.fn();
+  const take = vi.fn<NonNullable<CodeReviewPlatform["systemFiles"]>["take"]>().mockResolvedValueOnce(initial);
+  const choose = vi.fn();
+  const saveEdit = vi.fn();
+  const file = vi.fn().mockResolvedValue({ editVersion: "v1", before: null, after: { state: "text", text: "project text" }, indexOnly: false });
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project ? { id: "p", key: "p", git: "folder", name: "project", baseline: null } : null),
+    choose,
+    saveEdit,
+    file,
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    changes: () => Promise.resolve({ files: [], limited: false }),
+    resolveFilePath: vi.fn((_: string, path: string) => Promise.resolve(path === "/project/main.ts" ? "main.ts" : null)),
+    systemFiles: {
+      take,
+      listen: (onOpen) => { nativeOpen = onOpen; return Promise.resolve(vi.fn()); },
+      listenDrop: webviewDrop ? undefined : (onDrop) => { drop = onDrop; return Promise.resolve(vi.fn()); },
+    },
+  };
+  const client = new QueryClient();
+  function Workspace({ visible }: { visible: boolean }) {
+    const requests = useSystemFiles(api, visible, show);
+    return <QueryClientProvider client={client}>
+      <CodeReviewWorkspace api={api} sidebarId="sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+        outlineId="outline" outlineOpen={false} {...requests} />
+    </QueryClientProvider>;
+  }
+  const result = render(<Workspace visible />);
+  return { file, saveEdit, choose, take, show, open: () => nativeOpen(), drop: () => drop("token"),
+    hide: () => result.rerender(<Workspace visible={false} />) };
+}
+
+it("opens startup and subsequent Finder events without a project, refreshing the same tab", async () => {
+  const path = "/tmp/中文 file.ts";
+  const { file, choose, take, show, open } = setup(false, [{ path, text: "first" }]);
+  expect(await screen.findByText("Read-only preview")).toBeVisible();
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("first"));
+  take.mockResolvedValueOnce([{ path, text: "updated" }]);
+  act(open);
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("updated"));
+  expect(document.querySelectorAll(".code-review-tab")).toHaveLength(1);
+  expect(show).toHaveBeenCalledTimes(2);
+  expect(choose).not.toHaveBeenCalled();
+  expect(file).not.toHaveBeenCalled();
+});
+
+it("consumes a native drop only in Code and routes project and unrelated files independently", async () => {
+  const { file, choose, take, show, drop, hide } = setup(true);
+  await waitFor(() => expect(take).toHaveBeenCalledOnce());
+  take.mockResolvedValueOnce([{ path: "/project/main.ts", text: "snapshot" }, { path: "/tmp/other.ts", text: "other" }]);
+  act(drop);
+  await screen.findByText("Read-only preview");
+  expect(take).toHaveBeenLastCalledWith("token");
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("other"));
+  expect(document.querySelectorAll(".code-review-tab")).toHaveLength(2);
+  expect(file).toHaveBeenCalledWith("p", "main.ts", false);
+  expect(file).toHaveBeenCalledTimes(1);
+  expect(choose).not.toHaveBeenCalled();
+  expect(show).not.toHaveBeenCalled();
+  hide();
+  act(drop);
+  expect(take).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the current text visible when an unreadable file is dropped", async () => {
+  const { take, drop } = setup(false, [{ path: "/tmp/note.txt", text: "original" }]);
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("original"));
+  take.mockResolvedValueOnce([{ path: "/tmp/binary.bin", error: "encoding" }]);
+  act(drop);
+  expect(await screen.findByText(/binary.bin.*UTF-8/)).toBeVisible();
+  expect(document.querySelector(".cm-content")).toHaveTextContent("original");
+  expect(document.querySelectorAll(".code-review-tab")).toHaveLength(1);
+});
+
+it("opens different WebView2 drops with identical basenames without assuming either belongs to the project", async () => {
+  const { take, file } = setup(true, [], true);
+  await waitFor(() => expect(take).toHaveBeenCalledOnce());
+  for (const text of ["alpha", "beta"]) {
+    const bytes = new TextEncoder().encode(text);
+    const item = { name: "same.txt", size: bytes.length, arrayBuffer: () => Promise.resolve(bytes.buffer) };
+    fireEvent.drop(window, { dataTransfer: { types: ["Files"], files: [item] } });
+    await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent(text));
+  }
+  expect(document.querySelectorAll(".code-review-tab")).toHaveLength(2);
+  expect(file).not.toHaveBeenCalled();
+});
+
+it("keeps both drops in gesture order when the second file finishes first", async () => {
+  const { take, drop } = setup();
+  await waitFor(() => expect(take).toHaveBeenCalledOnce());
+  let finish!: (files: SystemFile[]) => void;
+  take.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+    .mockResolvedValueOnce([{ path: "/tmp/second.ts", text: "second" }]);
+  act(() => { drop(); drop(); });
+  act(() => finish([{ path: "/tmp/first.ts", text: "first" }]));
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("second"));
+  expect(document.querySelectorAll(".code-review-tab")).toHaveLength(2);
+});
+
+it("refreshes an already active project file on Open With", async () => {
+  const path = "/project/main.ts";
+  const { file, take, open } = setup(true, [{ path, text: "first" }]);
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("project text"));
+  const editor = EditorView.findFromDOM(screen.getByRole("textbox", { name: "main.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 0, insert: "!" } }));
+  act(() => editor.dispatch({ changes: { from: 0, to: 1 } }));
+  file.mockResolvedValue({ editVersion: "v2", before: null, after: { state: "text", text: "new text" }, indexOnly: false });
+  take.mockResolvedValueOnce([{ path, text: "new text" }]);
+  act(open);
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("new text"));
+  expect(document.querySelectorAll(".code-review-tab")).toHaveLength(1);
+});
+
+it("previews valid text above the project editor limit and respects refused file grants", async () => {
+  const path = "/project/main.ts";
+  const { file, take, open } = setup(true, [{ path, text: "valid", bytes: 512 * 1024 + 1 }]);
+  expect(await screen.findByText("Read-only preview")).toBeVisible();
+  take.mockResolvedValueOnce([{ path, error: "access" }]);
+  act(open);
+  expect(await screen.findByText(/main.ts.*Could not open/)).toBeVisible();
+  expect(file).not.toHaveBeenCalled();
+});
+
+it("keeps dirty project edits when the file on disk grows beyond the editor limit", async ({ onTestFinished }) => {
+  const key = "nodalstudio:code-review:auto-save";
+  localStorage.setItem(key, "false");
+  onTestFinished(() => localStorage.removeItem(key));
+  const path = "/project/main.ts";
+  const { file, saveEdit, take, open } = setup(true, [{ path, text: "first" }]);
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "main.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 0, insert: "local " } }));
+  take.mockResolvedValueOnce([{ path: "/tmp/other.ts", text: "other" }]);
+  act(open);
+  expect(await screen.findByText("Read-only preview")).toBeVisible();
+  file.mockResolvedValue({ before: null, after: { state: "tooLarge" }, indexOnly: false });
+  take.mockResolvedValueOnce([{ path, text: "changed", bytes: 512 * 1024 + 1 }]);
+  act(open);
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("local project text"));
+  expect(document.querySelector(".code-review-tab[data-dirty]")).toHaveTextContent("main.ts");
+  expect(document.querySelectorAll(".code-review-tab")).toHaveLength(2);
+  expect(saveEdit).not.toHaveBeenCalled();
+});

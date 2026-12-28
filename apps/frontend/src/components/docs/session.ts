@@ -50,11 +50,21 @@ export function saveDocsTreePrefs(prefs: DocsTreePrefs) {
   }
 }
 
+// Restored tabs and tree expansion are local hints. Reject invalid components
+// before they can create a preview or invalidate a whole tree page.
+function isDocumentPath(value: unknown): value is string {
+  if (typeof value !== "string" || new TextEncoder().encode(value).length > 2048) return false;
+  const parts = value.split("/");
+  return parts.length <= 24 && parts.every((part) =>
+    part.length > 0 && !part.startsWith(".") && !/[. ]$|[\\<>:"|?*]|\p{Cc}/u.test(part)
+    && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part));
+}
+
 export function loadDocsExpanded(rootKey: string): string[] {
   try {
     const raw = JSON.parse(localStorage.getItem(`nodalstudio:docs:${rootKey}:expanded`) ?? "[]") as unknown;
     if (!Array.isArray(raw)) return [];
-    return raw.filter((item): item is string => typeof item === "string" && item.length > 0).slice(0, 256);
+    return raw.filter(isDocumentPath).slice(0, 256);
   } catch {
     return [];
   }
@@ -386,7 +396,8 @@ export class Session {
     return tab;
   }
   private async loadTab(root: Root, path: string, previewIntent?: number) {
-    if (!isText(path) && !isMedia(path)) throw new Error("invalid");
+    // Non-document tabs load a bounded, read-only preview only while visible.
+    if (!isDocumentPath(path)) throw new Error("invalid");
     const existing = this.tabs.find((t) => t.path === path);
     if (existing) return existing;
     const key = root.id + ":" + path;
@@ -416,6 +427,7 @@ export class Session {
         throw new Error("sourceUnavailable");
       }
       if (existing) this.tabState = openTabInState(this.tabState, path, { preview: temporary });
+      if (this.error === "invalid") this.error = "";
       this.active = tab;
       tab.jump = line ? { line, column, range: source?.range } : undefined;
       if (line) {
@@ -427,7 +439,7 @@ export class Session {
     return tab;
   }
   edit(tab: Tab, text: string) {
-    if (this.busy || !this.tabs.includes(tab) || tab.text === text) return;
+    if (this.busy || !isText(tab.path) || !this.tabs.includes(tab) || tab.text === text) return;
     this.tabState = promotePreviewTab(this.tabState, tab.path);
     tab.text = text;
     tab.jump = undefined;
@@ -584,9 +596,9 @@ export class Session {
       this.emit();
       for (const tab of this.tabs) {
         if (!isText(tab.path) || tab.saving) continue;
-        const before = tab.version;
-        const disk = await docs.read(root, tab.path).catch(() => undefined);
-        if (root !== this.root || this.busy || before !== tab.version || tab.saving) continue;
+        const { path, version: before } = tab;
+        const disk = await docs.read(root, path).catch(() => undefined);
+        if (root !== this.root || this.busy || path !== tab.path || before !== tab.version || tab.saving) continue;
         if (!disk) {
           tab.error = "missing";
           tab.conflict = undefined;
@@ -639,8 +651,29 @@ export class Session {
         }
         for (const tab of [...this.tabs]) {
           if (!under(tab.path, path)) continue;
-          if (target) tab.path = target + tab.path.slice(path.length);
-          else await this.close(tab);
+          if (!target) {
+            await this.close(tab);
+            continue;
+          }
+          const next = target + tab.path.slice(path.length);
+          if (!isText(tab.path) && isText(next)) {
+            // A preview holds no editable content or save version. Read both
+            // before exposing the renamed file to the document editor.
+            try {
+              const disk = await docs.read(this.root!, next);
+              tab.text = disk.text;
+              tab.version = disk.version;
+              tab.preview = disk.text.length > 0;
+              tab.error = undefined;
+              tab.revision++;
+            } catch (error) {
+              tab.path = next;
+              this.removeTabs(new Set([tab]));
+              this.fail(error);
+              continue;
+            }
+          }
+          tab.path = next;
         }
       }
       this.persistWidths();

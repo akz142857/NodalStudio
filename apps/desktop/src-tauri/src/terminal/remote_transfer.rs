@@ -2,7 +2,7 @@
 //! enter through the system picker or a single-use native drop, never IPC.
 mod copy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -116,7 +116,7 @@ struct DropSelection {
 #[derive(Default)]
 pub(crate) struct TransferState {
     dragging_files: AtomicBool,
-    drop_selection: Mutex<Option<DropSelection>>,
+    drop_selections: Mutex<VecDeque<DropSelection>>,
     jobs: Mutex<HashMap<Uuid, ActiveTransfer>>,
 }
 
@@ -162,16 +162,39 @@ impl TransferState {
         })
     }
 
-    fn take_drop(&self, token: Uuid) -> Result<Vec<PathBuf>> {
-        let mut current = self.drop_selection.lock().map_err(|_| Issue::DropExpired)?;
-        if !current
-            .as_ref()
-            .is_some_and(|drop| drop.token == token && drop.created.elapsed() < DROP_LIFETIME)
-        {
-            return Err(Issue::DropExpired);
+    // A second native drop can arrive before the first IPC has consumed its
+    // token. Keep a small, expiring queue shared by Code, local PTY and SFTP.
+    fn register_drop(&self, paths: &[PathBuf]) -> Option<Uuid> {
+        const MAX_PENDING: usize = 16;
+        if paths.is_empty() || paths.len() > MAX_SELECTION {
+            return None;
         }
-        current
-            .take()
+        let mut queue = self.drop_selections.lock().ok()?;
+        queue.retain(|drop| drop.created.elapsed() < DROP_LIFETIME);
+        if queue.len() == MAX_PENDING {
+            queue.pop_front();
+        }
+        let token = Uuid::new_v4();
+        queue.push_back(DropSelection {
+            token,
+            paths: paths.to_vec(),
+            created: Instant::now(),
+        });
+        Some(token)
+    }
+
+    pub(crate) fn take_drop(&self, token: Uuid) -> Result<Vec<PathBuf>> {
+        let mut queue = self
+            .drop_selections
+            .lock()
+            .map_err(|_| Issue::DropExpired)?;
+        let index = queue
+            .iter()
+            .position(|drop| drop.token == token)
+            .ok_or(Issue::DropExpired)?;
+        queue
+            .remove(index)
+            .filter(|drop| drop.created.elapsed() < DROP_LIFETIME)
             .map(|drop| drop.paths)
             .ok_or(Issue::DropExpired)
     }
@@ -236,19 +259,7 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
             if paths.is_empty() {
                 return;
             }
-            let token = state.drop_selection.lock().ok().and_then(|mut current| {
-                *current = None;
-                if paths.len() > MAX_SELECTION {
-                    return None;
-                }
-                let token = Uuid::new_v4();
-                *current = Some(DropSelection {
-                    token,
-                    paths: paths.clone(),
-                    created: Instant::now(),
-                });
-                Some(token)
-            });
+            let token = state.register_drop(paths);
             DropEvent::Drop {
                 x: position.x,
                 y: position.y,
@@ -506,5 +517,26 @@ pub(crate) fn terminal_cancel_remote_transfer(
         && active.id == id
     {
         active.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_drops_are_independently_consumable_once() {
+        let state = TransferState::default();
+        let first = state.register_drop(&["first.ts".into()]).unwrap();
+        let second = state.register_drop(&["second.sql".into()]).unwrap();
+        assert_eq!(
+            state.take_drop(second).unwrap(),
+            [PathBuf::from("second.sql")]
+        );
+        assert_eq!(state.take_drop(second), Err(Issue::DropExpired));
+        assert_eq!(state.take_drop(first).unwrap(), [PathBuf::from("first.ts")]);
+        let expired = state.register_drop(&["expired.md".into()]).unwrap();
+        state.drop_selections.lock().unwrap()[0].created -= DROP_LIFETIME;
+        assert_eq!(state.take_drop(expired), Err(Issue::DropExpired));
     }
 }

@@ -39,6 +39,7 @@ pub(crate) mod python_debug;
 pub(crate) mod review;
 mod review_index;
 pub(crate) mod search;
+pub(crate) mod system_files;
 pub(crate) mod table_links;
 mod watcher;
 pub(crate) mod worktree_bootstrap;

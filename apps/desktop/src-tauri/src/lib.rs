@@ -2531,6 +2531,7 @@ pub fn run() {
         .manage(discovery::DiscoveryAiState::default())
         .manage(knowledge::KnowledgeDrafts::default())
         .manage(docs::Workspace::default())
+        .manage(code_view::system_files::startup_files())
         .manage(code_view::review::ReviewState::default())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -2687,6 +2688,7 @@ pub fn run() {
                 return true;
             }
             let handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                code_view::system_files::take_system_files,
                 docs::docs_open,
                 docs::docs_action,
                 docs::docs_folders,
@@ -3262,6 +3264,10 @@ pub fn run() {
                 commands::agent_orchestrator_mcp::close_on_exit(app);
                 commands::external_mcp::close_on_exit(app);
                 browser::close_on_exit(app);
+            }
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &event {
+                code_view::system_files::opened(app, urls);
             }
             database_export::handle_app_event(app, event);
         });

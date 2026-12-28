@@ -275,7 +275,7 @@ it("preserves the folder and extension when renaming and clears stale errors", a
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-async function openWorkspace(tabs: string[] = [], withFolder = false) {
+async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles: string[] = []) {
   localStorage.setItem(
     "nodalstudio:docs:" + root.key,
     JSON.stringify({ tabs: tabs.map((path) => ({ path, preview: true })) }),
@@ -286,7 +286,7 @@ async function openWorkspace(tabs: string[] = [], withFolder = false) {
   vi.spyOn(docs, "open").mockResolvedValue(root);
   vi.spyOn(docs, "drafts").mockResolvedValue([]);
   vi.spyOn(docs, "revision").mockResolvedValue(1);
-  const entries = [{ path: "目录.md", folder: false }];
+  const entries = ["目录.md", ...extraFiles].map((path) => ({ path, folder: false }));
   if (withFolder) entries.unshift({ path: "合同", folder: true });
   vi.spyOn(docs, "list").mockResolvedValue({ total: entries.length, entries });
   vi.spyOn(docs, "search").mockResolvedValue({ hits: [], partial: false });
@@ -885,4 +885,29 @@ describe("Docs Explorer VS Code parity", () => {
 
     await waitFor(() => expect(move).toHaveBeenCalledWith(root, "目录.md", "合同/目录.md"));
   });
+});
+
+it("previews source files from the tree and offers a deliberate fallback for binary files", async () => {
+  let value = 42;
+  const preview = vi.spyOn(docs, "previewText").mockImplementation((_, path) => path === "main.ts"
+    ? Promise.resolve({ text: "const value = " + value + ";", version: String(value) })
+    : Promise.reject(new Error("encoding")));
+  const external = vi.spyOn(docs, "openExternal").mockResolvedValue();
+  await openWorkspace([], false, ["main.ts", "data.bin"]);
+  fireEvent.click(screen.getByRole("treeitem", { name: "main.ts" }));
+  await screen.findByText("Read-only preview");
+  expect(preview).toHaveBeenCalledWith(root, "main.ts");
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("const value = 42;"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  value++;
+  fireEvent.focus(window);
+  await waitFor(() => expect(document.querySelector(".cm-content")).toHaveTextContent("const value = 43;"));
+  fireEvent.click(screen.getByRole("treeitem", { name: "data.bin" }));
+  expect(await screen.findByText("This file is not UTF-8 text.")).toBeVisible();
+  expect(external).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Open in Default App" }));
+  expect(external).toHaveBeenCalledWith(root, "data.bin");
+  fireEvent.click(screen.getByRole("treeitem", { name: "目录.md" }));
+  expect(await screen.findByRole("heading", { name: "test" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
 });

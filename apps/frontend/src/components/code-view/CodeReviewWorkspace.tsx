@@ -11,18 +11,19 @@ import { Button } from "../../design-system/Button";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
-import { useI18n } from "../../i18n";
+import { useI18n, type Translate } from "../../i18n";
+import { useSystemFileTab, type SystemFileProps } from "./use-system-files";
 import {
   resolveCodeProjectRepoKey,
   type CodeChangeComparison, type CodeDefinitionRequest, type CodeDefinitionTarget, type CodeExtension, type CodeExtensionPlatform, type CodeIndexChange,
-  type CodeFileOpenRequest, type CodeFinderAction, type CodeFinderTarget, type CodeLanguageStatus, type CodeNewEntryKind, type CodePasteResult, type CodeReviewChange, type CodeReviewChanges,
+  type SystemFile, type CodeFileOpenRequest, type CodeFinderAction, type CodeFinderTarget, type CodeLanguageStatus, type CodeNewEntryKind, type CodePasteResult, type CodeReviewChange, type CodeReviewChanges,
   type CodeRestoreChanges, type CodeReviewDocument, type CodeReviewPlatform, type CodeReviewProject, type CodeSavedProject, type CodeSearchMatch, type CodeWorkspaceChangeEvent,
 } from "../../platform/code-review";
 import type { CodeGraphPlatform } from "../../platform/code-graph";
 import type { RuntimeInfo } from "../../platform/types";
 import { CodeReviewCrossLayerImpact } from "../code-graph/CodeReviewCrossLayerImpact";
 import { protectClose } from "../../platform/docs";
-import { projectEdits } from "./code-edit-store";
+import { maxCodeEditBytes, projectEdits } from "./code-edit-store";
 import { setUpdateBlocker, useUpdateBlocker } from "../../platform/update-guard";
 import { forgetRemovedProject, projectMutationScope, useStartupProject } from "./use-startup-project";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
@@ -169,7 +170,51 @@ type ProjectView = "tasks" | "changes" | "files" | "search" | "comments" | "exte
 type NavigatorView = "projects" | ProjectView;
 type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean) => SchemaObjectMenuAction[];
 type RevealInFinder = (target: CodeFinderTarget) => void;
-type Draft = { number: number; text: string };
+type Draft = { number: number; text: string; file?: never }
+  | { file: { path: string; text: string }; text?: never; number?: never };
+
+function draftTitle(t: Translate, draft: Draft) {
+  return draft.file ? draft.file.path : t("codeReview.draftTitle", { number: draft.number });
+}
+
+function SessionReader({ draft, onCopy, onEdit, footer, ...reader }: {
+  draft: Draft;
+  onCopy: (text: string) => void;
+  onEdit: (draft: Draft) => void;
+  readerRef: RefObject<CodeReaderHandle | null>;
+  outline: React.ReactNode;
+  wrap: boolean;
+  dock?: React.ReactNode;
+  footer?: React.ReactNode;
+}) {
+  const { t } = useI18n();
+  if (draft.file) {
+    const { path, text } = draft.file;
+    return <CodeReviewReader {...reader} path={path} text={text} lineCommentsEnabled={false} onCopy={onCopy}
+      heading={<div className="code-review-document-heading"><CodeDocumentBreadcrumb displayPath={path} /></div>}
+      comparison={t("codeReview.singleFileReadOnly")} />;
+  }
+  return <CodeReviewDraft {...reader} dock={reader.dock} footer={footer} title={draftTitle(t, draft)}
+    text={draft.text} onEdit={(text) => onEdit({ ...draft, text })} />;
+}
+
+function openSingleFile(file: SystemFile, t: Translate,
+  setDrafts: React.Dispatch<React.SetStateAction<ReadonlyMap<string, Draft>>>,
+  open: (key: string) => void, notify: (message: WorkspaceNotificationMessage) => void) {
+  if (file.text == null) {
+    const message = t(file.error === "large" ? "codeReview.file.tooLarge"
+      : file.error === "encoding" ? "codeReview.file.encoding"
+      : file.error === "limit" ? "codeReview.systemFileLimit" : "codeReview.systemFileFailed");
+    notify({ text: file.path ? basename(file.path) + " — " + message : message, tone: "error" });
+    return;
+  }
+  // Session-only tabs never enter recent project files, Git or indexing.
+  // WebView2 only gives a basename, so distinct drops can have identical names.
+  const key = "\0file:" + (/[\\/]/.test(file.path) ? file.path : crypto.randomUUID());
+  const preview = { path: file.path, text: file.text };
+  setDrafts((current) => new Map(current).set(key, { file: preview }));
+  open(key);
+}
 
 type ReviewContext = {
   tabs: string[] | undefined;
@@ -252,7 +297,7 @@ function CodeWorkspaceFrame({ layoutStore, sidebarOpen, setSidebarOpen, children
   </div>;
 }
 
-interface CodeFileOpenProps {
+interface CodeFileOpenProps extends SystemFileProps {
   fileOpenRequest?: CodeFileOpenRequest;
   onConsumeFileOpenRequest?: (request: CodeFileOpenRequest) => void;
 }
@@ -321,7 +366,7 @@ function mapPrDiffStatus(status: string): CodeReviewChange["kind"] {
 }
 
 export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest,
+  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest, systemFile, onConsumeSystemFile,
   onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   docsReview?: { projectId: string };
@@ -833,6 +878,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
         activeDatabaseSourceId={activeDatabaseSourceId} activeDatabaseSnapshotId={activeDatabaseSnapshotId} codeGraphSourceId={codeGraphSourceId} codeGraphSnapshotId={codeGraphSnapshotId} codeGraph={codeGraph} codeTableLinks={codeTableLinks}
+        systemFile={systemFile} onConsumeSystemFile={onConsumeSystemFile}
         fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
         onOpenInTerminal={onOpenInTerminal}
         onSendToAgent={onSendToAgent}
@@ -849,7 +895,8 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         onConsumeExternalModalRequest={onConsumeExternalModalRequest}
         onOpenExternalUrl={onOpenExternalUrl}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
-      : <ScratchReview api={api} panel={panel} choose={choose} hasSavedProjects={Boolean(savedProjects?.length)}
+      : <ScratchReview systemFile={systemFile} onConsumeSystemFile={onConsumeSystemFile} onGlobalNotice={setNotification}
+        api={api} panel={panel} choose={choose} hasSavedProjects={Boolean(savedProjects?.length)}
         openProjectList={openProjectList} focusProjectsFilter={focusProjectsFilter}
         layoutStore={layoutStore} renderOutline={renderOutline}
         sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />}
@@ -880,7 +927,7 @@ function useFileTabBrackets(enabled: boolean, selectRelativeTab: (offset: number
   }, [enabled]);
 }
 
-function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, focusProjectsFilter, layoutStore, renderOutline, sidebarId, sidebarOpen, setSidebarOpen }: {
+function ScratchReview({ systemFile, onConsumeSystemFile, onGlobalNotice, api, panel, choose, hasSavedProjects, openProjectList, focusProjectsFilter, layoutStore, renderOutline, sidebarId, sidebarOpen, setSidebarOpen }: {
   api: CodeReviewPlatform;
   panel?: React.ReactNode;
   choose: React.ReactNode;
@@ -889,7 +936,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   focusProjectsFilter: () => void;
   layoutStore: CodeReviewStore;
   renderOutline: (outline?: React.ReactNode) => React.ReactNode;
-} & CodeSidebarProps) {
+} & CodeSidebarProps & SystemFileProps & { onGlobalNotice: (message: WorkspaceNotificationMessage) => void }) {
   const { t } = useI18n();
   const visible = useContext(WorkspaceVisibleContext);
   const [remembered] = useState(() => scratchContexts.get(api));
@@ -912,7 +959,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
   const active = selected && openTabs.includes(selected) ? selected : openTabs[0];
   const activeDraft = active ? drafts.get(active) : undefined;
 
-  const hasUnsavedDrafts = useMemo(() => [...drafts.values()].some((draft) => draft.text.length > 0), [drafts]);
+  const hasUnsavedDrafts = useMemo(() => [...drafts.values()].some((draft) => Boolean(draft.text)), [drafts]);
   useEffect(() => {
     setUpdateBlocker(
       "code-drafts:scratch",
@@ -949,6 +996,10 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
     setDrafts((current) => new Map(current).set(key, { number, text: "" }));
     open(key);
   };
+
+  useSystemFileTab({ systemFile, onConsumeSystemFile }, (file) => {
+    openSingleFile(file, t, setDrafts, open, onGlobalNotice);
+  });
 
   const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean }) => {
     const { closedPaths, next, finalState } = closeFileTabs(tabState, active, paths, options);
@@ -1060,7 +1111,7 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
 
   const displayPathFor = (key: string) => {
     const draft = drafts.get(key);
-    return draft ? t("codeReview.draftTitle", { number: draft.number }) : key;
+    return draft ? draftTitle(t, draft) : key;
   };
 
   const fileTabs = useFileTabs(tabState, setTabState, (keys, options) => closeTabs(keys, false, options), contextMenu);
@@ -1085,10 +1136,9 @@ function ScratchReview({ api, panel, choose, hasSavedProjects, openProjectList, 
         description={formatCommandShortcut(CODE_SHORTCUTS["new-draft"])}
         aria-keyshortcuts={usesAppleKeyboard() ? "Meta+N" : "Control+N"} onClick={newDraft} />
     </header>
-    {active && activeDraft ? <CodeReviewDraft key={active} title={t("codeReview.draftTitle", { number: activeDraft.number })}
-      wrap={wordWrap}
-      text={activeDraft.text} onEdit={(text) => setDrafts((current) => new Map(current).set(active, { ...activeDraft, text }))}
-      outline={renderOutline()} dock={null} footer={null} readerRef={readerRef} />
+    {active && activeDraft ? <SessionReader key={active} draft={activeDraft} wrap={wordWrap}
+      onEdit={(draft) => setDrafts((current) => new Map(current).set(active, draft))}
+      outline={renderOutline()} readerRef={readerRef} onCopy={(text) => void navigator.clipboard.writeText(text).catch(() => onGlobalNotice({ text: t("codeReview.copyFailed"), tone: "error" }))} />
       : <div className="code-review-reader-body">
         <EmptyState className="code-review-placeholder" icon={<ActionIcon name="codeDocument" />}
           title={t("codeReview.title")} description={t(panel ? "codeReview.projects.select" : "codeReview.intro")}
@@ -1151,7 +1201,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
-  changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
+  changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, systemFile, onConsumeSystemFile, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
@@ -1508,7 +1558,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     if (frame?.path && frame.line >= 1) openPausedFrame.current({ path: frame.path, line: frame.line });
   }, [python.paused]);
 
-  const hasUnsavedDrafts = useMemo(() => [...drafts.values()].some((draft) => draft.text.length > 0), [drafts]);
+  const hasUnsavedDrafts = useMemo(() => [...drafts.values()].some((draft) => Boolean(draft.text)), [drafts]);
   useEffect(() => {
     setUpdateBlocker(
       `code-drafts:${project.key}`,
@@ -2197,6 +2247,18 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
 
   const activeRef = useRef(active);
   useLayoutEffect(() => { activeRef.current = active; }, [active]);
+  const checkBuffer = (path: string, editingNote = false) => {
+    void editStore.checkDisk(path, () => {
+      const queryKey = codeReviewKeys.file(projectId, path, false);
+      const query = client.getQueryCache().find<CodeReviewDocument>({ queryKey, exact: true });
+      const read = () => api.file(projectId, path, false);
+      if (editingNote || !query?.isActive() || query.state.fetchStatus !== "fetching" || !query.promise) return read();
+      return query.promise.catch((error: unknown) => {
+        if (isCancelledError(error)) return read();
+        throw error;
+      });
+    });
+  };
   const handleWorkspaceChangeEvent = useEffectEvent((event: CodeWorkspaceChangeEvent) => {
     const activePath = activeRef.current;
     const isRealActive = Boolean(activePath && !activePath.startsWith("\0"));
@@ -2213,16 +2275,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const checkBuffers = () => {
       for (const path of edits.keys()) {
         if (!touched(path)) continue;
-        void editStore.checkDisk(path, () => {
-          const queryKey = codeReviewKeys.file(projectId, path, false);
-          const query = client.getQueryCache().find<CodeReviewDocument>({ queryKey, exact: true });
-          const read = () => api.file(projectId, path, false);
-          if ((editingNote && path === activePath) || !query?.isActive() || query.state.fetchStatus !== "fetching" || !query.promise) return read();
-          return query.promise.catch((error: unknown) => {
-            if (isCancelledError(error)) return read();
-            throw error;
-          });
-        });
+        checkBuffer(path, editingNote && path === activePath);
       }
     };
     if (event.overflow) {
@@ -2467,6 +2520,25 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     editStore.close([path]);
     invalidateFiles([path]);
   };
+  useSystemFileTab({ systemFile, onConsumeSystemFile }, (file, relative) => {
+    // A standalone preview can display more than the project editor. Keep
+    // existing unsaved buffers authoritative even if the file grew on disk.
+    const protectedEdit = relative && editStore.protects(relative);
+    if (relative && (protectedEdit || (file.bytes ?? 0) <= maxCodeEditBytes)) {
+      if (!protectedEdit) {
+        invalidateFiles([relative], { workingTreeOnly: true });
+        checkBuffer(relative);
+      }
+      onSetActivePrDiff(null);
+      setPreviousReview(false);
+      onChangesView("local");
+      setArrival(undefined);
+      open(relative, "source", null);
+    } else {
+      openSingleFile(file, t, setDrafts, open, onGlobalNotice);
+    }
+  }, project.id, api.resolveFilePath);
+
   const openRequestedFile = useEffectEvent((request: CodeFileOpenRequest) => {
     if (request.projectId === project.id || (project.savedProjectId != null && request.projectId === project.savedProjectId)) {
       setArrival(request.position ? { key: request.path, destination: { position: request.position } } : undefined);
@@ -3194,7 +3266,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const fileMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, key: string, source: "tree" | "changes" | "tab", comparison?: CodeChangeComparison) => {
     const draft = drafts.get(key);
     const external = externalFiles.get(key);
-    const path = draft ? t("codeReview.draftTitle", { number: draft.number }) : external?.path ?? key;
+    const path = draft ? draftTitle(t, draft) : external?.path ?? key;
     const edited = branchView ? branchView.files.find((entry) => entry.path === key)
       : (comparison ? byScope[comparison].get(key) : undefined) ?? (historical ? previousChanges : modernChanges ? allScoped : changed).find((entry) => entry.path === key);
     const restoreEntries = source === "changes" && edited?.comparison === "unstaged" && restorablePaths.has(key)
@@ -4990,7 +5062,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               active={active}
               displayPathFor={(key) => {
                 const draft = drafts.get(key);
-                return draft ? t("codeReview.draftTitle", { number: draft.number }) : externalFiles.get(key)?.path ?? key;
+                return draft ? draftTitle(t, draft) : externalFiles.get(key)?.path ?? key;
               }}
               statusFor={(key) => tabStatusByPath.get(key)}
               dirtyFor={(key) => Boolean(edits.get(key)?.dirty)}
@@ -5010,10 +5082,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               description={formatCommandShortcut(CODE_SHORTCUTS["new-draft"])}
               aria-keyshortcuts={usesAppleKeyboard() ? "Meta+N" : "Control+N"} onClick={newDraft} />
           </header>
-          {active && activeDraft ? <CodeReviewDraft key={active} title={t("codeReview.draftTitle", { number: activeDraft.number })}
-            wrap={wordWrap}
-            text={activeDraft.text} onEdit={(text) => setDrafts((current) => new Map(current).set(active, { ...activeDraft, text }))}
-            outline={renderOutline()} dock={renderDock()} footer={renderStatus()} readerRef={readerRef} />
+          {active && activeDraft ? <SessionReader key={active} draft={activeDraft} wrap={wordWrap}
+            onEdit={(draft) => setDrafts((current) => new Map(current).set(active, draft))}
+            outline={renderOutline()} readerRef={readerRef} dock={renderDock()} footer={renderStatus()} onCopy={copy} />
           : active && activePrDiff && activePrDiffEntry ? (
             prDiffContentQuery.isPending ? (
               <><div className="code-review-reader-body">
@@ -5212,7 +5283,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           <h2>{t("codeReview.edit.closeConfirm")}</h2>
           <ul className="code-review-restore-paths">{discardTabs.map((path) => {
             const draft = drafts.get(path);
-            return (edits.get(path)?.dirty || draft?.text) && <li key={path}>{draft ? t("codeReview.draftTitle", { number: draft.number }) : path}</li>;
+            return (edits.get(path)?.dirty || draft?.text) && <li key={path}>{draft ? draftTitle(t, draft) : path}</li>;
           })}</ul>
         </> : <><h2>{t("codeReview.discardDraft")}</h2><p>{t("codeReview.discardDraftDetail")}</p></>}
         <div className="code-review-note-actions">

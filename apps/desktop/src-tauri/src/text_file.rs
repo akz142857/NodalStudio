@@ -34,8 +34,21 @@ pub(crate) fn read_bytes(
             "missing"
         }
     })?;
-    if meta.nlink() != 1 {
+    let bytes = read_open_bytes(file, &meta, limit)?;
+    Ok((bytes, meta))
+}
+
+// Also used for single files granted by the OS without access to their parent.
+pub(crate) fn read_open_bytes(
+    file: cap_std::fs::File,
+    meta: &cap_std::fs::Metadata,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    if !meta.is_file() || meta.nlink() != 1 {
         return Err("access".into());
+    }
+    if meta.len() > limit {
+        return Err("large".into());
     }
     let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0) + 1);
     file.take(limit + 1)
@@ -47,7 +60,7 @@ pub(crate) fn read_bytes(
     if raw.contains(&0) {
         return Err("encoding".into());
     }
-    Ok((raw, meta))
+    Ok(raw)
 }
 pub(crate) fn version(meta: &cap_std::fs::Metadata, text: &str) -> String {
     format!(
@@ -56,6 +69,12 @@ pub(crate) fn version(meta: &cap_std::fs::Metadata, text: &str) -> String {
         meta.ino(),
         Sha256::digest(text.as_bytes())
     )
+}
+
+pub(crate) fn normalize(raw: &str) -> String {
+    raw.strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .replace("\r\n", "\n")
 }
 
 pub(crate) fn load(dir: &Dir, name: &str, limit: u64) -> Result<Document, String> {
@@ -73,10 +92,7 @@ fn load_with_permissions(
     let crlf = raw.contains("\r\n");
     Ok((
         Document {
-            text: raw
-                .strip_prefix('\u{feff}')
-                .unwrap_or(raw)
-                .replace("\r\n", "\n"),
+            text: normalize(raw),
             version,
             bom: raw.starts_with('\u{feff}'),
             crlf,

@@ -134,6 +134,10 @@ async fn verify(app: &tauri::AppHandle, refresh: bool) -> Result<PurchaseStatus,
         status.clone()
     };
     let _ = app.emit("purchase-status-changed", &result);
+    #[cfg(target_os = "macos")]
+    if result.can_use_paid_features {
+        crate::code_view::system_files::notify_pending(app);
+    }
     Ok(result)
 }
 

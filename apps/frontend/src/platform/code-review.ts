@@ -192,6 +192,13 @@ export interface CodeDefinitionPosition {
   character: number;
 }
 
+export interface SystemFile {
+  path: string;
+  bytes?: number | null;
+  text?: string | null;
+  error?: string | null;
+}
+
 export interface CodeFileOpenRequest {
   projectId: string;
   path: string;
@@ -319,6 +326,11 @@ export interface CodeWorkspaceChangeEvent {
 
 export interface CodeReviewPlatform {
   saveEdit?(projectId: string, path: string, text: string, version: string): Promise<string>;
+  systemFiles?: {
+    take(token?: string): Promise<SystemFile[]>;
+    listen(callback: () => void): Promise<() => void>;
+    listenDrop?(callback: (token: string | null) => void): Promise<() => void>;
+  };
   current(): Promise<CodeReviewProject | null>;
   choose(): Promise<CodeReviewProject | null>;
   projects?: CodeProjectLibrary;

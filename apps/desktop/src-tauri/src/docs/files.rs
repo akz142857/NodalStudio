@@ -65,6 +65,11 @@ pub(super) fn read(dir: &Dir, path: &str) -> Result<Document, String> {
     if !is_text(path) {
         return Err("invalid".into());
     }
+    preview_text(dir, path)
+}
+
+// Source previews do not expand the set of editable or indexed documents.
+pub(super) fn preview_text(dir: &Dir, path: &str) -> Result<Document, String> {
     let (folder, name) = parent(dir, path)?;
     text_file::load(&folder, &name, MAX_TEXT)
 }
@@ -574,6 +579,20 @@ mod tests {
         assert_eq!(dir.read_to_string("中文.md").unwrap(), "external");
         assert_eq!(dir.entries().unwrap().count(), 1);
     }
+    #[test]
+    fn source_previews_are_read_only_and_folder_scoped() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        dir.write("config.json", "{}").unwrap();
+        let doc = preview_text(&dir, "config.json").unwrap();
+        assert_eq!(doc.text, "{}");
+        assert!(read(&dir, "config.json").is_err());
+        assert!(save(&dir, "config.json", "oops", Some(&doc.version)).is_err());
+        assert!(preview_text(&dir, "../config.json").is_err());
+        dir.write("binary", [0, 1]).unwrap();
+        assert_eq!(preview_text(&dir, "binary").err().unwrap(), "encoding");
+    }
+
     #[test]
     fn rooted_moves_and_invalid_inputs() {
         let temp = tempfile::tempdir().unwrap();
