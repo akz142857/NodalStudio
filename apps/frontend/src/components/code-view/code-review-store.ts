@@ -1,3 +1,4 @@
+import { workspaceStorage } from "../../platform/workspace-storage";
 import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
@@ -13,7 +14,7 @@ const wordWrapKey = "nodalstudio:code-review:word-wrap";
 
 export function readFileViewPreference(key: string, fallback: boolean) {
   try {
-    const value = localStorage.getItem(key);
+    const value = workspaceStorage.getItem(key);
     return value === "true" || (value !== "false" && fallback);
   } catch { return fallback; }
 }
@@ -21,7 +22,7 @@ export function readFileViewPreference(key: string, fallback: boolean) {
 export function writeFileViewPreference(recordKey: string, enabled: boolean) {
   const value = String(enabled);
   try {
-    localStorage.setItem(recordKey, value);
+    workspaceStorage.setItem(recordKey, value);
     syncWorkspaceRecordInBackground({
       entityType: "user_preference", scopeKey: "global", recordKey, payloadJson: JSON.stringify({ value }),
     });

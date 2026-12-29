@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../i18n";
 import {
@@ -8,7 +8,7 @@ import {
   type QueryExecutionResult,
   type TableDefinition,
 } from "../platform";
-import type { ViewDefinition } from "../platform/types";
+import type { NetworkRowData, NetworkTableChangesPreview, ViewDefinition } from "../platform/types";
 import { TableDataPreview, type NetworkTableEditTarget } from "./TableDataPreview";
 
 const ordersTable: TableDefinition = {
@@ -141,19 +141,31 @@ function Harness(props: Parameters<typeof TableDataPreview>[0]) {
 function renderPreview(overrides: Partial<Parameters<typeof TableDataPreview>[0]> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const platform = getPlatform();
-  return render(
+  const element = (editTarget: NetworkTableEditTarget, table = overrides.table ?? ordersTable) => (
     <QueryClientProvider client={client}>
       <Harness
         platform={platform}
         snapshot={pgSnapshot}
-        table={ordersTable}
         runtimeKind="desktop"
         historyPreview={false}
-        editTarget={defaultEditTarget}
         {...overrides}
+        table={table}
+        editTarget={editTarget}
       />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(element(overrides.editTarget ?? defaultEditTarget));
+  return {
+    ...view,
+    changeTarget: (target: NetworkTableEditTarget) => view.rerender(element(target)),
+    changeTable: (table: TableDefinition) => view.rerender(element(overrides.editTarget ?? defaultEditTarget, table)),
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 describe("TableDataPreview network row editing", () => {
@@ -248,6 +260,8 @@ describe("TableDataPreview network row editing", () => {
     expect(previewInput.changes).toHaveLength(3);
 
     expect(within(dialog).getByText("RDS Flow Prod")).toBeVisible();
+    expect(within(dialog).getByText("db.internal:5432")).toBeVisible();
+    expect(within(dialog).getByText("flow_prod")).toBeVisible();
     expect(within(dialog).getByText("PROD")).toBeVisible();
     expect(within(dialog).getByText(/alpha-updated/)).toBeVisible();
 
@@ -260,6 +274,253 @@ describe("TableDataPreview network row editing", () => {
     expect(await screen.findByText("Saved: +1 / ~1 / -1")).toBeVisible();
     await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
     await waitFor(() => expect(querySpy.mock.calls.length).toBeGreaterThan(callsBeforeSave));
+  });
+
+  it.each(["postgreSql", "mySql"] as const)("keeps %s optimistic originals when a long field is loaded after editing", async (databaseType) => {
+    const platform = getPlatform();
+    const table = { ...ordersTable, columns: [...ordersTable.columns, { ...ordersTable.columns[1], name: "status", ordinalPosition: 5 }] };
+    const page = makePageResult([[
+      { kind: "text", value: "801", truncated: false },
+      { kind: "text", value: "short", truncated: true },
+      { kind: "null" }, { kind: "null" },
+      { kind: "text", value: "v1", truncated: false },
+    ]]);
+    page.columns.push({ name: "status", databaseType: "text" });
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(page);
+    vi.spyOn(platform, "fetchNetworkTableRow").mockResolvedValue({
+      columns: page.columns,
+      cells: [page.rows[0][0], { kind: "text", value: "short and long", truncated: false },
+        { kind: "null" }, { kind: "null" }, { kind: "text", value: "v2", truncated: false }],
+    });
+    const preview = vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE orders"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    const save = vi.spyOn(platform, "saveNetworkTableChanges").mockRejectedValue(new Error("Concurrent edit. Rolled back."));
+    renderPreview({ table, snapshot: { ...pgSnapshot, database: { ...pgSnapshot.database, databaseType } } });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "v1" }));
+    const drawer = within(screen.getByRole("region", { name: "Row Editor" }));
+    fireEvent.change(drawer.getByLabelText("status"), { target: { value: "local" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Load full value" }));
+    expect(await drawer.findByLabelText("note")).toHaveValue("short and long");
+    expect(drawer.getByRole("alert")).toHaveTextContent(/row changed/i);
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    const dialog = await screen.findByRole("dialog", { name: "Preview SQL & Save Table Changes" });
+    expect(preview.mock.calls[0][0].changes).toMatchObject([{
+      kind: "update", fields: [{ column: "status", originalValue: { value: "v1" }, value: { value: "local" } }],
+    }]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm Save" }));
+    expect(await within(dialog).findByText(/Concurrent edit/)).toBeVisible();
+    expect(save).toHaveBeenCalledWith(preview.mock.calls[0][0]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(drawer.getByLabelText("status")).toHaveValue("local");
+  });
+
+  it("merges partial full-row responses without replacing a field completed on an earlier load", async () => {
+    const platform = getPlatform();
+    const table = { ...ordersTable, columns: [...ordersTable.columns, { ...ordersTable.columns[1], name: "details", ordinalPosition: 5 }] };
+    const page = makePageResult([[
+      { kind: "text", value: "802", truncated: false }, { kind: "text", value: "note", truncated: true },
+      { kind: "null" }, { kind: "null" }, { kind: "text", value: "details", truncated: true },
+    ]]);
+    page.columns.push({ name: "details", databaseType: "text" });
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(page);
+    vi.spyOn(platform, "fetchNetworkTableRow")
+      .mockResolvedValueOnce({ columns: [page.columns[1]], cells: [{ kind: "text", value: "note-v1", truncated: false }] })
+      .mockResolvedValueOnce({ columns: [page.columns[4], page.columns[1]], cells: [
+        { kind: "text", value: "details-v1", truncated: false }, { kind: "text", value: "note-v2", truncated: false },
+      ] });
+    const preview = vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE orders"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    renderPreview({ table });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "802" }));
+    const drawer = within(screen.getByRole("region", { name: "Row Editor" }));
+    fireEvent.click(drawer.getByRole("button", { name: "Load Full Row" }));
+    expect(await drawer.findByLabelText("note")).toHaveValue("note-v1");
+    expect(screen.getByRole("cell", { name: "note-v1" })).toBeVisible();
+    fireEvent.change(drawer.getByLabelText("note"), { target: { value: "edited-note" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Load full value" }));
+    expect(await drawer.findByLabelText("details")).toHaveValue("details-v1");
+    expect(screen.getByRole("cell", { name: "details-v1" })).toBeVisible();
+    expect(drawer.getByLabelText("note")).toHaveValue("edited-note");
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    await screen.findByRole("dialog", { name: "Preview SQL & Save Table Changes" });
+    expect(preview.mock.calls[0][0].changes).toMatchObject([{
+      fields: [{ column: "note", originalValue: { value: "note-v1" }, value: { value: "edited-note" } }],
+    }]);
+  });
+
+  it.each(["reordered", "missing", "retyped"])("locks the original MySQL batch when SELECT * columns are %s", async (change) => {
+    const platform = getPlatform();
+    const table = { ...ordersTable, columns: [
+      { ...ordersTable.columns[0], typeName: "int" }, { ...ordersTable.columns[1], name: "status" },
+      { ...ordersTable.columns[1], ordinalPosition: 3 },
+    ] };
+    const page = (names: string[], status = "v2"): QueryExecutionResult => ({
+      ...makePageResult([]),
+      columns: names.map((name) => ({ name, databaseType: name === "id" ? "int" : "text" })),
+      rows: [names.map((name) => ({ kind: "text", value: name === "id" ? "10" : name === "status" ? status : "v2", truncated: false }))],
+      rowCount: 1,
+    });
+    const original = ["id", "status", "note"];
+    const changed = page(change === "missing" ? ["id", "note"] : change === "reordered" ? ["id", "note", "status"] : original);
+    if (change === "retyped") changed.columns[1].databaseType = "varchar";
+    const pending = deferred<QueryExecutionResult>();
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValueOnce(page(original, "v1"))
+      .mockReturnValueOnce(pending.promise).mockResolvedValue(page(original));
+    const preview = vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE orders"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    const save = vi.spyOn(platform, "saveNetworkTableChanges");
+    const onDirtyChange = vi.fn();
+    renderPreview({ table, onDirtyChange, snapshot: { ...pgSnapshot, database: { ...pgSnapshot.database, databaseType: "mySql" } } });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "v1" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "status" }), { target: { value: "local" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => { pending.resolve(changed); await pending.promise; });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/columns or row key changed/);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByRole("cell", { name: "local" })).toBeNull();
+    expect(screen.getByRole("button", { name: "+ Add Row" })).toBeDisabled();
+    const submit = () => screen.getByRole("button", { name: "Preview SQL & Save" });
+    expect(submit()).toBeDisabled();
+    fireEvent.click(submit());
+    expect(preview).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(await screen.findByRole("cell", { name: "local" })).toBeVisible();
+    fireEvent.click(submit());
+    expect(preview.mock.calls[0][0].changes).toMatchObject([{
+      fields: [{ column: "status", originalValue: { value: "v1" }, value: { value: "local" } }],
+    }]);
+    await screen.findByRole("dialog");
+  });
+
+  it.each(["generated", "key"])("protects Undo Discard across a %s metadata change until explicit discard", async (change) => {
+    const table = { ...ordersTable, columns: ordersTable.columns.map((column) => ({ ...column, nullable: false })) };
+    vi.spyOn(getPlatform(), "executeReadonlyQuery").mockResolvedValue(makePageResult([]));
+    const { changeTable } = renderPreview({ table });
+    const add = () => screen.getByRole("button", { name: "+ Add Row" });
+    await waitFor(() => expect(add()).toBeEnabled());
+    fireEvent.click(add());
+    fireEvent.change(screen.getByRole("textbox", { name: "note" }), { target: { value: "local" } });
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    const changed = change === "key"
+      ? { ...table, primaryKey: { name: "pk", columns: ["note"] } }
+      : { ...table, columns: table.columns.map((column) => column.name === "note" ? { ...column, generated: true } : column) };
+    changeTable(changed);
+    expect(screen.getByRole("alert")).toHaveTextContent(/columns or row key changed/);
+    expect(screen.queryByRole("button", { name: "Undo Discard" })).toBeNull();
+    expect(add()).toBeDisabled();
+    changeTable(table);
+    fireEvent.click(screen.getByRole("button", { name: "Undo Discard" }));
+    expect(screen.getByRole("cell", { name: "local" })).toBeVisible();
+    changeTable(changed);
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    fireEvent.click(screen.getByRole("button", { name: "Permanently discard draft" }));
+    expect(add()).toBeEnabled();
+    changeTable(table);
+    expect(screen.queryByRole("cell", { name: "local" })).toBeNull();
+  });
+
+  it("ignores late row and preview responses even after restoring the original layout", async () => {
+    const platform = getPlatform();
+    const row = deferred<NetworkRowData>();
+    const preview = deferred<NetworkTableChangesPreview>();
+    const page = makePageResult([[
+      { kind: "text", value: "501", truncated: false }, { kind: "text", value: "short", truncated: true },
+      { kind: "null" }, { kind: "null" },
+    ]]);
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(page);
+    vi.spyOn(platform, "fetchNetworkTableRow").mockReturnValue(row.promise);
+    vi.spyOn(platform, "previewNetworkTableChanges").mockReturnValue(preview.promise);
+    const save = vi.spyOn(platform, "saveNetworkTableChanges");
+    const { changeTable } = renderPreview();
+    const changed = { ...ordersTable, columns: ordersTable.columns.slice(0, 3) };
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: /short/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete Row" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load full value" }));
+    changeTable(changed);
+    changeTable(ordersTable);
+    await act(async () => {
+      row.resolve({ columns: [page.columns[1]], cells: [{ kind: "text", value: "stale", truncated: false }] });
+      await row.promise;
+    });
+    expect(screen.getByRole("button", { name: "Load full value" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    changeTable(changed);
+    changeTable(ordersTable);
+    await act(async () => {
+      preview.resolve({ statements: ["DELETE"], insertCount: 0, updateCount: 0, deleteCount: 1 });
+      await preview.promise;
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Preview SQL & Save" })).toBeEnabled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("isolates a discarded insert and blocks a late preview, even if the host changes without a revision bump", async () => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(makePageResult([]));
+    const delayed = deferred<NetworkTableChangesPreview>();
+    const preview = vi.spyOn(platform, "previewNetworkTableChanges").mockReturnValue(delayed.promise);
+    const save = vi.spyOn(platform, "saveNetworkTableChanges");
+    const { changeTarget } = renderPreview();
+    const other = { ...defaultEditTarget, host: "another.invalid" };
+    const add = () => screen.getByRole("button", { name: "+ Add Row" });
+    await waitFor(() => expect(add()).toBeEnabled());
+    fireEvent.click(add());
+    fireEvent.change(screen.getByRole("textbox", { name: "note" }), { target: { value: "for-original" } });
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    changeTarget(other);
+    expect(screen.queryByRole("button", { name: "Undo Discard" })).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("db.internal:5432/flow_prod");
+    expect(add()).toBeDisabled();
+    changeTarget(defaultEditTarget);
+    fireEvent.click(await screen.findByRole("button", { name: "Undo Discard" }));
+    await screen.findByRole("cell", { name: "for-original" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({ host: "db.internal" }));
+    changeTarget(other);
+    await act(async () => {
+      delayed.resolve({ statements: ["INSERT"], insertCount: 1, updateCount: 0, deleteCount: 0 });
+      await delayed.promise;
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText("for-original")).toBeNull();
+    expect(screen.getByRole("button", { name: "Preview SQL & Save" })).toBeDisabled();
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    fireEvent.click(screen.getByRole("button", { name: "Permanently discard draft" }));
+    await waitFor(() => expect(add()).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Undo Discard" })).toBeNull();
+  });
+
+  it("ignores a full-row response from a previous visit to the same target", async () => {
+    const platform = getPlatform();
+    const delayed = deferred<NetworkRowData>();
+    const page = makePageResult([[
+      { kind: "text", value: "501", truncated: false }, { kind: "text", value: "short", truncated: true },
+      { kind: "null" }, { kind: "null" },
+    ]]);
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(page);
+    vi.spyOn(platform, "fetchNetworkTableRow").mockReturnValue(delayed.promise);
+    const { changeTarget } = renderPreview();
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: /short/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Load full value" }));
+    changeTarget({ ...defaultEditTarget, profileUpdatedAt: "2026-12-03T00:00:00Z" });
+    changeTarget(defaultEditTarget);
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: /short/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete Row" }));
+    await act(async () => {
+      delayed.resolve({ columns: page.columns, cells: [
+        page.rows[0][0], { kind: "text", value: "stale-long-value", truncated: false }, { kind: "null" }, { kind: "null" },
+      ] });
+      await delayed.promise;
+    });
+    expect(screen.getByRole("button", { name: "Load full value" })).toBeEnabled();
+    expect(screen.queryByText("stale-long-value")).toBeNull();
   });
 
   it("blocks editing truncated cells until full row is fetched via fetchNetworkTableRow", async () => {

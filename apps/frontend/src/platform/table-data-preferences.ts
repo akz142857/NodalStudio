@@ -1,3 +1,4 @@
+import { workspaceStorage } from "./workspace-storage";
 import { z } from "zod";
 import { tableFilterSchema, tableFilterSettingsFromLegacy, tableFilterSettingsSchema, type TableFilter, type TableFilterSettings } from "./table-data-filter";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "./workspace-records";
@@ -23,7 +24,7 @@ export type TableSort = z.infer<typeof tableSortSchema>;
 
 export function readRowPanelWidth() {
   try {
-    const width = Number(localStorage.getItem(ROW_PANEL_WIDTH_KEY));
+    const width = Number(workspaceStorage.getItem(ROW_PANEL_WIDTH_KEY));
     if (Number.isInteger(width) && width >= MIN_ROW_PANEL_WIDTH && width <= MAX_ROW_PANEL_WIDTH) return width;
   } catch { /* The running app can still resize without local storage. */ }
   return DEFAULT_ROW_PANEL_WIDTH;
@@ -32,10 +33,10 @@ export function readRowPanelWidth() {
 export function saveRowPanelWidth(width: number) {
   try {
     if (width === DEFAULT_ROW_PANEL_WIDTH) {
-      localStorage.removeItem(ROW_PANEL_WIDTH_KEY);
+      workspaceStorage.removeItem(ROW_PANEL_WIDTH_KEY);
       deleteWorkspaceRecordInBackground("user_preference", "global", ROW_PANEL_WIDTH_KEY);
     } else {
-      localStorage.setItem(ROW_PANEL_WIDTH_KEY, String(width));
+      workspaceStorage.setItem(ROW_PANEL_WIDTH_KEY, String(width));
       syncWorkspaceRecordInBackground({
         entityType: "user_preference",
         scopeKey: "global",
@@ -56,7 +57,7 @@ export function tableFilterKey(sourceId: string, schema: string, table: string) 
 
 export function readTableFilter(key: string): TableFilterSettings | undefined {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    const stored: unknown = JSON.parse(workspaceStorage.getItem(key) ?? "null");
     const settings = tableFilterSettingsSchema.safeParse(stored);
     if (settings.success) return settings.data;
     const legacy = tableFilterSchema.safeParse(stored);
@@ -66,8 +67,8 @@ export function readTableFilter(key: string): TableFilterSettings | undefined {
 
 export function saveTableFilter(key: string, filter?: TableFilterSettings | TableFilter) {
   try {
-    if (filter) localStorage.setItem(key, JSON.stringify(filter));
-    else localStorage.removeItem(key);
+    if (filter) workspaceStorage.setItem(key, JSON.stringify(filter));
+    else workspaceStorage.removeItem(key);
   } catch { /* Filtering still works for the current workspace. */ }
 }
 
@@ -77,14 +78,14 @@ export function tableSortKey(sourceId: string, schema: string, table: string) {
 
 export function readTableSort(key: string): TableSort | undefined {
   try {
-    return tableSortSchema.safeParse(JSON.parse(localStorage.getItem(key) ?? "null")).data;
+    return tableSortSchema.safeParse(JSON.parse(workspaceStorage.getItem(key) ?? "null")).data;
   } catch { /* Ignore unavailable or malformed local preferences. */ }
 }
 
 export function saveTableSort(key: string, sort?: TableSort) {
   try {
-    if (sort) localStorage.setItem(key, JSON.stringify(sort));
-    else localStorage.removeItem(key);
+    if (sort) workspaceStorage.setItem(key, JSON.stringify(sort));
+    else workspaceStorage.removeItem(key);
   } catch { /* Sorting still works for the current workspace. */ }
 }
 
@@ -94,7 +95,7 @@ export function tablePageSizeKey(sourceId: string, schema: string, table: string
 
 export function readTablePageSize(key: string): TablePageSize {
   try {
-    const saved = Number(localStorage.getItem(key));
+    const saved = Number(workspaceStorage.getItem(key));
     return TABLE_PAGE_SIZES.find((size) => size === saved) ?? DEFAULT_TABLE_PAGE_SIZE;
   } catch {
     return DEFAULT_TABLE_PAGE_SIZE;
@@ -103,8 +104,8 @@ export function readTablePageSize(key: string): TablePageSize {
 
 export function saveTablePageSize(key: string, size: TablePageSize) {
   try {
-    if (size === DEFAULT_TABLE_PAGE_SIZE) localStorage.removeItem(key);
-    else localStorage.setItem(key, String(size));
+    if (size === DEFAULT_TABLE_PAGE_SIZE) workspaceStorage.removeItem(key);
+    else workspaceStorage.setItem(key, String(size));
   } catch { /* Page sizing still works for the current workspace. */ }
 }
 
@@ -128,7 +129,7 @@ export const FIRST_TABLE_PAGE = { page: 1, left: 0, top: 0 } satisfies TablePage
 
 export function readTablePagePosition(key: string, pageSize: TablePageSize): TablePagePosition {
   try {
-    const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    const saved: unknown = JSON.parse(workspaceStorage.getItem(key) ?? "null");
     // Older preferences stored only the page number.
     const position = tablePagePositionSchema.safeParse(typeof saved === "number" ? { page: saved, left: 0, top: 0 } : saved);
     if (position.success && position.data.page <= maxTablePage(pageSize)) return position.data;
@@ -139,10 +140,10 @@ export function readTablePagePosition(key: string, pageSize: TablePageSize): Tab
 export function saveTablePagePosition(key: string, position: TablePagePosition) {
   try {
     if (!position.left && !position.top) {
-      if (position.page === 1) localStorage.removeItem(key);
-      else localStorage.setItem(key, String(position.page));
+      if (position.page === 1) workspaceStorage.removeItem(key);
+      else workspaceStorage.setItem(key, String(position.page));
     } else {
-      localStorage.setItem(key, JSON.stringify(position));
+      workspaceStorage.setItem(key, JSON.stringify(position));
     }
   } catch { /* Pagination still works for the current workspace. */ }
 }
@@ -150,7 +151,7 @@ export function saveTablePagePosition(key: string, position: TablePagePosition) 
 export function readTableColumnWidths(key: string): Map<string, number> {
   const widths = new Map<string, number>();
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    const stored: unknown = JSON.parse(workspaceStorage.getItem(key) ?? "null");
     if (stored && typeof stored === "object" && !Array.isArray(stored)) {
       for (const [column, width] of Object.entries(stored)) {
         if (typeof width === "number" && Number.isInteger(width) && width >= MIN_COLUMN_WIDTH && width <= MAX_COLUMN_WIDTH) {
@@ -166,17 +167,16 @@ export function saveTableColumnWidth(key: string, column: string, width: number)
   try {
     const widths = readTableColumnWidths(key);
     widths.set(column, width);
-    localStorage.setItem(key, JSON.stringify(Object.fromEntries(widths)));
+    workspaceStorage.setItem(key, JSON.stringify(Object.fromEntries(widths)));
   } catch { /* Column resizing still works if local storage is unavailable. */ }
 }
 
 export function clearTableDataPreferences() {
   try {
-    for (let index = localStorage.length - 1; index >= 0; index--) {
-      const key = localStorage.key(index);
+    for (const key of workspaceStorage.keys()) {
       if (key && (key.startsWith(COLUMN_WIDTHS_PREFIX) || key.startsWith(FILTER_PREFIX) || key.startsWith(SORT_PREFIX)
         || key.startsWith(PAGE_SIZE_PREFIX) || key.startsWith(PAGE_NUMBER_PREFIX))) {
-        localStorage.removeItem(key);
+        workspaceStorage.removeItem(key);
       }
     }
   } catch { /* Local storage can be unavailable. */ }

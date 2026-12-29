@@ -25,6 +25,14 @@ export interface Entry {
   compactSegments?: string[];
   depth?: number;
 }
+export interface DocsPage {
+  total: number;
+  entries: Entry[];
+  position?: number | null;
+  revision?: number;
+  snapshot?: string | null;
+  paths?: string[];
+}
 export interface DocumentText {
   text: string;
   version: string;
@@ -74,10 +82,11 @@ export const docs = {
   open: (key?: string, newDocument = false) => invoke<Root | null>("docs_open", { key: key ?? null, newDocument }),
   close: (root: Root) => action(root, "", "close"),
   revision: (root: Root) => action<number>(root, "", "revision"),
-  list: (root: Root, offset: number, expanded: string[], focus = "", options?: DocsListOptions) =>
-    action<{ total: number; entries: Entry[]; position?: number | null }>(root, focus, "list", {
+  list: (root: Root, offset: number, expanded: string[], focus = "", options?: DocsListOptions, selectionEnd?: number) =>
+    action<DocsPage>(root, focus, "list", {
       offset,
       expanded,
+      ...(selectionEnd === undefined ? {} : { selectionEnd }),
       ...(options
         ? {
             compactFolders: options.compactFolders ?? true,

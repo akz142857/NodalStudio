@@ -554,40 +554,64 @@ pub(crate) fn build_worktree_overlay(
     }
 }
 
+/// Both tiers share a Git base across checkouts. Pin reads to the recorded commit,
+/// even if HEAD has advanced since import. Only non-Git bases read working files.
+pub(super) fn load_base_code_files(
+    directory: &Repository,
+    canonical_root: &Path,
+    git_repo: Option<&git2::Repository>,
+    commit_sha: Option<&str>,
+    indexed_paths: Option<&BTreeSet<String>>,
+) -> Result<Vec<(String, String)>, String> {
+    if let Some(sha) = commit_sha {
+        let repo = git_repo.ok_or("Code graph repository is unavailable.")?;
+        let tree = git2::Oid::from_str(sha)
+            .and_then(|oid| repo.find_commit(oid))
+            .and_then(|commit| commit.tree())
+            .map_err(|_| "Code graph base commit is unavailable. Rebuild the index.".to_owned())?;
+        return Ok(collect_commit_tree_code_files(
+            repo,
+            &tree,
+            MAX_TIER0_BASE_FILES,
+            MAX_OVERLAY_FILE_BYTES,
+        ));
+    }
+    if git_repo.is_some() {
+        // Before the first commit all files belong to the worktree overlay.
+        return Ok(Vec::new());
+    }
+
+    let mut paths = indexed_paths.cloned().unwrap_or_default();
+    paths.extend(collect_workspace_code_files(
+        canonical_root,
+        MAX_TIER0_BASE_FILES,
+    ));
+    Ok(paths
+        .into_iter()
+        .take(MAX_TIER0_BASE_FILES)
+        .filter_map(|rel_path| {
+            safe_read_workspace_file(&directory.dir, &rel_path, MAX_OVERLAY_FILE_BYTES)
+                .map(|content| (rel_path, content))
+        })
+        .collect())
+}
+
 pub(crate) fn build_tier0_base_snapshot(
     target: &CodeGraphProjectTarget,
     snapshot: Option<&DatabaseSnapshot>,
     source_id: Option<Uuid>,
 ) -> Result<BuiltTier0Base, String> {
     let (directory, git_repo, identity) = resolve_repo_identity(target)?;
-    let head_tree = git_repo
-        .as_ref()
-        .and_then(|repo| repo.head().ok()?.peel_to_tree().ok());
-    let workspace_fingerprint = if head_tree.is_none() {
-        Some(compute_nongit_workspace_fingerprint(
-            &directory,
-            &target.canonical_root,
-        ))
-    } else {
-        None
-    };
-
-    // A Git base is keyed and reused by HEAD commit, so it must be built from the committed
-    // HEAD tree, never from working files: uncommitted or untracked content would otherwise be
-    // persisted into the base and outlive a revert, or leak into sibling worktrees at the same
-    // HEAD. The live overlay supplies dirty files on top.
-    let loaded: Vec<(String, String)> = match (git_repo.as_ref(), head_tree.as_ref()) {
-        (Some(repo), Some(tree)) => {
-            collect_head_tree_code_files(repo, tree, MAX_TIER0_BASE_FILES, MAX_OVERLAY_FILE_BYTES)
-        }
-        _ => collect_workspace_code_files(&target.canonical_root, MAX_TIER0_BASE_FILES)
-            .into_iter()
-            .filter_map(|rel_path| {
-                safe_read_workspace_file(&directory.dir, &rel_path, MAX_OVERLAY_FILE_BYTES)
-                    .map(|content| (rel_path, content))
-            })
-            .collect(),
-    };
+    let workspace_fingerprint = git_repo
+        .is_none()
+        .then(|| compute_nongit_workspace_fingerprint(&directory, &target.canonical_root));
+    let loaded = load_base_code_files(
+        &directory,
+        &target.canonical_root,
+        git_repo.as_ref(),
+        identity.head_commit_sha.as_deref(),
+        None,
+    )?;
     let indexed_paths: BTreeSet<String> = loaded.iter().map(|(path, _)| path.clone()).collect();
 
     let mut all_symbols = Vec::new();
@@ -645,9 +669,8 @@ pub(crate) fn build_tier0_base_snapshot(
     })
 }
 
-pub(crate) fn scan_lineage_for_paths(
-    directory: &Repository,
-    paths: &BTreeSet<String>,
+pub(super) fn scan_base_lineage(
+    files: &[(String, String)],
     symbols: &[GraphSymbolRecord],
     snapshot: &DatabaseSnapshot,
     source_id: Uuid,
@@ -665,20 +688,16 @@ pub(crate) fn scan_lineage_for_paths(
             .push(sym.clone());
     }
     let mut out = Vec::new();
-    for rel_path in paths.iter().take(MAX_TIER0_BASE_FILES) {
-        if let Some(content) =
-            safe_read_workspace_file(&directory.dir, rel_path, MAX_OVERLAY_FILE_BYTES)
-        {
-            let links = lookup.scan_file(rel_path, &content);
-            let file_syms = syms_by_file
-                .get(rel_path.as_str())
-                .map_or(&[][..], Vec::as_slice);
-            out.extend(convert_detailed_links_to_lineage(
-                &source_key,
-                &links,
-                file_syms,
-            ));
-        }
+    for (rel_path, content) in files {
+        let links = lookup.scan_file(rel_path, content);
+        let file_syms = syms_by_file
+            .get(rel_path.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        out.extend(convert_detailed_links_to_lineage(
+            &source_key,
+            &links,
+            file_syms,
+        ));
     }
     out
 }
@@ -782,9 +801,9 @@ pub(crate) fn collect_workspace_code_files(canonical_root: &Path, limit: usize) 
     paths
 }
 
-/// Committed code files from `tree` (the HEAD tree), filtered like
+/// Committed code files from the pinned base tree, filtered like
 /// [`collect_workspace_code_files`], with their blob contents (UTF-8, no NUL, `<= max_bytes`).
-fn collect_head_tree_code_files(
+fn collect_commit_tree_code_files(
     repo: &git2::Repository,
     tree: &git2::Tree<'_>,
     limit: usize,

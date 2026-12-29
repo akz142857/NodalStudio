@@ -1,3 +1,4 @@
+import { workspaceStorage } from "../../platform/workspace-storage";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 
 export type LineCommentScope = "worktree" | "branch" | "file_bookmark";
@@ -89,7 +90,7 @@ type CommentStore = Record<string, Record<string, LineComment[]>>;
 
 function readStore(): CommentStore {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = workspaceStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as CommentStore) : {};
@@ -100,7 +101,7 @@ function readStore(): CommentStore {
 
 function writeStore(store: CommentStore): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+    workspaceStorage.setItem(STORAGE_KEY, JSON.stringify(store));
   } catch {
     // Ignore storage quota / privacy mode failures.
   }

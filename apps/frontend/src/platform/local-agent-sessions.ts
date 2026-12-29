@@ -1,5 +1,6 @@
 import type { AgentNativeTool, AgentRunRecord } from "../components/code-view/agents/agent-types";
 import { invoke } from "./desktop-invoke";
+import { workspaceGeneration, workspaceStorage } from "./workspace-storage";
 import { isDesktopRecordStoreAvailable } from "./workspace-records";
 
 export const PROVIDER_SESSIONS_STORAGE_KEY = "nodalstudio.agents.providerSessions.v1";
@@ -49,14 +50,14 @@ let staging: Promise<void> | undefined;
 export function discardLegacyAgentSnapshot(): void {
   startupRaw = "{}";
   staging = undefined;
-  window.localStorage.removeItem(PROVIDER_SESSIONS_STORAGE_KEY);
+  workspaceStorage.removeItem(PROVIDER_SESSIONS_STORAGE_KEY);
 }
 
 /** Read localStorage synchronously at startup. Retry failed SQLite writes with the original bytes. */
 export function snapshotLegacyAgentSessions(): Promise<void> {
-  if (!isDesktopRecordStoreAvailable()) return Promise.resolve();
+  if (!isDesktopRecordStoreAvailable() || workspaceGeneration() === undefined) return Promise.resolve();
   try {
-    startupRaw ??= window.localStorage.getItem(PROVIDER_SESSIONS_STORAGE_KEY) ?? "{}";
+    startupRaw ??= workspaceStorage.getItem(PROVIDER_SESSIONS_STORAGE_KEY) ?? "{}";
   } catch (error) {
     return Promise.reject(error instanceof Error ? error : new Error("Could not read the saved conversation mapping."));
   }
@@ -73,7 +74,10 @@ export async function claimLegacyAgentSessions(projectRoot: string, repoKey: str
 }
 
 export async function migrateLocalAgentRuns(projectRoot: string, repoKey: string, runs: AgentRunRecord[]): Promise<void> {
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) throw new Error("Workspace reset status unavailable.");
   for (let i = 0; i < runs.length; i += 100) {
+    if (workspaceResetGeneration !== workspaceGeneration()) return;
     const historical = runs.slice(i, i + 100).map(run => {
       const binding = run as AgentRunRecord & { providerSessionId?: string; profile?: string };
       return {
@@ -83,7 +87,7 @@ export async function migrateLocalAgentRuns(projectRoot: string, repoKey: string
         profile: binding.profile, providerSessionId: binding.providerSessionId,
       };
     });
-    await invoke("migrate_local_agent_runs", { projectRoot, repoKey, runs: historical });
+    await invoke("migrate_local_agent_runs", { projectRoot, repoKey, runs: historical, workspaceResetGeneration });
   }
 }
 
@@ -108,7 +112,9 @@ export function readLocalSessionCursor(projectRoot: string, localSessionId: stri
 }
 
 export function saveLocalSessionCursor(projectRoot: string, localSessionId: string | null, cursor: string | null, profile?: string): Promise<void> {
-  return invoke("save_local_session_cursor", { projectRoot, localSessionId, cursor, profile });
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) return Promise.reject(new Error("Workspace reset status unavailable."));
+  return invoke("save_local_session_cursor", { projectRoot, localSessionId, cursor, profile, workspaceResetGeneration });
 }
 
 export function listLocalSessionRunLinks(projectRoot: string): Promise<Record<string, string>> {
@@ -139,7 +145,9 @@ export function findTaskLocalSession(projectRoot: string, taskId: string, roleId
 }
 
 export function saveLocalAgentSessions(projectRoot: string, inputs: LocalAgentSessionInput[]): Promise<LocalAgentSession[]> {
-  return invoke("save_local_agent_sessions", { projectRoot, inputs });
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) return Promise.reject(new Error("Workspace reset status unavailable."));
+  return invoke("save_local_agent_sessions", { projectRoot, inputs, workspaceResetGeneration });
 }
 
 export async function saveLocalAgentSession(projectRoot: string, input: LocalAgentSessionInput): Promise<LocalAgentSession> {

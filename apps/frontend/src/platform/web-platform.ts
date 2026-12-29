@@ -622,7 +622,7 @@ export class WebPlatform implements NodalStudioPlatform {
   revokeCloudShare(): Promise<never> { return Promise.reject(new Error("Cloud sharing requires the desktop app.")); }
   rotateCloudShare(): Promise<never> { return Promise.reject(new Error("Cloud sharing requires the desktop app.")); }
 
-  factoryReset(): Promise<number> {
+  factoryReset(): Promise<never> {
     return Promise.reject(new Error("Factory reset requires the desktop app."));
   }
 }

@@ -1,3 +1,4 @@
+import { workspaceStorage, onWorkspaceStorageReset } from "./workspace-storage";
 import {
   NAVIGATION_STASH_CHANGED,
   NAVIGATION_STASH_KEY,
@@ -7,6 +8,7 @@ import {
 export { NAVIGATION_STASH_CHANGED, NAVIGATION_STASH_KEY };
 
 let fallbackValue: string | null = null;
+onWorkspaceStorageReset(() => { fallbackValue = null; });
 
 function readPreference(raw: string | null): { items: unknown[]; savedAt: number } {
   try {
@@ -34,7 +36,7 @@ export function subscribeNavigationStash(onChange: () => void) {
 
 export function readNavigationStash(): string | null {
   try {
-    return localStorage.getItem(NAVIGATION_STASH_KEY);
+    return workspaceStorage.getItem(NAVIGATION_STASH_KEY);
   } catch {
     return fallbackValue;
   }
@@ -64,7 +66,7 @@ function saveNavigationStash(items: readonly string[], previous: string | null) 
     savedAt: Math.max(Date.now(), readPreference(previous).savedAt + 1),
   });
   try {
-    localStorage.setItem(NAVIGATION_STASH_KEY, value);
+    workspaceStorage.setItem(NAVIGATION_STASH_KEY, value);
   } catch {
     fallbackValue = value;
   }

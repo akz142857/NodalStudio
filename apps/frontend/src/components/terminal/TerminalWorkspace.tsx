@@ -65,7 +65,7 @@ import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
-import { createOpsStore, isProductionSshHost, startHostTunnels, useOpsStore } from "./ops/ops-store";
+import { createOpsStore, isProductionSshHost, startHostTunnels, stopTunnelRule, useOpsStore } from "./ops/ops-store";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
 import {
   clearSavedTerminalWorkspaceLayout,
@@ -1043,12 +1043,7 @@ export function TerminalWorkspace({
     const host = activeHostProfile;
     setStoppingRule((current) => ({ ...current, [host.id]: ruleId }));
     try {
-      if (typeof opsApi.disconnectTunnelRule === "function") {
-        const runtime = await opsApi.disconnectTunnelRule(host.id, ruleId);
-        opsStore.getState().setRuntime(runtime);
-      } else {
-        await opsApi.disconnectTunnel(host.id);
-      }
+      await stopTunnelRule(opsStore, opsApi, host.id, ruleId);
     } finally {
       setStoppingRule((current) => ({ ...current, [host.id]: undefined }));
     }

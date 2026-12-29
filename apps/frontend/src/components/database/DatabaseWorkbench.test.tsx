@@ -4,7 +4,8 @@ import { undoDepth } from "@codemirror/commands";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
-import { defaultEffectiveSettings, getPlatform, type DatabaseSnapshot, type QueryExecutionResult, type SemanticBundle } from "../../platform";
+import { defaultEffectiveSettings, getPlatform, type DatabaseSnapshot, type DataSourceProfile, type QueryExecutionResult, type SemanticBundle } from "../../platform";
+import type { SqliteTableData } from "../../platform/sqlite-table";
 import type { ConfirmedDefinition } from "../../platform/ontology-types";
 import { reportSnapshot } from "../../test/schema-report-fixture";
 import { clearQuerySessions, loadQuerySession, queryWorkspaceKey } from "../query/query-state";
@@ -38,6 +39,49 @@ const snapshotWithView: DatabaseSnapshot = {
     ...reportSnapshot.schemas.slice(1),
   ],
 };
+
+const activeProfile: DataSourceProfile = {
+  id: reportSnapshot.sourceId, displayName: "Primary", database: reportSnapshot.database.name,
+  databaseType: "postgreSql", host: "a.invalid", port: 5432, sslMode: "prefer", username: "editor",
+  createdAt: reportSnapshot.capturedAt, updatedAt: reportSnapshot.capturedAt,
+};
+
+function networkPage(value = "original"): QueryExecutionResult {
+  return {
+    queryId: "customers", columns: [{ name: "id", databaseType: "uuid" }, { name: "name", databaseType: "text" }],
+    rows: [[{ kind: "text", value: "customer-key", truncated: false }, { kind: "text", value, truncated: false }]],
+    rowCount: 1, durationMs: 1, truncated: false, notices: [],
+  };
+}
+
+const sqliteSnapshot: DatabaseSnapshot = {
+  ...reportSnapshot, database: { ...reportSnapshot.database, databaseType: "sqlite" },
+  schemas: [{ ...reportSnapshot.schemas[0], name: "main", tables: reportSnapshot.schemas[0].tables.map(
+    (table) => ({ ...table, key: { ...table.key, schema: "main" } }),
+  ) }],
+};
+
+function sqlitePage(revision: string): SqliteTableData {
+  return {
+    version: "schema-v1",
+    columns: [
+      { name: "id", declaredType: "INTEGER", generated: false, primaryKey: true },
+      { name: "name", declaredType: "TEXT", generated: false, primaryKey: false },
+    ],
+    rows: [{
+      cells: [{ kind: "integer", value: "1" }, { kind: "text", value: revision }],
+      identity: { key: [{ kind: "integer", value: "1" }], revision },
+    }],
+    nextOffset: null,
+  };
+}
+
+function acknowledgeSavingTab() {
+  const dialog = within(screen.getByRole("dialog", { name: "Database change in progress" }));
+  expect(dialog.getByText(/customers.*finish saving/)).toBeVisible();
+  expect(dialog.queryByRole("button", { name: "Close Anyway" })).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Keep Open" }));
+}
 
 function Harness(props: Omit<DatabaseWorkbenchProps, "platform" | "settings" | "semantics" | "rowPanelWidth" | "onRowPanelWidthChange" | "onOpenAiSettings" | "onLocateTable" | "onLocateColumn" | "onCreateRelationship">) {
   const i18n = useI18n("en");
@@ -273,6 +317,205 @@ describe("DatabaseWorkbench", () => {
     rerenderWith({ snapshot: sourceA });
     expect(screen.getByRole("tab", { name: "Prod SQL" })).toBeVisible();
     expect(screen.queryByRole("tab", { name: "Staging SQL" })).not.toBeInTheDocument();
+  });
+
+  it.each(["source", "history", "comparison", "tab"])("retains in-memory edits and their originals across a %s switch", async (change) => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValueOnce(networkPage()).mockResolvedValue(networkPage("changed"));
+    const preview = vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE customers"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    const { store, rerenderWith } = renderWorkbench({ activeProfile });
+    const source = activeProfile.id;
+    act(() => { store.getState().openTableTab(source, "public", "customers"); });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "original" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "in-memory-only" } });
+    const dirtyTab = () => screen.getByRole("tab", { name: "customers" }).parentElement;
+    expect(dirtyTab()).toHaveAttribute("data-dirty", "true");
+    if (change === "tab") {
+      act(() => { store.getState().openTableTab(source, "public", "orders"); });
+      fireEvent.click(screen.getByRole("tab", { name: "customers" }));
+    } else {
+      if (change === "source") {
+        rerenderWith({ snapshot: { ...reportSnapshot, sourceId: "B", id: "b" }, activeProfile: { ...activeProfile, id: "B" } });
+        act(() => { store.getState().openTableTab("B", "public", "customers"); });
+        expect(await screen.findByRole("cell", { name: "changed" })).toBeVisible();
+        expect(screen.queryByText("in-memory-only")).toBeNull();
+      } else {
+        rerenderWith({ visible: false, snapshot: { ...reportSnapshot, id: change }, historyPreview: true });
+      }
+      rerenderWith({});
+    }
+    expect(await screen.findByRole("cell", { name: "in-memory-only" })).toBeVisible();
+    expect(dirtyTab()).toHaveAttribute("data-dirty", "true");
+    expect(JSON.stringify(localStorage)).not.toContain("in-memory-only");
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    await screen.findByRole("dialog", { name: "Preview SQL & Save Table Changes" });
+    expect(preview.mock.calls[0][0]).toMatchObject({
+      host: "a.invalid", changes: [{ kind: "update", fields: [{ originalValue: { value: "original" }, value: { value: "in-memory-only" } }] }],
+    });
+  });
+
+  it("keeps an insert bound to its original host and drops it when its tab is closed", async () => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(networkPage());
+    const preview = vi.spyOn(platform, "previewNetworkTableChanges");
+    const { store, rerenderWith } = renderWorkbench({ activeProfile });
+    const source = activeProfile.id;
+    act(() => { store.getState().openTableTab(source, "public", "customers"); });
+    await screen.findByRole("cell", { name: "original" });
+    fireEvent.click(screen.getByRole("button", { name: "+ Add Row" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "only-on-a" } });
+    rerenderWith({ activeProfile: { ...activeProfile, host: "b.invalid", updatedAt: "2026-12-02T00:00:00Z" } });
+    await screen.findByRole("cell", { name: "original" });
+    expect(screen.getByRole("alert")).toHaveTextContent("a.invalid:5432");
+    expect(screen.getByRole("button", { name: "Preview SQL & Save" })).toBeDisabled();
+    expect(screen.queryByText("only-on-a")).toBeNull();
+    expect(preview).not.toHaveBeenCalled();
+    rerenderWith({ activeProfile: { ...activeProfile, host: "b.invalid" }, historyPreview: true });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Table data" })).toBeNull();
+    rerenderWith({});
+    expect(await screen.findByRole("cell", { name: "only-on-a" })).toBeVisible();
+    const id = store.getState().stacksBySource[source].activeTabId!;
+    act(() => { store.getState().closeTab(source, id); });
+    act(() => { store.getState().reopenLastClosedTab(source); });
+    await screen.findByRole("cell", { name: "original" });
+    expect(screen.queryByText("only-on-a")).toBeNull();
+    expect(screen.getByRole("button", { name: "Preview SQL & Save" })).toBeDisabled();
+  });
+
+  it("shows the same previously loaded full value in the grid and editor after undo and a history round trip", async () => {
+    const platform = getPlatform();
+    const customers = reportSnapshot.schemas[0].tables[0];
+    const table = { ...customers, columns: [...customers.columns, { ...customers.columns[1], name: "details", ordinalPosition: 3 }] };
+    const snapshot = { ...reportSnapshot, schemas: [{ ...reportSnapshot.schemas[0], tables: [table] }] };
+    const original = networkPage();
+    original.columns.push({ name: "details", databaseType: "text" });
+    original.rows[0].push({ kind: "text", value: "partial", truncated: true });
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(original);
+    vi.spyOn(platform, "fetchNetworkTableRow").mockResolvedValue({
+      columns: [original.columns[2]], cells: [{ kind: "text", value: "partial-completed", truncated: false }],
+    });
+    const { store, rerenderWith } = renderWorkbench({ snapshot, activeProfile });
+    act(() => { store.getState().openTableTab(snapshot.sourceId, "public", "customers"); });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "original" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "draft-name" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load full value" }));
+    expect(await screen.findByRole("cell", { name: "partial-completed" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    rerenderWith({ historyPreview: true });
+    rerenderWith({});
+    await screen.findByRole("cell", { name: "original" });
+    fireEvent.click(screen.getByRole("button", { name: "Undo Discard" }));
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "partial-completed" }));
+    expect(screen.getByRole("textbox", { name: "details" })).toHaveValue("partial-completed");
+    expect(screen.getByRole("textbox", { name: "name" })).toHaveValue("draft-name");
+  });
+
+  it.each(["source", "history", "file"])("preserves SQLite revision and staged data across a %s switch without saving it to disk", async (change) => {
+    const platform = getPlatform();
+    const snapshot = sqliteSnapshot;
+    vi.spyOn(platform, "loadSqliteTable").mockResolvedValueOnce(sqlitePage("v1")).mockResolvedValue(sqlitePage("v2"));
+    const save = vi.spyOn(platform, "saveSqliteTable").mockResolvedValue(undefined);
+    const { store, rerenderWith } = renderWorkbench({ snapshot, liveSqlite: true, sqliteBinding: "/a.db" });
+    act(() => { store.getState().openTableTab(snapshot.sourceId, "main", "customers"); });
+    await screen.findByText("v1");
+    fireEvent.click(screen.getByRole("button", { name: "Edit data" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "sqlite-draft" } });
+    if (change === "source") rerenderWith({ snapshot: { ...snapshot, sourceId: "B" }, sqliteBinding: "/b.db" });
+    if (change === "history") rerenderWith({ visible: false, liveSqlite: false, historyPreview: true });
+    if (change === "file") {
+      rerenderWith({ sqliteBinding: "/b.db" });
+      expect(await screen.findByText("v2")).toBeVisible();
+      expect(screen.getByRole("alert")).toHaveTextContent("/a.db");
+      expect(screen.queryByText("sqlite-draft")).toBeNull();
+      expect(screen.getByRole("button", { name: "Edit data" })).toBeDisabled();
+    }
+    rerenderWith({});
+    expect(await screen.findByText("sqlite-draft")).toBeVisible();
+    expect(screen.getByText("Pending changes: 1")).toBeVisible();
+    expect(JSON.stringify(localStorage)).not.toContain("sqlite-draft");
+    expect(save).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0]).toMatchObject({
+      version: "schema-v1", changes: [{ kind: "update", identity: { revision: "v1" }, fields: [{ value: { value: "sqlite-draft" } }] }],
+    });
+  });
+
+  it("protects an unmounted network editor from the close shortcut and restores the rejected draft", async () => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "executeReadonlyQuery").mockResolvedValue(networkPage());
+    vi.spyOn(platform, "previewNetworkTableChanges").mockResolvedValue({
+      statements: ["UPDATE customers"], insertCount: 0, updateCount: 1, deleteCount: 0,
+    });
+    let fail!: (error: Error) => void;
+    const save = vi.spyOn(platform, "saveNetworkTableChanges").mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+    const { store, rerenderWith } = renderWorkbench({ activeProfile });
+    act(() => { store.getState().openTableTab(activeProfile.id, "public", "customers"); });
+    fireEvent.doubleClick(await screen.findByRole("cell", { name: "original" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "network-draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview SQL & Save" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm Save" }));
+    expect(save).toHaveBeenCalledOnce();
+
+    rerenderWith({ historyPreview: true });
+    act(() => { window.dispatchEvent(new Event("nodalstudio:database-close-tab")); });
+    acknowledgeSavingTab();
+    expect(screen.getByRole("tab", { name: "customers" })).toBeVisible();
+    await act(() => { fail(new Error("Concurrent change")); return Promise.resolve(); });
+    rerenderWith({});
+    expect(await screen.findByRole("cell", { name: "network-draft" })).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Concurrent change");
+    fireEvent.click(screen.getByRole("button", { name: "Close customers" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close Anyway" }));
+    expect(screen.queryByRole("tab", { name: "customers" })).toBeNull();
+  });
+
+  it.each(["Close customers", "Close Others", "Close to the Right"])("blocks %s while SQLite is saving, including a stale confirmation", async (command) => {
+    const platform = getPlatform();
+    vi.spyOn(platform, "loadSqliteTable").mockResolvedValue(sqlitePage("v1"));
+    let finish!: () => void;
+    const save = vi.spyOn(platform, "saveSqliteTable").mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const { store } = renderWorkbench({ snapshot: sqliteSnapshot, liveSqlite: true, sqliteBinding: "/a.db" });
+    const source = sqliteSnapshot.sourceId;
+    act(() => {
+      store.getState().openTableTab(source, "main", "orders", { pin: true });
+      store.getState().openAiCanvasTab(source);
+      store.getState().openTableTab(source, "main", "customers");
+    });
+    await screen.findByText("v1");
+    fireEvent.click(screen.getByRole("button", { name: "Edit data" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "name" }), { target: { value: "saving" } });
+    function requestClose() {
+      if (command === "Close customers") {
+        fireEvent.click(screen.getByRole("button", { name: command }));
+      } else {
+        fireEvent.contextMenu(screen.getByRole("tab", { name: "orders" }).parentElement!);
+        fireEvent.click(screen.getByRole("menuitem", { name: command }));
+      }
+    }
+    // The same tab may enter saving after the initial dirty prompt was shown.
+    const saveButton = screen.getByRole("button", { name: "Save changes" });
+    requestClose();
+    const confirm = screen.getByRole("button", { name: "Close Anyway" });
+    fireEvent.click(saveButton);
+    expect(save).toHaveBeenCalledOnce();
+    fireEvent.click(confirm);
+    acknowledgeSavingTab();
+    requestClose();
+    acknowledgeSavingTab();
+    expect(store.getState().stacksBySource[source].tabs).toHaveLength(3);
+    expect(store.getState().stacksBySource[source].recentlyClosed).toHaveLength(0);
+
+    await act(() => { finish(); return Promise.resolve(); });
+    expect(await screen.findByText("Saved 1 row changes.")).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("tab", { name: "customers" }).parentElement).not.toHaveAttribute("data-dirty"));
+    requestClose();
+    expect(screen.queryByRole("tab", { name: "customers" })).toBeNull();
+    expect(store.getState().stacksBySource[source].tabs).toHaveLength(command === "Close customers" ? 2 : 1);
   });
 
   it("degrades cleanly to read-only object inspection in Web Viewer without SQL or write controls", () => {

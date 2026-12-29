@@ -16,9 +16,9 @@ use super::{
     types::{
         ERR_CACHE_MISS, ERR_FORBIDDEN, ERR_NETWORK, ERR_NOT_FOUND, ERR_RATE_LIMITED,
         ERR_SSO_REQUIRED, ERR_UNAUTHENTICATED, ERR_VALIDATION, GitHubCheckItem, GitHubCommentItem,
-        GitHubDraftPrResult, GitHubOAuthStartResponse, GitHubTaskDetail, GitHubTaskItem,
-        GitHubTaskKind, GitHubTaskListResponse, GitHubTaskStatusSnapshot, github_err, make_repo_id,
-        normalize_host, split_host_and_port, validate_repo_segment,
+        GitHubDraftPrResult, GitHubTaskDetail, GitHubTaskItem, GitHubTaskKind,
+        GitHubTaskListResponse, GitHubTaskStatusSnapshot, github_err, make_repo_id, normalize_host,
+        split_host_and_port, validate_repo_segment,
     },
 };
 
@@ -45,6 +45,15 @@ pub struct ViewerInfo {
 pub struct RateLimitInfo {
     pub remaining: Option<u32>,
     pub reset_at: Option<String>,
+}
+
+/// The device code stays in the desktop process and never appears in IPC.
+pub(super) struct DeviceAuthorization {
+    pub device_code: Zeroizing<String>,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
 }
 
 #[derive(Debug)]
@@ -1283,11 +1292,11 @@ impl<'a> GitHubClient<'a> {
     ///
     /// # Errors
     /// Returns a structured GitHub error if the device code request fails.
-    pub async fn oauth_start(
+    pub(super) async fn oauth_start(
         &self,
         host: &str,
         client_id: &str,
-    ) -> Result<GitHubOAuthStartResponse, String> {
+    ) -> Result<DeviceAuthorization, String> {
         let clean_host = normalize_host(host)?;
         let url = format!("{}/login/device/code", self.oauth_base(&clean_host));
         let response = self
@@ -1347,8 +1356,8 @@ impl<'a> GitHubClient<'a> {
             .and_then(Value::as_u64)
             .unwrap_or(900);
         let interval = parsed.get("interval").and_then(Value::as_u64).unwrap_or(5);
-        Ok(GitHubOAuthStartResponse {
-            device_code,
+        Ok(DeviceAuthorization {
+            device_code: Zeroizing::new(device_code),
             user_code,
             verification_uri,
             expires_in,

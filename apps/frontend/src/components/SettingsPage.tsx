@@ -15,7 +15,8 @@ import applicationLicense from "../../../../LICENSE?raw";
 import { PrivacyPolicy } from "./settings/PrivacyPolicy";
 import { UpdatePanel } from "./settings/UpdatePanel";
 import { ConnectionFolderSettings } from "./settings/ConnectionFolderSettings";
-import type { ConnectionFolderStatus } from "../platform/types";
+import { CloudProjectSync } from "./settings/CloudProjectSync";
+import type { ConnectionFolderStatus, FactoryResetReceipt } from "../platform/types";
 import type { ConnectionSyncErrorMessage } from "./connection-sync-messages";
 import { isSavedConnection, isServerConnection } from "../platform/database-server";
 import { useUpdateBlocker } from "../platform/update-guard";
@@ -41,10 +42,8 @@ import {
   type StorageUsage,
   type SecurityStatus,
   type MergeDriverStatus,
-  type SyncDiagnostic,
   type AiProviderTestResult,
   type DiagnosticInfo,
-  type CloudAuditEntry,
   type CloudShareSummary,
   type ExternalAccessRecord,
 } from "../platform";
@@ -160,7 +159,7 @@ type SettingsPageProps = {
   platform: NodalStudioPlatform;
   onReload: () => Promise<void>;
   onDataSourcesChanged: () => Promise<void>;
-  onFactoryReset: () => Promise<void>;
+  onFactoryReset: (receipt: FactoryResetReceipt) => Promise<void>;
   globalReadOnlyStatus?: import("../platform").GlobalReadOnlyStatus;
   onLockGlobalReadOnly?: () => void;
   onRequestUnlockGlobalReadOnly?: () => void;
@@ -251,8 +250,6 @@ function SettingsContent({
   const [settingsFilePath, setSettingsFilePath] = useState("");
   const [operationMessage, setOperationMessage] = useState("");
   const [backupPath, setBackupPath] = useState("");
-  const [syncDiagnostics, setSyncDiagnostics] = useState<SyncDiagnostic[]>([]);
-  const [cloudAudit, setCloudAudit] = useState<CloudAuditEntry[]>([]);
   const [externalAccess, setExternalAccess] = useState<ExternalAccessRecord[]>([]);
   const [aiTestResult, setAiTestResult] = useState<AiProviderTestResult>();
   const [diagnosticInfo, setDiagnosticInfo] = useState<DiagnosticInfo>();
@@ -268,7 +265,13 @@ function SettingsContent({
   const [aiDraft, setAiDraft] = useState(settings.source?.ai);
   const [cloudDraft, setCloudDraft] = useState(settings.source?.cloud);
   const savedAi = JSON.stringify([settings.source?.sourceId, settings.source?.ai]);
-  const savedCloud = JSON.stringify([settings.source?.sourceId, settings.source?.cloud]);
+  // A background receipt updates the saved version, not the editable fields.
+  // A draft started after Publish must survive that refresh.
+  const cloudConfigKey = (value: typeof cloudDraft) => JSON.stringify(value && {
+    ...value, baseVersion: undefined, lastSuccessAt: undefined,
+  });
+  const savedCloud = JSON.stringify([settings.source?.sourceId, cloudConfigKey(settings.source?.cloud)]);
+  const cloudEdited = cloudConfigKey(cloudDraft) !== cloudConfigKey(settings.source?.cloud);
   const [previousSavedAi, setPreviousSavedAi] = useState(savedAi);
   const [previousSavedCloud, setPreviousSavedCloud] = useState(savedCloud);
   // Settings reloads can clone the source without changing either saved configuration.
@@ -327,7 +330,7 @@ function SettingsContent({
   const hasAiSecret = Boolean(aiSecret.trim());
   const hasCloudSecret = Boolean(cloudSecret.trim());
   useUpdateBlocker(t("settings.saveOrDiscardAISettingsEdits"), JSON.stringify(aiDraft) !== JSON.stringify(settings.source?.ai) || hasAiSecret);
-  useUpdateBlocker(t("settings.saveOrDiscardCloudSettingsEdits"), JSON.stringify(cloudDraft) !== JSON.stringify(settings.source?.cloud) || hasCloudSecret);
+  useUpdateBlocker(t("settings.saveOrDiscardCloudSettingsEdits"), cloudEdited || hasCloudSecret);
   useUpdateBlocker(t("settings.waitForSettingsToFinishSaving"), saveState === "saving");
   const shortcutConflicts = useMemo(() => {
     const byBinding = new Map<string, string[]>();
@@ -402,7 +405,14 @@ function SettingsContent({
   const ai = aiDraft ?? source?.ai;
   const aiDirty = JSON.stringify(ai) !== JSON.stringify(source?.ai) || hasAiSecret;
   const cloud = cloudDraft ?? source?.cloud;
-  const cloudDirty = showTeamCloudSync && (JSON.stringify(cloud) !== JSON.stringify(source?.cloud) || hasCloudSecret);
+  const cloudDirty = showTeamCloudSync && (cloudEdited || hasCloudSecret);
+  // A committed sync must reload even after leaving Settings. Keep the last
+  // target on unmount, but invalidate older callbacks on every target change,
+  // including a switch away and back to the same configuration.
+  const syncScopeKey = JSON.stringify([activeSourceId, savedCloud, source?.cloud.baseVersion, settings.project, settings.managed]);
+  const syncScope = useMemo(() => ({ key: syncScopeKey }), [syncScopeKey]);
+  const currentSyncScope = useRef(syncScope);
+  useLayoutEffect(() => { currentSyncScope.current = syncScope; }, [syncScope]);
 
   async function saveDrafts(saveAi: boolean, saveCloud: boolean) {
     if (!source || draftSavePending.current) return false;
@@ -483,8 +493,20 @@ function SettingsContent({
     try {
       await operation();
     } catch (error) {
+      const message = error instanceof Error ? error.message : error;
+      if (typeof message === "string" && message.endsWith("[credential-cleanup-pending]")) {
+        setOperationError(t("settings.restoreCredentialCleanupPending"));
+        return;
+      }
       setOperationError(error instanceof Error ? error.message : t("settings.operationFailed"));
     }
+  }
+
+  async function resetLocalData() {
+    const confirmation = window.prompt(t("settings.factoryResetDeletesAllLocalConnectionsSnapshotsSemantics"));
+    if (confirmation !== "DELETE LOCAL DATA") return;
+    const receipt = await platform.factoryReset(confirmation);
+    await onFactoryReset(receipt);
   }
 
   async function confirmSourceDeletion(profile: DataSourceProfile, kind: "history" | "semantics" | "connection") {
@@ -1082,10 +1104,21 @@ function SettingsContent({
                 <ToggleRow label={t("settings.syncPersonalLayouts")} description={t("settings.personalCoordinatesAreExcludedUnlessExplicitlyEnabled")} checked={cloud.syncPersonalLayouts} onChange={(syncPersonalLayouts) => setCloudDraft({ ...cloud, syncPersonalLayouts })} />
                 <SelectRow label={t("settings.conflictStrategy")} value={cloud.conflictStrategy} onChange={(conflictStrategy) => setCloudDraft({ ...cloud, conflictStrategy: conflictStrategy as DataSourceSettings["cloud"]["conflictStrategy"] })} options={[['ask',t("settings.alwaysAsk")],['keepLocal',t("settings.keepLocal")],['keepRemote',t("settings.keepRemote")]]} />
               </SettingsGroup>
-                <div className="setting-action-row"><Button type="button" onClick={() => void runOperation(async () => { if (!activeSourceId) return; setSyncDiagnostics(await platform.listSyncDiagnostics(activeSourceId)); })}>{t("settings.inspectOfflineQueue")}</Button><Button type="button" disabled={!activeSourceId || !source.cloud.enabled || app.privacy.offlineMode} onClick={() => void runOperation(async () => { if (!activeSourceId) return; await platform.syncProject({ sourceId: activeSourceId, projectId: source.cloud.projectId, apiUrl: source.cloud.endpoint, accessToken: "", baseVersion: source.cloud.baseVersion }); await onReload(); setSyncDiagnostics(await platform.listSyncDiagnostics(activeSourceId)); setOperationMessage(t("settings.metadataPublished")); })}>{t("settings.publishNow")}</Button><Button type="button" disabled={syncDiagnostics.length === 0} onClick={() => void runOperation(async () => { await navigator.clipboard.writeText(JSON.stringify(syncDiagnostics, null, 2)); setOperationMessage(t("settings.redactedQueueDiagnosticsCopied")); })}>{t("settings.copyDiagnostics")}</Button><Button type="button" disabled={!activeSourceId || !source.cloud.projectId || app.privacy.offlineMode} onClick={() => void runOperation(async () => { if (!activeSourceId) return; setCloudAudit(await platform.listCloudAudit(activeSourceId)); })}>{t("settings.viewAudit")}</Button></div>
+                <CloudProjectSync
+                  key={JSON.stringify([activeSourceId, source.sourceId, source.cloud.endpoint, source.cloud.teamId, source.cloud.projectId, source.cloud.accountLabel])}
+                  settingsKey={JSON.stringify([syncScope.key, cloudDirty, app.privacy.offlineMode])}
+                  platform={platform}
+                  input={{
+                    sourceId: activeSourceId === source.sourceId ? activeSourceId : "",
+                    projectId: source.cloud.projectId, apiUrl: source.cloud.endpoint,
+                    accessToken: "", baseVersion: source.cloud.baseVersion,
+                  }}
+                  disabled={!activeSourceId || activeSourceId !== source.sourceId || !source.cloud.enabled || cloudDirty || saveState === "saving"}
+                  offline={app.privacy.offlineMode}
+                  onReload={() => currentSyncScope.current === syncScope ? onReload() : Promise.resolve()}
+                  formatTimestamp={(value) => formatSettingsDate(value, app.general.dateTimeFormat, locale)}
+                />
                 {source.cloud.lastSuccessAt ? <p className="setting-inline-note">{t("settings.lastSuccessfulSync")}{" "}{formatSettingsDate(source.cloud.lastSuccessAt, app.general.dateTimeFormat, locale)}</p> : null}
-                {syncDiagnostics.length ? <div className="sync-diagnostics">{syncDiagnostics.map((item) => <div key={item.id}><span>{item.eventKind}</span><b>{item.state} · {item.attempts} {t("settings.attempts")}</b></div>)}</div> : null}
-                {cloudAudit.length ? <div className="sync-diagnostics" aria-label={t("settings.cloudAuditEvents")}>{cloudAudit.map((item, index) => <div key={`${item.createdAt}:${index}`}><span>{humanize(item.action.replaceAll(".", " "))}</span><b>{formatSettingsDate(item.createdAt, app.general.dateTimeFormat, locale)}</b></div>)}</div> : null}
                 {source.cloud.projectId ? <CloudShareManager platform={platform} sourceId={activeSourceId} viewerUrl={source.cloud.viewerUrl} offline={app.privacy.offlineMode} dateTimeFormat={app.general.dateTimeFormat} onMessage={setOperationMessage} onError={setOperationError} /> : null}
                 <div className="setting-action-row"><Button type="button" disabled={!activeSourceId} onClick={() => void runOperation(async () => { if (!activeSourceId || !window.confirm(t("settings.disconnectCloudForThisSourceAndRemoveIts"))) return; await platform.clearCredentials(activeSourceId, { database: false, ai: false, cloud: true }); await saveSource({ ...source, cloud: { ...source.cloud, enabled: false, credentialConfigured: false } }); })}>{t("settings.disconnect")}</Button><Button type="button" variant="danger" className="danger-setting-action" onClick={() => void runOperation(async () => { if (!window.confirm(t("settings.leaveTheConfiguredCloudProjectLocallyThisDoes"))) return; await saveSource({ ...source, cloud: { ...source.cloud, enabled: false, projectId: "", baseVersion: 0 } }); })}>{t("settings.leaveProject")}</Button></div>
                 <div className="setting-action-row"><Button type="button" disabled={!activeSourceId || !source.cloud.teamId || app.privacy.offlineMode} onClick={() => void runOperation(async () => { if (!activeSourceId) return; await platform.refreshOrganizationPolicy(activeSourceId); await onReload(); setOperationMessage(t("settings.organizationPolicyRefreshedAndCachedLocally")); })}>{t("settings.refreshOrganizationPolicy")}</Button></div>
@@ -1319,7 +1352,15 @@ function SettingsContent({
               <div className="setting-action-row"><Button onClick={() => void runOperation(async () => { const path = await platform.pickWorkspacePath("saveSettings"); if (path) setSettingsFilePath(path); })}>{t("submission.saveLocation")}</Button><Button onClick={() => void runOperation(async () => { const path = await platform.pickWorkspacePath("openSettings"); if (path) setSettingsFilePath(path); })}>{t("submission.openFile")}</Button></div>
               <div className="setting-action-row"><Button type="button" disabled={!settingsFilePath || runtime?.kind === "web"} onClick={() => void runOperation(async () => { const receipt = await platform.exportSettingsFile(settingsFilePath); setOperationMessage(t("settings.exportedNonSensitiveSettingsForSources", { value0: receipt.sourceSettings })); })}>{t("settings.exportSettings")}</Button><Button type="button" disabled={!settingsFilePath || runtime?.kind === "web"} onClick={() => void runOperation(async () => { const preview = await platform.previewSettingsFile(settingsFilePath); if (!window.confirm(t("settings.importSettingsFormatVExportedTheAppSettings", { value0: preview.formatVersion, value1: formatDate(preview.exportedAt, locale, app.general.dateTimeFormat), value2: preview.sourceSettings }))) return; const receipt = await platform.importSettingsFile(settingsFilePath); await onReload(); setOperationMessage(t("settings.importedSettingsForSources", { value0: receipt.sourceSettings })); })}>{t("settings.previewImport")}</Button></div>
               </SettingsGroup>
-              <div className="settings-danger-zone"><h3>{t("settings.dangerZone")}</h3><p>{t("settings.resettingSettingsDoesNotDeleteSnapshotsSemanticsOr")}</p><div className="setting-action-row"><Button type="button" onClick={() => void onResetApp()}>{t("settings.resetAllSettings")}</Button>{source ? <Button type="button" onClick={() => void onResetSource()}>{t("settings.resetActiveSourceSettings")}</Button> : null}<Button type="button" variant="danger" className="danger-setting-action" disabled={runtime?.kind === "web"} onClick={() => void runOperation(async () => { const confirmation = window.prompt(t("settings.factoryResetDeletesAllLocalConnectionsSnapshotsSemantics")); if (confirmation !== "DELETE LOCAL DATA") return; await platform.factoryReset(confirmation); await onFactoryReset(); })}>{t("settings.factoryReset")}</Button></div></div>
+              <div className="settings-danger-zone">
+                <h3>{t("settings.dangerZone")}</h3>
+                <p>{t("settings.resettingSettingsDoesNotDeleteSnapshotsSemanticsOr")}</p>
+                <div className="setting-action-row">
+                  <Button type="button" onClick={() => void onResetApp()}>{t("settings.resetAllSettings")}</Button>
+                  {source ? <Button type="button" onClick={() => void onResetSource()}>{t("settings.resetActiveSourceSettings")}</Button> : null}
+                  <Button type="button" variant="danger" className="danger-setting-action" disabled={runtime?.kind === "web"} onClick={() => void runOperation(resetLocalData)}>{t("settings.factoryReset")}</Button>
+                </div>
+              </div>
             </SettingsSection>
           ) : null}
         </main>

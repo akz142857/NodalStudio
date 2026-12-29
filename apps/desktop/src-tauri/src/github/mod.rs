@@ -4,6 +4,7 @@ pub mod cache;
 pub mod client;
 pub mod commands;
 pub mod credentials;
+mod oauth;
 pub mod types;
 
 pub use cache::GitHubState;

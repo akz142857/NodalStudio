@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { docs, type Root, type DocumentText } from "../../platform/docs";
 import { togglePinTab, createTabGroup, toggleGroupCollapsed, visualTabOrder } from "../code-view/code-review-tabs";
 import { snapshotDoc, checkDocs, taskFields } from "./handoff";
-import { loadDocsExpanded, Session } from "./session";
+import { loadDocsExpanded, saveDocsExpanded, Session, topLevelPaths } from "./session";
 import { capture, prepareMessages } from "./sources";
 import { citations, localPath, relativeLink, wikiLinks, matchesWiki } from "./links";
 
@@ -41,11 +41,45 @@ afterEach(() => {
 });
 describe("Docs lifecycle", () => {
   it("rejects invalid preview paths and ignores them when restoring expanded folders", async () => {
-    const invalid = ["../secret.ts", ".git/config", "/tmp/file", "folder//file", "folder/NUL.txt"];
+    const invalid = [
+      "../secret.ts", ".git/config", "/tmp/file", "folder//file", "folder/NUL.txt",
+      ".notes/./test.md", ".notes/.GiT/config", ".nodal-doc-copy-tmp/x.md", "a/.NODAL-DOC-tmp.md",
+    ];
     for (const path of invalid) await expect(session.open(path)).rejects.toThrow("invalid");
     expect(session.active?.path).toBe("PRD.md");
     localStorage.setItem("nodalstudio:docs:local:expanded", JSON.stringify(["资料", ...invalid]));
     expect(loadDocsExpanded("local")).toEqual(["资料"]);
+    localStorage.setItem(session.key, JSON.stringify({ tabs: invalid.map((path) => ({ path })) }));
+    vi.mocked(docs.drafts).mockResolvedValue(invalid.map((path) => ({ path, ...disk })));
+    const restored = new Session();
+    await restored.init();
+    expect(restored.tabs).toEqual([]);
+  });
+
+  it("reads, saves and restores hidden tabs and expanded folders, including a nested draft", async () => {
+    const path = ".notes/.drafts/readme.md";
+    await session.open(".hidden.md");
+    const tab = (await session.open(path))!;
+    expect(tab.text).toBe(disk.text);
+    session.edit(tab, "revised");
+    await session.save(tab);
+    expect(docs.save).toHaveBeenCalledWith(root, path, "revised", "1");
+    saveDocsExpanded(root.key, [".notes", ".notes/.drafts"]);
+    expect(loadDocsExpanded(root.key)).toEqual([".notes", ".notes/.drafts"]);
+    vi.mocked(docs.read).mockClear();
+    vi.mocked(docs.drafts).mockResolvedValue([{ path, text: "unsaved draft", version: "2" }]);
+    const restored = new Session();
+    await restored.init();
+    expect(docs.read).toHaveBeenCalledWith(root, ".hidden.md");
+    expect(docs.read).toHaveBeenCalledWith(root, path);
+    expect(restored.active).toMatchObject({ path, dirty: true, text: "unsaved draft", conflict: disk });
+  });
+
+  it("removes only descendants of selected folders even if they occur on earlier pages", () => {
+    const siblings = Array.from({ length: 150 }, (_, index) => String(index).padStart(3, "0") + ".md");
+    expect(topLevelPaths(["abc/guide.md", ...siblings, "abc", "abc2/guide.md", "abc"])).toEqual([
+      "abc", ...siblings, "abc2/guide.md",
+    ]);
   });
 
   it("loads the actual content and version when renaming a read-only preview into a document", async () => {
@@ -255,6 +289,32 @@ describe("Docs lifecycle", () => {
     expect(session.active?.text).toBe("recover me");
     await session.close(tab, true);
     expect(session.tabs).toHaveLength(0);
+  });
+  it("retains recovery instructions across a stale watcher read and later disk changes", async () => {
+    const tab = session.active!;
+    const delayed = deferred();
+    vi.mocked(docs.read).mockClear().mockReturnValueOnce(delayed.promise);
+    const pending = session.poll(true);
+    await vi.waitFor(() => expect(docs.read).toHaveBeenCalledTimes(1));
+    session.edit(tab, "local");
+    disk = { text: "local", version: "installed" };
+    vi.mocked(docs.save).mockRejectedValueOnce("displaced");
+    await session.save(tab);
+    delayed.resolve({ text: "old", version: "stale" });
+    await pending;
+    expect(tab).toMatchObject({ error: "displaced", dirty: true, conflict: disk });
+    vi.mocked(docs.read).mockRejectedValueOnce("missing");
+    await session.poll(true);
+    expect(tab.error).toBe("displaced");
+    expect(tab.conflict).toBeUndefined();
+    disk = { text: "third writer", version: "newer" };
+    await session.poll(true);
+    expect(tab).toMatchObject({ error: "displaced", text: "local", dirty: true, conflict: disk });
+    expect(await session.flush()).toBe(false);
+    await session.resolve(tab, false);
+    expect(tab).toMatchObject({ dirty: false, ...disk });
+    expect(tab.error).toBeUndefined();
+    expect(docs.save).toHaveBeenCalledTimes(1);
   });
   it("offers recovered text for review without auto-writing it", async () => {
     vi.mocked(docs.drafts).mockResolvedValue([{ path: "PRD.md", version: "1", text: "unsaved" }]);

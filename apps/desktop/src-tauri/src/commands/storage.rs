@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use snapshot_store::credential_cleanup::CredentialKind;
+
 #[allow(clippy::wildcard_imports)]
 use crate::*;
 
@@ -386,6 +388,127 @@ pub(crate) async fn duplicate_data_source(
     Ok(copy)
 }
 
+/// Returned only after the main store has committed. Cleanup failures must not
+/// prevent the UI from discarding the old workspace.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct FactoryResetReceipt {
+    affected: u64,
+    pending_mcp_cleanup: bool,
+    pending_credential_cleanup: bool,
+    pending_github_cleanup: bool,
+    cache_cleanup_failed: bool,
+    workspace_reset_generation: Option<String>,
+}
+
+const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn retry_pending_credential_deletions(
+    store: &LocalSnapshotStore,
+) -> Result<(), String> {
+    retry_credentials_with(store, delete_secret).await
+}
+
+async fn retry_credentials_with(
+    store: &LocalSnapshotStore,
+    delete: impl Fn(&'static str, Uuid) -> Result<(), String> + Clone + Send + 'static,
+) -> Result<(), String> {
+    let pending = store
+        .pending_credential_deletions()
+        .await
+        .map_err(safe_store_error)?;
+    let mut first_error = None;
+    for (id, kind) in pending {
+        // Another drain may have completed since enumeration. Serialize the
+        // recheck through the keychain call and acknowledgement.
+        let guard = tokio::time::timeout(
+            CREDENTIAL_TIMEOUT,
+            connection_credentials::CREDENTIAL_WRITES.write(),
+        )
+        .await
+        .map_err(|_| "Credential cleanup is still in progress.".to_owned())?;
+        match store.credential_deletion_pending(id, kind).await {
+            Ok(false) => continue,
+            Err(err) => {
+                first_error.get_or_insert_with(|| safe_store_error(err));
+                continue;
+            }
+            Ok(true) => {}
+        }
+        let service = match kind {
+            CredentialKind::Database => KEYRING_SERVICE,
+            CredentialKind::Ssh => connection_credentials::SSH_SERVICE,
+            CredentialKind::Ai => AI_KEYRING_SERVICE,
+            CredentialKind::Cloud => CLOUD_KEYRING_SERVICE,
+            CredentialKind::CloudRefresh => CLOUD_REFRESH_KEYRING_SERVICE,
+            CredentialKind::Folder => connection_sync::folder::KEYRING_SERVICE,
+        };
+        let remove = delete.clone();
+        // A blocking OS call may outlive a timeout. Keep the guard with the
+        // worker until it actually returns, so a delayed delete cannot race
+        // a replacement credential. Missing accounts count as success.
+        let task = tokio::task::spawn_blocking(move || (guard, remove(service, id)));
+        let (_guard, result) = tokio::time::timeout(CREDENTIAL_TIMEOUT, task)
+            .await
+            .map_err(|_| "Credential cleanup timed out.".to_owned())?
+            .map_err(|_| "Credential cleanup was interrupted.".to_owned())?;
+        let result = match result {
+            Ok(()) => store
+                .acknowledge_credential_deletion(id, kind)
+                .await
+                .map_err(safe_store_error),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            first_error.get_or_insert(err);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+async fn commit_factory_reset(
+    state: &AppState,
+    orchestrator: &super::agent_orchestrator_mcp::AgentOrchestratorState,
+    external_mcp: &commands::external_mcp::ExternalMcpState,
+    folder_slots: &[Uuid],
+) -> Result<FactoryResetReceipt, String> {
+    let _credentials = tokio::time::timeout(
+        CREDENTIAL_TIMEOUT,
+        connection_credentials::CREDENTIAL_WRITES.write(),
+    )
+    .await
+    .map_err(|_| "Wait for credential operations to finish before resetting.".to_owned())?;
+    let _mcp_guard = external_mcp.stop_for_factory_reset().await;
+    let affected = match orchestrator
+        .reset_local_data(&state.store, folder_slots)
+        .await
+    {
+        Ok(affected) => affected,
+        Err(error) => {
+            let restored = external_mcp.sync_with_settings_locked(&state.store).await;
+            let message = safe_store_error(error);
+            if !restored.is_ok_and(|status| status.last_error.is_none()) {
+                return Err(format!(
+                    "{message} External MCP could not resume. Check its settings."
+                ));
+            }
+            return Err(message);
+        }
+    };
+    state.global_read_only.set_locked(true);
+    state.notify_offline(AppSettings::default().privacy.offline_mode);
+    Ok(FactoryResetReceipt {
+        affected,
+        workspace_reset_generation: state
+            .store
+            .workspace_reset_generation()
+            .await
+            .unwrap_or_default(),
+        ..FactoryResetReceipt::default()
+    })
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn factory_reset(
@@ -400,65 +523,71 @@ pub(crate) async fn factory_reset(
     github: State<'_, github::GitHubState>,
     orchestrator: State<'_, super::agent_orchestrator_mcp::AgentOrchestratorState>,
     external_mcp: State<'_, commands::external_mcp::ExternalMcpState>,
-) -> Result<u64, String> {
+) -> Result<FactoryResetReceipt, String> {
     if input.confirmation != "DELETE LOCAL DATA" {
         return Err("Factory reset requires the exact confirmation phrase.".into());
     }
-    let _connection_sync =
+    let folder_guard =
         connection_sync::folder::prepare_factory_reset(&connection_folder, &state.store).await?;
     let _aliases = super::search_aliases::ALIAS_WRITES.lock().await;
-    let external_mcp_profile_ids: Vec<Uuid> = state
-        .store
-        .list_external_mcp_profiles()
-        .await
-        .map_err(safe_store_error)?
-        .into_iter()
-        .map(|profile| profile.id)
-        .collect();
-    // Stop serving now; Keychain tokens are deleted only after the store wipe succeeds.
-    external_mcp.stop_for_factory_reset().await;
-    let profiles = state
-        .store
-        .list_data_sources()
-        .await
-        .map_err(safe_store_error)?;
-    for profile in &profiles {
-        delete_secret(KEYRING_SERVICE, profile.id)?;
-        delete_secret(connection_credentials::SSH_SERVICE, profile.id)?;
-        delete_secret(AI_KEYRING_SERVICE, profile.id)?;
-        delete_secret(CLOUD_KEYRING_SERVICE, profile.id)?;
-        delete_secret(CLOUD_REFRESH_KEYRING_SERVICE, profile.id)?;
+    let github_guard = github.lock_for_factory_reset().await;
+    let mut receipt =
+        commit_factory_reset(&state, &orchestrator, &external_mcp, folder_guard.slots()).await?;
+    // The authoritative wipe has committed. No subsequent cleanup failure
+    // should cause the UI to retain the previous workspace.
+    if !folder_guard.finish().await {
+        receipt.cache_cleanup_failed = true;
     }
-    let github_cleared = github.purge_all_for_reset().await?;
-    #[cfg(any(test, not(feature = "mac-app-store")))]
-    crate::code_view::table_links::clear_code_table_links_cache();
-    let _ = code_graph.factory_reset().await;
+    match github_guard.finish(&state.store).await {
+        Ok(cleared) => receipt.affected += cleared,
+        Err(_) => receipt.pending_github_cleanup = true,
+    }
     code_view::review::reset_local_data(&app, &review).await;
     #[cfg(target_os = "macos")]
     code_view::extensions::remove_all_storage(&app).await;
     super::agent_cli_driver::clear_idle_agents();
-    let affected = orchestrator
-        .reset_local_data(&state.store)
-        .await
-        .map_err(safe_store_error)?;
-    external_mcp
-        .purge_tokens_after_factory_reset(&external_mcp_profile_ids)
-        .await?;
+    finish_factory_reset(
+        &state,
+        &adaptation,
+        &semantic_index,
+        &code_graph,
+        &external_mcp,
+        retry_pending_credential_deletions(&state.store),
+        &mut receipt,
+    )
+    .await;
+    Ok(receipt)
+}
+
+async fn finish_factory_reset(
+    state: &AppState,
+    adaptation: &local_adaptation::LocalAdaptation,
+    semantic_index: &local_semantic_index::LocalSemanticIndex,
+    code_graph: &local_code_graph::LocalCodeGraph,
+    external_mcp: &commands::external_mcp::ExternalMcpState,
+    credential_cleanup: impl Future<Output = Result<(), String>>,
+    receipt: &mut FactoryResetReceipt,
+) {
+    let default_privacy = AppSettings::default().privacy;
     #[cfg(any(test, not(feature = "mac-app-store")))]
     crate::code_view::table_links::clear_code_table_links_cache();
-    let _ = code_graph.factory_reset().await;
-    let cleared = adaptation.clear().await.unwrap_or_default();
-    let semantic_cleared = semantic_index.factory_reset().await.unwrap_or_default();
-    let default_privacy = AppSettings::default().privacy;
+    let graph_reset = code_graph.factory_reset().await;
+    let cleared = adaptation.clear().await;
+    let semantic_cleared = semantic_index.factory_reset().await;
     adaptation
         .set_enabled(default_privacy.local_adaptation)
         .await;
     semantic_index
         .set_enabled(default_privacy.local_semantic_search)
         .await;
-    state.global_read_only.set_locked(true);
-    state.notify_offline(false);
-    Ok(affected + cleared + semantic_cleared + github_cleared)
+    receipt.pending_mcp_cleanup = external_mcp
+        .retry_pending_token_deletions(&state.store)
+        .await
+        .is_err();
+    receipt.pending_credential_cleanup = credential_cleanup.await.is_err();
+    receipt.cache_cleanup_failed |=
+        graph_reset.is_err() || cleared.is_err() || semantic_cleared.is_err();
+    receipt.affected += cleared.unwrap_or_default() + semantic_cleared.unwrap_or_default();
 }
 
 #[cfg(test)]
@@ -870,6 +999,279 @@ mod tests {
             .unwrap();
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].key, r#"["public","orders"]"#);
+    }
+
+    #[tokio::test]
+    async fn factory_reset_rollback_preserves_sources_and_resumes_external_mcp() {
+        use sqlx::Connection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reset.sqlite3");
+        let store = LocalSnapshotStore::open_path(&path).await.unwrap();
+        let source = pg_profile("shop", "reader", None);
+        store.save_data_source(&source).await.unwrap();
+        let mut app = store.get_app_settings().await.unwrap();
+        app.external_mcp.enabled = true;
+        app.external_mcp.port = 0;
+        app.privacy.offline_mode = false;
+        store.save_app_settings(&app).await.unwrap();
+        let mcp = commands::external_mcp::ExternalMcpState::default();
+        let orchestrator = commands::agent_orchestrator_mcp::AgentOrchestratorState::default();
+        let state = state_with_store(store);
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_reset BEFORE DELETE ON data_sources
+                     BEGIN SELECT RAISE(ABORT, 'reset failed'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+
+        for paused in [false, true] {
+            state.store.set_external_mcp_paused(paused).await.unwrap();
+            let before = mcp.sync_with_settings(&state.store).await.unwrap();
+            assert_eq!(before.running, !paused);
+            assert!(
+                commit_factory_reset(&state, &orchestrator, &mcp, &[Uuid::new_v4()])
+                    .await
+                    .is_err()
+            );
+            let restored = mcp.get_status(&state.store).await.unwrap();
+            assert_eq!(restored.running, !paused);
+            assert_eq!(restored.paused, paused);
+            assert!(restored.last_error.is_none());
+            assert!(!state.global_read_only.is_locked());
+            assert_eq!(
+                state.store.list_data_sources().await.unwrap(),
+                std::slice::from_ref(&source)
+            );
+            assert!(
+                state
+                    .store
+                    .pending_credential_deletions()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                state
+                    .store
+                    .workspace_reset_generation()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            retry_credentials_with(&state.store, |_, _| panic!("nothing was committed"))
+                .await
+                .unwrap();
+        }
+        mcp.shutdown_on_exit();
+    }
+
+    #[tokio::test]
+    async fn factory_reset_credential_retry_blocks_offline_restore_until_cleanup() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = pg_profile("shop", "reader", None);
+        store.save_data_source(&source).await.unwrap();
+        let backup = PortableBackup {
+            format_version: 1,
+            exported_at: Utc::now().to_rfc3339(),
+            source_id: source.id,
+            source_profile: Some(source.clone()),
+            source_settings: DataSourceSettings::defaults_for(source.id),
+            snapshots: vec![],
+            change_sets: vec![],
+            annotations: vec![],
+            domain_groups: vec![],
+            saved_views: vec![],
+            layouts: vec![],
+            provenance: vec![],
+            lineage: vec![],
+            logical_relationships: vec![],
+            ignored_relationship_inferences: vec![],
+        };
+        store.factory_reset().await.unwrap();
+        assert!(
+            connection_credentials::guard_source_credentials(&store, source.id)
+                .await
+                .is_err()
+        );
+        // An in-flight save must finish before cleanup starts.
+        let writing = connection_credentials::CREDENTIAL_WRITES.read().await;
+        let retry = retry_credentials_with(&store, |service, _| {
+            if service == AI_KEYRING_SERVICE {
+                return Err("simulated locked keychain".into());
+            }
+            Ok(())
+        });
+        tokio::pin!(retry);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut retry)
+                .await
+                .is_err()
+        );
+        assert!(store.save_data_source(&source).await.is_err());
+        drop(writing);
+        assert!(retry.await.is_err());
+        let error = store.import_portable_model(&backup).await.unwrap_err();
+        assert!(safe_store_error(error).contains("[credential-cleanup-pending]"));
+        assert!(store.get_data_source(source.id).await.unwrap().is_none());
+        assert!(store.list_data_source_settings().await.unwrap().is_empty());
+        assert_eq!(
+            store.pending_credential_deletions().await.unwrap(),
+            [(source.id, CredentialKind::Ai)]
+        );
+        retry_credentials_with(&store, move |service, id| {
+            assert_eq!((service, id), (AI_KEYRING_SERVICE, source.id));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        store.import_portable_model(&backup).await.unwrap();
+        let restored = store.get_data_source(source.id).await.unwrap().unwrap();
+        assert!(restored.host.is_empty());
+        retry_credentials_with(&store, |_, _| panic!("must not delete a new credential"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .pending_credential_deletions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn factory_reset_finishes_after_mcp_keychain_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source = pg_profile("shop", "reader", None);
+        store.save_data_source(&source).await.unwrap();
+        let adaptation = LocalAdaptation::new(dir.path(), true);
+        let semantic_index = LocalSemanticIndex::new(dir.path(), false);
+        let code_graph = local_code_graph::LocalCodeGraph::new(dir.path());
+        let external_mcp = commands::external_mcp::ExternalMcpState::default();
+        let created = external_mcp
+            .save_profile_inner(
+                &store,
+                commands::external_mcp::SaveExternalMcpProfileInput {
+                    id: None,
+                    name: "Shop".into(),
+                    source_id: source.id,
+                    project_id: None,
+                    context_scope: settings_model::AiContextScope::OneHop,
+                    allow_full_schema: true,
+                    selected_table_keys: Vec::new(),
+                    include_comments: true,
+                    include_confirmed_semantics: true,
+                    allow_local_adaptation: false,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        external_mcp.set_fail_delete_for_test(created.profile.id);
+        adaptation
+            .record(
+                &store,
+                vec![Observation {
+                    scope: Scope::Database {
+                        source_id: source.id,
+                    },
+                    kind: Kind::Table,
+                    group: None,
+                    key: r#"["public","orders"]"#.into(),
+                }],
+                adaptation.generation().unwrap(),
+            )
+            .await
+            .unwrap();
+        let cache_file = dir.path().join("local-adaptation.sqlite3");
+        assert!(cache_file.exists());
+        adaptation.set_enabled(false).await;
+        let state = state_with_store(store);
+        assert!(!state.global_read_only.is_locked());
+        let orchestrator = commands::agent_orchestrator_mcp::AgentOrchestratorState::default();
+        let mut receipt = commit_factory_reset(&state, &orchestrator, &external_mcp, &[])
+            .await
+            .unwrap();
+        let affected = receipt.affected;
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&attempts);
+        let cleanup = retry_credentials_with(&state.store, move |service, id| {
+            assert_eq!(id, source.id);
+            recorded.lock().unwrap().push(service);
+            if service == connection_credentials::SSH_SERVICE {
+                return Err("simulated second deletion failure".to_owned());
+            }
+            Ok(())
+        });
+        finish_factory_reset(
+            &state,
+            &adaptation,
+            &semantic_index,
+            &code_graph,
+            &external_mcp,
+            cleanup,
+            &mut receipt,
+        )
+        .await;
+        assert!(receipt.pending_mcp_cleanup);
+        assert!(receipt.pending_credential_cleanup);
+        assert!(receipt.workspace_reset_generation.is_some());
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [
+                KEYRING_SERVICE,
+                connection_credentials::SSH_SERVICE,
+                AI_KEYRING_SERVICE,
+                CLOUD_KEYRING_SERVICE,
+                CLOUD_REFRESH_KEYRING_SERVICE,
+            ]
+        );
+        assert_eq!(
+            state.store.pending_credential_deletions().await.unwrap(),
+            [(source.id, CredentialKind::Ssh)]
+        );
+        retry_credentials_with(&state.store, move |service, id| {
+            assert_eq!(
+                (service, id),
+                (connection_credentials::SSH_SERVICE, source.id)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        retry_credentials_with(&state.store, |_, _| panic!("already cleaned up"))
+            .await
+            .unwrap();
+        assert!(!receipt.cache_cleanup_failed);
+        assert!(receipt.affected > affected);
+        assert!(state.store.list_data_sources().await.unwrap().is_empty());
+        assert_eq!(
+            state
+                .store
+                .pending_external_mcp_token_deletions()
+                .await
+                .unwrap(),
+            [created.profile.id]
+        );
+        assert!(state.global_read_only.is_locked());
+        assert!(!cache_file.exists());
+        assert!(code_graph.generation() > 0);
+        let defaults = AppSettings::default().privacy;
+        assert_eq!(adaptation.is_enabled(), defaults.local_adaptation);
+        assert_eq!(
+            semantic_index.generation().is_some(),
+            defaults.local_semantic_search
+        );
     }
 
     #[tokio::test]

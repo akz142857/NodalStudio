@@ -688,6 +688,16 @@ impl Default for AiSettings {
     }
 }
 
+/// Only explicitly complete collections authorize removing missing local items.
+/// Older bundles have no declaration and can only upsert the records they contain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCollections {
+    pub saved_views: bool,
+    pub annotations: bool,
+    pub domains: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSettings {

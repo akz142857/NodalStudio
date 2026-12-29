@@ -1,3 +1,4 @@
+import { selectWorkspaceGeneration } from "../../platform/workspace-storage";
 import { beforeEach, expect, it, vi } from "vitest";
 import { batchUpsertWorkspaceRecords, listWorkspaceRecords, type WorkspaceRecord } from "../../platform/workspace-records";
 import { cancelAgentCliTurn, runAgentCliTurn } from "../../platform/agent-cli-driver";
@@ -289,4 +290,33 @@ it("retains early constraints beyond 8 turns and tail limits beyond 1200 chars i
   expect(prompt).toContain("保留原有筛选");
   expect(prompt).toContain("不要修改登录页");
   expect(prompt).toContain("不提交");
+});
+
+it("discards scheduled saves and late CLI completions from a retired workspace", async () => {
+  const current = await loadDiscussion("alpha", "/main");
+  const turn = send(current, "old message");
+  let release = () => {};
+  vi.mocked(runAgentCliTurn).mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve({ requestId: turn.id, content: "late", exitCode: 0, providerSessionId: null, completedAt: "now" });
+  }));
+  const running = current.run(turn.id);
+  await vi.waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledOnce());
+  try {
+    current.draft("old draft");
+    db.clear();
+    vi.mocked(batchUpsertWorkspaceRecords).mockClear();
+    selectWorkspaceGeneration("after");
+    release();
+    expect(await running).toBeUndefined();
+    await current.save();
+    expect(batchUpsertWorkspaceRecords).not.toHaveBeenCalled();
+    const fresh = await loadDiscussion("alpha", "/main");
+    expect(fresh.snapshot().turns).toEqual([]);
+    fresh.draft("new draft");
+    await fresh.save();
+    expect(batchUpsertWorkspaceRecords).toHaveBeenCalledTimes(1);
+  } finally {
+    release();
+    selectWorkspaceGeneration(null);
+  }
 });

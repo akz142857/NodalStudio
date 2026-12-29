@@ -8,11 +8,10 @@ use zeroize::Zeroizing;
 use super::{
     cache::GitHubState,
     client::{
-        CreateDraftPrParams, GitHubClient, ListTasksParams, OAuthPollOutcome, TaskDetailParams,
-        TaskStatusParams,
+        CreateDraftPrParams, GitHubClient, ListTasksParams, TaskDetailParams, TaskStatusParams,
         packaging::{PackagingInput, PackagingStatus},
     },
-    credentials,
+    credentials, oauth,
     types::{
         ERR_OAUTH_UNCONFIGURED, ERR_OFFLINE, ERR_SSO_REQUIRED, ERR_UNAUTHENTICATED, ERR_VALIDATION,
         GitHubAccountSource, GitHubAccountSummary, GitHubCommentItem, GitHubDraftPrResult,
@@ -298,6 +297,7 @@ where
 pub async fn github_list_accounts(
     state: State<'_, GitHubState>,
 ) -> Result<Vec<GitHubAccountSummary>, String> {
+    let _access = state.begin_operation().await?;
     state.list_accounts().await
 }
 
@@ -309,6 +309,7 @@ pub async fn github_list_accounts(
 pub async fn github_detect_gh_accounts(
     state: State<'_, GitHubState>,
 ) -> Result<Vec<GitHubAccountSummary>, String> {
+    let _access = state.begin_operation().await?;
     let detected = credentials::detect_gh_cli_accounts().await?;
     let mut persisted = Vec::with_capacity(detected.len());
     for mut account in detected {
@@ -325,6 +326,34 @@ pub async fn github_detect_gh_accounts(
     Ok(persisted)
 }
 
+// Both callers hold the reset read guard and account mutation lock through
+// the main-store transition protecting a replacement token from retries.
+pub(super) async fn persist_login(
+    state: &GitHubState,
+    store: &snapshot_store::LocalSnapshotStore,
+    summary: &GitHubAccountSummary,
+    secret: &Zeroizing<String>,
+    save: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let staged = store
+        .stage_github_credential_write(&summary.id)
+        .await
+        .map_err(crate::safe_store_error)?;
+    save.await?;
+    state.invalidate_cached_token(&summary.id).await;
+    state.upsert_account(summary).await?;
+    if staged && let Err(err) = store.confirm_github_credential_write(&summary.id).await {
+        // The pending ID is still durable, even if cache cleanup fails here.
+        let _ = state.remove_account(&summary.id).await;
+        return Err(crate::safe_store_error(err));
+    }
+    state
+        .put_cached_token(&summary.id, summary.source, secret)
+        .await;
+    let _ = state.clear_http_cache_for_account(&summary.id).await;
+    Ok(())
+}
+
 /// Verifies a Personal Access Token against `/user`, stores it in the OS keychain, and persists the account summary.
 ///
 /// # Errors
@@ -337,6 +366,7 @@ pub async fn github_save_pat_account(
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubAccountSummary, String> {
     let raw_token = Zeroizing::new(token);
+    let _access = state.begin_operation().await?;
     ensure_online(&app_state)?;
     let clean_host = normalize_host(&host)?;
     let secret = Zeroizing::new(raw_token.trim().to_owned());
@@ -360,15 +390,15 @@ pub async fn github_save_pat_account(
         updated_at: Utc::now().to_rfc3339(),
     };
 
-    credentials::save_token(&summary.id, secret.as_str()).await?;
-    if let Err(err) = state.upsert_account(&summary).await {
-        let _ = credentials::delete_token(&summary.id).await;
-        return Err(err);
-    }
-    state
-        .put_cached_token(&summary.id, summary.source, &secret)
-        .await;
-    let _ = state.clear_http_cache_for_account(&summary.id).await;
+    let _change = state.account_mutations.lock().await;
+    persist_login(
+        &state,
+        &app_state.store,
+        &summary,
+        &secret,
+        credentials::save_token(&summary.id, secret.as_str()),
+    )
+    .await?;
     Ok(summary)
 }
 
@@ -380,7 +410,10 @@ pub async fn github_save_pat_account(
 pub async fn github_remove_account(
     account_id: String,
     state: State<'_, GitHubState>,
+    app_state: State<'_, crate::AppState>,
 ) -> Result<(), String> {
+    let _access = state.begin_operation().await?;
+    let _change = state.account_mutations.lock().await;
     let trimmed = account_id.trim();
     if trimmed.is_empty() {
         return Err(github_err(ERR_VALIDATION, "GitHub account ID is required."));
@@ -393,6 +426,13 @@ pub async fn github_remove_account(
         credentials::delete_token(trimmed).await?;
     }
     let _ = state.remove_account(trimmed).await?;
+    if needs_keychain_delete {
+        app_state
+            .store
+            .forget_github_credential(trimmed)
+            .await
+            .map_err(crate::safe_store_error)?;
+    }
     state.invalidate_cached_token(trimmed).await;
     state.clear_auth_cooldown(trimmed).await;
     Ok(())
@@ -418,90 +458,53 @@ pub async fn github_oauth_start(
         )
     })?;
     let client = GitHubClient::new(state.http_client()?);
-    client.oauth_start(&clean_host, &resolved_client_id).await
+    oauth::start(
+        &state,
+        &clean_host,
+        &resolved_client_id,
+        client.oauth_start(&clean_host, &resolved_client_id),
+    )
+    .await
 }
 
 /// Polls GitHub `OAuth` Device Flow authorization and persists the account + keyring token upon completion.
 ///
 /// # Errors
-/// Returns `oauth_unconfigured::...` if no client ID is configured, or a structured network/keychain error.
+/// Returns a structured network, validation or keychain error.
 #[tauri::command]
 pub async fn github_oauth_poll(
-    host: String,
-    device_code: String,
-    client_id: Option<String>,
+    attempt_id: uuid::Uuid,
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubOAuthPollResponse, String> {
-    ensure_online(&app_state)?;
-    let clean_host = normalize_host(&host)?;
-    let resolved_client_id =
-        credentials::oauth_client_id(client_id.as_deref()).ok_or_else(|| {
-            github_err(
-                ERR_OAUTH_UNCONFIGURED,
-                "GitHub OAuth client ID is not configured.",
-            )
-        })?;
     let client = GitHubClient::new(state.http_client()?);
-    match client
-        .oauth_poll(&clean_host, &resolved_client_id, &device_code)
-        .await?
-    {
-        OAuthPollOutcome::Pending => Ok(GitHubOAuthPollResponse {
-            status: "pending".into(),
-            account: None,
-            interval: None,
-        }),
-        OAuthPollOutcome::SlowDown { interval } => Ok(GitHubOAuthPollResponse {
-            status: "slow_down".into(),
-            account: None,
-            interval,
-        }),
-        OAuthPollOutcome::Expired => Ok(GitHubOAuthPollResponse {
-            status: "expired".into(),
-            account: None,
-            interval: None,
-        }),
-        OAuthPollOutcome::Denied => Ok(GitHubOAuthPollResponse {
-            status: "denied".into(),
-            account: None,
-            interval: None,
-        }),
-        OAuthPollOutcome::Authorized {
-            access_token,
-            scopes,
-        } => {
-            let viewer = client.get_viewer(&clean_host, &access_token).await?;
-            let final_scopes = if viewer.scopes.is_empty() {
-                scopes
-            } else {
-                viewer.scopes
-            };
-            let summary = GitHubAccountSummary {
-                id: make_account_id(&clean_host, &viewer.login, GitHubAccountSource::Oauth),
-                host: clean_host,
-                login: viewer.login,
-                source: GitHubAccountSource::Oauth,
-                scopes: final_scopes,
-                avatar_url: viewer.avatar_url,
-                updated_at: Utc::now().to_rfc3339(),
-            };
-            credentials::save_token(&summary.id, access_token.as_str()).await?;
-            if let Err(err) = state.upsert_account(&summary).await {
-                let _ = credentials::delete_token(&summary.id).await;
-                return Err(err);
-            }
-            state
-                .put_cached_token(&summary.id, summary.source, &access_token)
-                .await;
-            let _ = state.clear_http_cache_for_account(&summary.id).await;
-            Ok(GitHubOAuthPollResponse {
-                status: "authorized".into(),
-                account: Some(summary),
-                interval: None,
-            })
-        }
-    }
+    oauth::poll(
+        &state,
+        &app_state.store,
+        attempt_id,
+        async |host, client_id, code| {
+            ensure_online(&app_state)?;
+            client.oauth_poll(host, client_id, code).await
+        },
+        async |host, token| {
+            ensure_online(&app_state)?;
+            client.get_viewer(host, token).await
+        },
+        credentials::save_token,
+    )
+    .await
+}
+
+/// Cancels one device authorization or reports its actual committed result.
+///
+/// # Errors
+/// Returns the original error if the authorization has already failed.
+#[tauri::command]
+pub async fn github_oauth_cancel(
+    attempt_id: uuid::Uuid,
+    state: State<'_, GitHubState>,
+) -> Result<GitHubOAuthPollResponse, String> {
+    state.oauth.cancel(attempt_id).await
 }
 
 /// Fetches the saved GitHub repository binding for `repo_key`.
@@ -513,6 +516,7 @@ pub async fn github_get_repo_binding(
     repo_key: String,
     state: State<'_, GitHubState>,
 ) -> Result<Option<GitHubRepoBinding>, String> {
+    let _access = state.begin_operation().await?;
     state.get_repo_binding(&repo_key).await
 }
 
@@ -525,6 +529,7 @@ pub async fn github_set_repo_binding(
     input: GitHubRepoBinding,
     state: State<'_, GitHubState>,
 ) -> Result<GitHubRepoBinding, String> {
+    let _access = state.begin_operation().await?;
     state.set_repo_binding(input).await
 }
 
@@ -538,6 +543,7 @@ pub async fn github_list_tasks(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubTaskListResponse, String> {
+    let _access = state.begin_operation().await?;
     let client = GitHubClient::new(state.http_client()?);
     let params = ListTasksParams {
         host: input.host.clone(),
@@ -597,6 +603,7 @@ pub async fn github_get_task_detail(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubTaskDetail, String> {
+    let _access = state.begin_operation().await?;
     let client = GitHubClient::new(state.http_client()?);
     let params = TaskDetailParams {
         host: input.host.clone(),
@@ -647,6 +654,7 @@ pub async fn github_get_task_status(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubTaskStatusSnapshot, String> {
+    let _access = state.begin_operation().await?;
     let client = GitHubClient::new(state.http_client()?);
     let params = TaskStatusParams {
         host: input.host.clone(),
@@ -699,6 +707,7 @@ pub async fn github_get_packaging_status(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<PackagingStatus, String> {
+    let _access = state.begin_operation().await?;
     let client = GitHubClient::new(state.http_client()?);
     if input.cache_only {
         let account =
@@ -738,6 +747,7 @@ pub async fn github_assign_issue(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubTaskItem, String> {
+    let _access = state.begin_operation().await?;
     ensure_online(&app_state)?;
     let client = GitHubClient::new(state.http_client()?);
     let (account, updated) = run_with_account_token(
@@ -776,6 +786,7 @@ pub async fn github_create_draft_pr(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubDraftPrResult, String> {
+    let _access = state.begin_operation().await?;
     ensure_online(&app_state)?;
     let params = CreateDraftPrParams {
         host: input.host.clone(),
@@ -815,6 +826,7 @@ pub async fn github_post_pr_summary_comment(
     state: State<'_, GitHubState>,
     app_state: State<'_, crate::AppState>,
 ) -> Result<GitHubCommentItem, String> {
+    let _access = state.begin_operation().await?;
     ensure_online(&app_state)?;
     let client = GitHubClient::new(state.http_client()?);
     let (account, comment) = run_with_account_token(
@@ -852,6 +864,7 @@ pub async fn github_list_managed_worktrees(
     repo_key: String,
     state: State<'_, GitHubState>,
 ) -> Result<Vec<GitHubManagedWorktreeRecord>, String> {
+    let _access = state.begin_operation().await?;
     state.list_managed_worktrees(&repo_key).await
 }
 
@@ -864,6 +877,7 @@ pub async fn github_record_managed_worktree(
     input: GitHubManagedWorktreeRecord,
     state: State<'_, GitHubState>,
 ) -> Result<GitHubManagedWorktreeRecord, String> {
+    let _access = state.begin_operation().await?;
     state.record_managed_worktree(input).await
 }
 
@@ -877,6 +891,7 @@ pub async fn github_delete_managed_worktree_record(
     worktree_path: String,
     state: State<'_, GitHubState>,
 ) -> Result<u64, String> {
+    let _access = state.begin_operation().await?;
     state
         .delete_managed_worktree_record(&repo_key, &worktree_path)
         .await

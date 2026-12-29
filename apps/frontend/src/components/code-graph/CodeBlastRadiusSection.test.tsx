@@ -666,6 +666,24 @@ describe("resolveReviewBlastTarget", () => {
 });
 
 describe("CodeReviewCrossLayerImpact", () => {
+  function makeDiffResult(overrides: Partial<CrossLayerBlastRadiusResult> = {}) {
+    const blast = makeBlastResult();
+    const changed = "sym:saveOrder";
+    return makeBlastResult({
+      targetSummary: "git_diff",
+      nodes: [
+        { id: changed, kind: "symbol", label: "saveOrder", relPath: "src/save.ts", depth: 0 },
+        ...blast.nodes.map((node) => node.kind === "table" ? { ...node, depth: 1 } : node),
+      ],
+      edges: [
+        { from: "sym:orderRepo.createOrder", to: changed, edgeKind: "calls", confidence: "inferred" },
+        { from: changed, to: "table:public.orders", edgeKind: "touches_table", confidence: "inferred" },
+        ...blast.edges.filter((edge) => edge.edgeKind === "calls"),
+      ],
+      ...overrides,
+    });
+  }
+
   it("hides when sourceId or codeGraph is absent", () => {
     const { codeGraph } = makeCodeGraphMock();
     const first = render(
@@ -693,7 +711,7 @@ describe("CodeReviewCrossLayerImpact", () => {
 
   it("renders compact git_diff summary, impacted tables, and clickable callers on expand", async () => {
     const { codeGraph, blastRadius } = makeCodeGraphMock({
-      blastResult: makeBlastResult({
+      blastResult: makeDiffResult({
         tier: "tier0_heuristic",
         freshness: {
           tier: "tier0_heuristic",
@@ -702,7 +720,6 @@ describe("CodeReviewCrossLayerImpact", () => {
           overlayApplied: false,
           overlayTruncated: false,
         },
-        targetSummary: "git_diff",
         impactedTables: ["public.orders", "public.line_items"],
       }),
       censusResult: makeCensusResult({
@@ -756,7 +773,7 @@ describe("CodeReviewCrossLayerImpact", () => {
     expect(onOpenLocation).toHaveBeenCalledWith("src/api/checkout.ts", 18);
   });
 
-  it("excludes depth 0 dirty files and symbols from upstream callers count and list", async () => {
+  it("follows calls back from changed symbols and keeps downstream tables without listing callees", async () => {
     const { codeGraph } = makeCodeGraphMock({
       blastResult: makeBlastResult({
         targetSummary: "git_diff",
@@ -793,6 +810,14 @@ describe("CodeReviewCrossLayerImpact", () => {
             language: "typescript",
             depth: 1,
           },
+          { id: "sym:writeOrder", kind: "symbol", label: "writeOrder", relPath: "src/write.ts", depth: 1 },
+          { id: "sym:consumer", kind: "symbol", label: "consumer", relPath: "src/use.ts", depth: 1 },
+        ],
+        edges: [
+          { from: "sym:checkoutHandler", to: "sym:orderRepo.createOrder", edgeKind: "calls", confidence: "declared" },
+          { from: "sym:orderRepo.createOrder", to: "sym:writeOrder", edgeKind: "calls", confidence: "declared" },
+          { from: "sym:writeOrder", to: "table:public.orders", edgeKind: "touches_table", confidence: "declared" },
+          { from: "sym:consumer", to: "sym:orderRepo.createOrder", edgeKind: "imports", confidence: "declared" },
         ],
         impactedTables: ["public.orders"],
       }),
@@ -814,12 +839,34 @@ describe("CodeReviewCrossLayerImpact", () => {
     expect(await screen.findByText("1 tables · 1 callers")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Upstream callers (1)" })).toBeInTheDocument();
     expect(screen.getByText("checkoutHandler")).toBeInTheDocument();
+    expect(screen.getByText("public.orders")).toBeInTheDocument();
+    expect(screen.queryByText("writeOrder")).not.toBeInTheDocument();
+    expect(screen.queryByText("consumer")).not.toBeInTheDocument();
     expect(screen.queryByText("OrderRepo.createOrder")).not.toBeInTheDocument();
     expect(screen.queryByText("src/orders/repo.ts")).not.toBeInTheDocument();
   });
 
+  it("counts each transitive caller once when calls cycle back through the changed symbol", async () => {
+    const blastResult = makeDiffResult();
+    blastResult.edges.push(
+      { from: "sym:saveOrder", to: "sym:orderRepo.createOrder", edgeKind: "calls", confidence: "declared" },
+      { from: "sym:orderRepo.createOrder", to: "sym:checkoutHandler", edgeKind: "calls", confidence: "declared" },
+    );
+    const { codeGraph } = makeCodeGraphMock({ blastResult });
+    render(
+      <Wrapper>
+        <CodeReviewCrossLayerImpact codeGraph={codeGraph} projectId="proj-1" sourceId="src-1" />
+      </Wrapper>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Cross-layer impact/i }));
+    expect(await screen.findByRole("heading", { name: "Upstream callers (2)" })).toBeInTheDocument();
+    expect(screen.getByText("checkoutHandler")).toBeInTheDocument();
+    expect(screen.getByText("OrderRepo.createOrder")).toBeInTheDocument();
+    expect(screen.queryByText("saveOrder")).not.toBeInTheDocument();
+  });
+
   it("clears stale collapsed header badges when switching projectId or sourceId", async () => {
-    const { codeGraph } = makeCodeGraphMock();
+    const { codeGraph } = makeCodeGraphMock({ blastResult: makeDiffResult() });
     const { rerender } = render(
       <Wrapper>
         <CodeReviewCrossLayerImpact

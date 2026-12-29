@@ -1,3 +1,4 @@
+import { workspaceStorage, workspaceSessionStorage, onWorkspaceStorageReset } from "../../platform/workspace-storage";
 import { z } from "zod";
 import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 
@@ -39,6 +40,7 @@ export function isReviewNoteOpen(note: ReviewNote): boolean {
 }
 
 const historyCache = new Map<string, { raw: string; data: ReviewNote[] }>();
+onWorkspaceStorageReset(() => historyCache.clear());
 
 function storageKey(projectKey: string, path: string) {
   return `nodalstudio:code-review:${projectKey}:${path}`;
@@ -47,7 +49,7 @@ function storageKey(projectKey: string, path: string) {
 export function reviewHistory(projectKey: string, path: string): ReviewNote[] {
   const key = storageKey(projectKey, path);
   try {
-    const raw = localStorage.getItem(key) ?? "[]";
+    const raw = workspaceStorage.getItem(key) ?? "[]";
     const cached = historyCache.get(key);
     if (cached && cached.raw === raw) return cached.data;
     const result = historySchema.safeParse(JSON.parse(raw));
@@ -63,7 +65,7 @@ export function reviewHistory(projectKey: string, path: string): ReviewNote[] {
 function writeHistory(projectKey: string, path: string, next: ReviewNote[]) {
   const key = storageKey(projectKey, path);
   const raw = JSON.stringify(next);
-  localStorage.setItem(key, raw);
+  workspaceStorage.setItem(key, raw);
   historyCache.set(key, { raw, data: next });
   const latest = next.at(-1);
   syncWorkspaceRecordInBackground({
@@ -142,8 +144,7 @@ export function listProjectReviewNotes(projectKey: string): ProjectReviewNoteEnt
   const prefix = `nodalstudio:code-review:${projectKey}:`;
   const entries: ProjectReviewNoteEntry[] = [];
   try {
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i);
+    for (const key of workspaceStorage.keys()) {
       if (!key || !key.startsWith(prefix)) continue;
       const path = key.slice(prefix.length);
       if (!path) continue;
@@ -159,13 +160,13 @@ export function listProjectReviewNotes(projectKey: string): ProjectReviewNoteEnt
 
 export function reviewNoteDraft(projectKey: string, path: string, evidence: string | null) {
   const key = JSON.stringify([storageKey(projectKey, path), evidence]);
-  try { return sessionStorage.getItem(key); } catch { return null; }
+  try { return workspaceSessionStorage.getItem(key); } catch { return null; }
 }
 
 export function saveReviewDraft(projectKey: string, path: string, evidence: string | null, note: string, saved = "") {
   const key = JSON.stringify([storageKey(projectKey, path), evidence]);
   try {
-    if (note === saved) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, note);
+    if (note === saved) workspaceSessionStorage.removeItem(key);
+    else workspaceSessionStorage.setItem(key, note);
   } catch { /* The open note remains usable when session storage is unavailable. */ }
 }

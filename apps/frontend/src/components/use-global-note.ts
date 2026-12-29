@@ -7,6 +7,7 @@ import {
   type GlobalNoteDocument, type GlobalNoteEntry, type GlobalNoteId, type RemovedGlobalNote,
 } from "../platform/global-note";
 import { useUpdateBlocker } from "../platform/update-guard";
+import { workspaceGeneration, workspaceStorage } from "../platform/workspace-storage";
 
 const globalNoteQueryKey = ["global-note"] as const;
 const noteListQueryKey = ["global-notes"] as const;
@@ -15,8 +16,8 @@ const selectedNoteKey = "nodalstudio:global-note:selected-page";
 const draftKeyPrefix = "nodalstudio-global-note-draft:";
 const initialNotes: GlobalNoteEntry[] = [{ id: "first", alias: null }];
 
-const noteQuery = (slot: GlobalNoteId) => queryOptions({
-  queryKey: slot === "first" ? globalNoteQueryKey : [...globalNoteQueryKey, slot] as const,
+const noteQuery = (slot: GlobalNoteId, generation: ReturnType<typeof workspaceGeneration>) => queryOptions({
+  queryKey: generation === null && slot === "first" ? globalNoteQueryKey : [...globalNoteQueryKey, generation, slot] as const,
   queryFn: async ({ client, queryKey }) => {
     const fetched = await loadGlobalNote(slot);
     // A read can finish after an edit has committed.
@@ -68,13 +69,12 @@ interface RemovedNote {
 function readDrafts() {
   const drafts = new Map<GlobalNoteId, NotePage>();
   try {
-    for (let index = 0; index < localStorage.length; index++) {
-      const key = localStorage.key(index);
+    for (const key of workspaceStorage.keys()) {
       if (!key?.startsWith(draftKeyPrefix)) continue;
       const id = key.slice(draftKeyPrefix.length);
       if (!isAddedGlobalNoteId(id) && !legacyGlobalNoteIds.some((legacy) => id === legacy)) continue;
       try {
-        const saved = JSON.parse(localStorage.getItem(key) ?? "null") as {
+        const saved = JSON.parse(workspaceStorage.getItem(key) ?? "null") as {
           draft?: Partial<GlobalNoteDocument>;
           entry?: Partial<GlobalNoteEntry>;
         } | null;
@@ -93,7 +93,7 @@ function readDrafts() {
 
 function readSelectedNote(): GlobalNoteId {
   try {
-    const saved = localStorage.getItem(selectedNoteKey);
+    const saved = workspaceStorage.getItem(selectedNoteKey);
     if (saved && isAddedGlobalNoteId(saved)) return saved;
     return legacyGlobalNoteIds.find((id) => id === saved) ?? "first";
   } catch { return "first"; }
@@ -102,6 +102,8 @@ function readSelectedNote(): GlobalNoteId {
 export function useGlobalNote(enabled: boolean) {
   const client = useQueryClient();
   const { t } = useI18n();
+  const generation = workspaceGeneration();
+  const isCurrent = useCallback(() => generation === workspaceGeneration(), [generation]);
   const [open, setOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [previewSlots, setPreviewSlots] = useState<ReadonlySet<GlobalNoteId>>(() => new Set());
@@ -121,6 +123,32 @@ export function useGlobalNote(enabled: boolean) {
   const [removalError, setRemovalError] = useState<"remove" | "undo">();
   const [removed, setRemoved] = useState<RemovedNote[]>([]);
 
+  function reset() {
+    // The hook remains mounted while Settings is open. Retire pending work
+    // before a late save, append or recovery can touch the replacement note.
+    client.removeQueries({ queryKey: globalNoteQueryKey });
+    client.removeQueries({ queryKey: noteListQueryKey });
+    client.removeQueries({ queryKey: removedNoteListQueryKey });
+    work.current.clear();
+    currentPages.current = new Map();
+    setPages(currentPages.current);
+    activityRevision.current++;
+    creating.current = false;
+    savingAlias.current = false;
+    changingRemoval.current = false;
+    setOpen(false);
+    setFullscreen(false);
+    setPreviewSlots(new Set());
+    setSlot("first");
+    setSelection(undefined);
+    setAddPending(false);
+    setAddFailed(false);
+    setAliasPending(false);
+    setRemovalPending(false);
+    setRemovalError(undefined);
+    setRemoved([]);
+  }
+
   const hasDraft = [...pages.values()].some((page) => Boolean(page.draft));
   const list = useQuery({ queryKey: noteListQueryKey, queryFn: listGlobalNotes, enabled: enabled && (open || hasDraft) });
   const trash = useQuery({ queryKey: removedNoteListQueryKey, queryFn: listRemovedGlobalNotes, enabled: enabled && open, retry: false });
@@ -133,7 +161,7 @@ export function useGlobalNote(enabled: boolean) {
     ? [{ id, entry: page.entry ?? trash.data?.find((note) => note.id === id), markdown: page.draft.markdown, durable: page.durable }] : []);
   const troubledSlots = new Set([...pages].flatMap(([id, page]) => page.conflict || page.saveFailed || page.appendFailed ? [id] : []));
   const { data, isError, refetch } = useQuery({
-    ...noteQuery(slot), enabled: enabled && open && notes.length > 0 && (!isAddedGlobalNoteId(slot) || !!list.data), refetchOnWindowFocus: true,
+    ...noteQuery(slot, generation), enabled: enabled && open && notes.length > 0 && (!isAddedGlobalNoteId(slot) || !!list.data), refetchOnWindowFocus: true,
   });
   useUpdateBlocker(t("globalNote.finishSaving"), addPending || aliasPending || removalPending
     || [...pages].some(([id, page]) => page.appendFailed || (page.draft
@@ -159,13 +187,14 @@ export function useGlobalNote(enabled: boolean) {
   }, []);
 
   const updatePage = useCallback((id: GlobalNoteId, update: (page: NotePage) => Partial<NotePage>) => {
+    if (!isCurrent()) return;
     const previous = currentPages.current.get(id) ?? blankPage;
     const page = { ...previous, ...update(previous) };
     if (previous.draft !== page.draft) {
       try {
         const key = `${draftKeyPrefix}${id}`;
-        if (page.draft) localStorage.setItem(key, JSON.stringify({ draft: page.draft, entry: page.entry }));
-        else localStorage.removeItem(key);
+        if (page.draft) workspaceStorage.setItem(key, JSON.stringify({ draft: page.draft, entry: page.entry }));
+        else workspaceStorage.removeItem(key);
         page.durable = Boolean(page.draft);
       } catch {
         page.durable = false;
@@ -173,15 +202,17 @@ export function useGlobalNote(enabled: boolean) {
     }
     currentPages.current = new Map(currentPages.current).set(id, page);
     setPages(currentPages.current);
-  }, []);
+  }, [isCurrent]);
 
   const writeDraft = useCallback((id: GlobalNoteId, draft: GlobalNoteDocument) => {
+    if (!isCurrent()) return Promise.resolve(undefined);
     const job = noteWork(id);
     if (job.writing) return job.writing;
     updatePage(id, () => ({ saving: true, saveFailed: false }));
-    const pending = Promise.resolve().then(() => saveGlobalNote(draft.markdown, draft.version, id))
+    const pending = Promise.resolve().then(() => isCurrent() ? saveGlobalNote(draft.markdown, draft.version, id) : undefined)
       .then((result) => {
-        client.setQueryData<GlobalNoteDocument>(noteQuery(id).queryKey, (previous) =>
+        if (!result || !isCurrent()) return undefined;
+        client.setQueryData<GlobalNoteDocument>(noteQuery(id, generation).queryKey, (previous) =>
           previous && previous.version > result.note.version ? previous : result.note);
         if (result.conflict) {
           updatePage(id, () => ({ conflict: result.note }));
@@ -202,7 +233,7 @@ export function useGlobalNote(enabled: boolean) {
       });
     job.writing = pending;
     return pending;
-  }, [client, noteWork, updatePage]);
+  }, [client, generation, isCurrent, noteWork, updatePage]);
 
   function persist() {
     const page = currentPages.current.get(slot);
@@ -253,7 +284,8 @@ export function useGlobalNote(enabled: boolean) {
     job.loadingForAppend = true;
     updatePage(id, () => ({ appendFailed: false }));
     try {
-      const saved = await client.fetchQuery(noteQuery(id));
+      const saved = await client.fetchQuery(noteQuery(id, generation));
+      if (!isCurrent()) return;
       const text = job.queuedAppend;
       job.queuedAppend = "";
       const saveAfter = Date.now() + 320;
@@ -269,6 +301,7 @@ export function useGlobalNote(enabled: boolean) {
   }
 
   function append(text: string) {
+    if (!isCurrent()) return;
     activityRevision.current += 1;
     setOpen(true);
     const enqueue = (id: GlobalNoteId) => {
@@ -280,9 +313,10 @@ export function useGlobalNote(enabled: boolean) {
     if (list.data?.length) enqueue(slot);
     else {
       void client.fetchQuery({ queryKey: noteListQueryKey, queryFn: listGlobalNotes }).then(async (entries) => {
+        if (!isCurrent()) return;
         const id = entries.find((note) => note.id === selectedSlot)?.id ?? entries[0]?.id ?? await addNote()
           ?? client.getQueryData<GlobalNoteEntry[]>(noteListQueryKey)?.[0]?.id;
-        if (id) enqueue(id);
+        if (id && isCurrent()) enqueue(id);
       }).catch(() => { /* The list query exposes its retry control. */ });
     }
   }
@@ -305,8 +339,9 @@ export function useGlobalNote(enabled: boolean) {
   }
 
   function showNote(next: GlobalNoteId) {
+    if (!isCurrent()) return;
     setSlot(next);
-    try { localStorage.setItem(selectedNoteKey, next); } catch { /* Keep the selection for this session. */ }
+    try { workspaceStorage.setItem(selectedNoteKey, next); } catch { /* Keep the selection for this session. */ }
   }
 
   function selectSlot(next: GlobalNoteId) {
@@ -325,7 +360,7 @@ export function useGlobalNote(enabled: boolean) {
   }
 
   async function addNote(markdown?: string) {
-    if (creating.current || changingRemoval.current || notes.length >= globalNoteCreateLimit) return;
+    if (!isCurrent() || creating.current || changingRemoval.current || notes.length >= globalNoteCreateLimit) return;
     creating.current = true;
     activityRevision.current += 1;
     setAddPending(true);
@@ -333,22 +368,27 @@ export function useGlobalNote(enabled: boolean) {
     if (markdown === undefined) void persist();
     try {
       const result = await createGlobalNote(markdown);
+      if (!isCurrent()) return;
       await client.cancelQueries({ queryKey: noteListQueryKey });
+      if (!isCurrent()) return;
       client.setQueryData(noteListQueryKey, result.notes);
       if (result.createdId) showNote(result.createdId);
       void client.invalidateQueries({ queryKey: noteListQueryKey });
       if (!result.createdId && markdown !== undefined) setAddFailed(true);
       return result.createdId ?? undefined;
     } catch {
-      setAddFailed(true);
+      if (isCurrent()) setAddFailed(true);
     } finally {
-      setAddPending(false);
-      creating.current = false;
+      if (isCurrent()) {
+        setAddPending(false);
+        creating.current = false;
+      }
     }
   }
 
   async function recoverDraft(id: GlobalNoteId) {
     await work.current.get(id)?.writing;
+    if (!isCurrent()) return;
     const page = currentPages.current.get(id);
     if (!page?.draft) return;
     const created = await addNote(page.draft.markdown);
@@ -359,13 +399,15 @@ export function useGlobalNote(enabled: boolean) {
   }
 
   async function renameNote(id: GlobalNoteId, alias: string) {
-    if (savingAlias.current || changingRemoval.current) return false;
+    if (!isCurrent() || savingAlias.current || changingRemoval.current) return false;
     savingAlias.current = true;
     activityRevision.current += 1;
     setAliasPending(true);
     try {
       const saved = await setGlobalNoteAlias(id, alias);
+      if (!isCurrent()) return false;
       await client.cancelQueries({ queryKey: noteListQueryKey });
+      if (!isCurrent()) return false;
       client.setQueryData<GlobalNoteEntry[]>(noteListQueryKey, (current) =>
         current?.map((note) => note.id === id ? { ...note, alias: saved } : note));
       void client.invalidateQueries({ queryKey: noteListQueryKey });
@@ -373,25 +415,30 @@ export function useGlobalNote(enabled: boolean) {
     } catch {
       return false;
     } finally {
-      savingAlias.current = false;
-      setAliasPending(false);
+      if (isCurrent()) {
+        savingAlias.current = false;
+        setAliasPending(false);
+      }
     }
   }
 
   async function removeNote(id: GlobalNoteId, name: string) {
-    if (changingRemoval.current || creating.current || savingAlias.current) return false;
+    if (!isCurrent() || changingRemoval.current || creating.current || savingAlias.current) return false;
     changingRemoval.current = true;
     activityRevision.current += 1;
     setRemovalPending(true);
     setRemovalError(undefined);
     try {
       if (!(await flushPage(id, pages.get(id) ?? blankPage))) {
-        setRemovalError("remove");
+        if (isCurrent()) setRemovalError("remove");
         return false;
       }
+      if (!isCurrent()) return false;
       const result = await removeGlobalNote(id);
+      if (!isCurrent()) return false;
       await client.cancelQueries({ queryKey: noteListQueryKey });
-      client.removeQueries({ queryKey: noteQuery(id).queryKey, exact: true });
+      if (!isCurrent()) return false;
+      client.removeQueries({ queryKey: noteQuery(id, generation).queryKey, exact: true });
       client.setQueryData(noteListQueryKey, result.notes);
       work.current.delete(id);
       updatePage(id, () => ({ ...blankPage, draft: undefined, conflict: undefined }));
@@ -407,16 +454,18 @@ export function useGlobalNote(enabled: boolean) {
       void client.invalidateQueries({ queryKey: removedNoteListQueryKey });
       return Boolean(token);
     } catch {
-      setRemovalError("remove");
+      if (isCurrent()) setRemovalError("remove");
       return false;
     } finally {
-      changingRemoval.current = false;
-      setRemovalPending(false);
+      if (isCurrent()) {
+        changingRemoval.current = false;
+        setRemovalPending(false);
+      }
     }
   }
 
   async function undoRemoval(target: RemovedNote | RemovedGlobalNote | undefined = undo) {
-    if (!target || changingRemoval.current || creating.current || savingAlias.current) return false;
+    if (!isCurrent() || !target || changingRemoval.current || creating.current || savingAlias.current) return false;
     const token = "undoToken" in target ? target.undoToken : target.token;
     changingRemoval.current = true;
     activityRevision.current += 1;
@@ -425,8 +474,10 @@ export function useGlobalNote(enabled: boolean) {
     void persist();
     try {
       const restored = await undoGlobalNoteRemoval(target.id, token);
+      if (!isCurrent()) return false;
       await client.cancelQueries({ queryKey: noteListQueryKey });
-      client.removeQueries({ queryKey: noteQuery(target.id).queryKey, exact: true });
+      if (!isCurrent()) return false;
+      client.removeQueries({ queryKey: noteQuery(target.id, generation).queryKey, exact: true });
       client.setQueryData(noteListQueryKey, restored);
       client.setQueryData<RemovedGlobalNote[]>(removedNoteListQueryKey, (current) => current?.filter((entry) => entry.undoToken !== token));
       setRemoved((current) => current.filter((entry) => entry.token !== token));
@@ -436,12 +487,15 @@ export function useGlobalNote(enabled: boolean) {
       void client.invalidateQueries({ queryKey: removedNoteListQueryKey });
       return true;
     } catch {
+      if (!isCurrent()) return false;
       setRemovalError("undo");
       void client.invalidateQueries({ queryKey: removedNoteListQueryKey });
       return false;
     } finally {
-      changingRemoval.current = false;
-      setRemovalPending(false);
+      if (isCurrent()) {
+        changingRemoval.current = false;
+        setRemovalPending(false);
+      }
     }
   }
 
@@ -463,6 +517,7 @@ export function useGlobalNote(enabled: boolean) {
       if (list.data && !notes.some((entry) => entry.id === id) && page.durable && !work.current.get(id)?.queuedAppend) return undefined;
       return await flushPage(id, page) ? undefined : id;
     }));
+    if (!isCurrent()) return false;
     const firstBlocked = blocked.find((id) => id !== undefined);
     if (firstBlocked && notes.some((entry) => entry.id === firstBlocked)) showNote(firstBlocked);
     const ready = !firstBlocked && revision === activityRevision.current;
@@ -493,6 +548,6 @@ export function useGlobalNote(enabled: boolean) {
     trash: trash.data ?? [], trashPending: trash.isPending && !trash.isError, trashFailed: trash.isError, retryTrash: trash.refetch,
     orphanDrafts, troubledSlots, recoverDraft,
     retryList: list.refetch, slot, selectSlot, selection, setSelection, contextMenu,
-    change, resolveConflict, append, flushAppend, persist, dismiss, prepareToQuit,
+    change, resolveConflict, append, flushAppend, persist, dismiss, prepareToQuit, reset,
   };
 }

@@ -6,6 +6,83 @@ use uuid::Uuid;
 pub const SSH_SERVICE: &str = "com.claycosmos.nodalstudio.ssh";
 pub const DATABASE_PASSWORD_REQUIRED: &str = "Enter the database password before testing.";
 
+// A connection can write its keychain entries before the profile INSERT is
+// visible. Hold a shared guard through commit or rollback. Reset and startup
+// cleanup take the exclusive side before checking retired account IDs.
+pub(crate) static CREDENTIAL_WRITES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+async fn guard_writes() -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
+    // A timed-out keychain worker may still own the exclusive guard.
+    tokio::time::timeout(std::time::Duration::from_secs(5), CREDENTIAL_WRITES.read())
+        .await
+        .map_err(|_| {
+            "Credential cleanup is still in progress. Try saving again shortly.".to_owned()
+        })
+}
+
+/// Capture before reading the old profile or testing the connection. Neither
+/// driver I/O nor schema inspection should prevent a reset from committing.
+pub(crate) struct SourceSaveGeneration(Option<String>);
+
+impl SourceSaveGeneration {
+    pub(crate) async fn begin(store: &snapshot_store::LocalSnapshotStore) -> Result<Self, String> {
+        store
+            .workspace_reset_generation()
+            .await
+            .map(Self)
+            .map_err(crate::safe_store_error)
+    }
+
+    /// Keep reset excluded from the generation check through commit or rollback.
+    pub(crate) async fn guard(
+        self,
+        store: &snapshot_store::LocalSnapshotStore,
+    ) -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
+        let guard = guard_writes().await?;
+        self.ensure_current(store).await?;
+        Ok(guard)
+    }
+
+    /// A restored backup may reuse an ID while a Cloud request is in flight.
+    pub(crate) async fn guard_existing(
+        self,
+        store: &snapshot_store::LocalSnapshotStore,
+        id: Uuid,
+    ) -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
+        let guard = guard_source_credentials(store, id).await?;
+        self.ensure_current(store).await?;
+        Ok(guard)
+    }
+
+    async fn ensure_current(
+        self,
+        store: &snapshot_store::LocalSnapshotStore,
+    ) -> Result<(), String> {
+        if self.0 != Self::begin(store).await?.0 {
+            return Err(crate::safe_store_error(
+                snapshot_store::SnapshotStoreError::StaleWorkspace,
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn guard_source_credentials(
+    store: &snapshot_store::LocalSnapshotStore,
+    id: Uuid,
+) -> Result<tokio::sync::RwLockReadGuard<'static, ()>, String> {
+    let guard = guard_writes().await?;
+    if store
+        .get_data_source(id)
+        .await
+        .map_err(crate::safe_store_error)?
+        .is_none()
+    {
+        return Err("The data source no longer exists.".to_owned());
+    }
+    Ok(guard)
+}
+
 /// Imported network models deliberately have no local connection binding.
 pub fn require_binding(profile: &schema_model::DataSourceProfile) -> Result<(), String> {
     if profile
@@ -121,6 +198,7 @@ fn bound_passphrase(value: &str, ssh: &SshConfig) -> Option<String> {
 }
 
 pub struct SavedSecrets {
+    _writing: tokio::sync::RwLockReadGuard<'static, ()>,
     id: Uuid,
     database: Option<String>,
     ssh: Option<String>,
@@ -134,9 +212,14 @@ impl SavedSecrets {
     }
 }
 /// Called only after verification, with rollback if profile persistence fails.
-pub fn save(id: Uuid, input: &crate::SaveDataSourceInput) -> Result<SavedSecrets, String> {
+pub fn save(
+    id: Uuid,
+    input: &crate::SaveDataSourceInput,
+    writing: tokio::sync::RwLockReadGuard<'static, ()>,
+) -> Result<SavedSecrets, String> {
     let ssh_secret = resolve_ssh(input.id, &input.security, input.ssh_secret())?;
     let previous = SavedSecrets {
+        _writing: writing,
         id,
         database: read(crate::KEYRING_SERVICE, id)?,
         ssh: read(SSH_SERVICE, id)?,
@@ -224,6 +307,98 @@ mod tests {
             known_hosts: None,
         }
     }
+
+    #[tokio::test]
+    async fn late_verified_source_cannot_restore_a_reset_profile_or_overwrite_its_replacement() {
+        use crate::{DatabaseInfo, DatabaseSnapshot, DatabaseType, SslMode, VerifiedSource};
+        let store = snapshot_store::LocalSnapshotStore::open("sqlite::memory:")
+            .await
+            .unwrap();
+        for database_type in [DatabaseType::Sqlite, DatabaseType::PostgreSql] {
+            let id = Uuid::new_v4();
+            let mut input = crate::SaveDataSourceInput {
+                id: Some(id),
+                display_name: "Original".into(),
+                host: "db.example".into(),
+                port: 5432,
+                username: "reader".into(),
+                database: "app".into(),
+                password: "fixture".into(),
+                ssh_password: None,
+                ssh_key_passphrase: None,
+                sqlite: None,
+                database_type,
+                ssl_mode: SslMode::Disable,
+                security: ConnectionSecurity::default(),
+                environment: None,
+                read_only_lock: false,
+            };
+            if database_type != DatabaseType::Sqlite {
+                // Even with a broken generation check this fixture would fail
+                // SSH validation before reaching the OS keychain.
+                input.security.ssh = Some(ssh());
+                input.ssh_password = Some("invalid\nfixture".into());
+            }
+            let now = chrono::Utc::now();
+            let profile = crate::data_source_profile_from_input(&input, id, now, now);
+            let mut snapshot = DatabaseSnapshot::new(
+                id,
+                DatabaseInfo {
+                    name: "app".into(),
+                    database_type,
+                    version: "1".into(),
+                },
+                vec![],
+            );
+            snapshot.canonicalize().unwrap();
+            store
+                .save_verified_source(&profile, &snapshot)
+                .await
+                .unwrap();
+            let candidate = |generation| VerifiedSource {
+                profile: &profile,
+                input: &input,
+                generation,
+            };
+            let late = candidate(SourceSaveGeneration::begin(&store).await.unwrap());
+            let later = candidate(SourceSaveGeneration::begin(&store).await.unwrap());
+            store.factory_reset().await.unwrap();
+            // Real cleanup has completed. A pending-ID trigger cannot mask a
+            // missing generation check here.
+            for (account, kind) in store.pending_credential_deletions().await.unwrap() {
+                store
+                    .acknowledge_credential_deletion(account, kind)
+                    .await
+                    .unwrap();
+            }
+            let stale = crate::safe_store_error(snapshot_store::SnapshotStoreError::StaleWorkspace);
+            assert_eq!(late.persist(&store, &snapshot).await.unwrap_err(), stale);
+            assert!(store.get_data_source(id).await.unwrap().is_none());
+            assert!(store.latest_snapshot(id).await.unwrap().is_none());
+
+            let mut replacement = profile.clone();
+            replacement.display_name = "Replacement".into();
+            store.save_data_source(&replacement).await.unwrap();
+            assert_eq!(later.persist(&store, &snapshot).await.unwrap_err(), stale);
+            assert_eq!(store.get_data_source(id).await.unwrap(), Some(replacement));
+            assert!(store.latest_snapshot(id).await.unwrap().is_none());
+            if database_type == DatabaseType::Sqlite {
+                let current = candidate(SourceSaveGeneration::begin(&store).await.unwrap());
+                assert!(current.persist(&store, &snapshot).await.unwrap().stored);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn source_save_guard_keeps_reset_excluded_after_the_generation_check() {
+        let store = snapshot_store::LocalSnapshotStore::open("sqlite::memory:")
+            .await
+            .unwrap();
+        let generation = SourceSaveGeneration::begin(&store).await.unwrap();
+        let _writing = generation.guard(&store).await.unwrap();
+        assert!(CREDENTIAL_WRITES.try_write().is_err());
+    }
+
     #[test]
     fn saved_password_is_bound_to_the_ssh_endpoint() {
         let value = serde_json::to_string(&SshSecret {
@@ -346,7 +521,7 @@ mod tests {
                 .ssl_active,
             Some(true)
         );
-        save(id, &input).unwrap();
+        save(id, &input, guard_writes().await.unwrap()).unwrap();
         input.ssh_password = None;
         let password = resolve_ssh(Some(id), &input.security, None).unwrap();
         assert_eq!(password.as_deref(), Some("NodalTestPassword42"));
@@ -380,14 +555,15 @@ mod tests {
             resolve_ssh(Some(id), &input.security, None).unwrap(),
             password
         );
-        let previous = save(id, &input).unwrap();
+        let previous = save(id, &input, guard_writes().await.unwrap()).unwrap();
         previous.rollback().unwrap();
+        drop(previous);
         assert_eq!(
             resolve_ssh(Some(id), &input.security, None).unwrap(),
             password
         );
         input.security.ssh = None;
-        save(id, &input).unwrap();
+        save(id, &input, guard_writes().await.unwrap()).unwrap();
         assert!(read(SSH_SERVICE, id).unwrap().is_none());
     }
 }

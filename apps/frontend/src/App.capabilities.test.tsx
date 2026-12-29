@@ -1,11 +1,13 @@
+import { selectWorkspaceGeneration, workspaceGeneration, workspaceStorage } from "./platform/workspace-storage";
 import { docs } from "./platform/docs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { getPlatform } from "./platform";
+import { defaultEffectiveSettings, getPlatform } from "./platform";
 import type { CaptureSnapshotResult } from "./platform";
 import * as localAgentSessions from "./platform/local-agent-sessions";
+import { clearQuerySessions, loadQuerySession, saveQuerySession } from "./components/query/query-state";
 import type { CodeViewAction, ConnectionFolderStatus, RuntimeInfo } from "./platform/types";
 import { reportSnapshot } from "./test/schema-report-fixture";
 import type { SchemaCanvasProps } from "./components/SchemaCanvas";
@@ -41,7 +43,66 @@ const folderStatus: ConnectionFolderStatus = {
 
 describe("App capability integration", () => {
   beforeEach(() => { localStorage.clear(); window.history.replaceState(null, "", "/"); });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.restoreAllMocks(); selectWorkspaceGeneration(null); });
+  it("keeps the workspace on a failed reset and clears it with a persistent warning after commit", async () => {
+    const reset = vi.spyOn(getPlatform(), "factoryReset")
+      .mockRejectedValueOnce(new Error("Reset rolled back"))
+      .mockResolvedValueOnce({ affected: 3, workspaceResetGeneration: "new-workspace", pendingCredentialCleanup: true, pendingGithubCleanup: true, pendingMcpCleanup: true, cacheCleanupFailed: false });
+    vi.spyOn(window, "prompt").mockReturnValue("DELETE LOCAL DATA");
+    const client = await mount("desktop");
+    const lockKey = ["global-database-read-only"];
+    const transcriptKey = ["local-agent-transcript", "/project", "session"];
+    act(() => {
+      client.setQueryData(transcriptKey, "private transcript");
+      client.setQueryData(lockKey, { enabled: false, enforcedByPolicy: false });
+      localStorage.setItem(localAgentSessions.PROVIDER_SESSIONS_STORAGE_KEY, "old");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Advanced" }, { timeout: 5_000 }));
+    const button = screen.getByRole("button", { name: "Factory reset…" });
+    fireEvent.click(button);
+    expect(await screen.findByText("Reset rolled back")).toBeVisible();
+    expect(localStorage.getItem(localAgentSessions.PROVIDER_SESSIONS_STORAGE_KEY)).toBe("old");
+    expect(client.getQueryData(lockKey)).toMatchObject({ enabled: false });
+    expect(workspaceGeneration()).toBeNull();
+    expect(client.getQueryData(transcriptKey)).toBe("private transcript");
+
+    fireEvent.click(button);
+    expect(await screen.findByText(/Local data was reset.*connection credentials.*GitHub cleanup.*MCP credentials.*restart/)).toBeVisible();
+    expect(screen.getByText(/Local data was reset/).textContent?.match(/restart Nodal Studio/g)).toHaveLength(1);
+    expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+    expect(localStorage.getItem(localAgentSessions.PROVIDER_SESSIONS_STORAGE_KEY)).toBeNull();
+    expect(client.getQueryData(lockKey)).toMatchObject({ enabled: true });
+    expect(workspaceGeneration()).toBe("new-workspace");
+    expect(client.getQueryData(transcriptKey)).toBeUndefined();
+    expect(reset).toHaveBeenCalledTimes(2);
+    expect(reset).toHaveBeenLastCalledWith("DELETE LOCAL DATA");
+  });
+  it("closes Settings and clears the workspace when WebView storage stays unavailable after reset", async () => {
+    vi.spyOn(getPlatform(), "factoryReset").mockResolvedValue({ affected: 2, workspaceResetGeneration: "new-workspace", pendingCredentialCleanup: false, pendingGithubCleanup: false, pendingMcpCleanup: true, cacheCleanupFailed: false });
+    // Desktop settings writes use IPC and do not touch WebView storage.
+    vi.spyOn(getPlatform(), "updateAppSettings").mockResolvedValue(defaultEffectiveSettings());
+    vi.spyOn(window, "prompt").mockReturnValue("DELETE LOCAL DATA");
+    const client = await mount("desktop");
+    const workspace = "reset-workspace";
+    saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: "SELECT 42" });
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Advanced" }, { timeout: 5_000 }));
+    localStorage.setItem(localAgentSessions.PROVIDER_SESSIONS_STORAGE_KEY, "old");
+    const deny = () => { throw new DOMException("Denied", "SecurityError"); };
+    const remove = vi.spyOn(localStorage, "removeItem").mockImplementation(deny);
+    vi.spyOn(localStorage, "setItem").mockImplementation(deny);
+    fireEvent.click(screen.getByRole("button", { name: "Factory reset…" }));
+    expect(await screen.findByText(/Local data was reset.*MCP credentials.*Some local caches/)).toBeVisible();
+    expect(remove).toHaveBeenCalledWith(localAgentSessions.PROVIDER_SESSIONS_STORAGE_KEY);
+    expect(remove).toHaveBeenCalledWith("nodalstudio.query-draft.v1:reset-workspace");
+    expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+    expect(client.getQueryData(["global-database-read-only"])).toMatchObject({ enabled: true });
+    expect(loadQuerySession(workspace).draft).toBe("");
+    expect(workspaceStorage.getItem(localAgentSessions.PROVIDER_SESSIONS_STORAGE_KEY)).toBeNull();
+    remove.mockRestore();
+    expect(clearQuerySessions()).toBe(true);
+  });
   it("restores Docs without a database and waits for a folder before saving a reply", async () => {
     localStorage.setItem("nodalstudio:last-workspace-mode", "docs");
     vi.spyOn(docs, "folders").mockResolvedValue([]);

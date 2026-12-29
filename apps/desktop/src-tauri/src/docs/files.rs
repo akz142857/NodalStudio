@@ -1,12 +1,12 @@
 use super::{Deserialize, Path, PathBuf, Serialize, Value, json};
 use crate::code_view::files::{
     compare_file_names, open_nested_directory, open_regular_file_nofollow, read_document_media,
-    relative_path,
+    review_relative_path,
 };
 use crate::text_file::{self, Document, MAX_TEXT, publish_new};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cap_fs_ext::MetadataExt;
-use cap_std::fs::{Dir, OpenOptions};
+use cap_fs_ext::{DirExt, MetadataExt};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use std::io;
 use std::time::UNIX_EPOCH;
 
@@ -20,8 +20,28 @@ pub(super) fn is_text(path: &str) -> bool {
         "md" | "markdown" | "txt"
     )
 }
+pub(super) fn internal_name(name: &str) -> bool {
+    const PREFIX: &str = ".nodal-doc-";
+    name.get(..PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
+}
+
+// Hidden names are a tree preference. Internal staging paths remain off limits
+// for every operation, including access via a restored tab or a nested folder.
 pub(super) fn valid(path: &str) -> Result<PathBuf, String> {
-    relative_path(path, false).map_err(|_| "invalid".into())
+    let relative = review_relative_path(path, false).map_err(|_| "invalid")?;
+    if path.split('/').any(internal_name) {
+        return Err("invalid".into());
+    }
+    Ok(relative)
+}
+
+pub(super) fn valid_directory(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() {
+        Ok(PathBuf::new())
+    } else {
+        valid(path)
+    }
 }
 
 fn parent(dir: &Dir, path: &str) -> Result<(Dir, String), String> {
@@ -108,12 +128,12 @@ fn ensure_parent_dirs(dir: &Dir, relative: &Path) -> Result<(Dir, String), Strin
         let name = component.as_os_str();
         match current.symlink_metadata(name) {
             Ok(meta) if meta.is_dir() => {
-                current = current.open_dir(name).map_err(|_| "access")?;
+                current = current.open_dir_nofollow(name).map_err(|_| "access")?;
             }
             Ok(_) => return Err("invalid".into()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 current.create_dir(name).map_err(|_| "write")?;
-                current = current.open_dir(name).map_err(|_| "access")?;
+                current = current.open_dir_nofollow(name).map_err(|_| "access")?;
             }
             Err(_) => return Err("access".into()),
         }
@@ -157,6 +177,48 @@ struct CopyBudget {
     bytes: u64,
 }
 
+// Bounded by the copy budget. Even if another writer discovers the random
+// stage, rollback must leave unrecognized files and replacement paths alone.
+struct StagedItem {
+    name: String,
+    identity: (u64, u64),
+    directory: bool,
+    children: Vec<Self>,
+}
+
+impl StagedItem {
+    fn new(name: &str, meta: &cap_std::fs::Metadata) -> Self {
+        Self {
+            name: name.to_owned(),
+            identity: (meta.dev(), meta.ino()),
+            directory: meta.is_dir(),
+            children: Vec::new(),
+        }
+    }
+
+    fn remove_owned(self, parent: &Dir) {
+        if self.directory {
+            let Ok(dir) = parent.open_dir_nofollow(&self.name) else {
+                return;
+            };
+            if dir
+                .dir_metadata()
+                .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.identity)
+            {
+                for child in self.children {
+                    child.remove_owned(&dir);
+                }
+                // Only remove an empty directory, never sweep up new entries.
+                let _ = dir.remove_open_dir();
+            }
+        } else if open_regular_file_nofollow(parent, Path::new(&self.name), u64::MAX)
+            .is_ok_and(|(_, meta)| (meta.dev(), meta.ino()) == self.identity)
+        {
+            let _ = parent.remove_file(self.name);
+        }
+    }
+}
+
 fn copy_candidate_name(name: &str, is_dir: bool, attempt: usize) -> String {
     if attempt == 0 {
         return name.to_owned();
@@ -187,6 +249,7 @@ fn copy_recursive(
     dst_name: &str,
     depth: usize,
     budget: &mut CopyBudget,
+    created: &mut Vec<StagedItem>,
 ) -> Result<(), String> {
     if depth > MAX_COPY_DEPTH || src_name.eq_ignore_ascii_case(".git") {
         return Err("invalid".into());
@@ -197,7 +260,7 @@ fn copy_recursive(
     budget.entries -= 1;
     let meta = src_dir.symlink_metadata(src_name).map_err(|_| "missing")?;
     if meta.is_dir() {
-        let child_src = src_dir.open_dir(src_name).map_err(|_| "access")?;
+        let child_src = src_dir.open_dir_nofollow(src_name).map_err(|_| "access")?;
         if child_src.symlink_metadata(".git").is_ok() {
             return Err("invalid".into());
         }
@@ -208,13 +271,18 @@ fn copy_recursive(
                 "write".to_owned()
             }
         })?;
-        let child_dst = dst_dir.open_dir(dst_name).map_err(|_| "write")?;
+        let child_dst = dst_dir.open_dir_nofollow(dst_name).map_err(|_| "write")?;
+        let index = created.len();
+        created.push(StagedItem::new(
+            dst_name,
+            &child_dst.dir_metadata().map_err(|_| "write")?,
+        ));
         for entry in child_src.entries().map_err(|_| "access")? {
             let entry = entry.map_err(|_| "access")?;
             let Ok(child_name) = entry.file_name().into_string() else {
                 continue;
             };
-            if child_name.eq_ignore_ascii_case(".git") || child_name.starts_with(".nodal-doc-") {
+            if child_name.eq_ignore_ascii_case(".git") || internal_name(&child_name) {
                 continue;
             }
             copy_recursive(
@@ -224,6 +292,7 @@ fn copy_recursive(
                 &child_name,
                 depth + 1,
                 budget,
+                &mut created[index].children,
             )?;
         }
         Ok(())
@@ -243,10 +312,13 @@ fn copy_recursive(
                     "write".to_owned()
                 }
             })?;
+        created.push(StagedItem::new(
+            dst_name,
+            &writer.metadata().map_err(|_| "write")?,
+        ));
         let mut limited = io::Read::take(reader, budget.bytes.saturating_add(1));
         let copied = io::copy(&mut limited, &mut writer).map_err(|_| "write")?;
         if copied > budget.bytes {
-            let _ = dst_dir.remove_file(dst_name);
             return Err("large".into());
         }
         budget.bytes -= copied;
@@ -256,8 +328,67 @@ fn copy_recursive(
     }
 }
 
+// Copy into a private sibling so neither a partially populated directory nor
+// rollback is ever visible at the public destination name.
+fn with_copy_stage(
+    parent: &Dir,
+    work: impl FnOnce(&Dir, &str, &mut Vec<StagedItem>) -> Result<String, String>,
+) -> Result<String, String> {
+    let name = format!(".nodal-doc-copy-{}", uuid::Uuid::new_v4());
+    let builder = DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use cap_std::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    parent
+        .create_dir_with(&name, &builder)
+        .map_err(|_| "write")?;
+    let stage = parent.open_dir_nofollow(&name).map_err(|_| "write")?;
+    let mut owned = StagedItem::new(&name, &stage.dir_metadata().map_err(|_| "write")?);
+    let result = work(&stage, &name, &mut owned.children);
+    drop(stage);
+    if result.is_ok() {
+        owned.children.clear();
+    }
+    owned.remove_owned(parent);
+    result
+}
+
+#[cfg(windows)]
+fn publish_copy_windows(
+    stage: &Dir,
+    destination: &Path,
+    name: &str,
+    candidate: &str,
+) -> Result<(), String> {
+    // The Windows implementation of std::fs::rename replaces an existing
+    // destination. TempPath uses MoveFileExW with replacement disabled.
+    let path = destination.join(name);
+    let expected = stage.dir_metadata().map_err(|_| "access")?;
+    let current = Dir::open_ambient_dir(&path, cap_std::ambient_authority())
+        .and_then(|dir| dir.dir_metadata())
+        .map_err(|_| "access")?;
+    if (expected.dev(), expected.ino()) != (current.dev(), current.ino()) {
+        return Err("conflict".into());
+    }
+    let mut temp = tempfile::TempPath::try_from_path(path.join("item")).map_err(|_| "write")?;
+    temp.disable_cleanup(true);
+    temp.persist_noclobber(destination.join(candidate))
+        .map_err(|err| {
+            if err.error.kind() == io::ErrorKind::AlreadyExists {
+                "exists".to_owned()
+            } else {
+                "write".to_owned()
+            }
+        })
+}
+
 pub(super) fn copy_entry(
     dir: &Dir,
+    root: &Path,
     source_path: &str,
     target_dir: &str,
     duplicate: bool,
@@ -274,46 +405,49 @@ pub(super) fn copy_entry(
     {
         return Err("invalid".into());
     }
-    let dest_rel = relative_path(target_dir, true).map_err(|_| "invalid")?;
+    let dest_rel = valid_directory(target_dir)?;
     let dest_dir = open_nested_directory(dir, &dest_rel).map_err(|_| "missing")?;
     let same_dir = source_path.rsplit_once('/').map_or("", |p| p.0) == target_dir;
     let start_attempt = usize::from(duplicate || same_dir);
-    for attempt in start_attempt..1000 {
-        let candidate = copy_candidate_name(&src_name, meta.is_dir(), attempt);
-        if dest_dir.symlink_metadata(&candidate).is_ok() {
-            continue;
-        }
+    with_copy_stage(&dest_dir, |stage, name, created| {
         let mut budget = CopyBudget {
             entries: MAX_COPY_ENTRIES,
             bytes: MAX_COPY_BYTES,
         };
-        match copy_recursive(
+        copy_recursive(
             &src_parent,
             &src_name,
-            &dest_dir,
-            &candidate,
+            stage,
+            "item",
             0,
             &mut budget,
-        ) {
-            Ok(()) => {
-                return Ok(if target_dir.is_empty() {
-                    candidate
-                } else {
-                    format!("{target_dir}/{candidate}")
-                });
+            created,
+        )?;
+        #[cfg(not(windows))]
+        let _ = (root, name);
+        for attempt in start_attempt..1000 {
+            let candidate = copy_candidate_name(&src_name, meta.is_dir(), attempt);
+            if dest_dir.symlink_metadata(&candidate).is_ok() {
+                continue;
             }
-            Err(err) if err == "exists" => {}
-            Err(err) => {
-                if meta.is_dir() {
-                    let _ = dest_dir.remove_dir_all(&candidate);
-                } else {
-                    let _ = dest_dir.remove_file(&candidate);
+            #[cfg(windows)]
+            let result = publish_copy_windows(stage, &root.join(&dest_rel), name, &candidate);
+            #[cfg(not(windows))]
+            let result = publish_new(stage, "item", &dest_dir, &candidate);
+            match result {
+                Ok(()) => {
+                    return Ok(if target_dir.is_empty() {
+                        candidate
+                    } else {
+                        format!("{target_dir}/{candidate}")
+                    });
                 }
-                return Err(err);
+                Err(err) if err == "exists" => {}
+                Err(err) => return Err(err),
             }
         }
-    }
-    Err("exists".into())
+        Err("exists".into())
+    })
 }
 pub(super) fn change(
     dir: &Dir,
@@ -420,16 +554,8 @@ pub(super) fn list_cancellable(
     path: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<Entry>, String> {
-    list_with_options(
-        dir,
-        path,
-        ListOptions {
-            show_hidden: true,
-            compact_folders: false,
-            sort_order: SortOrder::Name,
-        },
-        cancelled,
-    )
+    // The background search index never opts into hidden documents.
+    list_with_options(dir, path, ListOptions::default(), cancelled)
 }
 pub(super) fn list_with_options(
     dir: &Dir,
@@ -438,7 +564,10 @@ pub(super) fn list_with_options(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<Entry>, String> {
     let mut bytes = 0;
-    let relative = relative_path(path, true).map_err(|_| "invalid")?;
+    let relative = valid_directory(path)?;
+    if !options.show_hidden && path.split('/').any(|part| part.starts_with('.')) {
+        return Ok(vec![]);
+    }
     let folder = open_nested_directory(dir, &relative).map_err(|_| "missing")?;
     let need_mtime = options.sort_order == SortOrder::Modified;
     let mut entries = vec![];
@@ -450,7 +579,7 @@ pub(super) fn list_with_options(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if name.starts_with(".nodal-doc-") || (!options.show_hidden && name.starts_with('.')) {
+        if !options.show_hidden && name.starts_with('.') {
             continue;
         }
         let child = if path.is_empty() {
@@ -633,18 +762,154 @@ mod tests {
         assert!(create_file(&dir, "guides/2026/spec.md", "dup").is_err());
         mkdir(&dir, "archive/q1/notes").unwrap();
 
-        let dup1 = copy_entry(&dir, "guides/2026/spec.md", "guides/2026", true).unwrap();
+        let dup1 = copy_entry(
+            &dir,
+            temp.path(),
+            "guides/2026/spec.md",
+            "guides/2026",
+            true,
+        )
+        .unwrap();
         assert_eq!(dup1, "guides/2026/spec copy.md");
-        let dup2 = copy_entry(&dir, "guides/2026/spec.md", "guides/2026", true).unwrap();
+        let dup2 = copy_entry(
+            &dir,
+            temp.path(),
+            "guides/2026/spec.md",
+            "guides/2026",
+            true,
+        )
+        .unwrap();
         assert_eq!(dup2, "guides/2026/spec copy 2.md");
 
-        let copied_dir = copy_entry(&dir, "guides", "archive/q1", false).unwrap();
+        let copied_dir = copy_entry(&dir, temp.path(), "guides", "archive/q1", false).unwrap();
         assert_eq!(copied_dir, "archive/q1/guides");
         assert_eq!(
             read(&dir, "archive/q1/guides/2026/spec.md").unwrap().text,
             "hello"
         );
         // Copying a directory into itself is rejected.
-        assert!(copy_entry(&dir, "guides", "guides/2026", false).is_err());
+        assert!(copy_entry(&dir, temp.path(), "guides", "guides/2026", false).is_err());
+    }
+
+    #[test]
+    fn copy_never_replaces_an_existing_directory_or_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        dir.create_dir_all("notes").unwrap();
+        dir.write("notes/a.md", "source").unwrap();
+        dir.create_dir_all("dest/notes").unwrap();
+        dir.write("dest/notes/other.md", "unrelated").unwrap();
+        dir.write("dest/a.md", "original").unwrap();
+        assert_eq!(
+            copy_entry(&dir, temp.path(), "notes", "dest", false).unwrap(),
+            "dest/notes copy"
+        );
+        assert_eq!(
+            copy_entry(&dir, temp.path(), "notes/a.md", "dest", false).unwrap(),
+            "dest/a copy.md"
+        );
+        assert_eq!(
+            dir.read_to_string("dest/notes/other.md").unwrap(),
+            "unrelated"
+        );
+        assert_eq!(dir.read_to_string("dest/a.md").unwrap(), "original");
+        assert_eq!(
+            dir.read_to_string("dest/notes copy/a.md").unwrap(),
+            "source"
+        );
+        assert_eq!(dir.read_to_string("dest/a copy.md").unwrap(), "source");
+        assert_eq!(dir.read_dir("dest").unwrap().count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_copy_cleans_only_private_stage_and_preserves_concurrent_destination() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        dir.create_dir("notes").unwrap();
+        dir.write("notes/a.md", "source").unwrap();
+        symlink("a.md", temp.path().join("notes/link")).unwrap();
+        let result = with_copy_stage(&dir, |stage, name, created| {
+            let mode = std::fs::metadata(temp.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+            assert!(!dir.exists("notes copy"));
+            // Synchronize a second writer after stage creation, before the copy fails.
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    dir.create_dir("notes copy").unwrap();
+                    dir.write("notes copy/other-writer.md", "independent")
+                        .unwrap();
+                });
+            });
+            let mut budget = CopyBudget {
+                entries: MAX_COPY_ENTRIES,
+                bytes: MAX_COPY_BYTES,
+            };
+            copy_recursive(&dir, "notes", stage, "item", 0, &mut budget, created)?;
+            unreachable!("a symlink is not a supported copy source")
+        });
+        assert_eq!(result, Err("invalid".into()));
+        assert_eq!(
+            dir.read_to_string("notes copy/other-writer.md").unwrap(),
+            "independent"
+        );
+        assert_eq!(dir.read_to_string("notes/a.md").unwrap(), "source");
+        assert_eq!(dir.entries().unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_copy_preserves_replacement_at_the_stage_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        let mut original_name = String::new();
+        let result = with_copy_stage(&dir, |stage, name, _| {
+            original_name = name.to_owned();
+            stage.write("item", "staged").unwrap();
+            dir.rename(name, &dir, "moved").unwrap();
+            dir.create_dir(name).unwrap();
+            dir.write(format!("{name}/other.md"), "independent")
+                .unwrap();
+            Err("write".into())
+        });
+        assert_eq!(result, Err("write".into()));
+        assert_eq!(
+            dir.read_to_string(format!("{original_name}/other.md"))
+                .unwrap(),
+            "independent"
+        );
+        assert_eq!(dir.read_to_string("moved/item").unwrap(), "staged");
+    }
+
+    #[test]
+    fn rollback_preserves_unrelated_files_inside_the_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = open(temp.path());
+        dir.create_dir("notes").unwrap();
+        dir.write("notes/a.md", "source").unwrap();
+        dir.write("notes/b.md", "source").unwrap();
+        let mut name = String::new();
+        let result = with_copy_stage(&dir, |stage, stage_name, created| {
+            name = stage_name.to_owned();
+            let mut budget = CopyBudget {
+                entries: MAX_COPY_ENTRIES,
+                bytes: MAX_COPY_BYTES,
+            };
+            copy_recursive(&dir, "notes", stage, "item", 0, &mut budget, created)?;
+            stage.rename("item/b.md", stage, "item/moved.md").unwrap();
+            stage.write("item/b.md", "replacement").unwrap();
+            stage.write("item/other.md", "independent").unwrap();
+            Err("write".into())
+        });
+        assert_eq!(result, Err("write".into()));
+        let item = dir.open_dir(format!("{name}/item")).unwrap();
+        assert!(!item.exists("a.md"));
+        assert_eq!(item.read_to_string("b.md").unwrap(), "replacement");
+        assert_eq!(item.read_to_string("other.md").unwrap(), "independent");
+        assert_eq!(dir.read_to_string("notes/a.md").unwrap(), "source");
     }
 }

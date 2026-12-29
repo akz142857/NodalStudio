@@ -922,6 +922,9 @@ mod tests {
         let index = Index::default();
         dir.create_dir(".git").unwrap();
         dir.write(".git/private.md", "hidden").unwrap();
+        dir.create_dir(".notes").unwrap();
+        dir.write(".notes/private.md", "hidden").unwrap();
+        dir.write(".private.md", "hidden").unwrap();
         for id in 0..300 {
             dir.write(format!("note-{id:03}.md"), "退款").unwrap();
         }
@@ -944,6 +947,7 @@ mod tests {
             LIMIT
         );
         assert_eq!(query(&index, &dir, "hidden", false)["hits"], json!([]));
+        assert_eq!(query(&index, &dir, "private", true)["hits"], json!([]));
         dir.write("note-299.md", "updated").unwrap();
         index.invalidate(Some("note-299.md"));
         assert_eq!(
@@ -997,7 +1001,10 @@ mod tests {
                 .page(
                     &dir,
                     0,
-                    offset,
+                    super::super::tree::Page {
+                        offset,
+                        ..Default::default()
+                    },
                     &[],
                     "资料-99999.md",
                     files::ListOptions::default(),

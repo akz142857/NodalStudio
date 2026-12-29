@@ -313,7 +313,7 @@ fn select(data: &[u8], keys: &[usize], out: &mut Vec<String>) -> Option<()> {
             }
             let start = if id == 0 { 0 } else { end(id - 1)? };
             let path = std::str::from_utf8(names.get(start..end(id)?)?).ok()?;
-            if files::valid(path).is_ok() {
+            if crate::code_view::files::relative_path(path, false).is_ok() {
                 out.push(path.to_owned());
             }
             word &= word - 1;

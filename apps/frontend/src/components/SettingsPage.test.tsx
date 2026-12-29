@@ -305,6 +305,29 @@ describe("Mac App Store submission boundaries", () => {
     expect(screen.queryByRole("checkbox", { name: /Anonymous diagnostics/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: /Crash reports/ })).not.toBeInTheDocument();
   });
+  it("explains a blocked same-ID restore without exposing the raw IPC error", async () => {
+    const platform = {
+      pickWorkspacePath: vi.fn().mockResolvedValue("/chosen/model.nodalmodel"),
+      previewPortableBackup: vi.fn().mockResolvedValue({
+        sourceId: "source", formatVersion: 1, exportedAt: "2026-12-29T00:00:00Z",
+        snapshots: 1, annotations: 0, savedViews: 0, conflictStrategy: "keep",
+      }),
+      importPortableBackup: vi.fn().mockRejectedValue("private detail [credential-cleanup-pending]"),
+    };
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<SettingsPage {...baseProps} runtime={runtime} settings={defaultEffectiveSettings("source")}
+        initialCategory="history" platform={platform as unknown as NodalStudioPlatform} />);
+      fireEvent.click(screen.getByRole("button", { name: "Choose import file…" }));
+      const button = screen.getByRole("button", { name: "Preview & import…" });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      expect(await screen.findByText(/credentials awaiting removal.*restart Nodal Studio/)).toBeVisible();
+      expect(screen.queryByText(/private detail/)).not.toBeInTheDocument();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
   it("uses the native backup picker, preserves the previous path on cancel, and displays failures", async () => {
     const picker = vi.fn().mockResolvedValueOnce("/chosen/model.nodalmodel").mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("Permission unavailable"));
     render(<SettingsPage {...baseProps} runtime={runtime} settings={defaultEffectiveSettings("source")} initialCategory="history" platform={{ pickWorkspacePath: picker } as unknown as NodalStudioPlatform} />);

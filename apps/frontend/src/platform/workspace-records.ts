@@ -1,4 +1,7 @@
+import { workspaceStorage, purgeOldWorkspaceCaches, selectWorkspaceGeneration, workspaceGeneration } from "./workspace-storage";
 import { invoke } from "./desktop-invoke";
+
+export { workspaceStorage } from "./workspace-storage";
 
 export type WorkspaceEntityType =
   | "user_preference"
@@ -52,29 +55,80 @@ export function isDesktopRecordStoreAvailable(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+// Invalidate work already awaiting IPC even if the reset receipt is incomplete.
+let workspaceEpoch = 0;
+
+function changeWorkspaceGeneration(next: string | null | undefined) {
+  workspaceEpoch++;
+  startupHydration = undefined;
+  for (const pending of navigationOrderWrites.values()) window.clearTimeout(pending.retry);
+  navigationOrderWrites.clear();
+  selectWorkspaceGeneration(next);
+}
+
+/** Called before mounting the desktop UI or reading legacy WebView data. */
+export async function initializeWorkspaceStorage(): Promise<void> {
+  if (!isDesktopRecordStoreAvailable()) return;
+  changeWorkspaceGeneration(undefined);
+  const epoch = workspaceEpoch;
+  let generation: string | null;
+  try {
+    generation = await invoke<string | null>("workspace_reset_generation");
+  } catch {
+    // Keep the cache unavailable. Never interpret an IPC failure as a fresh install.
+    return;
+  }
+  if (epoch !== workspaceEpoch) return;
+  if (generation === null) {
+    changeWorkspaceGeneration(null);
+  } else if (typeof generation === "string" && generation.trim()) {
+    changeWorkspaceGeneration(generation);
+    purgeOldWorkspaceCaches(isLegacyWorkspaceKey);
+  }
+}
+
+/** Only call for a committed reset. A missing generation must not enable legacy migration. */
+export function resetWorkspaceStorage(generation?: string | null): boolean {
+  const previous = workspaceGeneration();
+  const next = typeof generation === "string" && generation.trim() ? generation : undefined;
+  changeWorkspaceGeneration(next);
+  const cleared = purgeOldWorkspaceCaches(isLegacyWorkspaceKey, previous);
+  window.dispatchEvent(new Event("nodalstudio:code-line-comments-changed"));
+  window.dispatchEvent(new Event("nodalstudio:code-review-notes-changed"));
+  window.dispatchEvent(new Event("nodalstudio:saved-queries-changed"));
+  window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
+  window.dispatchEvent(new Event(NAVIGATION_STASH_CHANGED));
+  return Boolean(next && cleared);
+}
+
 export function listWorkspaceRecords(
   entityType?: WorkspaceEntityType,
   scopeKey?: string,
   includeDeleted = false,
 ): Promise<WorkspaceRecord[]> {
-  if (!isDesktopRecordStoreAvailable()) return Promise.resolve([]);
+  if (!isDesktopRecordStoreAvailable() || workspaceGeneration() === undefined) return Promise.resolve([]);
+  const epoch = workspaceEpoch;
   return invoke<WorkspaceRecord[]>("list_workspace_records", {
     input: {
       entityType: entityType ?? null,
       scopeKey: scopeKey ?? null,
       includeDeleted,
     },
-  });
+  }).then((records) => epoch === workspaceEpoch ? records : []);
 }
 
 export function upsertWorkspaceRecord(input: UpsertWorkspaceRecordInput): Promise<WorkspaceRecord | null> {
   if (!isDesktopRecordStoreAvailable()) return Promise.resolve(null);
-  return invoke<WorkspaceRecord>("upsert_workspace_record", { input });
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) return Promise.reject(new Error("Workspace reset status unavailable."));
+  return invoke<WorkspaceRecord>("upsert_workspace_record", { input, workspaceResetGeneration });
 }
 
 export function batchUpsertWorkspaceRecords(records: UpsertWorkspaceRecordInput[]): Promise<number> {
   if (!isDesktopRecordStoreAvailable() || !records.length) return Promise.resolve(0);
-  return invoke<number>("batch_upsert_workspace_records", { records });
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) return Promise.reject(new Error("Workspace reset status unavailable."));
+  return invoke<number>("batch_upsert_workspace_records", { records, workspaceResetGeneration });
 }
 
 export function deleteWorkspaceRecord(
@@ -84,7 +138,10 @@ export function deleteWorkspaceRecord(
   workspaceId?: string,
 ): Promise<boolean> {
   if (!isDesktopRecordStoreAvailable()) return Promise.resolve(false);
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) return Promise.reject(new Error("Workspace reset status unavailable."));
   return invoke<boolean>("delete_workspace_record", {
+    workspaceResetGeneration,
     input: {
       entityType,
       scopeKey,
@@ -142,6 +199,7 @@ function flushNavigationOrder(group: NavigationOrderGroup, state: NavigationOrde
   const value = state.value;
   if (value === undefined || state.writing) return;
   const complete = (saved: boolean) => {
+    if (navigationOrderWrites.get(group) !== state) return;
     state.writing = undefined;
     if (state.value !== value) {
       flushNavigationOrder(group, state);
@@ -149,7 +207,7 @@ function flushNavigationOrder(group: NavigationOrderGroup, state: NavigationOrde
       state.value = undefined;
       state.failures = 0;
       state.savedVersion++;
-      try { localStorage.removeItem(pendingOrderKey(group)); } catch { /* No durable cache. */ }
+      try { workspaceStorage.removeItem(pendingOrderKey(group)); } catch { /* No durable cache. */ }
     } else {
       const delay = Math.min(30_000, 500 * 2 ** Math.min(state.failures++, 6));
       state.retry = window.setTimeout(() => {
@@ -159,16 +217,19 @@ function flushNavigationOrder(group: NavigationOrderGroup, state: NavigationOrde
     }
   };
   // Older clients preserve records in this wire format while compacting a shared folder.
-  state.writing = Promise.resolve().then(() => upsertWorkspaceRecord({
-    entityType: "code_review_note",
-    scopeKey: NAVIGATION_ORDER_SCOPE,
-    recordKey: group,
-    payloadJson: JSON.stringify({ value }),
-  })).then(() => complete(true), () => complete(false));
+  state.writing = Promise.resolve().then(() => {
+    if (navigationOrderWrites.get(group) !== state) return;
+    return upsertWorkspaceRecord({
+      entityType: "code_review_note",
+      scopeKey: NAVIGATION_ORDER_SCOPE,
+      recordKey: group,
+      payloadJson: JSON.stringify({ value }),
+    });
+  }).then(() => complete(true), () => complete(false));
 }
 
 export function upsertNavigationOrder(group: NavigationOrderGroup, value: string) {
-  if (!isDesktopRecordStoreAvailable()) return;
+  if (!isDesktopRecordStoreAvailable() || workspaceGeneration() === undefined) return;
   const state = navigationOrderWrites.get(group) ?? { version: 0, savedVersion: 0, failures: 0 };
   navigationOrderWrites.set(group, state);
   window.clearTimeout(state.retry);
@@ -176,7 +237,7 @@ export function upsertNavigationOrder(group: NavigationOrderGroup, value: string
   state.value = value;
   state.version++;
   state.failures = 0;
-  try { localStorage.setItem(pendingOrderKey(group), value); } catch { /* Keep the in-memory queue. */ }
+  try { workspaceStorage.setItem(pendingOrderKey(group), value); } catch { /* Keep the in-memory queue. */ }
   flushNavigationOrder(group, state);
 }
 
@@ -227,6 +288,24 @@ const RESERVED_CODE_REVIEW_SCOPES = new Set<string>([
   NAVIGATION_ORDER_SCOPE,
 ]);
 
+const LEGACY_WORKSPACE_KEYS = new Set<string>([
+  ...PREF_KEYS,
+  ...Object.values(NAVIGATION_ORDER_KEYS).flatMap((key) => [key, `${key}:pending`]),
+  "nodalstudio.db-workbench-tabs.v1",
+  "nodalstudio.agents.providerSessions.v1",
+  "nodalstudio:global-note:selected-page",
+]);
+
+function isLegacyWorkspaceKey(key: string): boolean {
+  return LEGACY_WORKSPACE_KEYS.has(key)
+    || key.startsWith("nodalstudio.saved-queries.v1:")
+    || key.startsWith("nodalstudio.query-draft.v1:")
+    || key.startsWith("nodalstudio-global-note-draft:")
+    || key.startsWith("nodalstudio:preflight-reviews:v1:")
+    || /^nodalstudio:code-review:[^:]+:.+/.test(key)
+    || /^nodalstudio:table-data:(column-widths|filter|sort|page-size|page-number):/.test(key);
+}
+
 function isGhostGlobalNoteRecord(record: WorkspaceRecord): boolean {
   return (
     record.entityType === "code_review_note"
@@ -246,11 +325,11 @@ function cacheNavigationOrder(record: WorkspaceRecord, versions: ReadonlyMap<Nav
   if (!versions || write?.value !== undefined || version?.local !== write?.version || version?.saved !== write?.savedVersion) return true;
   const key = NAVIGATION_ORDER_KEYS[group];
   if (record.deletedAt) {
-    window.localStorage.removeItem(key);
+    workspaceStorage.removeItem(key);
   } else {
     try {
       const payload = JSON.parse(record.payloadJson) as { value?: string };
-      if (typeof payload.value === "string") window.localStorage.setItem(key, payload.value);
+      if (typeof payload.value === "string") workspaceStorage.setItem(key, payload.value);
     } catch { /* Ignore a malformed preference. */ }
   }
   return true;
@@ -261,20 +340,22 @@ function cacheNavigationOrder(record: WorkspaceRecord, versions: ReadonlyMap<Nav
  * legacy `localStorage` records into `workspace_records` (idempotent).
  */
 export function hydrateWorkspaceRecordsFromSqlite(): Promise<void> {
-  if (!isDesktopRecordStoreAvailable()) return Promise.resolve();
+  if (!isDesktopRecordStoreAvailable() || workspaceGeneration() === undefined) return Promise.resolve();
   return startupHydration ??= hydrateStartupRecords();
 }
 
 async function hydrateStartupRecords(): Promise<void> {
+  const epoch = workspaceEpoch;
   try {
     for (const group of Object.keys(NAVIGATION_ORDER_KEYS) as NavigationOrderGroup[]) {
-      const pending = localStorage.getItem(pendingOrderKey(group));
+      const pending = workspaceStorage.getItem(pendingOrderKey(group));
       if (pending === null || navigationOrderWrites.has(group)) continue;
-      localStorage.setItem(NAVIGATION_ORDER_KEYS[group], pending);
+      workspaceStorage.setItem(NAVIGATION_ORDER_KEYS[group], pending);
       upsertNavigationOrder(group, pending);
     }
     window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
     const { records: existing, versions } = await listWorkspaceRecordsForHydration();
+    if (epoch !== workspaceEpoch) return;
     const existingKeys = new Set(existing.map((r) => `${r.entityType}\0${r.scopeKey}\0${r.recordKey}`));
 
     // 1. Hydrate localStorage from SQLite for active records missing in this WebView origin,
@@ -286,11 +367,11 @@ async function hydrateStartupRecords(): Promise<void> {
     for (const record of existing) {
       if (cacheNavigationOrder(record, versions)) continue;
       if (record.entityType === "code_review_note" && RESERVED_CODE_REVIEW_SCOPES.has(record.scopeKey)) {
-        window.localStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
+        workspaceStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
         continue;
       }
       if (isGhostGlobalNoteRecord(record)) {
-        window.localStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
+        workspaceStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
         if (!record.deletedAt) ghostGlobalNotes.push(record);
         continue;
       }
@@ -298,29 +379,29 @@ async function hydrateStartupRecords(): Promise<void> {
       if (record.entityType === "user_preference") {
         if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;
         if (deleted) {
-          window.localStorage.removeItem(record.recordKey);
-        } else if (window.localStorage.getItem(record.recordKey) === null) {
+          workspaceStorage.removeItem(record.recordKey);
+        } else if (workspaceStorage.getItem(record.recordKey) === null) {
           try {
             const parsed = JSON.parse(record.payloadJson) as { value?: string };
-            if (typeof parsed.value === "string") window.localStorage.setItem(record.recordKey, parsed.value);
+            if (typeof parsed.value === "string") workspaceStorage.setItem(record.recordKey, parsed.value);
           } catch { /* ignore malformed */ }
         }
       } else if (record.entityType === "saved_query") {
         const key = `nodalstudio.saved-queries.v1:${encodeURIComponent(record.scopeKey)}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else if (workspaceStorage.getItem(key) === null) workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "query_draft") {
         const key = `nodalstudio.query-draft.v1:${encodeURIComponent(record.scopeKey)}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else if (workspaceStorage.getItem(key) === null) workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "preflight_review") {
         const key = `nodalstudio:preflight-reviews:v1:${record.scopeKey}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else if (workspaceStorage.getItem(key) === null) workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "code_review_note") {
         const key = `nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else if (workspaceStorage.getItem(key) === null) workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "code_review_line_comment") {
         if (deleted) {
           deletedLineCommentKeys.add(`${record.scopeKey}\0${record.recordKey}`);
@@ -337,7 +418,7 @@ async function hydrateStartupRecords(): Promise<void> {
       }
     }
     if (deletedLineCommentKeys.size > 0) {
-      const existingLineCommentsRaw = window.localStorage.getItem(LINE_COMMENTS_STORAGE_KEY);
+      const existingLineCommentsRaw = workspaceStorage.getItem(LINE_COMMENTS_STORAGE_KEY);
       if (existingLineCommentsRaw) {
         try {
           const parsed: unknown = JSON.parse(existingLineCommentsRaw);
@@ -354,23 +435,23 @@ async function hydrateStartupRecords(): Promise<void> {
             }
             if (changed) {
               if (Object.keys(byScope).length > 0) {
-                window.localStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(byScope));
+                workspaceStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(byScope));
               } else {
-                window.localStorage.removeItem(LINE_COMMENTS_STORAGE_KEY);
+                workspaceStorage.removeItem(LINE_COMMENTS_STORAGE_KEY);
               }
             }
           }
         } catch { /* ignore malformed */ }
       }
     }
-    if (hasHydratedLineComments && window.localStorage.getItem(LINE_COMMENTS_STORAGE_KEY) === null) {
-      window.localStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(hydratedLineComments));
+    if (hasHydratedLineComments && workspaceStorage.getItem(LINE_COMMENTS_STORAGE_KEY) === null) {
+      workspaceStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(hydratedLineComments));
     }
 
     // 2. Migrate any legacy localStorage items that are not yet in SQLite.
     const toMigrate: UpsertWorkspaceRecordInput[] = [];
     for (const prefKey of PREF_KEYS) {
-      const value = window.localStorage.getItem(prefKey);
+      const value = workspaceStorage.getItem(prefKey);
       if (value !== null && !existingKeys.has(`user_preference\0global\0${prefKey}`)) {
         toMigrate.push({
           entityType: "user_preference",
@@ -381,7 +462,7 @@ async function hydrateStartupRecords(): Promise<void> {
       }
     }
 
-    const lineCommentsRaw = window.localStorage.getItem(LINE_COMMENTS_STORAGE_KEY);
+    const lineCommentsRaw = workspaceStorage.getItem(LINE_COMMENTS_STORAGE_KEY);
     if (lineCommentsRaw) {
       try {
         const parsed: unknown = JSON.parse(lineCommentsRaw);
@@ -405,10 +486,9 @@ async function hydrateStartupRecords(): Promise<void> {
     }
 
     const pollutedLocalKeys: string[] = [];
-    for (let i = 0; i < window.localStorage.length; i += 1) {
-      const key = window.localStorage.key(i);
+    for (const key of workspaceStorage.keys()) {
       if (!key) continue;
-      const raw = window.localStorage.getItem(key);
+      const raw = workspaceStorage.getItem(key);
       if (!raw) continue;
 
       if (key.startsWith("nodalstudio.saved-queries.v1:")) {
@@ -447,7 +527,7 @@ async function hydrateStartupRecords(): Promise<void> {
       }
     }
     for (const key of pollutedLocalKeys) {
-      window.localStorage.removeItem(key);
+      workspaceStorage.removeItem(key);
     }
 
     window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
@@ -459,7 +539,7 @@ async function hydrateStartupRecords(): Promise<void> {
         ),
       );
     }
-    if (toMigrate.length > 0) {
+    if (epoch === workspaceEpoch && toMigrate.length > 0) {
       await batchUpsertWorkspaceRecords(toMigrate);
     }
   } catch {
@@ -472,45 +552,47 @@ async function hydrateStartupRecords(): Promise<void> {
  * caches and notifies active views after a cross-device sync merge completes.
  */
 export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
-  if (!isDesktopRecordStoreAvailable()) return;
+  if (!isDesktopRecordStoreAvailable() || workspaceGeneration() === undefined) return;
+  const epoch = workspaceEpoch;
   try {
     const { records: all, versions } = await listWorkspaceRecordsForHydration();
+    if (epoch !== workspaceEpoch) return;
     const syncedLineComments: Record<string, Record<string, unknown[]>> = {};
     let touchedLineComments = false;
 
     for (const record of all) {
       if (cacheNavigationOrder(record, versions)) continue;
       if (record.entityType === "code_review_note" && (RESERVED_CODE_REVIEW_SCOPES.has(record.scopeKey) || isGhostGlobalNoteRecord(record))) {
-        window.localStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
+        workspaceStorage.removeItem(`nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`);
         continue;
       }
       const deleted = Boolean(record.deletedAt);
       if (record.entityType === "user_preference") {
         if (!(PREF_KEYS as readonly string[]).includes(record.recordKey)) continue;
         if (deleted) {
-          window.localStorage.removeItem(record.recordKey);
+          workspaceStorage.removeItem(record.recordKey);
         } else {
           try {
             const parsed = JSON.parse(record.payloadJson) as { value?: string };
-            if (typeof parsed.value === "string") window.localStorage.setItem(record.recordKey, parsed.value);
+            if (typeof parsed.value === "string") workspaceStorage.setItem(record.recordKey, parsed.value);
           } catch { /* ignore malformed */ }
         }
       } else if (record.entityType === "saved_query") {
         const key = `nodalstudio.saved-queries.v1:${encodeURIComponent(record.scopeKey)}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "query_draft") {
         const key = `nodalstudio.query-draft.v1:${encodeURIComponent(record.scopeKey)}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "preflight_review") {
         const key = `nodalstudio:preflight-reviews:v1:${record.scopeKey}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "code_review_note") {
         const key = `nodalstudio:code-review:${record.scopeKey}:${record.recordKey}`;
-        if (deleted) window.localStorage.removeItem(key);
-        else window.localStorage.setItem(key, record.payloadJson);
+        if (deleted) workspaceStorage.removeItem(key);
+        else workspaceStorage.setItem(key, record.payloadJson);
       } else if (record.entityType === "code_review_line_comment") {
         touchedLineComments = true;
         if (!deleted) {
@@ -527,9 +609,9 @@ export async function rehydrateWorkspaceRecordsFromSqlite(): Promise<void> {
 
     if (touchedLineComments) {
       if (Object.keys(syncedLineComments).length > 0) {
-        window.localStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(syncedLineComments));
+        workspaceStorage.setItem(LINE_COMMENTS_STORAGE_KEY, JSON.stringify(syncedLineComments));
       } else {
-        window.localStorage.removeItem(LINE_COMMENTS_STORAGE_KEY);
+        workspaceStorage.removeItem(LINE_COMMENTS_STORAGE_KEY);
       }
     }
 

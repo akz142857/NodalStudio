@@ -133,12 +133,17 @@ fn restart_grant(app: &AppHandle) -> Option<Grant> {
     let dir = cap_std::fs::Dir::open_ambient_dir(storage(app).ok()?, cap_std::ambient_authority())
         .ok()?;
     let id: Uuid = serde_json::from_slice(&snapshot::read_file(&dir, "resume.json", 64)?).ok()?;
-    catalog(app).ok()?.into_iter().next().filter(|grant| {
-        grant.id == id
-            && !grant
-                .path
-                .components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    catalog(app)
+        .ok()?
+        .into_iter()
+        .next()
+        .filter(|grant| grant.id == id && !protected_root(&grant.path))
+}
+
+fn protected_root(path: &Path) -> bool {
+    path.components().any(|part| {
+        let name = part.as_os_str();
+        name.eq_ignore_ascii_case(".git") || name.to_str().is_some_and(files::internal_name)
     })
 }
 
@@ -209,10 +214,10 @@ fn watch_folder(
                         .ok()
                         .and_then(Path::to_str)
                         .map(|p| p.replace('\\', "/"));
-                    if relative.as_deref().is_some_and(|p| {
-                        p.split('/')
-                            .any(|segment| segment.starts_with(".nodal-doc-"))
-                    }) {
+                    if relative
+                        .as_deref()
+                        .is_some_and(|p| p.split('/').any(files::internal_name))
+                    {
                         continue;
                     }
                     index.invalidate(relative.as_deref());
@@ -284,10 +289,7 @@ pub(crate) async fn docs_open(
         let path = selected
             .or_else(|| saved.map(|g| g.path.clone()))
             .ok_or("access")?;
-        if path
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
-        {
+        if protected_root(&path) {
             return Err("invalid".into());
         }
         let (repository, identity) =
@@ -328,6 +330,8 @@ fn default_true() -> bool {
 pub(crate) enum Action {
     List {
         offset: usize,
+        #[serde(default, rename = "selectionEnd")]
+        selection_end: Option<usize>,
         expanded: Vec<String>,
         #[serde(default = "default_true", rename = "compactFolders")]
         compact_folders: bool,
@@ -496,7 +500,7 @@ async fn paste_finder_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Va
             let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
             let (repo, _) = Repository::open_directory(&s.grant.path, Some(&s.grant.identity))
                 .map_err(|_| "access")?;
-            let rel = crate::code_view::files::relative_path(path, true).map_err(|_| "invalid")?;
+            let rel = files::valid_directory(path)?;
             let destination = crate::code_view::files::open_nested_directory(&repo.dir, &rel)
                 .map_err(|_| "missing")?;
             let dest_path = s
@@ -564,6 +568,7 @@ pub(crate) async fn docs_action(
         }
         if let Action::List {
             offset,
+            selection_end,
             expanded,
             compact_folders,
             show_hidden,
@@ -572,19 +577,21 @@ pub(crate) async fn docs_action(
         {
             let grant = s.grant.clone();
             let tree = s.tree.clone();
-            let revision = s.revision.load(Ordering::Acquire);
+            let clock = s.revision.clone();
             let watching = s.watcher.is_some();
             drop(slot);
             let (repo, _) = Repository::open_directory(&grant.path, Some(&grant.identity))
                 .map_err(|_| "access")?;
             let mut cache = tree.lock().map_err(|_| "access")?;
-            if !watching {
-                *cache = tree::Tree::default();
-            }
-            return cache.page(
+            let revision = clock.load(Ordering::Acquire);
+            let result = cache.page(
                 &repo.dir,
                 revision,
-                offset,
+                tree::Page {
+                    offset,
+                    selection_end,
+                    unwatched: !watching,
+                },
                 &expanded,
                 &path,
                 files::ListOptions {
@@ -592,7 +599,11 @@ pub(crate) async fn docs_action(
                     compact_folders,
                     sort_order,
                 },
-            );
+            )?;
+            if selection_end.is_some() && revision != clock.load(Ordering::Acquire) {
+                return Err("selectionChanged".into());
+            }
+            return Ok(result);
         }
         let root = &s.grant.path;
         let (repo, _) =
@@ -630,7 +641,7 @@ pub(crate) async fn docs_action(
                 target_dir,
                 duplicate,
             } => {
-                let created = files::copy_entry(dir, &path, &target_dir, duplicate)?;
+                let created = files::copy_entry(dir, root, &path, &target_dir, duplicate)?;
                 s.search.invalidate(None);
                 s.revision.fetch_add(1, Ordering::Release);
                 return Ok(json!(created));
@@ -657,8 +668,7 @@ pub(crate) async fn docs_action(
                     .ok_or("access")?;
                 let (dest, _) = Repository::open_directory(&target.path, Some(&target.identity))
                     .map_err(|_| "access")?;
-                let parent =
-                    crate::code_view::files::relative_path(&path, false).map_err(|_| "invalid")?;
+                let parent = files::valid(&path)?;
                 let parent = parent.parent().ok_or("invalid")?;
                 crate::code_view::files::open_nested_directory(&dest.dir, parent)
                     .map_err(|_| "invalid")?;

@@ -241,19 +241,8 @@ pub(crate) async fn ignore_relationship_inference(
         .save_ignored_relationship_inference(&ignored)
         .await
         .map_err(safe_store_error)?;
-    enqueue_sync_event(
-        &state.store,
-        ignored.source_id,
-        "logical_relationship.ignore_inference",
-        &format!(
-            "{}:{}",
-            ignored.relationship_key,
-            ignored.ignored_at.timestamp_millis()
-        ),
-        serde_json::to_value(&ignored)
-            .map_err(|_| "Unable to record the relationship review.".to_owned())?,
-    )
-    .await?;
+    // Inference visibility belongs to this source's local preferences and
+    // portable backups. Cloud bundles only contain actual relationships.
     Ok(ignored)
 }
 
@@ -266,27 +255,11 @@ pub(crate) async fn restore_relationship_inference(
     if key.is_empty() || key.len() > 1_000 {
         return Err("Choose an ignored candidate or naming rule to restore.".into());
     }
-    let restored = state
+    state
         .store
         .restore_relationship_inference(input.source_id, key)
         .await
-        .map_err(safe_store_error)?;
-    if restored {
-        enqueue_sync_event(
-            &state.store,
-            input.source_id,
-            "logical_relationship.restore_inference",
-            &format!(
-                "{}:{}:{}",
-                input.source_id,
-                key,
-                Utc::now().timestamp_millis()
-            ),
-            serde_json::json!({ "sourceId": input.source_id, "relationshipKey": key }),
-        )
-        .await?;
-    }
-    Ok(restored)
+        .map_err(safe_store_error)
 }
 
 #[tauri::command]

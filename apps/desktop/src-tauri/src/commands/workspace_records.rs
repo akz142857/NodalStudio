@@ -38,6 +38,17 @@ pub(crate) struct DeleteWorkspaceRecordInput {
 }
 
 #[tauri::command]
+pub(crate) async fn workspace_reset_generation(
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    state
+        .store
+        .workspace_reset_generation()
+        .await
+        .map_err(safe_store_error)
+}
+
+#[tauri::command]
 pub(crate) async fn list_workspace_records(
     input: ListWorkspaceRecordsInput,
     state: State<'_, AppState>,
@@ -60,6 +71,7 @@ pub(crate) async fn list_workspace_records(
 #[tauri::command]
 pub(crate) async fn upsert_workspace_record(
     input: UpsertWorkspaceRecord,
+    workspace_reset_generation: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceRecord, String> {
     if input.entity_type == super::search_aliases::ENTITY {
@@ -67,7 +79,7 @@ pub(crate) async fn upsert_workspace_record(
     }
     state
         .store
-        .upsert_workspace_record(&input)
+        .upsert_webview_record(&input, workspace_reset_generation.as_deref())
         .await
         .map_err(safe_store_error)
 }
@@ -75,6 +87,7 @@ pub(crate) async fn upsert_workspace_record(
 #[tauri::command]
 pub(crate) async fn batch_upsert_workspace_records(
     records: Vec<UpsertWorkspaceRecord>,
+    workspace_reset_generation: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<usize, String> {
     if records
@@ -85,7 +98,7 @@ pub(crate) async fn batch_upsert_workspace_records(
     }
     state
         .store
-        .batch_upsert_workspace_records(&records)
+        .batch_upsert_webview_records(&records, workspace_reset_generation.as_deref())
         .await
         .map_err(safe_store_error)
 }
@@ -93,6 +106,7 @@ pub(crate) async fn batch_upsert_workspace_records(
 #[tauri::command]
 pub(crate) async fn delete_workspace_record(
     input: DeleteWorkspaceRecordInput,
+    workspace_reset_generation: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     if input.entity_type == super::search_aliases::ENTITY {
@@ -100,11 +114,12 @@ pub(crate) async fn delete_workspace_record(
     }
     state
         .store
-        .delete_workspace_record(
+        .delete_webview_record(
             &input.entity_type,
             &input.scope_key,
             &input.record_key,
             input.workspace_id.as_deref(),
+            workspace_reset_generation.as_deref(),
         )
         .await
         .map_err(safe_store_error)
@@ -249,13 +264,35 @@ pub(crate) struct GlobalNoteCreation {
     created_id: Option<String>,
 }
 
+// Factory reset holds the same folder gate through commit, so a verified
+// writer cannot cross a reset boundary between reading and saving a note.
+async fn lock_current_note<'a>(
+    folder: &'a FolderRuntime,
+    store: &LocalSnapshotStore,
+    expected: Option<&str>,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, String> {
+    let write = folder.lock_note_write().await;
+    let current = store
+        .workspace_reset_generation()
+        .await
+        .map_err(safe_store_error)?;
+    if current.as_deref() != expected {
+        return Err(safe_store_error(
+            snapshot_store::SnapshotStoreError::StaleWorkspace,
+        ));
+    }
+    Ok(write)
+}
+
 #[tauri::command]
 pub(crate) async fn create_global_note(
     markdown: Option<String>,
     state: State<'_, AppState>,
     folder: State<'_, FolderRuntime>,
+    workspace_reset_generation: Option<String>,
 ) -> Result<GlobalNoteCreation, String> {
-    let _write = folder.lock_note_write().await;
+    let _write =
+        lock_current_note(&folder, &state.store, workspace_reset_generation.as_deref()).await?;
     create_note_with_text(&state.store, markdown.unwrap_or_default()).await
 }
 
@@ -319,8 +356,10 @@ pub(crate) async fn set_global_note_alias(
     alias: String,
     state: State<'_, AppState>,
     folder: State<'_, FolderRuntime>,
+    workspace_reset_generation: Option<String>,
 ) -> Result<Option<String>, String> {
-    let _write = folder.lock_note_write().await;
+    let _write =
+        lock_current_note(&folder, &state.store, workspace_reset_generation.as_deref()).await?;
     save_note_alias(&state.store, &id, &alias).await
 }
 
@@ -409,8 +448,10 @@ pub(crate) async fn remove_global_note(
     id: String,
     state: State<'_, AppState>,
     folder: State<'_, FolderRuntime>,
+    workspace_reset_generation: Option<String>,
 ) -> Result<GlobalNoteRemoval, String> {
-    let _write = folder.lock_note_write().await;
+    let _write =
+        lock_current_note(&folder, &state.store, workspace_reset_generation.as_deref()).await?;
     remove_note(&state.store, &id).await
 }
 
@@ -456,8 +497,10 @@ pub(crate) async fn undo_global_note_removal(
     undo_token: String,
     state: State<'_, AppState>,
     folder: State<'_, FolderRuntime>,
+    workspace_reset_generation: Option<String>,
 ) -> Result<Vec<GlobalNoteEntry>, String> {
-    let _write = folder.lock_note_write().await;
+    let _write =
+        lock_current_note(&folder, &state.store, workspace_reset_generation.as_deref()).await?;
     restore_note(&state.store, &id, &undo_token).await?;
     list_note_entries(&state.store).await
 }
@@ -493,8 +536,10 @@ pub(crate) async fn save_global_note(
     slot: Option<String>,
     state: State<'_, AppState>,
     folder: State<'_, FolderRuntime>,
+    workspace_reset_generation: Option<String>,
 ) -> Result<GlobalNoteSave, String> {
-    let _write = folder.lock_note_write().await;
+    let _write =
+        lock_current_note(&folder, &state.store, workspace_reset_generation.as_deref()).await?;
     save_note(
         &state.store,
         slot.as_deref().unwrap_or("first"),
@@ -595,6 +640,36 @@ async fn write_personal_note_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn global_note_waiting_for_a_reset_cannot_recreate_a_version_zero_draft() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let folder = FolderRuntime::default();
+        let reset = crate::connection_sync::folder::prepare_factory_reset(&folder, &store)
+            .await
+            .unwrap();
+        let waiting = lock_current_note(&folder, &store, None);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err()
+        );
+        store.factory_reset().await.unwrap();
+        reset.finish().await;
+        assert!(waiting.await.is_err());
+        let generation = store.workspace_reset_generation().await.unwrap().unwrap();
+        let _guard = lock_current_note(&folder, &store, Some(&generation))
+            .await
+            .unwrap();
+        assert_eq!(read_global_note(&store, "first").await.unwrap().version, 0);
+        assert!(
+            !save_note(&store, "first", "new".into(), 0)
+                .await
+                .unwrap()
+                .conflict
+        );
+    }
 
     #[tokio::test]
     async fn global_note_removal_and_undo_keep_content_and_alias() {

@@ -1,3 +1,5 @@
+import { resetWorkspaceStorage } from "../../platform/workspace-records";
+import { selectWorkspaceGeneration } from "../../platform/workspace-storage";
 import { EditorView } from "@codemirror/view";
 import { highlightingFor } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -13,6 +15,7 @@ import type { CodeDefinitionRequest, CodeDefinitionResult, CodeDocumentHighlight
   CodeChangeComparison, CodeDocumentOutlineResult, CodeFileOpenRequest, CodeLanguageStatus, CodeReviewChange, CodeReviewChanges, CodeReviewDirectory, CodeReviewPlatform, CodeReviewProject,
   CodeSavedProject, CodeSavedProjectGroup, CodeWorkspaceChangeEvent } from "../../platform/code-review";
 import { CodeReviewWorkspace } from "./CodeReviewWorkspace";
+import { codeReviewKeys } from "./code-review-query-keys";
 import { reviewHistory, saveReviewNote } from "./code-review-notes";
 
 vi.mock("./code-review-checks", async (original) => {
@@ -699,6 +702,99 @@ it.each([
   expect(screen.getByRole("button", { name: /Against origin\/main/ })).toHaveAttribute("aria-pressed", String(expected === "review.sql"));
   expect(switchWorktree).toHaveBeenCalledExactlyOnceWith(main.id, reviewedPath);
   expect(consume).toHaveBeenCalledTimes(1);
+});
+
+it("uses the active review session for impact and census across switches within one saved project", async () => {
+  const main = { id: "main-session", savedProjectId: "saved-main", key: "main-review", name: "demo", git: "ready", baseline: "abc" } as const;
+  const task = { ...main, id: "task-session", key: "task-review", name: "task" };
+  const back = { ...main, id: "next-main-session" };
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(main), choose: vi.fn(), file: vi.fn(),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    switchWorktree: (_, path) => Promise.resolve(path === "/demo" ? back : task),
+    changes: (id) => Promise.resolve({
+      files: [], limited: false, staged: [], unstaged: [],
+      git: {
+        branch: id === task.id ? "task" : "main", baseline: "abc", head: "abc", indexRevision: id,
+        baselineChanged: false, worktrees: [
+          { name: "demo", path: "/demo", branch: "main", head: "abc", primary: true, current: id !== task.id },
+          { name: "task", path: "/task", branch: "task", head: "abc", primary: false, current: id === task.id },
+        ],
+      },
+    }),
+  };
+  const blastRadius = vi.fn().mockImplementation(({ projectId }) => Promise.resolve({
+    nodes: [], edges: [], impactedTables: projectId === task.id ? ["public.orders"] : [],
+  }));
+  const census = vi.fn().mockResolvedValue({ scannableFiles: 1, scipCoveragePercent: 0, linkedTableCount: 0 });
+  const codeGraph = { blastRadius, census, callers: vi.fn(), importScip: vi.fn(), pickScipFile: vi.fn() };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <CodeReviewWorkspace api={api} sidebarId="project-sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+      outlineId="code-outline" outlineOpen={false} codeGraph={codeGraph} codeGraphSourceId="db" codeGraphSnapshotId="snap" />
+  </QueryClientProvider>);
+
+  const checkImpact = async (projectId: string) => {
+    fireEvent.click(await screen.findByRole("button", { name: /Cross-layer impact/i }));
+    const input = { projectId, sourceId: "db", snapshotId: "snap" };
+    await waitFor(() => expect(blastRadius).toHaveBeenLastCalledWith({ ...input, targetKind: "git_diff", maxDepth: 2 }));
+    expect(census).toHaveBeenLastCalledWith(input);
+    expect(await screen.findByText(projectId === task.id ? "1 tables · 0 callers" : "0 tables · 0 callers")).toBeVisible();
+  };
+  await checkImpact(main.id);
+  fireEvent.click(within(screen.getByRole("region", { name: "Worktrees" })).getByRole("button", { name: /task.*task/ }));
+  await screen.findByLabelText(/Switch worktree · task/);
+  await checkImpact(task.id);
+  expect(screen.getByText("public.orders")).toBeVisible();
+  fireEvent.click(within(screen.getByRole("region", { name: "Worktrees" })).getByRole("button", { name: /demo.*Main worktree/ }));
+  await screen.findByLabelText(/Switch worktree · demo/);
+  await checkImpact(back.id);
+  expect(screen.queryByText("public.orders")).not.toBeInTheDocument();
+});
+
+it("refreshes impact on a branch or HEAD change in one session and ignores late results", async () => {
+  const project = { id: "session", key: "same-checkout", name: "demo", git: "ready", baseline: "abc" } as const;
+  let branch = "main";
+  let head = "abc";
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project), choose: vi.fn(), file: vi.fn(),
+    directory: () => Promise.resolve({ entries: [], limited: false }),
+    changes: () => Promise.resolve({
+      files: [], limited: false, staged: [], unstaged: [],
+      git: { branch, head, baseline: "abc", indexRevision: "stable", baselineChanged: false, worktrees: [] },
+    }),
+  };
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const impact = (table: string) => ({ nodes: [], edges: [], impactedTables: [table] });
+  const counts = (files: number) => ({ scannableFiles: files, scipCoveragePercent: 0, linkedTableCount: 1 });
+  const blastRadius = vi.fn().mockResolvedValueOnce(impact("public.main"))
+    .mockReturnValueOnce(pending.then(() => impact("public.stale"))).mockResolvedValue(impact("public.latest"));
+  const census = vi.fn().mockResolvedValueOnce(counts(10))
+    .mockReturnValueOnce(pending.then(() => counts(20))).mockResolvedValue(counts(30));
+  const codeGraph = { blastRadius, census, callers: vi.fn(), importScip: vi.fn(), pickScipFile: vi.fn() };
+  const client = new QueryClient();
+  const refetchChanges = () => act(async () => {
+    await client.invalidateQueries({ queryKey: codeReviewKeys.changes(project.id) });
+  });
+  render(<QueryClientProvider client={client}>
+    <CodeReviewWorkspace api={api} sidebarId="project-sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+      outlineId="code-outline" outlineOpen={false} codeGraph={codeGraph} codeGraphSourceId="db" codeGraphSnapshotId="snap" />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: /Cross-layer impact/i }));
+  expect(await screen.findByText("public.main")).toBeVisible();
+  branch = "task";
+  await refetchChanges();
+  await waitFor(() => expect(blastRadius).toHaveBeenCalledTimes(2));
+  expect(census).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("public.main")).toBeNull();
+  expect(screen.queryByText(/10 files · 0% SCIP/)).toBeNull();
+  head = "def";
+  await refetchChanges();
+  expect(await screen.findByText("public.latest")).toBeVisible();
+  await act(async () => { release(); await pending; });
+  expect(screen.getByText("public.latest")).toBeVisible();
+  expect(screen.getByText(/30 files · 0% SCIP/)).toBeVisible();
+  expect(screen.queryByText("public.stale")).toBeNull();
 });
 
 it("hides the virtual Worktrees section when only the primary worktree exists", async () => {
@@ -1423,7 +1519,7 @@ it("checks frozen Markdown changes and reports unsupported and newly stale files
   }
 });
 
-it("reviews Go and SQL diffs and preserves earlier notes after the target changes", async () => {
+it.each([false, true])("reviews Go and SQL diffs and preserves earlier notes after the target changes (reset = %s)", async reset => {
   localStorage.clear();
   sessionStorage.clear();
   const project = { id: "current", key: "orders", name: "orders", git: "ready", baseline: "1234567890abcdef" } as const;
@@ -1471,6 +1567,25 @@ it("reviews Go and SQL diffs and preserves earlier notes after the target change
   fireEvent.click(screen.getByRole("button", { name: "Needs changes" }));
   await waitFor(() => expect(sidebar.getByRole("button", { name: /orders\.sql.*Needs changes/i })).toBeInTheDocument());
   expect(screen.getByRole("button", { name: /Review note.*Needs changes/ })).toBeVisible();
+
+  if (reset) {
+    const latest = await api.file(project.id, modelPath, true);
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    const read = vi.fn(() => wait.then(() => latest));
+    vi.spyOn(api, "file").mockImplementationOnce(read);
+    fireEvent.click(screen.getByRole("button", { name: "Mark reviewed" }));
+    await waitFor(() => expect(read).toHaveBeenCalled());
+    try {
+      act(() => { resetWorkspaceStorage("after-note"); });
+      await act(async () => { release(); await wait; });
+      expect(await screen.findByRole("alert")).toHaveTextContent("This file changed");
+      expect(reviewHistory(project.key, modelPath)).toEqual([]);
+    } finally {
+      selectWorkspaceGeneration(null);
+    }
+    return;
+  }
 
   evidence = "sql-v2";
   field = "settled_at";

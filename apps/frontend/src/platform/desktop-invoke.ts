@@ -73,6 +73,9 @@ const NON_BLOCKING_COMMANDS = new Set<string>([
   "github_list_accounts",
   "github_list_managed_worktrees",
   "github_list_tasks",
+  // A device poll can still be in flight while the updater waits for it.
+  // Stopping the attempt only signals the poll, which remains protected.
+  "github_oauth_cancel",
   // Read-only Ops catalog/status/probe helpers.
   "ops_get_catalog",
   "ops_list_agent_keys",

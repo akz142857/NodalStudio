@@ -411,6 +411,9 @@ async fn open_database(
     input: DatabaseInput,
     state: &AppState,
 ) -> Result<OpenDatabaseResult, ConnectionFailure> {
+    let generation = connection_credentials::SourceSaveGeneration::begin(&state.store)
+        .await
+        .map_err(configuration)?;
     let _operation = acquire_cloud_operation(state, input.source_id)
         .await
         .map_err(configuration)?;
@@ -516,7 +519,11 @@ async fn open_database(
             trigger: None,
         },
         state,
-        Some((&profile, &resolved)),
+        Some(crate::VerifiedSource {
+            profile: &profile,
+            input: &resolved,
+            generation,
+        }),
     )
     .await
     .map_err(|message| ConnectionFailure::new("database", message))?;

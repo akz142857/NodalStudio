@@ -3365,6 +3365,7 @@ dependencies = [
  "trash",
  "unicode-normalization",
  "uuid",
+ "windows-fs",
  "zeroize",
  "zip 4.6.1",
 ]
@@ -7043,6 +7044,15 @@ dependencies = [
  "windows-link 0.2.1",
  "windows-result 0.4.1",
  "windows-strings 0.5.1",
+]
+
+[[package]]
+name = "windows-fs"
+version = "1.9.14"
+dependencies = [
+ "tempfile",
+ "windows-sys 0.61.2",
+ "winx",
 ]
 
 [[package]]

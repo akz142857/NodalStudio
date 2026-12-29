@@ -478,6 +478,7 @@ impl LocalAgentSessionInput {
 pub(crate) async fn save_local_agent_sessions(
     project_root: String,
     inputs: Vec<LocalAgentSessionInput>,
+    workspace_reset_generation: Option<String>,
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
@@ -500,7 +501,7 @@ pub(crate) async fn save_local_agent_sessions(
         .collect::<Result<Vec<_>, _>>()?;
     state
         .store
-        .save_local_agent_sessions(updates)
+        .save_webview_agent_sessions(updates, workspace_reset_generation.as_deref())
         .await
         .map_err(safe_store_error)
 }
@@ -792,11 +793,13 @@ pub(crate) async fn read_local_session_cursor(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn save_local_session_cursor(
     project_root: String,
     local_session_id: Option<String>,
     profile: Option<String>,
     cursor: Option<String>,
+    workspace_reset_generation: Option<String>,
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
@@ -818,11 +821,12 @@ pub(crate) async fn save_local_session_cursor(
     .await?;
     state
         .store
-        .save_local_agent_cursor(
+        .save_webview_agent_cursor(
             &repo,
             &profile,
             local_session_id.as_deref().unwrap_or(""),
             cursor.as_deref(),
+            workspace_reset_generation.as_deref(),
         )
         .await
         .map_err(safe_store_error)
@@ -965,6 +969,7 @@ pub(crate) async fn migrate_local_agent_runs(
     project_root: String,
     repo_key: String,
     runs: Vec<HistoricalRun>,
+    workspace_reset_generation: Option<String>,
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
@@ -1029,7 +1034,7 @@ pub(crate) async fn migrate_local_agent_runs(
     }
     state
         .store
-        .migrate_historical_agent_runs(updates)
+        .migrate_webview_agent_runs(updates, workspace_reset_generation.as_deref())
         .await
         .map_err(safe_store_error)
 }

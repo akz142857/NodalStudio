@@ -54,6 +54,23 @@ describe("update IPC guard", () => {
     await expect(invoke("save_annotation")).resolves.toBe(true);
   });
 
+  it("can cancel a device poll while installation is waiting for it", async () => {
+    let finish!: () => void;
+    native.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const args = { attemptId: "pending" };
+    const poll = invoke("github_oauth_poll", args);
+    const installation = invoke("install_update");
+    native.mockResolvedValueOnce({ status: "cancelled" });
+    try {
+      await expect(invoke("github_oauth_cancel", args)).resolves.toEqual({ status: "cancelled" });
+      expect(native).not.toHaveBeenCalledWith("install_update");
+    } finally {
+      finish();
+      await Promise.all([poll, installation]);
+    }
+    expect(native).toHaveBeenCalledWith("install_update");
+  });
+
   it("allows terminal output flow control before and during installation", async () => {
     let finishAck!: () => void;
     native.mockImplementationOnce(() => new Promise<void>((resolve) => { finishAck = resolve; }));

@@ -56,7 +56,7 @@ function isDocumentPath(value: unknown): value is string {
   if (typeof value !== "string" || new TextEncoder().encode(value).length > 2048) return false;
   const parts = value.split("/");
   return parts.length <= 24 && parts.every((part) =>
-    part.length > 0 && !part.startsWith(".") && !/[. ]$|[\\<>:"|?*]|\p{Cc}/u.test(part)
+    part.length > 0 && !/^\.(git$|nodal-doc-)/i.test(part) && !/[. ]$|[\\<>:"|?*]|\p{Cc}/u.test(part)
     && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part));
 }
 
@@ -80,12 +80,15 @@ export function saveDocsExpanded(rootKey: string, expanded: readonly string[]) {
 
 /** Drop child paths already covered by an ancestor folder in a multi-selection. */
 export function topLevelPaths(paths: readonly string[]): string[] {
-  const unique = [...new Set(paths.filter(Boolean))].sort((a, b) => a.length - b.length);
-  const kept: string[] = [];
-  for (const path of unique) {
-    if (!kept.some((ancestor) => under(path, ancestor))) kept.push(path);
-  }
-  return kept;
+  const unique = new Set(paths.filter(Boolean));
+  // A full tree selection can contain 200k siblings. Check each ancestor once
+  // per path instead of comparing every sibling with the entire selection.
+  return [...unique].filter((path) => {
+    for (let dir = parent(path); dir; dir = parent(dir)) {
+      if (unique.has(dir)) return false;
+    }
+    return true;
+  }).sort((a, b) => a.length - b.length);
 }
 
 export const leaf = (path: string) => path.split("/").at(-1) ?? path;
@@ -342,6 +345,7 @@ export class Session {
       this.emit();
       const drafts = await docs.drafts(next);
       for (const hint of layout.tabs) {
+        if (!isDocumentPath(hint?.path)) continue;
         const tab = await this.loadTab(next, hint.path).catch(() => undefined);
         if (tab && tab !== this.active) {
           tab.scroll = hint.scroll;
@@ -354,6 +358,7 @@ export class Session {
         this.active = this.tabs.find((tab) => tab.path === layout.active) ?? this.tabs.at(-1);
       }
       for (const draft of drafts) {
+        if (!isDocumentPath(draft?.path) || !isText(draft.path)) continue;
         const disk = await this.loadTab(next, draft.path).catch(() => undefined);
         if (disk?.text === draft.text) {
           await docs.backup(next, draft.path, null, "");
@@ -501,7 +506,9 @@ export class Session {
         }
       } catch (error) {
         tab.error = error instanceof Error ? error.message : String(error);
-        if (tab.error === "conflict") tab.conflict = await docs.read(root, tab.path).catch(() => undefined);
+        if (tab.error === "conflict" || tab.error === "displaced") {
+          tab.conflict = await docs.read(root, tab.path).catch(() => undefined);
+        }
       } finally {
         tab.saving = false;
         this.writes.delete(tab);
@@ -596,9 +603,14 @@ export class Session {
       this.emit();
       for (const tab of this.tabs) {
         if (!isText(tab.path) || tab.saving) continue;
-        const { path, version: before } = tab;
+        const { path, version: before, error: priorError } = tab;
         const disk = await docs.read(root, path).catch(() => undefined);
-        if (root !== this.root || this.busy || path !== tab.path || before !== tab.version || tab.saving) continue;
+        if (root !== this.root || this.busy || path !== tab.path || before !== tab.version || priorError !== tab.error || tab.saving) continue;
+        if (tab.error === "displaced") {
+          // Refresh the comparison without losing the recovery-file instructions.
+          tab.conflict = disk;
+          continue;
+        }
         if (!disk) {
           tab.error = "missing";
           tab.conflict = undefined;

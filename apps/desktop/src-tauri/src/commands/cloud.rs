@@ -71,10 +71,12 @@ pub(crate) fn cloud_settings_endpoint(base: &str, path: &str) -> Result<reqwest:
 
 pub(crate) async fn persist_cloud_session(
     store: &LocalSnapshotStore,
+    generation: connection_credentials::SourceSaveGeneration,
     source_id: Uuid,
     account_label: String,
     session: CloudAuthSession,
 ) -> Result<CloudAccountResult, String> {
+    let _writing = generation.guard_existing(store, source_id).await?;
     save_secret(CLOUD_KEYRING_SERVICE, source_id, &session.access_token)?;
     save_secret(
         CLOUD_REFRESH_KEYRING_SERVICE,
@@ -86,7 +88,11 @@ pub(crate) async fn persist_cloud_session(
         .await
         .map_err(safe_store_error)?;
     settings.cloud.account_label.clone_from(&account_label);
-    settings.cloud.team_id = session.team_id.to_string();
+    if settings.cloud.team_id != session.team_id.to_string() {
+        settings.cloud.base_version = 0;
+        settings.cloud.last_success_at = None;
+        settings.cloud.team_id = session.team_id.to_string();
+    }
     settings.cloud.credential_configured = true;
     store
         .save_data_source_settings(&settings)
@@ -104,6 +110,7 @@ pub(crate) async fn bootstrap_cloud_account(
     input: CloudBootstrapInput,
     state: State<'_, AppState>,
 ) -> Result<CloudAccountResult, String> {
+    let generation = connection_credentials::SourceSaveGeneration::begin(&state.store).await?;
     let effective = effective_settings(&state.store, Some(input.source_id)).await?;
     if effective.app.privacy.offline_mode {
         return Err("Cloud account creation is blocked by completely offline mode.".into());
@@ -136,7 +143,14 @@ pub(crate) async fn bootstrap_cloud_account(
         .json::<CloudAuthSession>()
         .await
         .map_err(|_| "Cloud returned an invalid account session.".to_owned())?;
-    persist_cloud_session(&state.store, input.source_id, account_label, session).await
+    persist_cloud_session(
+        &state.store,
+        generation,
+        input.source_id,
+        account_label,
+        session,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -144,6 +158,7 @@ pub(crate) async fn refresh_cloud_session(
     input: SourceInput,
     state: State<'_, AppState>,
 ) -> Result<CloudAccountResult, String> {
+    let generation = connection_credentials::SourceSaveGeneration::begin(&state.store).await?;
     let effective = effective_settings(&state.store, Some(input.source_id)).await?;
     if effective.app.privacy.offline_mode {
         return Err("Cloud session refresh is blocked by completely offline mode.".into());
@@ -177,6 +192,7 @@ pub(crate) async fn refresh_cloud_session(
         .map_err(|_| "Cloud returned an invalid refreshed session.".to_owned())?;
     persist_cloud_session(
         &state.store,
+        generation,
         input.source_id,
         cloud.account_label.clone(),
         session,
@@ -232,6 +248,7 @@ pub(crate) async fn create_cloud_project(
     settings.cloud.project_id = project.id.to_string();
     settings.cloud.enabled = true;
     settings.cloud.base_version = 0;
+    settings.cloud.last_success_at = None;
     state
         .store
         .save_data_source_settings(&settings)
@@ -402,4 +419,66 @@ pub(crate) async fn update_project_settings(
         .await
         .map_err(safe_store_error)?;
     Ok(apply_settings_layers(app, None, Some(settings), &policy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn late_cloud_session_cannot_bind_to_a_restored_source_id() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let id = Uuid::new_v4();
+        let source = DataSourceProfile {
+            id,
+            display_name: "Cloud fixture".into(),
+            database_type: DatabaseType::PostgreSql,
+            host: "db.example".into(),
+            port: 5432,
+            database: "app".into(),
+            username: "reader".into(),
+            sqlite: None,
+            ssl_mode: SslMode::Require,
+            security: schema_model::ConnectionSecurity::default(),
+            server_source_id: None,
+            connection_sync: None,
+            environment: None,
+            read_only_lock: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save_data_source(&source).await.unwrap();
+        let generation = connection_credentials::SourceSaveGeneration::begin(&store)
+            .await
+            .unwrap();
+        store.factory_reset().await.unwrap();
+        for (account, kind) in store.pending_credential_deletions().await.unwrap() {
+            store
+                .acknowledge_credential_deletion(account, kind)
+                .await
+                .unwrap();
+        }
+        store.save_data_source(&source).await.unwrap();
+        let before = store.get_data_source_settings(id).await.unwrap().cloud;
+        // Empty tokens make save_secret fail before any OS keychain access
+        // even if the stale-session check regresses.
+        let session = CloudAuthSession {
+            team_id: Uuid::new_v4(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            access_expires_at: String::new(),
+        };
+        let result =
+            persist_cloud_session(&store, generation, id, "Old account".into(), session).await;
+        assert_eq!(
+            result.err(),
+            Some(safe_store_error(
+                snapshot_store::SnapshotStoreError::StaleWorkspace
+            ))
+        );
+        assert_eq!(
+            store.get_data_source_settings(id).await.unwrap().cloud,
+            before
+        );
+    }
 }

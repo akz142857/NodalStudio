@@ -1454,6 +1454,7 @@ impl AgentOrchestratorState {
     pub(crate) async fn reset_local_data(
         &self,
         store: &crate::LocalSnapshotStore,
+        folder_slots: &[uuid::Uuid],
     ) -> Result<u64, snapshot_store::SnapshotStoreError> {
         #[cfg(any(test, not(feature = "mac-app-store")))]
         {
@@ -1477,12 +1478,12 @@ impl AgentOrchestratorState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
-            let result = store.factory_reset().await;
+            let result = store.factory_reset_with_folders(folder_slots).await;
             *lifecycle = CancellationToken::new();
             result
         }
         #[cfg(not(any(test, not(feature = "mac-app-store"))))]
-        store.factory_reset().await
+        store.factory_reset_with_folders(folder_slots).await
     }
 }
 
@@ -9087,7 +9088,7 @@ mod tests {
         assert!(prep.checkpoint_prompt.contains("OFFLINE DRIFT DETECTED"));
         assert!(prep.checkpoint_prompt.contains("RE-APPROVAL REQUIRED"));
         let old_lifecycle = state2.inner.lifecycle.read().await.clone();
-        state2.reset_local_data(&store).await.unwrap();
+        state2.reset_local_data(&store, &[]).await.unwrap();
         assert!(old_lifecycle.is_cancelled());
         assert!(!state2.inner.lifecycle.read().await.is_cancelled());
         assert!(

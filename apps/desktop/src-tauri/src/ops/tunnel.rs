@@ -174,6 +174,7 @@ pub(crate) enum TunnelConnectionState {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostTunnelRuntime {
     pub host_id: Uuid,
+    pub revision: u64,
     pub sessions: Vec<SessionInfo>,
     pub state: TunnelConnectionState,
     pub active_rule_ids: Vec<Uuid>,
@@ -188,6 +189,7 @@ impl HostTunnelRuntime {
     pub(crate) fn disconnected(host_id: Uuid) -> Self {
         Self {
             host_id,
+            revision: 0,
             sessions: Vec::new(),
             state: TunnelConnectionState::Disconnected,
             active_rule_ids: Vec::new(),
@@ -204,17 +206,43 @@ struct RunningTunnel {
     access: SessionAccess,
     authenticated_key: Option<String>,
     explicit: bool,
-    rule_ids: Vec<Uuid>,
     state: TunnelConnectionState,
     connected_at: Option<u64>,
     cancel: CancellationToken,
     done: CancellationToken,
 }
 
+// Every forwarding rule owns its SSH process, cancellation and inspector session.
+// Only the initial credential lookup and port preflight are shared by a batch.
+struct PendingTunnel {
+    run_id: u64,
+    rule: PortForwardRule,
+    cancel: CancellationToken,
+    done: tokio_util::sync::DropGuard,
+    log_requests: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Vec<String>>>,
+}
+
+impl PendingTunnel {
+    fn args(
+        &self,
+        host: &SshHostProfile,
+        all_hosts: &[SshHostProfile],
+    ) -> Result<Vec<String>, String> {
+        build_tunnel_args(host, all_hosts, std::slice::from_ref(&self.rule))
+    }
+}
+
 struct HostTunnels {
     runs: BTreeMap<u64, RunningTunnel>,
     stopping: Vec<CancellationToken>,
     runtime: HostTunnelRuntime,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TunnelRequest<'a> {
+    Start(Option<&'a [Uuid]>),
+    UpdateRules,
+    RestartHost,
 }
 
 impl HostTunnels {
@@ -237,10 +265,7 @@ impl HostTunnels {
             .runs
             .values()
             .filter(|run| run.state == TunnelConnectionState::Connected);
-        let connected_rule_ids: Vec<_> = connected
-            .clone()
-            .flat_map(|run| run.rule_ids.iter().copied())
-            .collect();
+        let connected_rule_ids: Vec<_> = connected.clone().map(|run| run.access.rule.id).collect();
         let connected_at = connected.filter_map(|run| run.connected_at).min();
         let state = if !connected_rule_ids.is_empty() {
             TunnelConnectionState::Connected
@@ -257,13 +282,11 @@ impl HostTunnels {
         };
         self.runtime = HostTunnelRuntime {
             host_id: self.runtime.host_id,
+            // Snapshots, events and command replies all clone this value under the hosts lock.
+            revision: self.runtime.revision + 1,
             sessions: self.runs.values().map(SessionInfo::from).collect(),
             state,
-            active_rule_ids: self
-                .runs
-                .values()
-                .flat_map(|run| run.rule_ids.iter().copied())
-                .collect(),
+            active_rule_ids: self.runs.values().map(|run| run.access.rule.id).collect(),
             connected_rule_ids,
             authenticated_keys: self
                 .runs
@@ -292,37 +315,120 @@ impl HostTunnels {
         runs
     }
 
-    fn stop_rule(&mut self, app: Option<&AppHandle>, rule_id: Uuid) -> (bool, Vec<Uuid>) {
-        let matching_ids: Vec<u64> = self
-            .runs
-            .iter()
-            .filter(|(_, run)| run.rule_ids.contains(&rule_id))
-            .map(|(&id, _)| id)
-            .collect();
-        if matching_ids.is_empty() {
-            return (false, Vec::new());
+    fn reserve(
+        &mut self,
+        rules: Vec<PortForwardRule>,
+        explicit: bool,
+        next_run_id: &AtomicU64,
+    ) -> Vec<PendingTunnel> {
+        let mut pending = Vec::new();
+        for rule in rules {
+            if self.runs.values().any(|run| run.access.rule.id == rule.id) {
+                continue;
+            }
+            let run_id = next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let (log_sender, log_requests) = tokio::sync::mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let done = CancellationToken::new();
+            self.runs.insert(
+                run_id,
+                RunningTunnel {
+                    access: SessionAccess::new(rule.clone(), log_sender),
+                    authenticated_key: None,
+                    explicit,
+                    state: TunnelConnectionState::Connecting,
+                    connected_at: None,
+                    cancel: cancel.clone(),
+                    done: done.clone(),
+                },
+            );
+            pending.push(PendingTunnel {
+                run_id,
+                rule,
+                cancel,
+                done: done.drop_guard(),
+                log_requests,
+            });
         }
+        pending
+    }
+
+    // Keep live workers (and their streams, sessions and logs) when only a
+    // sibling or a display name changed. Reserve every replacement before
+    // releasing the manager lock so one disconnect cancels the whole batch.
+    fn reserve_reconfiguration(
+        &mut self,
+        host: &SshHostProfile,
+        restart_host: bool,
+        next_run_id: &AtomicU64,
+    ) -> Vec<PendingTunnel> {
+        let configured = self.runs.values().any(|run| !run.explicit);
+        let mut explicit = Vec::new();
         self.stopping.retain(|done| !done.is_cancelled());
-        let mut sibling_rules = Vec::new();
-        for run_id in matching_ids {
-            if let Some(run) = self.runs.remove(&run_id) {
-                run.cancel.cancel();
-                self.stopping.push(run.done);
-                for other in run.rule_ids {
-                    if other != rule_id
-                        && !sibling_rules.contains(&other)
-                        && !self
-                            .runs
-                            .values()
-                            .any(|active| active.rule_ids.contains(&other))
-                    {
-                        sibling_rules.push(other);
-                    }
+        self.runs.retain(|_, run| {
+            let old = &run.access.rule;
+            if let Some(rule) = host.tunnels.iter().find(|rule| rule.id == old.id)
+                // A manual start may intentionally select a disabled rule. Only
+                // a transition from enabled to disabled stops that manual run.
+                && (rule.enabled || (run.explicit && !old.enabled))
+            {
+                if !restart_host && format_forward_flag(old) == format_forward_flag(rule) {
+                    run.access.rule.clone_from(rule);
+                    return true;
+                }
+                if run.explicit {
+                    explicit.push(rule.clone());
                 }
             }
+            run.cancel.cancel();
+            self.stopping.push(run.done.clone());
+            false
+        });
+        let mut pending = self.reserve(explicit, true, next_run_id);
+        if configured {
+            let enabled = host
+                .tunnels
+                .iter()
+                .filter(|rule| rule.enabled)
+                .cloned()
+                .collect();
+            pending.extend(self.reserve(enabled, false, next_run_id));
         }
+        pending
+    }
+
+    fn fail_batch(&mut self, app: Option<&AppHandle>, pending: &[PendingTunnel], error: &str) {
+        let mut removed = false;
+        for launch in pending {
+            // A stopped rule may already have been restarted under a new run ID.
+            removed |= self.runs.remove(&launch.run_id).is_some();
+        }
+        if removed {
+            self.publish(
+                app,
+                TunnelConnectionState::Error,
+                Some(error.to_owned()),
+                vec![error.to_owned()],
+            );
+        }
+    }
+
+    fn stop_rule(&mut self, app: Option<&AppHandle>, rule_id: Uuid) -> bool {
+        let Some(run_id) = self
+            .runs
+            .iter()
+            .find_map(|(&id, run)| (run.access.rule.id == rule_id).then_some(id))
+        else {
+            return false;
+        };
+        let Some(run) = self.runs.remove(&run_id) else {
+            return false;
+        };
+        self.stopping.retain(|done| !done.is_cancelled());
+        run.cancel.cancel();
+        self.stopping.push(run.done);
         self.publish(app, TunnelConnectionState::Disconnected, None, Vec::new());
-        (true, sibling_rules)
+        true
     }
 }
 
@@ -720,53 +826,60 @@ impl OpsTunnelManager {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn connect(
+    pub(super) async fn connect(
         &self,
         app: AppHandle,
         host: &SshHostProfile,
         all_hosts: &[SshHostProfile],
-        rule_ids: Option<&[Uuid]>,
+        request: TunnelRequest<'_>,
     ) -> Result<HostTunnelRuntime, String> {
-        let mut rules = select_tunnel_rules(host, rule_ids)?;
         let host_id = host.id;
-        let snapshot_rev = if let Ok(mut sup) = self.suppression.lock() {
-            for rule in &rules {
-                sup.clear_on_explicit_start(host_id, rule.id);
-            }
-            sup.snapshot_revision()
-        } else {
-            0
-        };
-        let suppression = Arc::clone(&self.suppression);
-        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let cancel = CancellationToken::new();
-        let done = CancellationToken::new();
-        let (log_sender, mut log_requests) =
-            tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Vec<String>>>(1);
-        let (stopping, initial) = {
+        let (pending, stopping, snapshot_rev) = {
             let mut hosts = self.hosts.lock().map_err(|error| error.to_string())?;
-            let tunnels = hosts
-                .entry(host_id)
-                .or_insert_with(|| HostTunnels::new(host_id));
-            // Reserve the rules before preparing the SSH process so overlapping requests
-            // can only start each forwarding rule once.
-            rules.retain(|rule| !tunnels.runtime.active_rule_ids.contains(&rule.id));
-            if rules.is_empty() {
+            // Reserve the entire batch under one lock before crossing any await.
+            let (tunnels, pending) = match request {
+                TunnelRequest::Start(rule_ids) => {
+                    let rules = select_tunnel_rules(host, rule_ids)?;
+                    let tunnels = hosts
+                        .entry(host_id)
+                        .or_insert_with(|| HostTunnels::new(host_id));
+                    let pending = tunnels.reserve(rules, rule_ids.is_some(), &self.next_run_id);
+                    (tunnels, pending)
+                }
+                TunnelRequest::UpdateRules | TunnelRequest::RestartHost => {
+                    let Some(tunnels) =
+                        hosts.get_mut(&host_id).filter(|host| !host.runs.is_empty())
+                    else {
+                        return Ok(HostTunnelRuntime::disconnected(host_id));
+                    };
+                    let count = tunnels.runs.len();
+                    let pending = tunnels.reserve_reconfiguration(
+                        &self.configured_for_restart(host),
+                        matches!(request, TunnelRequest::RestartHost),
+                        &self.next_run_id,
+                    );
+                    if pending.is_empty() && count != tunnels.runs.len() {
+                        tunnels.publish(
+                            Some(&app),
+                            TunnelConnectionState::Disconnected,
+                            None,
+                            Vec::new(),
+                        );
+                    }
+                    (tunnels, pending)
+                }
+            };
+            if pending.is_empty() {
                 return Ok(tunnels.runtime.clone());
             }
-            tunnels.runs.insert(
-                run_id,
-                RunningTunnel {
-                    access: SessionAccess::new(&rules, log_sender),
-                    authenticated_key: None,
-                    explicit: rule_ids.is_some(),
-                    rule_ids: rules.iter().map(|rule| rule.id).collect(),
-                    state: TunnelConnectionState::Connecting,
-                    connected_at: None,
-                    cancel: cancel.clone(),
-                    done: done.clone(),
-                },
-            );
+            let snapshot_rev = if let Ok(mut sup) = self.suppression.lock() {
+                for launch in &pending {
+                    sup.clear_on_explicit_start(host_id, launch.rule.id);
+                }
+                sup.snapshot_revision()
+            } else {
+                0
+            };
             tunnels.stopping.retain(|done| !done.is_cancelled());
             tunnels.publish(
                 Some(&app),
@@ -774,19 +887,21 @@ impl OpsTunnelManager {
                 None,
                 vec![format!(
                     "Starting {} tunnel(s) via {}@{}:{}…",
-                    rules.len(),
+                    pending.len(),
                     host.username,
                     host.host,
                     host.port
                 )],
             );
-            (tunnels.stopping.clone(), tunnels.runtime.clone())
+            (pending, tunnels.stopping.clone(), snapshot_rev)
         };
-        let done_guard = done.drop_guard();
 
         let prepare = async {
             let prepared = prepare_ssh_host(host).await?;
-            let args = build_tunnel_args(&prepared.profile, all_hosts, &rules)?;
+            let args = pending
+                .iter()
+                .map(|launch| launch.args(&prepared.profile, all_hosts))
+                .collect::<Result<Vec<_>, _>>()?;
             let secret = if host.auth == OpsSshAuth::Agent {
                 None
             } else {
@@ -805,42 +920,76 @@ impl OpsTunnelManager {
                 }
             })
             .await;
-            let rules_for_preflight = rules.clone();
+            let rules_for_preflight: Vec<_> = pending
+                .iter()
+                .filter(|launch| !launch.cancel.is_cancelled())
+                .map(|launch| launch.rule.clone())
+                .collect();
             tauri::async_runtime::spawn_blocking(move || {
                 preflight_local_ports(&rules_for_preflight)
             })
             .await
             .map_err(|error| format!("Failed to preflight tunnel ports: {error}"))??;
-            Ok::<_, String>((prepared, args, secret))
+            Ok::<_, String>((Arc::new(prepared), args, secret.map(Arc::<str>::from)))
         };
-        let prepared = tokio::select! {
-            () = cancel.cancelled() => return Err("Tunnel start was canceled.".to_owned()),
+        let result = tokio::select! {
+            _ = futures_util::future::join_all(pending.iter().map(|launch| launch.cancel.cancelled())) => {
+                return Err("Tunnel start was canceled.".to_owned());
+            }
             result = prepare => result,
         };
-        let (prepared, args, secret) = match prepared {
+        let (prepared, args, secret) = match result {
             Ok(value) => value,
             Err(error) => {
-                update_run(
-                    &app,
-                    &self.hosts,
-                    host_id,
-                    run_id,
-                    TunnelConnectionState::Error,
-                    vec![error.clone()],
-                    Some(error.clone()),
-                );
+                if let Ok(mut hosts) = self.hosts.lock()
+                    && let Some(tunnels) = hosts.get_mut(&host_id)
+                {
+                    tunnels.fail_batch(Some(&app), &pending, &error);
+                }
                 return Err(error);
             }
         };
-        let hosts = Arc::clone(&self.hosts);
-        let auto_reconnect = host.auto_reconnect;
-        #[cfg(not(feature = "sandboxed-ops-ssh"))]
-        drop(prepared);
+        for (launch, args) in pending.into_iter().zip(args) {
+            if !launch.cancel.is_cancelled() {
+                self.spawn_tunnel(
+                    app.clone(),
+                    launch,
+                    Arc::clone(&prepared),
+                    args,
+                    secret.clone(),
+                    snapshot_rev,
+                );
+            }
+        }
+        let hosts = self.hosts.lock().map_err(|error| error.to_string())?;
+        Ok(hosts.get(&host_id).map_or_else(
+            || HostTunnelRuntime::disconnected(host_id),
+            |host| host.runtime.clone(),
+        ))
+    }
 
+    #[allow(clippy::too_many_lines)]
+    fn spawn_tunnel(
+        &self,
+        app: AppHandle,
+        launch: PendingTunnel,
+        prepared: Arc<PreparedSshHost>,
+        args: Vec<String>,
+        secret: Option<Arc<str>>,
+        snapshot_rev: u64,
+    ) {
+        let hosts = Arc::clone(&self.hosts);
+        let suppression = Arc::clone(&self.suppression);
+        let host_id = prepared.profile.id;
+        let auto_reconnect = prepared.profile.auto_reconnect;
         tauri::async_runtime::spawn(async move {
-            let _done = done_guard;
-            #[cfg(feature = "sandboxed-ops-ssh")]
-            let _prepared = prepared;
+            let PendingTunnel {
+                run_id,
+                rule,
+                cancel,
+                done: _done,
+                mut log_requests,
+            } = launch;
             let mut attempt: usize = 0;
             let mut logs: VecDeque<String> = VecDeque::with_capacity(MAX_LOG_LINES);
             let report = |state, logs: &VecDeque<String>, error| {
@@ -861,10 +1010,10 @@ impl OpsTunnelManager {
                 }
 
                 if attempt > 0 {
-                    if let Ok(sup) = suppression.lock() {
-                        rules.retain(|rule| !sup.suppressed_since(host_id, rule.id, snapshot_rev));
-                    }
-                    if rules.is_empty() {
+                    if suppression
+                        .lock()
+                        .is_ok_and(|sup| sup.suppressed_since(host_id, rule.id, snapshot_rev))
+                    {
                         report(TunnelConnectionState::Disconnected, &logs, None);
                         break;
                     }
@@ -879,9 +1028,9 @@ impl OpsTunnelManager {
                         () = cancel.cancelled() => break,
                         () = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
                     }
-                    let retry_rules = rules.clone();
+                    let retry_rule = rule.clone();
                     let preflight = tauri::async_runtime::spawn_blocking(move || {
-                        preflight_local_ports(&retry_rules)
+                        preflight_local_ports(&[retry_rule])
                     })
                     .await
                     .unwrap_or_else(|err| Err(format!("Port preflight failed: {err}")));
@@ -998,42 +1147,22 @@ impl OpsTunnelManager {
                 }
                 attempt = attempt.saturating_add(1);
             }
+            // Keep the shared sandbox files until the last worker (including
+            // its reconnects) exits.
+            drop(prepared);
         });
-
-        Ok(initial)
     }
 
-    pub(crate) async fn reconfigure(
-        &self,
-        app: &AppHandle,
-        host: &SshHostProfile,
-        all_hosts: &[SshHostProfile],
-    ) {
-        let runs = self.hosts.lock().ok().and_then(|mut hosts| {
-            hosts
-                .get_mut(&host.id)
-                .filter(|entry| !entry.runs.is_empty())
-                .map(|entry| entry.stop(Some(app)))
-        });
-        let Some(runs) = runs else { return };
-        let has_configured_run = runs.values().any(|run| !run.explicit);
-        let explicit_rules = host
-            .tunnels
-            .iter()
-            .filter(|rule| {
-                runs.values()
-                    .any(|run| run.explicit && run.rule_ids.contains(&rule.id))
-            })
-            .map(|rule| rule.id)
-            .collect::<Vec<_>>();
-        if !explicit_rules.is_empty() {
-            let _ = self
-                .connect(app.clone(), host, all_hosts, Some(&explicit_rules))
-                .await;
+    // Saving an unrelated host setting must not re-enable a rule that was
+    // stopped individually while another auto-started rule remained active.
+    fn configured_for_restart(&self, host: &SshHostProfile) -> SshHostProfile {
+        let mut configured = host.clone();
+        if let Ok(suppression) = self.suppression.lock() {
+            configured
+                .tunnels
+                .retain(|rule| !suppression.suppressed_since(host.id, rule.id, 0));
         }
-        if has_configured_run && host.tunnels.iter().any(|rule| rule.enabled) {
-            let _ = self.connect(app.clone(), host, all_hosts, None).await;
-        }
+        configured
     }
 
     pub(crate) fn disconnect(&self, app: &AppHandle, host_id: Uuid) {
@@ -1044,41 +1173,31 @@ impl OpsTunnelManager {
                 .stop(Some(app));
             if let Ok(mut sup) = self.suppression.lock() {
                 for run in stopped.values() {
-                    for &rule_id in &run.rule_ids {
-                        sup.record_stop(host_id, rule_id);
-                    }
+                    sup.record_stop(host_id, run.access.rule.id);
                 }
             }
         }
     }
 
-    pub(crate) async fn disconnect_rule(
+    pub(crate) fn disconnect_rule(
         &self,
         app: &AppHandle,
-        host: &SshHostProfile,
-        all_hosts: &[SshHostProfile],
+        host_id: Uuid,
         rule_id: Uuid,
     ) -> Result<HostTunnelRuntime, String> {
-        let (sibling_rules, runtime) = {
-            let mut hosts = self
-                .hosts
-                .lock()
-                .map_err(|_| "Tunnel manager lock was poisoned.".to_owned())?;
-            let entry = hosts
-                .entry(host.id)
-                .or_insert_with(|| HostTunnels::new(host.id));
-            let (removed, siblings) = entry.stop_rule(Some(app), rule_id);
-            if removed && let Ok(mut sup) = self.suppression.lock() {
-                sup.record_stop(host.id, rule_id);
-            }
-            (siblings, entry.runtime.clone())
+        let mut hosts = self
+            .hosts
+            .lock()
+            .map_err(|_| "Tunnel manager lock was poisoned.".to_owned())?;
+        let Some(entry) = hosts.get_mut(&host_id) else {
+            return Ok(HostTunnelRuntime::disconnected(host_id));
         };
-        if !sibling_rules.is_empty() {
-            return self
-                .connect(app.clone(), host, all_hosts, Some(&sibling_rules))
-                .await;
+        if entry.stop_rule(Some(app), rule_id)
+            && let Ok(mut sup) = self.suppression.lock()
+        {
+            sup.record_stop(host_id, rule_id);
         }
-        Ok(runtime)
+        Ok(entry.runtime.clone())
     }
 
     pub(crate) fn disconnect_all(&self, app: Option<&AppHandle>) {
@@ -1088,7 +1207,7 @@ impl OpsTunnelManager {
                 let stopped = host.stop(app);
                 let rule_ids = stopped
                     .values()
-                    .flat_map(|run| run.rule_ids.iter().copied())
+                    .map(|run| run.access.rule.id)
                     .collect::<Vec<_>>();
                 if !rule_ids.is_empty() {
                     stopped_entries.push((host_id, rule_ids));
@@ -1412,48 +1531,212 @@ fn authentication_requires_final_public_key_success_in_the_same_attempt() {
     );
 }
 
-#[test]
-fn stop_rule_cancels_only_matching_runs_and_reports_siblings() {
-    let host_id = Uuid::new_v4();
-    let rule_a = Uuid::new_v4();
-    let rule_b = Uuid::new_v4();
-    let rule_c = Uuid::new_v4();
-    let mut host = HostTunnels::new(host_id);
-    let make_run = |rule_ids: Vec<Uuid>| {
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let cancel = CancellationToken::new();
-        let done = CancellationToken::new();
-        let run = RunningTunnel {
-            access: SessionAccess::new(&[], tx),
-            authenticated_key: None,
-            explicit: true,
-            rule_ids,
-            state: TunnelConnectionState::Connected,
-            connected_at: Some(1_000),
-            cancel: cancel.clone(),
-            done,
-        };
-        (run, cancel)
+#[tokio::test]
+async fn stop_rule_keeps_sibling_session_and_data_stream_alive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let profile = super::tests::sample_host();
+    let mut host = HostTunnels::new(profile.id);
+    let counter = AtomicU64::new(0);
+    let ids = profile
+        .tunnels
+        .iter()
+        .map(|rule| rule.id)
+        .collect::<Vec<_>>();
+    let rules = select_tunnel_rules(&profile, Some(&ids)).unwrap();
+    let pending = host.reserve(rules.clone(), true, &counter);
+    let [first, second] = pending.as_slice() else {
+        panic!("expected two independent runs")
     };
+    assert!(host.reserve(rules, true, &counter).is_empty());
+    let first_args = first.args(&profile, &[]).unwrap();
+    let second_args = second.args(&profile, &[]).unwrap();
+    assert!(first_args.iter().any(|arg| arg == "-L"));
+    assert!(!first_args.iter().any(|arg| arg == "-D"));
+    assert!(second_args.iter().any(|arg| arg == "-D"));
+    assert!(!second_args.iter().any(|arg| arg == "-L"));
 
-    let (run_1, cancel_1) = make_run(vec![rule_a]);
-    let (run_2, cancel_2) = make_run(vec![rule_b, rule_c]);
-    host.runs.insert(1, run_1);
-    host.runs.insert(2, run_2);
+    for run in host.runs.values_mut() {
+        run.state = TunnelConnectionState::Connected;
+        run.connected_at = Some(1_000);
+        run.authenticated_key = Some("verified".into());
+    }
     host.publish(None, TunnelConnectionState::Connected, None, Vec::new());
+    let original = host.runs[&second.run_id].access.id;
+    let initial_revision = host.runtime.revision;
+    assert!(initial_revision > 0);
+    assert_eq!(host.runtime.connected_rule_ids, ids);
+    // The streams use the cancellation tokens handed to each SSH worker.
+    let (mut client, mut server) = tokio::io::duplex(8);
+    let mut byte = [0];
+    client.write_all(b"a").await.unwrap();
+    server.read_exact(&mut byte).await.unwrap();
+    assert_eq!(byte, *b"a");
 
-    let (removed, siblings) = host.stop_rule(None, rule_a);
-    assert!(removed);
-    assert!(siblings.is_empty());
-    assert!(cancel_1.is_cancelled());
-    assert!(!cancel_2.is_cancelled());
-    assert_eq!(host.runtime.active_rule_ids, vec![rule_b, rule_c]);
+    assert!(host.stop_rule(None, first.rule.id));
+    let stop_revision = host.runtime.revision;
+    assert!(stop_revision > initial_revision);
+    assert!(!host.stop_rule(None, first.rule.id));
+    assert_eq!(host.runtime.revision, stop_revision);
+    assert!(first.cancel.is_cancelled());
+    assert!(!second.cancel.is_cancelled());
+    assert_eq!(host.runtime.active_rule_ids, [second.rule.id]);
+    assert_eq!(host.runtime.connected_rule_ids, [second.rule.id]);
     assert_eq!(host.runtime.state, TunnelConnectionState::Connected);
-
-    let (removed, siblings) = host.stop_rule(None, rule_b);
-    assert!(removed);
-    assert_eq!(siblings, vec![rule_c]);
-    assert!(cancel_2.is_cancelled());
-    assert!(host.runtime.active_rule_ids.is_empty());
+    assert_eq!(host.runtime.connected_at, Some(1_000));
+    assert_eq!(host.runtime.authenticated_keys, ["verified"]);
+    assert_eq!(host.runs[&second.run_id].access.id, original);
+    second
+        .cancel
+        .run_until_cancelled(async {
+            client.write_all(b"b").await.unwrap();
+            server.read_exact(&mut byte).await.unwrap();
+        })
+        .await
+        .expect("original session was not cancelled");
+    assert_eq!(byte, *b"b");
+    assert!(host.stop_rule(None, second.rule.id));
+    assert!(host.runtime.revision > stop_revision);
+    assert!(second.cancel.is_cancelled());
     assert_eq!(host.runtime.state, TunnelConnectionState::Disconnected);
+}
+
+#[test]
+fn failed_tunnel_batch_never_removes_restarted_rule() {
+    let profile = super::tests::sample_host();
+    let mut host = HostTunnels::new(profile.id);
+    let counter = AtomicU64::new(0);
+    let pending = host.reserve(
+        select_tunnel_rules(&profile, None).unwrap(),
+        false,
+        &counter,
+    );
+    assert!(host.stop_rule(None, pending[0].rule.id));
+    assert!(pending[0].cancel.is_cancelled());
+    assert!(!pending[1].cancel.is_cancelled());
+    let restarted = host.reserve(vec![pending[0].rule.clone()], true, &counter);
+    assert_ne!(restarted[0].run_id, pending[0].run_id);
+    host.fail_batch(None, &pending, "preflight failed");
+    assert_eq!(host.runtime.active_rule_ids, [restarted[0].rule.id]);
+    assert!(host.runs.contains_key(&restarted[0].run_id));
+    assert_eq!(host.runtime.state, TunnelConnectionState::Connecting);
+    assert_eq!(host.runtime.last_error.as_deref(), Some("preflight failed"));
+    drop(pending);
+    assert!(host.stopping.iter().all(CancellationToken::is_cancelled));
+    host.fail_batch(None, &restarted, "credential lookup failed");
+    assert_eq!(host.runtime.state, TunnelConnectionState::Error);
+    assert!(host.runtime.active_rule_ids.is_empty());
+}
+
+#[test]
+fn changing_or_adding_a_rule_preserves_the_sibling_even_if_preflight_fails() {
+    let mut profile = super::tests::sample_host();
+    let counter = AtomicU64::new(0);
+    let mut host = HostTunnels::new(profile.id);
+    let runs = host.reserve(profile.tunnels.clone(), false, &counter);
+    let sibling = host.runs.get_mut(&runs[1].run_id).unwrap();
+    sibling.state = TunnelConnectionState::Connected;
+    let session = sibling.access.id;
+
+    profile.tunnels[0].target_port = Some(6003);
+    profile.tunnels[1].name = "Renamed".into();
+    profile.tunnels.reverse();
+    let pending = host.reserve_reconfiguration(&profile, false, &counter);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].rule.target_port, Some(6003));
+    assert!(runs[0].cancel.is_cancelled());
+    assert!(!runs[1].cancel.is_cancelled());
+    assert_eq!(host.runs[&runs[1].run_id].access.id, session);
+    host.fail_batch(None, &pending, "preflight failed");
+    assert_eq!(host.runtime.connected_rule_ids, [runs[1].rule.id]);
+
+    profile.tunnels[1].id = Uuid::new_v4();
+    let pending = host.reserve_reconfiguration(&profile, false, &counter);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].rule.id, profile.tunnels[1].id);
+    assert!(!runs[1].cancel.is_cancelled());
+    assert_eq!(host.runs[&runs[1].run_id].access.id, session);
+}
+
+#[test]
+fn disabling_or_removing_an_active_rule_stops_only_that_worker() {
+    for explicit in [false, true] {
+        for remove in [false, true] {
+            let mut profile = super::tests::sample_host();
+            let counter = AtomicU64::new(0);
+            let mut host = HostTunnels::new(profile.id);
+            let runs = host.reserve(profile.tunnels.clone(), explicit, &counter);
+            let session = host.runs[&runs[1].run_id].access.id;
+            if remove {
+                profile.tunnels.remove(0);
+            } else {
+                profile.tunnels[0].enabled = false;
+            }
+            assert!(
+                host.reserve_reconfiguration(&profile, false, &counter)
+                    .is_empty()
+            );
+            assert!(runs[0].cancel.is_cancelled());
+            assert!(!runs[1].cancel.is_cancelled());
+            assert_eq!(host.runs.len(), 1);
+            assert_eq!(host.runs[&runs[1].run_id].access.id, session);
+        }
+    }
+}
+
+#[test]
+fn disconnect_during_mixed_host_restart_cancels_every_reserved_worker() {
+    let manager = OpsTunnelManager::default();
+    let mut profile = super::tests::sample_host();
+    profile.tunnels[0].enabled = false;
+    let mut host = HostTunnels::new(profile.id);
+    let manual = host.reserve(vec![profile.tunnels[0].clone()], true, &manager.next_run_id);
+    let automatic = host.reserve(
+        vec![profile.tunnels[1].clone()],
+        false,
+        &manager.next_run_id,
+    );
+    // Explicit starts can opt into a rule which is disabled for automatic starts.
+    assert!(
+        host.reserve_reconfiguration(&profile, false, &manager.next_run_id)
+            .is_empty()
+    );
+    assert!(!manual[0].cancel.is_cancelled());
+    profile.port += 1;
+    let pending = host.reserve_reconfiguration(&profile, true, &manager.next_run_id);
+    assert_eq!(pending.len(), 2);
+    assert!(manual[0].cancel.is_cancelled());
+    assert!(automatic[0].cancel.is_cancelled());
+    for launch in &pending {
+        assert_eq!(
+            host.runs[&launch.run_id].explicit,
+            launch.rule.id == manual[0].rule.id
+        );
+    }
+    // Simulate disconnect while the shared credential lookup is in flight.
+    manager.hosts.lock().unwrap().insert(profile.id, host);
+    manager.disconnect_all(None);
+    assert!(pending.iter().all(|launch| launch.cancel.is_cancelled()));
+    assert!(manager.list_statuses()[0].active_rule_ids.is_empty());
+    assert!(manager.configured_for_restart(&profile).tunnels.is_empty());
+}
+
+#[test]
+fn stopped_rule_stays_off_during_sibling_reconfiguration() {
+    let profile = super::tests::sample_host();
+    let manager = OpsTunnelManager::default();
+    let stopped = profile.tunnels[0].id;
+    manager
+        .suppression
+        .lock()
+        .unwrap()
+        .record_stop(profile.id, stopped);
+    let restart = manager.configured_for_restart(&profile);
+    assert_eq!(restart.tunnels, profile.tunnels[1..]);
+    manager
+        .suppression
+        .lock()
+        .unwrap()
+        .clear_on_explicit_start(profile.id, stopped);
+    assert_eq!(manager.configured_for_restart(&profile), profile);
 }

@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { HostTunnelRuntime, OpsTag, SshHostProfile } from "../../../platform/ops";
-import { createOpsStore, filterOpsHosts, isTunnelActive, resolveHostColor } from "./ops-store";
+import { createOpsStore, filterOpsHosts, isTunnelActive, resolveHostColor, stopTunnelRule } from "./ops-store";
 
 const prodTag: OpsTag = {
   id: "tag-prod",
@@ -55,6 +55,49 @@ const makeHost = (overrides: Partial<SshHostProfile> = {}): SshHostProfile => ({
 });
 
 describe("ops-store helpers", () => {
+  it.each([[true, true], [false, false], [true, false], [false, true]])("retains the connected sibling and its probe after a late stop reply (event: %s, reply: %s)", async (versioned, versionedReply) => {
+    const store = createOpsStore();
+    const { hydrate, setRuntime, setProbe } = store.getState();
+    const host = makeHost();
+    const pending: HostTunnelRuntime = {
+      hostId: host.id, state: "connecting", activeRuleIds: ["c"], connectedRuleIds: [], recentLogs: [],
+      sessions: [{ id: "session-c", state: "connecting", ruleIds: ["c"] }],
+      revision: versionedReply ? 2 : undefined,
+    };
+    const connected: HostTunnelRuntime = {
+      ...pending, state: "connected", activeRuleIds: ["c", "d"], connectedRuleIds: ["c"],
+      sessions: [{ id: "session-c", state: "connected", ruleIds: ["c"] }],
+      revision: versioned ? 3 : undefined,
+    };
+    const probe = {
+      hostId: host.id, sessionId: "session-c", ruleId: "c", tls: true,
+      completed: { result: "tlsVerified" as const, at: 12345 },
+    };
+    hydrate({ hosts: [host], tags: [], runtimes: [{
+      ...pending, state: "connected", activeRuleIds: ["a", "c"], connectedRuleIds: ["a"],
+      revision: versioned ? 1 : undefined,
+    }] });
+    const api = { disconnectTunnel: vi.fn(), disconnectTunnelRule: vi.fn().mockResolvedValue(pending) };
+    const stopping = stopTunnelRule(store, api, host.id, "a");
+    setRuntime(connected);
+    setProbe(probe);
+    await stopping;
+    expect(api.disconnectTunnelRule).toHaveBeenCalledExactlyOnceWith(host.id, "a");
+    expect(api.disconnectTunnel).not.toHaveBeenCalled();
+    expect(store.getState().runtimes[host.id]).toBe(connected);
+    expect(Object.values(store.getState().probes)).toEqual([probe]);
+    if (versioned) {
+      setRuntime(pending);
+      hydrate({ hosts: [host], tags: [], runtimes: [pending] });
+      hydrate({ hosts: [host], tags: [], runtimes: [] });
+      expect(store.getState().runtimes[host.id]).toBe(connected);
+      expect(Object.values(store.getState().probes)).toEqual([probe]);
+      setRuntime({ ...pending, revision: 4 });
+      expect(store.getState().runtimes[host.id].state).toBe("connecting");
+      expect(store.getState().probes).toEqual({});
+    }
+  });
+
   it("retains checks on refresh but rejects late results from a previous connection", () => {
     const store = createOpsStore();
     const runtime: HostTunnelRuntime = {

@@ -83,6 +83,27 @@ describe("SQL draft restart preservation", () => {
     expect(localStorage.getItem("unrelated")).toBe("keep");
   });
 
+  it("clears drafts, results and update blockers even when reset cannot enumerate WebView storage", async () => {
+    const state = await import("./query-state");
+    const { assertUpdateCanRestart } = await import("../../platform/update-guard");
+    const { queryResultStore } = await import("./query-result-store");
+    const { queryAgentStore } = await import("./query-agent-store");
+    const results = vi.spyOn(queryResultStore, "clearAll");
+    const agents = vi.spyOn(queryAgentStore, "clearAll");
+    state.saveQuerySession("saved", { ...state.loadQuerySession("saved"), draft: "SELECT 1" });
+    state.stageQuerySession("pending", { ...state.loadQuerySession("pending"), draft: "SELECT 2" });
+    expect(assertUpdateCanRestart).toThrow("SQL draft");
+    vi.spyOn(localStorage, "length", "get").mockImplementation(() => { throw new DOMException("Denied", "SecurityError"); });
+    expect(state.clearQuerySessions()).toBe(false);
+    expect(assertUpdateCanRestart).not.toThrow();
+    state.flushQueryDraft("pending");
+    expect(localStorage.getItem("nodalstudio.query-draft.v1:pending")).toBeNull();
+    expect(state.loadQuerySession("pending").draft).toBe("");
+    expect(state.loadQuerySession("saved").draft).toBe("");
+    expect(results).toHaveBeenCalledOnce();
+    expect(agents).toHaveBeenCalledOnce();
+  });
+
   it("clears only query sessions belonging to the removed source without touching other sources", async () => {
     const state = await import("./query-state");
     const removedBase = state.queryWorkspaceKey("src-a");

@@ -1,4 +1,11 @@
 import { invoke } from "./desktop-invoke";
+import { workspaceGeneration } from "./workspace-storage";
+
+function writeNote<T>(command: string, input: Record<string, unknown>) {
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) return Promise.reject<T>(new Error("Workspace reset status unavailable."));
+  return invoke<T>(command, { ...input, workspaceResetGeneration });
+}
 
 export const legacyGlobalNoteIds = ["first", "second", "third"] as const;
 export const globalNoteCreateLimit = 3;
@@ -45,7 +52,7 @@ export function listGlobalNotes(): Promise<GlobalNoteEntry[]> {
 }
 
 export function createGlobalNote(markdown?: string): Promise<{ notes: GlobalNoteEntry[]; createdId: GlobalNoteId | null }> {
-  return invoke("create_global_note", markdown === undefined ? undefined : { markdown });
+  return writeNote("create_global_note", { markdown });
 }
 
 export function listRemovedGlobalNotes(): Promise<RemovedGlobalNote[]> {
@@ -53,15 +60,15 @@ export function listRemovedGlobalNotes(): Promise<RemovedGlobalNote[]> {
 }
 
 export function setGlobalNoteAlias(id: GlobalNoteId, alias: string): Promise<string | null> {
-  return invoke("set_global_note_alias", { id, alias });
+  return writeNote("set_global_note_alias", { id, alias });
 }
 
 export function removeGlobalNote(id: GlobalNoteId): Promise<{ notes: GlobalNoteEntry[]; undoToken: string | null }> {
-  return invoke("remove_global_note", { id });
+  return writeNote("remove_global_note", { id });
 }
 
 export function undoGlobalNoteRemoval(id: GlobalNoteId, undoToken: string): Promise<GlobalNoteEntry[]> {
-  return invoke("undo_global_note_removal", { id, undoToken });
+  return writeNote("undo_global_note_removal", { id, undoToken });
 }
 
 export function loadGlobalNote(slot: GlobalNoteId): Promise<GlobalNoteDocument> {
@@ -72,5 +79,5 @@ export function saveGlobalNote(markdown: string, expectedVersion: number, slot: 
   note: GlobalNoteDocument;
   conflict: boolean;
 }> {
-  return invoke("save_global_note", { markdown, expectedVersion, slot });
+  return writeNote("save_global_note", { markdown, expectedVersion, slot });
 }

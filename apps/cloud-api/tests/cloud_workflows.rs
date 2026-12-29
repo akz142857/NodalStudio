@@ -137,6 +137,7 @@ async fn cloud_conflicts_and_share_lifecycle_are_enforced() {
         logical_relationships: Vec::new(),
         layout: None,
         project_settings: None,
+        collections: None,
         base_version: 0,
     };
     bundle.fingerprint = compute_sync_bundle_fingerprint(&bundle).expect("fingerprint");

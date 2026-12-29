@@ -169,21 +169,24 @@ impl LocalSnapshotStore {
     /// Replaces the scoped page bookmark, or clears it at the end of the result set.
     ///
     /// # Errors
-    /// Returns a storage error if persistence fails.
-    pub async fn save_local_agent_cursor(
+    /// Rejects bookmarks from a retired workspace and reports storage errors.
+    pub async fn save_webview_agent_cursor(
         &self,
         repository: &str,
         profile: &str,
         target: &str,
         cursor: Option<&str>,
+        generation: Option<&str>,
     ) -> Result<(), SnapshotStoreError> {
+        let mut tx = self.webview_write(generation).await?;
         if let Some(cursor) = cursor {
             sqlx::query("INSERT INTO local_agent_session_cursors VALUES(?,?,?,?) ON CONFLICT(repository_id,profile,target) DO UPDATE SET cursor=excluded.cursor")
-                .bind(repository).bind(profile).bind(target).bind(cursor).execute(&self.pool).await?;
+                .bind(repository).bind(profile).bind(target).bind(cursor).execute(&mut *tx).await?;
         } else {
             sqlx::query("DELETE FROM local_agent_session_cursors WHERE repository_id=? AND profile=? AND target=?")
-                .bind(repository).bind(profile).bind(target).execute(&self.pool).await?;
+                .bind(repository).bind(profile).bind(target).execute(&mut *tx).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -460,7 +463,26 @@ impl LocalSnapshotStore {
         &self,
         updates: Vec<SessionUpdate>,
     ) -> Result<Vec<LocalAgentSession>, SnapshotStoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::save_local_agent_sessions_in(self.pool.begin_with("BEGIN IMMEDIATE").await?, updates)
+            .await
+    }
+
+    /// Apply these session updates only for the originating workspace.
+    ///
+    /// # Errors
+    /// Rejects a retired workspace, invalid bindings or database failures.
+    pub async fn save_webview_agent_sessions(
+        &self,
+        updates: Vec<SessionUpdate>,
+        generation: Option<&str>,
+    ) -> Result<Vec<LocalAgentSession>, SnapshotStoreError> {
+        Self::save_local_agent_sessions_in(self.webview_write(generation).await?, updates).await
+    }
+
+    async fn save_local_agent_sessions_in(
+        mut tx: Transaction<'_, Sqlite>,
+        updates: Vec<SessionUpdate>,
+    ) -> Result<Vec<LocalAgentSession>, SnapshotStoreError> {
         let mut saved = Vec::with_capacity(updates.len());
         for update in updates {
             saved.push(save_session(&mut tx, update).await?);
@@ -473,32 +495,37 @@ impl LocalSnapshotStore {
     /// Observations already bound to another repository are skipped.
     ///
     /// # Errors
-    /// Returns an error for conflicting session identities or failed writes.
+    /// Rejects retired workspaces, conflicting session identities and failed writes.
     pub async fn observe_codex_archive_page(
         &self,
         updates: Vec<SessionUpdate>,
         archived: bool,
+        generation: Option<&str>,
     ) -> Result<(), SnapshotStoreError> {
-        self.observe_native_page(updates, Some(archived)).await
+        self.observe_native_page(updates, Some(archived), generation)
+            .await
     }
 
     /// Imports locally discovered provider sessions, retaining local archive and delete state.
     ///
     /// # Errors
-    /// Returns an error for conflicting session identities or failed writes.
+    /// Rejects retired workspaces, conflicting session identities and failed writes.
     pub async fn observe_external_agent_page(
         &self,
         updates: Vec<SessionUpdate>,
+        generation: Option<&str>,
     ) -> Result<(), SnapshotStoreError> {
-        self.observe_native_page(updates, None).await
+        self.observe_native_page(updates, None, generation).await
     }
 
     async fn observe_native_page(
         &self,
         updates: Vec<SessionUpdate>,
         codex_archived: Option<bool>,
+        generation: Option<&str>,
     ) -> Result<(), SnapshotStoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Even an empty page may hand a continuation cursor back to the caller.
+        let mut tx = self.webview_write(generation).await?;
         for mut update in updates {
             let session = &update.session;
             if let Some(provider_id) = &session.provider_session_id {
@@ -618,7 +645,29 @@ impl LocalSnapshotStore {
         &self,
         updates: Vec<SessionUpdate>,
     ) -> Result<(), SnapshotStoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::migrate_historical_agent_runs_in(
+            self.pool.begin_with("BEGIN IMMEDIATE").await?,
+            updates,
+        )
+        .await
+    }
+
+    /// Apply these session updates only for the originating workspace.
+    ///
+    /// # Errors
+    /// Rejects a retired workspace, invalid bindings or database failures.
+    pub async fn migrate_webview_agent_runs(
+        &self,
+        updates: Vec<SessionUpdate>,
+        generation: Option<&str>,
+    ) -> Result<(), SnapshotStoreError> {
+        Self::migrate_historical_agent_runs_in(self.webview_write(generation).await?, updates).await
+    }
+
+    async fn migrate_historical_agent_runs_in(
+        mut tx: Transaction<'_, Sqlite>,
+        updates: Vec<SessionUpdate>,
+    ) -> Result<(), SnapshotStoreError> {
         for mut update in updates {
             let Some(run_id) = update.run_id.as_deref() else {
                 continue;
@@ -1010,6 +1059,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_session_writes_and_history_pages_cannot_cross_reset() {
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        db.factory_reset().await.unwrap();
+        let generation = db.workspace_reset_generation().await.unwrap().unwrap();
+        assert!(matches!(
+            db.save_webview_agent_sessions(vec![update(row(Some("old"), "nodal"), None)], None)
+                .await,
+            Err(SnapshotStoreError::StaleWorkspace)
+        ));
+        assert!(matches!(
+            db.migrate_webview_agent_runs(
+                vec![update(row(None, "history"), Some("old-run"))],
+                None
+            )
+            .await,
+            Err(SnapshotStoreError::StaleWorkspace)
+        ));
+        assert!(
+            db.list_local_agent_sessions("repo", None, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let saved = db
+            .save_webview_agent_sessions(
+                vec![update(row(Some("fresh"), "nodal"), None)],
+                Some(&generation),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+    }
+
+    #[tokio::test]
     async fn upgrade_recovers_read_only_mode_from_the_matching_native_run() {
         let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let mut session = row(Some("review-thread"), "nodal");
@@ -1071,11 +1154,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_rechecks_the_generation_after_waiting_for_another_sqlite_writer() {
+        let root = std::env::temp_dir().join(format!("nodal-discovery-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("local.sqlite");
+        let scanner = LocalSnapshotStore::open_path(&path).await.unwrap();
+        let writer = LocalSnapshotStore::open_path(&path).await.unwrap();
+        for commit in [false, true] {
+            let mut reset = writer.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            LocalSnapshotStore::queue_factory_reset(&mut reset, &[])
+                .await
+                .unwrap();
+            // A plain read still sees the previous generation until commit.
+            assert_eq!(scanner.workspace_reset_generation().await.unwrap(), None);
+            let thread = if commit {
+                "after-commit"
+            } else {
+                "after-rollback"
+            };
+            let page = scanner.observe_codex_archive_page(
+                vec![update(row(Some(thread), "codex"), None)],
+                false,
+                None,
+            );
+            tokio::pin!(page);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(30), &mut page)
+                    .await
+                    .is_err()
+            );
+            if commit {
+                reset.commit().await.unwrap();
+                assert!(matches!(
+                    page.await,
+                    Err(SnapshotStoreError::StaleWorkspace)
+                ));
+            } else {
+                reset.rollback().await.unwrap();
+                page.await.unwrap();
+            }
+        }
+        let rows = scanner
+            .list_local_agent_sessions("repo", None, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].provider_session_id.as_deref(),
+            Some("after-rollback")
+        );
+        scanner.close().await;
+        writer.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_native_pages_cannot_cross_reset_but_reopening_can_rediscover_history() {
+        use LocalAgentSessionState::{Active, Archived};
+        use tokio::sync::oneshot;
+
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        for (engine, archive) in [
+            ("codex", Some(false)),
+            ("codex", Some(true)),
+            ("claude_code", None),
+            ("antigravity", None),
+        ] {
+            let mut native = row(
+                Some("thread"),
+                if archive.is_some() { "codex" } else { "native" },
+            );
+            native.engine = engine.into();
+            let (started, wait_for_scan) = oneshot::channel();
+            let (resume, wait_for_commit) = oneshot::channel();
+            let scan = async {
+                let generation = db.workspace_reset_generation().await.unwrap();
+                let page = vec![update(native.clone(), None)];
+                started.send(()).unwrap();
+                wait_for_commit.await.unwrap();
+                for updates in [page, vec![]] {
+                    let result = match archive {
+                        Some(archived) => {
+                            db.observe_codex_archive_page(updates, archived, generation.as_deref())
+                                .await
+                        }
+                        None => {
+                            db.observe_external_agent_page(updates, generation.as_deref())
+                                .await
+                        }
+                    };
+                    assert!(matches!(result, Err(SnapshotStoreError::StaleWorkspace)));
+                }
+            };
+            let reset = async {
+                wait_for_scan.await.unwrap();
+                db.factory_reset().await.unwrap();
+                resume.send(()).unwrap();
+            };
+            tokio::join!(scan, reset);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM local_agent_sessions")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+
+            let current = db.workspace_reset_generation().await.unwrap().unwrap();
+            let page = vec![update(native, None)];
+            match archive {
+                Some(archived) => {
+                    db.observe_codex_archive_page(page, archived, Some(&current))
+                        .await
+                }
+                None => db.observe_external_agent_page(page, Some(&current)).await,
+            }
+            .unwrap();
+            let visibility = if archive == Some(true) {
+                Archived
+            } else {
+                Active
+            };
+            let results = db
+                .list_local_agent_sessions_in_state("repo", None, 0, visibility)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].engine, engine);
+            assert_eq!(results[0].provider_session_id.as_deref(), Some("thread"));
+        }
+    }
+
+    #[tokio::test]
     async fn external_discovery_keeps_local_visibility_and_cannot_rebind_an_existing_session() {
         let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let mut native = row(Some("external-thread"), "native");
         native.engine = "claude_code".into();
-        db.observe_external_agent_page(vec![update(native.clone(), None)])
+        db.observe_external_agent_page(vec![update(native.clone(), None)], None)
             .await
             .unwrap();
         let saved = db
@@ -1093,7 +1306,7 @@ mod tests {
         let mut elsewhere = native.clone();
         elsewhere.repository_id = "other-repo".into();
         native.title = "Updated title".into();
-        db.observe_external_agent_page(vec![update(elsewhere, None), update(native, None)])
+        db.observe_external_agent_page(vec![update(elsewhere, None), update(native, None)], None)
             .await
             .unwrap();
         assert!(
@@ -1180,7 +1393,7 @@ mod tests {
 
         let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let native = row(Some("native-thread"), "codex");
-        db.observe_codex_archive_page(vec![update(native.clone(), None)], true)
+        db.observe_codex_archive_page(vec![update(native.clone(), None)], true, None)
             .await
             .unwrap();
         let archived = db
@@ -1189,7 +1402,7 @@ mod tests {
             .unwrap();
         let id = &archived[0].local_session_id;
 
-        db.observe_codex_archive_page(vec![update(native.clone(), None)], false)
+        db.observe_codex_archive_page(vec![update(native.clone(), None)], false, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1204,7 +1417,7 @@ mod tests {
         db.set_local_agent_session_state("repo", id, Archived)
             .await
             .unwrap();
-        db.observe_codex_archive_page(vec![update(native.clone(), None)], false)
+        db.observe_codex_archive_page(vec![update(native.clone(), None)], false, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1221,7 +1434,7 @@ mod tests {
         db.set_local_agent_session_state("repo", id, Deleted)
             .await
             .unwrap();
-        db.observe_codex_archive_page(vec![update(native, None)], true)
+        db.observe_codex_archive_page(vec![update(native, None)], true, None)
             .await
             .unwrap();
         assert!(
@@ -1253,6 +1466,7 @@ mod tests {
         db.observe_codex_archive_page(
             vec![update(stale_observation, None), update(new_session, None)],
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1680,12 +1894,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_page_bookmarks_cannot_restore_or_clear_a_new_workspace_cursor() {
+        let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        for target in ["", "session1"] {
+            let before = db.workspace_reset_generation().await.unwrap();
+            db.save_webview_agent_cursor("repo", "profile", target, Some("old"), before.as_deref())
+                .await
+                .unwrap();
+            db.factory_reset().await.unwrap();
+            assert!(
+                db.local_agent_cursor("repo", "profile", target)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let current = db.workspace_reset_generation().await.unwrap().unwrap();
+            db.save_webview_agent_cursor("repo", "profile", target, Some("fresh"), Some(&current))
+                .await
+                .unwrap();
+            for stale in [Some("old"), None] {
+                assert!(matches!(
+                    db.save_webview_agent_cursor(
+                        "repo",
+                        "profile",
+                        target,
+                        stale,
+                        before.as_deref()
+                    )
+                    .await,
+                    Err(SnapshotStoreError::StaleWorkspace)
+                ));
+                assert_eq!(
+                    db.local_agent_cursor("repo", "profile", target)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("fresh")
+                );
+            }
+            db.save_webview_agent_cursor("repo", "profile", target, None, Some(&current))
+                .await
+                .unwrap();
+            assert!(
+                db.local_agent_cursor("repo", "profile", target)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn page_bookmarks_are_scoped_to_repository_profile_and_selected_conversation() {
         let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-        db.save_local_agent_cursor("repo", "profile", "", Some("discovery-page"))
+        db.save_webview_agent_cursor("repo", "profile", "", Some("discovery-page"), None)
             .await
             .unwrap();
-        db.save_local_agent_cursor("repo", "profile", "session1", Some("history-page"))
+        db.save_webview_agent_cursor("repo", "profile", "session1", Some("history-page"), None)
             .await
             .unwrap();
         for (repo, profile, id) in [
@@ -1714,7 +1979,7 @@ mod tests {
                 .as_deref(),
             Some("history-page")
         );
-        db.save_local_agent_cursor("repo", "profile", "session1", None)
+        db.save_webview_agent_cursor("repo", "profile", "session1", None, None)
             .await
             .unwrap();
         assert!(
@@ -1779,7 +2044,7 @@ mod tests {
         let db = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
         let mut predating = row(Some("old-archived-thread"), "codex");
         predating.source = "history".into();
-        db.observe_codex_archive_page(vec![update(predating, None)], true)
+        db.observe_codex_archive_page(vec![update(predating, None)], true, None)
             .await
             .unwrap();
         assert!(

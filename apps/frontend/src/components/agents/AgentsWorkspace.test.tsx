@@ -17,6 +17,8 @@ import type { TerminalPlatform } from "../../platform/terminal";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import type { DatabaseSnapshot, SemanticBundle } from "../../platform/types";
 import { clearWorkingSet, recordWorkingTable } from "../../platform/working-set";
+import { resetWorkspaceStorage } from "../../platform/workspace-records";
+import { selectWorkspaceGeneration, workspaceStorage } from "../../platform/workspace-storage";
 import { objectId } from "../../graph/snapshot-search-index";
 import {
   createLeadAgent,
@@ -26,6 +28,7 @@ import {
   resetInMemoryAgentStoreForTests,
   saveAgentRole,
 } from "../code-view/agents/agent-storage";
+import * as compareStorage from "./compare/compare-run";
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import { ALL_AVATAR_PORTRAIT_REGISTRY, HIDDEN_AVATAR_PORTRAIT_REGISTRY } from "./avatar";
 import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
@@ -36,6 +39,7 @@ const driverMocks = vi.hoisted(() => ({
   computeWorkspaceDiffFingerprint: vi.fn((path: string) => Promise.resolve({ headCommit: path.endsWith("review") ? "review-head" : "task-head", fingerprint: "task-file-diff", dirtyFiles: ["migration.sql"] })),
   runAgentCliTurn: vi.fn(),
   createCompareWorktrees: vi.fn(),
+  cleanupManagedWorktree: vi.fn(),
   respondAgentOrchestratorDecision: vi.fn(),
   orchestratorListeners: [] as Array<(ev: AgentOrchestratorEvent) => void>,
   cliTurnListeners: [] as Array<(ev: AgentCliTurnEvent) => void>,
@@ -50,6 +54,7 @@ vi.mock("../../platform/agent-cli-driver", async () => {
     computeWorkspaceDiffFingerprint: driverMocks.computeWorkspaceDiffFingerprint,
     runAgentCliTurn: driverMocks.runAgentCliTurn,
     createCompareWorktrees: driverMocks.createCompareWorktrees,
+    cleanupManagedWorktree: driverMocks.cleanupManagedWorktree,
     respondAgentOrchestratorDecision: driverMocks.respondAgentOrchestratorDecision,
     listenAgentOrchestratorEvents: vi.fn((handler: (ev: AgentOrchestratorEvent) => void) => {
       driverMocks.orchestratorListeners.push(handler);
@@ -189,6 +194,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     localStorage.clear();
     driverMocks.runAgentCliTurn.mockReset();
     driverMocks.createCompareWorktrees.mockReset();
+    driverMocks.cleanupManagedWorktree.mockReset().mockResolvedValue(undefined);
     driverMocks.respondAgentOrchestratorDecision.mockReset();
     driverMocks.orchestratorListeners.length = 0;
     driverMocks.cliTurnListeners.length = 0;
@@ -365,7 +371,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     });
   });
 
-  it("compares existing roles on isolated worktrees after an installed CLI is detected", async () => {
+  it.each([false, true])("launches isolated comparison worktrees only in the original workspace (reset during creation = %s)", async (reset) => {
     const project: CodeReviewPlatform = {
       current: () => Promise.resolve({ id: "proj-compare", key: "repo-compare", name: "Demo", git: "ready", baseline: "abcd1234" }),
       choose: () => Promise.resolve(null),
@@ -447,6 +453,21 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(task).toHaveValue("Check migrations");
     expect(reviewerSettings).toHaveTextContent("High");
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+    if (reset) {
+      const save = vi.spyOn(compareStorage, "saveCompareRun");
+      try {
+        fireEvent.click(within(modal).getByRole("button", { name: "Start Comparison" }));
+        expect(driverMocks.createCompareWorktrees).toHaveBeenCalledTimes(2);
+        act(() => { resetWorkspaceStorage("after-compare"); });
+        await waitFor(() => expect(driverMocks.cleanupManagedWorktree).toHaveBeenCalledTimes(2));
+        expect(save).not.toHaveBeenCalled();
+        expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+      } finally {
+        save.mockRestore();
+        selectWorkspaceGeneration(null);
+      }
+      return;
+    }
     fireEvent.click(within(modal).getByRole("button", { name: "Start Comparison" }));
 
     await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(2));
@@ -629,6 +650,81 @@ describe("AgentsWorkspace Agent Roster", () => {
       directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
     };
   }
+
+  it.each(["CLI success", "CLI failure", "final diff"])("discards late %s and provider sessions after a workspace reset", async (stage) => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const codeReview = reviewProject();
+    const changes = codeReview.changes.bind(codeReview);
+    const inFinalDiff = vi.fn();
+    driverMocks.runAgentCliTurn.mockImplementationOnce(async () => {
+      if (stage === "final diff") {
+        codeReview.changes = async (...args) => {
+          inFinalDiff();
+          await pending;
+          return changes(...args);
+        };
+      } else {
+        await pending;
+      }
+      if (stage === "CLI failure") throw new Error("provider disconnected");
+      return { content: "old result", providerSessionId: "old-provider", exitCode: 0 };
+    });
+    const ui = renderWorkspace({ codeReview });
+    try {
+      const prompt = await screen.findByPlaceholderText(/Message Codex/);
+      fireEvent.change(prompt, { target: { value: "old prompt" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledOnce());
+      if (stage === "final diff") await waitFor(() => expect(inFinalDiff).toHaveBeenCalled());
+      expect(await listAgentRuns("repo-review")).toMatchObject([{ status: "running" }]);
+      const { requestId } = driverMocks.runAgentCliTurn.mock.calls[0][0] as RunAgentCliTurnInput;
+      await act(async () => {
+        // A stream event can queue a storage update just before the reset receipt.
+        for (const listen of driverMocks.cliTurnListeners) {
+          listen({ requestId, kind: "session", providerSessionId: "old-stream" });
+        }
+        resetWorkspaceStorage("fresh");
+        resetInMemoryAgentStoreForTests();
+        release();
+        await pending;
+      });
+      expect(await listAgentRuns("repo-review")).toEqual([]);
+      expect(workspaceStorage.getItem("nodalstudio.agents.providerSessions.v1")).toBeNull();
+    } finally {
+      ui.unmount();
+      selectWorkspaceGeneration(null);
+    }
+  });
+
+  it("ignores an orphaned delegation completion in a remounted workspace after reset", async () => {
+    const event = {
+      contextId: "ctx", repoKey: "repo", worktreePath: "/tmp/task", leadSessionId: "lead",
+      requestId: "local", delegationId: "test", targetRoleId: "reviewer", targetTool: "codex", mode: "verify",
+    } as const;
+    const old = renderWorkspace();
+    act(() => {
+      for (const listen of driverMocks.orchestratorListeners) listen({ ...event, kind: "delegation_started" });
+    });
+    expect(await listAgentRuns("repo")).toHaveLength(1);
+    old.unmount();
+    resetWorkspaceStorage("fresh");
+    resetInMemoryAgentStoreForTests();
+    const fresh = renderWorkspace();
+    try {
+      await waitFor(() => expect(driverMocks.orchestratorListeners).toHaveLength(1));
+      act(() => {
+        for (const listen of driverMocks.orchestratorListeners) {
+          listen({ ...event, kind: "delegation_completed", providerSessionId: "old-provider", status: "completed" });
+        }
+      });
+      expect(await listAgentRuns("repo")).toEqual([]);
+      expect(workspaceStorage.getItem("nodalstudio.agents.providerSessions.v1")).toBeNull();
+    } finally {
+      fresh.unmount();
+      selectWorkspaceGeneration(null);
+    }
+  });
 
   it.each([["other", "snap-1"], ["src-1", "old"]])("rejects queued tables from a stale scope %s/%s", async (sourceId, snapshotId) => {
     const consume = vi.fn();

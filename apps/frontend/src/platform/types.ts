@@ -737,7 +737,28 @@ export interface SyncProjectResult {
   fingerprint: string;
   deduplicated: boolean;
   uploadedEvents: number;
+  skippedChangeSet?: boolean;
 }
+
+export interface CloudReview {
+  token: string;
+  version: number;
+  items: Array<{
+    key: string;
+    kind: "annotation" | "domain";
+    label: string;
+    local: unknown;
+    remote: unknown;
+  }>;
+}
+
+export interface CloudResolution {
+  token: string;
+  other: "local" | "remote";
+  choices: Record<string, "local" | "remote">;
+}
+
+export type SyncProjectOutcome = SyncProjectResult | { review: CloudReview };
 
 export interface ExportGitWorkspaceResult {
   workspacePath: string;
@@ -1044,6 +1065,16 @@ export interface GlobalReadOnlyStatus {
   unlockExpiresAt?: string | null;
 }
 
+/** Only a committed reset returns a receipt. Warnings describe deferred cleanup. */
+export interface FactoryResetReceipt {
+  affected: number;
+  pendingMcpCleanup: boolean;
+  pendingCredentialCleanup: boolean;
+  pendingGithubCleanup: boolean;
+  workspaceResetGeneration: string | null;
+  cacheCleanupFailed: boolean;
+}
+
 export interface WriteAuditLogEntry {
   id: string;
   sourceId: string;
@@ -1293,7 +1324,7 @@ export interface NodalStudioPlatform {
   explainSchema(input: ExplainSchemaInput): Promise<AiExplanation>;
   testAiProvider(sourceId: string): Promise<import("./settings-types").AiProviderTestResult>;
   loadSharedBundle(): Promise<CloudViewBundle | null>;
-  syncProject(input: SyncProjectInput): Promise<SyncProjectResult>;
+  syncProject(input: SyncProjectInput, resolution?: CloudResolution): Promise<SyncProjectOutcome>;
   compareEnvironmentSnapshots(
     fromSnapshotId: string,
     fromEnvironment: string,
@@ -1362,5 +1393,5 @@ export interface NodalStudioPlatform {
   createCloudShare(sourceId: string, expiresAt?: string): Promise<import("./settings-types").CloudShareRecord>;
   revokeCloudShare(sourceId: string, shareId: string): Promise<void>;
   rotateCloudShare(sourceId: string, shareId: string, expiresAt?: string): Promise<import("./settings-types").CloudShareRecord>;
-  factoryReset(confirmation: string): Promise<number>;
+  factoryReset(confirmation: string): Promise<FactoryResetReceipt>;
 }

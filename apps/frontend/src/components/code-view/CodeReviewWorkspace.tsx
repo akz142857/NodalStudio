@@ -4774,10 +4774,11 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               }} placeholder={t("codeReview.filter")} aria-label={t("codeReview.filter")} />
             </div>
           </div>}
-          {view === "changes" && !activePrDiff && (codeGraphSourceId ?? activeDatabaseSourceId) && (project.savedProjectId ?? project.id) && codeGraph ? (
+          {view === "changes" && !activePrDiff && (codeGraphSourceId ?? activeDatabaseSourceId) && project.id && codeGraph ? (
             <CodeReviewCrossLayerImpact
               codeGraph={codeGraph}
-              projectId={project.savedProjectId ?? project.id}
+              projectId={project.id}
+              git={git}
               sourceId={codeGraphSourceId ?? activeDatabaseSourceId}
               snapshotId={codeGraphSnapshotId ?? activeDatabaseSnapshotId ?? null}
               onOpenLocation={(path, line) => {

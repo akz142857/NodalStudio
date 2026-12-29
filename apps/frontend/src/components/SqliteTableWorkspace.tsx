@@ -1,6 +1,8 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import { useI18n } from "../i18n";
+import { createTableEditSession, useTableEdits, type TableEditSession, type TableEditScope, type SqliteDraft as Draft } from "./database/table-edit-session";
+import { TableTargetChanged } from "./database/TableTargetChanged";
 import { DataColumnHeader } from "./DataColumnHeader";
 import { TableDataSplit } from "./TableDataSplit";
 import { TableFilterEditor } from "./TableFilterEditor";
@@ -21,7 +23,7 @@ import { sqliteTableSourceKey } from "../platform/sqlite-table";
 import type { TableFilterSettings } from "../platform/table-data-filter";
 import type { TableSort } from "../platform/table-data-preferences";
 import type {
-  SqliteCell, SqliteField, SqliteRowChange, SqliteRowIdentity, SqliteTableColumn, SqliteTableData,
+  SqliteCell, SqliteField, SqliteRowChange, SqliteTableData,
   SqlitePageCursor, SqliteTableTarget, SqliteValue,
 } from "../platform/sqlite-table";
 import "./sqlite-table-workspace.css";
@@ -34,18 +36,6 @@ interface PageStart {
 }
 
 type SourceRow = SqliteTableData["rows"][number];
-type EditableRow = SourceRow & { identity: SqliteRowIdentity };
-type Fields = Map<number, SqliteValue>;
-type Draft =
-  | { kind: "insert"; fields: Fields }
-  | { kind: "update"; original: EditableRow; fields: Fields }
-  | { kind: "delete"; original: EditableRow; previous?: Fields };
-
-interface Batch {
-  version: string;
-  columns: SqliteTableColumn[];
-  drafts: Map<string, Draft>;
-}
 
 interface EditorRow {
   id: string;
@@ -85,8 +75,9 @@ function changesForSave(drafts: Map<string, Draft>): SqliteRowChange[] {
   });
 }
 
-export function SqliteTableWorkspace({ platform, target, binding, activeTable, pageVisible = true, environment, readOnlyLock = false, modelColumns, onShowDdl, onRetainChange, panelWidth, onPanelWidthChange }: {
+interface SqliteTableWorkspaceProps {
   platform: NodalStudioPlatform;
+  editSession?: TableEditSession;
   target: SqliteTableTarget;
   binding: string;
   activeTable: boolean;
@@ -98,7 +89,16 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
   onRetainChange?: (target: SqliteTableTarget, binding: string, retain: boolean) => void;
   panelWidth: number;
   onPanelWidthChange: (width: number) => void;
-}) {
+}
+
+export function SqliteTableWorkspace(props: SqliteTableWorkspaceProps) {
+  const { target, binding } = props;
+  const [local] = useState(createTableEditSession);
+  const scope = { key: JSON.stringify(["sqlite", target.sourceId, binding, target.table]), label: binding };
+  return <SqliteTableEditor key={scope.key} {...props} editSession={props.editSession ?? local} scope={scope} />;
+}
+
+function SqliteTableEditor({ platform, target, binding, editSession, scope, activeTable, pageVisible = true, environment, readOnlyLock = false, modelColumns, onShowDdl, onRetainChange, panelWidth, onPanelWidthChange }: SqliteTableWorkspaceProps & { editSession: TableEditSession; scope: TableEditScope }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const filterId = useId();
@@ -122,21 +122,17 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
     retry: false,
     gcTime: 0,
   });
-  const [batch, setBatch] = useState<Batch>();
-  const [discardedBatch, setDiscardedBatch] = useState<Batch>();
+  const { edits, update, blocked, saving, retained, discardBlocked } = useTableEdits(editSession, scope);
+  const { batch, discardedBatch, saveError } = edits;
   const [showPending, setShowPending] = useState(false);
   const [rowPanel, setRowPanel] = useState<"details" | "edit">();
   const [selected, setSelected] = useState<string>();
   const [selectedColumn, setSelectedColumn] = useState<string>();
-  const [saving, setSaving] = useState(false);
   const [savedCount, setSavedCount] = useState<number>();
-  const [saveError, setSaveError] = useState<unknown>();
-  const saveInProgress = useRef(false);
   const undoDiscardButton = useRef<HTMLButtonElement>(null);
-  const retain = Boolean(batch || discardedBatch || saving);
   useLayoutEffect(() => {
-    onRetainChange?.(target, binding, retain);
-  }, [binding, onRetainChange, retain, target]);
+    onRetainChange?.(target, binding, retained);
+  }, [binding, onRetainChange, retained, target]);
   useLayoutEffect(() => {
     if (discardedBatch) undoDiscardButton.current?.focus();
   }, [discardedBatch]);
@@ -161,7 +157,7 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
     ?? Math.min(260, Math.max(140, column.name.length * 8 + 50))) ?? [];
   const schemaChanged = Boolean(batch && data && batch.version !== data.version);
   const atLimit = pendingCount >= CHANGE_LIMIT;
-  const editingReady = !readOnlyLock && !saving && !schemaChanged && (pendingView || (Boolean(data) && !table.isFetching && !table.isError));
+  const editingReady = !blocked && !readOnlyLock && !saving && !schemaChanged && (pendingView || (Boolean(data) && !table.isFetching && !table.isError));
 
   const existing: EditorRow[] = (data?.rows ?? []).map((original, index) => {
     const id = original.identity ? `pk:${JSON.stringify(original.identity.key)}` : `readonly:${shownOffset}:${index}`;
@@ -182,17 +178,18 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
     && (!atLimit || Boolean(activeDraft));
 
   function changeDraft(id: string, next?: Draft) {
-    setDiscardedBatch(undefined);
     setSavedCount(undefined);
-    setSaveError(undefined);
     if (!next && pendingCount === 1 && drafts?.has(id)) setShowPending(false);
-    setBatch((current) => {
+    update(({ batch: current }) => {
       const reference = current ?? data;
-      if (!reference) return current;
+      if (!reference) return {};
       const updated = new Map(current?.drafts);
       if (next) updated.set(id, next);
       else updated.delete(id);
-      return updated.size ? { version: reference.version, columns: reference.columns, drafts: updated } : undefined;
+      return {
+        batch: updated.size ? { version: reference.version, columns: reference.columns, drafts: updated } : undefined,
+        discardedBatch: undefined, saveError: undefined,
+      };
     });
   }
 
@@ -239,17 +236,14 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
   }
 
   function discard() {
-    setDiscardedBatch(batch);
-    setBatch(undefined);
+    update({ discardedBatch: batch, batch: undefined, saveError: undefined });
     setShowPending(false);
-    setSaveError(undefined);
     setSavedCount(undefined);
   }
 
   function undoDiscard() {
     if (!discardedBatch) return;
-    setBatch(discardedBatch);
-    setDiscardedBatch(undefined);
+    update({ batch: discardedBatch, discardedBatch: undefined });
     setShowPending(true);
   }
 
@@ -288,21 +282,17 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
   }
 
   async function save() {
-    if (readOnlyLock || !batch || schemaChanged || table.isFetching || saveInProgress.current) return;
-    saveInProgress.current = true;
-    setSaving(true);
-    setSaveError(undefined);
+    if (blocked || readOnlyLock || !batch || schemaChanged || table.isFetching || editSession.getState().saving) return;
+    update({ saving: true, saveError: undefined });
     setSavedCount(undefined);
     try {
       await platform.saveSqliteTable({ target, version: batch.version, changes: changesForSave(batch.drafts) });
     } catch (error) {
-      setSaveError(error);
-      saveInProgress.current = false;
-      setSaving(false);
+      update({ saving: false, saveError: errorMessage(error) ?? String(error) });
       return;
     }
     setSavedCount(batch.drafts.size);
-    setBatch(undefined);
+    update({ batch: undefined });
     setShowPending(false);
     resetPosition({ keepScroll: true });
     // Rebuild page boundaries after writes can change sort keys or membership.
@@ -310,8 +300,7 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
     try {
       await queryClient.invalidateQueries({ queryKey, refetchType: offset > 0 ? "none" : "active" });
     } finally {
-      saveInProgress.current = false;
-      setSaving(false);
+      update({ saving: false });
     }
   }
 
@@ -405,6 +394,7 @@ export function SqliteTableWorkspace({ platform, target, binding, activeTable, p
         </div>
       </header>
 
+      {blocked && <TableTargetChanged previous={blocked.label} saving={saving} onDiscard={discardBlocked} />}
       {readOnlyLock && <p role="status" className="table-data-readonly-lock-note">{t("connectionSafety.readOnlyLockTableHint")}</p>}
 
       {activeTable && <TableFilterEditor id={filterId} sourceId={target.sourceId} tableKey={JSON.stringify(["main", target.table])} columns={(data?.columns ?? modelColumns ?? []).map(({ name }) => name)}

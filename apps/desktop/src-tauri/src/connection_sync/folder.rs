@@ -63,7 +63,7 @@ use crate::{
     file_access::{SelectionKind, connection_sync_access},
 };
 
-const KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.connection-sync";
+pub(crate) const KEYRING_SERVICE: &str = "com.claycosmos.nodalstudio.connection-sync";
 type LibraryKey = Arc<Zeroizing<[u8; 32]>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -449,38 +449,62 @@ fn delete_unlock_key(slot: Uuid) -> Result<(), SyncError> {
     }
 }
 
+/// Preparation must be reversible. Dropping the guard on rollback only releases
+/// the gate, keeping both the current key and the folder permissions intact.
+pub(crate) struct FolderReset<'a> {
+    _gate: tokio::sync::MutexGuard<'a, ()>,
+    runtime: &'a FolderRuntime,
+    slots: Vec<Uuid>,
+    paths: Vec<String>,
+}
+
+impl FolderReset<'_> {
+    pub(crate) fn slots(&self) -> &[Uuid] {
+        &self.slots
+    }
+
+    pub(crate) async fn finish(self) -> bool {
+        *self.runtime.key.write().await = None;
+        *self.runtime.status.write().await = FolderStatus::default();
+        *self.runtime.default_scope.write().await = SyncScope::default();
+        *self.runtime.default_conflict_strategy.write().await = SyncConflictStrategy::default();
+        let mut cleared = true;
+        for path in self.paths {
+            cleared &= crate::file_access::forget(Path::new(&path)).is_ok();
+        }
+        cleared
+    }
+}
+
 pub(crate) async fn prepare_factory_reset<'a>(
     runtime: &'a FolderRuntime,
     store: &LocalSnapshotStore,
-) -> Result<tokio::sync::MutexGuard<'a, ()>, String> {
+) -> Result<FolderReset<'a>, String> {
     let guard = runtime
         .gate
         .try_lock()
         .map_err(|_| "Wait for the connection sync operation to finish before resetting.")?;
+    let mut reset = FolderReset {
+        _gate: guard,
+        runtime,
+        slots: Vec::new(),
+        paths: Vec::new(),
+    };
     if let Some(binding) = load_binding(store)
         .await
         .map_err(|_| "Unable to load local connection sync settings.")?
     {
-        let slot = binding.unlock_slot;
-        background(move || delete_unlock_key(slot)).await.map_err(
-            |_| "Unable to remove the local connection sync key from the system credential store.",
-        )?;
-        let _ = crate::file_access::forget(Path::new(&binding.path));
+        reset.slots.push(binding.unlock_slot);
+        reset.paths.push(binding.path);
     }
-    if let Ok(Some(legacy)) = load_legacy_binding(store).await {
-        let legacy_slot = legacy.keychain_slot();
-        background(move || delete_unlock_key(legacy_slot))
-            .await
-            .map_err(|_| {
-                "Unable to remove the legacy connection sync key from the system credential store."
-            })?;
-        let _ = crate::file_access::forget(Path::new(&legacy.path));
+    if let Some(legacy) = load_legacy_binding(store)
+        .await
+        .map_err(|_| "Unable to load legacy connection sync settings.")?
+    {
+        reset.slots.push(legacy.keychain_slot());
+        reset.paths.push(legacy.path);
     }
-    *runtime.key.write().await = None;
-    *runtime.status.write().await = FolderStatus::default();
-    *runtime.default_scope.write().await = SyncScope::default();
-    *runtime.default_conflict_strategy.write().await = SyncConflictStrategy::default();
-    Ok(guard)
+    Ok(reset)
 }
 
 async fn require_online(store: &LocalSnapshotStore) -> Result<(), SyncError> {
@@ -4276,6 +4300,86 @@ mod tests {
     use snapshot_store::UpsertWorkspaceRecord;
 
     const STRONG_PASS: &str = "nodal-studio-strong-passphrase-2026";
+
+    #[tokio::test]
+    async fn folder_reset_does_not_revoke_unlock_keys_before_commit() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = FolderBinding::new(
+            dir.path().to_string_lossy().into_owned(),
+            FolderProvider::ICloud,
+            Uuid::new_v4(),
+            1,
+            1,
+            SyncScope::default(),
+            SyncConflictStrategy::KeepBoth,
+        );
+        store
+            .save_sync_folder_binding(&serde_json::to_string(&binding).unwrap())
+            .await
+            .unwrap();
+        let legacy = LegacyBinding {
+            path: binding.path.clone(),
+            provider: FolderProvider::ICloud,
+            library: Uuid::new_v4(),
+            unlock_slot: None,
+            manifest_digest: String::new(),
+            known_libraries: BTreeSet::new(),
+            paused: false,
+            scope: SyncScope::default(),
+            conflict_strategy: SyncConflictStrategy::KeepLocal,
+            links: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            outbox: Vec::new(),
+            extra_links: BTreeMap::new(),
+            extra_outbox: Vec::new(),
+            last_write: None,
+        };
+        store
+            .commit_connection_folder(
+                None,
+                &serde_json::to_string(&legacy).unwrap(),
+                None,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        let runtime = FolderRuntime::default();
+        *runtime.key.write().await =
+            Some((binding.unlock_slot, 1, Arc::new(Zeroizing::new([17; 32]))));
+        let guard = prepare_factory_reset(&runtime, &store).await.unwrap();
+        assert_eq!(guard.slots(), &[binding.unlock_slot, legacy.library]);
+        assert!(runtime.gate.try_lock().is_err());
+        drop(guard); // Simulate the command returning early on a failed commit.
+        assert!(runtime.key.read().await.is_some());
+        assert!(
+            store
+                .pending_credential_deletions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let guard = prepare_factory_reset(&runtime, &store).await.unwrap();
+        store
+            .factory_reset_with_folders(guard.slots())
+            .await
+            .unwrap();
+        for &slot in guard.slots() {
+            assert!(
+                store
+                    .credential_deletion_pending(
+                        slot,
+                        snapshot_store::credential_cleanup::CredentialKind::Folder
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+        guard.finish().await;
+        assert!(runtime.key.read().await.is_none());
+        assert!(runtime.gate.try_lock().is_ok());
+    }
 
     fn sample_profile(name: &str, host: &str, port: u16) -> DataSourceProfile {
         let now = Utc::now();

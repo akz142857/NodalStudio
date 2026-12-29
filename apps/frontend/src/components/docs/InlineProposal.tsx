@@ -6,6 +6,7 @@ import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
 import { NATIVE_TOOL_LABELS } from "../../platform/agent-engine-registry";
 import { listLocalAgentSessions } from "../../platform/local-agent-sessions";
+import { workspaceGeneration } from "../../platform/workspace-storage";
 import { listAgentTasks, saveAgentTask } from "../code-view/agents/agent-storage";
 import { segmentUserMessage } from "../agents/lead-action";
 import { pipelineTaskDraft } from "../agents/pipeline-task-draft";
@@ -33,7 +34,10 @@ export function InlineProposal({ value, change, source, session, pending, setPen
   const repo = bridge?.repo;
   const links = useDocLinks(value.kind !== "chat");
   const [editing, edit] = useState(false);
-  const [target, select] = useState("");
+  const generation = workspaceGeneration();
+  const [selection, setSelection] = useState<{ id: string; generation: typeof generation }>();
+  const select = (id: string) => setSelection({ id, generation });
+  const target = value.kind === "chat" && selection?.generation !== generation ? "" : selection?.id ?? "";
   const [error, fail] = useState("");
   const [keep, retain] = useState(!source.dirty);
   const [saved, remember] = useState<ReturnType<typeof pipelineTaskDraft>>();
@@ -67,8 +71,8 @@ export function InlineProposal({ value, change, source, session, pending, setPen
   const project = catalog.data?.projects.find(p => p.id === bridge?.savedProjectId);
   const projectRoot = project?.path ?? bridge?.projectRoot;
   const conversations = useQuery({
-    queryKey: ["docs-conversations", repo, projectRoot],
-    enabled: value.kind === "chat" && !!repo && !!projectRoot,
+    queryKey: ["docs-conversations", repo, projectRoot, generation],
+    enabled: value.kind === "chat" && !!repo && !!projectRoot && generation !== undefined,
     queryFn: async () => {
       return (await listLocalAgentSessions(projectRoot!)).filter(row =>
         row.source === "nodal" && row.worktreePath && row.worktreeId !== null &&
@@ -100,6 +104,7 @@ export function InlineProposal({ value, change, source, session, pending, setPen
             (value.kind !== "chat" && !live.current.canTask)) throw new Error("changed");
       };
       if (value.kind === "chat") {
+        if (generation !== workspaceGeneration()) throw new Error("changed");
         if (conversation) {
           const latest = (await conversations.refetch({ throwOnError: true })).data?.find(row => row.localSessionId === target);
           if (!latest || latest.engine !== conversation.engine || latest.worktreePath !== conversation.worktreePath ||
@@ -107,6 +112,7 @@ export function InlineProposal({ value, change, source, session, pending, setPen
             throw new Error("changed");
         }
         await verify();
+        if (generation !== workspaceGeneration()) throw new Error("changed");
         if (!live.current?.forward({ source: { ...file, id: crypto.randomUUID() }, kind: "chat", draft: { message: value.message.trim(), conversation } })) {
           fail(t("handoff.full"));
         }

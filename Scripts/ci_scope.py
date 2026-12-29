@@ -11,7 +11,7 @@ import subprocess
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-JOBS = {"acceptance-runner", "frontend", "rust", "desktop-build",
+JOBS = {"acceptance-runner", "frontend", "rust", "windows-fs", "desktop-build",
         "postgres-integration", "mysql-integration", "cloud-integration"}
 SHA = r"[0-9a-f]{40}"
 MAX_AGE = timedelta(hours=24)

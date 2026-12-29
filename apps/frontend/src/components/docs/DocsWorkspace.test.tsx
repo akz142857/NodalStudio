@@ -275,7 +275,7 @@ it("preserves the folder and extension when renaming and clears stale errors", a
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles: string[] = []) {
+async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles: string[] = [], list?: typeof docs.list) {
   localStorage.setItem(
     "nodalstudio:docs:" + root.key,
     JSON.stringify({ tabs: tabs.map((path) => ({ path, preview: true })) }),
@@ -288,7 +288,8 @@ async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles
   vi.spyOn(docs, "revision").mockResolvedValue(1);
   const entries = ["目录.md", ...extraFiles].map((path) => ({ path, folder: false }));
   if (withFolder) entries.unshift({ path: "合同", folder: true });
-  vi.spyOn(docs, "list").mockResolvedValue({ total: entries.length, entries });
+  vi.spyOn(docs, "list").mockImplementation(list ?? ((_, offset) =>
+    Promise.resolve({ total: entries.length, entries: entries.slice(offset, offset + 128) })));
   vi.spyOn(docs, "search").mockResolvedValue({ hits: [], partial: false });
   function Workspace() {
     const [sidebar, setSidebar] = useState(true);
@@ -797,6 +798,49 @@ describe("Docs trace recovery and isolation", () => {
 });
 
 describe("Docs Explorer VS Code parity", () => {
+  it("copies and cuts all 150 files with the original cursor scrolled out of view", async () => {
+    await openWorkspace([], false, Array.from({ length: 149 }, (_, i) => i + ".md"));
+    const tree = screen.getByRole("tree");
+    const mod = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
+    fireEvent.scroll(tree, { target: { scrollTop: 96 * 28 } });
+    await screen.findByLabelText("148.md");
+    fireEvent.keyDown(tree, { ...mod, key: "a" });
+    await screen.findByRole("button", { name: "Move 150 Items to Trash" });
+    fireEvent.keyDown(tree, { ...mod, key: "c" });
+    expect(screen.getByText("Copied 150 items")).toBeVisible();
+    fireEvent.keyDown(tree, { ...mod, key: "x" });
+    expect(screen.getByText("Cut 150 items")).toBeVisible();
+    expect(tree.querySelectorAll('[data-cut="true"]')).toHaveLength(86);
+  });
+
+  it("opens a nested hidden file through the tree and removes hidden paths from selection when hidden again", async () => {
+    await openWorkspace([], false, [], (_, _offset, expanded, _focus, options) => {
+      const entries = [{ path: "目录.md", folder: false }];
+      if (options?.showHidden) {
+        if (expanded.includes(".notes")) entries.unshift({ path: ".notes/.draft.md", folder: false });
+        entries.unshift({ path: ".notes", folder: true });
+      }
+      return Promise.resolve({ entries, total: entries.length });
+    });
+    const toggleHidden = () => {
+      fireEvent.click(screen.getByRole("button", { name: "View options" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Show hidden files" }));
+    };
+    expect(screen.queryByLabelText(".notes")).toBeNull();
+    toggleHidden();
+    fireEvent.click(await screen.findByLabelText(".notes"));
+    fireEvent.click(await screen.findByLabelText(".draft.md"));
+    await screen.findByRole("heading", { name: "test" });
+    expect(docs.read).toHaveBeenCalledWith(root, ".notes/.draft.md");
+    const tree = screen.getByRole("tree");
+    fireEvent.keyDown(tree, { ...(usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true }), key: "a" });
+    expect(screen.getByRole("button", { name: "Move 2 Items to Trash" })).toBeVisible();
+    toggleHidden();
+    await screen.findByLabelText("目录.md");
+    expect(within(tree).queryByLabelText(".draft.md")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Move 2 Items to Trash" })).toBeNull();
+  });
+
   it("supports nested path creation, copy/paste/duplicate, batch trash and view options", async () => {
     const createFile = vi.spyOn(docs, "createFile").mockResolvedValue();
     const copyEntry = vi.spyOn(docs, "copyEntry").mockResolvedValue("合同/目录.md");
@@ -830,10 +874,10 @@ describe("Docs Explorer VS Code parity", () => {
 
     // 3. Batch trash via multi-select + Delete
     const folderItem = screen.getByRole("treeitem", { name: "合同" });
-    const fileItem = screen.getByRole("treeitem", { name: "目录.md" });
     fireEvent.click(folderItem);
-    fireEvent.click(fileItem, { shiftKey: true });
     const tree = screen.getByRole("tree");
+    await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+    fireEvent.click(screen.getByRole("treeitem", { name: "目录.md" }), { shiftKey: true });
     fireEvent.keyDown(tree, { key: "Delete" });
     expect(await screen.findByRole("heading", { name: "Move 2 Items to Trash" })).toBeVisible();
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Move 2 Items to Trash" }));

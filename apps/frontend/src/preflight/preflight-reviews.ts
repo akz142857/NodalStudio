@@ -1,3 +1,4 @@
+import { workspaceStorage } from "../platform/workspace-storage";
 import type { DatabaseSnapshot } from "../platform";
 import { syncWorkspaceRecordInBackground } from "../platform/workspace-records";
 import type { PreflightFinding } from "./schema-preflight";
@@ -9,7 +10,7 @@ const storageKey = (snapshot: DatabaseSnapshot) => `nodalstudio:preflight-review
 
 /** Source + fingerprint isolation, with an evidence guard when rules evolve. */
 export function loadPreflightReviews(snapshot: DatabaseSnapshot): PreflightReviews {
-  const raw = localStorage.getItem(storageKey(snapshot));
+  const raw = workspaceStorage.getItem(storageKey(snapshot));
   if (!raw) return {};
   const parsed: unknown = JSON.parse(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Saved review notes are malformed.");
@@ -20,7 +21,7 @@ export function loadPreflightReviews(snapshot: DatabaseSnapshot): PreflightRevie
 }
 export function savePreflightReviews(snapshot: DatabaseSnapshot, reviews: PreflightReviews): void {
   const raw = JSON.stringify(reviews);
-  localStorage.setItem(storageKey(snapshot), raw);
+  workspaceStorage.setItem(storageKey(snapshot), raw);
   syncWorkspaceRecordInBackground({
     entityType: "preflight_review",
     scopeKey: JSON.stringify([snapshot.sourceId, snapshot.fingerprint]),

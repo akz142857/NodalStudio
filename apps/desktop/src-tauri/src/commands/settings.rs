@@ -113,12 +113,19 @@ async fn update_app_settings_inner(
 
 #[tauri::command]
 pub(crate) async fn update_data_source_settings(
-    settings: DataSourceSettings,
+    mut settings: DataSourceSettings,
     state: State<'_, AppState>,
 ) -> Result<EffectiveSettings, String> {
     settings
         .validate()
         .map_err(|error| format!("Invalid settings: {error}"))?;
+    let _operation = acquire_cloud_operation(&state, settings.source_id).await?;
+    let current = state
+        .store
+        .get_data_source_settings(settings.source_id)
+        .await
+        .map_err(safe_store_error)?;
+    cloud_sync::rebase_settings(&mut settings.cloud, &current.cloud);
     state
         .store
         .save_data_source_settings(&settings)

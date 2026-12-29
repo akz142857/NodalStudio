@@ -128,6 +128,7 @@ export function OpsSidebarRegion({
       if (!active) return;
       const prevState = store.getState().runtimes[runtime.hostId]?.state;
       store.getState().setRuntime(runtime);
+      if (store.getState().runtimes[runtime.hostId] !== runtime) return;
       const host = store.getState().hosts.find((item) => item.id === runtime.hostId);
       if (host?.notifyOnStatusChange && prevState !== runtime.state) {
         if (runtime.state === "connected") {

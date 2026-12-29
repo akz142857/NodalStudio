@@ -348,7 +348,14 @@ describe("QueryPage write review", () => {
     expect(await screen.findByText("DDL refreshed")).toBeVisible();
   });
 
-  it("supports cancellation via Stop button during write execution", async () => {
+  it.each([
+    { result: "confirmed cancellation", error: { kind: "cancelled", message: "Query cancelled by user." }, notice: /Query cancelled by user/ },
+    {
+      result: "unconfirmed commit",
+      error: "The server did not confirm the commit outcome; changes may have been committed. Verify or refresh before retrying.",
+      notice: /changes may have been committed.*before retrying/i,
+    },
+  ])("shows the backend outcome after Stop during write execution ($result)", async ({ error, notice }) => {
     const sql = "UPDATE public.orders SET status = 'archived' WHERE id = 1;";
     const workspace = queryWorkspaceKey(pgSnapshot.sourceId);
     saveQuerySession(workspace, { ...loadQuerySession(workspace), draft: sql });
@@ -392,8 +399,9 @@ describe("QueryPage write review", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Stop/ }));
     expect(cancelQuery).toHaveBeenCalledWith(sentQueryId);
 
-    rejectRun({ kind: "cancelled", message: "Query cancelled by user." });
-    expect(await screen.findByText(/Query cancelled by user/)).toBeVisible();
+    rejectRun(error);
+    expect(await screen.findByText(notice)).toBeVisible();
+    expect(screen.queryByText(/transaction rolled back/i)).not.toBeInTheDocument();
   });
 
   it("renders multi-statement result tabs when a write batch returns multiple result sets and shows Rolled back badge when rolled back", async () => {

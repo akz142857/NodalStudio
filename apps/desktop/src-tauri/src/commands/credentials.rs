@@ -8,6 +8,8 @@ pub(crate) async fn save_ai_credential(
     input: SecretInput,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let _writing =
+        connection_credentials::guard_source_credentials(&state.store, input.source_id).await?;
     save_secret(AI_KEYRING_SERVICE, input.source_id, &input.secret)?;
     mark_credential_configured(&state.store, input.source_id, "ai", true).await
 }
@@ -17,6 +19,8 @@ pub(crate) async fn save_cloud_credential(
     input: SecretInput,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let _writing =
+        connection_credentials::guard_source_credentials(&state.store, input.source_id).await?;
     save_secret(CLOUD_KEYRING_SERVICE, input.source_id, &input.secret)?;
     mark_credential_configured(&state.store, input.source_id, "cloud", true).await
 }

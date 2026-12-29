@@ -67,6 +67,7 @@ import {
 } from "../../platform/code-review";
 import { LocalAdaptationEnabled } from "../../platform/local-adaptation";
 import { useLocalContextSummary } from "../../platform/local-context-summary";
+import { workspaceGeneration, workspaceStorage } from "../../platform/workspace-storage";
 import { isDesktopRecordStoreAvailable } from "../../platform/workspace-records";
 import { codeReviewCreateManagedWorktree } from "../../platform/github";
 import { getAgentPipeline, getAgentPipelineHandoff, onAgentPipelineChange, updateAgentPipeline, type PipelineCiFailure, type PipelineHandoff } from "../../platform/agent-pipeline";
@@ -396,7 +397,7 @@ function codexTarget(session: LocalAgentSession | null) {
 
 function loadStoredProviderSessions(): Record<string, string> {
   try {
-    const raw = window.localStorage.getItem(PROVIDER_SESSIONS_STORAGE_KEY);
+    const raw = workspaceStorage.getItem(PROVIDER_SESSIONS_STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
@@ -418,7 +419,7 @@ function saveStoredProviderSessions(map: Record<string, string>): void {
     const trimmed = entries.length > MAX_STORED_PROVIDER_SESSIONS
       ? Object.fromEntries(entries.slice(entries.length - MAX_STORED_PROVIDER_SESSIONS))
       : map;
-    window.localStorage.setItem(PROVIDER_SESSIONS_STORAGE_KEY, JSON.stringify(trimmed));
+    workspaceStorage.setItem(PROVIDER_SESSIONS_STORAGE_KEY, JSON.stringify(trimmed));
   } catch {
     // Ignore storage quota/unavailable errors.
   }
@@ -681,6 +682,18 @@ export function AgentsWorkspace({
   const [providerSessionIdBySession, setProviderSessionIdBySession] = useState<Record<string, string>>(
     () => loadStoredProviderSessions(),
   );
+  // A reset remounts the workspace. Old turns may still be waiting for the
+  // provider, a session binding or the final worktree diff after that remount.
+  const [mountedGeneration] = useState(workspaceGeneration);
+  const isCurrentWorkspace = useCallback(() => mountedGeneration === workspaceGeneration(), [mountedGeneration]);
+  const rememberProvider = useCallback((key: string, id: string) => {
+    setProviderSessionIdBySession(stored => {
+      if (!isCurrentWorkspace() || stored[key] === id) return stored;
+      const next = { ...stored, [key]: id };
+      saveStoredProviderSessions(next);
+      return next;
+    });
+  }, [isCurrentWorkspace]);
   const [keptTerminals, setKeptTerminals] = useState<MountedTerminalEntry[]>([]);
   const [turnsStore] = useState(() => createAgentTurnsStore());
   const [messageQueueStore] = useState(createAgentMessageQueue);
@@ -1270,6 +1283,7 @@ export function AgentsWorkspace({
     if (!activeWorktreePath || !activeProject) return;
     void runWorktreeAction(path, async () => {
       await cleanupManagedWorktree(activeWorktreePath, path, force);
+      if (!isCurrentWorkspace()) return "";
       const cleanedPathKey = worktreePathKey(path);
       setSessionWorktreePathByKey((prev) => {
         const prefix = `${repoKey}:`;
@@ -1290,6 +1304,7 @@ export function AgentsWorkspace({
       const tasks = await listAgentTasks(repoKey);
       for (const task of tasks) {
         if (task.deviceWorktreePath && worktreePathKey(task.deviceWorktreePath) === worktreePathKey(path)) {
+          if (!isCurrentWorkspace()) return "";
           await saveAgentTask({ ...task, deviceWorktreePath: null });
         }
       }
@@ -1456,7 +1471,7 @@ export function AgentsWorkspace({
   const repoKeyRef = useRef(repoKey);
   const bindProvider = useCallback((runId: string, providerSessionId: string): Promise<void> => {
     const binding = runBindings.current.get(runId);
-    if (!binding) return Promise.resolve();
+    if (!binding || !isCurrentWorkspace()) return Promise.resolve();
     // The stream and the completed turn can report the same provider ID.
     // Await the first write, including when it is still in flight.
     if (binding.input.providerSessionId === providerSessionId) return binding.binding ?? Promise.resolve();
@@ -1464,7 +1479,7 @@ export function AgentsWorkspace({
     const input = { ...previous, providerSessionId, updatedAt: Date.now() };
     binding.input = input;
     binding.binding = saveLocalAgentSession(binding.root, input).then(saved => {
-      if (binding.input !== input) return;
+      if (binding.input !== input || !isCurrentWorkspace()) return;
       setSelection(prev => prev?.root === binding.root && prev.session.localSessionId === input.localSessionId
         ? { ...prev, session: saved } : prev);
     }).catch((error: unknown) => {
@@ -1475,7 +1490,7 @@ export function AgentsWorkspace({
       throw error;
     });
     return binding.binding;
-  }, []);
+  }, [isCurrentWorkspace]);
   const leadLabelRef = useRef("");
 
   useEffect(() => {
@@ -1487,7 +1502,7 @@ export function AgentsWorkspace({
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void listenAgentCliTurnEvents((ev) => {
-      if (disposed) return;
+      if (disposed || !isCurrentWorkspace()) return;
       applyDiscussionEvent(ev);
       turnsStore.getState().applyCliEvent(ev);
       if (ev.kind === "session" && ev.providerSessionId) {
@@ -1500,13 +1515,7 @@ export function AgentsWorkspace({
           return;
         }
         queueMicrotask(() => {
-          if (disposed) return;
-          setProviderSessionIdBySession((stored) => {
-            if (stored[toolKey] === sid) return stored;
-            const next = { ...stored, [toolKey]: sid };
-            saveStoredProviderSessions(next);
-            return next;
-          });
+          if (!disposed) rememberProvider(toolKey, sid);
         });
         return;
       }
@@ -1521,7 +1530,7 @@ export function AgentsWorkspace({
       disposed = true;
       unlisten?.();
     };
-  }, [bindProvider, showToast, turnsStore]);
+  }, [bindProvider, isCurrentWorkspace, rememberProvider, showToast, turnsStore]);
 
   useEffect(() => {
     let disposed = false;
@@ -1570,7 +1579,7 @@ export function AgentsWorkspace({
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void listenAgentOrchestratorEvents((ev) => {
-      if (disposed) return;
+      if (disposed || !isCurrentWorkspace()) return;
       orchestrationStore.getState().applyEvent(ev);
 
       if (
@@ -1670,18 +1679,12 @@ export function AgentsWorkspace({
         const streamedThinking = (finishedTurn?.thinkingText ?? "").trim() || null;
         const streamedTools = finishedTurn?.toolsUsed ?? [];
 
-        if (ev.providerSessionId && ev.targetRoleId && ev.targetTool && !(existingRun && runBindings.current.has(existingRun.id))) {
+        if (existingRun && ev.providerSessionId && ev.targetRoleId && ev.targetTool && !runBindings.current.has(existingRun.id)) {
           const eventScopeKey = ev.worktreePath !== undefined
             ? `${ev.repoKey}:${ev.worktreePath}`
             : (existingTurnScopeKey ?? workspaceScopeKeyRef.current);
           const toolKey = `${eventScopeKey}:${ev.targetRoleId}:${ev.targetTool}`;
-          const sid = ev.providerSessionId;
-          setProviderSessionIdBySession((stored) => {
-            if (stored[toolKey] === sid) return stored;
-            const next = { ...stored, [toolKey]: sid };
-            saveStoredProviderSessions(next);
-            return next;
-          });
+          rememberProvider(toolKey, ev.providerSessionId);
         }
 
         if (existingRun) {
@@ -1739,7 +1742,7 @@ export function AgentsWorkspace({
       disposed = true;
       unlisten?.();
     };
-  }, [orchestrationStore, queryClient, showToast, turnsStore]);
+  }, [isCurrentWorkspace, orchestrationStore, queryClient, rememberProvider, showToast, turnsStore]);
 
   const defaultNativeTool = defaultAgentTool(installedTools);
 
@@ -3311,11 +3314,13 @@ export function AgentsWorkspace({
   }
 
   async function createConversation(role: AgentRoleRecord, cwd: string, task?: AgentTaskRecord, reveal = true, projectRootOverride?: string) {
+    if (!isCurrentWorkspace()) return null;
     const engine = resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool;
     if (legacyEngines.data?.includes(engine)) { if (reveal) openRoleConversation(role.id); return null; }
     const targetRoot = projectRootOverride ?? sessionProjectRoot;
     const session = await saveLocalAgentSession(targetRoot, { source: "nodal", title: task?.title ?? t("agentsWorkspace.sessions.new"),
       engine, roleId: role.id, cwd, worktreePath: cwd, taskId: task?.id, updatedAt: Date.now() });
+    if (!isCurrentWorkspace()) return null;
     if (reveal) selectConversation(session, true);
     if (!projectRootOverride || projectRootOverride === sessionProjectRoot) void conversations.reloadLocal();
     return session;
@@ -3487,8 +3492,10 @@ export function AgentsWorkspace({
       if (collaboration !== undefined) {
         boundTask.options = { priority: 0, confirmEach: false, ...latest.options, collaboration: collaboration ?? undefined };
       }
+      if (!isCurrentWorkspace()) throw new Error(t("agentPipeline.publishStale"));
       if (boundTask.deviceWorktreePath && !primary) await saveAgentTask(boundTask);
     }
+    if (!isCurrentWorkspace()) throw new Error(t("agentPipeline.publishStale"));
     if (!boundTask.deviceWorktreePath || primary) {
       if (isBackgroundMilestone) throw new Error(t("taskEvidence.missingTree"));
       const name = `task-${task.id.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(-48)}`;
@@ -3498,6 +3505,7 @@ export function AgentsWorkspace({
         baseRef,
         detached: false,
       }, true);
+      if (!isCurrentWorkspace()) throw new Error(t("agentPipeline.publishStale"));
       // The first checkout belongs to the approved draft. Rebinding an existing
       // checkout still invalidates its prior evidence.
       boundTask = {
@@ -3951,6 +3959,7 @@ export function AgentsWorkspace({
     updateSessionGitHubTaskMeta(closedSessionKey, null);
     setKeptTerminals((prev) => prev.filter((item) => !(item.repoKey === repoKey && item.sessionId === sessionId)));
     setProviderSessionIdBySession((prev) => {
+      if (!isCurrentWorkspace()) return prev;
       let changed = false;
       const next: Record<string, string> = {};
       for (const [k, v] of Object.entries(prev)) {
@@ -4088,6 +4097,7 @@ Task: `
     reviewedDocsPrompt?: string;
     composerDraft?: QueuedMessageDraft;
   }): Promise<QueuedTurnResult | undefined> {
+    if (!isCurrentWorkspace()) return;
     const turnRepoKey = params.backgroundRepoKey ?? repoKey;
     const turnProjectRoot = params.backgroundProjectPath ?? sessionProjectRoot;
     const queued = params.queued;
@@ -4344,6 +4354,7 @@ Task: `
       if (quote) setForwardedQuoteBySession(previous => previous[key] ? previous : { ...previous, [key]: quote });
     }
     async function persistResult(run: AgentRunRecord) {
+      if (!isCurrentWorkspace()) return;
       params.onPlanningResult?.(run);
       const live = turnsStore.getState().byRequestId[requestId];
       if (live?.outputImages?.length) run = { ...run, outputImages: live.outputImages };
@@ -4451,7 +4462,9 @@ Task: `
           compareRunId: conversation?.compareRunId ?? params.compareRunId ?? repoCompareRuns.find(run => run.candidates.some(c => c.sessionId === activeRole.id))?.id,
           repoKey: initialRun.repoKey, runId, updatedAt: turnStartedAtMs,
         };
+        if (!isCurrentWorkspace()) return;
         const saved = await saveLocalAgentSession(turnProjectRoot, input);
+        if (!isCurrentWorkspace()) return;
         input.localSessionId = saved.localSessionId;
         if (!conversation && !queued && !turnTaskId && !params.handoffId && !params.reviewHandoff
           && !params.compareRunId && !params.backgroundProjectPath && !turnDbSourceId && !enableBrowserMcp
@@ -4505,12 +4518,14 @@ Task: `
         && activeWorktreePath
         && worktreePathKey(activeWorktreePath) === worktreePathKey(effectiveWorktreePath),
       );
+      if (!isCurrentWorkspace()) return;
       const [, preChanges] = await Promise.all([
         saveAgentRun(initialRun),
         canTrackWorktreeDiff && activeProject && codeReview
           ? codeReview.changes(activeProject.id).catch(() => null)
           : null,
       ]);
+      if (!isCurrentWorkspace()) return;
       let orchestrationTeam = projectTeam;
       const collaboration = params.backgroundProjectPath ? turnTask?.options?.collaboration : undefined;
       if (collaboration && turnTask) {
@@ -4518,6 +4533,7 @@ Task: `
         orchestrationTeam = [activeRole, ...assignedWorkers(turnTask, t)];
       } else if (params.backgroundProjectPath && supportsEnforcedReadOnly(effectiveTurnTool)) {
         const stored = await listAgentRoles(turnRepoKey);
+        if (!isCurrentWorkspace()) return;
         const freshWorkers = stored.filter(role => role.createdBy === "system" && role.id.startsWith("nodal-pipeline-")
           && !availableTeam.some(member => member.id === role.id)
           && installedTools.includes(resolveEffectiveAgentRuntime(role, workspaceDefaults, defaultNativeTool).tool));
@@ -4572,6 +4588,7 @@ Task: `
           throw new Error(t("docs.changed"));
         }
       }
+      if (!isCurrentWorkspace()) return;
       waitingForCliResult = true;
       for (const origin of submittedOrigins ?? []) onPromptReceipt?.({ id: origin.id, state: "started", detail: params.session.label });
       const result = await runAgentCliTurn({
@@ -4605,6 +4622,7 @@ Task: `
         browserBinaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
       });
       waitingForCliResult = false;
+      if (!isCurrentWorkspace()) return;
       initialRun.nativePromptDigest = result.nativePromptDigest ?? initialRun.nativePromptDigest;
       providerCompleted = result.exitCode === null || result.exitCode === 0;
       // Provider binding and read-only change detection are independent. Never
@@ -4612,14 +4630,7 @@ Task: `
       const providerBinding = result.providerSessionId && useIndex
         ? bindProvider(runId, result.providerSessionId) : undefined;
       if (result.providerSessionId && !useIndex) {
-        setProviderSessionIdBySession((prev) => {
-          const next = {
-            ...prev,
-            [sessionToolKey]: result.providerSessionId!,
-          };
-          saveStoredProviderSessions(next);
-          return next;
-        });
+        rememberProvider(sessionToolKey, result.providerSessionId);
       }
       const liveSnapshotAtEnd = turnsStore.getState().byRequestId[requestId];
       const streamedThinking = (liveSnapshotAtEnd?.thinkingText ?? "").trim();
@@ -4632,6 +4643,7 @@ Task: `
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
       if (result.exitCode !== null && result.exitCode !== 0) {
         await providerBinding;
+        if (!isCurrentWorkspace()) return;
         const interruptedForSend = interruptToSendRequested.current.has(requestId);
         turnResult = interruptedForSend ? "superseded" : stopRequested.current.has(requestId) ? "stopped" : "failed";
         const message = t("agentsWorkspace.cliExitError", { code: result.exitCode });
@@ -4663,6 +4675,7 @@ Task: `
         turnTaskId ? computeWorkspaceDiffFingerprint(taskPath ?? effectiveWorktreePath).catch(() => null) : null,
         canTrackWorktreeDiff && activeProject && codeReview ? codeReview.changes(activeProject.id).catch(() => null) : null,
       ]);
+      if (!isCurrentWorkspace()) return;
       if (gitSetup && activeProject && postChanges?.git && (activeProject.git === "folder" || postChanges.git.head)) {
         queryClient.setQueryData(codeReviewKeys.changes(activeProject.id), postChanges);
         if (repoKeyRef.current === repoKey) {
@@ -4697,6 +4710,7 @@ Task: `
       turnResult = "completed";
       return turnResult;
     } catch (error) {
+      if (!isCurrentWorkspace()) return;
       const parsed = parseAgentError(error);
       if (parsed.code === "factory_reset") {
         setRuns((prev) => prev.filter((entry) => entry.id !== initialRun.id));
@@ -4766,26 +4780,28 @@ Task: `
         messageQueueStore.getState().pause(effectivePauseQueueKey, turnResult);
       }
       turnsStore.getState().finishTurn(requestId);
-      if (useSessionList) {
-        void conversations.reloadLocal();
-        void queryClient.invalidateQueries({ queryKey: sessionRunsKey(sessionProjectRoot, liveId) });
-        if (conversation && historyReaders.has(conversation.engine)) {
-          void queryClient.invalidateQueries({ queryKey: sessionHistoryKey(sessionProjectRoot, conversation) });
-        }
-        runBindings.current.delete(runId);
-      }
-      void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
-      void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
-      void queryClient.invalidateQueries({ queryKey: ["agents-worktree-changes", repoKey] });
-      window.clearTimeout(scrollTimerRef.current);
-      scrollTimerRef.current = window.setTimeout(() => {
-        if (selectedSessionIdRef.current === params.session.id && workspaceScopeKeyRef.current === workspaceScopeKey) {
-          const target = streamEndRef.current;
-          if (target && typeof target.scrollIntoView === "function") {
-            target.scrollIntoView({ behavior: "smooth" });
+      runBindings.current.delete(runId);
+      if (isCurrentWorkspace()) {
+        if (useSessionList) {
+          void conversations.reloadLocal();
+          void queryClient.invalidateQueries({ queryKey: sessionRunsKey(sessionProjectRoot, liveId) });
+          if (conversation && historyReaders.has(conversation.engine)) {
+            void queryClient.invalidateQueries({ queryKey: sessionHistoryKey(sessionProjectRoot, conversation) });
           }
         }
-      }, 60);
+        void queryClient.invalidateQueries({ queryKey: managedWorktreeHygieneKey });
+        void queryClient.invalidateQueries({ queryKey: ["compare-worktrees-diff"] });
+        void queryClient.invalidateQueries({ queryKey: ["agents-worktree-changes", repoKey] });
+        window.clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = window.setTimeout(() => {
+          if (selectedSessionIdRef.current === params.session.id && workspaceScopeKeyRef.current === workspaceScopeKey) {
+            const target = streamEndRef.current;
+            if (target && typeof target.scrollIntoView === "function") {
+              target.scrollIntoView({ behavior: "smooth" });
+            }
+          }
+        }, 60);
+      }
     }
   }
 
@@ -4794,7 +4810,7 @@ Task: `
   });
 
   async function handleLaunchCompare(request: AgentCompareLaunchRequest): Promise<string | null> {
-    if (launchingCompare) return null;
+    if (launchingCompare || !isCurrentWorkspace()) return null;
     if (!activeWorktreePath || !activeProject || activeProject.git === "folder") {
       return t("agentsWorkspace.selectProjectTitle");
     }
@@ -4840,6 +4856,7 @@ Task: `
         })),
       });
       worktreePaths = created.candidates.map((worktree) => worktree.path);
+      if (!isCurrentWorkspace()) return null;
       const candidates = selections.map(({ agent, id, runtime }) => {
         const worktree = created.candidates.find((item) => item.id === id);
         if (!worktree) throw new Error(t("agentsWorkspace.compare.worktreeMissing", { agent: agent.label }));
@@ -4890,6 +4907,7 @@ Task: `
         updatedAt: now,
       };
       await saveCompareRun(compareRecord);
+      if (!isCurrentWorkspace()) return null;
       worktreePaths = [];
       setCompareModalOpen(false);
       if (workspaceScopeKeyRef.current === workspaceScopeKey) {
@@ -4910,15 +4928,15 @@ Task: `
         });
       }
     } catch (err) {
+      return isCurrentWorkspace() ? parseAgentError(err).message : null;
+    } finally {
       if (worktreePaths.length > 0) {
         // Brand-new unrecorded compare worktrees may contain untracked bootstrap copies;
         // force-clean them so rollback never leaks orphaned worktrees.
         await Promise.allSettled(worktreePaths.map((path) => cleanupManagedWorktree(activeWorktreePath, path, true)));
-        void worktreeHygieneQuery.refetch();
+        if (isCurrentWorkspace()) void worktreeHygieneQuery.refetch();
       }
-      return parseAgentError(err).message;
-    } finally {
-      setLaunchingCompare(false);
+      if (isCurrentWorkspace()) setLaunchingCompare(false);
     }
     return null;
   }
@@ -4973,13 +4991,14 @@ Task: `
     candidate: CompareCandidateSlot,
     force: boolean,
   ) => {
-    if (!activeWorktreePath || !activeCompareRun) return;
+    if (!isCurrentWorkspace() || !activeWorktreePath || !activeCompareRun) return;
     const targetRunId = activeCompareRun.id;
     const targetRepoKey = activeCompareRun.repoKey;
     const targetRepoPath = activeWorktreePath;
     const fallbackRun = activeCompareRun;
     try {
       await cleanupManagedWorktree(targetRepoPath, candidate.worktreePath, force);
+      if (!isCurrentWorkspace()) return;
       const latestRun = compareRunsRef.current.find((r) => r.id === targetRunId) ?? fallbackRun;
       const updated: CompareRunRecord = {
         ...latestRun,
@@ -4989,6 +5008,7 @@ Task: `
         updatedAt: new Date().toISOString(),
       };
       await saveCompareRun(updated);
+      if (!isCurrentWorkspace()) return;
       if (targetRepoKey !== repoKey) await linkedComparisons.refetch();
       if (repoKeyRef.current === targetRepoKey) {
         setCompareRuns((prev) =>
@@ -5012,10 +5032,10 @@ Task: `
       const parsed = parseAgentError(err);
       showToast(parsed.message, "error");
     }
-  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, linkedComparisons, markCleaned, repoKey, showToast, t, worktreeHygieneQuery]);
+  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, isCurrentWorkspace, linkedComparisons, markCleaned, repoKey, showToast, t, worktreeHygieneQuery]);
 
   const handleKeepWinnerAndCleanOthers = useCallback(async (winner: CompareCandidateSlot) => {
-    if (!activeWorktreePath || !activeCompareRun) return;
+    if (!isCurrentWorkspace() || !activeWorktreePath || !activeCompareRun) return;
     const targetRunId = activeCompareRun.id;
     const targetRepoKey = activeCompareRun.repoKey;
     const targetRepoPath = activeWorktreePath;
@@ -5026,6 +5046,7 @@ Task: `
     let cleanedCount = 0;
     const cleanedIds = new Set<string>();
     for (const other of others) {
+      if (!isCurrentWorkspace()) return;
       try {
         await cleanupManagedWorktree(targetRepoPath, other.worktreePath, true);
         cleanedIds.add(other.id);
@@ -5035,6 +5056,7 @@ Task: `
         showToast(parsed.message, "error");
       }
     }
+    if (!isCurrentWorkspace()) return;
     const latestRun = compareRunsRef.current.find((r) => r.id === targetRunId) ?? fallbackRun;
     const updated: CompareRunRecord = {
       ...latestRun,
@@ -5046,6 +5068,7 @@ Task: `
     };
     try {
       await saveCompareRun(updated);
+      if (!isCurrentWorkspace()) return;
       if (targetRepoKey !== repoKey) await linkedComparisons.refetch();
       if (repoKeyRef.current === targetRepoKey) {
         setCompareRuns((prev) =>
@@ -5079,7 +5102,7 @@ Task: `
     }
     void worktreeHygieneQuery.refetch();
     void compareDiffsQuery.refetch();
-  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, linkedComparisons, markCleaned, repoKey, showToast, t, worktreeHygieneQuery]);
+  }, [activeCompareRun, activeWorktreePath, compareDiffsQuery, isCurrentWorkspace, linkedComparisons, markCleaned, repoKey, showToast, t, worktreeHygieneQuery]);
 
   async function handleResumeInterruptedPlan(planId: string) {
     try {

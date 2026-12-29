@@ -50,6 +50,9 @@ pub async fn save_token(account_id: &str, token: &str) -> Result<(), String> {
         .map_err(|_| github_err(ERR_UNAUTHENTICATED, "Credential store is unavailable."))?;
 
     let write_task = tokio::task::spawn_blocking(move || {
+        // Timing out the JoinHandle does not stop the OS operation. Serialize
+        // credential mutations until the worker itself actually completes.
+        let _permit = permit;
         let entry = keyring::Entry::new(GITHUB_KEYRING_SERVICE, &account).map_err(|_| {
             github_err(
                 ERR_UNAUTHENTICATED,
@@ -65,7 +68,6 @@ pub async fn save_token(account_id: &str, token: &str) -> Result<(), String> {
     });
 
     let result = tokio::time::timeout(KEYRING_TIMEOUT, write_task).await;
-    drop(permit);
     result
         .map_err(|_| github_err(ERR_UNAUTHENTICATED, "Keychain write timed out."))?
         .map_err(|_| github_err(ERR_UNAUTHENTICATED, "Keychain write failed."))?
@@ -123,6 +125,8 @@ pub async fn delete_token(account_id: &str) -> Result<(), String> {
         .map_err(|_| github_err(ERR_UNAUTHENTICATED, "Credential store is unavailable."))?;
 
     let delete_task = tokio::task::spawn_blocking(move || {
+        // A late reset deletion must never overtake a subsequent login.
+        let _permit = permit;
         let entry = keyring::Entry::new(GITHUB_KEYRING_SERVICE, &account).map_err(|_| {
             github_err(
                 ERR_UNAUTHENTICATED,
@@ -139,7 +143,6 @@ pub async fn delete_token(account_id: &str) -> Result<(), String> {
     });
 
     let result = tokio::time::timeout(KEYRING_TIMEOUT, delete_task).await;
-    drop(permit);
     result
         .map_err(|_| github_err(ERR_UNAUTHENTICATED, "Keychain delete timed out."))?
         .map_err(|_| github_err(ERR_UNAUTHENTICATED, "Keychain delete failed."))?
