@@ -204,7 +204,7 @@ pub struct GitHubTaskListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubOAuthStartResponse {
-    pub device_code: String,
+    pub attempt_id: uuid::Uuid,
     pub user_code: String,
     pub verification_uri: String,
     pub expires_in: u64,

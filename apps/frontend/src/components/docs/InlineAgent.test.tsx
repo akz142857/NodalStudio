@@ -4,6 +4,8 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, expect, it, vi } from "vitest";
 import * as models from "../../platform/agent-models";
 import { docs } from "../../platform/docs";
+import * as sessions from "../../platform/local-agent-sessions";
+import { selectWorkspaceGeneration } from "../../platform/workspace-storage";
 import * as storage from "../code-view/agents/agent-storage";
 import { pipelineTaskDraft } from "../agents/pipeline-task-draft";
 import { DocsContext } from "./handoff";
@@ -19,7 +21,7 @@ const response = (proposal: unknown): models.AgentChatResponse => ({
   latencyMs: 10, inputTokens: null, outputTokens: null, completedAt: "", finishReason: "stop",
 });
 
-async function setup(fromSelection = false) {
+async function setup(fromSelection = false, projectRoot?: string) {
   const forward = vi.fn().mockReturnValue(true);
   const send = vi.spyOn(models, "sendAgentChatCompletion").mockResolvedValue(response(task));
   const save = vi.spyOn(storage, "saveAgentTask").mockImplementation(task => Promise.resolve(task));
@@ -39,14 +41,21 @@ async function setup(fromSelection = false) {
   function Workspace() {
     const [session, register] = useState<Session>();
     return <DocsContext.Provider value={{
-      repo: "shop", project: "Shop", canTask: true, session, register, forward, clear: vi.fn(),
+      repo: "shop", project: "Shop", projectRoot, canTask: true, session, register, forward, clear: vi.fn(),
       located: vi.fn(), openDocs: vi.fn(), openCode: vi.fn(),
     }}>
       <DocsWorkspace sidebarId="nav" sidebar={false} setSidebar={vi.fn()} quitRef={{ current: vi.fn() }}
         consumeReply={vi.fn()} openExternal={vi.fn()} onReview={vi.fn()} showDocs={vi.fn()} />
     </DocsContext.Provider>;
   }
-  render(<QueryClientProvider client={new QueryClient()}><Workspace /></QueryClientProvider>);
+  const client = new QueryClient();
+  const tree = () => <QueryClientProvider client={client}><Workspace /></QueryClientProvider>;
+  const view = render(tree());
+  function reset() {
+    selectWorkspaceGeneration("next");
+    client.removeQueries({ queryKey: ["docs-conversations"] });
+    view.rerender(tree());
+  }
   const block = await screen.findByText(quote);
   const selection = window.getSelection()!;
   const range = document.createRange();
@@ -82,10 +91,11 @@ async function setup(fromSelection = false) {
     await waitFor(() => expect(panel.getByRole("button", { name: "Send" })).toBeEnabled());
     fireEvent.keyDown(input(), { key: "Enter" });
   };
-  return { panel, send, save, links, read, forward, input, submit, open };
+  return { panel, send, save, links, read, forward, input, submit, open, reset };
 }
 afterEach(() => {
   vi.restoreAllMocks();
+  selectWorkspaceGeneration(null);
   window.getSelection()?.removeAllRanges();
   localStorage.clear();
 });
@@ -158,6 +168,48 @@ it("checks source freshness before confirming a handoff and sends the message on
   fireEvent.click(open);
   await waitFor(() => expect(forward).toHaveBeenCalledTimes(1));
   expect(forward.mock.calls[0][0]).toMatchObject({ kind: "chat", source: { text: quote }, draft: { message: "Discuss the issue" } });
+});
+
+it.each([false, true])("keeps the draft but retires the chat target on reset (verifying: %s)", async verifying => {
+  const old: sessions.LocalAgentSession = {
+    localSessionId: "prior", repositoryId: "shop", engine: "codex", profile: "default", source: "nodal",
+    title: "Old discussion", cwd: "/shop", worktreePath: "/shop", updatedAt: 1, providerSessionId: "old",
+    branch: null, roleId: null, taskId: null, compareRunId: null,
+  };
+  const list = vi.spyOn(sessions, "listLocalAgentSessions").mockResolvedValue([old]);
+  const { submit, send, panel, read, forward, reset } = await setup(false, "/shop");
+  send.mockResolvedValueOnce(response({ kind: "chat", message: "Discuss the issue" }));
+  await submit("Take to chat");
+  await panel.findByRole("option", { name: /Old discussion/ });
+  const picker = panel.getByRole("combobox", { name: "Choose conversation" });
+  const confirm = panel.getByRole("button", { name: "Open conversation draft" });
+  fireEvent.change(picker, { target: { value: old.localSessionId } });
+  expect(picker).toHaveValue(old.localSessionId);
+  fireEvent.change(panel.getByDisplayValue("Discuss the issue"), { target: { value: "Reviewed draft" } });
+
+  let finish!: () => void;
+  if (verifying) {
+    read.mockClear().mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ text: "# Notes\n\n> " + quote + "\n\nPRIVATE", version: "1" });
+    }));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  }
+  // An ID may be reused after reset. It still needs an explicit selection.
+  list.mockResolvedValue(verifying ? [{ ...old, title: "New discussion", providerSessionId: "new" }] : []);
+  reset();
+  if (verifying) {
+    await act(async () => { finish(); await Promise.resolve(); });
+    await panel.findByRole("alert");
+    await panel.findByRole("option", { name: /New discussion/ });
+  }
+  expect(forward).not.toHaveBeenCalled();
+  expect(picker).toHaveValue("");
+  expect(panel.getByDisplayValue("Reviewed draft")).toBeVisible();
+  expect(confirm).toBeEnabled();
+  fireEvent.click(confirm);
+  await waitFor(() => expect(forward).toHaveBeenCalledOnce());
+  expect(forward.mock.calls[0][0]).toMatchObject({ draft: { message: "Reviewed draft", conversation: undefined } });
 });
 
 it("links only the selected task after rechecking the revision, without rewriting it", async () => {

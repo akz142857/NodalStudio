@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useId, useMemo, useState } from "react";
 import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
@@ -81,11 +81,14 @@ export interface DatabaseWorkbenchProps {
   onSendToAgent?: (payload: { kind: "query-sql" | "query-error"; prompt: string; notice?: string }) => void;
 }
 
-type PendingCloseAction = (
-  | { kind: "single"; sourceId: string; tabId: string }
-  | { kind: "others"; sourceId: string; keepTabId: string }
-  | { kind: "right"; sourceId: string; tabId: string }
-) & { dirtyTitles: string[]; runningWrite: boolean };
+interface PendingCloseAction {
+  kind: "single" | "others" | "right";
+  sourceId: string;
+  tabId: string;
+  dirtyTabs: { id: string; title: string }[];
+  runningWrite: boolean;
+  savingTable?: string;
+}
 
 const EMPTY_TABS: readonly DatabaseWorkbenchTab[] = [];
 
@@ -192,79 +195,43 @@ export function DatabaseWorkbench({
 
   const activePendingClose = pendingClose && pendingClose.sourceId === sourceId ? pendingClose : undefined;
 
-  const requestCloseTab = useCallback((tabId: string) => {
+  function requestClose(kind: PendingCloseAction["kind"], tabId: string, confirmed?: PendingCloseAction) {
     if (!sourceId) return;
-    const currentStack = store.getState().stacksBySource[sourceId];
-    const target = currentStack?.tabs.find((tab) => tab.id === tabId);
-    if (!target) return;
-    const runningWrite = queryActivities[tabId] === "writing";
-    const dirtyTitles = tabIsDirty(target) ? [formatDatabaseTabTitle(target, aiCanvasLabel, tabLabels)] : [];
-    if (runningWrite || dirtyTitles.length > 0) {
-      setPendingClose({
-        kind: "single",
-        sourceId,
-        tabId,
-        dirtyTitles,
-        runningWrite,
-      });
+    // Re-read all targets on confirmation too. A save can begin while a
+    // prompt is open, even if the table editor is no longer mounted.
+    const state = store.getState();
+    const currentTabs = state.stacksBySource[sourceId]?.tabs ?? EMPTY_TABS;
+    const index = currentTabs.findIndex((tab) => tab.id === tabId);
+    if (index < 0) {
+      setPendingClose(undefined);
       return;
     }
-    store.getState().closeTab(sourceId, tabId);
-  }, [aiCanvasLabel, queryActivities, sourceId, store, tabLabels]);
-
-  const requestCloseOtherTabs = useCallback((keepTabId: string) => {
-    if (!sourceId) return;
-    const currentStack = store.getState().stacksBySource[sourceId];
-    if (!currentStack) return;
-    const targets = currentStack.tabs.filter((tab) => tab.id !== keepTabId);
-    const dirtyTargets = targets.filter(tabIsDirty);
+    const targets = kind === "single" ? [currentTabs[index]]
+      : kind === "others" ? currentTabs.filter((tab) => tab.id !== tabId)
+        : currentTabs.slice(index + 1);
+    const saving = targets.find((tab) => tab.kind === "table" && tab.edits.getState().saving);
+    if (saving) {
+      setPendingClose({ kind, sourceId, tabId, dirtyTabs: [], runningWrite: false,
+        savingTable: formatDatabaseTabTitle(saving, aiCanvasLabel, tabLabels) });
+      return;
+    }
+    const dirtyTabs = targets.filter(tabIsDirty).map((tab) => ({
+      id: tab.id,
+      title: formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels),
+    }));
     const runningWrite = targets.some((tab) => queryActivities[tab.id] === "writing");
-    if (runningWrite || dirtyTargets.length > 0) {
-      setPendingClose({
-        kind: "others",
-        sourceId,
-        keepTabId,
-        dirtyTitles: dirtyTargets.map((tab) => formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels)),
-        runningWrite,
-      });
+    if ((runningWrite && !confirmed?.runningWrite)
+      || dirtyTabs.some(({ id }) => !confirmed?.dirtyTabs.some((tab) => tab.id === id))) {
+      setPendingClose({ kind, sourceId, tabId, dirtyTabs, runningWrite });
       return;
     }
-    store.getState().closeOtherTabs(sourceId, keepTabId);
-  }, [aiCanvasLabel, queryActivities, sourceId, store, tabLabels]);
-
-  const requestCloseTabsToRight = useCallback((tabId: string) => {
-    if (!sourceId) return;
-    const currentStack = store.getState().stacksBySource[sourceId];
-    if (!currentStack) return;
-    const index = currentStack.tabs.findIndex((tab) => tab.id === tabId);
-    if (index < 0) return;
-    const targets = currentStack.tabs.slice(index + 1);
-    const dirtyTargets = targets.filter(tabIsDirty);
-    const runningWrite = targets.some((tab) => queryActivities[tab.id] === "writing");
-    if (runningWrite || dirtyTargets.length > 0) {
-      setPendingClose({
-        kind: "right",
-        sourceId,
-        tabId,
-        dirtyTitles: dirtyTargets.map((tab) => formatDatabaseTabTitle(tab, aiCanvasLabel, tabLabels)),
-        runningWrite,
-      });
-      return;
-    }
-    store.getState().closeTabsToRight(sourceId, tabId);
-  }, [aiCanvasLabel, queryActivities, sourceId, store, tabLabels]);
-
-  function confirmPendingClose() {
-    if (!activePendingClose) return;
-    if (activePendingClose.kind === "single") {
-      store.getState().closeTab(activePendingClose.sourceId, activePendingClose.tabId);
-    } else if (activePendingClose.kind === "others") {
-      store.getState().closeOtherTabs(activePendingClose.sourceId, activePendingClose.keepTabId);
-    } else {
-      store.getState().closeTabsToRight(activePendingClose.sourceId, activePendingClose.tabId);
-    }
+    if (kind === "single") state.closeTab(sourceId, tabId);
+    else if (kind === "others") state.closeOtherTabs(sourceId, tabId);
+    else state.closeTabsToRight(sourceId, tabId);
     setPendingClose(undefined);
   }
+
+  const requestCloseTab = (tabId: string) => requestClose("single", tabId);
 
   const handleCloseActiveEvent = useEffectEvent(() => {
     if (!visible || !sourceId || !activeTab) return;
@@ -336,12 +303,12 @@ export function DatabaseWorkbench({
 
   // Keep the active tab across mode switches and dirty editors across tab switches.
   const retainedSqliteTabs = useMemo(() => {
-    if (!sourceId || !snapshot || !liveSqlite || !sqliteBinding) return [];
+    if (!sourceId || !snapshot || historyPreview || !liveSqlite || !sqliteBinding) return [];
     return tabs
       .filter((tab): tab is DatabaseTableTab => tab.kind === "table" && (tab.id === retainedActiveTabId || Boolean(tab.dirty)))
       .map((tab) => ({ tab, table: findTable(snapshot, tab.schema, tab.name) }))
       .filter((entry): entry is { tab: DatabaseTableTab; table: TableDefinition } => isEditableSqliteTable(entry.table, liveSqlite, sqliteBinding));
-  }, [retainedActiveTabId, liveSqlite, snapshot, sourceId, sqliteBinding, tabs]);
+  }, [retainedActiveTabId, historyPreview, liveSqlite, snapshot, sourceId, sqliteBinding, tabs]);
 
   const retainedNetworkTabs = useMemo(() => {
     if (!sourceId || !snapshot || !isDesktop || !querySupported || historyPreview || snapshot.database.databaseType === "sqlite") {
@@ -584,7 +551,8 @@ export function DatabaseWorkbench({
       }
       return (
         <TableDataPreview
-          key={`${sourceId}:${table.key.schema}:${table.key.name}`}
+          key={activeTab.id}
+          editSession={activeTab.edits}
           platform={platform}
           snapshot={snapshot}
           table={table}
@@ -780,8 +748,8 @@ export function DatabaseWorkbench({
           onActivateTab={(tabId) => store.getState().activateTab(sourceId, tabId)}
           onPinTab={(tabId) => store.getState().pinTab(sourceId, tabId)}
           onRequestCloseTab={requestCloseTab}
-          onRequestCloseOtherTabs={requestCloseOtherTabs}
-          onRequestCloseTabsToRight={requestCloseTabsToRight}
+          onRequestCloseOtherTabs={(id) => requestClose("others", id)}
+          onRequestCloseTabsToRight={(id) => requestClose("right", id)}
           onReopenClosedTab={() => { store.getState().reopenLastClosedTab(sourceId); }}
           onNewSqlTab={() => { store.getState().openSqlTab(sourceId); }}
           onOpenAiCanvas={() => { store.getState().openAiCanvasTab(sourceId, { title: aiCanvasLabel }); }}
@@ -797,11 +765,12 @@ export function DatabaseWorkbench({
           const isTabActive = visible && activeTab?.id === tab.id;
           return (
             <div
-              key={`${sourceId}:${sqliteBinding}:${table.key.name}`}
+              key={tab.id}
               className="table-data-host"
               hidden={!isTabActive}
             >
               <SqliteTableWorkspace
+                editSession={tab.edits}
                 platform={platform}
                 target={{ sourceId: snapshot!.sourceId, table: table.key.name }}
                 binding={sqliteBinding!}
@@ -824,11 +793,12 @@ export function DatabaseWorkbench({
           const isTabActive = visible && activeTab?.id === tab.id;
           return (
             <div
-              key={`${sourceId}:${table.key.schema}:${table.key.name}`}
+              key={tab.id}
               className="table-data-host"
               hidden={!isTabActive}
             >
               <TableDataPreview
+                editSession={tab.edits}
                 platform={platform}
                 snapshot={snapshot!}
                 table={table}
@@ -1033,20 +1003,23 @@ export function DatabaseWorkbench({
       </div>
       {activePendingClose ? (
         <ModalSurface
+          key={activePendingClose.savingTable === undefined ? "confirm" : "saving"}
           labelledBy={dirtyCloseTitleId}
           describedBy={dirtyCloseDescId}
           onDismiss={() => setPendingClose(undefined)}
         >
           <div className="db-workbench-dialog-backdrop" role="presentation">
             <section className="db-workbench-dialog ds-surface">
-              <h3 id={dirtyCloseTitleId}>{t(activePendingClose.runningWrite ? "queryExecution.closeDuringWrite" : "databaseWorkbench.dirtyCloseTitle")}</h3>
+              <h3 id={dirtyCloseTitleId}>{t(activePendingClose.savingTable !== undefined ? "queryExecution.tabActivity.writing"
+                : activePendingClose.runningWrite ? "queryExecution.closeDuringWrite" : "databaseWorkbench.dirtyCloseTitle")}</h3>
               <div id={dirtyCloseDescId}>
+                {activePendingClose.savingTable !== undefined && <p>{t("databaseWorkbench.savingCloseBlocked", { value0: activePendingClose.savingTable })}</p>}
                 {activePendingClose.runningWrite && <p>{t("queryExecution.closeDuringWriteDetail")}</p>}
-                {activePendingClose.dirtyTitles.length > 0 && <p>{activePendingClose.dirtyTitles.length === 1
-                  ? t("databaseWorkbench.dirtyCloseSingle", { value0: activePendingClose.dirtyTitles[0] })
+                {activePendingClose.dirtyTabs.length > 0 && <p>{activePendingClose.dirtyTabs.length === 1
+                  ? t("databaseWorkbench.dirtyCloseSingle", { value0: activePendingClose.dirtyTabs[0].title })
                   : t("databaseWorkbench.dirtyCloseMultiple", {
-                    value0: activePendingClose.dirtyTitles.length,
-                    value1: activePendingClose.dirtyTitles.join(", "),
+                    value0: activePendingClose.dirtyTabs.length,
+                    value1: activePendingClose.dirtyTabs.map((tab) => tab.title).join(", "),
                   })}</p>}
               </div>
               <div className="db-workbench-dialog-actions">
@@ -1057,13 +1030,13 @@ export function DatabaseWorkbench({
                 >
                   {t("databaseWorkbench.dirtyCloseCancel")}
                 </button>
-                <button
+                {activePendingClose.savingTable === undefined && <button
                   type="button"
                   className="ds-danger"
-                  onClick={confirmPendingClose}
+                  onClick={() => requestClose(activePendingClose.kind, activePendingClose.tabId, activePendingClose)}
                 >
                   {t("databaseWorkbench.dirtyCloseConfirm")}
-                </button>
+                </button>}
               </div>
             </section>
           </div>

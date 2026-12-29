@@ -1,6 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GitHubAccountSummary, GitHubRepoBinding } from "../../platform/github";
+import {
+  GITHUB_ACCOUNTS_CHANGED_EVENT,
+  type GitHubAccountSummary, type GitHubOAuthCompletion, type GitHubOAuthPollResponse,
+  type GitHubOAuthStartResponse, type GitHubRepoBinding,
+} from "../../platform/github";
+import { selectWorkspaceGeneration } from "../../platform/workspace-storage";
 import { GitHubIntegrationSettings } from "./GitHubIntegrationSettings";
 
 const githubMocks = vi.hoisted(() => ({
@@ -8,8 +13,9 @@ const githubMocks = vi.hoisted(() => ({
   githubDetectGhAccounts: vi.fn<() => Promise<GitHubAccountSummary[]>>(),
   githubSavePatAccount: vi.fn<(host: string, token: string) => Promise<GitHubAccountSummary>>(),
   githubRemoveAccount: vi.fn<(accountId: string) => Promise<void>>(),
-  githubOAuthStart: vi.fn(),
-  githubOAuthPoll: vi.fn(),
+  githubOAuthStart: vi.fn<typeof import("../../platform/github").githubOAuthStart>(),
+  githubOAuthPoll: vi.fn<typeof import("../../platform/github").githubOAuthPoll>(),
+  githubOAuthCancel: vi.fn<typeof import("../../platform/github").githubOAuthCancel>(),
   githubGetRepoBinding: vi.fn<(repoKey: string) => Promise<GitHubRepoBinding | null>>(),
   githubSetRepoBinding: vi.fn<(input: GitHubRepoBinding) => Promise<GitHubRepoBinding>>(),
   notifyGitHubAccountsChanged: vi.fn<() => void>(),
@@ -25,6 +31,7 @@ vi.mock("../../platform/github", async (importOriginal) => {
     githubRemoveAccount: githubMocks.githubRemoveAccount,
     githubOAuthStart: githubMocks.githubOAuthStart,
     githubOAuthPoll: githubMocks.githubOAuthPoll,
+    githubOAuthCancel: githubMocks.githubOAuthCancel,
     githubGetRepoBinding: githubMocks.githubGetRepoBinding,
     githubSetRepoBinding: githubMocks.githubSetRepoBinding,
     notifyGitHubAccountsChanged: githubMocks.notifyGitHubAccountsChanged,
@@ -51,9 +58,48 @@ const ghAccount: GitHubAccountSummary = {
   updatedAt: "2026-12-06T00:00:00Z",
 };
 
+const oauthAccount: GitHubAccountSummary = { ...patAccount, id: "oauth-account", login: "oauth-user", source: "oauth" };
+const started: GitHubOAuthStartResponse = {
+  attemptId: "attempt-1", userCode: "WDJB-MJHT", verificationUri: "https://github.com/login/device",
+  expiresIn: 900, interval: 5,
+};
+const authorized: GitHubOAuthCompletion = { status: "authorized", account: oauthAccount, interval: null };
+const cancelled: GitHubOAuthCompletion = { status: "cancelled", account: null, interval: null };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+async function settle(action: () => void) {
+  await act(async () => {
+    action();
+    await Promise.resolve();
+  });
+}
+
+function clickSignIn(name: "Start Browser Sign-In" | "Cancel Sign-In" | "Retry Cancellation") {
+  return settle(() => fireEvent.click(screen.getByRole("button", { name })));
+}
+
+async function inFlightSignIn() {
+  vi.useFakeTimers();
+  const poll = deferred<GitHubOAuthPollResponse>();
+  githubMocks.githubOAuthPoll.mockReturnValueOnce(poll.promise);
+  const ui = render(<GitHubIntegrationSettings offlineMode={false} />);
+  await clickSignIn("Start Browser Sign-In");
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(githubMocks.githubOAuthPoll).toHaveBeenCalledExactlyOnceWith(started.attemptId);
+  return { ui, poll };
+}
+
 describe("GitHubIntegrationSettings", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    githubMocks.githubOAuthStart.mockResolvedValue(started);
+    githubMocks.githubOAuthCancel.mockResolvedValue(cancelled);
     githubMocks.githubListAccounts.mockResolvedValue([]);
     githubMocks.githubDetectGhAccounts.mockResolvedValue([]);
     githubMocks.githubRemoveAccount.mockResolvedValue(undefined);
@@ -185,26 +231,9 @@ describe("GitHubIntegrationSettings", () => {
   it("runs OAuth device flow start and polls until authorized", async () => {
     vi.useFakeTimers();
 
-    const oauthAccount: GitHubAccountSummary = {
-      id: "acc_oauth_1",
-      host: "github.com",
-      login: "oauth-user",
-      source: "oauth",
-      scopes: ["repo"],
-      avatarUrl: null,
-      updatedAt: "2026-12-06T00:00:00Z",
-    };
-
     githubMocks.githubListAccounts
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([oauthAccount]);
-    githubMocks.githubOAuthStart.mockResolvedValueOnce({
-      deviceCode: "dev_code_1",
-      userCode: "WDJB-MJHT",
-      verificationUri: "https://github.com/login/device",
-      expiresIn: 900,
-      interval: 5,
-    });
     githubMocks.githubOAuthPoll
       .mockResolvedValueOnce({ status: "pending", account: null, interval: 5 })
       .mockResolvedValueOnce({ status: "authorized", account: oauthAccount, interval: null });
@@ -243,6 +272,184 @@ describe("GitHubIntegrationSettings", () => {
     expect(screen.getByText("Authorized as @oauth-user.")).toBeInTheDocument();
     expect(screen.getByText("@oauth-user")).toBeInTheDocument();
     expect(githubMocks.notifyGitHubAccountsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels before the first poll and waits for desktop confirmation without disconnecting an account", async () => {
+    vi.useFakeTimers();
+    const cancel = deferred<GitHubOAuthCompletion>();
+    githubMocks.githubListAccounts.mockResolvedValue([patAccount]);
+    githubMocks.githubOAuthCancel.mockReturnValueOnce(cancel.promise);
+    render(<GitHubIntegrationSettings offlineMode={false} />);
+    await clickSignIn("Start Browser Sign-In");
+    const button = screen.getByRole("button", { name: "Cancel Sign-In" });
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(screen.getByText("Cancelling sign-in…")).toBeVisible();
+    expect(screen.queryByText(started.userCode)).toBeNull();
+    expect(githubMocks.githubOAuthCancel).toHaveBeenCalledExactlyOnceWith(started.attemptId);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10000);
+      cancel.resolve(cancelled);
+    });
+    expect(screen.getByText("GitHub sign-in cancelled.")).toBeVisible();
+    expect(screen.getByText("@octocat")).toBeVisible();
+    expect(githubMocks.githubOAuthPoll).not.toHaveBeenCalled();
+    expect(githubMocks.githubRemoveAccount).not.toHaveBeenCalled();
+    expect(githubMocks.notifyGitHubAccountsChanged).not.toHaveBeenCalled();
+  });
+
+  it("ignores the old in-flight poll after confirmed cancellation and a new sign-in", async () => {
+    const { poll } = await inFlightSignIn();
+    await clickSignIn("Cancel Sign-In");
+    expect(screen.getByText("GitHub sign-in cancelled.")).toBeVisible();
+    githubMocks.githubOAuthStart.mockResolvedValueOnce({ ...started, attemptId: "new", userCode: "SECOND" });
+    githubMocks.githubOAuthPoll.mockResolvedValueOnce({ status: "pending", account: null, interval: 10 });
+    await clickSignIn("Start Browser Sign-In");
+    await act(async () => {
+      poll.resolve(cancelled);
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(githubMocks.githubOAuthPoll).toHaveBeenLastCalledWith("new");
+    expect(screen.getByText("SECOND")).toBeVisible();
+    expect(githubMocks.notifyGitHubAccountsChanged).not.toHaveBeenCalled();
+  });
+
+  it.each(["poll", "cancel"])("announces an already committed login once when %s responds first", async first => {
+    const cancel = deferred<GitHubOAuthCompletion>();
+    githubMocks.githubOAuthCancel.mockReturnValueOnce(cancel.promise);
+    githubMocks.githubListAccounts.mockResolvedValue([patAccount]);
+    const { poll } = await inFlightSignIn();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Sign-In" }));
+    await settle(() => { (first === "poll" ? poll : cancel).resolve(authorized); });
+    expect(screen.getByText(/Sign-in finished before cancellation.*@oauth-user/)).toBeVisible();
+    await settle(() => { (first === "poll" ? cancel : poll).resolve(authorized); });
+    expect(screen.getByText("@oauth-user")).toBeVisible();
+    expect(screen.getByText("@octocat")).toBeVisible();
+    expect(githubMocks.notifyGitHubAccountsChanged).toHaveBeenCalledTimes(1);
+    expect(githubMocks.githubRemoveAccount).not.toHaveBeenCalled();
+  });
+
+  it("allows retrying an unconfirmed cancellation without restarting the pending poll", async () => {
+    githubMocks.githubOAuthCancel.mockRejectedValueOnce(new Error("network::IPC unavailable"));
+    const { poll } = await inFlightSignIn();
+    await clickSignIn("Cancel Sign-In");
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not confirm cancellation. IPC unavailable");
+    await act(async () => {
+      poll.resolve({ status: "slow_down", account: null, interval: 3 });
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(githubMocks.githubOAuthPoll).toHaveBeenCalledTimes(1);
+    await clickSignIn("Retry Cancellation");
+    expect(githubMocks.githubOAuthCancel.mock.calls).toEqual([[started.attemptId], [started.attemptId]]);
+    expect(screen.getByText("GitHub sign-in cancelled.")).toBeVisible();
+    expect(githubMocks.notifyGitHubAccountsChanged).not.toHaveBeenCalled();
+  });
+
+  it("accepts the poll's confirmed login when the cancellation IPC failed", async () => {
+    githubMocks.githubOAuthCancel.mockRejectedValueOnce(new Error("IPC unavailable"));
+    const { poll } = await inFlightSignIn();
+    await clickSignIn("Cancel Sign-In");
+    expect(screen.getByRole("alert")).toBeVisible();
+    await settle(() => { poll.resolve(authorized); });
+    expect(screen.getByText(/Sign-in finished before cancellation.*@oauth-user/)).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(githubMocks.notifyGitHubAccountsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the original login if its desktop receipt expired before cancellation", async () => {
+    githubMocks.githubOAuthCancel.mockResolvedValueOnce({ status: "expired", account: null, interval: null });
+    const { poll } = await inFlightSignIn();
+    await clickSignIn("Cancel Sign-In");
+    expect(screen.getByText("Cancelling sign-in…")).toBeVisible();
+    await settle(() => poll.resolve(authorized));
+    expect(screen.getByText(/Sign-in finished before cancellation.*@oauth-user/)).toBeVisible();
+    expect(githubMocks.notifyGitHubAccountsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the confirmed account and feedback if the subsequent list refresh fails", async () => {
+    const { poll } = await inFlightSignIn();
+    githubMocks.githubListAccounts.mockRejectedValueOnce(new Error("Could not refresh"));
+    githubMocks.notifyGitHubAccountsChanged.mockImplementationOnce(() => {
+      window.dispatchEvent(new Event(GITHUB_ACCOUNTS_CHANGED_EVENT));
+    });
+    await settle(() => poll.resolve(authorized));
+    expect(screen.getByText("Authorized as @oauth-user.")).toBeVisible();
+    expect(screen.getByText("@oauth-user")).toBeVisible();
+    expect(githubMocks.githubListAccounts).toHaveBeenCalledTimes(2);
+    expect(githubMocks.notifyGitHubAccountsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["authorized", "failed"])("waits for the cancel decision after a rejected poll (%s)", async result => {
+    const cancel = deferred<GitHubOAuthCompletion>();
+    githubMocks.githubOAuthCancel.mockReturnValueOnce(cancel.promise);
+    const { poll } = await inFlightSignIn();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Sign-In" }));
+    await settle(() => { poll.reject(new Error("Could not save account")); });
+    expect(screen.getByText("Cancelling sign-in…")).toBeVisible();
+    await settle(() => {
+      if (result === "authorized") cancel.resolve(authorized);
+      else cancel.reject(new Error("Could not save account"));
+    });
+    if (result === "authorized") {
+      expect(screen.getByText(/Sign-in finished before cancellation.*@oauth-user/)).toBeVisible();
+      expect(githubMocks.notifyGitHubAccountsChanged).toHaveBeenCalledTimes(1);
+    } else {
+      expect(screen.getByRole("alert")).toHaveTextContent("Could not save account");
+      expect(githubMocks.notifyGitHubAccountsChanged).not.toHaveBeenCalled();
+    }
+    expect(screen.getByRole("button", { name: "Start Browser Sign-In" })).toBeEnabled();
+  });
+
+  it("cancels a late start after unmount without polling or interfering with a reopened section", async () => {
+    vi.useFakeTimers();
+    const start = deferred<GitHubOAuthStartResponse>();
+    githubMocks.githubOAuthStart.mockReturnValueOnce(start.promise);
+    const ui = render(<GitHubIntegrationSettings offlineMode={false} />);
+    await clickSignIn("Start Browser Sign-In");
+    ui.unmount();
+    render(<GitHubIntegrationSettings offlineMode={false} />);
+    await act(async () => {
+      start.resolve(started);
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    expect(githubMocks.githubOAuthCancel).toHaveBeenCalledExactlyOnceWith(started.attemptId);
+    expect(githubMocks.githubOAuthPoll).not.toHaveBeenCalled();
+    expect(githubMocks.notifyGitHubAccountsChanged).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Start Browser Sign-In" })).toBeEnabled();
+  });
+
+  it("notifies the reopened view of a late commit and discards the older account listing", async () => {
+    const cancel = deferred<GitHubOAuthCompletion>();
+    githubMocks.githubOAuthCancel.mockReturnValueOnce(cancel.promise);
+    const { ui, poll } = await inFlightSignIn();
+    ui.unmount();
+    expect(githubMocks.githubOAuthCancel).toHaveBeenCalledExactlyOnceWith(started.attemptId);
+    const list = deferred<GitHubAccountSummary[]>();
+    githubMocks.githubListAccounts.mockReturnValueOnce(list.promise).mockResolvedValue([oauthAccount]);
+    githubMocks.notifyGitHubAccountsChanged.mockImplementationOnce(() => {
+      window.dispatchEvent(new Event(GITHUB_ACCOUNTS_CHANGED_EVENT));
+    });
+    render(<GitHubIntegrationSettings offlineMode={false} />);
+    await settle(() => { cancel.resolve(authorized); });
+    await settle(() => { poll.resolve(authorized); list.resolve([]); });
+    expect(screen.getByText("@oauth-user")).toBeVisible();
+    expect(githubMocks.notifyGitHubAccountsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not broadcast a pre-reset login after the workspace changes", async () => {
+    const cancel = deferred<GitHubOAuthCompletion>();
+    githubMocks.githubOAuthCancel.mockReturnValueOnce(cancel.promise);
+    const { ui, poll } = await inFlightSignIn();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Sign-In" }));
+    ui.unmount();
+    expect(githubMocks.githubOAuthCancel).toHaveBeenCalledExactlyOnceWith(started.attemptId);
+    try {
+      selectWorkspaceGeneration("reset");
+      await settle(() => { poll.resolve(authorized); cancel.resolve(authorized); });
+      expect(githubMocks.notifyGitHubAccountsChanged).not.toHaveBeenCalled();
+    } finally {
+      selectWorkspaceGeneration(null);
+    }
   });
 
   it("allows binding a connected account to the active repository", async () => {
@@ -289,7 +496,7 @@ describe("GitHubIntegrationSettings", () => {
     });
 
     githubMocks.githubOAuthStart.mockResolvedValueOnce({
-      deviceCode: "dev_code_ghes",
+      attemptId: "ghes-attempt",
       userCode: "GHES-1234",
       verificationUri: "https://ghes.acme.internal/login/device",
       expiresIn: 900,
@@ -330,7 +537,6 @@ describe("GitHubIntegrationSettings", () => {
   });
 
   it("reloads repo binding and clears stale bound accountId on remove and accounts-changed event", async () => {
-    const { GITHUB_ACCOUNTS_CHANGED_EVENT } = await import("../../platform/github");
     githubMocks.githubListAccounts
       .mockResolvedValueOnce([patAccount, ghAccount])
       .mockResolvedValueOnce([ghAccount])

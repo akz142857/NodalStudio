@@ -24,6 +24,7 @@ import type {
   DiagramExportInput,
   DiagramExportReceipt,
   AiExplanation,
+  CloudResolution,
   CloudViewBundle,
   ChangeProvenance,
   CodeLineageLink,
@@ -69,6 +70,7 @@ import type {
   QueryExecutionResult,
   QueryHistoryEntry,
   GlobalReadOnlyStatus,
+  FactoryResetReceipt,
   WriteAuditLogEntry,
   SchemaChangeSet,
   SemanticBundle,
@@ -83,7 +85,7 @@ import type {
   RelationshipEndpoint,
   RelationshipValidation,
   SyncProjectInput,
-  SyncProjectResult,
+  SyncProjectOutcome,
   NodalStudioPlatform,
   CodeViewAction,
   CodeViewMenuState,
@@ -789,8 +791,8 @@ export class TauriPlatform implements NodalStudioPlatform {
     return Promise.resolve(null);
   }
 
-  syncProject(input: SyncProjectInput): Promise<SyncProjectResult> {
-    return invoke<SyncProjectResult>("sync_project", { input });
+  syncProject(input: SyncProjectInput, resolution?: CloudResolution): Promise<SyncProjectOutcome> {
+    return invoke<SyncProjectOutcome>("sync_project", { input, resolution: resolution ?? null });
   }
 
   compareEnvironmentSnapshots(
@@ -1021,9 +1023,14 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke("rotate_cloud_share", { input: { sourceId, shareId, expiresAt: expiresAt ?? null } });
   }
 
-  async factoryReset(confirmation: string): Promise<number> {
-    const affected = await invoke<number>("factory_reset", { input: { confirmation } });
-    discardLegacyAgentSnapshot();
-    return affected;
+  async factoryReset(confirmation: string): Promise<FactoryResetReceipt> {
+    const receipt = await invoke<FactoryResetReceipt>("factory_reset", { input: { confirmation } });
+    try {
+      discardLegacyAgentSnapshot();
+    } catch {
+      // A WebView storage failure must not hide a committed reset from the UI.
+      return { ...receipt, cacheCleanupFailed: true };
+    }
+    return receipt;
   }
 }

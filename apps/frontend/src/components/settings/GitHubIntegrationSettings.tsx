@@ -8,6 +8,7 @@ import {
   githubDetectGhAccounts,
   githubGetRepoBinding,
   githubListAccounts,
+  githubOAuthCancel,
   githubOAuthPoll,
   githubOAuthStart,
   githubRemoveAccount,
@@ -17,10 +18,13 @@ import {
   parseGitHubError,
   type GitHubAccountSource,
   type GitHubAccountSummary,
+  type GitHubOAuthCompletion,
+  type GitHubOAuthStartResponse,
   type GitHubRepoBinding,
   type GitRemoteInfo,
 } from "../../platform/github";
 import type { RuntimeInfo } from "../../platform/types";
+import { workspaceGeneration } from "../../platform/workspace-storage";
 import { ActionIcon } from "../ActionIcon";
 import { SelectRow, SettingsGroup, SettingsSection, TextRow } from "./SettingsControls";
 import "../github/github.css";
@@ -42,12 +46,71 @@ interface FeedbackState {
 }
 
 interface ActiveOAuthSession {
-  host: string;
-  clientId: string | null;
-  deviceCode: string;
+  attemptId: string;
   userCode: string;
   verificationUri: string;
   copied: boolean;
+  phase: "polling" | "cancelling" | "cancelFailed";
+}
+
+// The desktop serializes cancellation with committing a login. Either IPC
+// response can deliver that decision first, even after settings has closed.
+function pollDeviceSignIn(
+  { attemptId, interval }: GitHubOAuthStartResponse,
+  onFinish: (result: GitHubOAuthCompletion, cancellationRequested: boolean) => void,
+  onError: (error: unknown, retryCancellation: boolean) => void,
+) {
+  let phase: ActiveOAuthSession["phase"] | "finished" = "polling";
+  let timer: ReturnType<typeof setTimeout>;
+  let lastPoll: Promise<void> | undefined;
+  let pollFailure: { error: unknown } | undefined;
+
+  function finish(result: GitHubOAuthCompletion) {
+    if (phase === "finished") return;
+    const cancellationRequested = phase !== "polling";
+    phase = "finished";
+    onFinish(result, cancellationRequested);
+  }
+
+  function failPoll(error: unknown) {
+    if (phase === "finished") return;
+    if (phase === "cancelling") {
+      // A failed poll IPC alone cannot tell us what the cancel command observed.
+      pollFailure = { error };
+      return;
+    }
+    phase = "finished";
+    onError(error, false);
+  }
+
+  function schedule(seconds: number) {
+    if (phase !== "polling") return;
+    timer = setTimeout(() => {
+      lastPoll = githubOAuthPoll(attemptId).then((result) => {
+        if (result.status === "pending") schedule(result.interval ?? seconds);
+        else if (result.status === "slow_down") schedule(result.interval ?? seconds + 5);
+        else finish(result);
+      }, failPoll);
+    }, seconds > 0 ? Math.round(seconds * 1000) : 5000);
+  }
+
+  schedule(interval);
+  return () => {
+    if (phase === "finished" || phase === "cancelling") return;
+    phase = "cancelling";
+    clearTimeout(timer);
+    void githubOAuthCancel(attemptId).then(async result => {
+      // An unknown attempt also returns expired. Its saved receipt can age
+      // out while the original poll response is waiting for the UI to resume.
+      if (result.status === "expired" && lastPoll) await lastPoll;
+      finish(result);
+    }, (error: unknown) => {
+      if (phase === "finished") return;
+      phase = "cancelFailed";
+      if (pollFailure) failPoll(pollFailure.error);
+      else onError(error, true);
+    });
+  };
 }
 
 function sourceLabelKey(source: GitHubAccountSource) {
@@ -87,8 +150,8 @@ export function GitHubIntegrationSettings({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
 
-  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pollRunIdRef = useRef(0);
+  const cancelAttemptRef = useRef<(() => void) | null>(null);
+  const accountRequestRef = useRef(0);
   const mountedRef = useRef(true);
   const activeRepoKeyRef = useRef(activeRepoKey);
   useEffect(() => {
@@ -108,16 +171,10 @@ export function GitHubIntegrationSettings({
     [translateEvent],
   );
 
-  const clearPollTimer = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  }, []);
-
   const reloadAccounts = useCallback(async () => {
+    const request = ++accountRequestRef.current;
     const list = await githubListAccounts();
-    if (mountedRef.current) {
+    if (mountedRef.current && request === accountRequestRef.current) {
       setAccounts(list);
     }
     return list;
@@ -150,7 +207,7 @@ export function GitHubIntegrationSettings({
       } catch (error) {
         if (!mountedRef.current) return;
         const parsed = formatGitHubError(error);
-        setFeedback({ kind: "error", text: parsed.message });
+        setFeedback(previous => previous ?? { kind: "error", text: parsed.message });
       }
     };
     void load(false);
@@ -160,11 +217,10 @@ export function GitHubIntegrationSettings({
     window.addEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, onChanged);
     return () => {
       mountedRef.current = false;
-      pollRunIdRef.current += 1;
-      clearPollTimer();
+      cancelAttemptRef.current?.();
       window.removeEventListener(GITHUB_ACCOUNTS_CHANGED_EVENT, onChanged);
     };
-  }, [clearPollTimer, formatGitHubError, reloadAccounts, reloadRepoBinding]);
+  }, [formatGitHubError, reloadAccounts, reloadRepoBinding]);
 
   useEffect(() => {
     if (!activeRepoKey) {
@@ -223,75 +279,11 @@ export function GitHubIntegrationSettings({
     [onOpenUrl],
   );
 
-  const cancelOAuth = useCallback(() => {
-    pollRunIdRef.current += 1;
-    clearPollTimer();
-    setOauthSession(null);
-  }, [clearPollTimer]);
-
-  const startOAuthPolling = useCallback(
-    (
-      runId: number,
-      host: string,
-      deviceCode: string,
-      clientId: string | null,
-      initialIntervalSeconds: number,
-    ) => {
-      const scheduleNext = (intervalSeconds: number) => {
-        clearPollTimer();
-        const delayMs = intervalSeconds > 0 ? Math.round(intervalSeconds * 1000) : 5000;
-        pollTimerRef.current = setTimeout(() => {
-          void (async () => {
-            if (!mountedRef.current || pollRunIdRef.current !== runId) return;
-            try {
-              const response = await githubOAuthPoll(host, deviceCode, clientId);
-              if (!mountedRef.current || pollRunIdRef.current !== runId) return;
-              if (response.status === "authorized") {
-                setOauthSession(null);
-                await reloadAccounts();
-                void invalidateAllGitHubSync(queryClient);
-                notifyGitHubAccountsChanged();
-                if (!mountedRef.current) return;
-                setFeedback({
-                  kind: "ok",
-                  text: translateEvent("settings.github.oauthAuthorized", {
-                    login: response.account?.login ?? "",
-                  }),
-                });
-                return;
-              }
-              if (response.status === "pending") {
-                scheduleNext(response.interval ?? intervalSeconds);
-                return;
-              }
-              if (response.status === "slow_down") {
-                scheduleNext(response.interval ?? intervalSeconds + 5);
-                return;
-              }
-              setOauthSession(null);
-              setFeedback({
-                kind: "error",
-                text: response.status === "expired"
-                  ? translateEvent("settings.github.oauthExpired")
-                  : translateEvent("settings.github.oauthDenied"),
-              });
-            } catch (error) {
-              if (!mountedRef.current || pollRunIdRef.current !== runId) return;
-              const parsed = formatGitHubError(error);
-              setOauthSession(null);
-              setFeedback({
-                kind: "error",
-                text: parsed.message,
-                ssoUrl: parsed.code === "sso_required" ? parsed.ssoUrl : undefined,
-              });
-            }
-          })();
-        }, delayMs);
-      };
-      scheduleNext(initialIntervalSeconds);
-    },
-    [clearPollTimer, formatGitHubError, queryClient, reloadAccounts, translateEvent],
-  );
+  function cancelOAuth() {
+    setFeedback(null);
+    setOauthSession(prev => prev && { ...prev, phase: "cancelling" });
+    cancelAttemptRef.current?.();
+  }
 
   async function handleDetectGh() {
     if (offlineMode || ghCliUnavailable) return;
@@ -389,22 +381,60 @@ export function GitHubIntegrationSettings({
     if (offlineMode) return;
     const host = oauthHost.trim() || "github.com";
     const clientId = oauthClientId.trim() || null;
+    const generation = workspaceGeneration();
     setBusyAction("oauth-start");
     setFeedback(null);
     try {
       const started = await githubOAuthStart(host, clientId);
-      if (!mountedRef.current) return;
-      const runId = pollRunIdRef.current + 1;
-      pollRunIdRef.current = runId;
+      if (!mountedRef.current || generation !== workspaceGeneration()) {
+        // No poll was sent so this attempt cannot have committed a login.
+        void githubOAuthCancel(started.attemptId).catch(() => {});
+        return;
+      }
       setOauthSession({
-        host,
-        clientId,
-        deviceCode: started.deviceCode,
+        attemptId: started.attemptId,
         userCode: started.userCode,
         verificationUri: started.verificationUri,
         copied: false,
+        phase: "polling",
       });
-      startOAuthPolling(runId, host, started.deviceCode, clientId, started.interval);
+      cancelAttemptRef.current = pollDeviceSignIn(started, (result, cancellationRequested) => {
+        cancelAttemptRef.current = null;
+        if (mountedRef.current) setOauthSession(null);
+        if (generation !== workspaceGeneration()) return;
+        if (result.status === "authorized") {
+          const { account } = result;
+          if (mountedRef.current) {
+            // A list refresh can fail or complete out of order. Keep the
+            // confirmed account visible and notify other views independently.
+            accountRequestRef.current++;
+            setAccounts(prev => [account, ...prev.filter(item => item.id !== account.id)]);
+            setFeedback({
+              kind: "ok",
+              text: translateEvent(cancellationRequested
+                ? "settings.github.oauthAlreadyAuthorized"
+                : "settings.github.oauthAuthorized", { login: account.login }),
+            });
+          }
+          void invalidateAllGitHubSync(queryClient);
+          notifyGitHubAccountsChanged();
+        } else if (mountedRef.current) {
+          setFeedback(result.status === "cancelled"
+            ? { kind: "ok", text: translateEvent("settings.github.oauthCancelled") }
+            : { kind: "error", text: translateEvent(result.status === "expired"
+              ? "settings.github.oauthExpired" : "settings.github.oauthDenied") });
+        }
+      }, (error, retryCancellation) => {
+        if (!retryCancellation) cancelAttemptRef.current = null;
+        if (!mountedRef.current || generation !== workspaceGeneration()) return;
+        setOauthSession(prev => retryCancellation && prev ? { ...prev, phase: "cancelFailed" } : null);
+        const parsed = formatGitHubError(error);
+        setFeedback({
+          kind: "error",
+          text: retryCancellation ? translateEvent("settings.github.oauthCancelFailed", { message: parsed.message }) : parsed.message,
+          ssoUrl: parsed.code === "sso_required" ? parsed.ssoUrl : undefined,
+        });
+      });
     } catch (error) {
       if (!mountedRef.current) return;
       const rawParsed = parseGitHubError(error);
@@ -426,7 +456,7 @@ export function GitHubIntegrationSettings({
     try {
       await navigator.clipboard?.writeText(oauthSession.userCode);
       if (mountedRef.current) {
-        setOauthSession((prev) => (prev ? { ...prev, copied: true } : null));
+        setOauthSession(prev => prev?.attemptId === oauthSession.attemptId ? { ...prev, copied: true } : prev);
       }
     } catch {
       // Clipboard may be unavailable in restricted contexts.
@@ -632,32 +662,38 @@ export function GitHubIntegrationSettings({
         />
         {oauthSession ? (
           <div className="github-settings-oauth-card" role="status">
-            <p className="github-settings-note">
-              {t("settings.github.oauthCodePrompt", { code: oauthSession.userCode })}
-            </p>
-            <div className="github-settings-oauth-code-row">
-              <code className="github-settings-oauth-code">{oauthSession.userCode}</code>
-              <Button size="small" onClick={() => void handleCopyOAuthCode()}>
-                <ActionIcon name={oauthSession.copied ? "check" : "copy"} />
-                <span>{oauthSession.copied ? t("codeReview.copied") : t("settings.github.oauthCopyCode")}</span>
-              </Button>
-              <a
-                className="github-settings-oauth-link"
-                href={oauthSession.verificationUri}
-                target="_blank"
-                rel="noreferrer"
-                onClick={(event) => handleExternalLinkClick(event, oauthSession.verificationUri)}
-              >
-                <span>{t("settings.github.oauthOpenBrowser")}</span>
-                <ActionIcon name="externalLink" />
-              </a>
-            </div>
+            {oauthSession.phase === "polling" && (
+              <>
+                <p className="github-settings-note">
+                  {t("settings.github.oauthCodePrompt", { code: oauthSession.userCode })}
+                </p>
+                <div className="github-settings-oauth-code-row">
+                  <code className="github-settings-oauth-code">{oauthSession.userCode}</code>
+                  <Button size="small" onClick={() => void handleCopyOAuthCode()}>
+                    <ActionIcon name={oauthSession.copied ? "check" : "copy"} />
+                    <span>{oauthSession.copied ? t("codeReview.copied") : t("settings.github.oauthCopyCode")}</span>
+                  </Button>
+                  <a
+                    className="github-settings-oauth-link"
+                    href={oauthSession.verificationUri}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(event) => handleExternalLinkClick(event, oauthSession.verificationUri)}
+                  >
+                    <span>{t("settings.github.oauthOpenBrowser")}</span>
+                    <ActionIcon name="externalLink" />
+                  </a>
+                </div>
+              </>
+            )}
             <div className="github-settings-oauth-code-row">
               <span className="github-settings-oauth-status">
-                {t("settings.github.oauthPolling")}
+                {oauthSession.phase === "cancelling" ? t("settings.github.oauthCancelling")
+                  : oauthSession.phase === "cancelFailed" ? t("settings.github.oauthPollingStopped")
+                  : t("settings.github.oauthPolling")}
               </span>
-              <Button size="small" variant="ghost" onClick={cancelOAuth}>
-                {t("settings.github.oauthCancel")}
+              <Button size="small" variant="ghost" busy={oauthSession.phase === "cancelling"} onClick={cancelOAuth}>
+                {oauthSession.phase === "cancelFailed" ? t("settings.github.oauthRetryCancel") : t("settings.github.oauthCancel")}
               </Button>
             </div>
           </div>

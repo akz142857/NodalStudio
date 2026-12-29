@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
+import type { CodeReviewGit } from "../../platform/code-review";
 import type {
   BlastRadiusNode,
   CodeGraphPlatform,
@@ -12,9 +13,28 @@ import "./CodeBlastRadiusSection.css";
 export interface CodeReviewCrossLayerImpactProps {
   codeGraph?: CodeGraphPlatform;
   projectId?: string | null;
+  git?: CodeReviewGit | null;
   sourceId?: string | null;
   snapshotId?: string | null;
   onOpenLocation?: (path: string, line?: number | null) => void;
+}
+
+function upstreamCallers(blast: CrossLayerBlastRadiusResult): BlastRadiusNode[] {
+  // The diff graph also follows callees to find tables. Depth alone cannot tell
+  // those nodes apart from callers, including when the two traversals overlap.
+  const codeNodes = blast.nodes.filter((node) => node.kind === "symbol" || node.kind === "file");
+  const incoming = new Map<string, string[]>();
+  for (const { from, to, edgeKind } of blast.edges) {
+    if (edgeKind !== "calls") continue;
+    const callers = incoming.get(to);
+    if (callers) callers.push(from);
+    else incoming.set(to, [from]);
+  }
+  const reached = new Set(codeNodes.filter((node) => node.depth === 0).map((node) => node.id));
+  for (const id of reached) {
+    for (const caller of incoming.get(id) ?? []) reached.add(caller);
+  }
+  return codeNodes.filter((node) => node.depth > 0 && node.relPath && reached.has(node.id));
 }
 
 function resolveTierBadge(
@@ -32,6 +52,7 @@ function resolveTierBadge(
 export function CodeReviewCrossLayerImpact({
   codeGraph,
   projectId,
+  git,
   sourceId,
   snapshotId,
   onOpenLocation,
@@ -56,6 +77,10 @@ export function CodeReviewCrossLayerImpact({
 
   const requestKey = JSON.stringify([
     projectId ?? null,
+    // A branch switch or commit within one checkout keeps the same session ID.
+    git?.branch,
+    git?.head,
+    git?.indexRevision,
     sourceId ?? null,
     snapshotId ?? null,
     refreshNonce,
@@ -109,15 +134,7 @@ export function CodeReviewCrossLayerImpact({
     };
   }, [expanded, codeGraph, projectId, sourceId, snapshotId, requestKey, t]);
 
-  const callerNodes = useMemo<BlastRadiusNode[]>(() => {
-    if (!blast) return [];
-    return blast.nodes.filter(
-      (node) =>
-        (node.kind === "symbol" || node.kind === "file") &&
-        node.depth > 0 &&
-        Boolean(node.relPath),
-    );
-  }, [blast]);
+  const callerNodes = useMemo(() => blast ? upstreamCallers(blast) : [], [blast]);
 
   if (!codeGraph || !projectId || !sourceId) {
     return null;

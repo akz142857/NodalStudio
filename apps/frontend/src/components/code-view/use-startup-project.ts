@@ -1,3 +1,4 @@
+import { workspaceStorage, workspaceGeneration } from "../../platform/workspace-storage";
 import { useEffect, useMemo } from "react";
 import { useMutation, useQueryClient, type QueryClient, type UseQueryResult } from "@tanstack/react-query";
 import type { CodeProjectCatalog, CodeProjectLibrary, CodeReviewProject, CodeSavedProject, CodeSavedProjectGroup } from "../../platform/code-review";
@@ -9,7 +10,7 @@ export const projectMutationScope = { id: "code-review-active-project" };
 
 function readLastProjectId(): string | undefined {
   try {
-    const value = window.localStorage.getItem(lastProjectIdKey)?.trim();
+    const value = workspaceStorage.getItem(lastProjectIdKey)?.trim();
     return value || undefined;
   } catch {
     return undefined;
@@ -20,7 +21,7 @@ function writeLastProjectId(id: string | undefined) {
   try {
     if (id) {
       if (readLastProjectId() === id) return;
-      window.localStorage.setItem(lastProjectIdKey, id);
+      workspaceStorage.setItem(lastProjectIdKey, id);
       syncWorkspaceRecordInBackground({
         entityType: "user_preference",
         scopeKey: "global",
@@ -28,7 +29,7 @@ function writeLastProjectId(id: string | undefined) {
         payloadJson: JSON.stringify({ value: id }),
       });
     } else {
-      window.localStorage.removeItem(lastProjectIdKey);
+      workspaceStorage.removeItem(lastProjectIdKey);
       deleteWorkspaceRecordInBackground("user_preference", "global", lastProjectIdKey);
     }
   } catch { /* ignore storage errors */ }
@@ -63,6 +64,7 @@ export function useStartupProject(
   onRestored?: () => void,
 ) {
   const client = useQueryClient();
+  const generation = workspaceGeneration();
   const entries = catalog.data?.projects;
   const savedProjects = useMemo(() => {
     if (!entries) return [];
@@ -76,12 +78,12 @@ export function useStartupProject(
     scope: projectMutationScope,
     mutationFn: async (projects: CodeProjectLibrary) => {
       // Check again inside the same queue as manual project changes.
-      if (initialized.has(client)) return;
+      if (initialized.has(client) || generation !== workspaceGeneration()) return;
       initialized.add(client);
       const first = firstSavedProject(savedProjects, catalog.data?.groups ?? []);
       if (!first) return;
       await hydrateWorkspaceRecordsFromSqlite();
-      const stillEmpty = () => client.getQueryData(codeReviewKeys.current) === null;
+      const stillEmpty = () => generation === workspaceGeneration() && client.getQueryData(codeReviewKeys.current) === null;
       if (!stillEmpty()) return;
       const id = readLastProjectId();
       const target = savedProjects.find(entry => entry.id === id) ?? first;
@@ -92,9 +94,9 @@ export function useStartupProject(
       }
     },
     onSuccess: async opened => {
-      if (!opened || client.getQueryData(codeReviewKeys.current) !== null) return;
+      if (!opened || generation !== workspaceGeneration() || client.getQueryData(codeReviewKeys.current) !== null) return;
       await client.cancelQueries({ queryKey: codeReviewKeys.current, exact: true });
-      if (client.getQueryData(codeReviewKeys.current) !== null) return;
+      if (generation !== workspaceGeneration() || client.getQueryData(codeReviewKeys.current) !== null) return;
       client.setQueryData(codeReviewKeys.current, opened);
       await client.invalidateQueries({ queryKey: codeReviewKeys.projects });
     },

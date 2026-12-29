@@ -34,7 +34,7 @@ impl From<&RunningTunnel> for SessionInfo {
     fn from(run: &RunningTunnel) -> Self {
         Self {
             id: run.access.id,
-            rule_ids: run.rule_ids.clone(),
+            rule_ids: vec![run.access.rule.id],
             state: run.state,
             connected_at: run.connected_at,
             authenticated_key: run.authenticated_key.clone(),
@@ -44,19 +44,19 @@ impl From<&RunningTunnel> for SessionInfo {
 
 pub(super) struct SessionAccess {
     pub(super) id: Uuid,
-    rules: Vec<PortForwardRule>,
+    pub(super) rule: PortForwardRule,
     logs: mpsc::Sender<oneshot::Sender<Vec<String>>>,
     probes: Arc<Semaphore>,
 }
 
 impl SessionAccess {
     pub(super) fn new(
-        rules: &[PortForwardRule],
+        rule: PortForwardRule,
         logs: mpsc::Sender<oneshot::Sender<Vec<String>>>,
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
-            rules: rules.to_vec(),
+            rule,
             logs,
             probes: Arc::new(Semaphore::new(1)),
         }
@@ -217,12 +217,10 @@ pub(crate) async fn ops_probe_tunnel(
     }
     ensure_online(&app).await.map_err(|_| "offline")?;
     let (rule, cancel, _permit) = with_session(&state, host_id, session_id, |run| {
-        let rule = run
-            .access
-            .rules
-            .iter()
-            .find(|r| r.id == rule_id)
-            .ok_or(CHANGED)?;
+        let rule = &run.access.rule;
+        if rule.id != rule_id {
+            return Err(CHANGED.into());
+        }
         let permit = run
             .access
             .probes

@@ -384,7 +384,7 @@ describe("project-native Codex conversations", () => {
         tool: "codex", model: null });
     }
     state.view = state.current = state.topics[0].id;
-    query.setQueryData(["agent-discussion", "repo", main], store);
+    query.setQueryData(["agent-discussion", "repo", main, null], store);
     render(workspace(project(main), query));
     fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     const input = await screen.findByRole("textbox", { name: "Message the Lead" });
@@ -517,7 +517,7 @@ describe("project-native Codex conversations", () => {
           expect(action.evidenceSpan).toBeDefined();
         }
         await saveAgentTask(task);
-        const topic = query.getQueryData<Awaited<ReturnType<typeof loadDiscussion>>>(["agent-discussion", "repo", main])!.snapshot().current;
+        const topic = query.getQueryData<Awaited<ReturnType<typeof loadDiscussion>>>(["agent-discussion", "repo", main, null])!.snapshot().current;
         pipelineFixture = { ...pipeline, leadRequests: [{ proposal, topic,
           taskId: task.id, taskRevision: 1, revision: 1, plan: null, version: null, state: "pending" }] };
         return { taskId: task.id };

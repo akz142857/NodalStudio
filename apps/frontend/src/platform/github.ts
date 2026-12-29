@@ -161,18 +161,20 @@ export interface GitHubPackagingStatus {
 }
 
 export interface GitHubOAuthStartResponse {
-  deviceCode: string;
+  attemptId: string;
   userCode: string;
   verificationUri: string;
   expiresIn: number;
   interval: number;
 }
 
-export interface GitHubOAuthPollResponse {
-  status: "pending" | "slow_down" | "authorized" | "expired" | "denied";
-  account: GitHubAccountSummary | null;
-  interval: number | null;
-}
+export type GitHubOAuthCompletion =
+  | { status: "authorized"; account: GitHubAccountSummary; interval: null }
+  | { status: "cancelled" | "expired" | "denied"; account: null; interval: null };
+
+export type GitHubOAuthPollResponse = GitHubOAuthCompletion
+  | { status: "pending"; account: null; interval: number | null }
+  | { status: "slow_down"; account: null; interval: number | null };
 
 export interface GitHubManagedWorktreeRecord {
   repoKey: string;
@@ -414,16 +416,12 @@ export function githubOAuthStart(host: string, clientId?: string | null): Promis
   return invoke<GitHubOAuthStartResponse>("github_oauth_start", { host, clientId: clientId ?? null });
 }
 
-export function githubOAuthPoll(
-  host: string,
-  deviceCode: string,
-  clientId?: string | null,
-): Promise<GitHubOAuthPollResponse> {
-  return invoke<GitHubOAuthPollResponse>("github_oauth_poll", {
-    host,
-    deviceCode,
-    clientId: clientId ?? null,
-  });
+export function githubOAuthPoll(attemptId: string): Promise<GitHubOAuthPollResponse> {
+  return invoke<GitHubOAuthPollResponse>("github_oauth_poll", { attemptId });
+}
+
+export function githubOAuthCancel(attemptId: string): Promise<GitHubOAuthCompletion> {
+  return invoke<GitHubOAuthCompletion>("github_oauth_cancel", { attemptId });
 }
 
 export function githubGetRepoBinding(repoKey: string): Promise<GitHubRepoBinding | null> {

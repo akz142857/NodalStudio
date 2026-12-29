@@ -137,7 +137,7 @@ import type {
 } from "./platform";
 import { defaultEffectiveSettings } from "./platform";
 import { migrateLegacySettings } from "./settings-migration";
-import { hydrateWorkspaceRecordsFromSqlite, rehydrateWorkspaceRecordsFromSqlite } from "./platform/workspace-records";
+import { hydrateWorkspaceRecordsFromSqlite, rehydrateWorkspaceRecordsFromSqlite, resetWorkspaceStorage } from "./platform/workspace-records";
 import { useAvailableUpdate } from "./components/settings/use-available-update";
 import { UpdateBanner } from "./components/settings/UpdateBanner";
 import { isQuietHours, useUpgradeCelebration } from "./components/settings/use-upgrade-celebration";
@@ -634,6 +634,7 @@ export function App() {
   const [globalUnlockOpen, setGlobalUnlockOpen] = useState(false);
   const [globalReadOnlyBusy, setGlobalReadOnlyBusy] = useState(false);
   const [globalReadOnlyError, setGlobalReadOnlyError] = useState<string>();
+  const [resetWarning, setResetWarning] = useState<string>();
   const hasGlobalReadOnlyApi = runtime.data?.kind === "desktop" && typeof platform.getGlobalDatabaseReadOnly === "function";
   const globalReadOnlyQuery = useQuery({
     queryKey: ["global-database-read-only"],
@@ -2126,13 +2127,9 @@ export function App() {
   const systemFiles = useSystemFiles(hasCodeWorkspace ? platform.codeReview : undefined, codeVisible, openCodeReview);
   function handleOpenCodeLocation(target: CodeGraphLocationTarget) {
     if (!hasCodeWorkspace) return;
-    const currentProject = queryClient.getQueryData<CodeReviewProject | null>(codeReviewKeys.current) ?? activeCodeProject.data;
-    const resolvedProjectId =
-      currentProject && (target.projectId === currentProject.id || target.projectId === currentProject.savedProjectId)
-        ? currentProject.id
-        : target.projectId;
+    if (queryClient.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)?.id !== target.projectId) return;
     setCodeFileOpenRequest({
-      projectId: resolvedProjectId,
+      projectId: target.projectId,
       path: target.path,
       position:
         target.line !== null && target.line !== undefined && Number.isFinite(target.line)
@@ -2896,7 +2893,13 @@ export function App() {
     />
     <main inert={ddlPreviewOpen || globalNote.fullscreen || undefined} aria-hidden={ddlPreviewOpen || globalNote.fullscreen || undefined}
       className="app-shell" onContextMenu={globalNote.contextMenu}>
-      {auditFailure || receipt ? <aside className="workspace-receipts">
+      {auditFailure || receipt || resetWarning ? <aside className="workspace-receipts">
+        {resetWarning && <div className="workspace-receipt-item" role="alert" data-tone="error">
+          <ActionIcon name="error" />
+          <span className="workspace-receipt-text">{resetWarning}</span>
+          <IconButton icon="close" className="workspace-receipt-close" label={t("business.dismiss")}
+            floatingTooltip={t("business.dismiss")} onClick={() => setResetWarning(undefined)} />
+        </div>}
         {auditFailure && <div className="workspace-receipt-item" role="alert" data-tone="error">
           <ActionIcon name="error" />
           <span className="workspace-receipt-text">
@@ -3616,6 +3619,7 @@ export function App() {
             <LocalAdaptationEnabled.Provider value={liveAdaptation}>
             <Suspense fallback={agentsVisible ? <div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div> : null}>
               <AgentsWorkspace
+                key={agentResetVersion}
                 nativeSessionsEnabled={runtime.data?.kind === "desktop" && runtime.data.distribution !== "macAppStore"}
                 codeReview={platform.codeReview}
                 terminal={hasTerminalWorkspace ? platform.terminal : undefined}
@@ -3846,7 +3850,7 @@ export function App() {
                 }} /> : null}
               {modelMode === "changes" && reviewView === "review" && snapshot ? (
                 runtime.data?.kind === "desktop" && !historyPreview ? <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}><ChangeReviewWorkspace platform={platform} sourceId={snapshot.sourceId} revision={JSON.stringify([snapshot.id, activeProfile?.updatedAt, reviewRefresh, semantics])} onChanged={refreshSemantics} onRefresh={() => void refreshActive()}
-                  codeProjectId={activeCodeProject.data?.savedProjectId ?? activeCodeProject.data?.id ?? null}
+                  codeProjectId={codeProjectId}
                   onOpenCodeLocation={hasCodeWorkspace ? handleOpenCodeLocation : undefined}
                   onOntologyClosed={() => void queryClient.resetQueries({ queryKey: ontologyDefinitionsKey({ sourceId: snapshot.sourceId }) })}
                   snapshot={ontologyRequiresNewerMySql ? undefined : ontologySnapshot} initialView={reviewEntryView}
@@ -4074,7 +4078,7 @@ export function App() {
             historyPreview={historyPreview}
             onOpenQuery={querySupported && !historyPreview && !historicalSelection ? openTableInQuery : undefined}
             onAskAgent={desktopShortcuts && !historyPreview && !historicalSelection ? (table) => askAgentAboutTables([table.key], "model") : undefined}
-            codeProjectId={activeCodeProject.data?.savedProjectId ?? activeCodeProject.data?.id ?? null}
+            codeProjectId={codeProjectId}
             onOpenCodeLocation={hasCodeWorkspace ? handleOpenCodeLocation : undefined}
             onOpenSettings={openSettings}
             onSelectSnapshot={handleHistorySnapshot}
@@ -4155,15 +4159,33 @@ export function App() {
             setGlobalUnlockOpen(true);
           }}
           onDataSourcesChanged={refreshDataSources}
-          onFactoryReset={() => {
+          onFactoryReset={(reset) => {
+            const workspaceCleared = resetWorkspaceStorage(reset.workspaceResetGeneration);
+            globalNote.reset();
+            queryClient.removeQueries({
+              predicate: ({ queryKey: [name] }) => typeof name === "string" && (
+                name.startsWith("local-agent-") || name.startsWith("native-agent-")
+                || name === "native-history-bookmark" || name === "agent-discussion"
+                || name === "command-palette-agent-sessions" || name === "docs-conversations"
+                || name === "compare-worktrees-diff"
+              ),
+            });
+            let cacheCleanupFailed = reset.cacheCleanupFailed || !workspaceCleared;
+            // Ignore startup captures and saved snapshots requested before the reset.
+            beginSourceOpen();
+            clearOpenDatabase();
+            setGlobalUnlockOpen(false);
+            setGlobalReadOnlyError(undefined);
+            void queryClient.cancelQueries({ queryKey: ["global-database-read-only"] });
+            queryClient.setQueryData(["global-database-read-only"], { enabled: true, enforcedByPolicy: false });
+            setActiveConnectionId(undefined);
+            queryClient.removeQueries({ queryKey: codeReviewKeys.all });
+            queryClient.setQueryData(codeReviewKeys.current, null);
             saveStoredOrchestrationByRepo({});
-            try {
-              window.localStorage.removeItem("nodalstudio.agents.providerSessions.v1");
-            } catch {
-              // Ignore storage unavailable errors.
-            }
             agentInbox.reset();
             setAgentPromptRequest(undefined);
+            setOpenAgentConversation(null);
+            setDocOffer(current => current?.draft?.conversation ? undefined : current);
             setReceipt(undefined);
             setAgentsMounted(false);
             setAgentPresenceStore(createAgentPresenceStore());
@@ -4173,24 +4195,24 @@ export function App() {
             notifySemanticStatusChanged();
             clearWorkingSet();
             queryClient.removeQueries({ queryKey: ["personal-search-aliases"] });
-            clearQuerySessions();
+            if (!clearQuerySessions()) cacheCleanupFailed = true;
             clearSavedQueries();
             workbenchStore.getState().clearAll();
             setSavedQueryCatalog(undefined);
             clearTableDataPreferences();
             resizeRowPanel(DEFAULT_ROW_PANEL_WIDTH);
-            setModelSubView("er");
             setMode("explore");
-            setPreflightOpen(false);
             setPreflightMounted(false);
             setRelationshipSearches({});
-            setSnapshot(undefined);
-            setChangeSet(undefined);
-            setSelectedTable(undefined);
-            setLocateRequest(undefined);
-            setSemantics(emptySemantics);
             setDataSources([]);
             setSettings(defaultEffectiveSettings());
+            const warnings = [];
+            if (reset.pendingCredentialCleanup) warnings.push(t("settings.factoryResetCredentialsPending"));
+            if (reset.pendingGithubCleanup) warnings.push(t("settings.factoryResetGithubPending"));
+            if (reset.pendingMcpCleanup) warnings.push(t("settings.factoryResetMcpPending"));
+            if (warnings.length) warnings.push(t("settings.factoryResetRetry"));
+            if (cacheCleanupFailed) warnings.push(t("settings.factoryResetCacheWarning"));
+            setResetWarning(warnings.length ? [t("settings.factoryResetCommitted"), ...warnings].join(" ") : undefined);
             closeSettings();
             return Promise.resolve();
           }}

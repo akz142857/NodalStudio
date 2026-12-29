@@ -9,6 +9,40 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 #[path = "knowledge_http_acceptance.rs"]
 mod http_acceptance;
+// Exercise the same transactional import as a Keep Remote response.
+async fn apply_remote_cloud_bundle(
+    store: &LocalSnapshotStore,
+    source: Uuid,
+    bundle: &CloudSyncBundle,
+) -> Result<(), String> {
+    let mut settings = store.get_data_source_settings(source).await.unwrap();
+    settings.cloud.project_id = bundle.project_id.to_string();
+    settings.cloud.sync_snapshots = true;
+    store.save_data_source_settings(&settings).await.unwrap();
+    let mut local = bundle.clone();
+    local.base_version = settings.cloud.base_version;
+    local.annotations = store.list_annotations(source).await.unwrap();
+    local.collections = Some(settings_model::CloudCollections {
+        annotations: true,
+        ..Default::default()
+    });
+    store
+        .commit_cloud_sync(
+            source,
+            &[],
+            local.base_version + 1,
+            &Utc::now().to_rfc3339(),
+            Some(snapshot_store::cloud::CloudCommit {
+                expected: &settings.cloud,
+                effective: &settings.cloud,
+                local: &local,
+                incoming: Some(bundle),
+            }),
+        )
+        .await
+        .map_err(safe_store_error)?;
+    Ok(())
+}
 fn model(source: Uuid) -> DatabaseSnapshot {
     let mut snapshot = DatabaseSnapshot::new(
         source,
@@ -119,6 +153,7 @@ async fn receive(
             logical_relationships: vec![],
             layout: None,
             project_settings: None,
+            collections: None,
             base_version: 0,
         };
         let json = serde_json::to_string(&bundle).unwrap();
@@ -358,17 +393,14 @@ async fn legacy_change_and_domain_requests_never_serialize_confirmed_team_text()
     }
 }
 
-#[tokio::test]
-async fn failed_candidate_introspection_does_not_replace_profile_or_invalidate_confirmation() {
-    let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
-    let snapshot = model(Uuid::new_v4());
-    let original = DataSourceProfile {
+fn original_profile(source_id: Uuid) -> DataSourceProfile {
+    DataSourceProfile {
         server_source_id: None,
         connection_sync: None,
         environment: None,
         read_only_lock: false,
         sqlite: None,
-        id: snapshot.source_id,
+        id: source_id,
         display_name: "Original".into(),
         host: "old.example".into(),
         port: 5432,
@@ -379,7 +411,14 @@ async fn failed_candidate_introspection_does_not_replace_profile_or_invalidate_c
         security: schema_model::ConnectionSecurity::default(),
         created_at: Utc::now(),
         updated_at: Utc::now(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn failed_candidate_introspection_does_not_replace_profile_or_invalidate_confirmation() {
+    let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+    let snapshot = model(Uuid::new_v4());
+    let original = original_profile(snapshot.source_id);
     store
         .save_verified_source(&original, &snapshot)
         .await
@@ -430,7 +469,13 @@ async fn failed_candidate_introspection_does_not_replace_profile_or_invalidate_c
                 trigger: None
             },
             &state,
-            Some((&candidate, &candidate_input))
+            Some(VerifiedSource {
+                profile: &candidate,
+                input: &candidate_input,
+                generation: connection_credentials::SourceSaveGeneration::begin(&state.store)
+                    .await
+                    .unwrap(),
+            })
         )
         .await
         .is_err()

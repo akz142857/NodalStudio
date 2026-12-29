@@ -211,6 +211,15 @@ pub(crate) async fn ensure_tables_in(
     .await?;
     sqlx::query(
         r"
+        CREATE TABLE IF NOT EXISTS external_mcp_pending_token_deletions (
+            profile_id TEXT PRIMARY KEY NOT NULL
+        )
+        ",
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r"
         CREATE TABLE IF NOT EXISTS external_mcp_service_state (
             id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
             paused INTEGER NOT NULL DEFAULT 0
@@ -252,6 +261,20 @@ pub(crate) async fn ensure_tables_in(
     Ok(())
 }
 
+// The system credential store cannot participate in this transaction. Retain
+// only the account IDs until the desktop confirms each deletion, even across
+// a crash after commit or a second reset while the keychain is unavailable.
+pub(crate) async fn queue_reset_token_deletions_in(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<(), SnapshotStoreError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO external_mcp_pending_token_deletions (profile_id) SELECT id FROM external_mcp_profiles",
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn delete_for_source_in(
     tx: &mut Transaction<'_, Sqlite>,
     source_id: &str,
@@ -279,6 +302,40 @@ pub(crate) async fn delete_for_source_in(
 }
 
 impl LocalSnapshotStore {
+    /// Accounts retired by a committed reset. Never target a live profile.
+    ///
+    /// # Errors
+    /// Returns an error if the queue cannot be read or an account ID is invalid.
+    pub async fn pending_external_mcp_token_deletions(
+        &self,
+    ) -> Result<Vec<Uuid>, SnapshotStoreError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT profile_id FROM external_mcp_pending_token_deletions AS pending
+             WHERE NOT EXISTS (SELECT 1 FROM external_mcp_profiles WHERE id = pending.profile_id)
+             ORDER BY profile_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        ids.into_iter()
+            .map(|id| Ok(Uuid::parse_str(&id)?))
+            .collect()
+    }
+
+    /// Acknowledge one successful (including already absent) credential deletion.
+    ///
+    /// # Errors
+    /// Returns an error if the queue cannot be updated.
+    pub async fn acknowledge_external_mcp_token_deletion(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<(), SnapshotStoreError> {
+        sqlx::query("DELETE FROM external_mcp_pending_token_deletions WHERE profile_id = ?")
+            .bind(profile_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Lists all external MCP profiles ordered by name and creation timestamp.
     ///
     /// # Errors
@@ -392,6 +449,12 @@ impl LocalSnapshotStore {
         record: &ExternalMcpProfileRecord,
     ) -> Result<(), SnapshotStoreError> {
         let selected_table_keys_json = serde_json::to_string(&record.selected_table_keys)?;
+        let mut tx = self.pool.begin().await?;
+        // A restored profile owns this account again and cancels any old cleanup.
+        sqlx::query("DELETE FROM external_mcp_pending_token_deletions WHERE profile_id = ?")
+            .bind(record.id.to_string())
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             r"
             INSERT INTO external_mcp_profiles (
@@ -438,8 +501,9 @@ impl LocalSnapshotStore {
         .bind(format_timestamp(record.created_at))
         .bind(format_timestamp(record.updated_at))
         .bind(format_timestamp(record.token_rotated_at))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -717,8 +781,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v19_database_to_v20_with_strict_schema() {
-        let root = std::env::temp_dir().join(format!("nodalstudio-v19-to-v20-{}", Uuid::new_v4()));
+    async fn migrates_v19_database_with_strict_schema() {
+        let root = std::env::temp_dir().join(format!("nodalstudio-v19-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let database = root.join("local.sqlite");
 
@@ -742,7 +806,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, LOCAL_SCHEMA_VERSION);
-        assert_eq!(version, 20);
         assert!(database.with_extension("pre-v19.bak").exists());
         assert_eq!(
             migrated.get_data_source(source_id).await.unwrap(),
@@ -801,6 +864,77 @@ mod tests {
         );
 
         migrated.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v20_factory_reset_queues_only_retired_accounts_atomically_across_restarts() {
+        let root = std::env::temp_dir().join(format!("nodalstudio-v20-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("local.sqlite");
+        let initial = LocalSnapshotStore::open_path(&database).await.unwrap();
+        let profile = make_mcp_profile(Uuid::new_v4(), "existing", None);
+        initial.upsert_external_mcp_profile(&profile).await.unwrap();
+        for statement in [
+            "DROP TABLE external_mcp_pending_token_deletions",
+            "DELETE FROM local_schema_migrations WHERE version >= 21",
+            "PRAGMA user_version = 20",
+        ] {
+            sqlx::query(statement).execute(&initial.pool).await.unwrap();
+        }
+        initial.close().await;
+
+        let store = LocalSnapshotStore::open_path(&database).await.unwrap();
+        assert!(database.with_extension("pre-v20.bak").exists());
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('external_mcp_pending_token_deletions')",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(columns, ["profile_id"]);
+        sqlx::query("CREATE TRIGGER fail_reset BEFORE DELETE ON external_mcp_profiles BEGIN SELECT RAISE(ABORT, 'reset failed'); END")
+            .execute(&store.pool).await.unwrap();
+        assert!(store.factory_reset().await.is_err());
+        assert!(
+            store
+                .pending_external_mcp_token_deletions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_external_mcp_profiles().await.unwrap(),
+            std::slice::from_ref(&profile)
+        );
+        sqlx::query("DROP TRIGGER fail_reset")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.factory_reset().await.unwrap();
+        store.close().await;
+
+        let reopened = LocalSnapshotStore::open_path(&database).await.unwrap();
+        reopened.factory_reset().await.unwrap();
+        assert_eq!(
+            reopened
+                .pending_external_mcp_token_deletions()
+                .await
+                .unwrap(),
+            [profile.id]
+        );
+        reopened
+            .upsert_external_mcp_profile(&profile)
+            .await
+            .unwrap();
+        assert!(
+            reopened
+                .pending_external_mcp_token_deletions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        reopened.close().await;
         std::fs::remove_dir_all(root).unwrap();
     }
 

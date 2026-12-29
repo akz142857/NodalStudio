@@ -62,3 +62,21 @@ it("distinguishes failed watcher reads from a verified version change", async ()
   await vi.advanceTimersByTimeAsync(2000);
   expect(saveEdit).not.toHaveBeenCalled();
 });
+
+it("keeps recovery instructions through a stale watcher response and a manual save", async () => {
+  const { store, saveEdit } = setup();
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  const pending = store.checkDisk("src/file", async () => {
+    await delayed;
+    return { editVersion: "other", before: null, after: { state: "text", text: "new" }, evidence: null, indexOnly: false };
+  });
+  saveEdit.mockRejectedValueOnce("displaced");
+  await vi.advanceTimersByTimeAsync(1000);
+  release();
+  await pending;
+  expect(store.snapshot().get("src/file")?.error).toBe("displaced");
+  expect(await store.save({ saveEdit }, "project", "src/file")).toBe(false);
+  expect(store.snapshot().get("src/file")?.error).toBe("displaced");
+  expect(saveEdit).toHaveBeenCalledTimes(1);
+});

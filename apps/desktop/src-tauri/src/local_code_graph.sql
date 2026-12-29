@@ -66,3 +66,21 @@ CREATE TABLE IF NOT EXISTS repo_roots (
 );
 CREATE INDEX IF NOT EXISTS repo_roots_repo
   ON repo_roots(repo_key);
+
+-- Older binaries may add more workspace-based SCIP lineage after an upgrade.
+-- Migrate each affected snapshot once, leaving SQLite's user_version untouched.
+-- Keep the imported symbols and edges for the next scan of the pinned commit.
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE legacy_scip_lineage AS
+SELECT snapshot_id FROM graph_snapshots
+WHERE source_kind = 'scip'
+  AND COALESCE(CASE WHEN json_valid(stats_json) THEN json_extract(stats_json, '$.lineageVersion') END, 0) = 0;
+DELETE FROM table_lineage WHERE snapshot_id IN (SELECT snapshot_id FROM legacy_scip_lineage);
+UPDATE graph_snapshots
+SET stats_json = json_set(
+  json_remove(CASE WHEN json_valid(stats_json) THEN stats_json ELSE '{}' END, '$.sourceDbSnapshots'),
+  '$.tableLineageIndexed', 0, '$.lineageVersion', 1
+)
+WHERE snapshot_id IN (SELECT snapshot_id FROM legacy_scip_lineage);
+DROP TABLE temp.legacy_scip_lineage;
+COMMIT;

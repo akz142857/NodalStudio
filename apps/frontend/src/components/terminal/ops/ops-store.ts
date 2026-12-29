@@ -48,6 +48,10 @@ function activeProbes(probes: Probes, runtimes: Record<string, HostTunnelRuntime
   return kept.length === entries.length ? probes : Object.fromEntries(kept);
 }
 
+function alreadyPublished(current: HostTunnelRuntime | undefined, incoming: HostTunnelRuntime | undefined) {
+  return current?.revision !== undefined && (incoming?.revision === undefined || current.revision >= incoming.revision);
+}
+
 export interface OpsStoreState {
   loaded: boolean;
   tags: OpsTag[];
@@ -89,17 +93,21 @@ export function createOpsStore() {
     expandedHostIds: {},
 
     hydrate(snapshot) {
-      const runtimeMap: Record<string, HostTunnelRuntime> = {};
-      for (const runtime of snapshot.runtimes) {
-        runtimeMap[runtime.hostId] = runtime;
-      }
-      set((state) => ({
-        loaded: true,
-        tags: snapshot.tags,
-        hosts: snapshot.hosts,
-        runtimes: runtimeMap,
-        probes: activeProbes(state.probes, runtimeMap),
-      }));
+      set((state) => {
+        const runtimes = Object.fromEntries(snapshot.runtimes.map((runtime) => [runtime.hostId, runtime]));
+        for (const host of snapshot.hosts) {
+          const current = state.runtimes[host.id];
+          // A catalog requested before the first start may omit the entire runtime.
+          if (alreadyPublished(current, runtimes[host.id])) runtimes[host.id] = current;
+        }
+        return {
+          loaded: true,
+          tags: snapshot.tags,
+          hosts: snapshot.hosts,
+          runtimes,
+          probes: activeProbes(state.probes, runtimes),
+        };
+      });
     },
 
     upsertHost(host) {
@@ -156,6 +164,7 @@ export function createOpsStore() {
 
     setRuntime(runtime) {
       set((state) => {
+        if (alreadyPublished(state.runtimes[runtime.hostId], runtime)) return state;
         const runtimes = { ...state.runtimes, [runtime.hostId]: runtime };
         return { runtimes, probes: activeProbes(state.probes, runtimes) };
       });
@@ -222,11 +231,30 @@ export function useOpsStore<T>(store: OpsStore, selector: (state: OpsStoreState)
   return useStore(store, selector);
 }
 
-export async function startHostTunnels(store: OpsStore, api: OpsPlatform, hostId: string, ruleIds?: string[]) {
+async function runTunnelCommand(store: OpsStore, hostId: string, command: () => Promise<HostTunnelRuntime>) {
   const before = store.getState().runtimes[hostId];
-  const runtime = await api.connectTunnel(hostId, ruleIds);
-  // A live event can already have advanced the session past the initial connecting reply.
-  if (store.getState().runtimes[hostId] === before) store.getState().setRuntime(runtime);
+  const runtime = await command();
+  // Older backends lack revisions. Accept their reply only if no event superseded it.
+  const state = store.getState();
+  const current = state.runtimes[hostId];
+  if (current !== before && (runtime.revision === undefined || current?.revision === undefined)) return;
+  if (state.loaded && !state.hosts.some((host) => host.id === hostId)) return;
+  state.setRuntime(runtime);
+}
+
+export function startHostTunnels(store: OpsStore, api: OpsPlatform, hostId: string, ruleIds?: string[]) {
+  return runTunnelCommand(store, hostId, () => api.connectTunnel(hostId, ruleIds));
+}
+
+export function stopTunnelRule(
+  store: OpsStore,
+  api: Pick<OpsPlatform, "disconnectTunnel" | "disconnectTunnelRule">,
+  hostId: string,
+  ruleId: string,
+) {
+  const disconnect = api.disconnectTunnelRule;
+  if (!disconnect) return api.disconnectTunnel(hostId);
+  return runTunnelCommand(store, hostId, () => disconnect.call(api, hostId, ruleId));
 }
 
 export function isTunnelActive(runtime?: HostTunnelRuntime): boolean {

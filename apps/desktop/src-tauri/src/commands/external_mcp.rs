@@ -113,6 +113,18 @@ const MAX_TABLE_KEY_CHARS: usize = 256;
 
 static EXTERNAL_MCP_KEYRING_SEMAPHORE: Semaphore = Semaphore::const_new(1);
 
+// Timing out the await cannot cancel a blocking OS call. Keep its permit on
+// the worker so a delayed rotation always finishes before reset deletes it.
+fn spawn_keyring_task<T: Send + 'static>(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+}
+
 // ============================================================================
 // Shared Tauri DTOs (MUST match frontend contract verbatim)
 // ============================================================================
@@ -366,7 +378,7 @@ impl TokenBackend {
                         .map_err(|_| {
                             "keychain_error::System keychain semaphore unavailable.".to_owned()
                         })?;
-                let write_task = tokio::task::spawn_blocking(move || {
+                let write_task = spawn_keyring_task(permit, move || {
                     let entry = keyring::Entry::new(EXTERNAL_MCP_KEYRING_SERVICE, &account)
                         .map_err(|_| {
                             "keychain_error::Could not access the system keychain for External MCP."
@@ -378,7 +390,6 @@ impl TokenBackend {
                     })
                 });
                 let result = tokio::time::timeout(KEYRING_TIMEOUT, write_task).await;
-                drop(permit);
                 result
                     .map_err(|_| "keychain_error::Keychain write timed out.".to_owned())?
                     .map_err(|_| "keychain_error::Keychain write task failed.".to_owned())?
@@ -415,7 +426,7 @@ impl TokenBackend {
                         .map_err(|_| {
                             "keychain_error::System keychain semaphore unavailable.".to_owned()
                         })?;
-                let lookup_task = tokio::task::spawn_blocking(move || {
+                let lookup_task = spawn_keyring_task(permit, move || {
                     let entry = keyring::Entry::new(EXTERNAL_MCP_KEYRING_SERVICE, &account)
                         .map_err(|_| {
                             "keychain_error::Could not access the system keychain for External MCP."
@@ -431,7 +442,6 @@ impl TokenBackend {
                     }
                 });
                 let result = tokio::time::timeout(KEYRING_TIMEOUT, lookup_task).await;
-                drop(permit);
                 result
                     .map_err(|_| "keychain_error::Keychain lookup timed out.".to_owned())?
                     .map_err(|_| "keychain_error::Keychain lookup task failed.".to_owned())?
@@ -463,7 +473,7 @@ impl TokenBackend {
                         .map_err(|_| {
                             "keychain_error::System keychain semaphore unavailable.".to_owned()
                         })?;
-                let delete_task = tokio::task::spawn_blocking(move || {
+                let delete_task = spawn_keyring_task(permit, move || {
                     let entry = keyring::Entry::new(EXTERNAL_MCP_KEYRING_SERVICE, &account)
                         .map_err(|_| {
                             "keychain_error::Could not access the system keychain for External MCP."
@@ -478,7 +488,6 @@ impl TokenBackend {
                     }
                 });
                 let result = tokio::time::timeout(KEYRING_TIMEOUT, delete_task).await;
-                drop(permit);
                 result
                     .map_err(|_| "keychain_error::Keychain delete timed out.".to_owned())?
                     .map_err(|_| "keychain_error::Keychain delete task failed.".to_owned())?
@@ -916,7 +925,8 @@ impl ExternalMcpState {
         self.sync_with_settings_locked(store).await
     }
 
-    async fn sync_with_settings_locked(
+    /// Caller must hold the lifecycle lock, including during reset rollback.
+    pub(super) async fn sync_with_settings_locked(
         &self,
         store: &LocalSnapshotStore,
     ) -> Result<ExternalMcpStatus, String> {
@@ -1091,12 +1101,12 @@ impl ExternalMcpState {
     }
 
     /// Stops the server and clears all runtime caches for `factory_reset`, without touching
-    /// Keychain entries. Call [`Self::purge_tokens_after_factory_reset`] once the local store
-    /// wipe has succeeded, so a failed reset never leaves surviving profiles without tokens.
+    /// Keychain entries. Hold the guard through the store wipe to exclude profile edits,
+    /// rotations and server restarts until the cleanup queue is committed.
     ///
     /// Runs in all builds (including `mac-app-store`).
-    pub(crate) async fn stop_for_factory_reset(&self) {
-        let _guard = self.inner.lifecycle_lock.lock().await;
+    pub(crate) async fn stop_for_factory_reset(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let guard = self.inner.lifecycle_lock.lock().await;
         self.inner.enabled.store(false, Ordering::SeqCst);
         self.inner.paused.store(false, Ordering::SeqCst);
         self.inner
@@ -1111,21 +1121,32 @@ impl ExternalMcpState {
             self.stop_running_server().await;
         }
         self.set_last_error(None);
+        guard
     }
 
-    /// Deletes the Keychain tokens of profiles removed by a successful factory reset.
-    pub(crate) async fn purge_tokens_after_factory_reset(
+    /// Run after a committed reset and on startup, including MAS builds. If the
+    /// keychain is unavailable, the non-secret account IDs survive for the next retry.
+    pub(crate) async fn retry_pending_token_deletions(
         &self,
-        profile_ids: &[Uuid],
+        store: &LocalSnapshotStore,
     ) -> Result<(), String> {
         let _guard = self.inner.lifecycle_lock.lock().await;
-        self.clear_token_cache_sync();
+        let profile_ids = store
+            .pending_external_mcp_token_deletions()
+            .await
+            .map_err(safe_store_error)?;
         let mut first_err: Option<String> = None;
-        for &profile_id in profile_ids {
-            if let Err(err) = self.inner.token_backend.delete_token(profile_id).await
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+        for profile_id in profile_ids {
+            self.evict_token_sync(profile_id);
+            let result = match self.inner.token_backend.delete_token(profile_id).await {
+                Ok(()) => store
+                    .acknowledge_external_mcp_token_deletion(profile_id)
+                    .await
+                    .map_err(safe_store_error),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                first_err.get_or_insert(err);
             }
         }
         first_err.map_or(Ok(()), Err)
@@ -1133,9 +1154,11 @@ impl ExternalMcpState {
 
     /// Stops the server, clears all runtime caches, and deletes all profile tokens from Keychain.
     #[cfg(test)]
-    pub(crate) async fn reset_for_factory_reset(&self, profile_ids: &[Uuid]) -> Result<(), String> {
-        self.stop_for_factory_reset().await;
-        self.purge_tokens_after_factory_reset(profile_ids).await
+    async fn reset_for_factory_reset(&self, store: &LocalSnapshotStore) -> Result<(), String> {
+        let guard = self.stop_for_factory_reset().await;
+        store.factory_reset().await.map_err(safe_store_error)?;
+        drop(guard);
+        self.retry_pending_token_deletions(store).await
     }
 
     #[cfg(test)]
@@ -1497,6 +1520,7 @@ impl ExternalMcpState {
         store: &LocalSnapshotStore,
         input: SaveExternalMcpProfileInput,
     ) -> Result<ExternalMcpProfileMutationResult, String> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         let (name, selected_table_keys) = validate_and_normalize_profile_input(&input)?;
         if store
             .get_data_source(input.source_id)
@@ -1606,6 +1630,7 @@ impl ExternalMcpState {
         store: &LocalSnapshotStore,
         profile_id: Uuid,
     ) -> Result<(), String> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         self.evict_token_sync(profile_id);
         store
             .delete_external_mcp_profile(profile_id)
@@ -1621,6 +1646,7 @@ impl ExternalMcpState {
         store: &LocalSnapshotStore,
         profile_id: Uuid,
     ) -> Result<ExternalMcpTokenResult, String> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         let profile = store
             .get_external_mcp_profile(profile_id)
             .await
@@ -2904,6 +2930,29 @@ mod tests {
     use sqlx::Row;
     use std::fs;
 
+    #[tokio::test]
+    async fn reset_deletion_waits_for_a_timed_out_keychain_worker() {
+        static TEST_GATE: Semaphore = Semaphore::const_new(1);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let worker = spawn_keyring_task(TEST_GATE.acquire().await.unwrap(), move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        ready.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), worker)
+                .await
+                .is_err()
+        );
+        assert!(TEST_GATE.try_acquire().is_err());
+        release.send(()).unwrap();
+        let _permit = tokio::time::timeout(Duration::from_secs(5), TEST_GATE.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     fn make_source(id: Uuid, db_name: &str) -> DataSourceProfile {
         let now = Utc::now();
         DataSourceProfile {
@@ -3699,7 +3748,7 @@ mod tests {
             .await;
         harness
             .state
-            .reset_for_factory_reset(&[p1, p4])
+            .reset_for_factory_reset(&harness.store)
             .await
             .unwrap();
         assert_port_released(port2).await;
@@ -5048,11 +5097,34 @@ mod tests {
         );
 
         // reset_for_factory_reset fails on p3, MUST still delete p4's token and return Err!
-        let reset_res = harness.state.reset_for_factory_reset(&[p3, p4]).await;
+        let reset_res = harness.state.reset_for_factory_reset(&harness.store).await;
         assert!(reset_res.is_err());
         assert!(
             !harness.state.has_stored_or_cached_token(p4).await,
             "p4 token must still be deleted during factory reset even when p3 delete failed"
+        );
+        let pending = harness
+            .store
+            .pending_external_mcp_token_deletions()
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&p1) && pending.contains(&p3));
+        harness.fail_delete_ids.lock().unwrap().clear();
+        harness
+            .state
+            .retry_pending_token_deletions(&harness.store)
+            .await
+            .unwrap();
+        assert!(!harness.state.has_stored_or_cached_token(p1).await);
+        assert!(!harness.state.has_stored_or_cached_token(p3).await);
+        assert!(
+            harness
+                .store
+                .pending_external_mcp_token_deletions()
+                .await
+                .unwrap()
+                .is_empty()
         );
 
         harness.state.shutdown_on_exit();

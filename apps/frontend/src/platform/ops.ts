@@ -86,6 +86,7 @@ export type TunnelProbeResult =
 export interface HostTunnelRuntime {
   sessions?: TunnelSession[];
   hostId: string;
+  revision?: number;
   state: TunnelConnectionState;
   activeRuleIds: string[];
   connectedRuleIds?: string[];

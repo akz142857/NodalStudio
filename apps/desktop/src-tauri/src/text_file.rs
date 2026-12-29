@@ -146,7 +146,54 @@ pub(crate) fn replace_existing(
     Err("displaced".into())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub(crate) fn replace_existing(
+    dir: &Dir,
+    tmp: &str,
+    name: &str,
+    expected: &str,
+    written: &str,
+) -> Result<(), String> {
+    checked_windows_replace(dir, tmp, name, expected, written, |backup| {
+        windows_fs::replace_with_backup(&dir.try_clone()?.into_std_file(), name, tmp, backup)
+    })
+}
+
+// ReplaceFileW can move the original to the backup even when it reports an
+// error. Never retry over a potentially newer writer or clean up an unknown file.
+#[cfg(any(windows, test))]
+fn checked_windows_replace(
+    dir: &Dir,
+    tmp: &str,
+    name: &str,
+    expected: &str,
+    written: &str,
+    replace: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let backup = format!(".nodal-doc-{}", Uuid::new_v4());
+    if replace(&backup).is_err() {
+        if dir
+            .symlink_metadata(&backup)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && load(dir, tmp, MAX_TEXT).is_ok_and(|candidate| candidate.version == written)
+        {
+            return Err("write".into());
+        }
+        return Err("displaced".into());
+    }
+    if load(dir, name, MAX_TEXT).is_ok_and(|current| current.version == written)
+        && load_with_permissions(dir, &backup, MAX_TEXT)
+            .is_ok_and(|(old, permissions)| old.version == expected && !permissions.readonly())
+    {
+        let _ = dir.remove_file(&backup);
+        return Ok(());
+    }
+    // Replacing the target again could undo a third writer. Leave the original
+    // beside the document and surface the existing recovery instructions.
+    Err("displaced".into())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) fn replace_existing(
     dir: &Dir,
     tmp: &str,
@@ -256,4 +303,83 @@ fn unexpected_candidate_cannot_destroy_the_original_or_report_success() {
     );
     assert_eq!(dir.read_to_string("candidate").unwrap(), "original");
     assert_eq!(dir.read_to_string("source").unwrap(), "concurrent write");
+}
+
+#[cfg(test)]
+mod windows_replace_tests {
+    use super::*;
+
+    fn replace(dir: &Dir, backup: &str) -> std::io::Result<()> {
+        #[cfg(windows)]
+        return windows_fs::replace_with_backup(
+            &dir.try_clone()?.into_std_file(),
+            "source",
+            "candidate",
+            backup,
+        );
+        // Exercise the postconditions on non-Windows CI too.
+        #[cfg(not(windows))]
+        {
+            dir.rename("source", dir, backup)?;
+            dir.rename("candidate", dir, "source")
+        }
+    }
+
+    #[test]
+    fn windows_replace_preserves_intervening_edits_and_rejects_partial_replacements() {
+        for scenario in ["normal", "before", "after", "partial", "denied"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+            let original = save(&dir, "source", "v1", None, MAX_TEXT).unwrap();
+            let candidate = save(&dir, "candidate", "our edit", None, MAX_TEXT).unwrap();
+            let mut displaced = String::new();
+            let result = checked_windows_replace(
+                &dir,
+                "candidate",
+                "source",
+                &original.version,
+                &candidate.version,
+                |backup| {
+                    backup.clone_into(&mut displaced);
+                    if scenario == "denied" {
+                        return Err(std::io::ErrorKind::PermissionDenied.into());
+                    }
+                    if scenario == "partial" {
+                        dir.rename("source", &dir, backup)?;
+                        return Err(std::io::ErrorKind::PermissionDenied.into());
+                    }
+                    // Finish another writer after the final pre-save check.
+                    if scenario == "before" {
+                        dir.write("source", "v2")?;
+                    }
+                    replace(&dir, backup)?;
+                    if scenario == "after" {
+                        dir.write("source", "v3")?;
+                    }
+                    Ok(())
+                },
+            );
+            match scenario {
+                "normal" => {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(dir.read_to_string("source").unwrap(), "our edit");
+                    assert!(!dir.exists(&displaced));
+                }
+                "denied" => {
+                    assert_eq!(result, Err("write".into()));
+                    assert_eq!(dir.read_to_string("source").unwrap(), "v1");
+                    assert!(!dir.exists(&displaced));
+                }
+                _ => {
+                    assert_eq!(result, Err("displaced".into()));
+                    assert!(displaced.starts_with(".nodal-doc-"));
+                    let previous = if scenario == "before" { "v2" } else { "v1" };
+                    assert_eq!(dir.read_to_string(&displaced).unwrap(), previous);
+                    if scenario == "after" {
+                        assert_eq!(dir.read_to_string("source").unwrap(), "v3");
+                    }
+                }
+            }
+        }
+    }
 }

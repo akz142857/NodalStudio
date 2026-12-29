@@ -1,3 +1,4 @@
+import { workspaceStorage, onWorkspaceStorageReset } from "../../platform/workspace-storage";
 import { z } from "zod";
 import { codeQueryHandoffSchema } from "../../platform/code-view";
 import type { QueryExecutionResult, WriteSqlExecutionResult } from "../../platform";
@@ -41,6 +42,9 @@ export interface QuerySession {
 
 const sessions = new Map<string, QuerySession>();
 const pendingDraftWrites = new Map<string, ReturnType<typeof setTimeout>>();
+// A failed WebView cleanup can leave pre-reset drafts readable. New edits
+// remain available from sessions until the next startup.
+let restoreStoredDrafts = true;
 const DRAFT_SAVE_DELAY_MS = 240;
 const draftPrefix = "nodalstudio.query-draft.v1:";
 const draftKey = (workspace: string) => `${draftPrefix}${encodeURIComponent(workspace)}`;
@@ -67,7 +71,7 @@ export function loadQuerySession(sourceId: string): QuerySession {
   let restoreFailed = false;
   let origin: DraftOrigin | undefined;
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(draftKey(sourceId)) ?? "null");
+    const stored: unknown = restoreStoredDrafts ? JSON.parse(workspaceStorage.getItem(draftKey(sourceId)) ?? "null") : null;
     if (stored && typeof stored === "object" && "draft" in stored && typeof stored.draft === "string") draft = stored.draft;
     if (stored && typeof stored === "object" && "origin" in stored) origin = readOrigin(stored.origin);
     if (stored && typeof stored === "object" && "previousDraft" in stored) {
@@ -104,7 +108,7 @@ function persistQueryDraft(sourceId: string, session: QuerySession): boolean {
   try {
     if (session.draft || session.previousDraft || session.savedQuery) {
       const raw = JSON.stringify({ draft: session.draft, previousDraft: session.previousDraft, savedQuery: session.savedQuery, origin: session.origin });
-      localStorage.setItem(draftKey(sourceId), raw);
+      workspaceStorage.setItem(draftKey(sourceId), raw);
       syncWorkspaceRecordInBackground({
         entityType: "query_draft",
         scopeKey: sourceId,
@@ -112,7 +116,7 @@ function persistQueryDraft(sourceId: string, session: QuerySession): boolean {
         payloadJson: raw,
       });
     } else {
-      localStorage.removeItem(draftKey(sourceId));
+      workspaceStorage.removeItem(draftKey(sourceId));
       deleteWorkspaceRecordInBackground("query_draft", sourceId, "draft");
     }
     setUpdateBlocker(`query-draft:${sourceId}`, undefined);
@@ -166,8 +170,7 @@ export function clearQuerySessionsForSource(sourceId: string): void {
   const base = queryWorkspaceKey(sourceId);
   const matchesSource = (workspace: string) => workspace === base || workspace.startsWith(`${base}:`);
 
-  const storageKeys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
-  for (const key of storageKeys) {
+  for (const key of workspaceStorage.keys()) {
     if (!key?.startsWith(draftPrefix)) continue;
     let workspace: string;
     try {
@@ -176,7 +179,7 @@ export function clearQuerySessionsForSource(sourceId: string): void {
       continue;
     }
     if (matchesSource(workspace)) {
-      localStorage.removeItem(key);
+      workspaceStorage.removeItem(key);
       deleteWorkspaceRecordInBackground("query_draft", workspace, "draft");
     }
   }
@@ -193,13 +196,26 @@ export function clearQuerySessionsForSource(sourceId: string): void {
   queryResultStore.clearSource(sourceId);
 }
 
-/** Called after an explicitly requested factory reset. Other preferences are untouched. */
-export function clearQuerySessions(): void {
+function clearSessionMemory() {
   for (const workspace of pendingDraftWrites.keys()) cancelDraftWrite(workspace);
-  const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
-  keys.filter((key): key is string => Boolean(key?.startsWith(draftPrefix))).forEach((key) => localStorage.removeItem(key));
   for (const workspace of sessions.keys()) setUpdateBlocker(`query-draft:${workspace}`, undefined);
   sessions.clear();
+  restoreStoredDrafts = true;
   queryAgentStore.clearAll();
   queryResultStore.clearAll();
+}
+
+onWorkspaceStorageReset(clearSessionMemory);
+
+/** Always reset memory. Return whether WebView draft cleanup also succeeded. */
+export function clearQuerySessions(): boolean {
+  clearSessionMemory();
+  try {
+    for (const key of workspaceStorage.keys()) {
+      if (key?.startsWith(draftPrefix)) workspaceStorage.removeItem(key);
+    }
+  } catch {
+    restoreStoredDrafts = false;
+  }
+  return restoreStoredDrafts;
 }

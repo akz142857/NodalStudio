@@ -22,7 +22,7 @@ use catalog::{OpsCatalog, OpsTag, SshHostProfile};
 #[cfg(not(feature = "sandboxed-ops-ssh"))]
 use ssh_config::{SshConfigCandidate, scan_default_ssh_config};
 use tunnel::{
-    HostTunnelRuntime, OpsTunnelManager, SshTestResult, build_copyable_ssh_command,
+    HostTunnelRuntime, OpsTunnelManager, SshTestResult, TunnelRequest, build_copyable_ssh_command,
     test_ssh_connection,
 };
 
@@ -268,7 +268,12 @@ pub(crate) fn start_autoconnect_tunnels(app: &AppHandle) {
             if host.auto_connect_tunnels && host.tunnels.iter().any(|rule| rule.enabled) {
                 let _ = state
                     .tunnels
-                    .connect(app_handle.clone(), host, &all_hosts, None)
+                    .connect(
+                        app_handle.clone(),
+                        host,
+                        &all_hosts,
+                        TunnelRequest::Start(None),
+                    )
                     .await;
             }
         }
@@ -326,7 +331,7 @@ pub(crate) async fn ops_save_host(
 ) -> Result<SshHostProfile, String> {
     let lock = Arc::clone(&state.catalog_lock);
     let app_clone = app.clone();
-    let (saved, all_hosts, restart) = tauri::async_runtime::spawn_blocking(move || {
+    let (saved, all_hosts, reconfigure) = tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock
             .lock()
             .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
@@ -342,13 +347,17 @@ pub(crate) async fn ops_save_host(
             .find(|existing| existing.id == profile.id);
         let endpoint_changed =
             existing.is_some_and(|existing| !can_reuse_saved_secret(existing, &profile));
-        let restart = existing.is_some_and(|existing| {
-            endpoint_changed
-                || existing.tunnels != profile.tunnels
+        let reconfigure = existing.and_then(|existing| {
+            if endpoint_changed
                 || existing.known_hosts_path != profile.known_hosts_path
                 || existing.auto_reconnect != profile.auto_reconnect
                 || input.clear_secret
                 || input.secret.as_ref().is_some_and(|value| !value.is_empty())
+            {
+                Some(TunnelRequest::RestartHost)
+            } else {
+                (existing.tunnels != profile.tunnels).then_some(TunnelRequest::UpdateRules)
+            }
         });
 
         // Never persist credential presence in JSON; compute dynamically on read.
@@ -367,13 +376,16 @@ pub(crate) async fn ops_save_host(
 
         catalog.save(&path)?;
         hydrate_credential_state(&mut saved);
-        Ok::<_, String>((saved, catalog.hosts, restart))
+        Ok::<_, String>((saved, catalog.hosts, reconfigure))
     })
     .await
     .map_err(|error| format!("Could not save SSH host: {error}"))??;
 
-    if restart {
-        state.tunnels.reconfigure(&app, &saved, &all_hosts).await;
+    if let Some(request) = reconfigure {
+        let _ = state
+            .tunnels
+            .connect(app, &saved, &all_hosts, request)
+            .await;
     }
 
     Ok(saved)
@@ -547,7 +559,12 @@ pub(crate) async fn ops_connect_tunnel(
     let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
     state
         .tunnels
-        .connect(app, &host, &all_hosts, rule_ids.as_deref())
+        .connect(
+            app,
+            &host,
+            &all_hosts,
+            TunnelRequest::Start(rule_ids.as_deref()),
+        )
         .await
 }
 
@@ -559,17 +576,13 @@ pub(crate) fn ops_disconnect_tunnel(app: AppHandle, state: State<'_, OpsState>, 
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) async fn ops_disconnect_tunnel_rule(
+pub(crate) fn ops_disconnect_tunnel_rule(
     app: AppHandle,
     state: State<'_, OpsState>,
     host_id: Uuid,
     rule_id: Uuid,
 ) -> Result<HostTunnelRuntime, String> {
-    let (host, all_hosts) = load_host_and_all(&app, &state, host_id)?;
-    state
-        .tunnels
-        .disconnect_rule(&app, &host, &all_hosts, rule_id)
-        .await
+    state.tunnels.disconnect_rule(&app, host_id, rule_id)
 }
 
 #[tauri::command]
@@ -678,7 +691,7 @@ mod tests {
     use std::net::TcpListener;
     use uuid::Uuid;
 
-    fn sample_host() -> SshHostProfile {
+    pub(super) fn sample_host() -> SshHostProfile {
         SshHostProfile {
             id: Uuid::new_v4(),
             name: "Dragonfly".to_owned(),

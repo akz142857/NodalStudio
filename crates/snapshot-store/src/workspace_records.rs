@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sqlx::{Sqlite, SqliteConnection, Transaction};
 use uuid::Uuid;
 
 use crate::{LocalSnapshotStore, SnapshotStoreError};
@@ -123,6 +124,83 @@ fn row_to_record(row: WorkspaceRecordRow) -> WorkspaceRecord {
 }
 
 impl LocalSnapshotStore {
+    /// A missing row identifies an installation which has never been reset.
+    ///
+    /// # Errors
+    /// Returns any error reading the local reset state.
+    pub async fn workspace_reset_generation(&self) -> Result<Option<String>, SnapshotStoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT generation FROM local_reset_state WHERE id = 1")
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    // Acquire the writer slot before checking. A concurrent reset either
+    // clears this write afterwards, or commits first and makes the check fail.
+    pub(super) async fn webview_write(
+        &self,
+        generation: Option<&str>,
+    ) -> Result<Transaction<'static, Sqlite>, SnapshotStoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT generation FROM local_reset_state WHERE id = 1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current.as_deref() != generation {
+            return Err(SnapshotStoreError::StaleWorkspace);
+        }
+        Ok(tx)
+    }
+
+    /// Writes a record only if the originating `WebView` is still current.
+    ///
+    /// # Errors
+    /// Rejects pre-reset writes and propagates database errors.
+    pub async fn upsert_webview_record(
+        &self,
+        input: &UpsertWorkspaceRecord,
+        generation: Option<&str>,
+    ) -> Result<WorkspaceRecord, SnapshotStoreError> {
+        let mut tx = self.webview_write(generation).await?;
+        let row = Self::upsert_record_in(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Migrates cached records only from the current `WebView` generation.
+    ///
+    /// # Errors
+    /// Rejects pre-reset batches and propagates database errors.
+    pub async fn batch_upsert_webview_records(
+        &self,
+        inputs: &[UpsertWorkspaceRecord],
+        generation: Option<&str>,
+    ) -> Result<usize, SnapshotStoreError> {
+        let tx = self.webview_write(generation).await?;
+        Self::write_workspace_records(tx, inputs, None).await
+    }
+
+    /// Refuses a late deletion targeting a record recreated after reset.
+    ///
+    /// # Errors
+    /// Rejects pre-reset deletions and propagates database errors.
+    pub async fn delete_webview_record(
+        &self,
+        entity_type: &str,
+        scope_key: &str,
+        record_key: &str,
+        workspace_id: Option<&str>,
+        generation: Option<&str>,
+    ) -> Result<bool, SnapshotStoreError> {
+        let mut tx = self.webview_write(generation).await?;
+        let deleted =
+            Self::delete_record_in(&mut tx, entity_type, scope_key, record_key, workspace_id)
+                .await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     /// Loads the personal task used by the local runner and handoff commands.
     /// Same-key team records must never supply a local execution binding.
     ///
@@ -179,6 +257,14 @@ impl LocalSnapshotStore {
     /// Returns any `SQLite` write error.
     pub async fn upsert_workspace_record(
         &self,
+        input: &UpsertWorkspaceRecord,
+    ) -> Result<WorkspaceRecord, SnapshotStoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::upsert_record_in(&mut conn, input).await
+    }
+
+    async fn upsert_record_in(
+        conn: &mut SqliteConnection,
         input: &UpsertWorkspaceRecord,
     ) -> Result<WorkspaceRecord, SnapshotStoreError> {
         let now = chrono::Utc::now().to_rfc3339();
@@ -245,7 +331,7 @@ impl LocalSnapshotStore {
         .bind(&now)
         .bind(&now)
         .bind(clear_external_ref)
-        .fetch_one(&self.pool)
+        .fetch_one(conn)
         .await?;
 
         Ok(row_to_record(row))
@@ -259,7 +345,7 @@ impl LocalSnapshotStore {
         &self,
         inputs: &[UpsertWorkspaceRecord],
     ) -> Result<usize, SnapshotStoreError> {
-        self.write_workspace_records(inputs, None).await
+        Self::write_workspace_records(self.pool.begin().await?, inputs, None).await
     }
 
     /// Saves personal alias edges and atomically tombstones a replaced edge.
@@ -271,19 +357,15 @@ impl LocalSnapshotStore {
         inputs: &[UpsertWorkspaceRecord],
         replaced: Option<(&str, &str)>,
     ) -> Result<usize, SnapshotStoreError> {
-        self.write_workspace_records(inputs, replaced).await
+        Self::write_workspace_records(self.pool.begin().await?, inputs, replaced).await
     }
 
     async fn write_workspace_records(
-        &self,
+        mut tx: Transaction<'_, Sqlite>,
         inputs: &[UpsertWorkspaceRecord],
         replaced: Option<(&str, &str)>,
     ) -> Result<usize, SnapshotStoreError> {
-        if inputs.is_empty() && replaced.is_none() {
-            return Ok(0);
-        }
         let now = chrono::Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin().await?;
         for input in inputs {
             let id = input
                 .id
@@ -492,6 +574,17 @@ impl LocalSnapshotStore {
         record_key: &str,
         workspace_id: Option<&str>,
     ) -> Result<bool, SnapshotStoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::delete_record_in(&mut conn, entity_type, scope_key, record_key, workspace_id).await
+    }
+
+    async fn delete_record_in(
+        conn: &mut SqliteConnection,
+        entity_type: &str,
+        scope_key: &str,
+        record_key: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<bool, SnapshotStoreError> {
         let now = chrono::Utc::now().to_rfc3339();
         let workspace_id = workspace_id
             .filter(|v| !v.trim().is_empty())
@@ -507,7 +600,7 @@ impl LocalSnapshotStore {
         .bind(scope_key)
         .bind(record_key)
         .bind(workspace_id)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -516,6 +609,190 @@ impl LocalSnapshotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_entry(entity: &str) -> UpsertWorkspaceRecord {
+        UpsertWorkspaceRecord {
+            id: None,
+            entity_type: entity.into(),
+            scope_key: "repo".into(),
+            record_key: "record".into(),
+            workspace_id: None,
+            owner_id: None,
+            visibility: None,
+            status: None,
+            payload_json: "[]".into(),
+            external_ref_json: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn v21_upgrade_allows_legacy_migration_and_rollback_keeps_the_generation() {
+        let root = std::env::temp_dir().join(format!("nodal-webview-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("local.sqlite");
+        let rows = [
+            "code_review_line_comment",
+            "preflight_review",
+            "query_draft",
+        ]
+        .map(cache_entry);
+        let old = LocalSnapshotStore::open_path(&path).await.unwrap();
+        old.upsert_workspace_record(&rows[0]).await.unwrap();
+        for statement in [
+            "DROP TABLE local_reset_state",
+            "DROP TRIGGER block_pending_credential_restore",
+            "DROP TABLE pending_credential_deletions",
+            "DROP TABLE github_pending_token_deletions",
+            "DROP TABLE github_credential_accounts",
+            "DELETE FROM local_schema_migrations WHERE version >= 22",
+            "PRAGMA user_version = 21",
+        ] {
+            sqlx::query(statement).execute(&old.pool).await.unwrap();
+        }
+        old.close().await;
+        let store = LocalSnapshotStore::open_path(&path).await.unwrap();
+        assert!(path.with_extension("pre-v21.bak").exists());
+        assert_eq!(store.workspace_reset_generation().await.unwrap(), None);
+        assert_eq!(
+            store
+                .batch_upsert_webview_records(&rows[1..], None)
+                .await
+                .unwrap(),
+            2
+        );
+        sqlx::query("CREATE TRIGGER fail_reset BEFORE DELETE ON workspace_records BEGIN SELECT RAISE(ABORT, 'rollback'); END")
+            .execute(&store.pool).await.unwrap();
+        assert!(store.factory_reset().await.is_err());
+        assert_eq!(store.workspace_reset_generation().await.unwrap(), None);
+        assert_eq!(
+            store
+                .list_workspace_records(None, None, false)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        store.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_webview_writes_are_rejected_after_restart_and_another_reset() {
+        let root = std::env::temp_dir().join(format!("nodal-stale-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("local.sqlite");
+        let rows = [
+            "code_review_line_comment",
+            "preflight_review",
+            "query_draft",
+        ]
+        .map(cache_entry);
+        let store = LocalSnapshotStore::open_path(&path).await.unwrap();
+        store
+            .batch_upsert_webview_records(&rows, None)
+            .await
+            .unwrap();
+        store.factory_reset().await.unwrap();
+        let first = store.workspace_reset_generation().await.unwrap().unwrap();
+        store.close().await;
+
+        let store = LocalSnapshotStore::open_path(&path).await.unwrap();
+        assert_eq!(
+            store.workspace_reset_generation().await.unwrap().as_ref(),
+            Some(&first)
+        );
+        assert!(
+            store
+                .list_workspace_records(None, None, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.batch_upsert_webview_records(&rows, None).await,
+            Err(SnapshotStoreError::StaleWorkspace)
+        ));
+        store
+            .upsert_webview_record(&rows[0], Some(&first))
+            .await
+            .unwrap();
+        store.factory_reset().await.unwrap();
+        let next = store.workspace_reset_generation().await.unwrap().unwrap();
+        assert_ne!(next, first);
+        assert_eq!(
+            store
+                .batch_upsert_webview_records(&rows, Some(&next))
+                .await
+                .unwrap(),
+            3
+        );
+        let expected = store
+            .list_workspace_records(None, None, true)
+            .await
+            .unwrap();
+        for stale in [None, Some(first.as_str())] {
+            assert!(matches!(
+                store.upsert_webview_record(&rows[0], stale).await,
+                Err(SnapshotStoreError::StaleWorkspace)
+            ));
+            assert!(matches!(
+                store.batch_upsert_webview_records(&rows, stale).await,
+                Err(SnapshotStoreError::StaleWorkspace)
+            ));
+            assert!(matches!(
+                store
+                    .delete_webview_record("query_draft", "repo", "record", None, stale)
+                    .await,
+                Err(SnapshotStoreError::StaleWorkspace)
+            ));
+        }
+        assert_eq!(
+            store
+                .list_workspace_records(None, None, true)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert!(
+            store
+                .delete_webview_record("query_draft", "repo", "record", None, Some(&next))
+                .await
+                .unwrap()
+        );
+        store.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_clears_a_webview_write_that_already_owns_the_writer_lock() {
+        let root = std::env::temp_dir().join(format!("nodal-writer-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let store = LocalSnapshotStore::open_path(root.join("local.sqlite"))
+            .await
+            .unwrap();
+        let mut tx = store.webview_write(None).await.unwrap();
+        LocalSnapshotStore::upsert_record_in(&mut tx, &cache_entry("preflight_review"))
+            .await
+            .unwrap();
+        let reset = store.factory_reset();
+        tokio::pin!(reset);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut reset)
+                .await
+                .is_err()
+        );
+        tx.commit().await.unwrap();
+        reset.await.unwrap();
+        assert!(
+            store
+                .list_workspace_records(None, None, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn local_task_binding_is_personal_and_respects_deletion_and_status() {

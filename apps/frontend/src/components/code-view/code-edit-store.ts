@@ -78,7 +78,8 @@ export class CodeEditStore {
     const current = await read().catch(() => undefined);
     // A cancelled or failed IPC read is not evidence of a new disk version.
     // The backend still checks the original version on every write.
-    if (!current || file !== this.buffers.get(path) || file.saving || file.version !== version || current.editVersion === version) return;
+    if (!current || file !== this.buffers.get(path) || file.saving || requiresRecovery(file.error)
+      || file.version !== version || current.editVersion === version) return;
     if (!file.dirty) return this.close([path]);
     clearTimeout(file.timer);
     file.error = "conflict";
@@ -104,7 +105,7 @@ export class CodeEditStore {
   }
   async save(api: Pick<CodeReviewPlatform, "saveEdit">, projectId: string, path: string) {
     const file = this.buffers.get(path);
-    if (!file?.dirty || file.saving || !api.saveEdit) return false;
+    if (!file?.dirty || file.saving || file.error === "displaced" || !api.saveEdit) return false;
     const snapshot = file.state.doc;
     clearTimeout(file.timer);
     file.saving = true;

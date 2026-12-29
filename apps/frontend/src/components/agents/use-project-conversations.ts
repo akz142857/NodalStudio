@@ -1,3 +1,4 @@
+import { workspaceGeneration } from "../../platform/workspace-storage";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { createTranslator } from "../../i18n";
@@ -25,29 +26,37 @@ export const sessionRunsKey = (root: string, id?: string) => ["local-agent-trans
 export const sessionHistoryKey = (root: string, session: LocalAgentSession | null) =>
   ["native-agent-history", root, session?.engine, session?.profile, session?.providerSessionId] as const;
 
-const discoveryKey = (root: string, engine: NativeHistoryEngine) => ["native-agent-discovery", root, engine] as const;
+const discoveryKey = (root: string, engine: NativeHistoryEngine, generation: ReturnType<typeof workspaceGeneration>) =>
+  ["native-agent-discovery", root, engine, generation] as const;
 
 function useDiscovery(root: string, engine: NativeHistoryEngine, enabled: boolean, reloadLocal: () => Promise<void>, archived = false) {
+  const [generation] = useState(workspaceGeneration);
+  const retired = () => generation === undefined || generation !== workspaceGeneration();
   return useInfiniteQuery({
-    queryKey: [...discoveryKey(root, engine), archived ? "archived" : "active"],
+    queryKey: [...discoveryKey(root, engine, generation), archived ? "archived" : "active"],
     initialPageParam: null as string | null,
     queryFn: async ({ pageParam }) => {
+      if (retired()) return null;
       if (engine !== "codex") {
         const page = await discoverExternalAgentSessions(root, engine, pageParam);
+        if (retired()) return null;
         if (page.count) await reloadLocal();
-        return page.nextCursor;
+        return retired() ? null : page.nextCursor;
       }
       const page = await discoverCodexSessions(root, pageParam, 50, archived);
+      if (retired()) return null;
       if (page.sessions.length || (archived && pageParam === null)) await reloadLocal();
+      if (retired()) return null;
       if (archived) return page.nextCursor;
       // The Codex index persists its scan position alongside the locally cached summaries.
       const saved = !pageParam && page.nextCursor ? await readLocalSessionCursor(root, null) : null;
+      if (retired()) return null;
       const next = saved ?? page.nextCursor;
       if (pageParam || next) await saveLocalSessionCursor(root, null, next);
-      return next;
+      return retired() ? null : next;
     },
     getNextPageParam: cursor => cursor ?? undefined,
-    enabled, retry: false, staleTime: 60_000, refetchOnWindowFocus: true,
+    enabled: enabled && generation !== undefined, retry: false, staleTime: 60_000, refetchOnWindowFocus: true,
   });
 }
 
@@ -73,11 +82,13 @@ export function useProjectConversations(options: {
   const links = useQuery({
     queryKey: sessionLinksKey(root), queryFn: () => listLocalSessionRunLinks(root), enabled, retry: false,
   });
+  const [generation] = useState(workspaceGeneration);
   const migration = useQuery({
     queryKey: ["local-agent-migration", root, repoKey, roleIds, paths, runs.length, runs.at(0)?.id, runs.at(-1)?.id],
     enabled: enabled && ready, retry: false, staleTime: Infinity,
     queryFn: async () => {
       await claimLegacyAgentSessions(root, repoKey, roleIds, paths);
+      if (generation !== workspaceGeneration()) return false;
       await migrateLocalAgentRuns(root, repoKey, runs.filter(run => run.status !== "running"));
       await reloadLocal();
       return true;
@@ -101,8 +112,10 @@ export function useProjectConversations(options: {
 
   async function refreshDiscovery() {
     await Promise.all(discoveryQueries.map(async ([engine]) => {
-      const queryKey = discoveryKey(root, engine);
+      if (generation === undefined || generation !== workspaceGeneration()) return;
+      const queryKey = discoveryKey(root, engine, generation);
       await client.cancelQueries({ queryKey });
+      if (generation !== workspaceGeneration()) return;
       if (engine === "codex") await saveLocalSessionCursor(root, null, null);
       await client.resetQueries({ queryKey });
     }));
@@ -119,6 +132,7 @@ export function useLinkedRunHistory(root: string, id?: string) {
 }
 
 export function useConversationHistory(root: string, session: LocalAgentSession | null, enabled: boolean) {
+  const [generation] = useState(workspaceGeneration);
   const readable = Boolean(enabled && session?.providerSessionId);
   const client = useQueryClient();
   const [position, setPosition] = useState<{ id: string; cursor: string } | null>(null);
@@ -133,9 +147,9 @@ export function useConversationHistory(root: string, session: LocalAgentSession 
       const page = session!.engine === "codex"
         ? await readCodexSessionPage(root, session!.providerSessionId!, session!.profile, pageParam, true)
         : await readExternalAgentSessionPage(root, session!.localSessionId, pageParam);
-      if (pageParam) {
+      if (pageParam && generation !== undefined && generation === workspaceGeneration()) {
         await saveLocalSessionCursor(root, session!.localSessionId, pageParam, session!.profile);
-        client.setQueryData(bookmarkKey, pageParam);
+        if (generation === workspaceGeneration()) client.setQueryData(bookmarkKey, pageParam);
       }
       return withNativePromptDigests(page);
     },

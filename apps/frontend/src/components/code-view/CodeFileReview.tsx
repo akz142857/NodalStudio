@@ -1,3 +1,4 @@
+import { workspaceGeneration } from "../../platform/workspace-storage";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../design-system/Button";
@@ -301,6 +302,7 @@ function ReviewNotes({ reviewKey, path, document, history, scope, comparison, on
   onSaved: () => void;
 }) {
   const { t, formatDate } = useI18n();
+  const [generation] = useState(workspaceGeneration);
   const noteId = useId();
   const comparisonId = `${noteId}-comparison`;
   const current = history.find((entry) => entry.evidence === document.evidence);
@@ -309,7 +311,7 @@ function ReviewNotes({ reviewKey, path, document, history, scope, comparison, on
   const save = useMutation({
     mutationFn: async (status: ReviewNote["status"]) => {
       const latest = await readComparison();
-      if (!latest.evidence || latest.evidence !== document.evidence) throw new Error("codeReviewStale");
+      if (generation !== workspaceGeneration() || !latest.evidence || latest.evidence !== document.evidence) throw new Error("codeReviewStale");
       saveReviewNote(reviewKey, path, { evidence: latest.evidence, comparison: scope, status, note, at: new Date().toISOString() });
       saveReviewDraft(reviewKey, path, latest.evidence, "");
     },

@@ -15,11 +15,11 @@ const samplePreview: NetworkTableChangesPreview = {
   deleteCount: 1,
 };
 
-function Harness(props: NetworkTableEditDialogProps) {
+function Harness(props: Omit<NetworkTableEditDialogProps, "host" | "port" | "database">) {
   const i18n = useI18n("en");
   return (
     <I18nProvider value={i18n}>
-      <NetworkTableEditDialog {...props} />
+      <NetworkTableEditDialog {...props} host="db.internal" port={5432} database="flow_prod" />
     </I18nProvider>
   );
 }
@@ -42,6 +42,8 @@ describe("NetworkTableEditDialog", () => {
     );
 
     expect(screen.getByText("RDS Flow Prod")).toBeVisible();
+    expect(screen.getByText("db.internal:5432")).toBeVisible();
+    expect(screen.getByText("flow_prod")).toBeVisible();
     expect(screen.getByText("public.orders")).toBeVisible();
     expect(screen.getByText("PROD")).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent(/Production database warning/i);

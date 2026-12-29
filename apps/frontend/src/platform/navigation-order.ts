@@ -1,3 +1,4 @@
+import { workspaceStorage, onWorkspaceStorageReset } from "./workspace-storage";
 import { NAVIGATION_ORDER_CHANGED, NAVIGATION_ORDER_KEYS, upsertNavigationOrder, type NavigationOrderGroup } from "./workspace-records";
 
 const defaults: Record<NavigationOrderGroup, readonly string[]> = {
@@ -7,6 +8,7 @@ const defaults: Record<NavigationOrderGroup, readonly string[]> = {
 };
 
 const fallback = new Map<NavigationOrderGroup, string>();
+onWorkspaceStorageReset(() => fallback.clear());
 
 export function subscribeNavigationOrder(onChange: () => void) {
   window.addEventListener(NAVIGATION_ORDER_CHANGED, onChange);
@@ -18,7 +20,7 @@ export function subscribeNavigationOrder(onChange: () => void) {
 }
 
 export function readNavigationOrder(group: NavigationOrderGroup) {
-  try { return localStorage.getItem(NAVIGATION_ORDER_KEYS[group]); } catch { return fallback.get(group) ?? null; }
+  try { return workspaceStorage.getItem(NAVIGATION_ORDER_KEYS[group]); } catch { return fallback.get(group) ?? null; }
 }
 
 function readPreference(raw: string | null): { items: unknown[]; savedAt: number } {
@@ -65,7 +67,7 @@ export function undoNavigationOrder(group: NavigationOrderGroup, previous: strin
 
 function saveNavigationOrder(group: NavigationOrderGroup, items: readonly string[], previous: string | null) {
   const value = JSON.stringify({ items, savedAt: Math.max(Date.now(), readPreference(previous).savedAt + 1) });
-  try { localStorage.setItem(NAVIGATION_ORDER_KEYS[group], value); } catch { fallback.set(group, value); }
+  try { workspaceStorage.setItem(NAVIGATION_ORDER_KEYS[group], value); } catch { fallback.set(group, value); }
   upsertNavigationOrder(group, value);
   window.dispatchEvent(new Event(NAVIGATION_ORDER_CHANGED));
 }

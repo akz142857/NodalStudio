@@ -3,11 +3,20 @@ use super::{Value, files, json};
 use crate::code_view::files::compare_file_names;
 use cap_std::fs::Dir;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 const PAGE: usize = 128;
+const SELECTION_PAGE: usize = 4096;
 const MAX_EXPANDED: usize = 256;
 const MAX_COMPACT_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Page {
+    pub offset: usize,
+    pub selection_end: Option<usize>,
+    pub unwatched: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Tree {
@@ -20,6 +29,9 @@ pub(super) struct Tree {
 
 struct Window<'a> {
     offset: usize,
+    limit: usize,
+    paths_only: bool,
+    fingerprint: Option<DefaultHasher>,
     rows: Vec<Value>,
     total: usize,
     focus: &'a str,
@@ -31,18 +43,22 @@ struct Window<'a> {
 impl Window<'_> {
     // Each segment is a half-open interval. Skip all rows outside the viewport.
     fn append(&mut self, segment: &[files::Entry]) {
-        let start = self.offset.saturating_sub(self.total).min(segment.len());
-        let take = (PAGE - self.rows.len()).min(segment.len() - start);
-        self.rows
-            .extend(segment[start..start + take].iter().map(|e| json!(e)));
-        self.total += segment.len();
-    }
-
-    fn append_one(&mut self, entry: &files::Entry) {
-        if self.total >= self.offset && self.rows.len() < PAGE {
-            self.rows.push(json!(entry));
+        if let Some(hasher) = &mut self.fingerprint {
+            for entry in segment {
+                entry.path.hash(hasher);
+                entry.folder.hash(hasher);
+            }
         }
-        self.total += 1;
+        let start = self.offset.saturating_sub(self.total).min(segment.len());
+        let take = (self.limit - self.rows.len()).min(segment.len() - start);
+        for entry in &segment[start..start + take] {
+            self.rows.push(if self.paths_only {
+                Value::String(entry.path.clone())
+            } else {
+                json!(entry)
+            });
+        }
+        self.total += segment.len();
     }
 }
 
@@ -51,15 +67,23 @@ impl Tree {
         &mut self,
         dir: &Dir,
         revision: u64,
-        offset: usize,
+        page: Page,
         expanded: &[String],
         focus: &str,
         options: files::ListOptions,
     ) -> Result<Value, String> {
-        if expanded.len() > MAX_EXPANDED || offset > files::MAX_ENTRIES {
+        let Page {
+            offset,
+            selection_end,
+            unwatched,
+        } = page;
+        if expanded.len() > MAX_EXPANDED
+            || offset > files::MAX_ENTRIES
+            || selection_end.is_some_and(|end| end <= offset || end > files::MAX_ENTRIES)
+        {
             return Err("treeLimit".into());
         }
-        if revision != self.revision || options != self.options {
+        if unwatched || revision != self.revision || options != self.options {
             *self = Self {
                 revision,
                 options,
@@ -68,6 +92,11 @@ impl Tree {
         }
         let mut window = Window {
             offset,
+            limit: selection_end.map_or(PAGE, |end| SELECTION_PAGE.min(end - offset)),
+            paths_only: selection_end.is_some(),
+            // Without a watcher even a rename can change row identities while
+            // preserving the revision counter and total. Compare the ordered view.
+            fingerprint: unwatched.then(DefaultHasher::new),
             focus,
             position: None,
             rows: vec![],
@@ -85,7 +114,17 @@ impl Tree {
                 .push(path);
         }
         self.walk(dir, "", 0, &mut window)?;
-        Ok(json!({"total":window.total,"entries":window.rows,"position":window.position}))
+        let mut result = json!({
+            "total":window.total, "entries":[], "position":window.position,
+            "revision":revision, "snapshot":window.fingerprint.map(|h| h.finish().to_string()),
+        });
+        let field = if window.paths_only {
+            "paths"
+        } else {
+            "entries"
+        };
+        result[field] = Value::Array(window.rows);
+        Ok(result)
     }
 
     fn load_dir(&mut self, dir: &Dir, path: &str) -> Result<Arc<Vec<files::Entry>>, String> {
@@ -172,7 +211,7 @@ impl Tree {
                 if matches_focus {
                     window.position = Some(window.total);
                 }
-                window.append_one(&display);
+                window.append(std::slice::from_ref(&display));
                 if display.folder && window.expanded.contains(display.path.as_str()) {
                     self.walk(dir, &display.path, depth + 1, window)?;
                 }
@@ -254,6 +293,133 @@ mod tests {
     }
 
     #[test]
+    fn toggles_hidden_files_and_expands_nested_docs_without_exposing_internal_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        dir.write("visible.md", "public").unwrap();
+        dir.write(".hidden.md", "private").unwrap();
+        dir.create_dir_all(".notes/.archive").unwrap();
+        dir.write(".notes/.archive/intro.md", "nested").unwrap();
+        dir.write(".notes/.nodal-doc-tmp.md", "temporary").unwrap();
+        dir.create_dir_all(".notes/.GiT").unwrap();
+        dir.write(".notes/.GiT/config.md", "git").unwrap();
+        dir.create_dir_all(".NODAL-doc-copy-tmp").unwrap();
+        dir.write(".NODAL-doc-copy-tmp/item.md", "temporary")
+            .unwrap();
+        let mut tree = Tree::default();
+        let expanded = [".notes".to_owned(), ".notes/.archive".to_owned()];
+        let focus = ".notes/.archive/intro.md";
+        for show_hidden in [false, true, false] {
+            let options = files::ListOptions {
+                show_hidden,
+                ..default_opts()
+            };
+            let page = tree
+                .page(&dir, 1, Page::default(), &expanded, focus, options)
+                .unwrap();
+            let paths: Vec<_> = page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["path"].as_str().unwrap())
+                .collect();
+            if show_hidden {
+                assert_eq!(
+                    paths,
+                    [
+                        ".notes",
+                        ".notes/.archive",
+                        focus,
+                        ".hidden.md",
+                        "visible.md"
+                    ]
+                );
+                assert_eq!(page["position"], 2);
+                assert_eq!(files::read(&dir, ".hidden.md").unwrap().text, "private");
+                let document = files::read(&dir, focus).unwrap();
+                assert_eq!(document.text, "nested");
+                files::save(&dir, focus, "edited", Some(&document.version)).unwrap();
+                assert_eq!(files::read(&dir, focus).unwrap().text, "edited");
+            } else {
+                assert_eq!(paths, ["visible.md"]);
+                assert!(page["position"].is_null());
+            }
+        }
+        for forbidden in [
+            ".notes/.nodal-doc-tmp.md",
+            ".NODAL-doc-copy-tmp/item.md",
+            ".notes/.GiT/config.md",
+            ".notes/../visible.md",
+            ".notes/./intro.md",
+            ".notes/NUL.txt",
+        ] {
+            assert!(files::read(&dir, forbidden).is_err());
+            assert!(files::preview_text(&dir, forbidden).is_err());
+            assert!(files::save(&dir, forbidden, "new", None).is_err());
+            assert!(
+                tree.page(
+                    &dir,
+                    1,
+                    Page::default(),
+                    &[forbidden.to_owned()],
+                    "",
+                    default_opts()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn selection_paths_match_the_full_order_and_detect_same_size_unwatched_renames() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        dir.create_dir_all(".notes/nested").unwrap();
+        let mut expected = vec![".notes/nested".to_owned()];
+        for name in (0..148).map(|index| format!(".notes/nested/note{index}.md")) {
+            dir.write(&name, "text").unwrap();
+            expected.push(name);
+        }
+        dir.write("last.txt", "").unwrap();
+        expected.push("last.txt".to_owned());
+        let options = files::ListOptions {
+            show_hidden: true,
+            compact_folders: true,
+            sort_order: files::SortOrder::Type,
+        };
+        let mut tree = Tree::default();
+        let expanded = [".notes/nested".to_owned()];
+        let mut select = |offset, selection_end| {
+            tree.page(
+                &dir,
+                7,
+                Page {
+                    offset,
+                    selection_end,
+                    unwatched: true,
+                },
+                &expanded,
+                "",
+                options,
+            )
+            .unwrap()
+        };
+        let first = select(0, None);
+        assert_eq!(first["entries"].as_array().unwrap().len(), PAGE);
+        let all = select(0, Some(150));
+        assert_eq!(all["revision"], 7);
+        assert_eq!(all["snapshot"], first["snapshot"]);
+        assert_eq!(all["total"], 150);
+        assert_eq!(all["entries"], json!([]));
+        assert_eq!(all["paths"], json!(expected));
+        assert_eq!(select(12, Some(149))["paths"], json!(expected[12..149]));
+        dir.rename("last.txt", &dir, "renamed.txt").unwrap();
+        let changed = select(0, Some(150));
+        assert_eq!(changed["total"], first["total"]);
+        assert_ne!(changed["snapshot"], first["snapshot"]);
+    }
+
+    #[test]
     fn every_window_matches_the_preorder_including_repeated_expansion() {
         let root = tempfile::tempdir().unwrap();
         let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
@@ -272,13 +438,23 @@ mod tests {
         let expanded = ["A/inner".into(), "A".into(), "A".into()];
         for (index, name) in expected.iter().enumerate() {
             let value = tree
-                .page(&dir, 1, 0, &expanded, name, default_opts())
+                .page(&dir, 1, Page::default(), &expanded, name, default_opts())
                 .unwrap();
             assert_eq!(value["position"], index);
         }
         for offset in 0..=expected.len() {
             let value = tree
-                .page(&dir, 1, offset, &expanded, "A/inner/139.md", default_opts())
+                .page(
+                    &dir,
+                    1,
+                    Page {
+                        offset,
+                        ..Page::default()
+                    },
+                    &expanded,
+                    "A/inner/139.md",
+                    default_opts(),
+                )
                 .unwrap();
             assert_eq!(value["position"], 141);
             assert_eq!(value["total"], expected.len());
@@ -291,12 +467,20 @@ mod tests {
             assert_eq!(actual, expected[offset..expected.len().min(offset + PAGE)]);
         }
         assert!(
-            tree.page(&dir, 1, 0, &["../no".into()], "", default_opts())
-                .is_err()
+            tree.page(
+                &dir,
+                1,
+                Page::default(),
+                &["../no".into()],
+                "",
+                default_opts()
+            )
+            .is_err()
         );
         dir.write("new.md", "").unwrap();
         assert_eq!(
-            tree.page(&dir, 2, 0, &[], "", default_opts()).unwrap()["total"],
+            tree.page(&dir, 2, Page::default(), &[], "", default_opts())
+                .unwrap()["total"],
             4
         );
     }
@@ -321,7 +505,7 @@ mod tests {
             .page(
                 &dir,
                 1,
-                0,
+                Page::default(),
                 &expanded,
                 "migration/V10__lock.sql",
                 default_opts(),
@@ -363,7 +547,14 @@ mod tests {
         };
         let expanded = vec!["guides/2026/q4".to_string()];
         let page = tree
-            .page(&dir, 1, 0, &expanded, "guides/2026/q4/spec.md", opts)
+            .page(
+                &dir,
+                1,
+                Page::default(),
+                &expanded,
+                "guides/2026/q4/spec.md",
+                opts,
+            )
             .unwrap();
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 3);

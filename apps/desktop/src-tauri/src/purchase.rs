@@ -268,6 +268,7 @@ fn allowed_without_purchase(command: &str) -> bool {
             | "export_query_result"
             | "save_layout"
             | "cancel_query"
+            | "github_oauth_cancel"
             | "cancel_database_export"
             | "cancel_connection_test"
             | "cancel_knowledge_draft"
@@ -413,6 +414,8 @@ mod tests {
         for cmd in [
             "apply_change_review",
             "execute_readonly_query",
+            "github_oauth_start",
+            "github_oauth_poll",
             "save_annotation",
             "unknown_future_command",
         ] {
@@ -428,6 +431,7 @@ mod tests {
             "prepare_upgrade_celebration",
             "claim_upgrade_celebration",
             "cancel_query",
+            "github_oauth_cancel",
         ] {
             assert!(command_allowed(cmd, false, true));
         }

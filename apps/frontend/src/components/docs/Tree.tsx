@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { treeNavigation } from "../code-view/code-directory-tree-utils";
 import { navigateFileResults, parseFileTarget } from "../code-view/file-search-shortcuts";
 import {
@@ -21,6 +21,7 @@ import { CodeFileIcon } from "../code-view/CodeFileIcon";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { leaf, parent, topLevelPaths, under, isText } from "./session";
 import { errorText } from "./error";
+import { collectTreeSelection } from "./tree-selection";
 
 export type TreeShortcutAction =
   | { kind: "rename"; entry: Entry; row: number }
@@ -57,6 +58,9 @@ interface TreeProps {
 }
 
 const rowHeight = 28;
+interface SelectionRequest {
+  clipboard?: "copy" | "cut";
+}
 function pageAt(top: number) {
   // Native pages hold 128 rows. Recenter in 32-row steps, with overlap in both directions.
   return Math.max(0, Math.floor(top / rowHeight / 32) * 32 - 32);
@@ -107,7 +111,10 @@ export function Tree({
   const [cursor, move] = useState<number>();
   const [typeahead, setTypeahead] = useState("");
   const typeaheadTimer = useRef<number | undefined>(undefined);
-  const anchorRef = useRef<number | undefined>(undefined);
+  const anchorRef = useRef<{ index: number; key: string } | undefined>(undefined);
+  const pending = useRef<SelectionRequest | undefined>(undefined);
+  const [selection, setSelection] = useState<{ owner: string; key: string; failed?: string }>();
+  const selectedPaths = useMemo(() => new Set(selected), [selected]);
 
   const focus = reveal && reveal.active === active ? reveal.path : autoReveal ? active : undefined;
   const [request, requested] = useState(reveal);
@@ -137,6 +144,8 @@ export function Tree({
   const showHidden = listOptions?.showHidden ?? false;
   const sortOrder = listOptions?.sortOrder ?? "name";
   const isDefaultListOptions = !listOptions || (compactFolders && !showHidden && sortOrder === "name");
+  const viewKey = JSON.stringify([root.id, compactFolders, showHidden, sortOrder]);
+  const listKey = JSON.stringify([viewKey, revision, expanded]);
 
   const { data, error, isFetching, isPlaceholderData, refetch } = useQuery({
     enabled: !hidden,
@@ -146,8 +155,10 @@ export function Tree({
         ? await docs.list(root, offset, expanded, focus)
         : await docs.list(root, offset, expanded, focus, { compactFolders, showHidden, sortOrder })),
       offset,
+      viewKey,
+      listKey,
     }),
-    placeholderData: keepPreviousData,
+    placeholderData: (previous) => previous?.viewKey === viewKey ? previous : undefined,
     networkMode: "always",
     retry: false,
     staleTime: Infinity,
@@ -184,6 +195,22 @@ export function Tree({
   }, [focus, hidden, data?.position, isPlaceholderData, reveal, edit]);
 
   const total = data?.total ?? 0;
+  // Unwatched folders refresh on every timer tick. The native snapshot lets
+  // the anchor survive a poll that found exactly the same ordered paths.
+  const selectionKey = JSON.stringify([
+    viewKey, expanded, root.watching || !data?.snapshot ? revision : null,
+    total, data?.revision, data?.snapshot, hidden, edit?.id,
+  ]);
+  const selecting = selection?.key === selectionKey && !selection.failed;
+  const stale = data?.listKey !== listKey;
+  if (selection && selection.key !== selectionKey) {
+    setSelection(selection.owner !== root.id || hidden || edit ? undefined : {
+      owner: root.id, key: selectionKey, failed: selection.failed ?? t("docs.selectionChanged"),
+    });
+  }
+  useLayoutEffect(() => () => {
+    pending.current = undefined;
+  }, [selectionKey]);
   const inserting = edit && !edit.rename;
   const editRow = Math.min(edit?.row ?? 0, total);
   const editDepth = editDirectory ? editDirectory.split("/").length : 0;
@@ -195,7 +222,7 @@ export function Tree({
   }, [current, position, onFocusEntry]);
 
   const treeMove = useTreeMove(
-    Boolean(movable && onMove && !edit),
+    Boolean(movable && onMove && !edit && !selecting && !stale),
     (folder) => {
       toggle((prev) => (prev.includes(folder) || prev.length >= 256 ? prev : [...prev, folder]));
     },
@@ -204,7 +231,7 @@ export function Tree({
     },
     {
       resolveSources: (source) =>
-        selected.includes(source) && selected.length > 1 ? topLevelPaths(selected) : [source],
+        selectedPaths.has(source) && selected.length > 1 ? topLevelPaths(selected) : [source],
       moveMany: (sources, targetDir) => {
         onMove?.(topLevelPaths(sources), targetDir);
       },
@@ -213,9 +240,10 @@ export function Tree({
   );
 
   function activate(entry: Entry, multi = false) {
-    if (isPlaceholderData) return;
+    if (stale) return;
+    cancelSelection();
     if (multi && onSelectChange) {
-      const next = selected.includes(entry.path)
+      const next = selectedPaths.has(entry.path)
         ? selected.filter((item) => item !== entry.path)
         : [...selected, entry.path];
       onSelectChange(next);
@@ -227,26 +255,65 @@ export function Tree({
     }
     if (onSelectChange && selected.length > 1) onSelectChange([entry.path]);
     if (!expanded.includes(entry.path) && expanded.length >= 256) return;
+    // Toggling changes the row order below this folder. Keep the cursor on the
+    // folder and start the next range against the updated list.
+    anchorRef.current = undefined;
     toggle((prev) =>
       prev.includes(entry.path) ? prev.filter((path) => !under(path, entry.path)) : [...prev, entry.path],
     );
   }
 
-  function selectRange(from: number, to: number) {
-    if (!onSelectChange || !data) return;
-    const start = Math.min(from, to);
-    const end = Math.max(from, to);
-    const range: string[] = [];
-    for (let i = 0; i < data.entries.length; i++) {
-      const idx = data.offset + i;
-      if (idx >= start && idx <= end) range.push(data.entries[i].path);
-    }
-    if (range.length > 0) onSelectChange(range);
+  function cancelSelection() {
+    pending.current = undefined;
+    setSelection(undefined);
   }
 
-  function jump(index: number) {
+  function selectRows(start: number, end: number, apply: (paths: string[]) => void) {
+    if (!data || stale || end <= start) return;
+    cancelSelection();
+    if (start >= data.offset && end <= data.offset + data.entries.length) {
+      apply(data.entries.slice(start - data.offset, end - data.offset).map((entry) => entry.path));
+      return;
+    }
+    const request: SelectionRequest = {};
+    pending.current = request;
+    setSelection({ owner: root.id, key: selectionKey });
+    const currentRequest = () => pending.current === request;
+    void collectTreeSelection(
+      data, start, end,
+      (next) => docs.list(root, next, expanded, focus, listOptions, end),
+      currentRequest,
+    ).then((paths) => {
+      if (!paths || !currentRequest()) return;
+      cancelSelection();
+      apply(paths);
+      if (request.clipboard) onShortcutAction?.({ kind: request.clipboard, paths });
+    }, (err: unknown) => {
+      if (!currentRequest()) return;
+      pending.current = undefined;
+      anchorRef.current = undefined;
+      setSelection({ owner: root.id, key: selectionKey, failed: errorText(t, err) });
+      void refetch();
+    });
+  }
+
+  function selectRange(to: number) {
+    if (!onSelectChange || !data || stale) return;
+    const anchor = anchorRef.current ?? { index: position, key: selectionKey };
+    if (anchor.key !== selectionKey) {
+      cancelSelection();
+      anchorRef.current = undefined;
+      setSelection({ owner: root.id, key: selectionKey, failed: t("docs.selectionChanged") });
+      return;
+    }
+    anchorRef.current = anchor;
+    selectRows(Math.min(anchor.index, to), Math.max(anchor.index, to) + 1, onSelectChange);
+  }
+
+  function jump(index: number, extending = false) {
     const host = pane.current;
     if (!host) return;
+    if (!extending) cancelSelection();
     const next = Math.max(0, Math.min(index, total - 1));
     move(next);
     if (next * rowHeight < host.scrollTop) host.scrollTop = next * rowHeight;
@@ -281,6 +348,7 @@ export function Tree({
     <>
       {expanded.length >= 256 && <p role="status">{t("docs.treeLimit")}</p>}
       {error && <p role="alert">{errorText(t, error)}</p>}
+      {selection?.failed && <p role="alert">{selection.failed}</p>}
       {error && (
         <button
           type="button"
@@ -308,7 +376,7 @@ export function Tree({
         tabIndex={0}
         aria-label={t("docs.files")}
         aria-multiselectable="true"
-        aria-busy={isFetching}
+        aria-busy={isFetching || selecting}
         aria-activedescendant={!edit && current ? id + "-" + position : undefined}
         onScroll={(e) => shift(pageAt(e.currentTarget.scrollTop))}
         {...treeMove}
@@ -317,6 +385,7 @@ export function Tree({
             e.defaultPrevented ||
             e.target instanceof HTMLInputElement ||
             !data ||
+            stale ||
             isKeyboardComposing(e.nativeEvent)
           )
             return;
@@ -324,38 +393,34 @@ export function Tree({
           const apple = usesAppleKeyboard();
           const mod = apple ? e.metaKey : e.ctrlKey;
           const targetPaths = () =>
-            current && selected.includes(current.path) && selected.length > 0
+            !current || selectedPaths.has(current.path)
               ? selected
-              : current
-                ? [current.path]
-                : [];
+              : [current.path];
 
           if (mod && !e.altKey && !e.shiftKey) {
             const lower = e.key.toLowerCase();
-            if (onShortcutAction && lower === "c" && current) {
+            if (onShortcutAction && (lower === "c" || lower === "x")) {
               e.preventDefault();
-              onShortcutAction({ kind: "copy", paths: targetPaths() });
-              return;
-            }
-            if (onShortcutAction && lower === "x" && current) {
-              e.preventDefault();
-              onShortcutAction({ kind: "cut", paths: targetPaths() });
+              const kind = lower === "c" ? "copy" : "cut";
+              if (pending.current) pending.current.clipboard = kind;
+              else if (!selection?.failed && (current || selected.length)) onShortcutAction({ kind, paths: targetPaths() });
               return;
             }
             if (onShortcutAction && lower === "v") {
               e.preventDefault();
+              if (pending.current || selection?.failed) return;
               const targetDir = current ? (current.folder ? current.path : parent(current.path)) : "";
               onShortcutAction({ kind: "paste", targetDir });
               return;
             }
             if (onShortcutAction && lower === "a") {
               e.preventDefault();
-              onShortcutAction({ kind: "selectAll", paths: data.entries.map((entry) => entry.path) });
+              selectRows(0, total, (paths) => onShortcutAction({ kind: "selectAll", paths }));
               return;
             }
             if (onShortcutAction && apple && e.key === "Backspace" && current) {
               e.preventDefault();
-              onShortcutAction({ kind: "trash", paths: targetPaths() });
+              if (!pending.current && !selection?.failed) onShortcutAction({ kind: "trash", paths: targetPaths() });
               return;
             }
             return;
@@ -369,10 +434,15 @@ export function Tree({
           }
           if (e.key === "Delete" && !e.shiftKey && onShortcutAction && current) {
             e.preventDefault();
-            onShortcutAction({ kind: "trash", paths: targetPaths() });
+            if (!pending.current && !selection?.failed) onShortcutAction({ kind: "trash", paths: targetPaths() });
             return;
           }
           if (e.key === "Escape") {
+            if (pending.current || selection?.failed) {
+              e.preventDefault();
+              cancelSelection();
+              return;
+            }
             if (typeahead) {
               e.preventDefault();
               triggerTypeahead("");
@@ -392,10 +462,9 @@ export function Tree({
           }
           if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp") && onSelectChange) {
             e.preventDefault();
-            if (anchorRef.current === undefined) anchorRef.current = position;
             const next = Math.max(0, Math.min(position + (e.key === "ArrowDown" ? 1 : -1), total - 1));
-            jump(next);
-            selectRange(anchorRef.current, next);
+            jump(next, true);
+            selectRange(next);
             return;
           }
 
@@ -403,19 +472,19 @@ export function Tree({
           const action = treeNavigation(e.key, current?.folder ? expanded.includes(current.path) : undefined);
           switch (action ?? e.key) {
             case "next":
-              anchorRef.current = Math.min(position + 1, total - 1);
+              anchorRef.current = { index: Math.min(position + 1, total - 1), key: selectionKey };
               jump(position + 1);
               break;
             case "previous":
-              anchorRef.current = Math.max(position - 1, 0);
+              anchorRef.current = { index: Math.max(position - 1, 0), key: selectionKey };
               jump(position - 1);
               break;
             case "first":
-              anchorRef.current = 0;
+              anchorRef.current = { index: 0, key: selectionKey };
               jump(0);
               break;
             case "last":
-              anchorRef.current = Math.max(0, total - 1);
+              anchorRef.current = { index: Math.max(0, total - 1), key: selectionKey };
               jump(total - 1);
               break;
             case "stay":
@@ -522,7 +591,7 @@ export function Tree({
                 aria-level={level}
                 aria-selected={
                   selected.length > 1
-                    ? selected.includes(entry.path)
+                    ? selectedPaths.has(entry.path)
                     : active === entry.path || (selected.length === 1 && selected[0] === entry.path)
                 }
                 data-cursor={index === position}
@@ -563,8 +632,9 @@ export function Tree({
                     </span>
                   ) : undefined
                 }
-                onKeep={() => keep?.(entry.path)}
+                onKeep={() => { if (!stale) keep?.(entry.path); }}
                 onMenu={(e) => {
+                  if (stale || pending.current) return;
                   move(index);
                   const segHit =
                     e.target instanceof Element
@@ -576,13 +646,13 @@ export function Tree({
                 }}
                 focusTree={() => pane.current?.focus({ preventScroll: true })}
                 onActivate={(e) => {
+                  if (stale) return;
                   if (e.shiftKey && onSelectChange) {
-                    const anchor = anchorRef.current ?? position;
                     move(index);
-                    selectRange(anchor, index);
+                    selectRange(index);
                     return;
                   }
-                  anchorRef.current = index;
+                  anchorRef.current = { index, key: selectionKey };
                   move(index);
                   activate(entry, e.metaKey || e.ctrlKey);
                 }}

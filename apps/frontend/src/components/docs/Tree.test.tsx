@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { docs, type Root } from "../../platform/docs";
+import { docs, type DocsPage, type Root } from "../../platform/docs";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import { DocsQuickOpen, Matches, Tree } from "./Tree";
 import { MarkdownContent } from "../code-view/CodeMarkdownPreview";
@@ -9,6 +9,137 @@ import { Media, Preview } from "./Editor";
 
 const root: Root = { id: "session", key: "folder", path: "/private", git: null, name: null, watching: true };
 afterEach(() => vi.restoreAllMocks());
+
+const mod = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
+const paths = Array.from({ length: 150 }, (_, i) => `.notes/${i}.md`);
+const options = { compactFolders: false, showHidden: true, sortOrder: "type" } as const;
+function viewport(offset: number): DocsPage {
+  return {
+    total: paths.length,
+    revision: 7,
+    entries: paths.slice(offset, offset + 128).map((path) => ({ path, folder: false })),
+  };
+}
+
+async function renderPagedTree(initialRoot = root) {
+  const onShortcutAction = vi.fn();
+  const onSelectChange = vi.fn();
+  const client = new QueryClient();
+  const show = (revision = 1, owner = initialRoot, showHidden = true) => (
+    <QueryClientProvider client={client}>
+      <Tree
+        root={owner}
+        revision={revision}
+        selected={[]}
+        expanded={[".notes"]}
+        listOptions={{ ...options, showHidden }}
+        onShortcutAction={onShortcutAction}
+        onSelectChange={onSelectChange}
+        revealParent={vi.fn()}
+        choose={vi.fn()}
+        menu={vi.fn()}
+      />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(show());
+  const tree = screen.getByRole("tree");
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  return { tree, onSelectChange, onShortcutAction, show, rerender };
+}
+
+it("selects all 150 paths on the first or middle page and queues copy/cut until the set is complete", async () => {
+  const list = vi.spyOn(docs, "list").mockImplementation((_, offset) => Promise.resolve(viewport(offset)));
+  const { tree, onShortcutAction } = await renderPagedTree();
+  expect(tree.querySelectorAll('[role="treeitem"]')).toHaveLength(128);
+  for (const key of ["c", "x"]) {
+    fireEvent.keyDown(tree, { ...mod, key: "a" });
+    fireEvent.keyDown(tree, { ...mod, key });
+    expect(onShortcutAction).not.toHaveBeenCalled();
+    await waitFor(() => expect(onShortcutAction).toHaveBeenCalledTimes(2));
+    expect(onShortcutAction).toHaveBeenNthCalledWith(1, { kind: "selectAll", paths });
+    expect(onShortcutAction).toHaveBeenNthCalledWith(2, { kind: key === "c" ? "copy" : "cut", paths });
+    expect(list).toHaveBeenCalledWith(root, 128, [".notes"], undefined, options, 150);
+    onShortcutAction.mockClear();
+    fireEvent.scroll(tree, { target: { scrollTop: 96 * 28 } });
+    await waitFor(() => expect(tree.querySelectorAll('[role="treeitem"]')).toHaveLength(86));
+  }
+});
+
+it("keeps the Shift anchor off screen across pointer, keyboard and reverse selections", async () => {
+  const list = vi.spyOn(docs, "list").mockImplementation((_, offset, _expanded, _focus, _opts, end) =>
+    Promise.resolve(end === undefined ? viewport(offset) : {
+      total: 150, revision: 7, entries: [], paths: paths.slice(offset, end),
+    }),
+  );
+  const { tree, onSelectChange } = await renderPagedTree();
+  fireEvent.click(screen.getByLabelText("3.md"));
+  fireEvent.scroll(tree, { target: { scrollTop: 96 * 28 } });
+  fireEvent.click(await screen.findByLabelText("149.md"), { shiftKey: true });
+  await waitFor(() => expect(onSelectChange).toHaveBeenLastCalledWith(paths.slice(3)));
+  expect(list).toHaveBeenCalledWith(root, 3, [".notes"], undefined, options, 150);
+  fireEvent.keyDown(tree, { key: "ArrowUp", shiftKey: true });
+  await waitFor(() => expect(onSelectChange).toHaveBeenLastCalledWith(paths.slice(3, 149)));
+  fireEvent.click(screen.getByLabelText("148.md"));
+  fireEvent.scroll(tree, { target: { scrollTop: 0 } });
+  fireEvent.click(await screen.findByLabelText("1.md"), { shiftKey: true });
+  await waitFor(() => expect(onSelectChange).toHaveBeenLastCalledWith(paths.slice(1, 149)));
+});
+
+it("keeps an unwatched anchor through an unchanged poll but invalidates it on a same-size rename", async () => {
+  let snapshot = "first";
+  vi.spyOn(docs, "list").mockImplementation((_, offset) => Promise.resolve({ ...viewport(offset), snapshot }));
+  const { tree, onSelectChange, show, rerender } = await renderPagedTree({ ...root, watching: false });
+  fireEvent.click(screen.getByLabelText("3.md"));
+  rerender(show(2));
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  fireEvent.click(screen.getByLabelText("5.md"), { shiftKey: true });
+  expect(onSelectChange).toHaveBeenCalledWith(paths.slice(3, 6));
+  snapshot = "renamed";
+  rerender(show(3));
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  fireEvent.click(screen.getByLabelText("6.md"), { shiftKey: true });
+  expect(onSelectChange).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("alert")).toHaveTextContent("Check the list and select again");
+});
+
+it.each([
+  { revision: 8 },
+  { total: 151 },
+  { snapshot: "renamed" },
+  { paths: [paths[0]] },
+  { paths: [] },
+])("rejects mismatched or incomplete pages and drops queued cuts (%o)", async (changes) => {
+  vi.spyOn(docs, "list").mockImplementation((_, offset) =>
+    Promise.resolve(offset === 128 ? { ...viewport(offset), ...changes } : viewport(offset)),
+  );
+  const { tree, onShortcutAction } = await renderPagedTree();
+  fireEvent.keyDown(tree, { ...mod, key: "a" });
+  fireEvent.keyDown(tree, { ...mod, key: "x" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Check the list and select again");
+  expect(onShortcutAction).not.toHaveBeenCalled();
+});
+
+it.each(["revision", "root", "options", "click", "escape"])("drops late selections after a new %s", async (change) => {
+  let finish!: (page: DocsPage) => void;
+  const delayed = new Promise<DocsPage>((resolve) => { finish = resolve; });
+  vi.spyOn(docs, "list").mockImplementation((_, offset, _expanded, _focus, _opts, end) =>
+    end === undefined ? Promise.resolve(viewport(offset)) : delayed,
+  );
+  const { tree, onShortcutAction, show, rerender } = await renderPagedTree();
+  fireEvent.keyDown(tree, { ...mod, key: "a" });
+  expect(tree).toHaveAttribute("aria-busy", "true");
+  if (change === "revision") rerender(show(2));
+  if (change === "root") rerender(show(1, { ...root, id: "another" }));
+  if (change === "options") rerender(show(1, root, false));
+  if (change === "click") fireEvent.click(screen.getByLabelText("7.md"));
+  if (change === "escape") fireEvent.keyDown(tree, { key: "Escape" });
+  await act(async () => {
+    finish({ entries: [], paths, total: 150, revision: 7 });
+    await delayed;
+  });
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  expect(onShortcutAction).not.toHaveBeenCalled();
+});
 
 it("bounds the mounted tree and navigates to the final document by keyboard", async () => {
   const choose = vi.fn();

@@ -16,6 +16,7 @@ import {
   tryResolveProjectContext,
   type ResolvedProjectContext,
 } from "../../platform/project-memory";
+import { workspaceGeneration } from "../../platform/workspace-storage";
 import { batchUpsertWorkspaceRecords, listWorkspaceRecords, type UpsertWorkspaceRecordInput } from "../../platform/workspace-records";
 
 type Topic = { id: string; title: string };
@@ -223,6 +224,8 @@ function validNav(nav: Navigation) {
 // Persist only changed records, in order. A restart never silently submits a
 // queued prompt or replays a CLI process whose completion wasn't recorded.
 export async function loadDiscussion(repoKey: string, root: string) {
+  const generation = workspaceGeneration();
+  const retired = () => generation !== workspaceGeneration();
   const scopeKey = JSON.stringify([repoKey, root]);
   const [records, proposalRows] = await Promise.all([
     listWorkspaceRecords("agent_discussion", scopeKey), listWorkspaceRecords("agent_proposal", scopeKey),
@@ -271,6 +274,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
   let saving = Promise.resolve();
   let scheduled = false;
   function save(...ids: string[]) {
+    if (retired()) return Promise.resolve();
     ids.forEach(id => dirty.add(id));
     // At most one pending batch behind the active transaction. Callers
     // awaiting save() still wait for their own snapshot to reach storage.
@@ -278,7 +282,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     scheduled = true;
     saving = saving.then(async () => {
       scheduled = false;
-      if (!dirty.size) return;
+      if (!dirty.size || retired()) return;
       const keys = Array.from(dirty);
       dirty.clear();
       const { topics, current, drafts, view } = state;
@@ -304,7 +308,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     publish({ proposals: state.proposals.map(item => item.id === plan.id ? plan : item) });
     return save(plan.id);
   }
-  const isCurrent = (plan: Proposal) => currentProposal(plan, state.proposals, state.turns);
+  const isCurrent = (plan: Proposal) => !retired() && currentProposal(plan, state.proposals, state.turns);
   function propose(topic: string, author: ProposalAgent, reviewer: ProposalAgent, round = 0) {
     const previous = latestProposal(state.proposals, topic);
     const turns = state.turns.filter(turn => turn.topic === topic);
@@ -445,10 +449,10 @@ export async function loadDiscussion(repoKey: string, root: string) {
   }
   async function run(id: string, host: LeadContext = { canExecute: false }) {
     const turn = state.turns.find(item => item.id === id);
-    if (turn?.status !== "queued" || state.saveFailed) return;
+    if (retired() || turn?.status !== "queued" || state.saveFailed) return;
     update(id, { status: "running" });
     await save(id);
-    if (stopping.delete(id) || state.saveFailed) {
+    if (retired() || stopping.delete(id) || state.saveFailed) {
       update(id, { status: "stopped" });
       void save(id);
       return;
@@ -458,7 +462,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
     // here delayed every subsequent fragment, particularly in background tabs.
     let visible = false;
     streams.set(id, text => {
-      if (stopping.has(id)) return;
+      if (retired() || stopping.has(id)) return;
       output += text;
       if (!visible) {
         const start = output.trimStart();
@@ -481,6 +485,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
         engine: turn.tool,
         currentInstruction: turn.prompt,
       });
+      if (retired()) return;
       const sharingBlock = projectContext?.gaps.find(gap =>
         gap.severity === "critical"
         && (
@@ -508,6 +513,7 @@ export async function loadDiscussion(repoKey: string, root: string) {
         prompt: discussionPrompt(turn, state.turns, state.proposals, host, projectContext), sandboxMode: "read_only", cliSandbox: "plan_readonly",
         ...(projectContextBinding ? { projectContextBinding } : {}),
       });
+      if (retired()) return;
       if (result.requestId !== id || result.exitCode || !result.content.trim()) throw new Error("empty_reply");
       if (stopping.has(id)) {
         update(id, { status: "stopped" });
@@ -617,7 +623,7 @@ export function useDiscussionStatus(store?: Discussion) {
 
 export function useLeadDiscussion(repoKey: string, root: string, enabled: boolean) {
   return useQuery({
-    queryKey: ["agent-discussion", repoKey, root],
+    queryKey: ["agent-discussion", repoKey, root, workspaceGeneration()],
     queryFn: () => loadDiscussion(repoKey, root),
     enabled, staleTime: "static", gcTime: Infinity, retry: false, networkMode: "always",
   });

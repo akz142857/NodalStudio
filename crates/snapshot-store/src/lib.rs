@@ -19,9 +19,12 @@ use uuid::Uuid;
 
 pub mod agent_handoffs;
 pub mod change_review;
+pub mod cloud;
 mod code_view;
+pub mod credential_cleanup;
 pub mod delivery_evidence;
 pub mod external_mcp;
+mod github_reset;
 mod import_safety;
 mod knowledge;
 pub mod lead_follow_up;
@@ -46,7 +49,7 @@ pub use sync_state::{
 };
 pub use workspace_records::{UpsertWorkspaceRecord, WorkspaceRecord};
 
-const LOCAL_SCHEMA_VERSION: i64 = 20;
+const LOCAL_SCHEMA_VERSION: i64 = 22;
 const WRITE_AUDIT_LOG_RETENTION_LIMIT: i64 = 500;
 
 #[derive(Debug, Error)]
@@ -59,6 +62,8 @@ pub enum SnapshotStoreError {
     Identifier(#[from] uuid::Error),
     #[error("local database schema version {0} is newer than this application supports")]
     UnsupportedSchema(i64),
+    #[error("workspace changed during factory reset")]
+    StaleWorkspace,
     #[error("{0}")]
     KnowledgeConflict(String),
     #[error("{0}")]
@@ -896,13 +901,20 @@ impl LocalSnapshotStore {
         &self,
         settings: &ProjectSettings,
     ) -> Result<(), SnapshotStoreError> {
+        Self::save_project_settings_in(&mut *self.pool.acquire().await?, settings).await
+    }
+
+    async fn save_project_settings_in(
+        conn: &mut sqlx::SqliteConnection,
+        settings: &ProjectSettings,
+    ) -> Result<(), SnapshotStoreError> {
         sqlx::query(
             "INSERT INTO project_settings (project_id, schema_version, payload_json) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET schema_version = excluded.schema_version, payload_json = excluded.payload_json",
         )
         .bind(&settings.project_id)
         .bind(i64::from(settings.schema_version))
         .bind(serde_json::to_string(settings)?)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(())
     }
@@ -1067,7 +1079,7 @@ impl LocalSnapshotStore {
               (SELECT COALESCE(SUM(LENGTH(allowed_engines_json) + LENGTH(redaction_level)), 0) FROM local_project_sharing_policy) +
               (SELECT COALESCE(SUM(LENGTH(mode) + COALESCE(LENGTH(paused_reason), 0)), 0) FROM local_lead_consumer_state) AS settings_bytes,
               (SELECT COUNT(*) FROM schema_snapshots) AS snapshot_count,
-              (SELECT COUNT(*) FROM sync_queue WHERE state IN ('pending', 'conflict')) AS pending_sync_count
+              (SELECT COUNT(*) FROM pending_cloud_sync) AS pending_sync_count
             ",
         )
         .fetch_one(&self.pool)
@@ -1126,7 +1138,7 @@ impl LocalSnapshotStore {
               (SELECT COUNT(*) FROM logical_relationships WHERE source_id = ?) +
               (SELECT COUNT(*) FROM ignored_relationship_inferences WHERE source_id = ?) +
               (SELECT COUNT(*) FROM ontology_definitions WHERE source_id = ?1) AS semantic_records,
-              (SELECT COUNT(*) FROM sync_queue WHERE source_id = ? AND state IN ('pending', 'conflict')) AS pending_sync_records,
+              (SELECT COUNT(*) FROM pending_cloud_sync WHERE source_id = ?) AS pending_sync_records,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM schema_snapshots WHERE source_id = ?) +
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM schema_change_sets WHERE after_snapshot_id IN (SELECT id FROM schema_snapshots WHERE source_id = ?)) AS snapshot_bytes,
               (SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM object_annotations WHERE source_id = ?) +
@@ -1311,6 +1323,26 @@ impl LocalSnapshotStore {
         Ok(affected)
     }
 
+    async fn queue_factory_reset(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        folder_slots: &[Uuid],
+    ) -> Result<(), SnapshotStoreError> {
+        // Advance the WebView namespace and retire the GitHub cache atomically
+        // with the wipe. A rollback leaves both clients on the prior generation.
+        sqlx::query(
+            "INSERT INTO local_reset_state (id, generation, github_pending) VALUES (1, ?, 1)
+             ON CONFLICT(id) DO UPDATE SET generation = excluded.generation, github_pending = 1",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .execute(&mut **transaction)
+        .await?;
+        external_mcp::queue_reset_token_deletions_in(transaction).await?;
+        credential_cleanup::queue_reset_credentials_in(transaction).await?;
+        github_reset::queue_reset_credentials_in(transaction).await?;
+        credential_cleanup::enqueue_folder_keys_in(transaction, folder_slots).await?;
+        Ok(())
+    }
+
     /// Deletes every local `Nodal Studio` record in one transaction.
     ///
     /// Keychain credentials are intentionally handled by the desktop boundary,
@@ -1320,7 +1352,19 @@ impl LocalSnapshotStore {
     ///
     /// Returns an error when the transactional `SQLite` reset fails.
     pub async fn factory_reset(&self) -> Result<u64, SnapshotStoreError> {
+        self.factory_reset_with_folders(&[]).await
+    }
+
+    /// Also retire the unlock slots captured while holding the folder runtime lock.
+    ///
+    /// # Errors
+    /// Returns an error if queuing deletions or wiping the local database fails.
+    pub async fn factory_reset_with_folders(
+        &self,
+        folder_slots: &[Uuid],
+    ) -> Result<u64, SnapshotStoreError> {
         let mut transaction = self.pool.begin().await?;
+        Self::queue_factory_reset(&mut transaction, folder_slots).await?;
         let mut affected = 0_u64;
         for statement in [
             "DELETE FROM change_review_baselines",
@@ -1428,6 +1472,13 @@ impl LocalSnapshotStore {
         &self,
         annotation: &ObjectAnnotation,
     ) -> Result<(), SnapshotStoreError> {
+        Self::save_annotation_in(&mut *self.pool.acquire().await?, annotation).await
+    }
+
+    async fn save_annotation_in(
+        conn: &mut sqlx::SqliteConnection,
+        annotation: &ObjectAnnotation,
+    ) -> Result<(), SnapshotStoreError> {
         let object_key = serde_json::to_string(&annotation.object_key)?;
         sqlx::query(
             r"
@@ -1442,7 +1493,7 @@ impl LocalSnapshotStore {
         .bind(object_key)
         .bind(annotation.updated_at.to_rfc3339())
         .bind(serde_json::to_string(annotation)?)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(())
     }
@@ -1474,6 +1525,13 @@ impl LocalSnapshotStore {
         &self,
         relationship: &LogicalRelationship,
     ) -> Result<(), SnapshotStoreError> {
+        Self::save_logical_relationship_in(&mut *self.pool.acquire().await?, relationship).await
+    }
+
+    async fn save_logical_relationship_in(
+        conn: &mut sqlx::SqliteConnection,
+        relationship: &LogicalRelationship,
+    ) -> Result<(), SnapshotStoreError> {
         let result = sqlx::query(
             r"
             INSERT INTO logical_relationships (
@@ -1494,7 +1552,7 @@ impl LocalSnapshotStore {
         .bind(format!("{:?}", relationship.status).to_lowercase())
         .bind(relationship.updated_at.to_rfc3339())
         .bind(serde_json::to_string(relationship)?)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         if result.rows_affected() == 0 {
             return Err(SnapshotStoreError::ReviewConflict(
@@ -1615,6 +1673,13 @@ impl LocalSnapshotStore {
     ///
     /// Returns an error when serialization or `SQLite` persistence fails.
     pub async fn save_domain_group(&self, group: &DomainGroup) -> Result<(), SnapshotStoreError> {
+        Self::save_domain_group_in(&mut *self.pool.acquire().await?, group).await
+    }
+
+    async fn save_domain_group_in(
+        conn: &mut sqlx::SqliteConnection,
+        group: &DomainGroup,
+    ) -> Result<(), SnapshotStoreError> {
         let result = sqlx::query(
             r"
             INSERT INTO domain_groups (id, source_id, updated_at, payload_json)
@@ -1630,7 +1695,7 @@ impl LocalSnapshotStore {
         .bind(group.source_id.to_string())
         .bind(group.updated_at.to_rfc3339())
         .bind(serde_json::to_string(group)?)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         if result.rows_affected() == 0 {
             return Err(SnapshotStoreError::ReviewConflict(
@@ -1664,6 +1729,13 @@ impl LocalSnapshotStore {
     ///
     /// Returns an error when serialization or `SQLite` persistence fails.
     pub async fn save_view(&self, view: &SavedView) -> Result<(), SnapshotStoreError> {
+        Self::save_view_in(&mut *self.pool.acquire().await?, view).await
+    }
+
+    async fn save_view_in(
+        conn: &mut sqlx::SqliteConnection,
+        view: &SavedView,
+    ) -> Result<(), SnapshotStoreError> {
         let result = sqlx::query(
             r"
             INSERT INTO saved_views (id, source_id, updated_at, payload_json)
@@ -1679,7 +1751,7 @@ impl LocalSnapshotStore {
         .bind(view.source_id.to_string())
         .bind(view.updated_at.to_rfc3339())
         .bind(serde_json::to_string(view)?)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         if result.rows_affected() == 0 {
             return Err(SnapshotStoreError::ReviewConflict(
@@ -1772,6 +1844,13 @@ impl LocalSnapshotStore {
     ///
     /// Returns an error when serialization or `SQLite` persistence fails.
     pub async fn save_layout(&self, layout: &CanvasLayout) -> Result<(), SnapshotStoreError> {
+        Self::save_layout_in(&mut *self.pool.acquire().await?, layout).await
+    }
+
+    async fn save_layout_in(
+        conn: &mut sqlx::SqliteConnection,
+        layout: &CanvasLayout,
+    ) -> Result<(), SnapshotStoreError> {
         let layout_key = layout
             .view_id
             .map_or_else(|| "default".to_owned(), |id| id.to_string());
@@ -1788,7 +1867,7 @@ impl LocalSnapshotStore {
         .bind(layout_key)
         .bind(layout.updated_at.to_rfc3339())
         .bind(serde_json::to_string(layout)?)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(())
     }
@@ -2260,7 +2339,7 @@ impl LocalSnapshotStore {
     /// Returns an error when `SQLite` access or stored JSON decoding fails.
     pub async fn pending_sync(&self) -> Result<Vec<SyncQueueItem>, SnapshotStoreError> {
         let rows = sqlx::query(
-            "SELECT id, source_id, event_kind, idempotency_key, payload_json, base_version, attempts, state, created_at FROM sync_queue WHERE state IN ('pending', 'conflict') ORDER BY created_at",
+            "SELECT id, source_id, event_kind, idempotency_key, payload_json, base_version, attempts, state, created_at FROM pending_cloud_sync ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2308,7 +2387,25 @@ impl LocalSnapshotStore {
         base_version: i64,
         completed_at: &str,
     ) -> Result<usize, SnapshotStoreError> {
-        let mut transaction = self.pool.begin().await?;
+        self.commit_cloud_sync(source_id, event_ids, base_version, completed_at, None)
+            .await
+            .map(|result| result.uploaded_events)
+    }
+
+    /// Commits only the reviewed batch. Remote changes and acknowledgements
+    /// must either both be visible or both roll back.
+    ///
+    /// # Errors
+    /// Returns an error if the target has changed or any local write fails.
+    pub async fn commit_cloud_sync(
+        &self,
+        source_id: Uuid,
+        event_ids: &[Uuid],
+        base_version: i64,
+        completed_at: &str,
+        commit: Option<cloud::CloudCommit<'_>>,
+    ) -> Result<cloud::CloudCommitReceipt, SnapshotStoreError> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query("SELECT payload_json FROM data_source_settings WHERE source_id = ?")
             .bind(source_id.to_string())
             .fetch_optional(&mut *transaction)
@@ -2317,6 +2414,13 @@ impl LocalSnapshotStore {
             .map(|row| serde_json::from_str::<DataSourceSettings>(row.get("payload_json")))
             .transpose()?
             .unwrap_or_else(|| DataSourceSettings::defaults_for(source_id));
+        let skipped_change_set = if let Some(commit) = commit {
+            commit
+                .apply(&mut transaction, source_id, &settings.cloud)
+                .await?
+        } else {
+            false
+        };
         settings.cloud.base_version = base_version;
         settings.cloud.last_success_at = Some(completed_at.to_owned());
         settings.cloud.credential_configured = true;
@@ -2342,7 +2446,10 @@ impl LocalSnapshotStore {
             updated += usize::try_from(result.rows_affected()).unwrap_or(usize::MAX);
         }
         transaction.commit().await?;
-        Ok(updated)
+        Ok(cloud::CloudCommitReceipt {
+            uploaded_events: updated,
+            skipped_change_set,
+        })
     }
 
     /// Imports a fully validated portable model as one atomic `SQLite` transaction.
@@ -2995,6 +3102,17 @@ impl LocalSnapshotStore {
         delivery_evidence::ensure_tables_in(tx).await?;
         lead_follow_up::ensure_tables_in(tx).await?;
         external_mcp::ensure_tables_in(tx).await?;
+        credential_cleanup::ensure_tables_in(tx).await?;
+        github_reset::ensure_tables_in(tx).await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS local_reset_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                generation TEXT NOT NULL,
+                github_pending INTEGER NOT NULL CHECK (github_pending IN (0, 1))
+            )",
+        )
+        .execute(&mut **tx)
+        .await?;
         Self::initialize_extension_tables_in(tx).await?;
         Self::remove_retired_project_tables_in(tx).await?;
         sqlx::query(
@@ -3154,6 +3272,16 @@ impl LocalSnapshotStore {
                 created_at TEXT NOT NULL
             )
             ",
+        )
+        .execute(&mut *conn)
+        .await?;
+        // Older clients also queued local visibility preferences. Preserve
+        // their history without reporting them as uploads or perpetual work.
+        sqlx::query(
+            "CREATE VIEW IF NOT EXISTS pending_cloud_sync AS
+             SELECT * FROM sync_queue WHERE state IN ('pending', 'conflict')
+             AND event_kind NOT IN ('logical_relationship.ignore_inference',
+                                    'logical_relationship.restore_inference')",
         )
         .execute(conn)
         .await?;
@@ -4034,6 +4162,50 @@ mod tests {
         let queued = store.pending_sync().await.unwrap();
         assert_eq!(queued[0].state, "conflict");
         assert_eq!(queued[0].attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_inference_preferences_are_preserved_outside_cloud_work_counts() {
+        let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+        let source_id = Uuid::new_v4();
+        for (kind, state) in [
+            ("logical_relationship.ignore_inference", "pending"),
+            ("logical_relationship.restore_inference", "conflict"),
+            ("logical_relationship.save", "pending"),
+        ] {
+            store
+                .enqueue_sync(&SyncQueueItem {
+                    id: Uuid::new_v4(),
+                    source_id,
+                    event_kind: kind.into(),
+                    idempotency_key: kind.into(),
+                    payload: serde_json::json!({}),
+                    base_version: 0,
+                    attempts: 0,
+                    state: state.into(),
+                    created_at: Utc::now().to_rfc3339(),
+                })
+                .await
+                .unwrap();
+        }
+        let work = store.pending_sync().await.unwrap();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].event_kind, "logical_relationship.save");
+        assert_eq!(store.storage_usage().await.unwrap().pending_sync_count, 1);
+        assert_eq!(
+            store
+                .source_data_impact(source_id)
+                .await
+                .unwrap()
+                .pending_sync_records,
+            1
+        );
+        let retained: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sync_queue WHERE state != 'uploaded'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(retained, 3);
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ async fn publish(
         logical_relationships: vec![],
         layout: None,
         project_settings: None,
+        collections: None,
         base_version: version,
     };
     bundle.fingerprint = cloud_bundle_fingerprint(&bundle).unwrap();

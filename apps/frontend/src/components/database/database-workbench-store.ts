@@ -1,7 +1,9 @@
+import { workspaceStorage } from "../../platform/workspace-storage";
 import { createStore, useStore, type StoreApi } from "zustand";
 import type { ObjectKey } from "../../platform";
 import { loadQuerySession, queryWorkspaceKey, saveQuerySession, type DraftOrigin } from "../query/query-state";
 import type { SavedQuery } from "../query/saved-queries";
+import { createTableEditSession, type TableEditSession } from "./table-edit-session";
 
 export const WORKBENCH_TABS_STORAGE_KEY = "nodalstudio.db-workbench-tabs.v1";
 const MAX_RECENTLY_CLOSED = 20;
@@ -9,6 +11,7 @@ const MAX_RECENTLY_CLOSED = 20;
 export type DatabaseTableTab = {
   id: string;
   kind: "table";
+  edits: TableEditSession;
   schema: string;
   name: string;
   preview: boolean;
@@ -182,6 +185,7 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
       return {
         id: entry.id as string,
         kind: "table",
+        edits: createTableEditSession(),
         schema: entry.schema,
         name: entry.name,
         preview: Boolean(entry.preview),
@@ -236,7 +240,7 @@ function parsePersistedTab(raw: unknown): DatabaseWorkbenchTab | undefined {
 
 function readPersistedStacks(): Record<string, SourceTabStack> {
   try {
-    const raw = localStorage.getItem(WORKBENCH_TABS_STORAGE_KEY);
+    const raw = workspaceStorage.getItem(WORKBENCH_TABS_STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return {};
@@ -302,9 +306,9 @@ function writePersistedStacks(stacksBySource: Record<string, SourceTabStack>) {
       };
     }
     if (Object.keys(payload).length === 0) {
-      localStorage.removeItem(WORKBENCH_TABS_STORAGE_KEY);
+      workspaceStorage.removeItem(WORKBENCH_TABS_STORAGE_KEY);
     } else {
-      localStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, JSON.stringify(payload));
+      workspaceStorage.setItem(WORKBENCH_TABS_STORAGE_KEY, JSON.stringify(payload));
     }
   } catch {
     // Ignore storage failures (e.g. private browsing / quota exceeded); in-memory state remains authoritative.
@@ -313,7 +317,7 @@ function writePersistedStacks(stacksBySource: Record<string, SourceTabStack>) {
 
 export function clearDatabaseWorkbenchStorage(): void {
   try {
-    localStorage.removeItem(WORKBENCH_TABS_STORAGE_KEY);
+    workspaceStorage.removeItem(WORKBENCH_TABS_STORAGE_KEY);
   } catch {
     // Ignore storage failures.
   }
@@ -361,9 +365,8 @@ function getOrSeedStack(
 function pushRecentlyClosed(current: DatabaseWorkbenchTab[], closed: DatabaseWorkbenchTab[]): DatabaseWorkbenchTab[] {
   if (closed.length === 0) return current;
   const sanitized = closed.map((tab) => (
-    tab.kind === "ai-canvas"
-      ? tab
-      : { ...tab, dirty: false }
+    tab.kind === "table" ? { ...tab, dirty: false, edits: createTableEditSession() }
+      : tab.kind === "ai-canvas" ? tab : { ...tab, dirty: false }
   ));
   return [...current, ...sanitized].slice(-MAX_RECENTLY_CLOSED);
 }
@@ -422,6 +425,7 @@ export function createDatabaseWorkbenchStore(): DatabaseWorkbenchStore {
         const created: DatabaseTableTab = {
           id: makeTabId("tbl"),
           kind: "table",
+          edits: createTableEditSession(),
           schema,
           name,
           preview: !pin,

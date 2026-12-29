@@ -123,6 +123,24 @@ describe("startup workspace restoration", () => {
     expect(await screen.findByTestId("loaded-source")).toHaveTextContent(manual.sourceId);
   });
 
+  it.each([false, true])("ignores startup results arriving after a committed factory reset (auto-connect: %s)", async (autoConnect) => {
+    const { read, capture, mount } = setup(autoConnect);
+    let finish!: () => void;
+    if (autoConnect) capture.mockImplementation(() => new Promise((resolve) => { finish = () => resolve({ snapshot: saved, stored: false, changeSet: null }); }));
+    else read.mockImplementation(() => new Promise((resolve) => { finish = () => resolve(saved); }));
+    vi.spyOn(getPlatform(), "factoryReset").mockResolvedValue({ affected: 1, workspaceResetGeneration: "new-workspace", pendingCredentialCleanup: false, pendingGithubCleanup: false, pendingMcpCleanup: false, cacheCleanupFailed: false });
+    vi.spyOn(window, "prompt").mockReturnValue("DELETE LOCAL DATA");
+    mount();
+    await waitFor(() => expect(autoConnect ? capture : read).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    await act(async () => { await import("./components/SettingsPage"); });
+    fireEvent.click(await screen.findByRole("button", { name: "Advanced" }, { timeout: 5_000 }));
+    fireEvent.click(screen.getByRole("button", { name: "Factory reset…" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Factory reset…" })).not.toBeInTheDocument());
+    await act(async () => { finish(); await Promise.resolve(); });
+    expect(screen.queryByTestId("loaded-source")).not.toBeInTheDocument();
+  });
+
   it("reports an unsuccessful local restore without silently reconnecting", async () => {
     const { read, capture, mount } = setup();
     read.mockRejectedValue(new Error("Fixture storage-pool-timeout"));

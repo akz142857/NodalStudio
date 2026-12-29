@@ -22,6 +22,7 @@ const messages = {
   verifyWrite: "docs.verifyWrite",
   queryLimit: "docs.queryLimit",
   searchChanged: "docs.searchChanged",
+  selectionChanged: "docs.selectionChanged",
   treeLimit: "docs.treeLimit",
   limit: "docs.limit",
   linkMissing: "docs.linkMissing",

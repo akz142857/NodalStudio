@@ -11,6 +11,12 @@ pub(super) fn message(error: &SnapshotStoreError) -> &'static str {
             "Local storage is closed. Restart Nodal Studio and try again. [storage-pool-closed]"
         }
         SnapshotStoreError::Database(sqlx::Error::Database(database)) => {
+            if database
+                .message()
+                .starts_with("Credential cleanup is pending for this source.")
+            {
+                return "Unlock the system credential store and restart Nodal Studio before restoring this connection. [credential-cleanup-pending]";
+            }
             let code = database
                 .code()
                 .and_then(|code| code.parse::<u32>().ok())
@@ -39,6 +45,9 @@ pub(super) fn message(error: &SnapshotStoreError) -> &'static str {
         }
         SnapshotStoreError::Io(_) => {
             "The local storage file could not be accessed. Check disk space and app data folder permissions. [storage-file-access]"
+        }
+        SnapshotStoreError::StaleWorkspace => {
+            "Local data was reset. Reopen the workspace before saving. [workspace-reset]"
         }
         SnapshotStoreError::KnowledgeConflict(_)
         | SnapshotStoreError::ReviewConflict(_)

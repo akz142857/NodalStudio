@@ -122,6 +122,8 @@ pub struct SyncBundle {
     pub layout: Option<CanvasLayout>,
     pub project_settings: Option<ProjectSettings>,
     pub base_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collections: Option<settings_model::CloudCollections>,
 }
 
 #[derive(Debug, Serialize)]
@@ -491,7 +493,7 @@ async fn sync_bundle(
     State(state): State<CloudState>,
     Path(project_id): Path<Uuid>,
     headers: HeaderMap,
-    Json(bundle): Json<SyncBundle>,
+    Json(mut bundle): Json<SyncBundle>,
 ) -> Result<Json<BundleReceipt>, ApiError> {
     let user_id = authenticate(&state.pool, &headers).await?;
     if bundle.project_id != project_id || bundle.source_id.is_nil() {
@@ -513,12 +515,13 @@ async fn sync_bundle(
         .bind(project_id)
         .execute(&mut *transaction)
         .await?;
-    let current =
-        sqlx::query("SELECT version, fingerprint FROM project_bundles WHERE project_id = $1")
-            .bind(project_id)
-            .fetch_optional(&mut *transaction)
-            .await?;
-    let (current_version, current_fingerprint) = current.map_or((0, None), |row| {
+    let current = sqlx::query(
+        "SELECT version, fingerprint, payload FROM project_bundles WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let (current_version, current_fingerprint) = current.as_ref().map_or((0, None), |row| {
         (
             row.get::<i64, _>("version"),
             Some(row.get::<String, _>("fingerprint")),
@@ -531,6 +534,12 @@ async fn sync_bundle(
             "Cloud metadata changed; refresh before retrying.",
         ));
     }
+    if let Some(row) = current {
+        let previous: SyncBundle = serde_json::from_value(row.get("payload"))?;
+        retain_omitted_collections(&mut bundle, previous)?;
+        bundle.fingerprint = compute_sync_bundle_fingerprint(&bundle)?;
+    }
+    let fingerprint = bundle.fingerprint.clone();
     let deduplicated = current_fingerprint.as_deref() == Some(fingerprint.as_str());
     let version = if deduplicated {
         current_version
@@ -558,6 +567,68 @@ async fn sync_bundle(
         version,
         deduplicated,
     }))
+}
+
+// A pre-scope client cannot distinguish an intentionally empty collection
+// from a disabled one. Apply upserts and carry forward every missing ID.
+fn merge_legacy<T, K: Ord>(items: &mut Vec<T>, previous: Vec<T>, key: impl Fn(&T) -> K) {
+    let present: std::collections::BTreeSet<_> = items.iter().map(&key).collect();
+    items.extend(
+        previous
+            .into_iter()
+            .filter(|item| !present.contains(&key(item))),
+    );
+}
+
+// Omission is not deletion. A client without a collection enabled must
+// not remove another device's published records or convert legacy partial
+// collections into an authoritative empty set.
+fn retain_omitted_collections(next: &mut SyncBundle, previous: SyncBundle) -> Result<(), ApiError> {
+    if previous.source_id != next.source_id || previous.project_id != next.project_id {
+        return Err(ApiError::bad_request("Cloud data source does not match."));
+    }
+    // Optional objects have no deletion operation. An absent value is
+    // common when a contributor does not publish this category.
+    if next.snapshot.is_none() {
+        next.snapshot = previous.snapshot;
+    }
+    if next.change_set.is_none() {
+        next.change_set = previous.change_set;
+    }
+    if next.layout.is_none() {
+        next.layout = previous.layout;
+    }
+    let Some(scope) = next.collections.as_mut() else {
+        merge_legacy(&mut next.saved_views, previous.saved_views, |row| row.id);
+        merge_legacy(&mut next.annotations, previous.annotations, |row| {
+            row.object_key.clone()
+        });
+        merge_legacy(
+            &mut next.logical_relationships,
+            previous.logical_relationships,
+            |row| row.id,
+        );
+        merge_legacy(&mut next.domain_groups, previous.domain_groups, |row| {
+            row.id
+        });
+        next.collections = previous.collections;
+        return Ok(());
+    };
+    let old = previous.collections.unwrap_or_default();
+    if !scope.saved_views {
+        next.saved_views = previous.saved_views;
+        scope.saved_views = old.saved_views;
+    }
+    if !scope.annotations {
+        next.annotations = previous.annotations;
+        next.logical_relationships = previous.logical_relationships;
+        scope.annotations = old.annotations;
+    }
+    if !scope.domains {
+        next.domain_groups = previous.domain_groups;
+        scope.domains = old.domains;
+    }
+    Ok(())
 }
 
 /// Computes the canonical content hash used for Cloud bundle deduplication.
@@ -1092,9 +1163,8 @@ mod tests {
         assert!(validate_sync_payload(&payload).is_ok());
     }
 
-    #[test]
-    fn bundle_fingerprint_covers_metadata_but_not_transport_version() {
-        let mut bundle = SyncBundle {
+    fn sample_bundle() -> SyncBundle {
+        SyncBundle {
             project_id: Uuid::new_v4(),
             source_id: Uuid::new_v4(),
             source_label: "Test".into(),
@@ -1107,8 +1177,70 @@ mod tests {
             logical_relationships: Vec::new(),
             layout: None,
             project_settings: None,
+            collections: None,
             base_version: 0,
+        }
+    }
+
+    #[test]
+    fn omitted_views_preserve_published_contents_and_explicit_empty_removes_them() {
+        let mut previous = sample_bundle();
+        let view = SavedView {
+            id: Uuid::new_v4(),
+            source_id: previous.source_id,
+            name: "public".into(),
+            root_table_keys: vec![],
+            relationship_depth: 1,
+            updated_at: Utc::now(),
         };
+        previous.saved_views.push(view.clone());
+        previous.collections = Some(settings_model::CloudCollections {
+            saved_views: true,
+            ..Default::default()
+        });
+        let mut next = previous.clone();
+        next.saved_views.clear();
+        let mut legacy = next.clone();
+        legacy.collections = None;
+        retain_omitted_collections(&mut legacy, previous.clone()).unwrap();
+        assert_eq!(legacy.collections, previous.collections);
+        assert_eq!(legacy.saved_views, previous.saved_views);
+        let mut wrong_source = legacy.clone();
+        wrong_source.collections = None;
+        wrong_source.source_id = Uuid::new_v4();
+        assert!(retain_omitted_collections(&mut wrong_source, previous.clone()).is_err());
+        let deletion = compute_sync_bundle_fingerprint(&next).unwrap();
+        previous.layout = Some(CanvasLayout {
+            source_id: previous.source_id,
+            view_id: None,
+            positions: std::collections::BTreeMap::new(),
+            viewport: None,
+            updated_at: Utc::now(),
+        });
+        let mut omitted = next.clone();
+        omitted.collections = Some(settings_model::CloudCollections::default());
+        assert_ne!(compute_sync_bundle_fingerprint(&omitted).unwrap(), deletion);
+        retain_omitted_collections(&mut omitted, previous.clone()).unwrap();
+        assert_eq!(omitted.layout, previous.layout);
+        previous.layout = None;
+        assert_eq!(omitted.saved_views, vec![view]);
+        assert_eq!(omitted.collections, previous.collections);
+        retain_omitted_collections(&mut next, previous.clone()).unwrap();
+        assert!(next.saved_views.is_empty());
+        assert_eq!(compute_sync_bundle_fingerprint(&next).unwrap(), deletion);
+        next.source_id = Uuid::new_v4();
+        assert!(retain_omitted_collections(&mut next, previous).is_err());
+    }
+
+    #[test]
+    fn bundle_fingerprint_covers_metadata_but_not_transport_version() {
+        let mut bundle = sample_bundle();
+        assert!(
+            serde_json::to_value(&bundle)
+                .unwrap()
+                .get("collections")
+                .is_none()
+        );
         let first = compute_sync_bundle_fingerprint(&bundle).expect("fingerprint");
         bundle.base_version = 42;
         assert_eq!(

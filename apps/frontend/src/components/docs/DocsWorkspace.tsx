@@ -286,6 +286,9 @@ export default function DocsWorkspace({
   const [reveal, setReveal] = useState<{ path: string; active?: string }>();
   const [treePrefs, setTreePrefs] = useState<DocsTreePrefs>(() => loadDocsTreePrefs());
   const updateTreePrefs = useCallback((patch: Partial<DocsTreePrefs>) => {
+    if (patch.showHidden === false) {
+      select((paths) => paths.filter((path) => !path.split("/").some((part) => part.startsWith("."))));
+    }
     setTreePrefs((prev) => {
       const next = { ...prev, ...patch };
       saveDocsTreePrefs(next);
@@ -1783,7 +1786,9 @@ export default function DocsWorkspace({
                     <Button onClick={() => run(s.resolve(tab, false))}>{t("docs.useDisk")}</Button>
                   </>
                 ) : (
-                  <Button onClick={() => run(tab.dirty ? s.save(tab) : s.poll(true))}>{t("docs.retry")}</Button>
+                  <Button onClick={() => run(tab.dirty && tab.error !== "displaced" ? s.save(tab) : s.poll(true))}>
+                    {t("docs.retry")}
+                  </Button>
                 )}
                 <Button onClick={() => show({ kind: "saveAs", path: tab.path, text: tab.text })}>
                   {t("docs.saveAs")}

@@ -2,6 +2,12 @@
 
 #[allow(clippy::wildcard_imports)]
 use crate::*;
+use std::io::{self, BufWriter, Read, Seek, Write};
+
+const MAX_PORTABLE_BACKUP_BYTES: u64 = 100 * 1024 * 1024;
+const BACKUP_TOO_LARGE: &str = "A portable backup cannot exceed 100 MiB.";
+const BACKUP_READ_ERROR: &str = "Unable to read the portable backup file.";
+const BACKUP_WRITE_ERROR: &str = "Unable to write the portable backup file.";
 
 #[tauri::command]
 pub(crate) async fn export_settings_file(
@@ -252,16 +258,11 @@ pub(crate) async fn export_portable_backup(
             .await
             .map_err(safe_store_error)?,
     };
-    let payload = serde_json::to_string(&bundle)
-        .map_err(|_| "Unable to serialize the portable model backup.".to_owned())?;
-    fs::write(&path, payload)
-        .map_err(|_| "Unable to write the portable backup file.".to_owned())?;
-    Ok(BackupReceipt {
-        path: path.to_string_lossy().into_owned(),
-        snapshots: bundle.snapshots.len(),
-        annotations: bundle.annotations.len(),
-        saved_views: bundle.saved_views.len(),
+    tokio::task::spawn_blocking(move || {
+        write_portable_backup(&path, bundle, MAX_PORTABLE_BACKUP_BYTES)
     })
+    .await
+    .map_err(|_| BACKUP_WRITE_ERROR)?
 }
 
 #[tauri::command]
@@ -271,14 +272,7 @@ pub(crate) async fn import_portable_backup(
 ) -> Result<BackupReceipt, String> {
     let path = validate_backup_file_path(&input.path)?;
     let _access = file_access::access(&path)?;
-    if fs::metadata(&path).map_or(true, |metadata| metadata.len() > 100 * 1024 * 1024) {
-        return Err("Choose an existing portable backup smaller than 100 MB.".into());
-    }
-    let payload = fs::read_to_string(&path)
-        .map_err(|_| "Unable to read the portable backup file.".to_owned())?;
-    let mut bundle: PortableBackup =
-        serde_json::from_str(&payload).map_err(|_| "The portable backup is invalid.".to_owned())?;
-    validate_portable_backup(&bundle)?;
+    let mut bundle = read_portable_backup(path.clone()).await?;
     bundle.source_settings.ai.credential_configured = false;
     bundle.source_settings.cloud.credential_configured = false;
     state
@@ -286,12 +280,7 @@ pub(crate) async fn import_portable_backup(
         .import_portable_model(&bundle)
         .await
         .map_err(safe_store_error)?;
-    Ok(BackupReceipt {
-        path: path.to_string_lossy().into_owned(),
-        snapshots: bundle.snapshots.len(),
-        annotations: bundle.annotations.len(),
-        saved_views: bundle.saved_views.len(),
-    })
+    Ok(backup_receipt(&path, &bundle))
 }
 
 #[tauri::command]
@@ -301,14 +290,7 @@ pub(crate) async fn preview_portable_backup(
 ) -> Result<BackupPreview, String> {
     let path = validate_backup_file_path(&input.path)?;
     let _access = file_access::access(&path)?;
-    if fs::metadata(&path).map_or(true, |metadata| metadata.len() > 100 * 1024 * 1024) {
-        return Err("Choose an existing portable backup smaller than 100 MB.".into());
-    }
-    let payload = fs::read_to_string(&path)
-        .map_err(|_| "Unable to read the portable backup file.".to_owned())?;
-    let bundle: PortableBackup =
-        serde_json::from_str(&payload).map_err(|_| "The portable backup is invalid.".to_owned())?;
-    validate_portable_backup(&bundle)?;
+    let bundle = read_portable_backup(path).await?;
     let database = bundle.snapshots.first().map(|snapshot| &snapshot.database);
     Ok(BackupPreview {
         format_version: bundle.format_version,
@@ -331,6 +313,149 @@ pub(crate) async fn preview_portable_backup(
             .is_some(),
         conflict_strategy: "Local connection and service settings are preserved. New sources stay offline until configured. Cross-source ID conflicts reject the entire import.",
     })
+}
+
+fn backup_receipt(path: &Path, bundle: &PortableBackup) -> BackupReceipt {
+    BackupReceipt {
+        path: path.to_string_lossy().into_owned(),
+        snapshots: bundle.snapshots.len(),
+        annotations: bundle.annotations.len(),
+        saved_views: bundle.saved_views.len(),
+    }
+}
+
+async fn read_portable_backup(path: std::path::PathBuf) -> Result<PortableBackup, String> {
+    tokio::task::spawn_blocking(move || {
+        if !path.is_file() {
+            return Err(BACKUP_READ_ERROR.into());
+        }
+        let file = fs::File::open(path).map_err(|_| BACKUP_READ_ERROR)?;
+        decode_portable_backup(&file, MAX_PORTABLE_BACKUP_BYTES)
+    })
+    .await
+    .map_err(|_| BACKUP_READ_ERROR)?
+}
+
+fn decode_portable_backup(file: &fs::File, limit: u64) -> Result<PortableBackup, String> {
+    let metadata = file.metadata().map_err(|_| BACKUP_READ_ERROR)?;
+    if !metadata.is_file() {
+        return Err(BACKUP_READ_ERROR.into());
+    }
+    if metadata.len() > limit {
+        return Err(BACKUP_TOO_LARGE.into());
+    }
+    // Read one byte beyond the boundary in case the file grew after metadata().
+    let mut payload = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0) + 1);
+    file.take(limit + 1)
+        .read_to_end(&mut payload)
+        .map_err(|_| BACKUP_READ_ERROR)?;
+    if payload.len() as u64 > limit {
+        return Err(BACKUP_TOO_LARGE.into());
+    }
+    let bundle = serde_json::from_slice(&payload).map_err(|_| "The portable backup is invalid.")?;
+    validate_portable_backup(&bundle)?;
+    Ok(bundle)
+}
+
+struct BackupWriter<W> {
+    inner: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for BackupWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let written = self.inner.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_portable_backup(
+    path: &Path,
+    bundle: PortableBackup,
+    limit: u64,
+) -> Result<BackupReceipt, String> {
+    publish_backup(path, limit, move |file| {
+        let mut writer = BackupWriter {
+            inner: BufWriter::new(file),
+            remaining: limit,
+        };
+        serde_json::to_writer(&mut writer, &bundle).map_err(|error| {
+            match error.io_error_kind() {
+                Some(io::ErrorKind::FileTooLarge) => BACKUP_TOO_LARGE,
+                Some(_) => BACKUP_WRITE_ERROR,
+                None => "Unable to serialize the portable model backup.",
+            }
+        })?;
+        writer.flush().map_err(|_| BACKUP_WRITE_ERROR.to_owned())
+    })
+}
+
+// A sandboxed save panel can grant just the target file. Foundation provides
+// a private directory on the same volume without requiring sibling access.
+#[cfg(all(target_os = "macos", any(feature = "mac-app-store", test)))]
+struct ReplacementDirectory(std::path::PathBuf);
+
+#[cfg(all(target_os = "macos", any(feature = "mac-app-store", test)))]
+impl ReplacementDirectory {
+    fn new(path: &Path) -> Result<Self, String> {
+        use objc2_foundation::{
+            NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL,
+        };
+        let target = NSURL::from_file_path(path).ok_or(BACKUP_WRITE_ERROR)?;
+        let dir = NSFileManager::defaultManager()
+            .URLForDirectory_inDomain_appropriateForURL_create_error(
+                NSSearchPathDirectory::ItemReplacementDirectory,
+                NSSearchPathDomainMask::UserDomainMask,
+                Some(&target),
+                true,
+            )
+            .map_err(|_| BACKUP_WRITE_ERROR)?;
+        Ok(Self(dir.to_file_path().ok_or(BACKUP_WRITE_ERROR)?))
+    }
+}
+
+#[cfg(all(target_os = "macos", any(feature = "mac-app-store", test)))]
+impl Drop for ReplacementDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn publish_backup(
+    path: &Path,
+    limit: u64,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+) -> Result<BackupReceipt, String> {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    let directory = ReplacementDirectory::new(path)?;
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    let parent = directory.0.as_path();
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    let parent = path.parent().ok_or(BACKUP_WRITE_ERROR)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| BACKUP_WRITE_ERROR)?;
+    let file = staged.as_file_mut();
+    write(file)?;
+    file.sync_all().map_err(|_| BACKUP_WRITE_ERROR)?;
+    file.rewind().map_err(|_| BACKUP_READ_ERROR)?;
+    // Verify the bytes on disk with the preview/import decoder before replacing
+    // any existing backup. Dropping the temporary file cleans up all failures.
+    let receipt = backup_receipt(path, &decode_portable_backup(file, limit)?);
+    // A rename can replace a read-only file in a writable directory on Unix.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(BACKUP_WRITE_ERROR.into()),
+    }
+    staged.persist(path).map_err(|_| BACKUP_WRITE_ERROR)?;
+    Ok(receipt)
 }
 
 pub(crate) fn validate_backup_file_path(value: &str) -> Result<std::path::PathBuf, String> {
@@ -410,9 +535,160 @@ pub(crate) fn validate_portable_backup(bundle: &PortableBackup) -> Result<(), St
         .map_err(|error| format!("Invalid source settings in backup: {error}"))
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn sandbox_backup_directory_supports_same_volume_replacement_and_cleanup() {
+    use std::os::unix::fs::MetadataExt;
+    let destination = tempfile::tempdir().unwrap();
+    let path = destination.path().join("模型.nodalmodel");
+    for bytes in [b"one", b"two"] {
+        let dir = ReplacementDirectory::new(&path).unwrap();
+        let temporary = dir.0.clone();
+        assert_eq!(
+            fs::metadata(&temporary).unwrap().dev(),
+            fs::metadata(destination.path()).unwrap().dev()
+        );
+        let mut staged = tempfile::NamedTempFile::new_in(&temporary).unwrap();
+        staged.write_all(bytes).unwrap();
+        staged.persist(&path).unwrap();
+        drop(dir);
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
 #[cfg(all(test, not(feature = "mac-app-store")))]
 mod tests {
     use super::*;
+
+    fn sample_backup() -> PortableBackup {
+        let source_id = Uuid::new_v4();
+        let mut snapshot = DatabaseSnapshot::new(
+            source_id,
+            DatabaseInfo {
+                name: "例子".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "17".into(),
+            },
+            vec![],
+        );
+        snapshot.canonicalize().unwrap();
+        PortableBackup {
+            format_version: settings_model::SETTINGS_SCHEMA_VERSION,
+            exported_at: Utc::now().to_rfc3339(),
+            source_id,
+            source_profile: None,
+            source_settings: DataSourceSettings::defaults_for(source_id),
+            snapshots: vec![snapshot],
+            change_sets: vec![],
+            annotations: vec![],
+            domain_groups: vec![],
+            saved_views: vec![],
+            layouts: vec![],
+            provenance: vec![],
+            lineage: vec![],
+            logical_relationships: vec![],
+            ignored_relationship_inferences: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn portable_backup_boundary_round_trips_and_oversize_keeps_last_good_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.nodalmodel");
+        let mut bundle = sample_backup();
+        // Run both sides of the exact byte boundary with small real JSON documents.
+        let limit = serde_json::to_vec(&bundle).unwrap().len() as u64 + 1;
+        for size in [limit - 1, limit] {
+            let receipt = write_portable_backup(&path, bundle.clone(), limit).unwrap();
+            assert_eq!(receipt.snapshots, 1);
+            assert_eq!(fs::metadata(&path).unwrap().len(), size);
+            let preview = read_portable_backup(path.clone()).await.unwrap();
+            assert_eq!(preview.snapshots, bundle.snapshots);
+            let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();
+            store.import_portable_model(&preview).await.unwrap();
+            assert_eq!(
+                store.list_snapshot_models(bundle.source_id).await.unwrap(),
+                bundle.snapshots
+            );
+            bundle.snapshots[0].database.name.push('x');
+            bundle.snapshots[0].canonicalize().unwrap();
+        }
+        let good = fs::read(&path).unwrap();
+        let oversized = serde_json::to_vec(&bundle).unwrap();
+        assert_eq!(oversized.len() as u64, limit + 1);
+        assert!(
+            matches!(write_portable_backup(&path, bundle, limit), Err(reason) if reason == BACKUP_TOO_LARGE)
+        );
+        assert_eq!(fs::read(&path).unwrap(), good);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let other = dir.path().join("external.nodalmodel");
+        fs::write(&other, oversized).unwrap();
+        assert_eq!(
+            decode_portable_backup(&fs::File::open(other).unwrap(), limit).unwrap_err(),
+            BACKUP_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn portable_backup_accepts_exactly_one_hundred_mib() {
+        let mut writer = BackupWriter {
+            inner: io::sink(),
+            remaining: MAX_PORTABLE_BACKUP_BYTES,
+        };
+        let chunk = vec![0_u8; 1024 * 1024];
+        for _ in 0..99 {
+            writer.write_all(&chunk).unwrap();
+        }
+        writer.write_all(&chunk[1..]).unwrap();
+        assert_eq!(writer.remaining, 1);
+        writer.write_all(&[0]).unwrap();
+        assert_eq!(writer.remaining, 0);
+        assert_eq!(
+            writer.write_all(&[0]).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+    }
+
+    #[test]
+    fn portable_backup_will_not_replace_a_read_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.nodalmodel");
+        fs::write(&path, b"original").unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut protected = original.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&path, protected).unwrap();
+        let result = write_portable_backup(&path, sample_backup(), MAX_PORTABLE_BACKUP_BYTES);
+        fs::set_permissions(&path, original).unwrap();
+        assert!(matches!(result, Err(reason) if reason == BACKUP_WRITE_ERROR));
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn portable_backup_write_and_validation_failures_leave_destination_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.nodalmodel");
+        let mut bundle = sample_backup();
+        let good = serde_json::to_vec(&bundle).unwrap();
+        fs::write(&path, &good).unwrap();
+        let partial = publish_backup(&path, MAX_PORTABLE_BACKUP_BYTES, |file| {
+            file.write_all(b"partial").unwrap();
+            Err(BACKUP_WRITE_ERROR.into())
+        });
+        assert!(matches!(partial, Err(reason) if reason == BACKUP_WRITE_ERROR));
+        assert_eq!(fs::read(&path).unwrap(), good);
+        let malformed = publish_backup(&path, MAX_PORTABLE_BACKUP_BYTES, |file| {
+            file.write_all(b"{").unwrap();
+            Ok(())
+        });
+        assert!(malformed.is_err());
+        bundle.snapshots[0].source_id = Uuid::new_v4();
+        assert!(write_portable_backup(&path, bundle, MAX_PORTABLE_BACKUP_BYTES).is_err());
+        assert_eq!(fs::read(&path).unwrap(), good);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     async fn test_app_state() -> AppState {
         let store = LocalSnapshotStore::open("sqlite::memory:").await.unwrap();

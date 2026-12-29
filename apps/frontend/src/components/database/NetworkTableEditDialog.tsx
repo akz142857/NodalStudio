@@ -9,6 +9,9 @@ import "./network-table-edit-dialog.css";
 
 export interface NetworkTableEditDialogProps {
   connectionName: string;
+  host: string;
+  port: number;
+  database: string;
   schema: string;
   table: string;
   databaseType: "postgreSql" | "mySql";
@@ -22,6 +25,9 @@ export interface NetworkTableEditDialogProps {
 
 export function NetworkTableEditDialog({
   connectionName,
+  host,
+  port,
+  database,
   schema,
   table,
   databaseType,
@@ -66,6 +72,14 @@ export function NetworkTableEditDialog({
                 <div>
                   <dt>{t("networkTableEdit.dialog.connection")}</dt>
                   <dd>{connectionName}</dd>
+                </div>
+                <div>
+                  <dt>{t("business.host")}</dt>
+                  <dd><code>{host}:{port}</code></dd>
+                </div>
+                <div>
+                  <dt>{t("business.database")}</dt>
+                  <dd><code>{database}</code></dd>
                 </div>
                 <div>
                   <dt>{t("networkTableEdit.dialog.table")}</dt>

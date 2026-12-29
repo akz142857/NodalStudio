@@ -52,9 +52,9 @@ use semantic_model::{
 };
 use serde::{Deserialize, Serialize};
 use settings_model::{
-    AiProviderKind, AppSettings, ConflictStrategy, DataSourceSettings, EffectiveSettings,
-    MergeDriverStatus, OrganizationPolicy, ProjectSettings, SecurityStatus, SettingsExportBundle,
-    StorageUsage, apply_policy, apply_settings_layers,
+    AiProviderKind, AppSettings, DataSourceSettings, EffectiveSettings, MergeDriverStatus,
+    OrganizationPolicy, ProjectSettings, SecurityStatus, SettingsExportBundle, StorageUsage,
+    apply_policy, apply_settings_layers,
 };
 use sha2::{Digest, Sha256};
 use snapshot_store::{
@@ -825,26 +825,11 @@ struct SyncProjectResult {
     fingerprint: String,
     deduplicated: bool,
     uploaded_events: usize,
+    skipped_change_set: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CloudSyncBundle {
-    project_id: Uuid,
-    source_id: Uuid,
-    source_label: String,
-    fingerprint: String,
-    snapshot: Option<DatabaseSnapshot>,
-    change_set: Option<SchemaChangeSet>,
-    annotations: Vec<ObjectAnnotation>,
-    domain_groups: Vec<DomainGroup>,
-    saved_views: Vec<SavedView>,
-    #[serde(default)]
-    logical_relationships: Vec<LogicalRelationship>,
-    layout: Option<CanvasLayout>,
-    project_settings: Option<ProjectSettings>,
-    base_version: i64,
-}
+use snapshot_store::cloud::CloudSyncBundle;
+mod cloud_sync;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1005,6 +990,7 @@ async fn save_and_map_data_source(
     source_id: Uuid,
     state: State<'_, AppState>,
 ) -> Result<MappedDataSource, String> {
+    let generation = connection_credentials::SourceSaveGeneration::begin(&state.store).await?;
     let _operation = acquire_cloud_operation(&state, source_id).await?;
     if input.id.is_some() || input.is_server_connection() {
         return Err("Choose a new database or SQLite file to map.".into());
@@ -1053,7 +1039,11 @@ async fn save_and_map_data_source(
             trigger: None,
         },
         &state,
-        Some((&profile, &input)),
+        Some(VerifiedSource {
+            profile: &profile,
+            input: &input,
+            generation,
+        }),
     )
     .await?;
     Ok(MappedDataSource { profile, capture })
@@ -1063,6 +1053,7 @@ async fn save_data_source_using(
     mut input: SaveDataSourceInput,
     state: &AppState,
 ) -> Result<DataSourceProfile, String> {
+    let generation = connection_credentials::SourceSaveGeneration::begin(&state.store).await?;
     let now = Utc::now();
     let id = input.id.unwrap_or_else(Uuid::new_v4);
     let _operation = acquire_cloud_operation(state, id).await?;
@@ -1092,6 +1083,7 @@ async fn save_data_source_using(
             profile.environment = input.environment;
             profile.read_only_lock = input.read_only_lock;
             profile.updated_at = now;
+            let _writing = generation.guard(&state.store).await?;
             state
                 .store
                 .save_data_source(&profile)
@@ -1113,7 +1105,11 @@ async fn save_data_source_using(
                 trigger: None,
             },
             state,
-            Some((&profile, &input)),
+            Some(VerifiedSource {
+                profile: &profile,
+                input: &input,
+                generation,
+            }),
         )
         .await?;
         return Ok(profile);
@@ -1138,7 +1134,8 @@ async fn save_data_source_using(
         return Err("A database password is required for a new data source.".into());
     }
     let created_at = existing.as_ref().map_or(now, |profile| profile.created_at);
-    let previous = connection_credentials::save(id, &input)?;
+    let writing = generation.guard(&state.store).await?;
+    let previous = connection_credentials::save(id, &input, writing)?;
     let mut profile = data_source_profile_from_input(&input, id, created_at, now);
     profile.connection_sync = bound_sync_identity(existing.as_ref());
     profile.server_source_id = database_server::parent_for_edit(&profile, existing.as_ref());
@@ -1535,6 +1532,7 @@ async fn verify_and_refresh_data_source(
     let source_id = input
         .id
         .ok_or_else(|| "Verify and refresh requires an existing data source.".to_owned())?;
+    let generation = connection_credentials::SourceSaveGeneration::begin(&state.store).await?;
     let _operation = acquire_cloud_operation(&state, source_id).await?;
     let previous_profile = state
         .store
@@ -1566,7 +1564,11 @@ async fn verify_and_refresh_data_source(
             trigger: None,
         },
         &state,
-        Some((&profile, &resolved)),
+        Some(VerifiedSource {
+            profile: &profile,
+            input: &resolved,
+            generation,
+        }),
     )
     .await?;
 
@@ -1620,11 +1622,41 @@ pub(crate) async fn source_write_gate(state: &AppState, source_id: Uuid) -> Arc<
     )
 }
 
+struct VerifiedSource<'a> {
+    profile: &'a DataSourceProfile,
+    input: &'a SaveDataSourceInput,
+    generation: connection_credentials::SourceSaveGeneration,
+}
+
+impl VerifiedSource<'_> {
+    async fn persist(
+        self,
+        store: &LocalSnapshotStore,
+        snapshot: &DatabaseSnapshot,
+    ) -> Result<CaptureSnapshotResult, String> {
+        let writing = self.generation.guard(store).await?;
+        if self.profile.database_type == DatabaseType::Sqlite {
+            return store
+                .save_verified_source(self.profile, snapshot)
+                .await
+                .map_err(safe_store_error);
+        }
+        let previous = connection_credentials::save(self.profile.id, self.input, writing)?;
+        match store.save_verified_source(self.profile, snapshot).await {
+            Ok(capture) => Ok(capture),
+            Err(error) => {
+                previous.rollback()?;
+                Err(safe_store_error(error))
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn capture_snapshot_using(
     input: CaptureSnapshotInput,
     state: &AppState,
-    verified: Option<(&DataSourceProfile, &SaveDataSourceInput)>,
+    verified: Option<VerifiedSource<'_>>,
 ) -> Result<CaptureSnapshotResult, String> {
     let _capture_permit = snapshot_capture_gate(state, input.source_id)
         .await
@@ -1650,8 +1682,8 @@ async fn capture_snapshot_using(
             change_set: None,
         });
     }
-    let sqlite_profile = if let Some((profile, _)) = verified {
-        Some(profile.clone())
+    let sqlite_profile = if let Some(candidate) = &verified {
+        Some(candidate.profile.clone())
     } else {
         state
             .store
@@ -1667,12 +1699,8 @@ async fn capture_snapshot_using(
             )),
         )
         .await?;
-        return if verified.is_some() {
-            state
-                .store
-                .save_verified_source(&profile, &snapshot)
-                .await
-                .map_err(safe_store_error)
+        return if let Some(candidate) = verified {
+            candidate.persist(&state.store, &snapshot).await
         } else {
             state
                 .store
@@ -1681,8 +1709,8 @@ async fn capture_snapshot_using(
                 .map_err(safe_store_error)
         };
     }
-    let (profile, password) = if let Some((profile, resolved)) = verified {
-        (profile.clone(), resolved.password.clone())
+    let (profile, password) = if let Some(candidate) = &verified {
+        (candidate.profile.clone(), candidate.input.password.clone())
     } else {
         let profile = state
             .store
@@ -1707,8 +1735,8 @@ async fn capture_snapshot_using(
         (profile, password)
     };
     connection_security::validate(&profile.security, profile.ssl_mode)?;
-    let ssh_secret = match verified {
-        Some((_, input)) => input.ssh_secret().map(str::to_owned),
+    let ssh_secret = match &verified {
+        Some(candidate) => candidate.input.ssh_secret().map(str::to_owned),
         None => connection_credentials::resolve_ssh(Some(profile.id), &profile.security, None)?,
     };
     let session = state
@@ -1741,15 +1769,8 @@ async fn capture_snapshot_using(
                 .map_err(safe_mysql_error)?
         }
     };
-    if let Some((_, resolved)) = verified {
-        let previous = connection_credentials::save(profile.id, resolved)?;
-        match state.store.save_verified_source(&profile, &snapshot).await {
-            Ok(capture) => return Ok(capture),
-            Err(error) => {
-                previous.rollback()?;
-                return Err(safe_store_error(error));
-            }
-        }
+    if let Some(candidate) = verified {
+        return candidate.persist(&state.store, &snapshot).await;
     }
     state
         .store
@@ -1951,152 +1972,13 @@ async fn get_semantics(
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_lines)]
 async fn sync_project(
     input: SyncProjectInput,
+    resolution: Option<cloud_sync::Resolution>,
     state: State<'_, AppState>,
-) -> Result<SyncProjectResult, String> {
+) -> Result<cloud_sync::Outcome, String> {
     let _operation = acquire_cloud_operation(&state, input.source_id).await?;
-    let effective = effective_settings(&state.store, Some(input.source_id)).await?;
-    let cloud = effective
-        .source
-        .as_ref()
-        .map(|settings| &settings.cloud)
-        .ok_or_else(|| "Cloud settings are unavailable for this data source.".to_owned())?;
-    if effective.app.privacy.offline_mode || !cloud.enabled {
-        return Err("Cloud sync is disabled by Settings or completely offline mode.".into());
-    }
-    if cloud.endpoint.trim_end_matches('/') != input.api_url.trim_end_matches('/')
-        || cloud.project_id != input.project_id.to_string()
-        || cloud.base_version != input.base_version
-    {
-        return Err("Cloud target does not match the saved Settings configuration.".into());
-    }
-    let sync_event_ids = state
-        .store
-        .pending_sync()
-        .await
-        .map_err(safe_store_error)?
-        .into_iter()
-        .filter(|event| event.source_id == input.source_id)
-        .map(|event| event.id)
-        .collect::<Vec<_>>();
-    let endpoint = cloud_sync_endpoint(&input)?;
-    let access_token = cloud_access_token(&input)?;
-    let mut bundle = build_cloud_bundle(&state.store, &input, cloud).await?;
-    state
-        .store
-        .record_external_access("cloud", "attempted")
-        .await
-        .map_err(safe_store_error)?;
-    let client = cloud_http_client()?;
-    if cloud_requires_sqlite_support(&bundle) {
-        let capability_url = format!("{}/v1/capabilities", input.api_url.trim_end_matches('/'));
-        let capabilities = client
-            .get(capability_url)
-            .send()
-            .await
-            .map_err(|_| "Unable to verify Cloud SQLite support; nothing was uploaded.")?
-            .error_for_status()
-            .map_err(|_| "Update the Cloud server to support SQLite before publishing.")?
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|_| "Cloud capability response is invalid.")?;
-        if !capabilities["databaseTypes"]
-            .as_array()
-            .is_some_and(|types| types.iter().any(|kind| kind == "sqlite"))
-        {
-            return Err("This Cloud server does not support SQLite; nothing was uploaded.".into());
-        }
-    }
-    let response = client
-        .put(endpoint.clone())
-        .bearer_auth(&access_token)
-        .json(&bundle)
-        .send()
-        .await
-        .map_err(|_| "Cloud API is unreachable; metadata remains queued locally.".to_owned())?;
-    if response.status() == reqwest::StatusCode::CONFLICT {
-        let has_semantic_changes = state
-            .store
-            .pending_sync()
-            .await
-            .map_err(safe_store_error)?
-            .iter()
-            .any(|item| {
-                item.source_id == input.source_id
-                    && (item.event_kind == "annotation.save" || item.event_kind == "domain.save")
-            });
-        if cloud.conflict_strategy == ConflictStrategy::Ask || has_semantic_changes {
-            update_source_sync_events(&state.store, input.source_id, "conflict").await?;
-            return Err(
-                "Cloud metadata changed; semantic conflicts always require review in Settings."
-                    .into(),
-            );
-        }
-        let remote = client
-            .get(endpoint.clone())
-            .bearer_auth(&access_token)
-            .send()
-            .await
-            .map_err(|_| "Cloud conflict details are unreachable.".to_owned())?
-            .error_for_status()
-            .map_err(|_| "Cloud conflict details could not be loaded.".to_owned())?
-            .json::<CloudBundleEnvelope>()
-            .await
-            .map_err(|_| "Cloud returned invalid conflict details.".to_owned())?;
-        match cloud.conflict_strategy {
-            ConflictStrategy::KeepLocal => {
-                bundle.base_version = remote.version;
-                let retry = client
-                    .put(endpoint)
-                    .bearer_auth(&access_token)
-                    .json(&bundle)
-                    .send()
-                    .await
-                    .map_err(|_| {
-                        "Cloud retry is unreachable; metadata remains queued.".to_owned()
-                    })?;
-                if !retry.status().is_success() {
-                    update_source_sync_events(&state.store, input.source_id, "conflict").await?;
-                    return Err("Cloud changed again while keeping local metadata.".into());
-                }
-                return finish_cloud_sync(
-                    &state.store,
-                    input.source_id,
-                    &sync_event_ids,
-                    retry
-                        .json::<CloudBundleReceipt>()
-                        .await
-                        .map_err(|_| "Cloud returned an invalid sync receipt.".to_owned())?,
-                )
-                .await;
-            }
-            ConflictStrategy::KeepRemote => {
-                apply_remote_cloud_bundle(&state.store, input.source_id, &remote.bundle).await?;
-                return finish_cloud_sync(
-                    &state.store,
-                    input.source_id,
-                    &sync_event_ids,
-                    CloudBundleReceipt {
-                        fingerprint: remote.bundle.fingerprint,
-                        version: remote.version,
-                        deduplicated: true,
-                    },
-                )
-                .await;
-            }
-            ConflictStrategy::Ask => unreachable!("ask conflicts return before loading remote"),
-        }
-    }
-    if !response.status().is_success() {
-        return Err("Cloud rejected the metadata sync request.".into());
-    }
-    let receipt: CloudBundleReceipt = response
-        .json()
-        .await
-        .map_err(|_| "Cloud returned an invalid sync receipt.".to_owned())?;
-    finish_cloud_sync(&state.store, input.source_id, &sync_event_ids, receipt).await
+    cloud_sync::publish(&state.store, &input, resolution.as_ref()).await
 }
 
 fn cloud_requires_sqlite_support(bundle: &CloudSyncBundle) -> bool {
@@ -2110,82 +1992,6 @@ fn cloud_requires_sqlite_support(bundle: &CloudSyncBundle) -> bool {
                 .iter()
                 .any(|operation| operation.operation_type == schema_diff::OperationType::AlterTable)
         })
-}
-
-async fn finish_cloud_sync(
-    store: &LocalSnapshotStore,
-    source_id: Uuid,
-    sync_event_ids: &[Uuid],
-    receipt: CloudBundleReceipt,
-) -> Result<SyncProjectResult, String> {
-    let uploaded_events = store
-        .complete_cloud_sync(
-            source_id,
-            sync_event_ids,
-            receipt.version,
-            &Utc::now().to_rfc3339(),
-        )
-        .await
-        .map_err(safe_store_error)?;
-    Ok(SyncProjectResult {
-        version: receipt.version,
-        fingerprint: receipt.fingerprint,
-        deduplicated: receipt.deduplicated,
-        uploaded_events,
-    })
-}
-
-async fn apply_remote_cloud_bundle(
-    store: &LocalSnapshotStore,
-    source_id: Uuid,
-    bundle: &CloudSyncBundle,
-) -> Result<(), String> {
-    if bundle.source_id != source_id {
-        return Err("The remote project belongs to a different data source.".into());
-    }
-    if let Some(snapshot) = &bundle.snapshot {
-        store
-            .save_snapshot(snapshot)
-            .await
-            .map_err(safe_store_error)?;
-    }
-    if let Some(change_set) = &bundle.change_set {
-        store
-            .save_change_set(change_set)
-            .await
-            .map_err(safe_store_error)?;
-    }
-    for annotation in &bundle.annotations {
-        store
-            .save_annotation(annotation)
-            .await
-            .map_err(safe_store_error)?;
-    }
-    for group in &bundle.domain_groups {
-        store
-            .save_domain_group(group)
-            .await
-            .map_err(safe_store_error)?;
-    }
-    for view in &bundle.saved_views {
-        store.save_view(view).await.map_err(safe_store_error)?;
-    }
-    for relationship in &bundle.logical_relationships {
-        store
-            .save_logical_relationship(relationship)
-            .await
-            .map_err(safe_store_error)?;
-    }
-    if let Some(layout) = &bundle.layout {
-        store.save_layout(layout).await.map_err(safe_store_error)?;
-    }
-    if let Some(project_settings) = &bundle.project_settings {
-        store
-            .save_project_settings(project_settings)
-            .await
-            .map_err(safe_store_error)?;
-    }
-    Ok(())
 }
 
 fn cloud_sync_endpoint(input: &SyncProjectInput) -> Result<reqwest::Url, String> {
@@ -2286,7 +2092,9 @@ async fn build_cloud_bundle(
         } else {
             Vec::new()
         },
-        layout: if settings.sync_shared_layouts || settings.sync_personal_layouts {
+        // The default canvas is personal. A shared project preference is
+        // not permission to publish the local node positions or pins.
+        layout: if settings.sync_personal_layouts {
             store
                 .get_layout(input.source_id, None)
                 .await
@@ -2305,6 +2113,11 @@ async fn build_cloud_bundle(
             .await
             .map_err(safe_store_error)?,
         base_version: input.base_version,
+        collections: Some(settings_model::CloudCollections {
+            saved_views: settings.sync_saved_views,
+            annotations: settings.sync_semantics,
+            domains: settings.sync_domains,
+        }),
     };
     bundle.fingerprint = cloud_bundle_fingerprint(&bundle)?;
     Ok(bundle)
@@ -2317,27 +2130,6 @@ fn cloud_bundle_fingerprint(bundle: &CloudSyncBundle) -> Result<String, String> 
     let bytes = serde_json::to_vec(&canonical)
         .map_err(|_| "Unable to fingerprint the Cloud metadata bundle.".to_owned())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
-}
-
-async fn update_source_sync_events(
-    store: &LocalSnapshotStore,
-    source_id: Uuid,
-    new_state: &str,
-) -> Result<usize, String> {
-    let queued: Vec<_> = store
-        .pending_sync()
-        .await
-        .map_err(safe_store_error)?
-        .into_iter()
-        .filter(|event| event.source_id == source_id)
-        .collect();
-    for event in &queued {
-        store
-            .update_sync_state(event.id, new_state)
-            .await
-            .map_err(safe_store_error)?;
-    }
-    Ok(queued.len())
 }
 
 fn validate_connection_input(input: &SaveDataSourceInput) -> Result<(), String> {
@@ -2578,7 +2370,11 @@ pub fn run() {
                 semantic_enabled,
             ));
             app.manage(local_code_graph::LocalCodeGraph::new(&cache_dir));
-            app.manage(github::GitHubState::new(&cache_dir));
+            let github = github::GitHubState::new(&cache_dir);
+            // Retire any pre-reset cache before accepting logins. Keychain work
+            // is deferred so an unavailable credential service cannot stall launch.
+            let _ = tauri::async_runtime::block_on(github.prepare_pending_reset(&store));
+            app.manage(github);
             app.manage(browser::BrowserBridgeState::new(&cache_dir));
             let _ = offline_watch_sender().send(initial_offline);
             let sessions = ConnectionSessions::default();
@@ -2609,13 +2405,34 @@ pub fn run() {
                     local_adaptation.inner().clone(),
                     local_code_graph.inner().clone(),
                 );
+            }
+            {
+                let startup_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = startup_app.try_state::<AppState>() {
+                        let _ = tokio::join!(
+                            async {
+                                if let Some(github) = startup_app.try_state::<github::GitHubState>() {
+                                    let _ = github.retry_pending_credentials(&state.store).await;
+                                }
+                            },
+                            commands::storage::retry_pending_credential_deletions(&state.store),
+                        );
+                    }
+                });
+            }
+            {
                 let startup_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     if let (Some(ext), Some(state)) = (
                         startup_app.try_state::<commands::external_mcp::ExternalMcpState>(),
                         startup_app.try_state::<AppState>(),
                     ) {
+                        #[cfg(not(feature = "mac-app-store"))]
                         let _ = ext.sync_with_settings(&state.store).await;
+                        // A prior reset may have committed while the keychain was locked.
+                        // MAS can retire old accounts too, without starting a server.
+                        let _ = ext.retry_pending_token_deletions(&state.store).await;
                     }
                 });
             }
@@ -2657,8 +2474,12 @@ pub fn run() {
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 startup_window::sync_window_background_for_theme(window, *theme);
             }
-            #[cfg(target_os = "macos")]
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                // A native close can destroy the WebView without React cleanup.
+                if let Some(github) = window.try_state::<github::GitHubState>() {
+                    github.cancel_pending_device_sign_ins();
+                }
+                #[cfg(target_os = "macos")]
                 startup_window::remove_fullscreen_observer();
             }
             #[cfg(target_os = "macos")]
@@ -2775,6 +2596,7 @@ pub fn run() {
                 github::commands::github_remove_account,
                 github::commands::github_oauth_start,
                 github::commands::github_oauth_poll,
+                github::commands::github_oauth_cancel,
                 github::commands::github_get_repo_binding,
                 github::commands::github_set_repo_binding,
                 github::commands::github_list_tasks,
@@ -2793,6 +2615,7 @@ pub fn run() {
                 commands::code_graph::get_code_graph_census,
                 commands::code_graph::import_code_graph_scip,
                 commands::code_graph::pick_code_graph_scip_file,
+                commands::workspace_records::workspace_reset_generation,
                 commands::workspace_records::list_workspace_records,
                 commands::workspace_records::upsert_workspace_record,
                 commands::workspace_records::batch_upsert_workspace_records,
@@ -3256,6 +3079,13 @@ pub fn run() {
         .build(context)
         .expect("failed to build Nodal Studio desktop application")
         .run(|app, event| {
+            // Export jobs can keep the process alive after Quit. AppKit may
+            // skip ExitRequested and send Exit directly.
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit)
+                && let Some(github) = app.try_state::<github::GitHubState>()
+            {
+                github.cancel_pending_device_sign_ins();
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 code_view::review::close_on_exit(app);
                 ops::close_on_exit(app);

@@ -465,6 +465,22 @@ impl WriteSqlAuditTemplate {
         }
     }
 
+    fn failure(&self, error: &WriteSqlError, elapsed: u64) -> WriteAuditLogEntry {
+        let status = if error.is_cancelled() {
+            WriteAuditStatus::Cancelled
+        } else if error.rolled_back() {
+            WriteAuditStatus::RolledBack
+        } else {
+            WriteAuditStatus::Failed
+        };
+        self.entry(
+            status,
+            None,
+            elapsed,
+            Some(error.audit_message().to_owned()),
+        )
+    }
+
     fn entry(
         &self,
         status: WriteAuditStatus,
@@ -600,20 +616,12 @@ async fn execute_write_sql_owned(
             })
         }
         Err(error) => {
-            let status = if error.is_cancelled() {
-                WriteAuditStatus::Cancelled
-            } else if error.rolled_back() {
-                WriteAuditStatus::RolledBack
-            } else {
-                WriteAuditStatus::Failed
-            };
-            let audit_msg = error.audit_message().to_owned();
             let message = error.to_string();
             let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             crate::write_guard::record_operation_audit(
                 state,
                 input.query_id,
-                audit.entry(status, None, elapsed, Some(audit_msg)),
+                audit.failure(&error, elapsed),
             )
             .await;
             Err(message)
@@ -1297,18 +1305,14 @@ mod tests {
             statement_index: Some(0),
             rolled_back: true,
         };
-        crate::write_guard::record_write_audit(
-            &state,
-            audit.entry(
-                WriteAuditStatus::RolledBack,
-                None,
-                15,
-                Some(err.audit_message().to_owned()),
-            ),
-        )
-        .await;
+        let unknown = audit.failure(&WriteSqlError::OutcomeUnknown, 15);
+        assert_eq!(unknown.status, WriteAuditStatus::Failed);
+        assert_eq!(unknown.error_message.as_deref(), Some("Outcome unknown"));
+        assert_eq!(unknown.rows_affected, None);
+        crate::write_guard::record_write_audit(&state, audit.failure(&err, 15)).await;
         let persisted = state.store.list_write_audit_log(prod.id, 10).await.unwrap();
         assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].status, WriteAuditStatus::RolledBack);
         assert!(persisted[0].summary.contains(&query_id.to_string()));
         assert_eq!(
             persisted[0].error_message.as_deref(),

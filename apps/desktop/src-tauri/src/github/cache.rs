@@ -8,10 +8,12 @@ use std::{
 
 use chrono::{TimeDelta, Utc};
 use sqlx::{Row, SqlitePool};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
 use crate::local_sqlite_cache;
+
+mod reset;
 
 use super::{
     credentials,
@@ -31,6 +33,11 @@ const HTTP_CACHE_TARGET_BYTES: i64 = 64 * 1024 * 1024;
 pub const GITHUB_CACHE_FILENAME: &str = "github-cache.sqlite3";
 
 const GITHUB_CACHE_SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS github_workspace (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS github_accounts (
     id TEXT PRIMARY KEY NOT NULL,
     host TEXT NOT NULL,
@@ -106,6 +113,12 @@ impl CachedTokenEntry {
 /// Shared Tauri-managed state for the GitHub subsystem (L1 `SQLite` cache + single HTTPS client + in-memory token cache).
 pub struct GitHubState {
     cache_path: PathBuf,
+    // Commands hold a read guard from account lookup through the last cache
+    // write. A reset drains these readers before retiring their credentials.
+    ready: RwLock<bool>,
+    pub(super) oauth: super::oauth::Attempts,
+    pub(super) account_mutations: Mutex<()>,
+    workspace_generation: Mutex<Option<String>>,
     pool: Mutex<Option<SqlitePool>>,
     client: Result<reqwest::Client, String>,
     token_cache: Mutex<HashMap<String, CachedTokenEntry>>,
@@ -187,6 +200,10 @@ impl GitHubState {
     pub fn new(cache_dir: &Path) -> Self {
         Self {
             cache_path: cache_dir.join(GITHUB_CACHE_FILENAME),
+            ready: RwLock::new(true),
+            oauth: super::oauth::Attempts::default(),
+            account_mutations: Mutex::new(()),
+            workspace_generation: Mutex::new(None),
             pool: Mutex::new(None),
             client: build_production_http_client(),
             token_cache: Mutex::new(HashMap::new()),
@@ -197,11 +214,8 @@ impl GitHubState {
     #[cfg(test)]
     pub(crate) fn new_with_client(cache_dir: &Path, client: reqwest::Client) -> Self {
         Self {
-            cache_path: cache_dir.join(GITHUB_CACHE_FILENAME),
-            pool: Mutex::new(None),
             client: Ok(client),
-            token_cache: Mutex::new(HashMap::new()),
-            auth_failure_cooldown: Mutex::new(HashMap::new()),
+            ..Self::new(cache_dir)
         }
     }
 
@@ -289,6 +303,9 @@ impl GitHubState {
     /// # Errors
     /// Returns an error message if the cache database cannot be opened or initialized.
     pub async fn pool(&self) -> Result<SqlitePool, String> {
+        if let Some(pool) = self.try_open_existing().await? {
+            return Ok(pool);
+        }
         let mut guard = self.pool.lock().await;
         if let Some(pool) = guard.as_ref() {
             return Ok(pool.clone());
@@ -297,6 +314,13 @@ impl GitHubState {
             .await
             .map_err(|_| "Unable to open the local GitHub cache database.".to_owned())?;
         ensure_http_cache_schema(&pool).await?;
+        if let Some(generation) = self.workspace_generation.lock().await.as_ref() {
+            sqlx::query("INSERT INTO github_workspace (id, generation) VALUES (1, ?)")
+                .bind(generation)
+                .execute(&pool)
+                .await
+                .map_err(|_| "Unable to bind the GitHub cache to this workspace.".to_owned())?;
+        }
         *guard = Some(pool.clone());
         Ok(pool)
     }
@@ -332,6 +356,22 @@ impl GitHubState {
         else {
             return Ok(None);
         };
+        if let Some(expected) = self.workspace_generation.lock().await.as_ref() {
+            let actual: Option<String> =
+                sqlx::query_scalar("SELECT generation FROM github_workspace WHERE id = 1")
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|_| "Unable to check the GitHub workspace.".to_owned())?;
+            if actual.as_ref() != Some(expected) {
+                // A pre-reset backup is not a fresh sign-in. Retire bindings
+                // and response bodies as well as the obsolete account list.
+                pool.close().await;
+                local_sqlite_cache::remove_files(&self.cache_path)
+                    .await
+                    .map_err(|_| "Unable to retire the previous GitHub workspace.".to_owned())?;
+                return Ok(None);
+            }
+        }
         ensure_http_cache_schema(&pool).await?;
         *guard = Some(pool.clone());
         Ok(Some(pool))
@@ -744,6 +784,7 @@ impl GitHubState {
     /// # Errors
     /// Returns an error if the database delete fails.
     pub async fn clear_all_http_cache(&self) -> Result<u64, String> {
+        let _access = self.begin_operation().await?;
         let Some(pool) = self.try_open_existing().await? else {
             return Ok(0);
         };
@@ -756,6 +797,7 @@ impl GitHubState {
     }
 
     pub(crate) async fn prune_http_cache(&self) -> Result<(), String> {
+        let _access = self.begin_operation().await?;
         if !local_sqlite_cache::is_regular_cache_file(&self.cache_path)
             .await
             .map_err(|_| "Unable to inspect the GitHub cache file.")?
@@ -897,7 +939,7 @@ impl GitHubState {
     }
 
     /// Purges all GitHub keyring tokens for known accounts and removes all L1 GitHub `SQLite` cache files.
-    /// Intended for `commands/storage.rs:factory_reset`.
+    /// Standalone purge keeps the original cache intact on keychain failure.
     ///
     /// # Errors
     /// Returns an error if listing accounts, deleting any GitHub keychain token, or removing `SQLite` cache files fails.
@@ -913,6 +955,7 @@ impl GitHubState {
         F: FnMut(String) -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
     {
+        let _exclusive = self.ready.write().await;
         let accounts = self.list_accounts().await?;
         let account_count = u64::try_from(accounts.len()).unwrap_or(0);
         let mut failed_accounts = Vec::new();
@@ -929,6 +972,11 @@ impl GitHubState {
                 failed_accounts.len()
             ));
         }
+        self.remove_cache().await?;
+        Ok(account_count)
+    }
+
+    async fn remove_cache(&self) -> Result<(), String> {
         let mut guard = self.pool.lock().await;
         if let Some(pool) = guard.take() {
             pool.close().await;
@@ -937,8 +985,7 @@ impl GitHubState {
         self.auth_failure_cooldown.lock().await.clear();
         local_sqlite_cache::remove_files(&self.cache_path)
             .await
-            .map_err(|_| "Unable to remove the local GitHub cache files.".to_owned())?;
-        Ok(account_count)
+            .map_err(|_| "Unable to remove the local GitHub cache files.".to_owned())
     }
 }
 

@@ -234,8 +234,8 @@ impl ReviewState {
 
     /// Unconditionally resolves a `CodeGraphProjectTarget` by `project_id` in both Community and
     /// MAS builds. Re-opens and verifies the directory identity (`O_NOFOLLOW` + `RootIdentity` /
-    /// `StableFolderKey`). Fail-closed: returns `None` if removed from catalog and not active,
-    /// or if the directory was deleted, moved, or replaced on disk.
+    /// `StableFolderKey`). Saved IDs require a catalog entry. Session IDs require the active
+    /// checkout. Deleted, moved or replaced directories fail closed.
     pub(crate) fn resolve_code_graph_target_by_id(
         &self,
         app: &AppHandle,
@@ -282,7 +282,9 @@ impl ReviewState {
         }
 
         let active = self.current().ok().flatten()?;
-        if active.info.saved_project_id != Some(project_id) && active.info.id != project_id {
+        // Switching to a linked worktree retains the saved ID of the original root.
+        // Only a session ID authorizes using the active checkout without its catalog entry.
+        if active.info.id != project_id {
             return None;
         }
         let active_dir = active.directory().ok()?;
@@ -302,8 +304,7 @@ impl ReviewState {
 
     /// Binds an authorized code project by `project_id` against live `ProjectCatalog` and
     /// active `ReviewState`, re-opening and verifying its directory identity (`O_NOFOLLOW` +
-    /// `RootIdentity` / `StableFolderKey`). Fail-closed: returns `None` if removed from
-    /// catalog and not active, or if the directory was deleted, moved, or replaced on disk.
+    /// `RootIdentity` / `StableFolderKey`). A removed saved ID never binds to the active session.
     #[cfg(any(test, not(feature = "mac-app-store")))]
     pub(crate) fn bind_authorized_project_by_id(
         &self,
@@ -3955,6 +3956,160 @@ pub(crate) async fn read_code_definition_source(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn code_graph_review_session_tracks_worktree_while_saved_mcp_binding_stays_put() {
+        use crate::local_code_graph::{
+            LocalCodeGraph,
+            query::{BlastRadiusQuery, BlastRadiusTarget},
+        };
+        use schema_model::{
+            DatabaseInfo, DatabaseSnapshot, DatabaseType, SchemaDefinition, TableDefinition,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main = root.join("main");
+        let linked = root.join("task");
+        let repo = git2::Repository::init(&main).unwrap();
+        fs::write(main.join("base.sql"), "SELECT 1;\n").unwrap();
+        commit(&repo, &["base.sql"]);
+        repo.worktree("task", &linked, None).unwrap();
+        fs::write(linked.join("pending.sql"), "SELECT * FROM orders;\n").unwrap();
+
+        let catalog_file = root.join("code-review-projects.json");
+        let mut catalog = ProjectCatalog::default();
+        let project = Project::open(main.clone()).unwrap();
+        let saved = catalog
+            .register(&main, &project.folder, &project.info.key, None)
+            .unwrap();
+        catalog.save(&catalog_file).unwrap();
+        let saved_id = saved.id;
+        let review = ReviewState::default();
+        let mut current = review.0.lock().unwrap().activate(project.registered(saved));
+
+        let graph = LocalCodeGraph::new(&root);
+        let source_id = Uuid::new_v4();
+        let mut schema = SchemaDefinition::empty("public");
+        schema
+            .tables
+            .push(TableDefinition::empty("public", "orders"));
+        let mut snapshot = DatabaseSnapshot::new(
+            source_id,
+            DatabaseInfo {
+                name: "shop".into(),
+                database_type: DatabaseType::PostgreSql,
+                version: "17".into(),
+            },
+            vec![schema],
+        );
+        snapshot.canonicalize().unwrap();
+        for path in [&main, &linked, &main] {
+            if &current.root != path {
+                let previous_id = current.info.id;
+                current = review
+                    .0
+                    .lock()
+                    .unwrap()
+                    .switch_worktree(&current, Project::open(path.clone()).unwrap())
+                    .unwrap();
+                assert!(
+                    review
+                        .resolve_code_graph_target_by_id_with_catalog(
+                            Some(&catalog_file),
+                            previous_id
+                        )
+                        .is_none()
+                );
+            }
+            assert_eq!(current.info.saved_project_id, Some(saved_id));
+            let target = review
+                .resolve_code_graph_target_by_id_with_catalog(Some(&catalog_file), current.info.id)
+                .unwrap();
+            assert_eq!(&target.canonical_root, path);
+            let bound = review
+                .bind_authorized_project_by_id_with_catalog(Some(&catalog_file), saved_id)
+                .unwrap();
+            assert_eq!(bound.canonical_root, main);
+
+            let blast = graph
+                .query_blast_radius(
+                    &target,
+                    Some(&snapshot),
+                    &[],
+                    true,
+                    None,
+                    Some(source_id),
+                    BlastRadiusQuery {
+                        target: BlastRadiusTarget::GitDiff,
+                        max_depth: 2,
+                    },
+                )
+                .await
+                .unwrap();
+            let census = graph
+                .query_census(&target, Some(&snapshot), None, Some(source_id))
+                .await
+                .unwrap();
+            let dirty = usize::from(path == &linked);
+            assert_eq!(blast.freshness.dirty_file_count, dirty);
+            assert_eq!(census.dirty_file_count, dirty);
+            assert_eq!(census.linked_table_count, dirty);
+            if path == &linked {
+                assert_eq!(blast.impacted_tables, ["public.orders"]);
+            } else {
+                assert!(blast.impacted_tables.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_saved_project_never_rebinds_to_the_active_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main = root.join("main");
+        let linked = root.join("task");
+        let repo = git2::Repository::init(&main).unwrap();
+        fs::write(main.join("base.txt"), "base").unwrap();
+        commit(&repo, &["base.txt"]);
+        repo.worktree("task", &linked, None).unwrap();
+
+        let catalog_file = root.join("code-review-projects.json");
+        let mut catalog = ProjectCatalog::default();
+        let project = Project::open(main.clone()).unwrap();
+        let saved = catalog
+            .register(&main, &project.folder, &project.info.key, None)
+            .unwrap();
+        let saved_id = saved.id;
+        let review = ReviewState::default();
+        let current = review.0.lock().unwrap().activate(project.registered(saved));
+        let active = review
+            .0
+            .lock()
+            .unwrap()
+            .switch_worktree(&current, Project::open(linked.clone()).unwrap())
+            .unwrap();
+        assert_eq!(active.info.saved_project_id, Some(saved_id));
+
+        let check_binding = |file: Option<&Path>| {
+            assert!(
+                review
+                    .bind_authorized_project_by_id_with_catalog(file, saved_id)
+                    .is_none()
+            );
+            let target = review
+                .resolve_code_graph_target_by_id_with_catalog(file, active.info.id)
+                .unwrap();
+            assert_eq!(target.canonical_root, linked);
+        };
+        check_binding(None);
+        check_binding(Some(&catalog_file));
+        catalog.remove(saved_id).unwrap();
+        catalog.save(&catalog_file).unwrap();
+        check_binding(Some(&catalog_file));
+        fs::write(&catalog_file, "{").unwrap();
+        check_binding(Some(&catalog_file));
+    }
 
     #[test]
     fn lead_uses_the_saved_project_when_code_displays_a_task_checkout() {

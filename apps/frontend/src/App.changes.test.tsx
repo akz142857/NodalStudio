@@ -7,6 +7,7 @@ import { getPlatform } from "./platform";
 import type { ChangeReviewWorkspace } from "./platform/change-review-types";
 import type { ConfirmedDefinition } from "./platform/ontology-types";
 import { App } from "./App";
+import { codeReviewKeys } from "./components/code-view/code-review-query-keys";
 import { ModelTableChangeDetails } from "./components/ModelTableChanges";
 import type { SchemaCanvasProps } from "./components/SchemaCanvas";
 import { modelTableKey } from "./graph/model-table-changes";
@@ -28,6 +29,10 @@ const fixture = vi.hoisted(() => {
 });
 
 // Keep this an App wiring test: canvas layout and connection IO have their own tests.
+vi.mock("./components/code-view/CodeReviewWorkspace", () => ({
+  CodeReviewWorkspace: ({ fileOpenRequest }: { fileOpenRequest?: { projectId: string; path: string } }) =>
+    fileOpenRequest ? <output>{fileOpenRequest.projectId} · {fileOpenRequest.path}</output> : null,
+}));
 vi.mock("./components/ConnectionPanel", () => ({ ConnectionPanel: ({ onSnapshot }: { onSnapshot: (result: CaptureSnapshotResult) => void }) =>
   <>
     <button type="button" onClick={() => onSnapshot({ snapshot: fixture.after, changeSet: fixture.changeSet, stored: true })}>Capture fixture</button>
@@ -67,6 +72,68 @@ vi.mock("./components/agents/AgentsWorkspace", async () => {
 
 describe("App schema changes", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it.each(["table inspector", "change review"])("uses the active worktree for %s impact, census and SCIP import", async (entry) => {
+    const platform = getPlatform();
+    const main = { id: "main-session", savedProjectId: "saved-main", key: "main", name: "Main", git: "ready", baseline: "abc" };
+    const task = { ...main, id: "task-session", key: "task", name: "Task" };
+    const { sourceId, id: snapshotId, capturedAt } = fixture.after;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.spyOn(platform, "getRuntimeInfo").mockResolvedValue({ kind: "desktop", label: "Desktop runtime", version: "test" });
+    vi.spyOn(platform, "getChangeReview").mockResolvedValue({
+      sourceId, roundId: "round", baseline: "before", target: snapshotId, baselineAt: capturedAt, targetAt: capturedAt,
+      revision: "open", initialized: true, completed: false, identityChanged: false, coverage: "observedMetadataOnly",
+      pendingCount: 1, impactCount: 1, structureCount: 0, total: 1, nextCursor: null, events: [],
+      items: [{
+        key: "orders", kind: "annotation", title: "Order data", object: fixture.after.schemas[0].tables[0].key,
+        reason: "changed", evidence: "", status: "open", note: "", actions: ["confirm"], before: {}, after: {},
+      }],
+    });
+    const blastRadius = vi.fn().mockImplementation(({ projectId }) => Promise.resolve({
+      nodes: [{ id: "sql", kind: "file", label: "Query", relPath: `${projectId}.sql` }], edges: [],
+    }));
+    const census = vi.fn().mockResolvedValue({ scannableFiles: 1, scipCoveragePercent: 0, linkedTableCount: 0 });
+    const importScip = vi.fn().mockResolvedValue({ symbolsIndexed: 1, edgesIndexed: 0 });
+    const codeGraph = { blastRadius, census, importScip, pickScipFile: vi.fn().mockResolvedValue("task.scip") };
+    const original = Object.getOwnPropertyDescriptors(platform);
+    Object.defineProperties(platform, {
+      codeReview: { configurable: true, value: { current: vi.fn().mockResolvedValue(main) } },
+      codeGraph: { configurable: true, value: codeGraph },
+    });
+    try {
+      render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
+      await screen.findByText("Desktop runtime");
+      fireEvent.click(screen.getByRole("button", { name: "Model" }));
+      fireEvent.click(screen.getByRole("button", { name: "Capture fixture" }));
+      fireEvent.click(screen.getByRole("button", { name: entry === "table inspector" ? "public.orders · added" : "Review changes" }));
+      fireEvent.click(await screen.findByRole("button", { name: /Code impact/ }));
+      const checkImpact = async (projectId: string) => {
+        const target = { projectId, sourceId, snapshotId };
+        await waitFor(() => expect(blastRadius).toHaveBeenLastCalledWith(expect.objectContaining({ ...target, targetKind: "table" })));
+        expect(census).toHaveBeenLastCalledWith(target);
+      };
+      await checkImpact(main.id);
+      const previousLocation = await screen.findByRole("button", { name: "Open main-session.sql" });
+      act(() => {
+        client.setQueryData(codeReviewKeys.current, task);
+        fireEvent.click(previousLocation);
+      });
+      expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
+      await checkImpact(task.id);
+      fireEvent.click(screen.getByRole("button", { name: "Import .scip" }));
+      await waitFor(() => expect(importScip).toHaveBeenCalledExactlyOnceWith({
+        projectId: task.id, sourceId, snapshotId, scipPath: "task.scip",
+      }));
+      fireEvent.click(await screen.findByRole("button", { name: "Open task-session.sql" }));
+      expect(await screen.findByText("task-session · task-session.sql")).toBeVisible();
+    } finally {
+      for (const key of ["codeReview", "codeGraph"] as const) {
+        const descriptor = original[key];
+        if (descriptor) Object.defineProperty(platform, key, descriptor);
+        else Reflect.deleteProperty(platform, key);
+      }
+    }
+  });
 
   it("opens the exact stored Model comparison from Mission", async () => {
     const platform = getPlatform();

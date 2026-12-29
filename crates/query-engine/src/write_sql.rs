@@ -605,6 +605,9 @@ pub async fn execute_write_sql_postgres(
 
     let use_tx = should_wrap_in_transaction(SqlDialectKind::PostgreSql, report, rollback_on_error);
     let mut backend_pid: Option<i32> = None;
+    // The outer select can drop the statement future after PostgreSQL has committed
+    // but before the client receives its reply. Keep this flag outside that future.
+    let mut awaiting_explicit_commit = false;
     let mut tx_open = false;
     let mut explicit_tx_active = false;
     let mut prior_committed_in_batch = false;
@@ -657,6 +660,10 @@ pub async fn execute_write_sql_postgres(
                 }
 
                 let tx_effect = classify_explicit_tx_effect(SqlDialectKind::PostgreSql, &stmt.sql);
+                awaiting_explicit_commit = matches!(
+                    tx_effect,
+                    ExplicitTxEffect::Commit | ExplicitTxEffect::CommitAndChain
+                );
                 let stmt_started = Instant::now();
                 let mut columns = Vec::new();
                 let mut rows = Vec::new();
@@ -668,8 +675,17 @@ pub async fn execute_write_sql_postgres(
                     let mut stream =
                         sqlx::raw_sql(AssertSqlSafe(stmt.sql.clone())).fetch_many(&mut connection);
                     while let Some(item) = stream.next().await {
-                        let item = item
-                            .map_err(|error| map_postgres_error(&error, Some(stmt.index), false))?;
+                        let item = item.map_err(|error| {
+                            if awaiting_explicit_commit {
+                                map_postgres_commit_error(
+                                    &error,
+                                    Some(stmt.index),
+                                    explicit_tx_active && !prior_committed_in_batch,
+                                )
+                            } else {
+                                map_postgres_error(&error, Some(stmt.index), false)
+                            }
+                        })?;
                         match item {
                             Either::Left(done) => {
                                 rows_affected = rows_affected.saturating_add(done.rows_affected());
@@ -699,7 +715,15 @@ pub async fn execute_write_sql_postgres(
                 }
                 .await;
 
-                if let Err(err) = exec_res {
+                if awaiting_explicit_commit {
+                    awaiting_explicit_commit = false;
+                    // A subsequent ROLLBACK cannot tell us whether COMMIT succeeded.
+                    // Preserve a definitive rejection or the unknown outcome as-is.
+                    if let Err(err) = exec_res {
+                        explicit_tx_active = false;
+                        return Err(err);
+                    }
+                } else if let Err(err) = exec_res {
                     let mut any_open = tx_open || explicit_tx_active;
                     let rb_ok = rollback_postgres_if_open(&mut connection, &mut any_open).await;
                     tx_open = false;
@@ -753,10 +777,6 @@ pub async fn execute_write_sql_postgres(
                 });
             }
 
-            if !use_tx {
-                verify_postgres_no_dangling_transaction(&mut connection).await?;
-            }
-
             let batch_rolled_back = !use_tx && tx_analysis.ended_with_explicit_rollback;
 
             Ok((results, total_rows_affected, batch_rolled_back))
@@ -794,13 +814,7 @@ pub async fn execute_write_sql_postgres(
                             sqlx::raw_sql("COMMIT").execute(&mut connection),
                         ) => match res {
                             Ok(Ok(_)) => Ok(()),
-                            Ok(Err(error)) => {
-                                if error.as_database_error().is_some() {
-                                    Err(map_postgres_commit_error(&error))
-                                } else {
-                                    Err(WriteSqlError::OutcomeUnknown)
-                                }
-                            }
+                            Ok(Err(error)) => Err(map_postgres_commit_error(&error, None, true)),
                             Err(_) => Err(WriteSqlError::OutcomeUnknown),
                         },
                     };
@@ -813,14 +827,20 @@ pub async fn execute_write_sql_postgres(
                     })
                 }
             } else {
-                Ok(WriteSqlBatchOutcome {
-                    statements: results,
-                    total_rows_affected,
-                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    rolled_back: batch_rolled_back,
-                })
+                // All user statements have replied. This bounded session check
+                // must not let a late Stop replace an acknowledged COMMIT.
+                verify_postgres_no_dangling_transaction(&mut connection)
+                    .await
+                    .map(|()| WriteSqlBatchOutcome {
+                        statements: results,
+                        total_rows_affected,
+                        duration_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        rolled_back: batch_rolled_back,
+                    })
             }
         }
+        Err(WriteSqlError::OutcomeUnknown) => Err(WriteSqlError::OutcomeUnknown),
         Err(err) => {
             if let Some(pid) = backend_pid {
                 let _ = tokio::time::timeout(CONTROL_TIMEOUT, async {
@@ -833,7 +853,11 @@ pub async fn execute_write_sql_postgres(
                 })
                 .await;
             }
-            let err = if (tx_open || explicit_tx_active) && !prior_committed_in_batch {
+            // Still try to interrupt a blocked COMMIT. A successful cancel request
+            // cannot distinguish that case from a commit whose reply is in flight.
+            let err = if awaiting_explicit_commit {
+                WriteSqlError::OutcomeUnknown
+            } else if (tx_open || explicit_tx_active) && !prior_committed_in_batch {
                 attach_rolled_back(err, true)
             } else {
                 err
@@ -1268,16 +1292,31 @@ fn map_mysql_commit_error(error: &sqlx::Error) -> WriteSqlError {
     }
 }
 
-fn map_postgres_commit_error(error: &sqlx::Error) -> WriteSqlError {
-    if let sqlx::Error::Database(database) = error
-        && database.code().as_deref() == Some("57014")
+fn map_postgres_commit_error(
+    error: &sqlx::Error,
+    statement_index: Option<usize>,
+    rolled_back: bool,
+) -> WriteSqlError {
+    use sqlx::postgres::{PgDatabaseError, PgSeverity};
+
+    // A dropped session, cancellation, or unknown completion is not positive
+    // evidence of rollback. An ordinary ERROR (e.g. deferred FK failure) is.
+    let Some(database) = error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<PgDatabaseError>())
+    else {
+        return WriteSqlError::OutcomeUnknown;
+    };
+    if database.severity() != PgSeverity::Error
+        || database.code().starts_with("08")
+        || matches!(database.code(), "57014" | "40003")
     {
         return WriteSqlError::OutcomeUnknown;
     }
     WriteSqlError::Database {
         message: extract_error_message(error),
-        statement_index: None,
-        rolled_back: true,
+        statement_index,
+        rolled_back,
     }
 }
 
@@ -1504,6 +1543,16 @@ mod tests {
         assert_eq!(json["statements"][0]["rowsAffected"], 1);
         assert_eq!(json["statements"][0]["riskLevel"], "medium");
         assert_eq!(json["statements"][0]["category"], "insertOrReplace");
+    }
+
+    #[test]
+    fn lost_postgres_commit_reply_never_claims_a_rollback() {
+        let error = sqlx::Error::Io(std::io::ErrorKind::UnexpectedEof.into());
+        for index in [None, Some(2)] {
+            let outcome = map_postgres_commit_error(&error, index, true);
+            assert!(matches!(outcome, WriteSqlError::OutcomeUnknown));
+            assert!(!outcome.rolled_back());
+        }
     }
 
     #[test]

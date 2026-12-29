@@ -1,3 +1,4 @@
+import { workspaceStorage } from "../../platform/workspace-storage";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
@@ -19,7 +20,7 @@ function dispatchSavedQueriesChanged() {
 }
 
 function read(sourceId: string): SavedQuery[] {
-  return z.array(savedQuery).parse(JSON.parse(localStorage.getItem(keyFor(sourceId)) ?? "[]"));
+  return z.array(savedQuery).parse(JSON.parse(workspaceStorage.getItem(keyFor(sourceId)) ?? "[]"));
 }
 
 export function listSavedQueries(sourceId: string): SavedQuery[] {
@@ -38,7 +39,7 @@ export function saveNamedQuery(sourceId: string, name: string, sql: string, id?:
     if (index < 0) queries.push(query);
     else queries[index] = query;
     const raw = JSON.stringify(queries);
-    localStorage.setItem(keyFor(sourceId), raw);
+    workspaceStorage.setItem(keyFor(sourceId), raw);
     syncWorkspaceRecordInBackground({
       entityType: "saved_query",
       scopeKey: sourceId,
@@ -58,7 +59,7 @@ export function deleteNamedQuery(sourceId: string, id: string): boolean {
     const queries = read(sourceId).filter((query) => query.id !== id);
     if (queries.length) {
       const raw = JSON.stringify(queries);
-      localStorage.setItem(key, raw);
+      workspaceStorage.setItem(key, raw);
       syncWorkspaceRecordInBackground({
         entityType: "saved_query",
         scopeKey: sourceId,
@@ -66,7 +67,7 @@ export function deleteNamedQuery(sourceId: string, id: string): boolean {
         payloadJson: raw,
       });
     } else {
-      localStorage.removeItem(key);
+      workspaceStorage.removeItem(key);
       deleteWorkspaceRecordInBackground("saved_query", sourceId, "list");
     }
     dispatchSavedQueriesChanged();
@@ -79,13 +80,12 @@ export function deleteNamedQuery(sourceId: string, id: string): boolean {
 export function clearSavedQueries(sourceId?: string): void {
   try {
     if (sourceId !== undefined) {
-      localStorage.removeItem(keyFor(sourceId));
+      workspaceStorage.removeItem(keyFor(sourceId));
       dispatchSavedQueriesChanged();
       return;
     }
-    for (let index = localStorage.length - 1; index >= 0; index--) {
-      const key = localStorage.key(index);
-      if (key?.startsWith(prefix)) localStorage.removeItem(key);
+    for (const key of workspaceStorage.keys()) {
+      if (key?.startsWith(prefix)) workspaceStorage.removeItem(key);
     }
     dispatchSavedQueriesChanged();
   } catch { /* Storage may be unavailable when clearing a source or workspace. */ }

@@ -613,7 +613,7 @@ pub(crate) fn relative_path(value: &str, allow_empty: bool) -> io::Result<PathBu
     checked_relative_path(value, allow_empty, false)
 }
 
-pub(super) fn review_relative_path(value: &str, allow_empty: bool) -> io::Result<PathBuf> {
+pub(crate) fn review_relative_path(value: &str, allow_empty: bool) -> io::Result<PathBuf> {
     checked_relative_path(value, allow_empty, true)
 }
 

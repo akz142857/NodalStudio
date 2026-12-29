@@ -1,3 +1,4 @@
+import { workspaceStorage } from "../../platform/workspace-storage";
 import { isKeyboardComposing } from "../keyboard-composition";
 import type { NoteStatus } from "./CodeFileReview";
 import { syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
@@ -62,7 +63,7 @@ export function controlTabDirection(event: KeyboardEvent, count: number) {
 
 export function loadPreviewModePreference(): boolean {
   try {
-    const raw = localStorage.getItem(PREVIEW_MODE_STORAGE_KEY);
+    const raw = workspaceStorage.getItem(PREVIEW_MODE_STORAGE_KEY);
     if (raw === "false") return false;
     if (raw === "true") return true;
   } catch {
@@ -73,7 +74,7 @@ export function loadPreviewModePreference(): boolean {
 
 export function savePreviewModePreference(enabled: boolean): void {
   try {
-    localStorage.setItem(PREVIEW_MODE_STORAGE_KEY, String(enabled));
+    workspaceStorage.setItem(PREVIEW_MODE_STORAGE_KEY, String(enabled));
     syncWorkspaceRecordInBackground({
       entityType: "user_preference",
       scopeKey: "global",

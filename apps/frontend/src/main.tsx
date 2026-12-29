@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { isMonacoLabRequested, startMonacoLabIfRequested } from "./experiments/monaco/lab-gate";
 import { snapshotLegacyAgentSessions } from "./platform/local-agent-sessions";
+import { initializeWorkspaceStorage } from "./platform/workspace-records";
 import { installTextInputDefaults } from "./platform/text-input";
 import "./styles.css";
 import "./components/inspector.css";
@@ -38,15 +39,17 @@ if (isMonacoLabRequested(monacoLabSearch, monacoLabFlag)) {
     root.textContent = `Monaco lab failed to load: ${error instanceof Error ? error.message : String(error)}`;
   });
 } else {
-  // Project opening retries transient IPC failures using this original startup snapshot.
-  void snapshotLegacyAgentSessions().catch(() => {});
+  // Verify the SQLite generation before any workspace cache is read.
+  void initializeWorkspaceStorage().then(() => {
+    // Project opening retries transient IPC failures using this original startup snapshot.
+    void snapshotLegacyAgentSessions().catch(() => {});
 
-  createRoot(root).render(
-    <StrictMode>
-      <QueryClientProvider client={queryClient}>
-        <App />
-      </QueryClientProvider>
-    </StrictMode>,
-  );
+    createRoot(root).render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <App />
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+  });
 }
-

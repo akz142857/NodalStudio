@@ -1,6 +1,8 @@
 //! Project-scoped history and archive operations for Codex. Discovery never loads a transcript.
 //! Preview is available on linked worktrees; execution additionally requires directory authorization.
 use super::native_session_reader::NativeHistoryPage;
+#[cfg(not(feature = "mac-app-store"))]
+use super::native_session_reader::ensure_discovery_workspace;
 use crate::AppState;
 use crate::code_view::review::ReviewState;
 use serde::{Deserialize, Serialize};
@@ -249,11 +251,13 @@ mod local {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn discover_codex_sessions(
     project_path: String,
     cursor: Option<String>,
     limit: Option<usize>,
     archived: Option<bool>,
+    workspace_reset_generation: Option<String>,
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
@@ -261,9 +265,14 @@ pub(crate) async fn discover_codex_sessions(
     #[cfg(not(feature = "mac-app-store"))]
     {
         local::validate_cursor(cursor.as_deref())?;
+        let generation = workspace_reset_generation.as_deref();
+        ensure_discovery_workspace(&state.store, generation).await?;
         let scope = local::scope(&app, &review, &state, &project_path).await?;
         let profile = local::profile(None)?;
         let _sync = ARCHIVE_SYNC.lock().await;
+        // A previous discovery or archive operation may have held the lock
+        // across reset. Do not start a new Codex process for a retired page.
+        ensure_discovery_workspace(&state.store, generation).await?;
         let mut reader = protocol::Reader::open(&profile).await?;
         let archived = archived.unwrap_or(false);
         let page = local::discover(
@@ -287,18 +296,25 @@ pub(crate) async fn discover_codex_sessions(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if !updates.is_empty() {
-            state
-                .store
-                .observe_codex_archive_page(updates, archived)
-                .await
-                .map_err(crate::safe_store_error)?;
-        }
+        state
+            .store
+            .observe_codex_archive_page(updates, archived, generation)
+            .await
+            .map_err(crate::safe_store_error)?;
         Ok(page)
     }
     #[cfg(feature = "mac-app-store")]
     {
-        let _ = (project_path, cursor, limit, archived, app, review, state);
+        let _ = (
+            project_path,
+            cursor,
+            limit,
+            archived,
+            workspace_reset_generation,
+            app,
+            review,
+            state,
+        );
         Err(RESTRICTED.into())
     }
 }

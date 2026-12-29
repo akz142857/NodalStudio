@@ -186,11 +186,31 @@ impl NativeHistoryPage {
     }
 }
 
+// Reject a retired window before launching a reader. The storage transaction
+// repeats the check because a reset may commit while a native scan is running.
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) async fn ensure_discovery_workspace(
+    store: &snapshot_store::LocalSnapshotStore,
+    generation: Option<&str>,
+) -> Result<(), String> {
+    let current = store
+        .workspace_reset_generation()
+        .await
+        .map_err(crate::safe_store_error)?;
+    if current.as_deref() != generation {
+        return Err(crate::safe_store_error(
+            snapshot_store::SnapshotStoreError::StaleWorkspace,
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn discover_external_agent_sessions(
     project_path: String,
     engine: ExternalEngine,
     cursor: Option<String>,
+    workspace_reset_generation: Option<String>,
     app: AppHandle,
     review: State<'_, ReviewState>,
     state: State<'_, AppState>,
@@ -198,6 +218,8 @@ pub(crate) async fn discover_external_agent_sessions(
     #[cfg(not(feature = "mac-app-store"))]
     {
         validate_cursor(cursor.as_deref())?;
+        let generation = workspace_reset_generation.as_deref();
+        ensure_discovery_workspace(&state.store, generation).await?;
         let scope = reader_scope(&app, &review, &state, &project_path).await?;
         let profile = engine_profile(engine.id());
         let (updates, next_cursor) = match engine {
@@ -214,18 +236,24 @@ pub(crate) async fn discover_external_agent_sessions(
             }
         };
         let count = updates.len();
-        if count > 0 {
-            state
-                .store
-                .observe_external_agent_page(updates)
-                .await
-                .map_err(crate::safe_store_error)?;
-        }
+        state
+            .store
+            .observe_external_agent_page(updates, generation)
+            .await
+            .map_err(crate::safe_store_error)?;
         Ok(ExternalDiscoveryPage { count, next_cursor })
     }
     #[cfg(feature = "mac-app-store")]
     {
-        let _ = (project_path, engine, cursor, app, review, state);
+        let _ = (
+            project_path,
+            engine,
+            cursor,
+            workspace_reset_generation,
+            app,
+            review,
+            state,
+        );
         Err(RESTRICTED.into())
     }
 }
@@ -327,6 +355,28 @@ pub(crate) async fn read_external_agent_session_page(
 #[cfg(all(test, not(feature = "mac-app-store")))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_preflight_rejects_retired_windows_before_reading_history() {
+        let store = snapshot_store::LocalSnapshotStore::open("sqlite::memory:")
+            .await
+            .unwrap();
+        ensure_discovery_workspace(&store, None).await.unwrap();
+        for _ in 0..2 {
+            let old = store.workspace_reset_generation().await.unwrap();
+            store.factory_reset().await.unwrap();
+            assert_eq!(
+                ensure_discovery_workspace(&store, old.as_deref())
+                    .await
+                    .unwrap_err(),
+                crate::safe_store_error(snapshot_store::SnapshotStoreError::StaleWorkspace)
+            );
+            let current = store.workspace_reset_generation().await.unwrap().unwrap();
+            ensure_discovery_workspace(&store, Some(&current))
+                .await
+                .unwrap();
+        }
+    }
 
     #[test]
     fn older_page_uses_the_first_turn_as_an_anchor_after_new_messages_arrive() {

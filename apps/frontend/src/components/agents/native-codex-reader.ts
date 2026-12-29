@@ -1,3 +1,4 @@
+import { workspaceGeneration } from "../../platform/workspace-storage";
 import { invoke } from "../../platform/desktop-invoke";
 import type { NativeHistoryPage } from "./native-session-reader";
 
@@ -23,7 +24,9 @@ export interface CodexDiscoveryPage {
 }
 
 export function discoverCodexSessions(projectPath: string, cursor: string | null = null, limit = 50, archived = false) {
-  return invoke<CodexDiscoveryPage>("discover_codex_sessions", { projectPath, cursor, limit, archived });
+  const workspaceResetGeneration = workspaceGeneration();
+  if (workspaceResetGeneration === undefined) return Promise.reject(new Error("Workspace reset status unavailable."));
+  return invoke<CodexDiscoveryPage>("discover_codex_sessions", { projectPath, cursor, limit, archived, workspaceResetGeneration });
 }
 
 /** A page is chronological. Its cursor fetches the next older page. */

@@ -4,6 +4,7 @@ members = [
   "apps/desktop/src-tauri",
   "crates/macos-fs",
   "crates/macos-window",
+  "crates/windows-fs",
   "crates/storekit-bridge",
   "apps/cloud-api",
   "crates/schema-model",
