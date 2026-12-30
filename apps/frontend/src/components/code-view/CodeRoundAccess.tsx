@@ -7,6 +7,7 @@ import type { CodeReviewVersion } from "../../platform/code-review";
 import { ActionIcon } from "../ActionIcon";
 import type { CodeReviewAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import type { AgentTaskRecord } from "./agents/agent-types";
+import { CodeReferenceLinks } from "../code-graph/CodeReferenceLinks";
 import { CodeReviewReader } from "./CodeReviewReader";
 import { CodeRoundEvidence } from "./CodeRoundEvidence";
 import { normalizeReviewText } from "./code-review-checks";
@@ -223,6 +224,23 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
           </div>}
         </div>
       </div>
+      {!incomplete && snapshot && row && run && !running && !inspect.isFetching &&
+        (active === undefined || (sources?.[active] && !newer.has(items[active].version))) &&
+        <CodeReferenceLinks source={{
+          api, projectId, path: selected.path, branch: snapshot.branch, indexRevision: snapshot.indexRevision, head: snapshot.head,
+          key: JSON.stringify([round.id, run.id, snapshot.revision, active, active === undefined ? null : items[active].version]),
+          round: {
+            revision: snapshot.revision, before: row.before, after: row.after, line: line ?? (active === undefined ? undefined : items[active].line),
+            async validate() {
+              const records = readRounds(true);
+              const saved = records.find(item => item.id === round.id);
+              if (saved?.run?.id !== run.id) return false;
+              if (active === undefined) return true;
+              return !supersededItems(round, records).has(items[active].version)
+                && !!(await itemSources(round))[active];
+            },
+          },
+        }} />}
       <CodeRoundEvidence task={task} projectPath={projectPath} repoKey={round.repoKey} path={round.path}
         running={running} runId={run?.id} startedAt={run?.startedAt ?? round.createdAt} head={snapshot?.head ?? null}
         fingerprint={incomplete || inspect.isFetching || running ? undefined : fingerprint} />

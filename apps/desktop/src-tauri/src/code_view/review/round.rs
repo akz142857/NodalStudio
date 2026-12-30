@@ -30,6 +30,9 @@ pub(crate) struct RoundInput {
     paths: Vec<String>,
     #[serde(default)]
     metadata_only: bool,
+    /// Keep the full checkout revision while returning only the selected file.
+    #[serde(default)]
+    single_file: bool,
 }
 
 #[derive(Serialize)]
@@ -297,7 +300,37 @@ fn previous_changes(
     Ok(paths)
 }
 
+fn preview_paths(
+    requested: &[String],
+    dirty_files: &BTreeMap<String, Evidence>,
+    changed: &BTreeSet<String>,
+    limited: &mut bool,
+) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in requested
+        .iter()
+        .take(MAX_CHANGES)
+        .chain(dirty_files.keys())
+        .chain(changed)
+    {
+        if !seen.insert(path) {
+            continue;
+        }
+        if paths.len() == MAX_CHANGES {
+            *limited = true;
+            break;
+        }
+        review_relative_path(path, false).map_err(|_| UNAVAILABLE)?;
+        paths.push(path.clone());
+    }
+    Ok(paths)
+}
+
 fn capture(project: &Project, input: &RoundInput, preview: bool) -> Result<RoundSnapshot, String> {
+    if input.single_file && input.paths.len() != 1 {
+        return Err(UNAVAILABLE.into());
+    }
     let directory = project.directory()?;
     let repo = open_git(&directory, &project.root)?;
     let head = GitHead::load(&repo).map_err(|_| UNAVAILABLE)?;
@@ -314,7 +347,11 @@ fn capture(project: &Project, input: &RoundInput, preview: bool) -> Result<Round
         || index.has_conflicts()
         || (previous_id.is_some() && previous.is_none())
         || input.paths.len() > MAX_CHANGES;
-    let changed = previous_changes(&repo, previous.as_ref(), current.as_ref(), &mut limited)?;
+    let changed = if input.single_file {
+        BTreeSet::new()
+    } else {
+        previous_changes(&repo, previous.as_ref(), current.as_ref(), &mut limited)?
+    };
     let dirty = modified_paths(&repo, &index, current.as_ref(), &input.paths, &mut limited)
         .map_err(|_| UNAVAILABLE)?;
     let index_revision = review_index_revision(&review_index::revision(&index), &head);
@@ -322,32 +359,23 @@ fn capture(project: &Project, input: &RoundInput, preview: bool) -> Result<Round
     let mut dirty_files = BTreeMap::new();
     let mut budget = READ_BUDGET;
     for path in dirty.hashed {
-        let data = disk_evidence(&directory, Path::new(&path), &index, &mut budget, preview);
+        let include = !input.single_file || path == input.paths[0];
+        let data = disk_evidence(
+            &directory,
+            Path::new(&path),
+            &index,
+            &mut budget,
+            preview && include,
+        );
         limited |= data.digest.is_none();
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
         hash.update(data.digest.as_deref().unwrap_or("-"));
-        dirty_files.insert(path, data);
-    }
-    let mut paths = Vec::new();
-    let mut seen = BTreeSet::new();
-    for path in input
-        .paths
-        .iter()
-        .take(MAX_CHANGES)
-        .chain(dirty_files.keys())
-        .chain(&changed)
-    {
-        if !seen.insert(path) {
-            continue;
+        if include {
+            dirty_files.insert(path, data);
         }
-        if paths.len() == MAX_CHANGES {
-            limited = true;
-            break;
-        }
-        review_relative_path(path, false).map_err(|_| UNAVAILABLE)?;
-        paths.push(path.clone());
     }
+    let paths = preview_paths(&input.paths, &dirty_files, &changed, &mut limited)?;
     let mut budget = READ_BUDGET;
     let mut text = PREVIEW_BUDGET;
     let mut files = Vec::with_capacity(paths.len());
@@ -469,12 +497,31 @@ mod tests {
         RoundInput {
             previous_head: previous.map(|oid| oid.to_string()),
             paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-            metadata_only: false,
+            ..RoundInput::default()
         }
     }
 
     fn file<'a>(data: &'a RoundSnapshot, path: &str) -> &'a RoundFile {
         data.files.iter().find(|item| item.path == path).unwrap()
+    }
+
+    #[test]
+    fn single_file_checks_other_dirty_files_without_returning_their_contents() {
+        let (dir, _repo, project, head) = fixture();
+        let selected = |paths: &[&str]| RoundInput {
+            single_file: true,
+            ..request(Some(head), paths)
+        };
+        assert!(snapshot(&project, &selected(&[])).is_err());
+        assert!(snapshot(&project, &selected(&["first", "other"])).is_err());
+        let input = selected(&["first"]);
+        let path = dir.path().join("other");
+        fs::write(&path, b"unrelated").unwrap();
+        let first = snapshot(&project, &input).unwrap();
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].path, "first");
+        fs::write(path, b"changed").unwrap();
+        assert!(matches!(verify(&project, &input, first), Err(e) if e == STALE));
     }
 
     #[test]
@@ -498,6 +545,22 @@ mod tests {
         assert_eq!(mixed.files.len(), 2);
         assert!(mixed.files.iter().all(|f| f.dirty));
         assert!(matches!(&mixed.files[0].after, FileVersion::Text(value) if value == "unstaged\n"));
+        let selected = snapshot(
+            &project,
+            &RoundInput {
+                single_file: true,
+                ..request(Some(head), &["first"])
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.revision, mixed.revision);
+        assert_eq!(selected.files.len(), 1);
+        assert_eq!(selected.files[0].path, "first");
+        assert_eq!(selected.files[0].digest, mixed.files[0].digest);
+        assert_eq!(
+            selected.files[0].before_digest,
+            mixed.files[0].before_digest
+        );
         let added = file(&mixed, "added");
         assert!(matches!(added.before, Some(FileVersion::Missing)));
         assert_ne!(added.before_digest, added.digest);

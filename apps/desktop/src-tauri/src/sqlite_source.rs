@@ -573,11 +573,11 @@ pub async fn revoke_unused_grants(
 }
 
 #[cfg(all(test, not(feature = "mac-app-store")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use schema_model::{ConnectionSecurity, DatabaseType, SslMode};
     use sqlx::{Executor, sqlite::SqliteConnectOptions};
-    fn profile(path: &Path) -> DataSourceProfile {
+    pub(crate) fn profile(path: &Path) -> DataSourceProfile {
         let now = chrono::Utc::now();
         DataSourceProfile {
             server_source_id: None,
@@ -601,7 +601,7 @@ mod tests {
             updated_at: now,
         }
     }
-    async fn app_state(profile: &DataSourceProfile) -> AppState {
+    pub(crate) async fn app_state(profile: &DataSourceProfile) -> AppState {
         let store = snapshot_store::LocalSnapshotStore::open("sqlite::memory:")
             .await
             .unwrap();

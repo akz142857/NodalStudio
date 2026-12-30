@@ -32,7 +32,7 @@ pub async fn execute_postgres_query(
     request: &ExecuteQueryRequest,
     cancellation: &CancellationToken,
 ) -> Result<QueryExecutionResult, QueryError> {
-    execute_read_query(pool, request, cancellation, false).await
+    execute_read_query(pool, request, cancellation, false, None).await
 }
 
 /// Tries to send the read-only transaction setup and query in one simple message.
@@ -45,7 +45,65 @@ pub async fn execute_postgres_query_with_batched_setup(
     request: &ExecuteQueryRequest,
     cancellation: &CancellationToken,
 ) -> Result<QueryExecutionResult, QueryError> {
-    execute_read_query(pool, request, cancellation, true).await
+    execute_read_query(pool, request, cancellation, true, None).await
+}
+
+/// Checks the live database and ordinary table before a generated sample on the same connection.
+///
+/// # Errors
+/// Rejects a changed object or returns the read-only query error.
+pub async fn execute_postgres_query_for_base_table(
+    pool: &PgPool,
+    request: &ExecuteQueryRequest,
+    cancellation: &CancellationToken,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> Result<QueryExecutionResult, QueryError> {
+    execute_read_query(
+        pool,
+        request,
+        cancellation,
+        false,
+        Some((database, schema, table)),
+    )
+    .await
+}
+
+async fn verify_base_table(
+    connection: &mut sqlx::PgConnection,
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> Result<(), QueryError> {
+    // Take the same relation lock as SELECT before consulting pg_class. It
+    // prevents a concurrent replacement until the transaction rolls back.
+    let lock = format!(
+        r#"LOCK TABLE ONLY "{}"."{}" IN ACCESS SHARE MODE"#,
+        schema.replace('"', "\"\""),
+        table.replace('"', "\"\"")
+    );
+    sqlx::raw_sql(AssertSqlSafe(lock))
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| map_database_error(&error))?;
+    let ordinary: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE pg_catalog.current_database()::text = $1 AND n.nspname::text = $2 \
+         AND c.relname::text = $3 AND c.relkind = 'r' \
+         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent = c.oid))",
+    )
+    .bind(database)
+    .bind(schema)
+    .bind(table)
+    .fetch_one(connection)
+    .await
+    .map_err(|error| map_database_error(&error))?;
+    if !ordinary {
+        return Err(QueryError::Validation("Expected an ordinary table.".into()));
+    }
+    Ok(())
 }
 
 async fn execute_read_query(
@@ -53,6 +111,7 @@ async fn execute_read_query(
     request: &ExecuteQueryRequest,
     cancellation: &CancellationToken,
     batch_setup: bool,
+    target: Option<(&str, &str, &str)>,
 ) -> Result<QueryExecutionResult, QueryError> {
     request.validate()?;
     let started = Instant::now();
@@ -79,6 +138,9 @@ async fn execute_read_query(
                 .execute(&mut *connection)
                 .await
                 .map_err(|error| map_database_error(&error))?;
+            if let Some((database, schema, table)) = target {
+                verify_base_table(connection, database, schema, table).await?;
+            }
             request.sql.clone()
         };
         let mut stream = sqlx::raw_sql(AssertSqlSafe(sql)).fetch(&mut *connection);

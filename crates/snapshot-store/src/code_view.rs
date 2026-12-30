@@ -3,6 +3,33 @@ use uuid::Uuid;
 use crate::{LocalSnapshotStore, SnapshotStoreError};
 
 impl LocalSnapshotStore {
+    /// Includes successful local refreshes that reused an identical snapshot.
+    /// Legacy snapshots without a connection-bound receipt retain their original timestamp.
+    ///
+    /// # Errors
+    /// Rejects a stale or mismatched receipt and propagates storage errors.
+    pub async fn code_verification_captured_at(
+        &self,
+        snapshot: &schema_model::DatabaseSnapshot,
+        profile: &schema_model::DataSourceProfile,
+    ) -> Result<chrono::DateTime<chrono::Utc>, SnapshotStoreError> {
+        let mut tx = self.pool.begin().await?;
+        let receipt = crate::ontology::ensure_captured_connection(&mut tx, snapshot, false).await?;
+        tx.commit().await?;
+        let Some(receipt) = receipt else {
+            return Ok(snapshot.captured_at);
+        };
+        if profile.id != snapshot.source_id
+            || receipt["ontologyIdentity"] != crate::ontology::connection_identity(Some(profile))
+        {
+            return Err(SnapshotStoreError::KnowledgeConflict(
+                "Refresh the schema for the current connection.".into(),
+            ));
+        }
+        let at: chrono::DateTime<chrono::Utc> = serde_json::from_value(receipt["at"].clone())?;
+        Ok(at)
+    }
+
     /// Verifies that the snapshot was captured against the currently saved database connection.
     ///
     /// # Errors

@@ -1201,6 +1201,7 @@ export interface NodalStudioPlatform {
   onWindowFullscreenChange?(callback: (fullscreen: boolean) => void): Promise<() => void>;
   readonly codeView?: CodeViewPlatform;
   readonly codeReview?: import("./code-review").CodeReviewPlatform;
+  readonly codeDatabase?: import("./code-database").CodeDatabasePlatform;
   readonly codeGraph?: import("./code-graph").CodeGraphPlatform;
   readonly terminal?: import("./terminal").TerminalPlatform;
   readonly ops?: import("./ops").OpsPlatform;

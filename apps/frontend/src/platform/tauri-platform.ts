@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { DatabaseExportProgress, DatabaseExportReceipt, DatabaseExportRequest } from "./database-export";
 import { createTauriBrowserBridgePlatform, type BrowserBridgePlatform } from "./browser-bridge";
+import { codeDatabase } from "./code-database";
 import { createTauriCodeGraphPlatform, type CodeGraphPlatform } from "./code-graph";
 import { createTauriExternalMcpPlatform, type ExternalMcpPlatform } from "./external-mcp";
 import { invoke } from "./desktop-invoke";
@@ -380,6 +381,7 @@ export class TauriPlatform implements NodalStudioPlatform {
   };
 
   readonly browserBridge: BrowserBridgePlatform = createTauriBrowserBridgePlatform();
+  readonly codeDatabase = codeDatabase;
   readonly codeGraph: CodeGraphPlatform = createTauriCodeGraphPlatform();
   readonly externalMcp: ExternalMcpPlatform = createTauriExternalMcpPlatform();
 

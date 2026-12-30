@@ -29,6 +29,7 @@ use sqlparser::{
     },
     dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect},
     parser::Parser,
+    tokenizer::{Token, Tokenizer},
 };
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
@@ -351,6 +352,25 @@ impl DetailedTableLookup {
         Self(TableLookup::from_snapshot(snapshot))
     }
 
+    pub(super) fn for_review(snapshot: &DatabaseSnapshot) -> Self {
+        let mut lookup = Self::from_snapshot(snapshot);
+        lookup.0.review = true;
+        // Count views when resolving a name, but never offer a view as a table.
+        for view in snapshot.schemas.iter().flat_map(|schema| &schema.views) {
+            lookup
+                .0
+                .by_bare
+                .entry(view.key.name.to_ascii_lowercase())
+                .or_default()
+                .push(view.key.clone());
+        }
+        lookup
+    }
+
+    pub(super) fn statement_tables(&self, statements: &[Statement]) -> Vec<ObjectKey> {
+        collect_statement_tables(statements, &self.0)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -494,6 +514,7 @@ async fn index_code_table_links_with_store(
 
 struct TableLookup {
     database_type: DatabaseType,
+    review: bool,
     default_schema: Option<String>,
     by_qualified: HashMap<String, ObjectKey>,
     by_bare: HashMap<String, Vec<ObjectKey>>,
@@ -530,6 +551,7 @@ impl TableLookup {
         }
         Self {
             database_type: snapshot.database.database_type,
+            review: false,
             default_schema,
             by_qualified,
             by_bare,
@@ -541,6 +563,28 @@ impl TableLookup {
     }
 
     fn resolve(&self, schema: Option<&str>, table: &str) -> Vec<&ObjectKey> {
+        if self.review {
+            // Preserve quoted names and never infer search_path or pick one
+            // of two case-sensitive identifiers that share a lowercase key.
+            let same = |a: &str, b: &str| {
+                a == b || (self.database_type == DatabaseType::Sqlite && a.eq_ignore_ascii_case(b))
+            };
+            let mut matches = self
+                .by_bare
+                .get(&table.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+                .filter(|key| {
+                    same(&key.name, table) && schema.is_none_or(|schema| same(&key.schema, schema))
+                });
+            return matches
+                .next()
+                .filter(|key| {
+                    key.kind == schema_model::ObjectKind::Table && matches.next().is_none()
+                })
+                .into_iter()
+                .collect();
+        }
         let table = clean_identifier(table);
         if table.is_empty() {
             return Vec::new();
@@ -572,6 +616,20 @@ impl TableLookup {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Vec::new();
+        }
+        if self.review {
+            // A dotted mapping can refer to a literal table name as well as
+            // a qualified name. Require unambiguous structured identifiers.
+            return match trimmed.split_once('.') {
+                None => self.resolve(None, trimmed),
+                Some((schema, table))
+                    if !table.contains('.')
+                        && !self.by_bare.contains_key(&trimmed.to_ascii_lowercase()) =>
+                {
+                    self.resolve(Some(schema), table)
+                }
+                Some(_) => Vec::new(),
+            };
         }
         let parts: Vec<&str> = trimmed
             .split('.')
@@ -1168,6 +1226,9 @@ fn extract_sql_tables_with_source(sql: &str, lookup: &TableLookup) -> (Vec<Objec
     {
         return (tables, true);
     }
+    if lookup.review {
+        return (Vec::new(), false);
+    }
     (extract_sql_tables_lexical(sql, lookup), false)
 }
 
@@ -1175,21 +1236,128 @@ fn extract_sql_tables_with_fallback(sql: &str, lookup: &TableLookup) -> Vec<Obje
     extract_sql_tables_with_source(sql, lookup).0
 }
 
-fn extract_sql_tables_ast(sql: &str, lookup: &TableLookup) -> Option<Vec<ObjectKey>> {
-    let dialect: &dyn Dialect = match lookup.database_type {
+fn dialect(database_type: DatabaseType) -> &'static dyn Dialect {
+    match database_type {
         DatabaseType::PostgreSql => &PostgreSqlDialect {},
         DatabaseType::MySql => &MySqlDialect {},
         DatabaseType::Sqlite => &SQLiteDialect {},
+    }
+}
+
+// A script can change how a later name resolves. Both the column binder and
+// the fallback table collector must stop at the same statement boundary.
+struct ScopeChange;
+
+fn changes_search_path(name: &ObjectName) -> bool {
+    name.0
+        .last()
+        .and_then(sqlparser::ast::ObjectNamePart::as_ident)
+        .is_some_and(|name| name.value.eq_ignore_ascii_case("set_config"))
+}
+
+impl Visitor for ScopeChange {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<()> {
+        match statement {
+            Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge(_) => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        }
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.into.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &sqlparser::ast::Expr) -> ControlFlow<()> {
+        if let sqlparser::ast::Expr::Function(f) = expr
+            && changes_search_path(&f.name)
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        // FROM [LATERAL] fn(...) holds the name on the relation itself.
+        match factor {
+            TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            }
+            | TableFactor::Function { name, .. }
+                if changes_search_path(name) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+pub(super) fn parse_reference_sql(
+    sql: &str,
+    database_type: DatabaseType,
+) -> Option<(Vec<Statement>, bool)> {
+    if sql.contains("/*!") || sql.contains("/*M!") {
+        return None;
+    }
+    let dialect = dialect(database_type);
+    let tokens = Tokenizer::new(dialect, sql).tokenize().ok()?;
+    // A byte cap alone cannot bound the depth of a flat expression tree.
+    if tokens.len() > 16_384
+        || tokens
+            .split(|token| matches!(token, Token::SemiColon))
+            .any(|statement| {
+                statement
+                    .iter()
+                    .filter(|token| !matches!(token, Token::Whitespace(_)))
+                    .count()
+                    > 512
+            })
+    {
+        return None;
+    }
+    let mut statements = Parser::new(dialect)
+        .with_recursion_limit(32)
+        .with_tokens(tokens)
+        .parse_statements()
+        .ok()?;
+    let cutoff = statements
+        .iter()
+        .position(|statement| statement.visit(&mut ScopeChange).is_break());
+    if let Some(index) = cutoff {
+        statements.truncate(index);
+    }
+    Some((statements, cutoff.is_some()))
+}
+
+fn extract_sql_tables_ast(sql: &str, lookup: &TableLookup) -> Option<Vec<ObjectKey>> {
+    let statements = if lookup.review {
+        parse_reference_sql(sql, lookup.database_type)?.0
+    } else {
+        Parser::parse_sql(dialect(lookup.database_type), sql).ok()?
     };
-    let statements = Parser::parse_sql(dialect, sql).ok()?;
+    Some(collect_statement_tables(&statements, lookup))
+}
+
+fn collect_statement_tables(statements: &[Statement], lookup: &TableLookup) -> Vec<ObjectKey> {
     let mut collector = SqlAstCollector {
         lookup,
         found: BTreeSet::new(),
     };
-    for statement in &statements {
+    for statement in statements {
         collector.visit_statement(statement);
     }
-    Some(collector.found.into_iter().collect())
+    collector.found.into_iter().collect()
 }
 
 struct SqlAstCollector<'a> {
@@ -1228,6 +1396,7 @@ impl SqlAstCollector<'_> {
             [table] if !shadowed.contains(&self.shadow_key(table)) => {
                 self.lookup.resolve(None, table)
             }
+            [_, _, _] if self.lookup.review => Vec::new(),
             [schema, table] | [_, schema, table] => self.lookup.resolve(Some(schema), table),
             _ => Vec::new(),
         };
@@ -1264,16 +1433,25 @@ impl SqlAstCollector<'_> {
                 }
             }
             Statement::Delete(delete) => {
-                for table in &delete.tables {
-                    self.record_object_name(table, &empty);
+                // In MySQL multi-table deletes these can be aliases for
+                // relations declared in FROM (or in USING for the second form).
+                if !self.lookup.review {
+                    for table in &delete.tables {
+                        self.record_object_name(table, &empty);
+                    }
                 }
                 let from_tables = match &delete.from {
                     FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => {
                         tables
                     }
                 };
-                for table in from_tables {
-                    self.visit_table_with_joins(table, &empty);
+                if !(self.lookup.review
+                    && self.lookup.database_type == DatabaseType::MySql
+                    && delete.using.is_some())
+                {
+                    for table in from_tables {
+                        self.visit_table_with_joins(table, &empty);
+                    }
                 }
                 if let Some(using) = &delete.using {
                     for table in using {

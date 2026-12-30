@@ -26,6 +26,8 @@ import { GITHUB_MANAGED_WORKTREES_CHANGED_EVENT } from "./platform/github";
 import { openPlatformExternalUrl } from "./platform/open-external-url";
 import { useSystemFiles } from "./components/code-view/use-system-files";
 import { resolveCodeProjectRepoKey, type CodeFileOpenRequest, type CodeReviewProject } from "./platform/code-review";
+import { CodeDatabaseContext } from "./components/code-graph/code-database-session";
+import { useCodeDatabaseReview } from "./components/code-graph/use-code-database-review";
 import type { CodeGraphLocationTarget } from "./platform/code-graph";
 import { findDocumentObject } from "./components/object-document-model";
 import { ObjectDocument, ObjectDocumentProperties } from "./components/ObjectDocument";
@@ -735,17 +737,6 @@ export function App() {
       || (activeProfile.databaseType !== "sqlite" && activeProfile.database !== snapshot.database.name)) return undefined;
     return schemaDdlTarget(activeProfile);
   }, [runtime.data?.kind, historyPreview, snapshot, activeProfile, activeReadOnlyLock]);
-  const mysqlEventSchedulerQuery = useQuery({
-    queryKey: ["mysql-event-scheduler", snapshot?.sourceId, snapshot?.id],
-    queryFn: () => platform.getMySqlEventSchedulerStatus(snapshot!.sourceId),
-    enabled: Boolean(
-      runtime.data?.kind === "desktop"
-      && !historyPreview
-      && snapshot?.database.databaseType === "mySql"
-      && mode === "database",
-    ),
-    retry: false,
-  });
   const [pendingTreeEventAction, setPendingTreeEventAction] = useState<{ sourceId: string; action: MySqlEventAction }>();
   const [treeEventBusy, setTreeEventBusy] = useState(false);
   const [treeEventError, setTreeEventError] = useState<string>();
@@ -2281,6 +2272,38 @@ export function App() {
     });
   }
   const codeProjectId = activeCodeProject.data?.id;
+  const codeDatabase = useCodeDatabaseReview({
+    platform, snapshot, profile: activeProfile, parent: activeParentServer, environment: activeEnvironment,
+    projectId: codeProjectId, mode, latest: aliasesLatest && !recentSnapshots.isError, querySupported,
+    offline: !settingsAvailable || settings.app.privacy.offlineMode,
+    locate(table, column) {
+      setToolsOpen(false);
+      if (column) locateColumn(table, column);
+      else {
+        locateTable(table);
+        revealInspector();
+      }
+    },
+    navigate(next) {
+      if (next === "code") openCodeReview();
+      else {
+        // Bypass the normal switcher's automatic first table preview.
+        closeSchemaSearch();
+        setMode("database");
+      }
+    },
+  });
+  const mysqlEventSchedulerQuery = useQuery({
+    queryKey: ["mysql-event-scheduler", snapshot?.sourceId, snapshot?.id],
+    queryFn: () => platform.getMySqlEventSchedulerStatus(snapshot!.sourceId),
+    enabled: Boolean(
+      runtime.data?.kind === "desktop"
+      && !historyPreview
+      && snapshot?.database.databaseType === "mySql"
+      && mode === "database" && !codeDatabase.checking,
+    ),
+    retry: false,
+  });
   const liveSavedQueries = useSavedQueries(snapshot?.sourceId, liveAdaptation);
   const codeTableLinks = useCodeTableLinks(codeProjectId, snapshot?.sourceId, snapshot?.id, liveAdaptation);
   const searchAssetLinks = useMemo(
@@ -3717,10 +3740,11 @@ export function App() {
             </Suspense>
             </LocalAdaptationEnabled.Provider>
           ) : null}
+          {codeDatabase.surface}
           <LocalAdaptationEnabled.Provider value={liveAdaptation}>
           <DatabaseWorkbench
             store={workbenchStore}
-            visible={mode === "database"}
+            visible={mode === "database" && !codeDatabase.checking}
             platform={platform}
             snapshot={snapshot}
             runtimeKind={runtime.data?.kind}
@@ -3767,6 +3791,7 @@ export function App() {
           />
           </LocalAdaptationEnabled.Provider>
           {codeMounted && hasCodeWorkspace && platform.codeReview ? (
+            <CodeDatabaseContext.Provider value={codeDatabase.bridge}>
             <WorkspaceVisibleContext.Provider value={codeVisible}>
             <div className="workspace-mode-content" hidden={!codeVisible}>
             <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
@@ -3813,6 +3838,7 @@ export function App() {
             </Suspense>
             </div>
             </WorkspaceVisibleContext.Provider>
+            </CodeDatabaseContext.Provider>
           ) : null}
           {modelMounted || modelVisible ? (
             <WorkspaceVisibleContext.Provider value={modelVisible}>

@@ -36,6 +36,7 @@ mod projects;
     not(feature = "mac-app-store")
 ))]
 pub(crate) mod python_debug;
+pub(crate) mod references;
 pub(crate) mod review;
 mod review_index;
 pub(crate) mod search;
