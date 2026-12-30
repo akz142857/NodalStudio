@@ -1,7 +1,7 @@
 import { Channel, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "./desktop-invoke";
-import type { CodeReviewMedia, CodeReviewProject } from "./code-review";
+import type { CodeFinderPastePreview, CodePasteResult, CodeReviewMedia, CodeReviewProject } from "./code-review";
 
 export interface Folder {
   key: string;
@@ -102,6 +102,8 @@ export const docs = {
   media: (root: Root, path: string) => action<CodeReviewMedia>(root, path, "media"),
   pdf: (root: Root, path: string) => action(root, path, "openPdf"),
   openExternal: (root: Root, path: string) => action(root, path, "openExternal"),
+  copyFinder: (root: Root, path: string) => action(root, path, "copyFinder"),
+  terminalDirectory: (root: Root, path: string) => action<string>(root, path, "terminalDirectory"),
   reveal: (root: Root, path: string) => action(root, path, "reveal"),
   drafts: (root: Root) => action<Draft[]>(root, "", "drafts"),
   backup: (root: Root, path: string, text: string | null, version: string) =>
@@ -113,8 +115,11 @@ export const docs = {
   createFile: (root: Root, path: string, text = "") => action(root, path, "createFile", { text }),
   copyEntry: (root: Root, path: string, targetDir: string, duplicate = false) =>
     action<string>(root, path, "copyEntry", { targetDir, duplicate }),
-  pasteFinder: (root: Root, targetDir: string) =>
-    action<{ added: number; skipped: number }>(root, targetDir, "pasteFinder"),
+  previewFinderPaste: () => invoke<CodeFinderPastePreview>("preview_code_review_finder_paste"),
+  pasteFinder: (root: Root, targetDir: string, clipboardChangeCount?: number) =>
+    action<CodePasteResult>(root, targetDir, "pasteFinder", { clipboardChangeCount }),
+  dropFinder: (root: Root, targetDir: string, token: string) =>
+    action<CodePasteResult>(root, targetDir, "dropFinder", { token }),
   mkdir: (root: Root, path: string) => action(root, path, "mkdir"),
   move: (root: Root, path: string, target: string) => action(root, path, "move", { target }),
   trash: (root: Root, path: string) => action(root, path, "trash"),

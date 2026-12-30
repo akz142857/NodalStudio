@@ -106,6 +106,7 @@ export interface Tab extends Draft {
   preview: boolean;
   conflict?: DocumentText;
   error?: string;
+  readError?: string;
   saving?: boolean;
   jump?: { line: number; column?: number; range?: TaskSource["range"] };
   scroll?: number;
@@ -114,6 +115,18 @@ export interface Tab extends Draft {
   cursor?: number;
   revision: number;
 }
+export class BatchFailure extends Error {
+  constructor(
+    readonly root: Root,
+    readonly completed: readonly string[],
+    readonly failed: string,
+    readonly pending: readonly string[],
+    reason: unknown,
+  ) {
+    super(reason instanceof Error ? reason.message : String(reason));
+  }
+}
+
 type Listener = () => void;
 export class Session {
   private entryId = 0;
@@ -129,6 +142,7 @@ export class Session {
     this.emit();
   }
   private widths = new Map<string, number>();
+  recent?: Pick<Tab, "path" | "previewScroll" | "scroll" | "cursor">;
 
   private persistWidths() {
     try {
@@ -212,6 +226,8 @@ export class Session {
   private opening = new Map<string, Promise<DocumentText>>();
   private pollBusy = false;
   private watchRevision = -1;
+  // A transient failure may not produce a second file system notification.
+  private retryReads = false;
   get searchRevision() {
     return Math.max(0, this.watchRevision);
   }
@@ -261,6 +277,7 @@ export class Session {
         this.key,
         JSON.stringify({
           active: this.active?.path,
+          recent: this.recent,
           layout: {
             pinned: this.tabState.pinned,
             groups: this.tabState.groups,
@@ -323,12 +340,14 @@ export class Session {
       this.tabs = [];
       this.active = undefined;
       this.watchRevision = -1;
+      this.retryReads = false;
       this.error = "";
       this.refresh++;
       this.folders = [next, ...this.folders.filter((f) => f.key !== next.key && f.path !== next.path)];
       let layout: {
         tabs: Pick<Tab, "path" | "scroll" | "cursor" | "previewScroll">[];
         active?: string;
+        recent?: Session["recent"];
         layout?: Partial<CodeTabState>;
       } = {
         tabs: [],
@@ -339,6 +358,13 @@ export class Session {
       } catch {
         /* Ignore broken view state. */
       }
+      const recent = layout.recent;
+      this.recent = recent && isDocumentPath(recent.path) ? {
+        path: recent.path,
+        previewScroll: Number.isFinite(recent.previewScroll) ? recent.previewScroll : undefined,
+        scroll: Number.isFinite(recent.scroll) ? recent.scroll : undefined,
+        cursor: Number.isSafeInteger(recent.cursor) ? recent.cursor : undefined,
+      } : undefined;
       // Make search available immediately. Restoring each tab via open()
       // would repeatedly mount editors and steal focus from the search box.
       const restoring = ++this.activation;
@@ -389,6 +415,11 @@ export class Session {
       preview: isText(path) && data.text.length > 0,
       revision: 0,
     };
+    if (this.recent?.path === path && !this.tabs.length) {
+      tab.previewScroll = this.recent.previewScroll;
+      tab.scroll = this.recent.scroll;
+      tab.cursor = Math.min(Math.max(this.recent.cursor ?? 0, 0), data.text.length);
+    }
     const previous = this.temporary;
     if (previous && (previous.dirty || previous.saving || previous.error)) {
       this.tabState = promotePreviewTab(this.tabState, previous.path);
@@ -450,7 +481,7 @@ export class Session {
     tab.jump = undefined;
     tab.dirty = true;
     tab.revision++;
-    if (!tab.error) this.schedule(tab);
+    if (!tab.error && !tab.readError) this.schedule(tab);
     void this.backup(tab, text);
     this.emit();
   }
@@ -488,7 +519,7 @@ export class Session {
       await previous;
       return;
     }
-    if (!tab.dirty || tab.conflict || !tab.version || !this.root || tab.error === "displaced") return;
+    if (!tab.dirty || tab.conflict || tab.readError || !tab.version || !this.root || tab.error === "displaced") return;
     const revision = tab.revision,
       text = tab.text,
       root = this.root;
@@ -559,6 +590,10 @@ export class Session {
   }
 
   private removeTabs(closing: Set<Tab>) {
+    if (!this.busy && this.active && closing.has(this.active) && !this.active.error) {
+      const { path, previewScroll, scroll, cursor } = this.active;
+      this.recent = { path, previewScroll, scroll, cursor };
+    }
     const { finalState, next } = closeFileTabs(
       this.tabState,
       this.active?.path,
@@ -577,7 +612,7 @@ export class Session {
   }
   async resolve(tab: Tab, keepLocal: boolean) {
     const disk = tab.conflict;
-    if (!disk) return;
+    if (!disk || tab.readError) return;
     tab.version = disk.version;
     tab.conflict = undefined;
     tab.error = undefined;
@@ -597,27 +632,43 @@ export class Session {
     this.pollBusy = true;
     try {
       const revision = await docs.revision(root);
-      if (root !== this.root || this.busy || (!force && root.watching && revision === this.watchRevision)) return;
+      if (root !== this.root || this.busy || (!force && root.watching && revision === this.watchRevision && !this.retryReads)) return;
+      const refresh = force || !root.watching || revision !== this.watchRevision;
       this.watchRevision = revision;
-      this.refresh++;
-      this.emit();
+      this.retryReads = false;
+      if (refresh) {
+        this.refresh++;
+        this.emit();
+      }
       for (const tab of this.tabs) {
-        if (!isText(tab.path) || tab.saving) continue;
+        if (!isText(tab.path) || tab.saving || (!refresh && !tab.readError)) continue;
         const { path, version: before, error: priorError } = tab;
-        const disk = await docs.read(root, path).catch(() => undefined);
-        if (root !== this.root || this.busy || path !== tab.path || before !== tab.version || priorError !== tab.error || tab.saving) continue;
+        let failure: string | undefined;
+        const disk = await docs.read(root, path).catch((error: unknown) => {
+          const code = error instanceof Error ? error.message : String(error);
+          failure = ["missing", "encoding", "large", "access"].includes(code) ? code : "readFailed";
+          return undefined;
+        });
+        if (root !== this.root || this.busy || path !== tab.path || before !== tab.version || priorError !== tab.error || tab.saving || !this.tabs.includes(tab)) continue;
         if (tab.error === "displaced") {
           // Refresh the comparison without losing the recovery-file instructions.
           tab.conflict = disk;
           continue;
         }
         if (!disk) {
-          tab.error = "missing";
-          tab.conflict = undefined;
+          window.clearTimeout(this.timers.get(tab));
+          this.timers.delete(tab);
+          // Preserve recovery and conflict states. A failed read is not a new baseline.
+          if (!tab.error || tab.readError === tab.error) tab.error = failure;
+          tab.readError = failure;
+          this.retryReads = true;
           continue;
         }
+        const resumed = !!tab.readError;
+        if (resumed && tab.error === tab.readError) tab.error = undefined;
+        tab.readError = undefined;
         if (disk.version === before) {
-          if (tab.error === "missing") tab.error = undefined;
+          if (resumed && tab.dirty && !tab.conflict && !tab.error && tab.version) this.schedule(tab);
           continue;
         }
         if (tab.dirty) {
@@ -644,54 +695,70 @@ export class Session {
 
   async manageBatch(operations: readonly { path: string; target?: string }[]) {
     if (operations.length === 0) return;
-    if (!(await this.flush()) || this.pending) throw new Error("pending");
-    this.busy = true;
-    this.emit();
-    try {
-      for (const { path, target } of operations) {
-        if (target) await docs.move(this.root!, path, target);
-        else await docs.trash(this.root!, path);
-        for (const [name, width] of [...this.widths]) {
-          if (!under(name, path)) continue;
-          this.widths.delete(name);
-          if (target) this.widths.set(target + name.slice(path.length), width);
+    await this.runBatch(operations.map(op => op.path), async (path, index) => {
+      const { target } = operations[index];
+      if (target) await docs.move(this.root!, path, target);
+      else await docs.trash(this.root!, path);
+      if (this.recent && under(this.recent.path, path)) {
+        this.recent = target ? { ...this.recent, path: target + this.recent.path.slice(path.length) } : undefined;
+      }
+      for (const [name, width] of [...this.widths]) {
+        if (!under(name, path)) continue;
+        this.widths.delete(name);
+        if (target) this.widths.set(target + name.slice(path.length), width);
+      }
+      if (target) {
+        this.tabState = renameFileTabs(this.tabState, (name) =>
+          under(name, path) ? target + name.slice(path.length) : name,
+        );
+      }
+      for (const tab of [...this.tabs]) {
+        if (!under(tab.path, path)) continue;
+        if (!target) {
+          await this.close(tab);
+          continue;
         }
-        if (target) {
-          this.tabState = renameFileTabs(this.tabState, (name) =>
-            under(name, path) ? target + name.slice(path.length) : name,
-          );
-        }
-        for (const tab of [...this.tabs]) {
-          if (!under(tab.path, path)) continue;
-          if (!target) {
-            await this.close(tab);
+        const next = target + tab.path.slice(path.length);
+        if (!isText(tab.path) && isText(next)) {
+          // A preview holds no editable content or save version. Read both
+          // before exposing the renamed file to the document editor.
+          try {
+            const disk = await docs.read(this.root!, next);
+            tab.text = disk.text;
+            tab.version = disk.version;
+            tab.preview = disk.text.length > 0;
+            tab.error = undefined;
+            tab.revision++;
+          } catch (error) {
+            tab.path = next;
+            this.removeTabs(new Set([tab]));
+            this.fail(error);
             continue;
           }
-          const next = target + tab.path.slice(path.length);
-          if (!isText(tab.path) && isText(next)) {
-            // A preview holds no editable content or save version. Read both
-            // before exposing the renamed file to the document editor.
-            try {
-              const disk = await docs.read(this.root!, next);
-              tab.text = disk.text;
-              tab.version = disk.version;
-              tab.preview = disk.text.length > 0;
-              tab.error = undefined;
-              tab.revision++;
-            } catch (error) {
-              tab.path = next;
-              this.removeTabs(new Set([tab]));
-              this.fail(error);
-              continue;
-            }
-          }
-          tab.path = next;
         }
+        tab.path = next;
       }
+    });
+  }
+
+  // Each native call publishes one entry. If a later operation fails the
+  // earlier entries are already on disk, and must never be replayed.
+  private async runBatch(paths: readonly string[], execute: (path: string, index: number) => Promise<void>) {
+    const root = this.root;
+    if (!root || this.busy || !(await this.flush()) || this.pending || root !== this.root)
+      throw new Error("pending");
+    this.busy = true;
+    this.emit();
+    let index = 0;
+    try {
+      for (; index < paths.length; index++) await execute(paths[index], index);
+    } catch (error) {
+      if (paths.length === 1) throw error;
+      throw new BatchFailure(root, paths.slice(0, index), paths[index], paths.slice(index + 1), error);
+    } finally {
       this.persistWidths();
       this.persist();
       this.refresh++;
-    } finally {
       this.busy = false;
       this.emit();
     }
@@ -700,20 +767,10 @@ export class Session {
   async copyEntries(sources: readonly string[], targetDir: string, duplicate = false): Promise<string[]> {
     const top = topLevelPaths(sources);
     if (top.length === 0 || !this.root) return [];
-    if (!(await this.flush()) || this.pending) throw new Error("pending");
-    this.busy = true;
-    this.emit();
     const created: string[] = [];
-    try {
-      for (const source of top) {
-        const dest = await docs.copyEntry(this.root, source, targetDir, duplicate);
-        created.push(dest);
-      }
-      this.refresh++;
-      return created;
-    } finally {
-      this.busy = false;
-      this.emit();
-    }
+    await this.runBatch(top, async (source) => {
+      created.push(await docs.copyEntry(this.root!, source, duplicate ? parent(source) : targetDir, duplicate));
+    });
+    return created;
   }
 }

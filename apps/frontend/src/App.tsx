@@ -2124,7 +2124,7 @@ export function App() {
     setToolsOpen(false);
     switchWorkspace("code");
   }
-  const systemFiles = useSystemFiles(hasCodeWorkspace ? platform.codeReview : undefined, codeVisible, openCodeReview);
+  const systemFiles = useSystemFiles(hasCodeWorkspace ? platform.codeReview : undefined, codeVisible, openCodeReview, docsVisible);
   function handleOpenCodeLocation(target: CodeGraphLocationTarget) {
     if (!hasCodeWorkspace) return;
     if (queryClient.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)?.id !== target.projectId) return;
@@ -2845,7 +2845,11 @@ export function App() {
       openCode: openCodeReview,
       updateDocument: input => {
         setDocsReply({ text: input.text, update: input.evidence ? {
-          ...input, returnToTask: () => { setDocsReply(undefined); switchWorkspace(mode); },
+          ...input, returnToTask: () => {
+            setDocsReply(undefined);
+            if (input.returnToTask) input.returnToTask();
+            else switchWorkspace(mode);
+          },
         } : input });
         switchWorkspace("docs");
       },
@@ -3532,6 +3536,10 @@ export function App() {
             <div className="workspace-mode-content" hidden={!docsVisible}>
               <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
                 <DocsWorkspace sidebarId={docsSidebarId} sidebar={docsSidebar} setSidebar={setDocsSidebar}
+                  treeDrop={systemFiles.treeDrop}
+                  allowFinder={runtime.data?.codeFinderActions === true}
+                  allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
+                  onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                   showDocs={() => switchWorkspace("docs")} quitRef={docsQuit} reply={docsReply} consumeReply={() => setDocsReply(undefined)}
                   openExternal={openExternalUrl} onReview={(project, path) => {
                     queryClient.setQueryData(codeReviewKeys.current, project);

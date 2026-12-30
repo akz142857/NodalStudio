@@ -44,6 +44,17 @@ pub(super) fn valid_directory(path: &str) -> Result<PathBuf, String> {
     }
 }
 
+pub(super) fn terminal_directory(dir: &Dir, root: &Path, path: &str) -> Result<PathBuf, String> {
+    let relative = valid_directory(path)?;
+    open_nested_directory(dir, &relative).map_err(|_| "missing")?;
+    let full = root.join(relative);
+    let canonical = full.canonicalize().map_err(|_| "missing")?;
+    if canonical != full {
+        return Err("invalid".into());
+    }
+    Ok(canonical)
+}
+
 fn parent(dir: &Dir, path: &str) -> Result<(Dir, String), String> {
     let relative = valid(path)?;
     let parent =
@@ -720,6 +731,35 @@ mod tests {
         assert!(preview_text(&dir, "../config.json").is_err());
         dir.write("binary", [0, 1]).unwrap();
         assert_eq!(preview_text(&dir, "binary").err().unwrap(), "encoding");
+    }
+
+    #[test]
+    fn terminal_uses_only_existing_directories_in_the_docs_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = open(&root);
+        mkdir(&dir, "Folder").unwrap();
+        save(&dir, "one.md", "one", None).unwrap();
+        assert_eq!(terminal_directory(&dir, &root, "").unwrap(), root);
+        assert_eq!(
+            terminal_directory(&dir, &root, "Folder").unwrap(),
+            root.join("Folder")
+        );
+        for path in [
+            "one.md",
+            "..",
+            "Missing",
+            "Folder/..",
+            ".nodal-doc-stage",
+            "/",
+        ] {
+            assert!(terminal_directory(&dir, &root, path).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("Folder"), root.join("alias")).unwrap();
+            assert!(terminal_directory(&dir, &root, "alias").is_err());
+        }
     }
 
     #[test]

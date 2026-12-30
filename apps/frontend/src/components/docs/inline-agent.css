@@ -220,13 +220,15 @@
   padding: 0 16px 12px;
 }
 
-.docs-main .ds-button.docs-selection-agent {
+.docs-main .docs-selection-tools {
   position: absolute;
   z-index: var(--ds-layer-popover);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 10px;
+  padding: 3px;
+  max-width: calc(100% - 12px);
+  overflow: auto;
   background: var(--ds-surface);
   border: 1px solid var(--ds-border);
   border-radius: var(--ds-radius-control);
@@ -234,10 +236,13 @@
   user-select: none;
   white-space: nowrap;
 }
-.docs-main .ds-button.docs-selection-agent:hover {
-  background: var(--ds-hover);
+.docs-selection-tools .ds-button {
+  flex: none;
 }
-.docs-selection-agent svg {
+.docs-selection-tools .ds-button:first-child {
+  color: var(--ds-accent);
+}
+.docs-selection-tools svg {
   width: 16px;
   height: 16px;
   color: var(--ds-accent);

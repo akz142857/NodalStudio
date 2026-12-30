@@ -1,7 +1,7 @@
 import { chooseStructureTool, openStructureTools } from "./test/structure-tools";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CaptureSnapshotResult, DatabaseSnapshot, SchemaChangeSet, SemanticBundle } from "./platform";
 import { getPlatform } from "./platform";
 import type { ChangeReviewWorkspace } from "./platform/change-review-types";
@@ -71,6 +71,8 @@ vi.mock("./components/agents/AgentsWorkspace", async () => {
 });
 
 describe("App schema changes", () => {
+  // The real App persists inspector visibility once its debounce elapses.
+  beforeEach(() => localStorage.clear());
   afterEach(() => vi.restoreAllMocks());
 
   it.each(["table inspector", "change review"])("uses the active worktree for %s impact, census and SCIP import", async (entry) => {
@@ -106,7 +108,8 @@ describe("App schema changes", () => {
       fireEvent.click(screen.getByRole("button", { name: "Model" }));
       fireEvent.click(screen.getByRole("button", { name: "Capture fixture" }));
       fireEvent.click(screen.getByRole("button", { name: entry === "table inspector" ? "public.orders · added" : "Review changes" }));
-      fireEvent.click(await screen.findByRole("button", { name: /Code impact/ }));
+      // Change review lazy-loads the workspace before fetching the selected item.
+      fireEvent.click(await screen.findByRole("button", { name: /Code impact/ }, { timeout: 5_000 }));
       const checkImpact = async (projectId: string) => {
         const target = { projectId, sourceId, snapshotId };
         await waitFor(() => expect(blastRadius).toHaveBeenLastCalledWith(expect.objectContaining({ ...target, targetKind: "table" })));

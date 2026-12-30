@@ -3,11 +3,13 @@ import { useEffect, useState } from "react";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import { docs, type Root } from "../../platform/docs";
+import { docs } from "../../platform/docs";
+import { MoveImpact } from "./MoveImpact";
+import { inspectMoves, type Impact } from "./move-impact";
 import { errorText } from "./error";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { Editor } from "./Editor";
-import { isMedia, isText, leaf, topLevelPaths, type Session, type Tab } from "./session";
+import { BatchFailure, isMedia, isText, leaf, topLevelPaths, type Session, type Tab } from "./session";
 import { citations } from "./links";
 import { checkSources, type Source } from "./sources";
 
@@ -20,50 +22,14 @@ export interface Task {
   text?: string;
   sources?: Source[];
 }
-function LinkWarning({ root, path }: { root: Root; path: string }) {
-  const { t } = useI18n();
-  const [related, setRelated] = useState<string[]>([]);
-  useEffect(() => {
-    let live = true;
-    const request = crypto.randomUUID();
-    const term = leaf(path).replace(/\.(md|markdown)$/i, "");
-    void docs
-      .search(root, request, term, false)
-      .then((result) => {
-        if (!live || !result) return;
-        const paths = result.hits
-          .filter((hit) => hit.path !== path && /\[\[|\]\(/.test(hit.snippet ?? ""))
-          .map((hit) => hit.path);
-        setRelated([...new Set(paths)]);
-      })
-      .catch(() => {
-        // The general warning also covers unavailable and partial search results.
-      });
-    return () => {
-      live = false;
-      void docs.search(root, request, null, false).catch(() => {});
-    };
-  }, [root, path]);
-  return (
-    <>
-      <p>{t("docs.linksWarning")}</p>
-      {related.length > 0 && (
-        <details>
-          <summary>
-            {t("docs.relatedLinks")} ({related.length})
-          </summary>
-          <pre>{related.join("\n")}</pre>
-        </details>
-      )}
-    </>
-  );
-}
 export function FileDialog({
   task,
   session,
   close,
   review,
+  onPartial,
 }: {
+  onPartial?: (failure: BatchFailure) => void;
   task: Task;
   session: Session;
   close: () => void;
@@ -99,6 +65,24 @@ export function FileDialog({
         )[kind],
       );
   const filename = kind === "saveAs" && !isText(name) ? name + ".md" : name;
+  const [impact, setImpact] = useState<{ name: string; report: Impact }>();
+  const checkLinks = kind === "move" || kind === "trash";
+  const report = impact?.name === name ? impact.report : undefined;
+  useEffect(() => {
+    if (kind !== "move" && kind !== "trash") return;
+    const controller = new AbortController();
+    const moves = kind === "move" ? [{ path, target: name }] :
+      topLevelPaths(task.paths?.length ? task.paths : [path]).map(path => ({ path }));
+    const inspect = () => {
+      void inspectMoves(session, root, moves, controller.signal).then(report => {
+        if (!controller.signal.aborted) setImpact({ name, report });
+      }).catch(() => {
+        if (!controller.signal.aborted) setImpact({ name, report: { partial: true, incoming: [], outgoing: [], ambiguous: [] } });
+      });
+    };
+    const timer = window.setTimeout(inspect, kind === "move" && path !== name ? 150 : 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [session, root, name, path, task.paths, kind]);
   const invalid =
     kind === "width"
       ? !!width && (!Number.isSafeInteger(Number(width)) || Number(width) <= 0)
@@ -134,6 +118,15 @@ export function FileDialog({
     try {
       switch (kind) {
         case "move":
+          if (!report) {
+            const current = await inspectMoves(session, root, [{ path, target: filename }], new AbortController().signal);
+            if (current.partial || current.incoming.length || current.outgoing.length || current.ambiguous.length) {
+              setImpact({ name, report: current });
+              fail(t("docs.impact.review"));
+              return;
+            }
+          }
+          if (session.root !== root) throw new Error("changed");
           await session.manage(path, filename);
           break;
         case "trash":
@@ -164,7 +157,10 @@ export function FileDialog({
       session.reload();
       close();
     } catch (err) {
-      if (String(err) === "cancel") close();
+      if (err instanceof BatchFailure && onPartial) {
+        close();
+        onPartial(err);
+      } else if (String(err) === "cancel") close();
       else fail(errorText(t, err));
     } finally {
       busy(false);
@@ -258,11 +254,7 @@ export function FileDialog({
           {kind === "trash" && (
             <p>{isBatchTrash ? t("docs.trashWarningMany", { count: trashPaths.length }) : t("docs.trashWarning")}</p>
           )}
-          {kind === "move" || (kind === "trash" && !isBatchTrash) ? (
-            <LinkWarning root={root} path={trashPaths[0] ?? path} />
-          ) : isBatchTrash ? (
-            <p>{t("docs.linksWarning")}</p>
-          ) : null}
+          {checkLinks && <MoveImpact report={report} />}
           {target.git && hasName && (
             <p>
               {t("docs.git")} {target.git.root}
@@ -291,7 +283,9 @@ export function FileDialog({
           )}
           {kind === "compare" && (
             <>
-              <p>{t("docs.diff")}</p>
+              <details><summary>{t("docs.localText")}</summary><pre>{tab?.text}</pre></details>
+              <details><summary>{t("docs.diskText")}</summary><pre>{compared?.text}</pre></details>
+              <p>{t("docs.mergedText")}</p>
               <Editor label={title} value={text} onChange={edit} original={compared?.text} disabled={running} />
             </>
           )}

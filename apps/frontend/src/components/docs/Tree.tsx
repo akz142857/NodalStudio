@@ -10,6 +10,7 @@ import {
   type FileSearchMode,
 } from "../code-view/FileSearch";
 import { useTreeMove } from "../code-view/use-tree-move";
+import { useNativeTreeDrop, type SystemFileProps } from "../code-view/use-system-files";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import { usePopupPointerFocus } from "../use-popup-pointer-focus";
 import { revealListItem } from "../popup-layout";
@@ -55,6 +56,8 @@ interface TreeProps {
   onMove?: (sources: string[], targetDir: string) => void;
   onShortcutAction?: (action: TreeShortcutAction) => void;
   movable?: boolean;
+  treeDrop?: SystemFileProps["treeDrop"];
+  onFinderDrop?: (folder: string, token: string | null) => void;
 }
 
 const rowHeight = 28;
@@ -101,6 +104,8 @@ export function Tree({
   onMove,
   onShortcutAction,
   movable = false,
+  treeDrop,
+  onFinderDrop,
 }: TreeProps) {
   const { t } = useI18n();
   const id = useId();
@@ -139,6 +144,7 @@ export function Tree({
 
   const [offset, shift] = useState(0);
   const pane = useRef<HTMLDivElement>(null);
+  const pasteTarget = useRef<{ row: string; folder: string } | "root" | undefined>(undefined);
 
   const compactFolders = listOptions?.compactFolders ?? true;
   const showHidden = listOptions?.showHidden ?? false;
@@ -216,6 +222,17 @@ export function Tree({
   const editDepth = editDirectory ? editDirectory.split("/").length : 0;
   const position = Math.max(0, Math.min(cursor ?? data?.position ?? 0, total - 1));
   const current = data?.entries[position - data.offset];
+  const canDrop = !!onFinderDrop && !!treeDrop && !!data && !hidden && !edit && !selecting && !stale;
+  useNativeTreeDrop(treeDrop, pane, canDrop, (folder, token) => onFinderDrop?.(folder, token));
+
+  function paste(target: EventTarget) {
+    if (pending.current || selection?.failed || stale || edit || hidden) return;
+    const row = target instanceof Element ? target.closest<HTMLElement>("[data-code-paste-folder]") : null;
+    const picked = pasteTarget.current;
+    const targetDir = row?.dataset.codePasteFolder ?? (picked === "root" || !current ? ""
+      : picked?.row === current.path ? picked.folder : current.folder ? current.path : parent(current.path));
+    onShortcutAction?.({ kind: "paste", targetDir });
+  }
 
   useEffect(() => {
     onFocusEntry?.(current, position);
@@ -313,6 +330,7 @@ export function Tree({
   function jump(index: number, extending = false) {
     const host = pane.current;
     if (!host) return;
+    pasteTarget.current = undefined;
     if (!extending) cancelSelection();
     const next = Math.max(0, Math.min(index, total - 1));
     move(next);
@@ -376,9 +394,24 @@ export function Tree({
         tabIndex={0}
         aria-label={t("docs.files")}
         aria-multiselectable="true"
+        aria-keyshortcuts={onFinderDrop ? "Meta+V" : undefined}
         aria-busy={isFetching || selecting}
         aria-activedescendant={!edit && current ? id + "-" + position : undefined}
         onScroll={(e) => shift(pageAt(e.currentTarget.scrollTop))}
+        onClick={e => {
+          if (e.target === e.currentTarget || (e.target instanceof Element && e.target.getAttribute("role") === "presentation")) {
+            pasteTarget.current = "root";
+            e.currentTarget.focus({ preventScroll: true });
+          }
+        }}
+        onPaste={e => {
+          if (!onFinderDrop || e.defaultPrevented || edit || hidden || !data ||
+            !(e.target instanceof HTMLElement) || e.target.isContentEditable ||
+            e.target.closest("input, textarea, select, [contenteditable=true], [role=dialog], [role=menu]")) return;
+          e.preventDefault();
+          e.stopPropagation();
+          paste(e.target);
+        }}
         {...treeMove}
         onKeyDown={(e) => {
           if (
@@ -408,9 +441,8 @@ export function Tree({
             }
             if (onShortcutAction && lower === "v") {
               e.preventDefault();
-              if (pending.current || selection?.failed) return;
-              const targetDir = current ? (current.folder ? current.path : parent(current.path)) : "";
-              onShortcutAction({ kind: "paste", targetDir });
+              e.stopPropagation();
+              if (!e.repeat) paste(e.target);
               return;
             }
             if (onShortcutAction && lower === "a") {
@@ -588,6 +620,7 @@ export function Tree({
                 role="treeitem"
                 tabIndex={-1}
                 className="docs-tree-item"
+                aria-description={!entry.folder && !isText(entry.path) ? t("docs.previewHint") : undefined}
                 aria-level={level}
                 aria-selected={
                   selected.length > 1
@@ -600,6 +633,7 @@ export function Tree({
                 data-in-active-branch={inActiveBranch ? "true" : undefined}
                 data-code-move-path={movable && !edit ? entry.path : undefined}
                 data-code-drop-folder={entry.folder ? entry.path : undefined}
+                data-code-paste-folder={entry.folder ? entry.path : parent(entry.path)}
                 style={
                   {
                     top: (index + (inserting && index >= editRow ? 1 : 0)) * rowHeight,
@@ -642,11 +676,15 @@ export function Tree({
                       : undefined;
                   const menuEntry =
                     segHit && segHit !== entry.path ? { path: segHit, folder: true } : entry;
+                  pasteTarget.current = { row: entry.path, folder: menuEntry.folder ? menuEntry.path : parent(entry.path) };
                   menu(e, menuEntry, index);
                 }}
                 focusTree={() => pane.current?.focus({ preventScroll: true })}
                 onActivate={(e) => {
                   if (stale) return;
+                  const segment = e.target instanceof Element
+                    ? e.target.closest<HTMLElement>("[data-code-folder-path]")?.dataset.codeFolderPath : undefined;
+                  pasteTarget.current = { row: entry.path, folder: segment ?? (entry.folder ? entry.path : parent(entry.path)) };
                   if (e.shiftKey && onSelectChange) {
                     move(index);
                     selectRange(index);
@@ -657,6 +695,11 @@ export function Tree({
                   activate(entry, e.metaKey || e.ctrlKey);
                 }}
               >
+                {!entry.folder && !isText(entry.path) && (
+                  <span className="docs-read-only" title={t("docs.previewHint")} aria-hidden="true">
+                    <ActionIcon name="lock" />{t("docs.readOnly")}
+                  </span>
+                )}
                 {isDirty && (
                   <span className="docs-tree-dirty-dot" title={t("docs.unsavedChanges")} aria-hidden="true" />
                 )}
@@ -664,10 +707,11 @@ export function Tree({
             );
           })}
         </div>
-        {Boolean(movable && onMove) && (
+        {(Boolean(movable && onMove) || canDrop) && (
           <div data-tree-root-drop="" aria-hidden="true">
             <ActionIcon name="folder" />
-            <span>{t("docs.moveToRoot")}</span>
+            <span className="docs-move-root">{t("docs.moveToRoot")}</span>
+            <span className="docs-copy-root">{t("docs.copyToRoot")}</span>
           </div>
         )}
       </div>
@@ -705,9 +749,14 @@ export function Matches({
 }) {
   const { t } = useI18n();
   const { results, error, cancelled, retry } = useMatches(root, term, byName);
-  if (error) return <p role="alert">{error}</p>;
+  if (error) return <p role="alert">{error} <button type="button" className="docs-link" onClick={retry}>{t("docs.retry")}</button></p>;
   const idle = !term.trim();
   const hits: Results["hits"] = idle ? opened : (results?.hits ?? []);
+  const groups = new Map<string, Results["hits"]>();
+  for (const hit of hits) {
+    if (!groups.has(hit.path)) groups.set(hit.path, []);
+    groups.get(hit.path)!.push(hit);
+  }
   const progress = results?.indexing;
   const pending = cancelled || !results || !!progress || !!results.restoring;
   return (
@@ -737,28 +786,32 @@ export function Matches({
         </div>
       ) : (
         <div className="docs-results-count" role="status">
-          {results.hits.length ? t("docs.results") + " · " + results.hits.length : t("docs.empty")}
+          {!hits.length ? t("docs.empty") : byName ? t("docs.results") + " · " + hits.length :
+            t(groups.size === 1 ? hits.length === 1 ? "docs.groupedSingle" : "docs.groupedOneFile" : "docs.grouped",
+              { files: groups.size, lines: hits.length })}
         </div>
       )}
-      {!pending && results?.partial && <p className="docs-partial">{t("docs.partial")}</p>}
-      {!pending && !results?.partial && !hits.length && <p>{t("docs.searchHint")}</p>}
-      {hits.map((hit) => (
-        <button
-          className="docs-hit"
-          key={hit.path + ":" + hit.line}
-          title={hit.path}
-          onClick={() => open(hit.path, hit.line)}
-        >
-          <strong>
-            <CodeFileIcon path={hit.path} />
-            <bdi>{highlight(leaf(hit.path), term)}</bdi>
-            {hit.line && <small>{hit.line}</small>}
-          </strong>
-          {hit.path.includes("/") && (
-            <span dir="auto">{highlight(hit.path.slice(0, hit.path.lastIndexOf("/")), term)}</span>
-          )}
-          {hit.snippet && <span>{highlight(hit.snippet, term)}</span>}
-        </button>
+      {!pending && results?.partial && <p className="docs-partial">{t("docs.partialHint")}
+        {" "}<button type="button" className="docs-link" onClick={retry}>{t("docs.retry")}</button></p>}
+      {!pending && !results?.partial && !hits.length && <p>{t(byName ? "docs.searchHint" : "docs.bodyHint")}</p>}
+      {Array.from(groups, ([path, rows]) => (
+        <div key={path} className="docs-match-group">
+          {rows.map((hit, index) => (
+            <button type="button" className="docs-hit" key={hit.line ?? index} title={path} data-docs-line={hit.line}
+              aria-label={hit.line ? path + " L" + hit.line + " " + (hit.snippet ?? "") : path}
+              onClick={() => open(path, hit.line)}>
+              {!index && <>
+                <strong>
+                  <CodeFileIcon path={path} />
+                  <bdi>{highlight(leaf(path), term)}</bdi>
+                  {rows.length > 1 && <small>{rows.length}</small>}
+                </strong>
+                {path.includes("/") && <span dir="auto">{highlight(parent(path), term)}</span>}
+              </>}
+              {hit.line && <span><small>L{hit.line}</small> {highlight(hit.snippet ?? "", term)}</span>}
+            </button>
+          ))}
+        </div>
       ))}
     </>
   );
@@ -769,6 +822,7 @@ function useMatches(root: Root, term: string, byName: boolean) {
   const [results, set] = useState<Results>();
   const [error, fail] = useState("");
   const [cancelled, cancel] = useState(false);
+  const [attempt, refresh] = useState(0);
   const [last, remember] = useState({ root, term, byName });
   if (root !== last.root || term !== last.term || byName !== last.byName) {
     remember({ root, term, byName });
@@ -803,14 +857,16 @@ function useMatches(root: Root, term: string, byName: boolean) {
       live = false;
       if (started && !settled) void docs.search(root, request, null, byName).catch(() => null);
     };
-  }, [root, term, byName, cancelled, t]);
+  }, [root, term, byName, cancelled, attempt, t]);
   return {
     results,
     error,
     cancelled,
     retry: () => {
       set(undefined);
-      cancel(!cancelled);
+      fail("");
+      if (error || results?.partial && !results.indexing && !results.restoring) refresh(n => n + 1);
+      else cancel(!cancelled);
     },
   };
 }
@@ -884,7 +940,7 @@ export function DocsQuickOpen({
         aria-controls={id}
         aria-activedescendant={active < 0 ? undefined : id + "-" + active}
         aria-label={t(files ? "codeReview.quickOpen" : "codeReview.projectContent")}
-        placeholder={t(files ? "codeReview.quickOpenPlaceholder" : "docs.search")}
+        placeholder={t(files ? "codeReview.quickOpenPlaceholder" : "docs.searchText")}
         value={query}
         onChange={(event) => {
           setQuery(event.target.value);
@@ -929,7 +985,7 @@ export function DocsQuickOpen({
             : term.trim() && (!results || results.indexing || results.restoring)
               ? t("docs.looking")
               : results?.partial
-                ? t("docs.partial")
+                ? t("docs.partialHint")
                 : !hits.length
                   ? t(term.trim() ? "docs.empty" : "docs.findHint")
                   : t("codeReview.quickOpenHint"))}

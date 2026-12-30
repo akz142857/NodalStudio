@@ -14,15 +14,16 @@ export interface DocumentSelection {
 
 type Picked = { selection: DocumentSelection; anchor?: Range; top: number; bottom: number; center: number; boundary: DOMRect };
 
-export function SelectionAgent({ main, editor, read, ask }: {
+export function SelectionAgent({ main, editor, read, ask, review }: {
   main: RefObject<HTMLElement | null>;
   editor: { current?: EditorView };
   read: () => DocumentSelection | undefined;
+  review: (kind: "compare" | "task", selection: DocumentSelection) => void;
   ask: (selection: DocumentSelection, anchor?: Range) => void;
 }) {
   const { t } = useI18n();
   const [picked, setPicked] = useState<Picked>();
-  const button = useRef<HTMLButtonElement>(null);
+  const button = useRef<HTMLDivElement>(null);
 
   const capture = useEffectEvent(() => {
     const selection = read();
@@ -96,14 +97,22 @@ export function SelectionAgent({ main, editor, read, ask }: {
   }, [picked, main]);
 
   if (!picked) return null;
-  return <Button ref={button} className="docs-selection-agent" tabIndex={-1} size="small"
-    onMouseDown={event => event.preventDefault()}
-    onClick={() => {
-      setPicked(undefined);
-      const current = read();
-      if (current?.text === picked.selection.text && current.range?.from === picked.selection.range?.from)
-        ask(picked.selection, picked.anchor);
-    }}>
-    <ActionIcon name="agent" />{t("docs.inline.askSelection")}
-  </Button>;
+  const act = (kind: "compare" | "task" | "ask") => {
+    setPicked(undefined);
+    const current = read();
+    if (current?.text !== picked.selection.text || current.range?.from !== picked.selection.range?.from) return;
+    if (kind === "ask") ask(picked.selection, picked.anchor);
+    else review(kind, picked.selection);
+  };
+  return <div className="docs-selection-tools" ref={button} onMouseDown={event => event.preventDefault()}>
+    <Button size="small" variant="ghost" tabIndex={-1} onClick={() => act("compare")}>
+      <ActionIcon name="search" />{t("docs.compareSelection")}
+    </Button>
+    <Button size="small" variant="ghost" tabIndex={-1} onClick={() => act("task")}>
+      <ActionIcon name="check" />{t("docs.taskSelection")}
+    </Button>
+    <Button className="docs-selection-agent" size="small" variant="ghost" tabIndex={-1} onClick={() => act("ask")}>
+      <ActionIcon name="agent" />{t("docs.inline.askSelection")}
+    </Button>
+  </div>;
 }

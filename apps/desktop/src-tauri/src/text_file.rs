@@ -129,7 +129,18 @@ pub(crate) fn replace_existing(
 ) -> Result<(), String> {
     use rustix::fs::{RenameFlags, renameat_with};
     let exchange = || renameat_with(dir, tmp, dir, name, RenameFlags::EXCHANGE);
-    exchange().map_err(|_| "write")?;
+    match exchange() {
+        Ok(()) => {}
+        // HFS+ supports exclusive rename, but not RENAME_SWAP. Never fall back
+        // on a permissions, disk space or ordinary I/O error.
+        #[cfg(target_os = "macos")]
+        Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::OPNOTSUPP) => {
+            return checked_backup_replace(dir, tmp, name, expected, written, |backup| {
+                replace_exclusively(dir, tmp, name, backup)
+            });
+        }
+        Err(_) => return Err("write".into()),
+    }
     let current_is_ours = load(dir, name, MAX_TEXT).is_ok_and(|current| current.version == written);
     if current_is_ours && load(dir, tmp, MAX_TEXT).is_ok_and(|old| old.version == expected) {
         let _ = dir.remove_file(tmp);
@@ -146,6 +157,21 @@ pub(crate) fn replace_existing(
     Err("displaced".into())
 }
 
+// Without exchange there is a short interval with no file at the original
+// name. Both publishing and restoring must leave a concurrent creator alone.
+// The backup stays in the same directory until both versions are verified.
+#[cfg(target_os = "macos")]
+fn replace_exclusively(dir: &Dir, tmp: &str, name: &str, backup: &str) -> std::io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    let move_new = |from: &str, to: &str| renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE);
+    move_new(name, backup)?;
+    if let Err(error) = move_new(tmp, name) {
+        let _ = move_new(backup, name);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) fn replace_existing(
     dir: &Dir,
@@ -154,15 +180,15 @@ pub(crate) fn replace_existing(
     expected: &str,
     written: &str,
 ) -> Result<(), String> {
-    checked_windows_replace(dir, tmp, name, expected, written, |backup| {
+    checked_backup_replace(dir, tmp, name, expected, written, |backup| {
         windows_fs::replace_with_backup(&dir.try_clone()?.into_std_file(), name, tmp, backup)
     })
 }
 
-// ReplaceFileW can move the original to the backup even when it reports an
-// error. Never retry over a potentially newer writer or clean up an unknown file.
-#[cfg(any(windows, test))]
-fn checked_windows_replace(
+// A failed replacement can leave the original at the backup path. Never retry
+// over a potentially newer writer or clean up an unknown file.
+#[cfg(any(windows, target_os = "macos", test))]
+fn checked_backup_replace(
     dir: &Dir,
     tmp: &str,
     name: &str,
@@ -306,7 +332,7 @@ fn unexpected_candidate_cannot_destroy_the_original_or_report_success() {
 }
 
 #[cfg(test)]
-mod windows_replace_tests {
+mod backup_replace_tests {
     use super::*;
 
     fn replace(dir: &Dir, backup: &str) -> std::io::Result<()> {
@@ -317,8 +343,10 @@ mod windows_replace_tests {
             "candidate",
             backup,
         );
-        // Exercise the postconditions on non-Windows CI too.
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        return replace_exclusively(dir, "candidate", "source", backup);
+        // Exercise the postconditions on Linux CI too.
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             dir.rename("source", dir, backup)?;
             dir.rename("candidate", dir, "source")
@@ -326,14 +354,14 @@ mod windows_replace_tests {
     }
 
     #[test]
-    fn windows_replace_preserves_intervening_edits_and_rejects_partial_replacements() {
+    fn backup_replace_preserves_intervening_edits_and_rejects_partial_replacements() {
         for scenario in ["normal", "before", "after", "partial", "denied"] {
             let temp = tempfile::tempdir().unwrap();
             let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
             let original = save(&dir, "source", "v1", None, MAX_TEXT).unwrap();
             let candidate = save(&dir, "candidate", "our edit", None, MAX_TEXT).unwrap();
             let mut displaced = String::new();
-            let result = checked_windows_replace(
+            let result = checked_backup_replace(
                 &dir,
                 "candidate",
                 "source",
@@ -381,5 +409,22 @@ mod windows_replace_tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exclusive_rename_restores_on_failure_and_never_clobbers_an_existing_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        dir.write("source", "original").unwrap();
+        assert!(replace_exclusively(&dir, "missing", "source", "backup").is_err());
+        assert_eq!(dir.read_to_string("source").unwrap(), "original");
+        assert!(!dir.exists("backup"));
+        dir.write("backup", "another writer").unwrap();
+        dir.write("candidate", "our edit").unwrap();
+        assert!(replace_exclusively(&dir, "candidate", "source", "backup").is_err());
+        assert_eq!(dir.read_to_string("source").unwrap(), "original");
+        assert_eq!(dir.read_to_string("backup").unwrap(), "another writer");
+        assert_eq!(dir.read_to_string("candidate").unwrap(), "our edit");
     }
 }

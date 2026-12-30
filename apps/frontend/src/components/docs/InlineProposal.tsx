@@ -13,27 +13,30 @@ import { pipelineTaskDraft } from "../agents/pipeline-task-draft";
 import { formatCollaborationSummary, parseBudgetFromInstruction, parseTeamAssignmentFromInstruction } from "../agents/pipeline-team";
 import { ActionIcon } from "../ActionIcon";
 import { hasActiveKeyboardComposition } from "../keyboard-composition";
-import { checkDocs, DocsContext, snapshotDoc, taskLink, useDocLinks, type DocSource } from "./handoff";
+import { checkDocs, DocsContext, snapshotDoc, taskLink, useDocLinks, type DocSource, type DocTaskReturnTarget } from "./handoff";
 import type { Proposal } from "./inline-assistant";
 import { errorText } from "./error";
 import type { Session } from "./session";
 
 type Draft = Exclude<Proposal, { kind: "answer" }>;
 
-export function InlineProposal({ value, change, source, session, pending, setPending, complete }: {
+export function InlineProposal({ value, change, source, session, pending, setPending, complete, manual = false }: {
   value: Draft;
   change: (next: Draft) => void;
   source: DocSource;
   session: Session;
   pending: boolean;
   setPending: (busy: boolean) => void;
-  complete: (label: string) => void;
+  manual?: boolean;
+  complete: (label: string, result?: DocTaskReturnTarget) => void;
 }) {
   const { t } = useI18n();
   const bridge = useContext(DocsContext);
   const repo = bridge?.repo;
   const links = useDocLinks(value.kind !== "chat");
-  const [editing, edit] = useState(false);
+  const [editing, edit] = useState(manual);
+  const [confirmedRepo, confirmRepo] = useState(repo);
+  const needsConfirmation = manual && !!repo && confirmedRepo !== repo;
   const generation = workspaceGeneration();
   const [selection, setSelection] = useState<{ id: string; generation: typeof generation }>();
   const select = (id: string) => setSelection({ id, generation });
@@ -92,7 +95,7 @@ export function InlineProposal({ value, change, source, session, pending, setPen
     : !!value.message.trim() && (!target || !!conversation);
 
   async function confirm() {
-    if (!bridge || !repo || (saved && saved.repoKey !== repo) || !valid || pending || lock.current || hasActiveKeyboardComposition(document.activeElement)) return;
+    if (needsConfirmation || !bridge || !repo || (saved && saved.repoKey !== repo) || !valid || pending || lock.current || hasActiveKeyboardComposition(document.activeElement)) return;
     lock.current = true;
     setPending(true);
     fail("");
@@ -124,11 +127,12 @@ export function InlineProposal({ value, change, source, session, pending, setPen
             current.title !== task.title || current.acceptanceCriteria !== task.acceptanceCriteria) throw new Error("changed");
         await verify();
         await links.update(taskLink(file, task, previous));
-        complete(t("docs.inline.linked"));
+        complete(t("docs.inline.linked"), { repo, taskId: task.id, revision: task.revision, title: task.title });
         return;
       }
       await verify();
-      const instructionText = segmentUserMessage(value.goal.trim()).instructionText;
+      // A selected quotation is document content, never a command to configure a team or budget.
+      const instructionText = manual ? "" : segmentUserMessage(value.goal.trim()).instructionText;
       const teamCheck = parseTeamAssignmentFromInstruction(instructionText, ["codex", "claude_code", "antigravity"]);
       if (teamCheck.source === "invalid") {
         const engineName = teamCheck.invalidEngine ? NATIVE_TOOL_LABELS[teamCheck.invalidEngine] : "";
@@ -169,7 +173,7 @@ export function InlineProposal({ value, change, source, session, pending, setPen
           return;
         }
       }
-      complete(t("docs.inline.saved"));
+      complete(t("docs.inline.saved"), { repo, taskId: draft.id, revision: draft.revision, title: draft.title });
     } catch (err) {
       fail(errorText(t, err));
     } finally {
@@ -222,10 +226,14 @@ export function InlineProposal({ value, change, source, session, pending, setPen
           {item.title} · {item.engine} · {item.branch ?? item.worktreePath}
         </option>)}
       </select>}
-      {value.kind === "task" && !saved && <Button size="small" variant="ghost" disabled={pending} onClick={() => edit(!editing)}>
+      {!manual && value.kind === "task" && !saved && <Button size="small" variant="ghost" disabled={pending} onClick={() => edit(!editing)}>
         {t(editing ? "docs.back" : "docs.inline.edit")}
       </Button>}
-      <Button className="docs-inline-primary" variant="primary" size="small" disabled={!valid || !repo || (!!saved && saved.repoKey !== repo) || (value.kind !== "chat" && !bridge?.canTask)}
+      {manual && repo && projectRoot && <span title={projectRoot}>{projectRoot}</span>}
+      {needsConfirmation && <Button size="small" disabled={pending || !!saved} onClick={() => confirmRepo(repo)}>
+        {t("docs.confirmProject", { project: bridge?.project ?? repo })}
+      </Button>}
+      <Button className="docs-inline-primary" variant="primary" size="small" disabled={needsConfirmation || !valid || !repo || (!!saved && saved.repoKey !== repo) || (value.kind !== "chat" && !bridge?.canTask)}
         busy={pending} onClick={() => void confirm()}>
         {t(saved ? "docs.retry" : value.kind === "task" ? "agentPipeline.board.saveDraft" :
           value.kind === "chat" ? "docs.inline.open" : "docs.confirmLink")}
@@ -234,9 +242,9 @@ export function InlineProposal({ value, change, source, session, pending, setPen
     {value.kind === "task" && !source.dirty && editing && <label>
       <input type="checkbox" checked={keep} disabled={pending || !!saved} onChange={e => retain(e.target.checked)} /> {t("docs.keepSource")}
     </label>}
-    <div className="docs-inline-note">{!repo ? t("docs.noProject") : value.kind !== "chat" && !bridge?.canTask ? t("docs.inline.noPipeline") :
+    {(!manual || !repo || !bridge?.canTask) && <div className="docs-inline-note">{!repo ? t("docs.noProject") : value.kind !== "chat" && !bridge?.canTask ? t("docs.inline.noPipeline") :
       value.kind === "chat" ? t("docs.inline.unsent") : value.kind === "task" ? t("docs.inline.history") :
-      t(source.dirty ? "docs.saveBeforeLink" : "docs.linkHint")}</div>
+      t(source.dirty ? "docs.saveBeforeLink" : "docs.linkHint")}</div>}
     {saved && saved.repoKey !== repo && <div role="alert">{t("handoff.projectChanged")}</div>}
     {error && <div role="alert">{error}</div>}
   </div>;

@@ -7,6 +7,8 @@ import { CodeDocumentBreadcrumb, FileReaderToolbar } from "../code-view/FileRead
 import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
 import { createFileActions, fileEditActions, filePathActions } from "../code-view/file-menu-actions";
 import { FileToolbarActions } from "../code-view/FileActions";
+import { useFinderPaste } from "../code-view/use-finder-paste";
+import type { SystemFileProps } from "../code-view/use-system-files";
 import {
   useCallback,
   useContext,
@@ -28,22 +30,24 @@ import { ModalSurface } from "../../design-system/ModalSurface";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { readPanelWidth, writePanelWidth, WORKSPACE_LEFT_WIDTH } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
-import type { CodeReviewProject } from "../../platform/code-review";
-import { protectClose, docs, type Entry, type TaskSource } from "../../platform/docs";
+import type { CodePasteResult, CodeReviewProject } from "../../platform/code-review";
+import { protectClose, docs, type Entry, type Root, type TaskSource } from "../../platform/docs";
 import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
 import { selectAllInCodeMirror, selectAllInElement } from "../editor-selection";
 import { IconButton } from "../IconButton";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
 import { CodeFileViewSwitcher } from "../code-view/CodeFileContent";
-import { FileSearchField, FileSearchScope, type FileSearchMode } from "../code-view/FileSearch";
+import { Outline, Templates } from "./DocumentNavigation";
+import { Segmented } from "../Segmented";
+import { FileSearchField, type FileSearchMode } from "../code-view/FileSearch";
 import { SidebarRail } from "../SidebarRail";
 import { tabIndexShortcutDigit, tabCycleBracketDirection, usesAppleKeyboard } from "../command-shortcuts";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { CodeProjectSwitcher, CodeProjectsPanel, type ProjectAction } from "../code-view/CodeProjectsPanel";
 import { controlTabDirection, visualTabOrder } from "../code-view/code-review-tabs";
 import { CodeTabBar } from "../code-view/CodeTabBar";
-import { useCodeContextMenu } from "../code-view/use-code-context-menu";
+import { isCodeContextMenuKey, useCodeContextMenu } from "../code-view/use-code-context-menu";
 import { useFileTabs } from "../code-view/use-file-tabs";
 import type { InlineEntryEdit } from "../code-view/FileTreeEntry";
 import { folderName } from "./projects";
@@ -53,6 +57,7 @@ import { Editor, Media, Preview } from "./Editor";
 import type { SelectionStats } from "../code-view/vscode-selection";
 import { canMoveInto } from "../code-view/use-tree-move";
 import {
+  BatchFailure,
   Session,
   leaf,
   parent,
@@ -67,6 +72,10 @@ import {
 } from "./session";
 import { FileDialog, type Task } from "./FileDialog";
 import { Tree, Matches, DocsQuickOpen, type TreeShortcutAction } from "./Tree";
+import { useMoveReview } from "./use-move-review";
+import { locateSelection } from "./comparison";
+import { SelectionReview, SelectionTask } from "./SelectionReview";
+import { RelatedTasks } from "./RelatedTasks";
 import { SelectionAgent, type DocumentSelection } from "./SelectionAgent";
 import { InlineAgent, type InlineRequest } from "./InlineAgent";
 import { Organize } from "./Organize";
@@ -85,6 +94,10 @@ class EditorHost {
   }
 }
 interface Props {
+  treeDrop?: SystemFileProps["treeDrop"];
+  allowFinder?: boolean;
+  allowFinderReveal?: boolean;
+  onOpenInTerminal?: (target: { cwd: string }) => void;
   sidebarId: string;
   sidebar: boolean;
   setSidebar: (open: boolean) => void;
@@ -95,6 +108,7 @@ interface Props {
   showDocs: () => void;
   onReview: (project: CodeReviewProject, path?: string) => void;
 }
+type Review = { kind: "task" | "compare" | "ask"; source: DocSource } | { kind: "related"; root: Root; path: string; repo: string };
 interface Menu {
   origin: HTMLElement;
   entry?: Entry;
@@ -146,11 +160,13 @@ const widthKey = "nodalstudio:docs-width";
 
 function DocsTreeViewOptions({
   prefs,
+  confirmPaste,
   onChange,
   canRevealActive,
   onRevealActive,
 }: {
   prefs: DocsTreePrefs;
+  confirmPaste?: { checked: boolean; toggle: () => void };
   onChange: (patch: Partial<DocsTreePrefs>) => void;
   canRevealActive: boolean;
   onRevealActive: () => void;
@@ -198,6 +214,9 @@ function DocsTreeViewOptions({
               checkbox: true,
               run: () => onChange({ autoReveal: !prefs.autoReveal }),
             },
+            ...(confirmPaste ? [{
+              label: t("codeReview.files.confirmFinderPaste"), checked: confirmPaste.checked, checkbox: true, run: confirmPaste.toggle,
+            }] : []),
             {
               label: t("docs.sortBy"),
               separatorBefore: true,
@@ -240,6 +259,10 @@ function DocsTreeViewOptions({
 }
 
 export default function DocsWorkspace({
+  treeDrop,
+  allowFinder = false,
+  allowFinderReveal = false,
+  onOpenInTerminal,
   sidebarId,
   sidebar,
   setSidebar,
@@ -260,6 +283,10 @@ export default function DocsWorkspace({
     register?.(s);
     return () => register?.(undefined);
   }, [s, register]);
+  const moveReview = useMoveReview(s);
+  const [review, setReview] = useState<Review>();
+  const [taskPending, setTaskPending] = useState(false);
+  const panel = useRef<HTMLElement>(null);
   const [transfer, setTransfer] = useState<DocSource>();
   const [tracedSource, setTracedSource] = useState<TracedSourceState>();
   const [trackedBridgeRepo, setTrackedBridgeRepo] = useState(bridge?.repo);
@@ -278,6 +305,7 @@ export default function DocsWorkspace({
   const [selected, select] = useState<string[]>([]);
   const [search, query] = useState("");
   const [quickOpen, setQuickOpen] = useState<FileSearchMode>();
+  const [outline, setOutline] = useState(false);
   const [quick, byName] = useState(false);
   const [source, toggleSource] = useState(false);
   const [managing, manage] = useState(false);
@@ -299,6 +327,15 @@ export default function DocsWorkspace({
     key: s.root?.key,
     paths: s.root ? loadDocsExpanded(s.root.key) : [],
   }));
+  const [pasteResult, setPasteResult] = useState<{ root: Root } & (
+    { result: CodePasteResult; dropped: boolean } | { error: unknown }
+  )>();
+  useEffect(() => {
+    if (!pasteResult || !("result" in pasteResult) || pasteResult.result.skipped) return;
+    const timer = window.setTimeout(() => setPasteResult(undefined), 4000);
+    return () => window.clearTimeout(timer);
+  }, [pasteResult]);
+  const [partialBatch, reportBatch] = useState<BatchFailure>();
   const [clipboard, setClipboard] = useState<{ mode: "cut" | "copy"; paths: string[] }>();
   const focusedEntryRef = useRef<{ entry?: Entry; row: number }>({ row: 0 });
   const onFocusEntry = useCallback((entry: Entry | undefined, row: number) => {
@@ -308,7 +345,7 @@ export default function DocsWorkspace({
   const [menu, popup] = useState<Menu>();
   const [task, show] = useState<Task>();
   const [assistant, setAssistant] = useState<InlineRequest>();
-  const [agent, organize] = useState<{ initialQuestion?: string; intent: Intent; sources: Source[]; target?: Source }>();
+  const [agent, organize] = useState<{ initialQuestion?: string; candidates?: string[]; intent: Intent; sources: Source[]; target?: Source }>();
   const [link, linkTo] = useState<{ term: string; choices?: string[]; heading?: string }>();
   const [composing, compose] = useState(false);
   const [selectionStats, setSelectionStats] = useState<SelectionStats | null>(null);
@@ -317,6 +354,15 @@ export default function DocsWorkspace({
   const [editorHost] = useState(() => new EditorHost());
   const root = s.root,
     tab = s.active;
+  const related = bridge?.canTask && bridge.repo && tab && root
+    ? links.data?.sources.filter(item => item.repo === bridge.repo && item.folder === root.key && item.path === tab.path) ?? []
+    : [];
+  if (review && (review.kind === "related"
+    ? review.root !== root || review.path !== tab?.path || review.repo !== bridge?.repo || !related.length
+    : review.source.rootId !== root?.id)) setReview(undefined);
+  useLayoutEffect(() => {
+    if (review && visible) panel.current?.focus({ preventScroll: true });
+  }, [review, visible]);
   if (expandedState.key !== root?.key) {
     setExpandedState({ key: root?.key, paths: root ? loadDocsExpanded(root.key) : [] });
   }
@@ -369,7 +415,11 @@ export default function DocsWorkspace({
   const currentAssistant = assistant && root?.id === assistant.source.rootId && tab?.path === assistant.source.path
     ? assistant : undefined;
   const opened = currentAssistant?.collapsed ? undefined : currentAssistant;
-  const searching = !!search.trim() || quick;
+  const searching = !!search.trim();
+  const markdown = tab && isText(tab.path) && !/\.txt$/i.test(tab.path);
+  const outlining = !!markdown && outline && !searching && !inline;
+  const finderEnabled = allowFinder && visible && sidebar && !managing && !searching && !outlining && !inline && !s.busy;
+  const finderPaste = useFinderPaste(finderEnabled ? root?.id : undefined);
   const modifier = usesAppleKeyboard() ? "⌘" : "Ctrl+";
   const findKeys = usesAppleKeyboard() ? "⇧⌘F" : "Ctrl+Shift+F";
   const main = useRef<HTMLElement>(null);
@@ -390,11 +440,17 @@ export default function DocsWorkspace({
     if (focusRequest) focusDocument();
   }, [focusRequest]);
   const resetSearch = () => {
+    setOutline(false);
     query("");
     byName(false);
     compose(false);
   };
-  const blocked = !!transfer || s.pending || !!task || !!agent || !!inline;
+  const closeReview = () => {
+    if (taskPending) return;
+    setReview(undefined);
+    returnToDocument();
+  };
+  const blocked = taskPending || !!transfer || s.pending || !!task || !!agent || !!inline;
   useUpdateBlocker(t("docs.pending"), blocked);
   const closing = useEffectEvent(() => {
     showDocs();
@@ -408,10 +464,10 @@ export default function DocsWorkspace({
     void s.init().catch(s.fail);
   }, [s]);
   useEffect(() => {
-    quitRef.current = async () => !task && !agent && !inline && (await s.flush());
+    quitRef.current = async () => !taskPending && !task && !agent && !inline && (await s.flush());
     const guard = (e: BeforeUnloadEvent) => {
       s.persist();
-      if (s.pending || task || agent || inline) {
+      if (taskPending || s.pending || task || agent || inline) {
         e.preventDefault();
         e.returnValue = true;
       }
@@ -421,7 +477,7 @@ export default function DocsWorkspace({
       window.removeEventListener("beforeunload", guard);
       quitRef.current = () => Promise.resolve(true);
     };
-  }, [s, quitRef, task, agent, inline]);
+  }, [s, quitRef, task, agent, inline, taskPending]);
   useEffect(() => {
     if (!visible || !root) return;
     const refresh = () => {
@@ -449,10 +505,17 @@ export default function DocsWorkspace({
   useEffect(() => {
     queueMicrotask(receive);
   }, [reply, root, s.busy, task, agent]);
+  const onPartial = (failure: BatchFailure) => {
+    if (failure.root !== s.root) return;
+    reportBatch(failure);
+    select([failure.failed, ...failure.pending]);
+    setClipboard(undefined);
+  };
   const run = (work: Promise<unknown>) => {
-    void work.catch(s.fail);
+    void work.catch((error: unknown) => error instanceof BatchFailure ? onPartial(error) : s.fail(error));
   };
   const toggleFolder = async (key?: string, create = false) => {
+    if (taskPending) return;
     if (key && key === root?.key) {
       manage(false);
       return;
@@ -535,7 +598,14 @@ export default function DocsWorkspace({
         let path = directory ? directory + "/" + name : name;
         if (!folder && !isText(path) && (!rename || isText(rename))) path += ".md";
         if (rename) {
-          if (path !== rename) await s.manage(rename, path);
+          if (path !== rename) {
+            if (!(await moveReview.approve([{ path: rename, target: path }])) || !s.currentEntry(id)) {
+              finish(true);
+              return rename;
+            }
+            reportBatch(undefined);
+            await s.manage(rename, path);
+          }
         } else if (folder) {
           await docs.mkdir(root, path);
         } else if (name.includes("/")) {
@@ -716,6 +786,7 @@ export default function DocsWorkspace({
   };
   const focus = (name: boolean) => {
     if (!root) return;
+    setOutline(false);
     byName(name);
     // A paste can arrive before the next frame. Transfer focus within the shortcut event.
     if (!input.current || managing)
@@ -745,6 +816,8 @@ export default function DocsWorkspace({
         e.preventDefault();
         if (e.repeat) return;
         if (key === "p") flushSync(() => setQuickOpen("files"));
+        else if (panel.current && input.current && input.current.getClientRects().length === 0)
+          flushSync(() => setQuickOpen("content"));
         else focus(false);
         return;
       }
@@ -753,6 +826,21 @@ export default function DocsWorkspace({
     if (native === "new") return startEntry();
     if (native === "close" && tab) return closeTab(tab);
     if (!e) return;
+    if (review && !menu && e.key === "Escape" && !document.querySelector('[role="menu"]') &&
+        !document.activeElement?.closest(".docs-search, .docs-inline-agent, .cm-panels, select")) {
+      e.preventDefault();
+      closeReview();
+      return;
+    }
+    if (tab && (e.key === "ContextMenu" || e.key === "F10" && e.shiftKey) &&
+        document.activeElement?.closest(".docs-preview, .cm-content")) {
+      const selection = selectionSnapshot();
+      if (selection?.text.trim()) {
+        e.preventDefault();
+        popup({ origin: document.activeElement as HTMLElement, selection });
+        return;
+      }
+    }
     if (clipboard && !menu && e.key === "Escape") {
       setClipboard(undefined);
       return;
@@ -846,9 +934,14 @@ export default function DocsWorkspace({
     if (intent === "update" && (!tab || !(await s.flush()))) throw new Error("pending");
     if (s.root !== root) return;
     const target = intent === "update" ? (await capture(s, [tab!.path]))[0] : undefined;
+    const available = paths.filter((p) => p !== target?.path);
+    if (available.length + Number(!!target) > 8) {
+      if (root === s.root) organize({ intent, sources: [], candidates: available, target });
+      return;
+    }
     const sources = await capture(
       s,
-      paths.filter((p) => p !== target?.path),
+      available,
       selection?.text,
     );
     if (selection) {
@@ -910,6 +1003,25 @@ export default function DocsWorkspace({
     setAssistant(current => current && { ...current, collapsed: true });
     returnToDocument();
   }
+  async function reviewSelection(kind: "task" | "compare", selection: DocumentSelection) {
+    if (!root || !tab || tab !== s.active || !selection.text.trim() || taskPending) return;
+    const located = locateSelection(tab.text, selection);
+    if (!located && selection.range) throw new Error("changed");
+    const file = await snapshotDoc(s, bridge?.repo ?? "", tab.path, selection.text, located?.line, located?.range);
+    if (s.active !== tab || s.root !== root || file.revision !== tab.revision) return;
+    s.keep(tab);
+    if (opened) setAssistant({ ...opened, collapsed: true });
+    setReview({ kind, source: file });
+  }
+  function selectionActions(selection?: DocumentSelection): SchemaObjectMenuAction[] {
+    if (!selection?.text.trim()) return [];
+    return [
+      { label: t("docs.compareSelection"), leading: <ActionIcon name="search" />, separatorBefore: true,
+        run: () => run(reviewSelection("compare", selection)) },
+      { label: t("docs.taskSelection"), leading: <ActionIcon name="check" />,
+        run: () => run(reviewSelection("task", selection)) },
+    ];
+  }
   async function askHere(selection?: Menu["selection"], anchor?: Range, path = tab?.path, fresh = false) {
     if (!path || !root || !isText(path)) return;
     const target = path === tab?.path ? tab : await s.open(path);
@@ -923,16 +1035,17 @@ export default function DocsWorkspace({
       else currentAssistant.host.querySelector<HTMLTextAreaElement>(".docs-inline-input textarea")?.focus();
       return;
     }
-    // Rendered Markdown can differ from the source. Only anchor a unique, exact excerpt.
-    if (anchor && selection?.text && !selection.range) {
-      const from = target.text.indexOf(selection.text);
-      if (from >= 0 && from === target.text.lastIndexOf(selection.text)) {
-        selection = { ...selection, line: target.text.slice(0, from).split("\n").length,
-          range: { from, to: from + selection.text.length } };
-      }
+    if (selection?.text) {
+      const located = locateSelection(target.text, selection);
+      if (!located && selection.range) throw new Error("changed");
+      if (located) selection = located;
     }
     const file = await snapshotDoc(s, bridge?.repo ?? "", path, selection?.text, selection?.line, selection?.range);
     if (s.active !== target || s.root !== root) return;
+    if (file.selection && !file.range) {
+      setReview({ kind: "ask", source: file });
+      return;
+    }
     const host = document.createElement("div");
     host.className = "docs-inline-host";
     setAssistant({ host, anchor, source: file, collapsed: false });
@@ -940,26 +1053,25 @@ export default function DocsWorkspace({
   async function moveEntries(sources: readonly string[], targetDir: string) {
     if (!root) return;
     const movableSources = topLevelPaths(sources).filter((src) => canMoveInto(src, targetDir));
-    if (movableSources.length === 0) return;
-    await s.manageBatch(
-      movableSources.map((src) => ({
-        path: src,
-        target: targetDir ? `${targetDir}/${leaf(src)}` : leaf(src),
-      })),
-    );
+    if (movableSources.length === 0) return false;
+    const moves = movableSources.map(path => ({ path, target: targetDir ? targetDir + "/" + leaf(path) : leaf(path) }));
+    if (!await moveReview.approve(moves)) return false;
+    reportBatch(undefined);
+    await s.manageBatch(moves);
     select([]);
     if (targetDir) {
       setExpanded((prev) => (prev.includes(targetDir) || prev.length >= 256 ? prev : [...prev, targetDir]));
     }
+    return true;
   }
-  async function pasteInto(targetDir: string) {
+  async function pasteInto(targetDir: string, fromFinder = false) {
     if (!root) return;
-    if (clipboard && clipboard.paths.length > 0) {
+    if (!fromFinder && clipboard && clipboard.paths.length > 0) {
       const top = topLevelPaths(clipboard.paths);
       if (clipboard.mode === "cut") {
-        await moveEntries(top, targetDir);
-        setClipboard(undefined);
+        if (await moveEntries(top, targetDir)) setClipboard(undefined);
       } else {
+        reportBatch(undefined);
         await s.copyEntries(top, targetDir, false);
         if (targetDir) {
           setExpanded((prev) => (prev.includes(targetDir) || prev.length >= 256 ? prev : [...prev, targetDir]));
@@ -967,22 +1079,37 @@ export default function DocsWorkspace({
       }
       return;
     }
-    if (isTauri() && usesAppleKeyboard()) {
-      try {
-        await docs.pasteFinder(root, targetDir);
-        if (s.root === root) s.reload();
-      } catch (err) {
-        if (String(err) !== "empty") throw err;
+    await importFinder(targetDir);
+  }
+  async function importFinder(targetDir: string, token?: string | null) {
+    if (!root || s.root !== root || s.busy || !finderEnabled) return;
+    setPasteResult(undefined);
+    const dropped = token !== undefined;
+    try {
+      if (token === null) throw new Error("codeReviewClipboardLimit");
+      const result = token !== undefined
+        ? await docs.dropFinder(root, targetDir, token)
+        : await finderPaste.paste([folderName(root.path), targetDir].filter(Boolean).join("/"),
+          docs.previewFinderPaste, count => docs.pasteFinder(root, targetDir, count));
+      if (!result || s.root !== root) return;
+      if (!result.added) throw new Error(dropped ? "dropFailed" : "pasteFailed");
+      s.reload();
+      if (targetDir) {
+        const parts = targetDir.split("/");
+        const parents = parts.map((_, index) => parts.slice(0, index + 1).join("/"));
+        setExpanded(prev => [...new Set([...parents, ...prev])].slice(0, 256));
       }
+      setPasteResult({ root, dropped, result });
+    } catch (error) {
+      if (s.root === root) setPasteResult({ root, error: dropped && token !== null ? "dropFailed" : error });
     }
   }
   async function duplicateEntries(paths: readonly string[]) {
     if (!root) return;
     const top = topLevelPaths(paths);
     if (top.length === 0) return;
-    for (const src of top) {
-      await s.copyEntries([src], parent(src), true);
-    }
+    reportBatch(undefined);
+    await s.copyEntries(top, "", true);
     select([]);
   }
   function activeTargetFolder() {
@@ -1030,7 +1157,11 @@ export default function DocsWorkspace({
     const paths = !m.selection && selected.includes(path) && selected.length > 1 ? selected : path ? [path] : [];
     const textPaths = paths.filter(isText);
     const items: SchemaObjectMenuAction[] = [];
-    const assistant: SchemaObjectMenuAction[] = [];
+    const assistant: SchemaObjectMenuAction[] = selectionActions(m.selection);
+    if (m.selection?.text.trim()) assistant.push({
+      label: t("docs.inline.askSelection"), leading: <ActionIcon name="agent" />,
+      run: () => run(askHere(m.selection)),
+    });
     const apple = usesAppleKeyboard();
     const shortcutHint = (keys: string) => (
       <kbd className="schema-menu-shortcut" aria-hidden="true">
@@ -1089,26 +1220,37 @@ export default function DocsWorkspace({
           );
       }
     }
-    if (entry && !entry.folder && isText(path)) items.push(openSourceAction(path));
-    if (entry && isTauri()) {
-      if (!entry.folder && path) {
+    if (entry && root) {
+      const row = (m.row ?? 0) + (entry.folder && path ? 1 : 0);
+      items.push(...createFileActions(t, (kind) => startEntry(folder, kind === "folder", row)));
+      if (!entry.folder && isText(path)) items.push(openSourceAction(path));
+      if (!entry.folder && path && isTauri()) {
+        items.push({ label: t("docs.openInDefaultApp"), run: () => run(docs.openExternal(root, path)) });
+      }
+      if (allowFinderReveal || allowFinder || (isTauri() && !apple)) {
         items.push({
-          label: t("docs.openInDefaultApp"),
-          run: () => run(docs.openExternal(root!, path)),
+          label: t(allowFinderReveal || allowFinder ? "codeReview.files.revealFinder" : "docs.revealSystem"),
+          separatorBefore: true,
+          run: () => run(docs.reveal(root, path)),
         });
       }
-      if (apple) {
+      if (onOpenInTerminal) {
         items.push({
-          label: t("codeReview.files.revealFinder"),
-          separatorBefore: items.length > 0 && entry.folder,
-          run: () => run(docs.reveal(root!, path)),
+          label: t("codeReview.files.openInTerminal"),
+          run: () => run(docs.terminalDirectory(root, folder).then((cwd) => {
+            if (s.root === root && cwd) onOpenInTerminal({ cwd });
+          })),
+        });
+      }
+      if (allowFinder && paths.length <= 1) {
+        items.push({
+          label: t(path ? "docs.copyFinder" : "codeReview.files.copyItem"),
+          run: () => run(docs.copyFinder(root, path).then(() => {
+            if (s.root === root) setClipboard(undefined);
+          })),
         });
       }
     }
-    const row = entry ? (m.row ?? 0) + (entry.folder && path ? 1 : 0) : 0;
-    if (entry)
-      items.push(...createFileActions(t, (kind) => startEntry(folder, kind === "folder", row), !!items.length));
-    items.push(...pathActions(path));
     const trashTargets = topLevelPaths(paths);
     const trash: SchemaObjectMenuAction = {
       label: trashTargets.length > 1 ? t("docs.trashMany", { count: trashTargets.length }) : t("docs.trash"),
@@ -1137,13 +1279,13 @@ export default function DocsWorkspace({
         },
       });
       items.push(...editItems);
-      if (!clipboard && entry.folder && isTauri() && apple) {
+      if (finderEnabled) {
         items.push({
-          label: t("docs.pasteFromFinder"),
-          separatorBefore: editItems.length === 0,
-          run: () => run(pasteInto(folder)),
+          label: t(clipboard ? "docs.pasteFromFinder" : entry.folder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
+          run: () => run(pasteInto(folder, true)),
         });
       }
+      items.push(...pathActions(path));
       if (!path && expanded.length > 0) {
         items.push({
           label: t("docs.collapseAll"),
@@ -1152,6 +1294,7 @@ export default function DocsWorkspace({
         });
       }
     } else if (path) {
+      items.push(...pathActions(path));
       items.push({
         label: t("docs.move"),
         leading: <ActionIcon name="edit" />,
@@ -1192,9 +1335,22 @@ export default function DocsWorkspace({
       />
     </div>
   );
+  const reviewTitle = review && t(({
+    related: "docs.relatedTasks", task: "docs.taskSelection", compare: "docs.compareSelection", ask: "docs.inline.askSelection",
+  } as const)[review.kind]);
   const projects = s.projects.list(s.folders);
   const byPath = new Map(s.tabs.map((item) => [item.path, item]));
   const tabMenu = useCodeContextMenu();
+  function rootMenu(event: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) {
+    // main.tsx suppresses the WebView's native context menu in capture phase.
+    // A handled tree row stops propagation, so only defer to other key handlers.
+    if (!root || s.busy || (event.type === "keydown" && event.defaultPrevented)) return;
+    const target = event.target as HTMLElement;
+    if (target.closest("input, textarea, .code-review-header-actions, [role=menu], [role=treeitem]")) return;
+    const trigger = target.closest<HTMLElement>("[data-code-project-switcher], [role=tree]") ?? event.currentTarget;
+    tabMenu.show(event, folderName(root.path),
+      actions({ origin: trigger, entry: { path: "", folder: true } }), trigger);
+  }
   const fileTabs = useFileTabs(
     s.tabState,
     (update) => {
@@ -1231,6 +1387,19 @@ export default function DocsWorkspace({
           </Button>
         )}
       </div>
+      {root && !reply && s.recent && (
+        <button type="button" className="docs-link" title={s.recent.path}
+          onClick={() => { if (s.recent) choose(s.recent.path, { focusAfter: true }); }}>
+          {t("docs.resumeReading", { path: s.recent.path })}
+        </button>
+      )}
+      {root && !reply && <details className="docs-sample">
+        <summary>{t("docs.sample")}</summary>
+        <p>{t("docs.sampleHint")}</p>
+        <blockquote>{t("docs.sampleRequirement")}</blockquote>
+        <blockquote>{t("docs.sampleGuide")}</blockquote>
+        <p>{t("docs.sampleNext")}</p>
+      </details>}
       {!root && s.folders.length > 0 && (
         <div className="docs-recent">
           <small>{t("docs.recent")}</small>
@@ -1259,7 +1428,7 @@ export default function DocsWorkspace({
             onKeyDown={(e) => {
               if (managing || e.defaultPrevented || isKeyboardComposing(e.nativeEvent)) return;
               if (e.key !== "Escape") return navigateMatches(e);
-              if (searching || e.target === input.current) {
+              if (searching || outlining || quick || e.target === input.current) {
                 e.preventDefault();
                 resetSearch();
                 returnToDocument();
@@ -1293,7 +1462,8 @@ export default function DocsWorkspace({
             )}
             <div className="docs-files" hidden={managing}>
               <div className="code-review ds-surface docs-project-header">
-                <header className="code-review-header">
+                <header className="code-review-header" onContextMenu={rootMenu}
+                  onKeyDown={event => { if (isCodeContextMenuKey(event)) rootMenu(event); }}>
                   <CodeProjectSwitcher
                     projects={projects}
                     groups={s.projects.groups}
@@ -1343,6 +1513,7 @@ export default function DocsWorkspace({
                     >
                       <DocsTreeViewOptions
                         prefs={treePrefs}
+                        confirmPaste={allowFinder ? finderPaste.preference : undefined}
                         onChange={updateTreePrefs}
                         canRevealActive={Boolean(tab?.path)}
                         onRevealActive={() => {
@@ -1357,16 +1528,17 @@ export default function DocsWorkspace({
                 className="docs-search"
                 ref={input}
                 type="search"
-                placeholder={t(quick ? "docs.findFile" : "docs.search")}
+                placeholder={t(quick ? "docs.findFile" : "docs.searchText")}
+                title={t(quick ? "docs.findFile" : "docs.searchText") + " · " + findKeys}
                 spellCheck={false}
                 autoComplete="off"
                 aria-label={t(quick ? "docs.quick" : "docs.search")}
                 value={search}
-                onChange={(e) => query(e.target.value)}
+                onChange={(e) => { setOutline(false); query(e.target.value); }}
                 onCompositionStart={() => compose(true)}
                 onCompositionEnd={() => compose(false)}
               >
-                {quick || search ? (
+                {search && (
                   <IconButton
                     label={t("docs.closeSearch")}
                     icon="close"
@@ -1376,35 +1548,46 @@ export default function DocsWorkspace({
                       input.current?.focus();
                     }}
                   />
-                ) : (
-                  <kbd aria-hidden="true">{findKeys}</kbd>
                 )}
+                <select className="ds-select docs-search-mode" aria-label={t("docs.scopeSearch")}
+                  value={quick ? "files" : "content"} onChange={event => focus(event.target.value === "files")}>
+                  <option value="content">{t("docs.body")}</option>
+                  <option value="files">{t("docs.filename")}</option>
+                </select>
               </FileSearchField>
-              {searching && (
-                <FileSearchScope
-                  className="docs-scope"
-                  value={quick ? "files" : "content"}
-                  onChange={(v) => focus(v === "files")}
-                />
+              {/* Changing the tree's top edge between clicks can open a neighboring file. */}
+              {!searching && (
+                <Segmented className="docs-scope" label={t("docs.title")} value={outlining ? "outline" : "files"}
+                  options={[
+                    { value: "files", label: t("docs.files") },
+                    { value: "outline", label: t("docs.outline"), disabled: !markdown || !!inline },
+                  ]}
+                  onChange={value => setOutline(value === "outline")} />
+              )}
+              {outlining && tab && (
+                <Outline text={tab.text} jump={(line, index) => {
+                  const article = main.current?.querySelector(".docs-preview .code-review-markdown-content");
+                  const node = article?.querySelectorAll("h1,h2,h3,h4,h5,h6")[index];
+                  if (node && tab.preview) {
+                    node.scrollIntoView({ block: "start" });
+                    returnToDocument();
+                  } else choose(tab.path, { line, focusAfter: true });
+                }} />
               )}
               <div
                 className="docs-tree-container code-review-file-list"
-                hidden={searching}
-                onContextMenu={(e) => {
-                  if (!e.defaultPrevented)
-                    tabMenu.show(
-                      e,
-                      folderName(root.path),
-                      actions({ origin: e.currentTarget, entry: { path: "", folder: true } }),
-                    );
-                }}
+                hidden={searching || outlining}
+                onContextMenu={rootMenu}
+                onKeyDown={event => { if (isCodeContextMenuKey(event)) rootMenu(event); }}
                 title={t("docs.select")}
               >
                 <Tree
                   key={root.id}
+                  treeDrop={finderEnabled ? treeDrop : undefined}
+                  onFinderDrop={finderEnabled ? (path, token) => void importFinder(path, token) : undefined}
                   root={root}
                   revision={s.refresh}
-                  hidden={managing || searching || !visible}
+                  hidden={managing || searching || outlining || !visible}
                   edit={inline}
                   reveal={reveal}
                   revealParent={(path) => setReveal({ path, active: tab?.path })}
@@ -1574,6 +1757,7 @@ export default function DocsWorkspace({
                 ]
               : []),
             selectAllAction,
+            ...selectionActions(selection),
             {
               label: t("docs.ask"),
               separatorBefore: true,
@@ -1586,6 +1770,30 @@ export default function DocsWorkspace({
         }}
         style={tab?.contentWidth ? ({ "--file-content-width": tab.contentWidth + "px" } as CSSProperties) : undefined}
       >
+        {partialBatch && partialBatch.root === root && (
+          <div className="docs-alert docs-batch-feedback" role="alert">
+            <div className="docs-row">
+              <strong>{t("docs.batchSummary", { done: partialBatch.completed.length, pending: partialBatch.pending.length })}</strong>
+              <IconButton icon="close" label={t("docs.close")} onClick={() => reportBatch(undefined)} />
+            </div>
+            <p>{partialBatch.failed} · {errorText(t, partialBatch)}</p>
+            <details>
+              <summary>{t("docs.batchReview")}</summary>
+              <p>{t("docs.batchDone")} · {partialBatch.completed.slice(0, 100).join(", ") || "—"}</p>
+              <p>{t("docs.batchPending")} · {partialBatch.pending.slice(0, 100).join(", ") || "—"}</p>
+              <Button size="small" onClick={() => run(navigator.clipboard.writeText(
+                [partialBatch.failed, ...partialBatch.pending].join("\n"),
+              ))}>{t("docs.copyRemaining")}</Button>
+            </details>
+          </div>
+        )}
+        {pasteResult && pasteResult.root === root && (
+          <div className="docs-row docs-alert" role={"error" in pasteResult ? "alert" : "status"}>
+            {"error" in pasteResult ? errorText(t, pasteResult.error)
+              : t(pasteResult.dropped ? "codeReview.files.droppedItems" : "codeReview.files.pastedItems", pasteResult.result)}
+            <IconButton icon="close" label={t("docs.close")} onClick={() => setPasteResult(undefined)} />
+          </div>
+        )}
         {s.error && (
           <div role="alert" className="docs-row docs-alert ds-surface">
             {errorText(t, s.error)}
@@ -1761,6 +1969,14 @@ export default function DocsWorkspace({
                 text={tab.text}
                 copy={(text) => run(navigator.clipboard.writeText(text))}
               >
+                {related.length > 0 && bridge?.repo && (
+                  <IconButton icon="relationships" className="code-review-tool docs-inline-trigger"
+                    label={t("docs.relatedTasks")} aria-expanded={review?.kind === "related"} disabled={taskPending}
+                    onClick={() => review?.kind === "related" ? closeReview() :
+                      setReview({ kind: "related", root, path: tab.path, repo: bridge.repo! })}>
+                    {t("docs.relatedTasks")}
+                  </IconButton>
+                )}
                 <IconButton
                   icon="agent"
                   className="code-review-tool docs-inline-trigger"
@@ -1780,13 +1996,13 @@ export default function DocsWorkspace({
               <div role="alert" className="docs-row docs-alert ds-surface">
                 <ActionIcon name="warning" />
                 {errorText(t, tab.error)}
-                {tab.conflict ? (
+                {tab.conflict && !tab.readError ? (
                   <>
                     <Button onClick={() => show({ kind: "compare", tab, path: tab.path })}>{t("docs.compare")}</Button>
                     <Button onClick={() => run(s.resolve(tab, false))}>{t("docs.useDisk")}</Button>
                   </>
                 ) : (
-                  <Button onClick={() => run(tab.dirty && tab.error !== "displaced" ? s.save(tab) : s.poll(true))}>
+                  <Button onClick={() => run(tab.dirty && tab.version && !tab.readError && tab.error !== "displaced" ? s.save(tab) : s.poll(true))}>
                     {t("docs.retry")}
                   </Button>
                 )}
@@ -1865,6 +2081,15 @@ export default function DocsWorkspace({
                 </div>
               );
             })()}
+            {markdown && !tab.text && !s.busy && !tab.error && !tab.conflict && (
+              <Templates key={"template-" + root.id + tab.path} insert={text => {
+                if (s.active !== tab || tab.text) return;
+                if (tab.preview) s.togglePreview(tab);
+                if (editorHost.view) editorHost.view.dispatch({ changes: { from: 0, insert: text } });
+                else s.edit(tab, text);
+                returnToDocument();
+              }} />
+            )}
             {!isText(tab.path) ? (
               <Media
                 revision={s.refresh}
@@ -1922,8 +2147,8 @@ export default function DocsWorkspace({
                 </span>
                 <span role="status">
                   {!tab.dirty && !tab.saving && !tab.error && <ActionIcon name="check" />}
-                  {tab.error && !tab.dirty
-                    ? errorText(t, tab.error)
+                  {tab.error && (!tab.dirty || tab.readError)
+                    ? tab.readError && tab.dirty ? t("docs.paused") : errorText(t, tab.error)
                     : t(tab.saving ? "docs.saving" : tab.dirty ? "docs.unsaved" : "docs.saved")}
                 </span>
               </footer>
@@ -1935,9 +2160,40 @@ export default function DocsWorkspace({
         {visible && tab && isText(tab.path) && !blocked && !s.busy && !quickOpen && (
           <SelectionAgent key={JSON.stringify([root?.id, tab.path, tab.preview])}
             main={main} editor={editorHost} read={selectionSnapshot}
+            review={(kind, picked) => run(reviewSelection(kind, picked))}
             ask={(selection, anchor) => run(askHere(selection, anchor))} />
         )}
       </main>
+      {root && review && (
+        <aside className="docs-review ds-surface" ref={panel} tabIndex={-1}
+          aria-label={reviewTitle}>
+          <header>
+            <ActionIcon name={review.kind === "related" ? "relationships" : review.kind === "task" ? "check" : review.kind === "ask" ? "agent" : "search"} />
+            <strong>{reviewTitle}</strong>
+            <IconButton label={t("docs.close")} icon="close" description="Esc" disabled={taskPending} onClick={closeReview} />
+          </header>
+          {review.kind === "related" ? (
+            <RelatedTasks session={s} sources={related} />
+          ) : !review.source.range ? (
+            <div className="docs-review-body">
+              <div role="status">{t("docs.ambiguous")}</div>
+              <div className="docs-quote"><p>{review.source.text}</p></div>
+              <Button onClick={() => {
+                setReview(undefined);
+                choose(review.source.path, { line: 1, focusAfter: true });
+              }}>{t("docs.confirmSource")}</Button>
+            </div>
+          ) : review.kind === "task" ? (
+            <SelectionTask key={review.source.id} source={review.source} session={s}
+              pending={taskPending} setPending={setTaskPending} />
+          ) : (
+            <SelectionReview key={review.source.id} source={review.source} session={s}
+              open={(path, line) => choose(path, { line, focusAfter: true })}
+              ask={sources => organize({ intent: "ask", sources })}
+              task={() => setReview({ kind: "task", source: review.source })} />
+          )}
+        </aside>
+      )}
       {root && assistant && assistant.source.rootId === root.id && (
         <InlineAgent key={assistant.source.id} request={assistant} session={s} root={root}
           active={visible && !!opened} collapse={collapseAssistant}
@@ -1957,6 +2213,8 @@ export default function DocsWorkspace({
           dismiss={() => setQuickOpen(undefined)}
         />
       )}
+      {visible && moveReview.dialog}
+      {finderPaste.dialog}
       {visible && tabMenu.surface}
       {visible && menu && (
         <SchemaObjectMenu
@@ -1974,7 +2232,9 @@ export default function DocsWorkspace({
         <FileDialog
           task={task}
           session={s}
+          onPartial={onPartial}
           close={() => {
+            if (task.kind === "trash") reportBatch(undefined);
             show(undefined);
             select([]);
             if (window.matchMedia?.("(max-width: 760px)").matches && s.active) setSidebar(false);
@@ -1997,6 +2257,7 @@ export default function DocsWorkspace({
           root={root}
           intent={agent.intent}
           initial={agent.sources}
+          candidates={agent.candidates}
           initialQuestion={agent.initialQuestion}
           target={agent.target}
           session={s}

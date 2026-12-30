@@ -290,6 +290,60 @@ describe("Docs lifecycle", () => {
     await session.close(tab, true);
     expect(session.tabs).toHaveLength(0);
   });
+  it("resumes a pending autosave after a transient read without a second watcher event", async () => {
+    vi.useFakeTimers();
+    try {
+      const tab = session.active!;
+      vi.mocked(docs.read).mockRejectedValueOnce("access");
+      await session.poll(true);
+      expect(tab.error).toBe("access");
+      session.edit(tab, "kept");
+      await vi.advanceTimersByTimeAsync(800);
+      expect(docs.save).not.toHaveBeenCalled();
+      await session.poll();
+      expect(tab.error).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(650);
+      expect(docs.save).toHaveBeenCalledExactlyOnceWith(root, "PRD.md", "kept", "1");
+      expect(tab.dirty).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not automatically write after a read error if the file changed", async () => {
+    const tab = session.active!;
+    vi.mocked(docs.read).mockRejectedValueOnce("encoding");
+    await session.poll(true);
+    session.edit(tab, "kept");
+    disk = { text: "new disk", version: "2" };
+    await session.poll();
+    expect(tab).toMatchObject({ dirty: true, error: "conflict", conflict: disk, text: "kept" });
+    expect(await session.flush()).toBe(false);
+    expect(docs.save).not.toHaveBeenCalled();
+  });
+
+  it("records completed moves and persists the layout even when a later move fails", async () => {
+    const paths = ["PRD.md", "b.md", "c.md"];
+    const move = vi.spyOn(docs, "move").mockResolvedValueOnce().mockRejectedValueOnce("exists");
+    const before = session.refresh;
+    await expect(session.manageBatch(paths.map(path => ({ path, target: "out/" + path })))).rejects.toMatchObject({
+      completed: ["PRD.md"], failed: "b.md", pending: ["c.md"], message: "exists",
+    });
+    expect(session.refresh).toBeGreaterThan(before);
+    expect(move).toHaveBeenCalledTimes(2);
+    expect((JSON.parse(localStorage.getItem(session.key)!) as { active: string }).active).toBe("out/PRD.md");
+    expect(session.busy).toBe(false);
+  });
+
+  it("reports unfinished copies and trash without replaying previous successes", async () => {
+    const paths = ["a.md", "b.md", "c.md"];
+    const partial = { completed: ["a.md"], failed: "b.md", pending: ["c.md"] };
+    const copy = vi.spyOn(docs, "copyEntry").mockResolvedValueOnce("out/a.md").mockRejectedValueOnce("access");
+    await expect(session.copyEntries(paths, "out")).rejects.toMatchObject(partial);
+    expect(copy).toHaveBeenCalledTimes(2);
+    const trash = vi.spyOn(docs, "trash").mockResolvedValueOnce().mockRejectedValueOnce("trash");
+    await expect(session.manageBatch(paths.map(path => ({ path })))).rejects.toMatchObject(partial);
+    expect(trash).toHaveBeenCalledTimes(2);
+  });
+
   it("retains recovery instructions across a stale watcher read and later disk changes", async () => {
     const tab = session.active!;
     const delayed = deferred();
@@ -435,4 +489,20 @@ describe("Docs handoff", () => {
     expect(taskFields({ text: "# Title\n## Appendix\nConfidential" }).goal).toBe("");
     expect(taskFields({ text: "# Title\n" + "x".repeat(301) })).toEqual({ title: "Title", goal: "", criteria: "" });
   });
+});
+
+it("keeps a reading position per folder after the last tab closes and follows moves", async () => {
+  session.active!.previewScroll = 124;
+  await session.close(session.active!);
+  const restored = new Session();
+  await restored.init();
+  expect(restored.active).toBeUndefined();
+  expect(restored.recent?.path).toBe("PRD.md");
+  vi.spyOn(docs, "move").mockResolvedValue();
+  await restored.manage("PRD.md", "new.md");
+  expect(restored.recent?.path).toBe("new.md");
+  expect(await restored.open("new.md")).toMatchObject({ previewScroll: 124 });
+  vi.spyOn(docs, "trash").mockResolvedValue();
+  await restored.manage("new.md");
+  expect(restored.recent).toBeUndefined();
 });

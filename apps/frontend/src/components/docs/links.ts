@@ -70,3 +70,32 @@ export function citations(text: string, sources: string[], target: string, lines
       : raw;
   });
 }
+
+export function documentReferences(path: string, text: string) {
+  const refs: { href: string; target?: string; wiki?: string; line: number }[] = [];
+  const lines = wikiLinks(text).split("\n");
+  let fence = "";
+  for (const [i, line] of lines.entries()) {
+    const marker = /^ {0,3}([\x60]{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence) && line.trim() === marker) fence = "";
+      continue;
+    }
+    if (fence) continue;
+    for (const m of line.matchAll(/\x60[^\x60]*\x60|\]\(\s*(?:<([^>]+)>|([^)\s]+))/g)) {
+      const href = m[1] ?? m[2];
+      if (!href) continue;
+      if (href.startsWith("wiki:")) {
+        try {
+          const wiki = decodeURIComponent(href.slice(5)).split("#")[0];
+          if (wiki) refs.push({ href, wiki, line: i + 1 });
+        } catch { /* Ignore malformed URLs. */ }
+      } else {
+        const target = localPath(path, href.split("#")[0]);
+        if (target) refs.push({ href, target, line: i + 1 });
+      }
+    }
+  }
+  return refs;
+}

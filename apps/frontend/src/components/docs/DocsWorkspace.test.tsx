@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import DocsWorkspace from "./DocsWorkspace";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import type { TerminalRemoteDrop } from "../../platform/terminal";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { docs, type Root, type TaskSource } from "../../platform/docs";
@@ -116,6 +117,9 @@ describe("Docs review", () => {
     });
     expect(search).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Find in this folder"));
+    const add = await screen.findByRole("button", { name: "Add excerpt" });
+    expect(screen.getByText("Send with partial results").closest("button")).toBeDisabled();
+    fireEvent.click(add);
     await screen.findByText(/S1 · policy.md/);
     expect(send).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Send with partial results"));
@@ -130,6 +134,27 @@ describe("Docs review", () => {
     fireEvent.click(await screen.findByText("Back to answer"));
     expect(screen.getByText("Save as document…")).toBeVisible();
   });
+  it("never includes a name-only hit or a neighbouring section without explicit selection", async () => {
+    const send = await setup("ask");
+    vi.spyOn(docs, "search").mockImplementation((_root, _id, _term, name) => Promise.resolve({
+      hits: name ? [{ path: "TinyASR.md" }] : [], partial: false,
+    }));
+    vi.mocked(docs.read).mockResolvedValue({ text: "# Import\n60 min\n## Internal\nOther notes", version: "a" });
+    fireEvent.change(screen.getByPlaceholderText("What would you like to know or write?"), { target: { value: "TinyASR" } });
+    fireEvent.click(screen.getByText("Find in this folder"));
+    await screen.findByText(/Filename only/);
+    const preview = screen.getByText("Review the exact messages").closest("details")!;
+    expect(preview).not.toHaveTextContent("Other notes");
+    expect(screen.getByText("Send").closest("button")).toBeDisabled();
+    fireEvent.click(screen.getByText("Choose sections"));
+    fireEvent.click(await screen.findByText("Add excerpt"));
+    expect(preview).toHaveTextContent("60 min");
+    expect(preview).not.toHaveTextContent("Other notes");
+    fireEvent.click(screen.getByText("Send"));
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0][0].messages[1].content).not.toContain("Other notes");
+  });
+
   it("cancels stale queries and never sends on empty evidence", async () => {
     const send = await setup("ask");
     const search = vi
@@ -275,7 +300,8 @@ it("preserves the folder and extension when renaming and clears stale errors", a
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles: string[] = [], list?: typeof docs.list) {
+async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles: string[] = [], list?: typeof docs.list,
+  options: Partial<React.ComponentProps<typeof DocsWorkspace>> = {}) {
   localStorage.setItem(
     "nodalstudio:docs:" + root.key,
     JSON.stringify({ tabs: tabs.map((path) => ({ path, preview: true })) }),
@@ -297,6 +323,7 @@ async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles
       <DocsWorkspace
         sidebarId="sidebar"
         sidebar={sidebar}
+        {...options}
         setSidebar={setSidebar}
         quitRef={{ current: vi.fn() }}
         consumeReply={vi.fn()}
@@ -315,8 +342,12 @@ async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles
 }
 it("opens a document from the tree in rendered preview and allows switching to edit", async () => {
   await openWorkspace();
+  const outline = screen.getByRole("button", { name: "Page outline" });
+  expect(outline).toBeDisabled();
   fireEvent.click(screen.getByRole("treeitem", { name: "目录.md" }));
   expect(await screen.findByRole("button", { name: "Preview", pressed: true })).toBeVisible();
+  expect(outline).toBeVisible();
+  expect(outline).toBeEnabled();
   expect(await screen.findByRole("heading", { name: "test" })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   expect(screen.getByRole("button", { name: "Edit", pressed: true })).toBeVisible();
@@ -467,11 +498,11 @@ it("uses the shared quick opener without opening a result during Chinese composi
   fireEvent.keyDown(screen.getByRole("tree"), { ...keys, key: "p" });
   const field = screen.getByRole("combobox", { name: "Open File Quickly" });
   expect(field).toHaveFocus();
-  expect(screen.getAllByRole("option")).toHaveLength(2);
+  expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(2);
   fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
   expect(field).toHaveFocus();
   fireEvent.keyDown(field, { key: "ArrowUp" });
-  expect(screen.getAllByRole("option")[1]).toHaveAttribute("aria-selected", "true");
+  expect(within(screen.getByRole("listbox")).getAllByRole("option")[1]).toHaveAttribute("aria-selected", "true");
   fireEvent.keyDown(field, { key: "ArrowDown" });
   fireEvent.keyDown(field, { key: "Enter" });
   await waitFor(() =>
@@ -804,8 +835,12 @@ describe("Docs Explorer VS Code parity", () => {
     const mod = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
     fireEvent.scroll(tree, { target: { scrollTop: 96 * 28 } });
     await screen.findByLabelText("148.md");
+    await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
     fireEvent.keyDown(tree, { ...mod, key: "a" });
     await screen.findByRole("button", { name: "Move 150 Items to Trash" });
+    // The selection survives a watcher refresh, but shortcuts deliberately
+    // ignore the previous page while the new one is loading.
+    await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
     fireEvent.keyDown(tree, { ...mod, key: "c" });
     expect(screen.getByText("Copied 150 items")).toBeVisible();
     fireEvent.keyDown(tree, { ...mod, key: "x" });
@@ -962,4 +997,246 @@ it("previews source files from the tree and offers a deliberate fallback for bin
   fireEvent.click(screen.getByRole("treeitem", { name: "目录.md" }));
   expect(await screen.findByRole("heading", { name: "test" })).toBeVisible();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("points to App Store verification when the native purchase gate rejects a file request", async () => {
+  await openWorkspace();
+  vi.mocked(docs.read).mockRejectedValueOnce("This operation requires a verified Mac App Store purchase. Open Settings → Updates to restore your purchase. Your saved data remains available.");
+  fireEvent.click(screen.getByRole("treeitem", { name: "目录.md" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Reverify your App Store purchase in Settings → Updates & About");
+});
+
+it("shows root actions when the WebView context menu was suppressed during capture", async () => {
+  await openWorkspace([], true, ["note.md"], undefined, { allowFinder: true });
+  const header = document.querySelector("[data-code-project-switcher]")!;
+  for (const target of [header, screen.getByRole("tree")]) {
+    // main.tsx cancels the browser menu before the event reaches React.
+    document.addEventListener("contextmenu", e => e.preventDefault(), { capture: true, once: true });
+    fireEvent.contextMenu(target, { clientX: 45, clientY: 120 });
+    expect(screen.getByRole("menuitem", { name: "New File…" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Copy Path" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Trash/ })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+  }
+});
+
+it("offers native folder actions on empty space and opens the containing directory for a file", async () => {
+  const open = vi.fn();
+  const terminal = vi.spyOn(docs, "terminalDirectory").mockResolvedValue("/private/合同");
+  const reveal = vi.spyOn(docs, "reveal").mockResolvedValue();
+  const copy = vi.spyOn(docs, "copyFinder").mockResolvedValue();
+  vi.spyOn(docs, "previewFinderPaste").mockResolvedValue({ names: ["Pasted Image.png"], changeCount: 12 });
+  const paste = vi.spyOn(docs, "pasteFinder").mockResolvedValue({ added: 1, skipped: 0 });
+  await openWorkspace([], true, ["合同/文件.md"], undefined, { allowFinder: true, onOpenInTerminal: open });
+  const rootMenu = () => fireEvent.contextMenu(screen.getByRole("tree"));
+  const click = (name: string) => fireEvent.click(screen.getByRole("menuitem", { name }));
+  rootMenu();
+  expect(screen.getByRole("menuitem", { name: "Copy Path" })).toBeVisible();
+  expect(screen.queryByRole("menuitem", { name: /Trash/ })).toBeNull();
+  click("Reveal in Finder");
+  expect(reveal).toHaveBeenCalledWith(root, "");
+  fireEvent.keyDown(document.querySelector("[data-code-project-switcher]")!, { key: "F10", shiftKey: true });
+  click("Copy");
+  expect(copy).toHaveBeenCalledWith(root, "");
+  rootMenu();
+  click("Paste");
+  const dialog = await screen.findByRole("dialog", { name: "Paste “Pasted Image.png”?" });
+  expect(paste).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Paste" }));
+  await waitFor(() => expect(paste).toHaveBeenCalledExactlyOnceWith(root, "", 12));
+  await waitFor(() => expect(screen.getByRole("tree")).toHaveAttribute("aria-busy", "false"));
+  fireEvent.contextMenu(screen.getByRole("treeitem", { name: "文件.md" }));
+  click("Open in Terminal");
+  await waitFor(() => expect(open).toHaveBeenCalledWith({ cwd: "/private/合同" }));
+  expect(terminal).toHaveBeenCalledWith(root, "合同");
+});
+
+it("confirms native paste in the selected folder, keeps copy preferences on cancel and checks clipboard changes", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  const preview = vi.spyOn(docs, "previewFinderPaste").mockResolvedValue({ names: ["Pasted Image.png"], changeCount: 18 });
+  const paste = vi.spyOn(docs, "pasteFinder").mockRejectedValueOnce("codeReviewClipboardChanged")
+    .mockResolvedValue({ added: 1, skipped: 0 });
+  await openWorkspace([], true, [], undefined, { allowFinder: true });
+  const tree = screen.getByRole("tree");
+  const folder = screen.getByRole("treeitem", { name: "合同" });
+  fireEvent.click(folder);
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  fireEvent.keyDown(tree, { key: "v", metaKey: true, repeat: true });
+  fireEvent.keyDown(tree, { key: "v", metaKey: true, isComposing: true });
+  fireEvent.paste(screen.getByRole("searchbox"));
+  expect(preview).not.toHaveBeenCalled();
+  fireEvent.keyDown(tree, { key: "v", metaKey: true });
+  fireEvent.paste(tree);
+  const dialog = await screen.findByRole("dialog", { name: "Paste “Pasted Image.png”?" });
+  expect(preview).toHaveBeenCalledOnce();
+  expect(within(dialog).getByText("Destination: private/合同")).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("checkbox"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(paste).not.toHaveBeenCalled();
+  const preference = "nodalstudio:code-review:confirm-finder-paste";
+  expect(localStorage.getItem(preference)).toBeNull();
+  fireEvent.paste(tree);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Do not ask again" }));
+  fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("The clipboard changed");
+  expect(paste).toHaveBeenCalledExactlyOnceWith(root, "合同", 18);
+  expect(localStorage.getItem(preference)).toBeNull();
+  fireEvent.click(tree);
+  fireEvent.paste(tree);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Do not ask again" }));
+  fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+  expect(await screen.findByText("Items pasted: 1 · skipped: 0")).toBeVisible();
+  expect(paste).toHaveBeenLastCalledWith(root, "", 18);
+  expect(localStorage.getItem(preference)).toBe("false");
+  fireEvent.click(screen.getByRole("button", { name: "View options" }));
+  fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Confirm Finder paste", checked: false }));
+  expect(localStorage.getItem(preference)).toBe("true");
+});
+
+it("routes Finder drops to compact segments and root, and disables hidden or stale drop targets", async () => {
+  const treeDrop = { current: undefined as ((event: TerminalRemoteDrop) => boolean) | undefined };
+  const drop = vi.spyOn(docs, "dropFinder").mockResolvedValue({ added: 1, skipped: 1 });
+  const paste = vi.spyOn(docs, "pasteFinder");
+  const move = vi.spyOn(docs, "move");
+  await openWorkspace([], false, [], () => Promise.resolve({ total: 2, entries: [
+    { path: "目录.md", folder: false },
+    { path: "合同/附图", folder: true, compactSegments: ["合同", "附图"] },
+  ] }), { allowFinder: true, treeDrop });
+  const tree = screen.getByRole("tree");
+  const segment = tree.querySelector('[data-code-folder-path="合同"]')!;
+  const hit = vi.fn().mockReturnValue(segment);
+  const previous = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: hit });
+  onTestFinished(() => {
+    if (previous) Object.defineProperty(document, "elementFromPoint", previous);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  });
+  const send = (event: TerminalRemoteDrop) => act(() => { treeDrop.current?.(event); });
+  const point = { x: 72, y: 44 };
+  send({ type: "over", ...point });
+  expect(segment).toHaveAttribute("data-tree-drop-active");
+  expect(tree).toHaveAttribute("data-tree-external");
+  send({ type: "leave" });
+  expect(segment).not.toHaveAttribute("data-tree-drop-active");
+  send({ type: "drop", token: "nested", ...point });
+  expect(drop).toHaveBeenCalledExactlyOnceWith(root, "合同", "nested");
+  expect(await screen.findByText("Items copied: 1 · skipped: 1")).toBeVisible();
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  expect(docs.list).toHaveBeenCalledWith(root, 0, ["合同"], undefined);
+  hit.mockReturnValue(tree);
+  send({ type: "drop", token: null, ...point });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Copy up to 64 items");
+  drop.mockRejectedValueOnce("codeReviewFileActionUnavailable");
+  send({ type: "drop", token: "expired", ...point });
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Could not copy the dropped items"));
+  expect(drop).toHaveBeenLastCalledWith(root, "", "expired");
+  hit.mockReturnValue(document.body);
+  send({ type: "drop", token: "outside", ...point });
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "query" } });
+  expect(treeDrop.current).toBeUndefined();
+  expect(drop).toHaveBeenCalledTimes(2);
+  expect(paste).not.toHaveBeenCalled();
+  expect(move).not.toHaveBeenCalled();
+});
+
+it("keeps scope and focus while grouping lines, and marks non-editable files", async () => {
+  await openWorkspace([], false, ["sample.yaml"]);
+  expect(screen.getByText("Read only")).toBeVisible();
+  const scope = screen.getByRole("combobox", { name: "Search in" });
+  const field = screen.getByRole("searchbox");
+  fireEvent.change(scope, { target: { value: "files" } });
+  expect(field).toHaveFocus();
+  fireEvent.change(field, { target: { value: "test" } });
+  await screen.findByText("No matches");
+  vi.mocked(docs.search).mockResolvedValue({ partial: true, hits: [
+    { path: "sample.md", line: 1, snippet: "test" }, { path: "sample.md", line: 3, snippet: "test again" },
+  ] });
+  fireEvent.change(scope, { target: { value: "content" } });
+  expect(field).toHaveValue("test");
+  expect(field).toHaveFocus();
+  await screen.findByText("1 file · 2 lines");
+  expect(screen.getAllByText("sample.md")).toHaveLength(1);
+  expect(screen.getByText(/Results may be incomplete/)).toBeVisible();
+  expect(screen.getByText("L3")).toBeVisible();
+});
+
+it("ignores fenced headings and inserts Markdown templates only into an empty page", async () => {
+  await openWorkspace([], false, ["blank.md"]);
+  vi.spyOn(docs, "backup").mockResolvedValue();
+  vi.mocked(docs.read).mockResolvedValueOnce({ text: "# Heading\n~~~\n## Fake\n~~~\n## Real", version: "1" });
+  fireEvent.click(screen.getByRole("treeitem", { name: "目录.md" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Page outline" }));
+  const outline = screen.getByRole("navigation", { name: "Page outline" });
+  expect(within(outline).getByText("Real")).toBeVisible();
+  expect(within(outline).queryByText("Fake")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Files", pressed: false }));
+  vi.mocked(docs.read).mockResolvedValueOnce({ text: "", version: "2" });
+  fireEvent.click(screen.getByRole("treeitem", { name: "blank.md" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Requirements" }));
+  expect(document.querySelector(".cm-content")).toHaveTextContent("## Acceptance criteria");
+  expect(screen.queryByRole("button", { name: "Requirements" })).toBeNull();
+});
+
+it("lets nine selected documents enter local review and narrows an oversized source without losing the question", async () => {
+  vi.spyOn(storage, "listAgentConnections").mockResolvedValue([]);
+  const paths = ["目录.md", ...Array.from({ length: 8 }, (_, i) => i + ".md")];
+  await openWorkspace([], false, paths.slice(1));
+  for (const name of paths) fireEvent.click(screen.getByRole("treeitem", { name }), { ctrlKey: true });
+  fireEvent.click(screen.getByRole("button", { name: /Organize into a document · 9/ }));
+  await screen.findByText(/0\/8 sources/);
+  expect(docs.read).not.toHaveBeenCalled();
+  const question = screen.getByPlaceholderText("What would you like to know or write?");
+  fireEvent.change(question, { target: { value: "Keep my question" } });
+  vi.mocked(docs.read).mockResolvedValue({ version: "1", text: "# Import\n60 min\n## Notes\n" + "x".repeat(28000) });
+  const first = screen.getAllByRole("button", { name: "Choose sections" })[0];
+  fireEvent.click(first);
+  fireEvent.click(await screen.findByText("Add document"));
+  await screen.findByText(/last item was not added/);
+  expect(question).toHaveValue("Keep my question");
+  fireEvent.change(screen.getByRole("combobox", { name: /Choose sections/ }), { target: { value: "1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add excerpt" }));
+  expect(screen.getByText(/1\/8 sources/)).toBeVisible();
+  expect(question).toHaveValue("Keep my question");
+  const preview = screen.getByText("Review the exact messages").closest("details")!;
+  expect(preview).toHaveTextContent("60 min");
+  expect(preview).not.toHaveTextContent("## Notes");
+});
+
+it("keeps the cut selection on cancellation and moves only after reviewing the relative links", async () => {
+  await openWorkspace([], true);
+  vi.mocked(docs.read).mockResolvedValue({ version: "1", text: "[guide](notes.md)" });
+  const move = vi.spyOn(docs, "move").mockResolvedValue();
+  fireEvent.contextMenu(screen.getByRole("treeitem", { name: "目录.md" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Cut" }));
+  async function paste() {
+    fireEvent.contextMenu(screen.getByRole("treeitem", { name: "合同" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Paste" }));
+    const prompt = await screen.findByRole("dialog", { name: "Review links before moving" });
+    expect(prompt).toHaveTextContent("目录.md · L1 → notes.md");
+    return within(prompt);
+  }
+  fireEvent.click((await paste()).getByText("Cancel"));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(move).not.toHaveBeenCalled();
+  fireEvent.click((await paste()).getByText("Move without changing links"));
+  await waitFor(() => expect(move).toHaveBeenCalledExactlyOnceWith(root, "目录.md", "合同/目录.md"));
+});
+
+it("reports partial trash and retries only the two remaining files after confirmation", async () => {
+  await openWorkspace([], false, ["b.md", "c.md"]);
+  const trash = vi.spyOn(docs, "trash").mockResolvedValueOnce().mockRejectedValueOnce("access").mockResolvedValue();
+  for (const name of ["目录.md", "b.md", "c.md"]) fireEvent.click(screen.getByRole("treeitem", { name }), { ctrlKey: true });
+  const confirm = async (count: number) => {
+    const name = "Move " + count + " Items to Trash";
+    fireEvent.click(screen.getByRole("button", { name }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name }));
+  };
+  await confirm(3);
+  await screen.findByText("Completed 1 · Failed 1 · Not attempted 1");
+  expect(trash).toHaveBeenCalledTimes(2);
+  await confirm(2);
+  await waitFor(() => expect(screen.queryByText(/Not attempted/)).toBeNull());
+  expect(trash.mock.calls.map(call => call[1])).toEqual(["b.md", "c.md", "c.md", "目录.md"]);
 });

@@ -15,6 +15,7 @@ export function useNativeTreeDrop(handlerRef: TreeDrop | undefined, list: RefObj
     const clear = () => {
       highlighted?.removeAttribute("data-tree-drop-active");
       root?.removeAttribute("data-tree-can-root");
+      root?.removeAttribute("data-tree-external");
       highlighted = root = undefined;
     };
     handlerRef.current = (event) => {
@@ -26,6 +27,7 @@ export function useNativeTreeDrop(handlerRef: TreeDrop | undefined, list: RefObj
       } else {
         root = container;
         root.dataset.treeCanRoot = "";
+        root.dataset.treeExternal = "";
         if (highlighted !== target?.highlight) {
           highlighted?.removeAttribute("data-tree-drop-active");
           highlighted = target?.highlight;
@@ -54,7 +56,7 @@ async function readDrop(file: File): Promise<SystemFile> {
   }
 }
 
-export function useSystemFiles(api: CodeReviewPlatform | undefined, visible: boolean, showCode: () => void) {
+export function useSystemFiles(api: CodeReviewPlatform | undefined, visible: boolean, showCode: () => void, docsVisible = false) {
   const treeDrop: TreeDrop = useRef(undefined);
   const [queue, setQueue] = useState<SystemFile[]>([]);
   const receive = useEffectEvent((files: SystemFile[], drop: boolean) => {
@@ -62,7 +64,10 @@ export function useSystemFiles(api: CodeReviewPlatform | undefined, visible: boo
     if (!drop) showCode();
     setQueue((current) => [...current, ...files]);
   });
-  const acceptDrop = useEffectEvent(() => visible && !document.querySelector("dialog[open], [aria-modal=true]"));
+  const dropWorkspace = useEffectEvent(() => {
+    if (document.querySelector("dialog[open], [aria-modal=true]")) return;
+    return visible ? "code" : docsVisible ? "docs" : undefined;
+  });
   const system = api?.systemFiles;
   useEffect(() => {
     if (!system) return;
@@ -87,16 +92,17 @@ export function useSystemFiles(api: CodeReviewPlatform | undefined, visible: boo
     }).catch(() => undefined);
     const stopDrop = system.listenDrop?.((event) => {
       if (disposed || (event.type !== "drop" && !treeDrop.current)) return;
-      if (!acceptDrop()) {
+      const workspace = dropWorkspace();
+      if (!workspace) {
         treeDrop.current?.({ type: "leave" });
         return;
       }
       // Only one consumer may take the native drop token.
-      if (treeDrop.current?.(event) || event.type !== "drop") return;
+      if (treeDrop.current?.(event) || event.type !== "drop" || workspace !== "code") return;
       enqueue(event.token ? system.take(event.token) : Promise.resolve([{ path: "", error: "limit" }]), true);
     }).catch(() => undefined);
     const drag = (e: DragEvent) => {
-      if (!acceptDrop() || !e.dataTransfer?.types.includes("Files")) return;
+      if (dropWorkspace() !== "code" || !e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.type === "drop") {

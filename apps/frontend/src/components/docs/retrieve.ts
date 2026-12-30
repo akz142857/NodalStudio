@@ -181,16 +181,8 @@ export async function retrieve(
         }
         const hits = sections(source, terms);
         if (hits.length) return hits;
-        if (names.has(path) && source.text.trim())
-          return [
-            {
-              ...source,
-              score: 1,
-              line: 1,
-              endLine: source.text.split("\n").length,
-              range: { from: 0, to: source.text.length },
-            },
-          ];
+        // A filename is a navigation hint only. Never infer consent for the entire file.
+        if (names.has(path)) return [];
       } catch {
         /* Keep other candidates when a file becomes unavailable. */
       }
