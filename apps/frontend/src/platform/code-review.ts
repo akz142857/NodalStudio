@@ -182,6 +182,25 @@ export interface CodeReviewDirectory {
 export type CodeReviewVersion = { state: "text"; text: string }
   | { state: "missing" | "binary" | "encoding" | "tooLarge" | "unreadable" };
 
+export interface CodeRoundFile {
+  path: string;
+  digest: string | null;
+  after: CodeReviewVersion;
+  before?: CodeReviewVersion | null;
+  beforeDigest?: string | null;
+  dirty: boolean;
+}
+
+export interface CodeRoundSnapshot {
+  head: string | null;
+  branch: string | null;
+  indexRevision: string;
+  revision: string;
+  limited: boolean;
+  diverged: boolean;
+  files: CodeRoundFile[];
+}
+
 export interface CodeStageHunk {
   id: string;
   oldStart: number;
@@ -357,6 +376,11 @@ export interface CodeReviewPlatform {
     addProjects(): Promise<CodePasteResult>;
   };
   changes(projectId: string): Promise<CodeReviewChanges>;
+  reviewRound?(this: void, projectId: string, input: {
+    previousHead?: string | null;
+    paths: string[];
+    metadataOnly?: boolean;
+  }): Promise<CodeRoundSnapshot>;
   gitRevision?(this: void, projectId: string): Promise<string>;
   subscribeWorkspaceChanges?(this: void, callback: (event: CodeWorkspaceChangeEvent) => void): Promise<() => void>;
   switchWorktree?(projectId: string, path: string): Promise<CodeReviewProject>;

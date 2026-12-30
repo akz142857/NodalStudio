@@ -290,6 +290,7 @@ const RESERVED_CODE_REVIEW_SCOPES = new Set<string>([
 
 const LEGACY_WORKSPACE_KEYS = new Set<string>([
   ...PREF_KEYS,
+  "nodalstudio.code-rounds.v1",
   ...Object.values(NAVIGATION_ORDER_KEYS).flatMap((key) => [key, `${key}:pending`]),
   "nodalstudio.db-workbench-tabs.v1",
   "nodalstudio.agents.providerSessions.v1",

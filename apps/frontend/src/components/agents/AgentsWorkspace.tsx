@@ -1,6 +1,7 @@
 import { defaultAgentTool, isNativeTool, requiresReadOnlyHandoff, supportsPipeline, supportsPipelineLead } from "../../platform/agent-engine-registry";
 export type { AgentPromptRequest } from "./agent-handoff";
-import { matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRequest, type DraftOrigin, type Receipt } from "./agent-handoff";
+import { matchesCommit, matchesReviewWorktree, matchWorktree, mergeAttachments, recoverAttachments, type AgentPromptRequest, type DraftOrigin, type Receipt } from "./agent-handoff";
+import { reportRoundRun, validateRoundAttachments } from "../code-view/code-review-rounds";
 import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { DOCS_CONTEXT_LIMIT } from "../docs/sources";
 import { useDocSuggestions } from "./use-doc-suggestions";
@@ -459,19 +460,11 @@ interface QueuedTurnContext {
   database?: { sourceId: string; compiled: CompiledAgentDbContext; lookup: boolean; fullSchema: boolean };
 }
 
-function matchesCommit(head: string | null, expected: string) {
-  if (!head) return false;
-  const actual = head.toLowerCase();
-  const fixed = expected.toLowerCase();
-  return actual === fixed || (/^[a-f0-9]{7,40}$/.test(actual) && /^[a-f0-9]{7,40}$/.test(fixed)
-    && (actual.startsWith(fixed) || fixed.startsWith(actual)));
-}
-
 function pullRequestHead(ref?: GitHubExternalRef | null) {
   return ref?.kind === "pr" ? ref.headSha ?? null : null;
 }
 
-function runReceiptState(result: QueuedTurnResult | undefined): Receipt["state"] {
+function runReceiptState(result: QueuedTurnResult | undefined) {
   return result === "completed" || result === "uncertain" ? result
     : result === "stopped" || result === "superseded" ? "stopped" : "failed";
 }
@@ -3017,13 +3010,18 @@ export function AgentsWorkspace({
         return;
       }
 
-      updateSessionGitHubTaskMeta(targetSessionKey, source === "github-task" ? {
-        repoKey: targetRepoKey,
-        taskId: taskId ?? null,
-        taskRevision,
-        interactionMode: interactionMode ?? "develop",
-        ...(resolvedExternalRef ? { externalRef: resolvedExternalRef } : {}),
-      } : null);
+      // Adding review feedback to a pending PR draft must retain its read-only
+      // mode and pinned revision, including PRs without a local task.
+      const hasReview = (merged ?? attachmentsBySession[targetSessionKey])?.some(item => item.kind === "code_review_batch");
+      if (source === "github-task" || !hasReview) {
+        updateSessionGitHubTaskMeta(targetSessionKey, source === "github-task" ? {
+          repoKey: targetRepoKey,
+          taskId: taskId ?? null,
+          taskRevision,
+          interactionMode: interactionMode ?? "develop",
+          ...(resolvedExternalRef ? { externalRef: resolvedExternalRef } : {}),
+        } : null);
+      }
       if (merged) {
         setAttachmentsBySession((prev) => ({ ...prev, [targetSessionKey]: merged }));
       }
@@ -4218,6 +4216,8 @@ Task: `
     const submittedAttachments = queued?.attachments ?? (params.consumeComposerDraft && !params.compareBaseCommit
       ? params.composerDraft?.attachments ?? attachmentsBySession[submittedDraftKey] ?? []
       : []);
+    const reviewAttachments = submittedAttachments.filter(item => item.kind === "code_review_batch");
+    const hasRound = reviewAttachments.some(item => item.meta.roundId !== undefined);
     const docAttachments = submittedAttachments.filter(item=>item.kind==="docs");
     if (docAttachments.length && (queued || !params.reviewedDocsPrompt || docAttachments.some(item =>
       item.meta.sessionKey !== submittedDraftKey || item.meta.worktree !== effectiveWorktreePath ||
@@ -4358,12 +4358,24 @@ Task: `
     });
     if (repoKeyRef.current === turnRepoKey) setRuns((prev) => [...prev, initialRun]);
     let waitingForCliResult = false;
+    let roundAccepted = false;
     let turnResult: QueuedTurnResult = "failed";
     let preflightFailure: QueuePauseReason | undefined;
     let providerCompleted = false;
+    function rejectReview(error: unknown): never {
+      preflightFailure = "reference";
+      const cause = error instanceof Error ? error.message : "";
+      const reason = t(cause === "unsaved" ? "codeReview.round.unsaved"
+        : cause === "storage" ? "codeReview.round.storage" : "codeReview.roundEvidence.changed");
+      if (queued && isCurrentWorkspace() && repoKeyRef.current === turnRepoKey) showToast(reason, "error");
+      throw new Error(reason);
+    }
     const recoveryDraftKey = () => newDraftKey && runBindings.current.has(runId) ? `${repoKey}:session:${liveId}` : submittedDraftKey;
     function restoreHandoff() {
       const key = recoveryDraftKey();
+      if (reviewAttachments.length && turnGitHubMeta) {
+        setGithubTaskMetaBySession(previous => previous[key] ? previous : { ...previous, [key]: turnGitHubMeta });
+      }
       if (submittedOrigins?.length) setHandoffBySession(prev => ({
         ...prev, [key]: [...submittedOrigins, ...(prev[key] ?? [])],
       }));
@@ -4422,7 +4434,7 @@ Task: `
           throw new Error(t("agentsWorkspace.references.unavailable"));
         }
       }
-      if (turnTaskId && (conversation?.taskId || queued)) {
+      if (turnTaskId && (conversation?.taskId || queued || hasRound)) {
         turnTask = await findSessionTask(turnProjectRoot, turnTask?.repoKey ?? turnRepoKey, turnTaskId, conversation?.localSessionId);
         if (!turnTask) {
           preflightFailure = "worktree";
@@ -4503,7 +4515,7 @@ Task: `
         input.localSessionId = saved.localSessionId;
         if (!conversation && !queued && !turnTaskId && !params.handoffId && !params.reviewHandoff
           && !params.compareRunId && !params.backgroundProjectPath && !turnDbSourceId && !enableBrowserMcp
-          && !isLeadOrchestrated && !docAttachments.length && effectiveCliSandbox !== "full_access"
+          && !isLeadOrchestrated && !docAttachments.length && !reviewAttachments.length && effectiveCliSandbox !== "full_access"
           && !stopRequested.current.has(requestId)) {
           prepareAgentChat(turnProjectRoot, saved.localSessionId, requestId, effectiveTurnTool, launchOptions, codexPilot);
         }
@@ -4623,10 +4635,60 @@ Task: `
           throw new Error(t("docs.changed"));
         }
       }
+      // Validate what actually survived the confirmation and queue editor. An origin
+      // can outlive a removed attachment, and earlier queue checks can already be stale.
+      if (reviewAttachments.length) {
+        const worktreePath = conversation?.worktreePath ?? effectiveWorktreePath;
+        const legacy = reviewAttachments.filter(item => item.meta.roundId === undefined);
+        try {
+          if (!matchesReviewWorktree(effectiveWorktreePath, worktreePath, changesQuery.data?.git?.worktrees ?? [])) {
+            throw new Error("stale");
+          }
+          if (hasRound && turnTask) {
+            const current = await findSessionTask(turnProjectRoot, turnRepoKey, turnTask.id);
+            if (!current || current.repoKey !== turnTask.repoKey || current.revision !== turnTask.revision
+              || current.interactionMode !== turnTask.interactionMode || !current.deviceWorktreePath
+              || worktreePathKey(current.deviceWorktreePath) !== worktreePathKey(worktreePath)
+              || (turnGitHubMeta?.taskId && (turnGitHubMeta.taskId !== current.id
+                || (turnGitHubMeta.taskRevision != null && turnGitHubMeta.taskRevision !== current.revision)))) {
+              throw new Error("stale");
+            }
+          }
+          if (legacy.length) {
+            const checkout = await computeWorkspaceDiffFingerprint(worktreePath);
+            if (checkout.issue || checkout.fingerprint === "unavailable" || legacy.some(({ meta }) =>
+              (meta.worktreePath && worktreePathKey(meta.worktreePath) !== worktreePathKey(worktreePath))
+              || (meta.headSha && !matchesCommit(checkout.headCommit, meta.headSha))
+              || (meta.diffFingerprint && meta.diffFingerprint !== checkout.fingerprint))) {
+              throw new Error("stale");
+            }
+          }
+          if (hasRound) await validateRoundAttachments(submittedAttachments, codeReview, {
+            repoKey: turnRepoKey, worktreePath, taskId: turnTask?.id, taskRevision: turnTask?.revision, runId,
+          });
+        } catch (error) {
+          rejectReview(error);
+        }
+        if (!queued && (repoKeyRef.current !== turnRepoKey || queueEnvironment.current.remoteAiBlocked || !agentsMountedRef.current)) {
+          preflightFailure = queueEnvironment.current.remoteAiBlocked ? "authorization" : "worktree";
+          throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
+        }
+        preflightFailure = stopRequested.current.has(requestId) ? "stopped" : queued?.canStart();
+        if (preflightFailure) throw new Error(t(`agentsWorkspace.queue.pause.${preflightFailure}`));
+      }
       if (!isCurrentWorkspace()) return;
+      if (hasRound) {
+        try {
+          reportRoundRun(submittedAttachments, runId, "accepted");
+          roundAccepted = true;
+        } catch (error) {
+          rejectReview(error);
+        }
+      }
       waitingForCliResult = true;
-      if (params.onDispatchStatus || submittedOrigins?.length) {
-        const report = (state: Receipt["state"]) => {
+      if (params.onDispatchStatus || submittedOrigins?.length || roundAccepted) {
+        const report = (state: "accepted" | "started") => {
+          if (roundAccepted && state === "started") reportRoundRun(submittedAttachments, runId, state);
           params.onDispatchStatus?.(state);
           for (const origin of submittedOrigins ?? []) onPromptReceipt?.({ id: origin.id, state, detail: params.session.label });
         };
@@ -4767,7 +4829,7 @@ Task: `
       const capturedThinking = (liveSnapshotOnErr?.thinkingText ?? "").trim() || null;
       const capturedTools = liveSnapshotOnErr?.toolsUsed ?? [];
       const durationMs = Math.max(0, Date.now() - turnStartedAtMs);
-      const deliveryUnknown = (Boolean(queued) && providerCompleted) || (waitingForCliResult && (useIndex || Boolean(queueKey))
+      const deliveryUnknown = ((Boolean(queued) || roundAccepted) && providerCompleted) || (waitingForCliResult && (useIndex || Boolean(queueKey))
         && /stream_failed|timeout|network|connection.*(lost|closed)|channel.*closed/i.test(String(error)));
       const interruptedForSend = interruptToSendRequested.current.has(requestId);
       turnResult = interruptedForSend
@@ -4800,7 +4862,7 @@ Task: `
       });
       if (!queued && !params.compareBaseCommit && !params.handoffId && !params.backgroundProjectPath && !interruptedForSend) {
         restoreReferences();
-        if (preflightFailure === "review" && turnGitHubMeta) {
+        if (preflightFailure === "review" && !reviewAttachments.length && turnGitHubMeta) {
           const key = recoveryDraftKey();
           setGithubTaskMetaBySession(previous => previous[key] ? previous : { ...previous, [key]: turnGitHubMeta });
         }
@@ -4811,6 +4873,7 @@ Task: `
       return turnResult;
     } finally {
       pendingStarts.current.delete(requestId);
+      if (isCurrentWorkspace() && roundAccepted) reportRoundRun(submittedAttachments, runId, runReceiptState(turnResult));
       if (isCurrentWorkspace() && submittedOrigins?.length) {
         const state = runReceiptState(turnResult);
         for (const origin of submittedOrigins) onPromptReceipt?.({ id: origin.id, state, detail: params.session.label });
@@ -5840,13 +5903,6 @@ Task: `
         if (fixedCommit && !matchesCommit(checkout.headCommit, fixedCommit)) return "review";
         const referenceIssue = await validateComposerReferences(message.references, worktree);
         if (referenceIssue) return referenceIssue;
-        for (const attachment of message.attachments) {
-          if (attachment.kind !== "code_review_batch") continue;
-          const { worktreePath, headSha, diffFingerprint } = attachment.meta;
-          if ((worktreePath && worktreePathKey(worktreePath) !== worktreePathKey(worktree))
-            || (headSha && !matchesCommit(checkout.headCommit, headSha))
-            || (diffFingerprint && diffFingerprint !== checkout.fingerprint)) return "reference";
-        }
         const blockedAfterValidation = canStart();
         if (blockedAfterValidation) return blockedAfterValidation;
 
@@ -7173,6 +7229,7 @@ Task: `
                           <div className="agents-composer-attachments">
                             {activeAttachments.map((item) => {
                               const isExpanded = expandedAttachmentId === item.id;
+                              const trackedReview = item.kind === "code_review_batch" && item.meta.roundId !== undefined;
                               return (
                                 <div key={item.id} className="agents-composer-attachment-card" data-expanded={isExpanded ? "true" : "false"}>
                                   <div className="agents-composer-attachment-bar">
@@ -7235,13 +7292,15 @@ Task: `
                                   </div>
                                   {isExpanded && (
                                     <div className="agents-composer-attachment-preview">
+                                      {trackedReview && <small>{t("codeReview.roundEvidence.frozen")}</small>}
                                       <textarea
                                         className="agents-composer-attachment-editor"
                                         rows={Math.min(5, Math.max(2, item.excerpt.split("\n", 5).length))}
                                         aria-label={item.title}
                                         value={item.excerpt}
-                                        readOnly={item.kind === "docs"}
+                                        readOnly={item.kind === "docs" || trackedReview}
                                         onChange={(event) => {
+                                          if (trackedReview || item.kind === "docs") return;
                                           const nextExcerpt = event.currentTarget.value;
                                           setAttachmentsBySession((prev) => ({
                                             ...prev,

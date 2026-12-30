@@ -47,6 +47,8 @@ import { PythonDebugPanel } from "./PythonDebugPanel";
 import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
+import { CodeRoundAccess } from "./CodeRoundAccess";
+import { readRounds } from "./code-round-store";
 import { CodeReviewCommentsPanel } from "./CodeReviewCommentsPanel";
 import { branchScopeKey, prReviewKey } from "./code-review-scope";
 import type { CodeReviewAgentHandoffPayload } from "../agents/agent-draft-attachments";
@@ -3497,6 +3499,12 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     lastObservedHeadRef.current = { projectKey: project.key, head: headSha };
     if (!headChanged && !baselineAdvanced) return;
     const activePaths = new Set(allScoped.map((entry) => entry.path));
+    // A commit can remove a pending repair from Git's list. Only a reviewer
+    // can close feedback that belongs to a retained round.
+    if (changes.data.limited) return;
+    for (const round of readRounds()) {
+      if (round.reviewKey === project.key) for (const item of round.items) activePaths.add(item.path);
+    }
     archiveCommittedReviewNotes(project.key, activePaths, headSha);
     archiveCommittedLineComments(project.key, activePaths, headSha);
   }, [allScoped, branchView, changes.data, changes.isPending, historical, project.baseline, project.key]);
@@ -3573,6 +3581,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     [activePrDiff, prDiffFilesQuery.data?.files],
   );
 
+  const prEvidence = activePrDiff ? `pr:${activePrDiff.number}:${activePrDiff.baseSha}:${activePrDiff.headSha}` : undefined;
   const prDiffChanges = useMemo<CodeReviewChange[]>(
     () =>
       prDiffEntries
@@ -3582,10 +3591,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           kind: mapPrDiffStatus(entry.status),
           staged: false,
           indexOnly: false,
-          evidence: activePrDiff ? `pr:${activePrDiff.number}:${activePrDiff.baseSha}:${activePrDiff.headSha}` : null,
+          evidence: prEvidence ?? null,
         }))
         .sort((left, right) => compareRelativePaths(left.path, right.path)),
-    [activePrDiff, prDiffEntries],
+    [prEvidence, prDiffEntries],
   );
 
   const prDiffEntryByPath = useMemo(() => {
@@ -3691,6 +3700,19 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     [git?.worktrees],
   );
   const currentWorktreePath = currentWorktree?.path ?? null;
+  const roundWatchKey = useMemo(() => JSON.stringify([git?.head, indexRevision, impactRevision]), [git?.head, indexRevision, impactRevision]);
+  const roundContext = useMemo(() => {
+    if (!api.reviewRound || !git || !currentWorktreePath) return;
+    const matches = activeContextTasks.filter(task => task.stage !== "done" && inCheckout(task, stableRepoKey, currentWorktreePath));
+    const task = matches.find(item => item.id === activeTask?.id) ?? (matches.length === 1 ? matches[0] : undefined);
+    const ref = task?.externalRef;
+    const linked = !activePrDiff || (ref && matchesRepoCoordinates(ref.host, ref.owner, ref.repo, activePrDiff)
+      && (ref.kind === "pr" ? ref.number : ref.linkedPrNumber) === activePrDiff.number);
+    return { api, projectKey: project.key, projectId: project.id, repoKey: stableRepoKey, path: currentWorktreePath,
+      branch: git.branch, indexRevision: git.indexRevision, base: activePrDiff?.baseSha ?? branchView?.base,
+      prKey: activePrDiff ? prReviewKey(project.key, activePrDiff) : undefined, prHead: activePrDiff?.headSha, prEvidence,
+      taskId: linked ? task?.id : undefined, taskRevision: linked ? task?.revision : undefined, historical };
+  }, [api, project, stableRepoKey, git, currentWorktreePath, activeTask, activeContextTasks, activePrDiff, prEvidence, branchView, historical]);
 
   const currentManagedWorktree = useMemo(() => {
     if (currentWorktree?.primary) return null;
@@ -4610,6 +4632,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           aria-label={view === "files" ? t("codeReview.projectFiles") : viewLabels[view]} hidden={!sidebarOpen}
           aria-keyshortcuts={view === "files" && pasteFinderFiles ? "Meta+C Meta+V Meta+A" : undefined}
           onKeyDown={receiveFinderPaste} onPaste={receiveFinderPaste}>
+          {reviewing && roundContext && <CodeRoundAccess context={roundContext} tasks={activeContextTasks}
+            projectPath={savedProjectPath ?? roundContext.path} onSend={onSendAttachmentToAgent}
+            watchKey={roundWatchKey} onCopy={copy} />}
           <CodeTasksPanel
             projectId={project.id}
             repoKey={stableRepoKey}
@@ -4662,6 +4687,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           : view === "comments" ? <CodeReviewCommentsPanel
             key={commentsReviewKey}
             reviewKey={commentsReviewKey}
+            roundContext={roundContext}
             legacyComments={legacyComments}
             reviewNotes={projectReviewNotes}
             lineCommentsByPath={projectLineComments}

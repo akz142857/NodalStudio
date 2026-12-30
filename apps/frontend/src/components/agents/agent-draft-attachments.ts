@@ -20,6 +20,7 @@ export interface TerminalEvidenceMeta {
 }
 
 export interface CodeReviewBatchMeta {
+  roundId?: string;
   reviewKey: string;
   worktreePath?: string | null;
   changesView: "local" | "branch" | "pr";

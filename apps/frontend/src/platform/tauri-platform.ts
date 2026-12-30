@@ -180,6 +180,7 @@ export class TauriPlatform implements NodalStudioPlatform {
       addProjects: () => invoke("paste_code_review_projects"),
     },
     changes: (projectId) => invoke("refresh_code_review", { projectId }),
+    reviewRound: (projectId, input) => invoke("code_review_round", { projectId, input }),
     gitRevision: (projectId) => invoke("code_review_git_revision", { projectId }),
     subscribeWorkspaceChanges: (callback) =>
       listen<CodeWorkspaceChangeEvent>("code-review:workspace-changed", (event) => callback(event.payload)),

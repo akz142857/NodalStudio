@@ -29,6 +29,7 @@ import {
   saveAgentRole,
 } from "../code-view/agents/agent-storage";
 import * as compareStorage from "./compare/compare-run";
+import * as reviewRounds from "../code-view/code-review-rounds";
 import { buildInteractiveCliCommand } from "./agent-cli-command";
 import { ALL_AVATAR_PORTRAIT_REGISTRY, HIDDEN_AVATAR_PORTRAIT_REGISTRY } from "./avatar";
 import { AgentsWorkspace, type AgentPromptRequest } from "./AgentsWorkspace";
@@ -652,6 +653,156 @@ describe("AgentsWorkspace Agent Roster", () => {
       directory: () => Promise.resolve({ entries: [], limited: false }), file: vi.fn(),
     };
   }
+
+  function reviewPrompt(roundId?: string, headSha = "review-head"): AgentPromptRequest {
+    return { id: 88, source: "code-comments", deliveryMode: "attach", prompt: "Review attached comments",
+      worktreePath: "/tmp/review", attachments: [{
+        kind: "code_review_batch", id: "review-comments", title: "Repair comments", excerpt: "app.ts:2 — Check bounds",
+        truncated: false, redactedCount: 0, meta: { roundId, reviewKey: "repo-review", changesView: "local",
+          worktreePath: "/tmp/review", headSha, diffFingerprint: "task-file-diff", filePaths: ["app.ts"],
+          commentIds: ["comment"], staleCount: 0 },
+      }] };
+  }
+
+  async function confirmReviewPrompt(remove = false) {
+    const input = await screen.findByRole("textbox", { name: "Message" });
+    await screen.findByText("Repair comments");
+    fireEvent.change(input, { target: { value: "Fix the reported issue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const review = within(await screen.findByRole("dialog", { name: "Review before sending" }));
+    if (remove) fireEvent.click(review.getByRole("button", { name: "Remove Repair comments" }));
+    fireEvent.click(review.getByRole("button", { name: "Confirm and send" }));
+    return input;
+  }
+
+  it.each(["legacy", "missing round"])("restores the draft and stops before CLI launch on %s drift", async mode => {
+    renderWorkspace({ codeReview: reviewProject(), promptRequest: mode === "legacy"
+      ? reviewPrompt(undefined, "old-head") : reviewPrompt("missing") });
+    const input = await confirmReviewPrompt();
+    expect((await screen.findAllByText(/return to Code to send the comments again/i))[0]).toBeVisible();
+    expect(input).toHaveValue("Fix the reported issue");
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(within(await screen.findByRole("dialog", { name: "Review before sending" })).getByText("Repair comments")).toBeVisible();
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("checks a queued round at delivery time and leaves it paused with its attachment when the review changed", async () => {
+    const client = new QueryClient();
+    const api = reviewProject();
+    const view = (request?: AgentPromptRequest) => <QueryClientProvider client={client}>
+      <AgentsWorkspace codeReview={api} promptRequest={request} />
+    </QueryClientProvider>;
+    let finish!: () => void;
+    driverMocks.runAgentCliTurn.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ content: "Ready", exitCode: 0, completedAt: new Date().toISOString() });
+    }));
+    const validate = vi.spyOn(reviewRounds, "validateRoundAttachments").mockRejectedValue(new Error("changed"));
+    const report = vi.spyOn(reviewRounds, "reportRoundRun").mockImplementation(() => {});
+    try {
+      const ui = render(view());
+      const input = await screen.findByPlaceholderText(/Message Codex/);
+      fireEvent.change(input, { target: { value: "Initial change" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledOnce());
+      ui.rerender(view(reviewPrompt("queued-round")));
+      await screen.findByText("Repair comments");
+      fireEvent.change(input, { target: { value: "Repair when finished" } });
+      fireEvent.click(screen.getByRole("button", { name: "More send options" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Add to Queue" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Confirm and queue" }));
+      expect(validate).not.toHaveBeenCalled();
+      await act(() => { finish(); return Promise.resolve(); });
+      const queue = within(await screen.findByRole("region", { name: "Queued messages" }));
+      expect(await queue.findByText(/edit the queued message/i)).toBeVisible();
+      expect(queue.getByText("Repair when finished")).toBeVisible();
+      expect(validate).toHaveBeenCalledOnce();
+      expect(report).not.toHaveBeenCalled();
+      expect(driverMocks.runAgentCliTurn).toHaveBeenCalledOnce();
+    } finally {
+      validate.mockRestore();
+      report.mockRestore();
+    }
+  });
+
+  it.each(["storage", "stale"])("keeps the draft and never launches when claiming the batch fails (%s)", async error => {
+    const validate = vi.spyOn(reviewRounds, "validateRoundAttachments").mockResolvedValue(undefined);
+    const report = vi.spyOn(reviewRounds, "reportRoundRun").mockImplementation(() => { throw new Error(error); });
+    try {
+      renderWorkspace({ codeReview: reviewProject(), promptRequest: reviewPrompt("already-sent") });
+      const input = await confirmReviewPrompt();
+      const expected = error === "storage" ? /check local storage and retry/i : /return to Code to send the comments again/i;
+      expect((await screen.findAllByText(expected))[0]).toBeVisible();
+      expect(input).toHaveValue("Fix the reported issue");
+      expect(report.mock.calls.map(call => call[2])).toEqual(["accepted"]);
+      expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+    } finally {
+      validate.mockRestore();
+      report.mockRestore();
+    }
+  });
+
+  it.each(["attached", "removed"])("binds receipts only to submitted review attachments (%s)", async mode => {
+    const validate = vi.spyOn(reviewRounds, "validateRoundAttachments").mockResolvedValue(undefined);
+    const report = vi.spyOn(reviewRounds, "reportRoundRun").mockImplementation(() => {});
+    const request = reviewPrompt("round-1");
+    const codeReview = reviewProject();
+    try {
+      driverMocks.runAgentCliTurn.mockImplementationOnce((input: RunAgentCliTurnInput) => {
+        for (const receive of driverMocks.cliTurnListeners) {
+          receive({ requestId: input.requestId, kind: "delta", text: "running" });
+        }
+        return Promise.resolve({ content: "Done", exitCode: 0, completedAt: new Date().toISOString() });
+      });
+      renderWorkspace({ codeReview, promptRequest: request });
+      await confirmReviewPrompt(mode === "removed");
+      await waitFor(async () => expect((await listAgentRuns("repo-review")).at(0)?.status).toBe("completed"));
+      expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1);
+      if (mode === "removed") {
+        expect(validate).not.toHaveBeenCalled();
+        expect(report).not.toHaveBeenCalled();
+      } else {
+        const runId = (await listAgentRuns("repo-review"))[0].id;
+        expect(validate).toHaveBeenCalledWith(request.attachments, codeReview,
+          expect.objectContaining({ repoKey: "repo-review", worktreePath: "/tmp/review", runId }));
+        expect(report.mock.calls).toEqual(["accepted", "started", "completed"].map(state => [request.attachments, runId, state]));
+      }
+    } finally {
+      validate.mockRestore();
+      report.mockRestore();
+    }
+  });
+
+  it("keeps a pending read-only PR draft pinned with no task ID when a tracked batch is attached", async () => {
+    const validate = vi.spyOn(reviewRounds, "validateRoundAttachments").mockResolvedValue(undefined);
+    const report = vi.spyOn(reviewRounds, "reportRoundRun").mockImplementation(() => {});
+    const client = new QueryClient();
+    const api = reviewProject();
+    const view = (request: AgentPromptRequest) => <QueryClientProvider client={client}>
+      <AgentsWorkspace codeReview={api} promptRequest={request} />
+    </QueryClientProvider>;
+    try {
+      driverMocks.runAgentCliTurn.mockResolvedValueOnce({ content: "Failed", exitCode: 1, completedAt: new Date().toISOString() });
+      const ui = render(view({ id: 87, source: "github-task", prompt: "Audit PR", taskId: null, interactionMode: "review",
+        worktreePath: "/tmp/review", externalRef: { provider: "github", host: "github.com", repoId: "acme/repo",
+          owner: "acme", repo: "repo", kind: "pr", number: 1, headSha: "review-head", url: "https://github.com/acme/repo/pull/1" } }));
+      expect(await screen.findByText("Read-Only Review")).toBeVisible();
+      ui.rerender(view(reviewPrompt("round")));
+      await screen.findByText("Repair comments");
+      expect(screen.getByText("Read-Only Review")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+      expect(screen.getByRole("textbox", { name: "Repair comments" })).toHaveAttribute("readonly");
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Confirm and send" }));
+      await waitFor(() => expect(report.mock.calls.map(call => call[2])).toEqual(["accepted", "failed"]));
+      expect(driverMocks.runAgentCliTurn).toHaveBeenCalledWith(expect.objectContaining({ cliSandbox: "plan_readonly" }));
+      expect(screen.getByText("Read-Only Review")).toBeVisible();
+      expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("Audit PR");
+    } finally {
+      validate.mockRestore();
+      report.mockRestore();
+    }
+  });
 
   it.each(["CLI success", "CLI failure", "final diff"])("discards late %s and provider sessions after a workspace reset", async (stage) => {
     let release!: () => void;
