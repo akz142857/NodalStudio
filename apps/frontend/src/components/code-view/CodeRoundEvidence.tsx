@@ -39,6 +39,7 @@ function testResult(
     || !handoff.worktreePath || worktreePathKey(handoff.worktreePath) !== worktreePathKey(path)
     || worktreePathKey(plan.worktreePath) !== worktreePathKey(path)
     || handoff.phase === "stale" || handoff.phase === "cancelled" || handoff.taskCancelled || plan.taskCancelled
+    || (plan.taskRevision !== undefined && plan.taskRevision !== task.revision)
     || !matchesPipelineSubmission(plan, runs, handoff)) return "stale";
 
   // A specialist verdict, baseline check or an earlier attempt is never proof of this test run.
@@ -58,7 +59,7 @@ function testResult(
     ? "passed" : "missing";
 }
 
-function ProjectTests(props: Bound) {
+export function ProjectTests(props: Bound & { delivery?: boolean }) {
   const { t } = useI18n();
   const { task, repoKey, projectPath } = props;
   const runtime = useQuery({
@@ -84,7 +85,8 @@ function ProjectTests(props: Bound) {
     : testResult(props, plan, runs, handoff.data);
   const attempt = runs.find(run => run.stepId === "project-tests" && run.engine === "local_test");
   return <p role="status">
-    {t(`codeReview.roundEvidence.${status}`)}
+    {props.delivery && (status === "unavailable" || status === "missing")
+      ? t("codeDelivery.testMissing") : t(`codeReview.roundEvidence.${status}`)}
     {(status === "passed" || status === "failed") && attempt &&
       <> · {t("codeReview.roundEvidence.attempt", { count: attempt.attempt })}</>}
   </p>;

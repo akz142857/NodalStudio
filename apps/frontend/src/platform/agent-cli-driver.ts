@@ -217,6 +217,7 @@ export interface ProjectContextTurnBinding {
 }
 
 export interface RunAgentCliTurnInput {
+  taskBinding?: { repoKey: string; id: string; revision: number; deviceWorktreePath: string; projectPath: string };
   discussionOnly?: boolean;
   discussionRepo?: string;
   proposalStage?: boolean;

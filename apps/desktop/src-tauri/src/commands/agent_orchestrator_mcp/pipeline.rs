@@ -341,6 +341,15 @@ impl Execution {
 }
 
 impl ProcessLaunch<'_> {
+    async fn verify_task_checkout(&self, app: &AppHandle, checkout: &Path) -> Result<(), String> {
+        let records = app
+            .state::<crate::github::GitHubState>()
+            .list_managed_worktrees(&self.execution.submission.repo_key)
+            .await?;
+        // The project queue accepts development tasks only, including review/test steps.
+        crate::commands::agent_cli_driver::verify_managed_checkout(checkout, &records, false)
+    }
+
     #[cfg(unix)]
     pub(crate) fn worker_run_id(&self) -> &str {
         &self.execution.run_id
@@ -507,6 +516,7 @@ impl ProcessLaunch<'_> {
             None => return Err("claim_changed::The run claim is no longer active.".into()),
         }
         execution.check_task().await?;
+        self.verify_task_checkout(app, checkout).await?;
         let identity = checkout_identity(
             app,
             &execution.project_path,
@@ -538,6 +548,7 @@ impl ProcessLaunch<'_> {
             return Err("cancelled::The pipeline step was cancelled.".into());
         }
         execution.check_task().await?;
+        self.verify_task_checkout(app, checkout).await?;
         let identity = checkout_identity(
             app,
             &execution.project_path,

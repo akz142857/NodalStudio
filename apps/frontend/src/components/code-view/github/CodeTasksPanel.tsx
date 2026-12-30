@@ -730,9 +730,10 @@ export function CodeTasksPanel({
   }, [localTasks]);
 
   const worktreesByExternalKey = useMemo(() => {
-    const map = new Map<string, GitHubManagedWorktreeRecord>();
+    const map = new Map<string, GitHubManagedWorktreeRecord | null>();
     for (const wt of managedWorktrees) {
-      map.set(wt.externalKey.toLowerCase(), wt);
+      const key = wt.externalKey.toLowerCase();
+      map.set(key, map.has(key) ? null : wt);
     }
     return map;
   }, [managedWorktrees]);
@@ -1378,7 +1379,7 @@ export function CodeTasksPanel({
                   const itemKey = makeGitHubItemKey(item.host, item.owner, item.repo, item.kind, item.number);
                   const deltaKind = listSync.deltas[itemKey]?.kind;
                   const hasLocalTask = localTaskKeys.has(extKey);
-                  const worktree = worktreesByExternalKey.get(extKey.toLowerCase());
+                  const worktree = worktreesByExternalKey.get(extKey.toLowerCase()) ?? undefined;
                   const checkTone = normalizeGitHubCheckTone(item.checkState);
                   const checkLabel = checkTone ? checkStatusLabel(checkTone) : undefined;
                   const linkedPrLabel =

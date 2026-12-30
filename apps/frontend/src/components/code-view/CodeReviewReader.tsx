@@ -1,5 +1,6 @@
 import type { CodeEditStore } from "./code-edit-store";
 import { codeProjectChanging } from "./code-project-change";
+import { CodeSideBySide } from "./CodeSideBySide";
 import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
@@ -776,6 +777,9 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
 
   return <>
     <FileReaderToolbar viewSwitcher={viewSwitcher} heading={heading} editor={editor} copy={onCopy} text={fallbackCopy ?? text}>
+        {!editable && language && normalizedOriginal !== undefined && normalizedOriginal !== normalizedText &&
+          <CodeSideBySide path={path} before={normalizedOriginal} after={normalizedText} language={language}
+            theme={sourceTheme} comparison={comparison} onReturn={line => goToReaderLine(line, "center")} />}
         {(changes.length > 0 || (original !== undefined && original !== text)) && <div className="code-review-change-actions">
           <IconButton icon="chevronUp" className="code-review-tool" label={t("codeReview.previous")}
             onClick={() => goToChange("previous")} />

@@ -60,7 +60,7 @@ export function useCodeDatabaseReview(options: Options) {
   const reason = unavailable(options);
   const binding = JSON.stringify([projectId, snapshot?.sourceId, snapshot?.id, profile?.updatedAt, parent?.id, parent?.updatedAt, environment, reason]);
   const bridge: Bridge | undefined = api && snapshot && projectId ? {
-    api, snapshot, binding, lookup: name => lookup(snapshot, name),
+    api, snapshot, binding, sourceLabel: profile?.displayName, lookup: name => lookup(snapshot, name),
     open(origin, table, column) {
       if (mode !== "code" || !origin.current() || origin.projectId !== projectId
         || lookup(snapshot, targetName(table)) !== table

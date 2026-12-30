@@ -62,6 +62,9 @@ export function CodeAgentDispatchModal({
   const isPr = detail.item.kind === "pr";
   const existingWorktreePath =
     existingLocalTask?.deviceWorktreePath ?? managedWorktree?.worktreePath ?? null;
+  const binding = JSON.stringify([existingLocalTask?.id, existingLocalTask?.revision, existingWorktreePath]);
+  const [openedBinding] = useState(binding);
+  const bindingChanged = openedBinding !== binding;
 
   const [prepareWorktree, setPrepareWorktree] = useState(!existingWorktreePath);
   const [baseRef, setBaseRef] = useState(defaultBaseBranch || "main");
@@ -107,7 +110,7 @@ export function CodeAgentDispatchModal({
     : t("codeReview.tasks.dispatchModalTitleIssue", { number: detail.item.number });
 
   const canSubmit =
-    busyMode === null &&
+    busyMode === null && !bindingChanged &&
     (Boolean(existingWorktreePath) ||
       !prepareWorktree ||
       isPr ||
@@ -294,11 +297,11 @@ export function CodeAgentDispatchModal({
           </div>
         )}
 
-        {errorMessage && (
+        {(errorMessage || (bindingChanged && !busyMode)) && (
           <div className="code-tasks-banner" data-tone="danger" role="alert">
             <ActionIcon name="warning" />
             <div className="code-tasks-banner-body">
-              <span>{errorMessage}</span>
+              <span>{errorMessage || t("codeParallel.stale")}</span>
             </div>
           </div>
         )}

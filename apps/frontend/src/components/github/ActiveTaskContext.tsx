@@ -10,6 +10,8 @@ import {
 } from "react";
 import { openPlatformExternalUrl, sanitizeExternalHttpUrl } from "../../platform/open-external-url";
 import type { PipelineDraftPrProof } from "../../platform/agent-pipeline";
+import { worktreePathKey } from "../agents/worktree-path-key";
+import { taskRefKey } from "../code-view/code-parallel";
 import {
   AGENT_RECORDS_CHANGED_EVENT,
   listAgentTasks,
@@ -23,6 +25,7 @@ const DISMISSED_SENTINEL = "__dismissed__";
 export interface ActiveTaskContextValue {
   tasks: AgentTaskRecord[];
   activeTask: AgentTaskRecord | null;
+  explicitTaskId?: string | null;
   setActiveTaskId: (id: string | null) => void;
   selectTask: (task: AgentTaskRecord) => void;
   attachModelEvidence: (markdown: string, summaryLabel?: string, comparison?: TaskSchemaComparison) => Promise<void>;
@@ -100,7 +103,14 @@ function findAutoSelectedTask(tasks: readonly AgentTaskRecord[]): AgentTaskRecor
   const openLinked = tasks
     .filter((task) => Boolean(task.externalRef) && task.stage !== "done")
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return openLinked[0] ?? null;
+  const latest = openLinked[0];
+  if (!latest?.externalRef) return null;
+  const key = taskRefKey(latest.externalRef);
+  const path = worktreePathKey(latest.deviceWorktreePath ?? "");
+  const ambiguous = tasks.some(other => other !== latest && other.stage !== "done" && other.repoKey === latest.repoKey
+    && ((path && path === worktreePathKey(other.deviceWorktreePath ?? ""))
+      || (other.externalRef && taskRefKey(other.externalRef) === key)));
+  return ambiguous ? null : latest;
 }
 
 export function ActiveTaskProvider({
@@ -361,10 +371,12 @@ export function ActiveTaskProvider({
 
   const canCleanWorktree = Boolean(onCleanWorktree);
 
+  const explicitTaskId = activeTask?.id === storedSelection ? storedSelection : null;
   const value = useMemo<ActiveTaskContextValue>(
     () => ({
       tasks,
       activeTask,
+      explicitTaskId,
       setActiveTaskId,
       selectTask,
       attachModelEvidence,
@@ -382,6 +394,7 @@ export function ActiveTaskProvider({
     [
       tasks,
       activeTask,
+      explicitTaskId,
       setActiveTaskId,
       selectTask,
       attachModelEvidence,

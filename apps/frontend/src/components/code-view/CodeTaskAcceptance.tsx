@@ -18,11 +18,13 @@ type Props = {
   path: string;
   projectPath: string;
   tasks: readonly AgentTaskRecord[];
+  explicitTaskId?: string | null;
+  onSelectTask?: (id: string | null) => void;
   onReview?: (check: FailedCheck) => void;
   onReturnToTask?: (target: DocTaskReturnTarget) => void;
 };
 
-export function CodeTaskAcceptance({ tasks, repoKey, path, projectPath, onReview, onReturnToTask }: Props) {
+export function CodeTaskAcceptance({ tasks, explicitTaskId, onSelectTask, repoKey, path, projectPath, onReview, onReturnToTask }: Props) {
   const { t } = useI18n();
   const bridge = useContext(DocsContext);
   const matches = tasks.filter((task) => task.stage !== "done" && inCheckout(task, repoKey, path));
@@ -45,7 +47,7 @@ export function CodeTaskAcceptance({ tasks, repoKey, path, projectPath, onReview
   const checklistTask =
     matches.length === 1
       ? matches[0]
-      : matches.find((item) => item.id === selected) ??
+      : matches.find((item) => item.id === (onSelectTask ? explicitTaskId : selected)) ??
         (boundTask && matches.some((item) => item.id === boundTask.id) ? boundTask : undefined);
 
   const traceTask = sameRepoReturn
@@ -145,7 +147,7 @@ export function CodeTaskAcceptance({ tasks, repoKey, path, projectPath, onReview
                   className="ds-select"
                   aria-label={t("taskEvidence.chooseTask")}
                   value={checklistTask?.id ?? ""}
-                  onChange={(e) => select(e.target.value)}
+                  onChange={(e) => onSelectTask ? onSelectTask(e.target.value || null) : select(e.target.value)}
                 >
                   <option value="">{t("taskEvidence.chooseTask")}</option>
                   {matches.map((item) => (

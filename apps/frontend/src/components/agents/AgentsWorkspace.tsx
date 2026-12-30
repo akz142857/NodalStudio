@@ -221,6 +221,8 @@ import { usePipelineArchive } from "./pipeline-archive";
 import { ProjectPipelineBoard, type PipelineView } from "./ProjectPipelineBoard";
 import { assignedWorkers, isTaskWorker, missingPipelineRoles, validCollaboration } from "./pipeline-team";
 import { findSessionTask } from "./task-session";
+import { taskRefKey } from "../code-view/code-parallel";
+import { sameTaskBinding, setTaskExecuting } from "./task-execution";
 import { taskGoalPrompt } from "./task-evidence";
 import { AgentDatabaseContext, type AgentDatabaseContextProps } from "./AgentDatabaseContext";
 import { AgentRightInspector, type InspectorTab } from "./AgentRightInspector";
@@ -2843,6 +2845,16 @@ export function AgentsWorkspace({
 
     void (async () => {
       let targetSession: AgentRoleRecord = activeSession;
+      if (source === "github-task" && taskId) {
+        const task = await findSessionTask(sessionProjectRoot, targetRepoKey, taskId).catch(() => null);
+        if (!isCurrentWorkspace() || repoKeyRef.current !== targetRepoKey) return reject(t("handoff.projectChanged"));
+        if (!task || !worktreePath || taskRevision == null || !sameTaskBinding(task, {
+          repoKey: targetRepoKey, id: taskId, revision: taskRevision, deviceWorktreePath: worktreePath,
+        }) || (resolvedExternalRef && (!task.externalRef
+          || taskRefKey(task.externalRef) !== taskRefKey(resolvedExternalRef)))) {
+          return reject(t("codeParallel.stale"));
+        }
+      }
       if (promptRequest.quickDispatch) {
         const target = effectiveSessions.find(item => item.id === promptRequest.quickDispatch?.roleId);
         if (!target) return reject(t("handoff.projectChanged"));
@@ -4434,11 +4446,18 @@ Task: `
           throw new Error(t("agentsWorkspace.references.unavailable"));
         }
       }
-      if (turnTaskId && (conversation?.taskId || queued || hasRound)) {
+      if (turnTaskId) {
+        const expected = turnTask;
         turnTask = await findSessionTask(turnProjectRoot, turnTask?.repoKey ?? turnRepoKey, turnTaskId, conversation?.localSessionId);
         if (!turnTask) {
           preflightFailure = "worktree";
           throw new Error(t("taskEvidence.missingTask"));
+        }
+        if ((expected?.deviceWorktreePath && !sameTaskBinding(turnTask, expected))
+          || (turnGitHubMeta?.taskId && (turnGitHubMeta.taskId !== turnTaskId
+            || (turnGitHubMeta.taskRevision != null && turnGitHubMeta.taskRevision !== turnTask.revision)))) {
+          preflightFailure = "worktree";
+          throw new Error(t("codeParallel.stale"));
         }
       }
       if (turnTask) {
@@ -4686,7 +4705,7 @@ Task: `
         }
       }
       waitingForCliResult = true;
-      if (params.onDispatchStatus || submittedOrigins?.length || roundAccepted) {
+      if (params.onDispatchStatus || submittedOrigins?.length || roundAccepted || turnTask) {
         const report = (state: "accepted" | "started") => {
           if (roundAccepted && state === "started") reportRoundRun(submittedAttachments, runId, state);
           params.onDispatchStatus?.(state);
@@ -4695,10 +4714,15 @@ Task: `
         report("accepted");
         pendingStarts.current.set(requestId, () => {
           pendingStarts.current.delete(requestId);
+          if (turnTask) setTaskExecuting(requestId, turnTask);
           report("started");
         });
       }
       const result = await runAgentCliTurn({
+        taskBinding: turnTask && taskPath ? {
+          repoKey: turnTask.repoKey, id: turnTask.id, revision: turnTask.revision,
+          deviceWorktreePath: taskPath, projectPath: turnProjectRoot,
+        } : undefined,
         handoffId: params.handoffId,
         projectMemoryRepoKey: !params.handoffId && !params.reviewHandoff && !params.compareBaseCommit && !conversation?.providerSessionId ? turnTask?.repoKey : undefined,
         localSessionId: useIndex ? liveId : undefined,
@@ -4873,6 +4897,7 @@ Task: `
       return turnResult;
     } finally {
       pendingStarts.current.delete(requestId);
+      setTaskExecuting(requestId, null);
       if (isCurrentWorkspace() && roundAccepted) reportRoundRun(submittedAttachments, runId, runReceiptState(turnResult));
       if (isCurrentWorkspace() && submittedOrigins?.length) {
         const state = runReceiptState(turnResult);

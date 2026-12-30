@@ -230,6 +230,7 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
           api, projectId, path: selected.path, branch: snapshot.branch, indexRevision: snapshot.indexRevision, head: snapshot.head,
           key: JSON.stringify([round.id, run.id, snapshot.revision, active, active === undefined ? null : items[active].version]),
           round: {
+            reviewKey: round.reviewKey, taskId: round.taskId, taskRevision: round.taskRevision, base: round.base,
             revision: snapshot.revision, before: row.before, after: row.after, line: line ?? (active === undefined ? undefined : items[active].line),
             async validate() {
               const records = readRounds(true);

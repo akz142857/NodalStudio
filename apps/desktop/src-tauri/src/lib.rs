@@ -2562,6 +2562,8 @@ pub fn run() {
                 code_view::review::remove_code_review_project,
                 code_view::review::refresh_code_review,
                 code_view::references::inspect_code_references,
+                code_view::references::range::inspect_code_range,
+                code_view::review::history::code_review_file_history,
                 code_view::review::round::code_review_round,
                 code_view::review::code_review_git_revision,
                 code_view::review::switch_code_review_worktree,

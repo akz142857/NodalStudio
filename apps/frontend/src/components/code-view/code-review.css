@@ -2341,6 +2341,19 @@
   white-space: nowrap;
 }
 
+.code-review-reading-status { container-type: inline-size; }
+.code-review-reading-status .code-review-dock-toggle { flex: 0 0 auto; }
+@container (width < 480px) {
+  .code-review-reading-status .code-review-note-status,
+  .code-review-reading-status .code-language-progress-label { display: none; }
+}
+@container (width < 360px) {
+  .code-review-reading-status [data-review-dock-toggle="note"] span,
+  .code-review-reading-status .code-review-status-context,
+  .code-review-reading-status > span:last-child { display: none; }
+  .code-review-reading-status .code-review-position { margin-inline-start: auto; }
+}
+
 .code-review-status-context { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .code-review .code-review-position {
   min-height: 20px;

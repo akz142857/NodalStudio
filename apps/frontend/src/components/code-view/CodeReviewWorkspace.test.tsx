@@ -656,6 +656,7 @@ it("switches the viewed worktree, preserves local review and staging, and shows 
   expect(await screen.findByText("1 of 2 files reviewed")).toBeVisible();
 
   // Virtual Worktrees section below Local Changes / Against origin/main displays all worktrees and switches directly.
+  expect(screen.getByRole("combobox", { name: "Review status" })).toHaveValue("reviewed");
   const worktreesRegion = screen.getByRole("region", { name: "Worktrees" });
   const currentItem = within(worktreesRegion).getByRole("button", { name: /order-import.*codex\/order-import/ });
   expect(currentItem).toHaveAttribute("aria-current", "true");

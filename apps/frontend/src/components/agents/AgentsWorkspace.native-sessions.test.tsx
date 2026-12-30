@@ -2544,6 +2544,11 @@ describe("project-native Codex conversations", () => {
 
   it("delivers a delayed GitHub draft without taking focus back from another conversation of the same role", async () => {
     discoverable = [];
+    await saveAgentTask({
+      id: "task-42", repoKey: "repo", revision: 1, stage: "review", deviceWorktreePath: tree,
+      title: "Review", goal: "", acceptanceCriteria: "", baseCommit: null, targetCommit: null,
+      isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "", updatedAt: "",
+    });
     rows = [
       { ...summary, source: "nodal", roleId: "lead", taskId: "task-42" },
       { ...unviewed, source: "nodal", roleId: "lead" },
@@ -2553,7 +2558,7 @@ describe("project-native Codex conversations", () => {
     const receipt = vi.fn();
     const view = (dispatch = false) => <QueryClientProvider client={query}>
       <AgentsWorkspace nativeSessionsEnabled codeReview={codeReview} managedWorktrees={[]} onPromptReceipt={receipt}
-        promptRequest={dispatch ? { id: 42, source: "github-task", prompt: "Review packaging", taskId: "task-42", worktreePath: tree } : undefined} />
+        promptRequest={dispatch ? { id: 42, source: "github-task", prompt: "Review packaging", taskId: "task-42", taskRevision: 1, worktreePath: tree } : undefined} />
     </QueryClientProvider>;
     const rendered = render(view());
     fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));

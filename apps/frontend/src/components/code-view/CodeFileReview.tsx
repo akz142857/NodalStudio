@@ -24,6 +24,7 @@ import { versionReviewStatus } from "./code-git-review";
 import { codeReviewKeys } from "./code-review-query-keys";
 import type { PythonDebugSource } from "./python-debug-source";
 import { CodeDocumentBreadcrumb } from "./FileReaderToolbar";
+import { CodeFileHistory } from "./CodeFileHistory";
 
 const textFor = (version: CodeReviewVersion | null | undefined) => version?.state === "text" ? version.text : undefined;
 
@@ -203,6 +204,9 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       onRevealInFinder={onRevealInFinder}
       onRevealFolderInFinder={onRevealFolderInFinder}
     />
+    {api.fileHistory && project.git === "ready" && !dependency && !previousReview &&
+      <CodeFileHistory key={JSON.stringify([project.id, path])} api={api.fileHistory}
+        projectId={project.id} path={path} onCopy={onCopy} wrap={wrap} />}
     {gitControls?.(!file.isPlaceholderData && !file.isError, document.stageHunks)}
   </div>;
   const reviewKey = branchReviewKey ?? project.key;

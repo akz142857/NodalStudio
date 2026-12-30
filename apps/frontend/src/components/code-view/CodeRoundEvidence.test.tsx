@@ -105,3 +105,10 @@ it("shows the specific CLI turn separately, never accepting shell commands or hu
   expect(screen.getByText(/Exit code 0/)).toBeVisible();
   expect(screen.queryByText(/passed|hidden|private path/i)).toBeNull();
 });
+
+it("rejects a different pipeline revision even when the handoff cites the right task version", async () => {
+  vi.mocked(getAgentPipeline).mockResolvedValueOnce({ ...pipeline, plans: [{ ...plan, taskRevision: 3 }] });
+  show();
+  expect(await screen.findByText(/Evidence is out of date/)).toBeVisible();
+  expect(screen.queryByText(/Project tests passed/)).toBeNull();
+});

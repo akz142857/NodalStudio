@@ -503,10 +503,87 @@ pub(crate) fn close_on_exit(app: &AppHandle) {
     let _ = app;
 }
 
+#[cfg(not(feature = "mac-app-store"))]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskCheckout {
+    repo_key: String,
+    id: String,
+    revision: u64,
+    device_worktree_path: PathBuf,
+    project_path: PathBuf,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn verify_managed_checkout(
+    checkout: &Path,
+    records: &[crate::github::types::GitHubManagedWorktreeRecord],
+    read_only: bool,
+) -> Result<(), String> {
+    const STALE: &str =
+        "invalid_input::The managed checkout changed. Check its branch in Code before continuing.";
+    let mut matching = records.iter().filter(|record| {
+        crate::file_access::normalize_path(Path::new(&record.worktree_path)) == checkout
+    });
+    let Some(binding) = matching.next() else {
+        return Ok(());
+    };
+    let repository = crate::code_view::review::open_agent_checkout(checkout)?;
+    let (branch, head) = crate::code_view::github_git::read_head_branch_and_sha(&repository);
+    if matching.next().is_some()
+        || head.is_none()
+        || binding.branch != branch
+        || (binding.purpose == "review" && (!read_only || binding.head_sha != head))
+    {
+        return Err(STALE.into());
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+impl TaskCheckout {
+    fn validate(
+        &self,
+        payload: Option<&str>,
+        checkout: &Path,
+        session_task: Option<&str>,
+        read_only: bool,
+    ) -> Result<(), String> {
+        const STALE: &str = "invalid_input::Task or checkout changed. Check the task worktree in Code and try again.";
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SavedTask {
+            repo_key: String,
+            id: String,
+            revision: u64,
+            device_worktree_path: PathBuf,
+            interaction_mode: Option<String>,
+        }
+        let saved: SavedTask = serde_json::from_str(payload.ok_or(STALE)?).map_err(|_| STALE)?;
+        if self.repo_key != saved.repo_key
+            || self.id != saved.id
+            || self.revision != saved.revision
+            || session_task.is_some_and(|id| id != self.id)
+            || (!read_only && saved.interaction_mode.as_deref() == Some("review"))
+            || !saved.device_worktree_path.is_absolute()
+            || !self.device_worktree_path.is_absolute()
+            || saved.device_worktree_path.canonicalize().ok().as_deref() != Some(checkout)
+            || self.device_worktree_path.canonicalize().ok().as_deref() != Some(checkout)
+            || !self.project_path.is_absolute()
+            || !super::local_agent_sessions::same_project_checkout(&self.project_path, checkout)?
+        {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct RunAgentCliTurnInput {
+    #[cfg(not(feature = "mac-app-store"))]
+    pub task_binding: Option<TaskCheckout>,
     #[cfg(not(feature = "mac-app-store"))]
     #[serde(default)]
     pub discussion_only: bool,
@@ -2263,6 +2340,7 @@ async fn wait_for_cli_cancel(
 #[cfg(not(feature = "mac-app-store"))]
 #[derive(Default)]
 pub(crate) struct AgentHandoffLaunch<'a> {
+    task_binding: Option<&'a TaskCheckout>,
     delivery: Option<(
         &'a snapshot_store::agent_handoffs::LocalAgentHandoff,
         &'a str,
@@ -2394,8 +2472,27 @@ pub(crate) async fn execute_cli_turn_internal(
             .and_then(|session| session.worktree_path.as_deref())
             .unwrap_or(worktree_trimmed),
     ));
+    // Re-read after all asynchronous preparation, under the checkout launch gate.
+    // An ordinary foreground conversation may still share a writer with its peers.
+    let session_task = verified_session.and_then(|session| session.task_id.as_deref());
+    if let Some(binding) = handoff.task_binding {
+        let managed = app
+            .state::<crate::github::GitHubState>()
+            .list_managed_worktrees(&binding.repo_key)
+            .await?;
+        let payload = app_state
+            .store
+            .agent_task_payload(&binding.repo_key, &binding.id, true)
+            .await
+            .map_err(crate::safe_store_error)?;
+        binding.validate(payload.as_deref(), &working_tree, session_task, read_only)?;
+        verify_managed_checkout(&working_tree, &managed, read_only)?;
+    } else if session_task.is_some() {
+        return Err("invalid_input::Reopen the task in Code to verify its checkout.".into());
+    }
+    let exclusive = handoff.delivery.is_some() || handoff.task_binding.is_some();
     let worktree_writer = (!read_only || handoff.delivery.is_some())
-        .then(|| WorktreeWriter::acquire(&working_tree, handoff.delivery.is_some()))
+        .then(|| WorktreeWriter::acquire(&working_tree, exclusive))
         .transpose()?;
     if let Some(session) = verified_session {
         super::local_agent_sessions::recheck_execution_checkout(
@@ -3541,6 +3638,7 @@ async fn run_admitted_turn(
                 input.codex_app_server_run_id,
                 None,
                 AgentHandoffLaunch {
+                    task_binding: input.task_binding.as_ref(),
                     delivery: handoff_delivery,
                     antigravity_read_only: antigravity_handoff,
                     foreground: input
@@ -4845,6 +4943,83 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "mac-app-store"))]
+    fn managed_task_rechecks_branch_and_pinned_review_head() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&path).unwrap();
+        let author = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        repo.set_head("refs/heads/issue").unwrap();
+        let id = repo
+            .commit(Some("HEAD"), &author, &author, "test", &tree, &[])
+            .unwrap();
+        let mut records = [crate::github::types::GitHubManagedWorktreeRecord {
+            repo_key: "repo".into(),
+            external_key: "issue".into(),
+            worktree_path: path.to_string_lossy().into_owned(),
+            branch: Some("issue".into()),
+            purpose: "develop".into(),
+            head_sha: Some(id.to_string()),
+            updated_at: String::new(),
+        }];
+        assert!(verify_managed_checkout(&path, &records, false).is_ok());
+        repo.branch("other", &repo.find_commit(id).unwrap(), false)
+            .unwrap();
+        repo.set_head("refs/heads/other").unwrap();
+        assert!(verify_managed_checkout(&path, &records, false).is_err());
+        repo.set_head_detached(id).unwrap();
+        records[0].branch = None;
+        records[0].purpose = "review".into();
+        assert!(verify_managed_checkout(&path, &records, true).is_ok());
+        assert!(verify_managed_checkout(&path, &records, false).is_err());
+        records[0].head_sha = Some("old".into());
+        assert!(verify_managed_checkout(&path, &records, true).is_err());
+    }
+
+    #[test]
+    #[cfg(not(feature = "mac-app-store"))]
+    fn task_checkout_rejects_stale_or_rebound_tasks_and_foreign_trees() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = project.path().canonicalize().unwrap();
+        let mut task = TaskCheckout {
+            id: "task".into(),
+            repo_key: "repository".into(),
+            revision: 3,
+            device_worktree_path: path.clone(),
+            project_path: path.clone(),
+        };
+        let mut payload = serde_json::json!({
+            "id":"task", "repoKey":"repository", "revision":3,
+            "deviceWorktreePath": path, "interactionMode":"review"
+        });
+        let json = payload.to_string();
+        assert!(
+            task.validate(Some(&json), &path, Some("task"), true)
+                .is_ok()
+        );
+        assert!(task.validate(None, &path, None, true).is_err());
+        assert!(
+            task.validate(Some(&json), &path, Some("other"), true)
+                .is_err()
+        );
+        assert!(task.validate(Some(&json), &path, None, false).is_err());
+        task.revision += 1;
+        assert!(task.validate(Some(&json), &path, None, true).is_err());
+        task.revision -= 1;
+        payload["deviceWorktreePath"] = serde_json::json!(other.path());
+        assert!(
+            task.validate(Some(&payload.to_string()), &path, None, true)
+                .is_err()
+        );
+        task.project_path = other.path().to_path_buf();
+        assert!(task.validate(Some(&json), &path, None, true).is_err());
+    }
+
+    #[test]
+    #[cfg(not(feature = "mac-app-store"))]
     fn handoff_excludes_other_managed_worktree_writers() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
@@ -4855,6 +5030,8 @@ mod tests {
         assert!(WorktreeWriter::acquire(path, true).is_err());
         drop(ordinary_peer);
         let handoff = WorktreeWriter::acquire(path, true).unwrap();
+        let peer = tempfile::tempdir().unwrap();
+        let _other_task = WorktreeWriter::acquire(peer.path(), true).unwrap();
         assert!(WorktreeWriter::acquire(path, false).is_err());
         assert!(WorktreeWriter::acquire(path, true).is_err());
         drop(handoff);

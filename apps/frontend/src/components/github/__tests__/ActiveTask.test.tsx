@@ -108,6 +108,22 @@ describe("ActiveTaskBar & ActiveTaskContext", () => {
     });
   });
 
+  it.each(["checkout", "issue"])("waits for explicit selection for two tasks sharing the same %s", async kind => {
+    await saveAgentTask(makeTask());
+    await saveAgentTask(makeTask({ id: "task-2", ...(kind === "checkout"
+      ? { deviceWorktreePath: "/private/tmp/wt-task-1", externalRef: null }
+      : { deviceWorktreePath: "/tmp/other" }) }));
+    let latest!: ReturnType<typeof useActiveTask>;
+    render(<ActiveTaskProvider repoKey="repo-1">
+      <ContextHarness onContext={ctx => { latest = ctx; }} />
+    </ActiveTaskProvider>);
+    await waitFor(() => expect(latest.tasks).toHaveLength(2));
+    expect(latest.activeTask).toBeNull();
+    act(() => latest.setActiveTaskId("task-2"));
+    expect(latest.activeTask?.id).toBe("task-2");
+    expect(latest.explicitTaskId).toBe("task-2");
+  });
+
   it("serializes concurrent updateActiveTask and attachModelEvidence without clobbering fields", async () => {
     const task = makeTask();
     await saveAgentTask(task);

@@ -1677,11 +1677,18 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
 
     // Send a new GitHub prompt with externalRef and dispatch the turn.
+    const { saveAgentTask } = await import("../code-view/agents/agent-storage");
+    await saveAgentTask({
+      id: "task-108", repoKey: "repo-gh", revision: 2, stage: "review", deviceWorktreePath: "/tmp/wt-gh",
+      title: "Review", goal: "", acceptanceCriteria: "", externalRef: prRef, baseCommit: null, targetCommit: null,
+      isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "", updatedAt: "",
+    });
     rendered.rerender(
       renderWithPrompt({
         id: 3,
         source: "github-task",
         prompt: "Audit PR #108 carefully",
+        worktreePath: "/tmp/wt-gh",
         taskId: "task-108",
         taskRevision: 2,
         interactionMode: "review",
@@ -1833,10 +1840,17 @@ describe("AgentsWorkspace Agent Roster", () => {
       </LocalAdaptationEnabled.Provider>
     );
 
+    const { saveAgentTask } = await import("../code-view/agents/agent-storage");
+    await saveAgentTask({
+      id: "task-pr-42", repoKey: "repo-gh-auto", revision: 1, stage: "review", deviceWorktreePath: "/tmp/wt-pr-42-review",
+      title: "Review", goal: "", acceptanceCriteria: "", externalRef: prRef, baseCommit: null, targetCommit: null,
+      isWorktreeSnapshot: false, diffFingerprint: null, contextPaths: [], createdAt: "", updatedAt: "",
+    });
     const rendered = render(
       renderWithReq({
         id: 50,
         taskId: "task-pr-42",
+        taskRevision: 1,
         source: "github-task",
         prompt: "Review PR #42 in isolated worktree",
         sessionLabel: "#42 feat(auth): Global provisioning",
@@ -1858,6 +1872,9 @@ describe("AgentsWorkspace Agent Roster", () => {
       prompt: string;
     };
     expect(cliTurnCall.worktreePath).toBe("/tmp/wt-pr-42-review");
+    expect(cliTurnCall).toMatchObject({ taskBinding: {
+      repoKey: "repo-gh-auto", id: "task-pr-42", revision: 1, deviceWorktreePath: "/tmp/wt-pr-42-review",
+    } });
     expect(driverMocks.computeWorkspaceDiffFingerprint).toHaveBeenCalledWith("/tmp/wt-pr-42-review");
     expect(cliTurnCall.cliSandbox).toBe("plan_readonly");
     expect(cliTurnCall.prompt).toContain("Review PR #42 in isolated worktree");
@@ -1895,6 +1912,14 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 51, state: "draft" }));
     finishReview();
     await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 50, state: "completed" })));
+    for (const [id, taskRevision, worktreePath] of [
+      [95, 2, "/tmp/wt-pr-42-review"], [96, 1, "/tmp/wt-main"], [97, 1, null],
+    ] as const) {
+      rendered.rerender(renderWithReq({ id, source: "github-task", prompt: "Do not dispatch",
+        taskId: "task-pr-42", taskRevision, worktreePath, externalRef: prRef, autoStart: true }));
+      await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id, state: "rejected" })));
+      expect(driverMocks.runAgentCliTurn).toHaveBeenCalledOnce();
+    }
     rendered.rerender(renderWithReq({ id: 99, source: "github-task", prompt: "Wrong host", worktreePath: "/tmp/wt-pr-42-review",
       interactionMode: "review", externalRef: { ...prRef, host: "enterprise.example.org" }, autoStart: true }));
     await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 99, state: "rejected" })));

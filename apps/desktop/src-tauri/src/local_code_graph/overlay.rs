@@ -1088,7 +1088,7 @@ fn tier0_symbol_id(rel_path: &str, name: &str, start_line: u32) -> String {
     digest[..32].to_owned()
 }
 
-fn extract_tier0_file_edges(
+pub(crate) fn extract_tier0_file_edges(
     rel_path: &str,
     content: &str,
     file_symbols: &[GraphSymbolRecord],

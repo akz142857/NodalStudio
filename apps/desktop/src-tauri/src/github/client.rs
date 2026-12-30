@@ -2360,11 +2360,14 @@ fn sanitize_external_check_url(raw: &str) -> Option<String> {
 }
 
 fn parse_check_runs(value: &Value) -> Vec<GitHubCheckItem> {
+    // A rerun supersedes its earlier attempt, but two workflows can both
+    // have a job called "build". Keep their outcomes independent.
+    type Job<'a> = (&'a str, Option<u64>, Option<u64>);
+    type RankedCheck = ((u64, String, String), GitHubCheckItem);
     let Some(runs) = value.get("check_runs").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut latest_by_name: BTreeMap<String, ((u64, String, String), GitHubCheckItem)> =
-        BTreeMap::new();
+    let mut latest_by_job: BTreeMap<Job<'_>, RankedCheck> = BTreeMap::new();
     for run in runs {
         let Some(name) = run.get("name").and_then(Value::as_str) else {
             continue;
@@ -2398,14 +2401,19 @@ fn parse_check_runs(value: &Value) -> Vec<GitHubCheckItem> {
                 .and_then(Value::as_str)
                 .and_then(sanitize_external_check_url),
         };
-        match latest_by_name.get(name) {
+        let job = (
+            name,
+            run.pointer("/app/id").and_then(Value::as_u64),
+            run.pointer("/check_suite/id").and_then(Value::as_u64),
+        );
+        match latest_by_job.get(&job) {
             Some((existing_rank, _)) if existing_rank >= &rank => {}
             _ => {
-                latest_by_name.insert(name.to_owned(), (rank, item));
+                latest_by_job.insert(job, (rank, item));
             }
         }
     }
-    latest_by_name.into_values().map(|(_, item)| item).collect()
+    latest_by_job.into_values().map(|(_, item)| item).collect()
 }
 
 fn parse_commit_statuses(value: &Value) -> Vec<GitHubCheckItem> {
@@ -2836,6 +2844,23 @@ mod tests {
         assert_eq!(mapped, "sso_required::SAML required");
         assert!(!mapped.contains("evil.example"));
         assert!(!mapped.contains('|'));
+    }
+
+    #[test]
+    fn same_named_jobs_keep_distinct_suites_and_apps() {
+        let run = |id, app, suite, conclusion: &str| {
+            serde_json::json!({
+                "id": id, "name": "build", "app": {"id": app}, "check_suite": {"id": suite},
+                "status": "completed", "conclusion": conclusion
+            })
+        };
+        let checks = parse_check_runs(&serde_json::json!({"check_runs": [
+            run(10, 1, 7, "failure"), run(11, 1, 8, "cancelled"),
+            run(12, 1, 8, "success"), run(13, 2, 8, "success")
+        ]}));
+        assert_eq!(checks.len(), 3);
+        assert_eq!(checks[1].conclusion.as_deref(), Some("success"));
+        assert_eq!(summarize_check_state(&checks).as_deref(), Some("failure"));
     }
 
     #[test]

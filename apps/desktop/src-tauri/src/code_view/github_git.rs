@@ -2,6 +2,7 @@
 //! explicit three-dot PR diffs, and MAS-aware Git fetch/push wrappers.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -26,6 +27,7 @@ use super::worktree_bootstrap::{WorktreeBootstrapSummary, bootstrap_new_worktree
 const MAX_PR_TEMPLATE_BYTES: u64 = 128 * 1024;
 const MAX_PR_DIFF_FILES: usize = 1_000;
 const MAX_PR_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PR_STATS_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_WORKTREE_NAME_LEN: usize = 128;
 const MAX_BRANCH_NAME_LEN: usize = 255;
 const MAX_REFSPEC_LEN: usize = 512;
@@ -1876,6 +1878,55 @@ pub(crate) async fn code_review_remove_managed_worktree(
     }
 }
 
+// Inspect object sizes before libgit2 can load file bodies for rename
+// similarity or patch statistics. Count repeated blobs against the budget.
+fn skip_pr_stats(repo: &git2::Repository, diff: &git2::Diff<'_>) -> Result<HashSet<Oid>, String> {
+    let odb = repo.odb().map_err(|_| UNAVAILABLE)?;
+    let mut skipped = HashSet::new();
+    let mut remaining = MAX_PR_STATS_BYTES;
+    for delta in diff.deltas().take(MAX_PR_DIFF_FILES) {
+        for file in [delta.old_file(), delta.new_file()] {
+            let id = file.id();
+            if id.is_zero() || skipped.contains(&id) {
+                continue;
+            }
+            if file.mode() == git2::FileMode::Commit {
+                skipped.insert(id);
+                continue;
+            }
+            let (size, _) = odb.read_header(id).map_err(|_| UNAVAILABLE)?;
+            let size = size as u64;
+            if size > MAX_PR_BLOB_BYTES || size > remaining {
+                skipped.insert(id);
+                continue;
+            }
+            remaining -= size;
+            let blob = repo.find_blob(id).map_err(|_| UNAVAILABLE)?;
+            if blob.content().contains(&0) || std::str::from_utf8(blob.content()).is_err() {
+                skipped.insert(id);
+            }
+        }
+    }
+    Ok(skipped)
+}
+
+fn pr_line_counts(
+    diff: &git2::Diff<'_>,
+    idx: usize,
+    delta: &git2::DiffDelta<'_>,
+    skipped: &HashSet<Oid>,
+) -> (usize, usize) {
+    if skipped.contains(&delta.old_file().id()) || skipped.contains(&delta.new_file().id()) {
+        return (0, 0);
+    }
+    let (_, additions, deletions) = Patch::from_diff(diff, idx)
+        .ok()
+        .flatten()
+        .and_then(|patch| patch.line_stats().ok())
+        .unwrap_or_default();
+    (additions, deletions)
+}
+
 fn pr_diff_files_in_repo(
     repo: &git2::Repository,
     base_sha: &str,
@@ -1897,6 +1948,7 @@ fn pr_diff_files_in_repo(
     let mut diff_opts = DiffOptions::new();
     diff_opts
         .ignore_submodules(true)
+        .skip_binary_check(true)
         .max_size(i64::try_from(MAX_PR_BLOB_BYTES).unwrap_or(i64::MAX));
     let mut diff = repo
         .diff_tree_to_tree(
@@ -1906,9 +1958,15 @@ fn pr_diff_files_in_repo(
         )
         .map_err(|err| format!("pr_diff_failed::{err}"))?;
 
+    let skipped = skip_pr_stats(repo, &diff)?;
     if diff.deltas().len() <= MAX_PR_DIFF_FILES {
-        diff.find_similar(Some(DiffFindOptions::new().renames(true).rename_limit(100)))
-            .map_err(|err| format!("pr_diff_failed::{err}"))?;
+        diff.find_similar(Some(
+            DiffFindOptions::new()
+                .renames(true)
+                .rename_limit(100)
+                .exact_match_only(!skipped.is_empty()),
+        ))
+        .map_err(|err| format!("pr_diff_failed::{err}"))?;
     }
 
     let total_files = diff.deltas().len();
@@ -1953,23 +2011,13 @@ fn pr_diff_files_in_repo(
             }
         };
 
-        let (additions, deletions) = match Patch::from_diff(&diff, idx) {
-            Ok(Some(file_patch)) => match file_patch.line_stats() {
-                Ok((_context, adds, dels)) => (
-                    u32::try_from(adds).unwrap_or(u32::MAX),
-                    u32::try_from(dels).unwrap_or(u32::MAX),
-                ),
-                Err(_) => (0, 0),
-            },
-            _ => (0, 0),
-        };
-
+        let (additions, deletions) = pr_line_counts(&diff, idx, &delta, &skipped);
         files.push(PrDiffFileEntry {
             path,
             previous_path,
             status: status.to_owned(),
-            additions,
-            deletions,
+            additions: u32::try_from(additions).unwrap_or(u32::MAX),
+            deletions: u32::try_from(deletions).unwrap_or(u32::MAX),
         });
     }
 
@@ -2006,6 +2054,7 @@ pub(crate) async fn code_review_pr_diff_files(
 
 enum TreeBlobText {
     Missing,
+    Unavailable,
     Text(String),
     Binary,
 }
@@ -2015,21 +2064,23 @@ fn read_tree_blob_text(
     tree: &git2::Tree<'_>,
     path: &Path,
 ) -> TreeBlobText {
-    let Ok(entry) = tree.get_path(path) else {
-        return TreeBlobText::Missing;
+    let entry = match tree.get_path(path) {
+        Ok(entry) => entry,
+        Err(err) if err.code() == git2::ErrorCode::NotFound => return TreeBlobText::Missing,
+        Err(_) => return TreeBlobText::Unavailable,
     };
     let id = entry.id();
     if id.is_zero() {
-        return TreeBlobText::Missing;
+        return TreeBlobText::Unavailable;
     }
-    if let Ok(odb) = repo.odb()
-        && let Ok((size, _)) = odb.read_header(id)
-        && size as u64 > MAX_PR_BLOB_BYTES
-    {
+    let Ok((size, _)) = repo.odb().and_then(|odb| odb.read_header(id)) else {
+        return TreeBlobText::Unavailable;
+    };
+    if size as u64 > MAX_PR_BLOB_BYTES {
         return TreeBlobText::Binary;
     }
     let Ok(blob) = repo.find_blob(id) else {
-        return TreeBlobText::Missing;
+        return TreeBlobText::Unavailable;
     };
     let bytes = blob.content();
     if bytes.len() as u64 > MAX_PR_BLOB_BYTES || bytes.contains(&0) {
@@ -2073,6 +2124,7 @@ fn pr_diff_file_content_in_repo(
     let after = read_tree_blob_text(repo, &head_tree, &after_rel);
 
     match (before, after) {
+        (TreeBlobText::Unavailable, _) | (_, TreeBlobText::Unavailable) => Err(UNAVAILABLE.into()),
         (TreeBlobText::Binary, _) | (_, TreeBlobText::Binary) => Ok(PrDiffFileContent {
             path: path.to_owned(),
             before: String::new(),
@@ -2082,11 +2134,11 @@ fn pr_diff_file_content_in_repo(
         (before_val, after_val) => {
             let before_text = match before_val {
                 TreeBlobText::Text(text) => text,
-                TreeBlobText::Missing | TreeBlobText::Binary => String::new(),
+                _ => String::new(),
             };
             let after_text = match after_val {
                 TreeBlobText::Text(text) => text,
-                TreeBlobText::Missing | TreeBlobText::Binary => String::new(),
+                _ => String::new(),
             };
             Ok(PrDiffFileContent {
                 path: path.to_owned(),
@@ -3887,6 +3939,73 @@ mod tests {
         drop(tree);
         drop(base_commit);
         (repo, merge_base_oid, base_tip_oid, head_oid)
+    }
+
+    #[test]
+    fn pr_diff_bounds_stats_and_does_not_convert_lookup_errors_to_absent_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, base) = init_repo_with_commit(temp.path(), &[("large.sql", "old")], "base");
+        let large = "x".repeat(usize::try_from(MAX_PR_BLOB_BYTES).unwrap() + 1);
+        let head = commit_files(
+            &repo,
+            temp.path(),
+            &[
+                ("large.sql", &large),
+                ("blob.bin", "a\0b"),
+                ("small.txt", "abc\n"),
+            ],
+            "changed",
+        );
+        let tree = repo.find_commit(head).unwrap().tree().unwrap();
+        assert!(matches!(
+            read_tree_blob_text(&repo, &tree, Path::new("bad\0path")),
+            TreeBlobText::Unavailable
+        ));
+        assert!(matches!(
+            read_tree_blob_text(&repo, &tree, Path::new("absent")),
+            TreeBlobText::Missing
+        ));
+        let (base, head) = (base.to_string(), head.to_string());
+        let summary = pr_diff_files_in_repo(&repo, &base, &head).unwrap();
+        assert!(!summary.limited);
+        for path in ["large.sql", "blob.bin"] {
+            let file = summary.files.iter().find(|f| f.path == path).unwrap();
+            assert_eq!((file.additions, file.deletions), (0, 0));
+            assert!(
+                pr_diff_file_content_in_repo(&repo, &base, &head, path, None)
+                    .unwrap()
+                    .binary
+            );
+        }
+        assert_eq!(
+            summary
+                .files
+                .iter()
+                .find(|f| f.path == "small.txt")
+                .unwrap()
+                .additions,
+            1
+        );
+    }
+
+    #[test]
+    fn pr_diff_rejects_missing_blobs_instead_of_reporting_a_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, base) = init_repo_with_commit(temp.path(), &[("a.sql", "old")], "base");
+        let head = commit_files(&repo, temp.path(), &[("a.sql", "new")], "changed");
+        let oid = repo.blob(b"new").unwrap().to_string();
+        drop(repo);
+        fs::remove_file(
+            temp.path()
+                .join(".git/objects")
+                .join(&oid[..2])
+                .join(&oid[2..]),
+        )
+        .unwrap();
+        let repo = git2::Repository::open(temp.path()).unwrap();
+        let (base, head) = (base.to_string(), head.to_string());
+        assert!(pr_diff_files_in_repo(&repo, &base, &head).is_err());
+        assert!(pr_diff_file_content_in_repo(&repo, &base, &head, "a.sql", None).is_err());
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub struct PipelineBoardPlan {
     pub plan_version: i64,
     pub repo_key: String,
     pub task_id: String,
+    pub task_revision: Option<i64>,
     pub worktree_path: String,
     pub paused: bool,
     pub task_cancelled: bool,
@@ -2599,6 +2600,9 @@ impl LocalSnapshotStore {
         let mut tx = self.pool.begin().await?;
         let plans = sqlx::query_as(
             "SELECT plan_id, plan_version, repo_key, task_id, worktree_path, paused,
+                    CASE WHEN json_valid(execution_json) THEN
+                      CAST(json_extract(execution_json, '$.taskRevision') AS INTEGER)
+                    END AS task_revision,
                     EXISTS(SELECT 1 FROM local_pipeline_events e WHERE e.plan_id = p.plan_id
                        AND e.plan_version = p.plan_version AND e.kind = 'task_cancelled') AS task_cancelled
              FROM local_pipeline_plans p WHERE repo_key = ?
@@ -3359,7 +3363,14 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+        sqlx::query("UPDATE local_pipeline_plans SET execution_json = json_object('taskRevision',7) WHERE plan_id='c'")
+            .execute(&store.pool).await.unwrap();
         let (plans, runs, events) = store.pipeline_snapshot("repo", 0).await.unwrap();
+        assert!(
+            plans
+                .iter()
+                .all(|p| p.task_revision == (p.plan_id == "c").then_some(7))
+        );
         assert_eq!((plans.len(), runs.len(), events.len()), (5, 5, 200));
         assert!(plans.iter().all(|p| !p.task_cancelled));
         let wire = serde_json::json!({"plan": plans[0], "run": runs[0], "event": events[0]});

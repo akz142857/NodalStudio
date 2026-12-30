@@ -61,7 +61,7 @@ function assertReady(api: CodeReviewPlatform) {
   if (hasPendingCodeEdits(api)) throw new Error("unsaved");
 }
 
-async function fingerprint(path: string, head: string | null) {
+export async function reviewFingerprint(path: string, head: string | null) {
   const result = await computeWorkspaceDiffFingerprint(path).catch(cause => {
     if (String(cause).includes("sandbox_restricted")) throw new Error("restricted", { cause });
     throw cause;
@@ -118,7 +118,7 @@ export async function prepareRound(ctx: RoundContext, payload: CodeReviewAgentHa
   const round: ReviewRound = {
     id, createdAt: Date.now(), projectKey, repoKey, path, branch, base, taskId, taskRevision,
     label: meta.comparisonLabel, reviewKey: meta.reviewKey, source: meta.changesView,
-    head: meta.headSha, revision: baseline.revision, fingerprint: await fingerprint(path, meta.headSha),
+    head: meta.headSha, revision: baseline.revision, fingerprint: await reviewFingerprint(path, meta.headSha),
     files: baseline.files.map(({ path, digest, dirty }) => ({ path, digest, dirty })), items,
     excerptHash: await contentDigest(attachment.excerpt),
   };
@@ -187,7 +187,7 @@ export async function inspectRound(api: CodeReviewPlatform, projectId: string, r
   const snapshot = await api.reviewRound(projectId, { previousHead: round.head, paths });
   if (snapshot.branch !== round.branch) throw new Error("scope");
   const proof = snapshot.limited || snapshot.diverged || !round.taskId
-    ? undefined : await fingerprint(round.path, snapshot.head).catch(() => undefined);
+    ? undefined : await reviewFingerprint(round.path, snapshot.head).catch(() => undefined);
   return { snapshot, fingerprint: proof };
 }
 
@@ -251,7 +251,7 @@ export async function returnToAgent(ctx: RoundContext, round: ReviewRound, previ
   const excerpt = lines.join("\n");
   const next: ReviewRound = {
     ...round, id, items, run: undefined, createdAt: Date.now(), head: snapshot.head, revision: snapshot.revision,
-    fingerprint: await fingerprint(round.path, snapshot.head), excerptHash: await contentDigest(excerpt),
+    fingerprint: await reviewFingerprint(round.path, snapshot.head), excerptHash: await contentDigest(excerpt),
     files: snapshot.files.map(({ path, digest, dirty }) => ({ path, digest, dirty })),
     source: "local", label: labels.title, base: undefined,
   };

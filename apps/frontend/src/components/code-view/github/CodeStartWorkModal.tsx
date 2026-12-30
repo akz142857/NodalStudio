@@ -29,6 +29,7 @@ export interface CodeStartWorkModalProps {
   existingLocalTask?: AgentTaskRecord | null;
   canLaunchAgent?: boolean;
   canQueue?: boolean;
+  onCheckBinding?: (item: GitHubTaskDetail["item"]) => Promise<void>;
   onStarted: (
     task: AgentTaskRecord,
     worktreePath: string,
@@ -58,6 +59,7 @@ export function CodeStartWorkModal({
   existingLocalTask = null,
   canLaunchAgent = false,
   canQueue = false,
+  onCheckBinding,
   onStarted,
   onDismiss,
 }: CodeStartWorkModalProps) {
@@ -106,6 +108,7 @@ export function CodeStartWorkModal({
     setErrorMessage(null);
     setAssignWarning(null);
     try {
+      await onCheckBinding?.(item);
       const worktreeName = deriveWorktreeName(item.number, trimmedBranch);
       const wt = await codeReviewCreateManagedWorktree(projectId, {
         branchName: trimmedBranch,
@@ -199,6 +202,7 @@ export function CodeStartWorkModal({
             updatedAt: now,
           };
 
+      await onCheckBinding?.(item);
       await saveAgentTask(task);
       if (mountedRef.current) {
         onStarted(task, wt.path, nonBlockingWarning, canQueue && launchAgentAfter && queueAfter ? "queue" : canLaunchAgent && launchAgentAfter);

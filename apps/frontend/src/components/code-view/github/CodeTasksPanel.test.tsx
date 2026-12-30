@@ -1398,6 +1398,7 @@ describe("Code Tasks Apple HIG polish", () => {
     modalView.rerender(
       <TestWrapper>
         <CodeAgentDispatchModal
+          key="reopened"
           detail={detail}
           mode="review"
           selectedCommentKeys={["issue:104"]}
@@ -1427,6 +1428,13 @@ describe("Code Tasks Apple HIG polish", () => {
       worktreePath: "/tmp/wt/pr-42-review",
       autoStart: false,
     });
+    // A binding disappearing while open must not silently redirect the next launch.
+    modalView.rerender(<TestWrapper>
+      <CodeAgentDispatchModal key="reopened" detail={detail} mode="review" selectedCommentKeys={[]}
+        onPreparePrWorktree={onPreparePrWorktree} onPrepareIssueWorktree={vi.fn()} onDispatch={onDispatch} onDismiss={vi.fn()} />
+    </TestWrapper>);
+    expect(screen.getByRole("button", { name: "Launch Local Agent" })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("worktree changed");
   });
 
   it("pre-warms in the background while hidden and surfaces live status deltas on auto-refresh", async () => {

@@ -1,5 +1,7 @@
 //! File-level references in the supplied review texts. Never reads a file from
 //! the working tree: the old side can be deleted or already committed.
+pub(crate) mod range;
+
 use std::{cell::OnceCell, sync::Arc};
 
 use schema_model::DatabaseSnapshot;
@@ -10,7 +12,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{
-    review::{ReviewState, STALE, UNAVAILABLE},
+    review::{Project, ReviewState, STALE, UNAVAILABLE},
     table_links::{DetailedTableLookup, is_safe_mcp_relative_path, parse_reference_sql},
 };
 use crate::{
@@ -101,6 +103,39 @@ impl FileReferences {
     }
 }
 
+fn inspect_sql(
+    text: &str,
+    snapshot: &DatabaseSnapshot,
+    lookup: &OnceCell<DetailedTableLookup>,
+) -> FileReferences {
+    let mut result = FileReferences::default();
+    let Some((statements, cutoff)) = parse_reference_sql(text, snapshot.database.database_type)
+    else {
+        result.partial = true;
+        return result;
+    };
+    let (bindings, partial) = reference_bindings(&statements, snapshot);
+    result.partial = partial || cutoff;
+    for binding in bindings {
+        match (binding.kind, binding.group) {
+            (Kind::Table, _) => result.add_key(&binding.key, None, false),
+            (Kind::SqlColumn, Some(key)) => result.add_key(&key, Some(binding.key), false),
+            _ => {}
+        }
+    }
+    if partial {
+        // The table visitor understands more statements (e.g. DML and CTEs)
+        // than the column resolver. Never attach fields using these hints.
+        for key in lookup
+            .get_or_init(|| DetailedTableLookup::for_review(snapshot))
+            .statement_tables(&statements)
+        {
+            result.add(key.schema, key.name, None, true);
+        }
+    }
+    result
+}
+
 fn inspect_texts(
     input: &InspectCodeReferencesInput,
     snapshot: &DatabaseSnapshot,
@@ -122,28 +157,7 @@ fn inspect_texts(
             }
             return result;
         }
-        let Some((statements, cutoff)) = parse_reference_sql(text, snapshot.database.database_type)
-        else {
-            result.partial = true;
-            return result;
-        };
-        let (bindings, partial) = reference_bindings(&statements, snapshot);
-        result.partial = partial || cutoff;
-        for binding in bindings {
-            match (binding.kind, binding.group) {
-                (Kind::Table, _) => result.add_key(&binding.key, None, false),
-                (Kind::SqlColumn, Some(key)) => result.add_key(&key, Some(binding.key), false),
-                _ => {}
-            }
-        }
-        if partial {
-            // The table visitor understands more statements (e.g. DML and CTEs)
-            // than the column resolver. Never attach fields using these hints.
-            for key in candidates().statement_tables(&statements) {
-                result.add(key.schema, key.name, None, true);
-            }
-        }
-        result
+        inspect_sql(text, snapshot, &lookup)
     };
     CodeReferences {
         before: inspect(input.before.as_deref()),
@@ -156,30 +170,47 @@ async fn inspect_with_store(
     store: &LocalSnapshotStore,
     review: &ReviewState,
 ) -> Result<CodeReferences, String> {
-    let project_id = input.project_id;
-    let project = review.project(project_id)?;
     if input.path.len() > 4096 || !is_safe_mcp_relative_path(&input.path) {
         return Err(UNAVAILABLE.into());
     }
+    inspect_authorized(
+        input.project_id,
+        input.source_id,
+        input.snapshot_id,
+        store,
+        review,
+        move |_, snapshot| Ok(inspect_texts(&input, snapshot)),
+    )
+    .await
+}
+
+async fn inspect_authorized<T: Send + 'static>(
+    project_id: Uuid,
+    source_id: Uuid,
+    snapshot_id: Uuid,
+    store: &LocalSnapshotStore,
+    review: &ReviewState,
+    inspect: impl FnOnce(&Project, &DatabaseSnapshot) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let project = review.project(project_id)?;
     let permit = PARSERS.try_acquire().map_err(|_| UNAVAILABLE.to_owned())?;
     let snapshot = store
-        .get_snapshot(input.snapshot_id)
+        .get_snapshot(snapshot_id)
         .await
         .map_err(|_| UNAVAILABLE.to_owned())?
-        .filter(|snapshot| {
-            snapshot.source_id == input.source_id && snapshot.id == input.snapshot_id
-        })
+        .filter(|snapshot| snapshot.source_id == source_id && snapshot.id == snapshot_id)
         .ok_or(STALE)?;
+    let authorized = Arc::clone(&project);
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        inspect_texts(&input, &snapshot)
+        inspect(&authorized, &snapshot)
     })
     .await
     .map_err(|_| UNAVAILABLE.to_owned())?;
     if !Arc::ptr_eq(&project, &review.project(project_id)?) {
         return Err(STALE.into());
     }
-    Ok(result)
+    result
 }
 
 #[tauri::command]
@@ -222,7 +253,7 @@ mod tests {
         table
     }
 
-    fn snapshot() -> DatabaseSnapshot {
+    pub(super) fn snapshot() -> DatabaseSnapshot {
         let mut public = SchemaDefinition::empty("public");
         public.tables = vec![
             table("public", "orders", &["id", "account_id", "Price", "paid"]),

@@ -45,6 +45,7 @@ use super::review_index;
 use crate::file_access::{SelectionKind, pick_workspace_path_from};
 use crate::{AppState, effective_settings};
 
+pub(crate) mod history;
 mod hunks;
 pub(crate) mod round;
 
