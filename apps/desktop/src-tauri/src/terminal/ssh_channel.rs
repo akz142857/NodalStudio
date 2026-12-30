@@ -100,6 +100,22 @@ pub(super) fn sftp_command(socket: &Path) -> Command {
     command
 }
 
+pub(super) fn forward_command(socket: &Path, spec: &str, cancel: bool) -> Command {
+    let mut command = channel(socket);
+    command
+        .args([
+            "-O",
+            if cancel { "cancel" } else { "forward" },
+            "-L",
+            spec,
+            "--",
+            "nodalstudio.invalid",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
 fn channel(socket: &Path) -> Command {
     let mut command = Command::new(crate::ops::tunnel::ssh_binary());
     command

@@ -15,19 +15,43 @@ import type {
   SshTestResult,
 } from "../../../platform/ops";
 import { ActionIcon } from "../../ActionIcon";
+import { OpsAgentRecovery, type RecoveryAuth } from "./OpsAgentRecovery";
 import { AuthHint, VerifiedKeys } from "./OpsAgentModal";
-import { isTunnelActive, resolveHostColor } from "./ops-store";
+import { agentFailureMessage, isTunnelActive, resolveHostColor } from "./ops-store";
 
 export type OpsHostEditorTab = "connection" | "tunnels" | "behavior" | "details";
 
+export interface AgentRetry {
+  revision: number;
+  ruleIds: string[];
+  error?: string;
+}
+
+// Host state can remain "connected" throughout a sibling tunnel's failed retry.
+function retryStatus(t: Translate, retry: AgentRetry, runtime?: HostTunnelRuntime) {
+  if (retry.error === "retryOffline") return t("ops.recovery.offline");
+  if (retry.error === "retrySuperseded") return t("ops.recovery.superseded");
+  if (retry.error) return t("ops.recovery.retryFailed", { reason: retry.error });
+  if (!runtime || runtime.revision === retry.revision) return t("ops.recovery.retrying");
+  const connected = runtime.connectedRuleIds ?? (runtime.state === "connected" ? runtime.activeRuleIds : []);
+  if (retry.ruleIds.some((id) => runtime.activeRuleIds.includes(id) && !connected.includes(id))) {
+    return t("ops.recovery.retrying");
+  }
+  return t("ops.recovery.result", {
+    count: retry.ruleIds.filter((id) => connected.includes(id)).length, total: retry.ruleIds.length,
+  });
+}
+
 export interface OpsHostEditorModalProps {
   initialHost?: SshHostProfile;
+  initialAuth?: RecoveryAuth;
   sandboxed?: boolean;
   initialTab?: OpsHostEditorTab | "config";
   defaultTagId?: string;
   tags: OpsTag[];
   allHosts: SshHostProfile[];
   runtime?: HostTunnelRuntime;
+  retry?: AgentRetry;
   onPickPrivateKey: () => Promise<string | null>;
   onSave: (input: SaveSshHostInput) => Promise<void>;
   onManageKeys?: () => void;
@@ -179,12 +203,14 @@ function resolveInitialTab(
 
 export function OpsHostEditorModal({
   initialHost,
+  initialAuth,
   sandboxed = false,
   initialTab = "connection",
   defaultTagId,
   tags,
   allHosts,
   runtime,
+  retry,
   onPickPrivateKey,
   onSave,
   onManageKeys,
@@ -199,7 +225,8 @@ export function OpsHostEditorModal({
     resolveInitialTab(initialTab, isEditing),
   );
   const [draft, setDraft] = useState<SshHostProfile>(() =>
-    initialHost ? structuredClone(initialHost) : emptyHost(sandboxed, defaultTagId),
+    initialHost && initialAuth ? { ...initialHost, auth: initialAuth }
+      : initialHost ?? emptyHost(sandboxed, defaultTagId),
   );
   const [portText, setPortText] = useState(() => String(initialHost?.port ?? 22));
   const [useCustomProxy, setUseCustomProxy] = useState(
@@ -208,6 +235,9 @@ export function OpsHostEditorModal({
   const [secret, setSecret] = useState("");
   const [clearSecret, setClearSecret] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [retryNotice, setRetryNotice] = useState(retry);
+  const secretInput = useRef<HTMLInputElement>(null);
+  const keyInput = useRef<HTMLInputElement>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<SshTestResult | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
@@ -222,6 +252,34 @@ export function OpsHostEditorModal({
   const running = isTunnelActive(runtime);
   const state = runtime?.state ?? "disconnected";
   const headerColor = resolveHostColor(draft, tags);
+  const diagnosis = initialHost && agentFailureMessage(t, initialHost, runtime);
+  const retryRevision = diagnosis && initialHost && draft.auth !== "agent"
+    && draft.host.trim().toLowerCase() === initialHost.host.toLowerCase()
+    && Number(portText) === initialHost.port && draft.username.trim() === initialHost.username
+    && draft.proxyJumpHostId === initialHost.proxyJumpHostId
+    && (useCustomProxy ? draft.proxyJumpRaw?.trim() : "") === (initialHost.proxyJumpRaw ?? "")
+    && draft.autoReconnect === initialHost.autoReconnect
+    && draft.tunnels === initialHost.tunnels
+    ? runtime?.revision : undefined;
+
+  function switchAuth(auth: OpsSshAuth) {
+    if (draft.auth !== auth) {
+      // A login password must never become a key passphrase, or vice versa.
+      setSecret("");
+      setClearSecret(false);
+      updateDraft({ auth }, true);
+    }
+    setError(undefined);
+    setActiveTab("connection");
+    window.requestAnimationFrame(() => {
+      if (auth === "password") secretInput.current?.focus();
+      if (auth === "privateKey") keyInput.current?.focus();
+    });
+  }
+
+  const recovery = diagnosis && initialHost && draft.auth === "agent" && (
+    <OpsAgentRecovery host={initialHost} runtime={runtime} disabled={saving} onSwitch={switchAuth} />
+  );
 
   const proxySelectValue = draft.proxyJumpHostId
     ? draft.proxyJumpHostId
@@ -251,6 +309,12 @@ export function OpsHostEditorModal({
     }
     if (sandboxed && !draft.knownHostsPath) {
       return { validationError: t("ops.editor.knownHostsRequired"), targetTab: "connection" };
+    }
+    if (retryRevision !== undefined && draft.auth === "password" && !secret) {
+      return { validationError: t("ops.recovery.passwordRequired"), targetTab: "connection" };
+    }
+    if (retryRevision !== undefined && draft.auth === "privateKey" && !draft.privateKeyPath?.trim()) {
+      return { validationError: t("ops.recovery.keyRequired"), targetTab: "connection" };
     }
     const trimmedName = draft.name.trim() || `${trimmedUser}@${trimmedHost}`;
     const profile: SshHostProfile = {
@@ -353,6 +417,7 @@ export function OpsHostEditorModal({
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    if (saving || testing) return;
     setError(undefined);
 
     const built = buildNormalizedInput();
@@ -395,10 +460,16 @@ export function OpsHostEditorModal({
 
     setSaving(true);
     try {
-      await onSave(built);
-      onClose();
+      if (retryRevision !== undefined) {
+        await onSave({ ...built, retryAgentRevision: retryRevision });
+      } else {
+        await onSave(built);
+        onClose();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message === "retryHostChanged" ? t("ops.recovery.hostChanged")
+        : message === "retryPasswordRequired" ? t("ops.recovery.passwordRequired") : message);
     } finally {
       setSaving(false);
     }
@@ -411,7 +482,7 @@ export function OpsHostEditorModal({
   return (
     <ModalSurface
       label={t(isEditing ? "ops.editor.editTitle" : "ops.editor.createTitle")}
-      onDismiss={onClose}
+      onDismiss={() => { if (!saving) onClose(); }}
     >
       <div
         className="ops-modal-backdrop"
@@ -435,6 +506,7 @@ export function OpsHostEditorModal({
             <button
               type="button"
               className="ops-modal-close"
+              disabled={saving}
               aria-label={t("terminal.menu.close")}
               onClick={onClose}
             >
@@ -507,7 +579,10 @@ export function OpsHostEditorModal({
                         type="button"
                         size="small"
                         variant={running ? "secondary" : "primary"}
-                        onClick={() => onToggleTunnel(initialHost)}
+                        onClick={() => {
+                          setRetryNotice(undefined);
+                          onToggleTunnel(initialHost);
+                        }}
                       >
                         {t(running ? "ops.menu.disconnectTunnels" : "ops.menu.connectTunnels")}
                       </Button>
@@ -525,8 +600,15 @@ export function OpsHostEditorModal({
                   </div>
                 </div>
 
+                {retryNotice && (
+                  <div className={retryNotice.error ? "ops-modal-error" : "ops-section-hint"}
+                    role={retryNotice.error ? "alert" : "status"}>
+                    {retryStatus(t, retryNotice, runtime)}
+                  </div>
+                )}
+                {recovery}
                 {running && <VerifiedKeys tunnel fingerprints={runtime?.authenticatedKeys} />}
-                {runtime?.lastError && (
+                {!diagnosis && !retryNotice?.error && runtime?.lastError && (!retryNotice || runtime.revision !== retryNotice.revision) && (
                   <div className="ops-modal-error" role="alert">
                     {runtime.lastError} <AuthHint auth={initialHost.auth} message={runtime.lastError} />
                   </div>
@@ -587,12 +669,13 @@ export function OpsHostEditorModal({
                   </div>
                 )}
 
+                {activeTab === "connection" && recovery}
                 {activeTab === "connection" && (
                   <div className="ops-form-card">
                     <label className="ops-field">
                       <span>{t("ops.editor.name")}</span>
                       <input
-                        data-modal-focus
+                        data-modal-focus={initialAuth ? undefined : true}
                         type="text"
                         placeholder={t("ops.editor.namePlaceholder")}
                         value={draft.name}
@@ -646,9 +729,7 @@ export function OpsHostEditorModal({
                         <select
                           className="ds-select"
                           value={draft.auth}
-                          onChange={(event) =>
-                            updateDraft({ auth: event.target.value as OpsSshAuth }, true)
-                          }
+                          onChange={(event) => switchAuth(event.target.value as OpsSshAuth)}
                         >
                           {!sandboxed && <option value="agent">{t("ops.editor.authAgent")}</option>}
                           <option value="privateKey">{t("ops.editor.authPrivateKey")}</option>
@@ -671,6 +752,8 @@ export function OpsHostEditorModal({
                           <span>{t("ops.editor.privateKeyPath")}</span>
                           <input
                             type="text"
+                            data-modal-focus={initialAuth === "privateKey" ? true : undefined}
+                            ref={keyInput}
                             placeholder="~/.ssh/id_ed25519"
                             readOnly={sandboxed}
                             value={draft.privateKeyPath ?? ""}
@@ -727,6 +810,8 @@ export function OpsHostEditorModal({
                             )}
                           </span>
                           <input
+                            data-modal-focus={initialAuth === "password" ? true : undefined}
+                            ref={secretInput}
                             type="password"
                             autoComplete="new-password"
                             placeholder={
@@ -1076,11 +1161,11 @@ export function OpsHostEditorModal({
                   </Button>
                 )}
                 <span className="ops-modal-footer-spacer" />
-                <Button type="button" variant="ghost" onClick={onClose}>
+                <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
                   {t("ops.cancel")}
                 </Button>
                 <Button type="submit" variant="primary" busy={saving} disabled={testing}>
-                  {t("ops.save")}
+                  {t(retryRevision !== undefined ? "ops.recovery.saveRetry" : "ops.save")}
                 </Button>
               </footer>
             </form>

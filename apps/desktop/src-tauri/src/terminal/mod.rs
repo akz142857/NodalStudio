@@ -10,6 +10,7 @@ pub(crate) mod remote_ports;
 pub(crate) mod remote_transfer;
 pub(crate) mod screenshot;
 mod session;
+pub(crate) mod session_forwards;
 pub(crate) mod shell;
 mod ssh_channel;
 pub(crate) mod ssh_pool;

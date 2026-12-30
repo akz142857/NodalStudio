@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
 import type {
@@ -268,6 +268,94 @@ describe("OpsSidebarRegion", () => {
     expect(screen.queryByText("Admin Web")).toBeNull();
     fireEvent.click(summary);
     expect(screen.getByText("Admin Web")).toBeVisible();
+  });
+
+  const failedAgent: HostTunnelRuntime = {
+    hostId: "host-prod", state: "error", activeRuleIds: [], revision: 7,
+    recentLogs: ["debug1: agent contains no identities", "debug1: Offering public key: fixture"],
+    lastError: "root@fixture: Permission denied (publickey,password,keyboard-interactive).",
+    agentFailures: { "rule-1": "emptyWithRejectedKeys" },
+  };
+
+  it("explains the agent failure, requires a password, saves once and tracks the retry", async () => {
+    const { api, mocks, emitRuntime } = createMockOpsApi({ runtimes: [failedAgent] });
+    mocks.saveHost.mockImplementationOnce((input) => {
+      emitRuntime({ ...failedAgent, revision: 8, agentFailures: {}, lastError: null,
+        activeRuleIds: ["rule-1", "rule-2"], connectedRuleIds: ["rule-2"], state: "connected" });
+      return Promise.resolve({ ...input.profile, hasSavedSecret: true });
+    });
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: /SSH Agent has no keys/ }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("alert")).toHaveTextContent("Admin Web");
+    expect(dialog.getByRole("alert")).toHaveTextContent("rejected the public keys");
+    fireEvent.click(dialog.getByRole("button", { name: "Use Password" }));
+    expect(dialog.getByLabelText("Authentication")).toHaveValue("password");
+    fireEvent.click(dialog.getByRole("button", { name: "Save and Retry" }));
+    expect(dialog.getByRole("alert")).toHaveTextContent("Enter the login password");
+    expect(mocks.saveHost).not.toHaveBeenCalled();
+    fireEvent.change(dialog.getByLabelText("Password"), { target: { value: "fixture-only" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Save and Retry" }));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Status & Logs" })).toHaveAttribute("aria-selected", "true"));
+    expect(mocks.saveHost).toHaveBeenCalledOnce();
+    expect(mocks.saveHost.mock.calls[0][0]).toMatchObject({
+      profile: { id: "host-prod", auth: "password", privateKeyPath: null },
+      secret: "fixture-only", retryAgentRevision: 7,
+    });
+    expect(mocks.connectTunnel).not.toHaveBeenCalled();
+    expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent("Connecting");
+    act(() => emitRuntime({ ...failedAgent, revision: 9, agentFailures: {}, lastError: null,
+      activeRuleIds: ["rule-1", "rule-2"], connectedRuleIds: ["rule-1", "rule-2"], state: "connected" }));
+    expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent("1 of 1");
+    expect(screen.queryByText(/SSH Agent has no keys/)).toBeNull();
+    expect(screen.queryByDisplayValue("fixture-only")).toBeNull();
+  });
+
+  it("switches to a private key without reusing a typed password and separates saved from retry failure", async () => {
+    const { api, mocks } = createMockOpsApi({ runtimes: [{
+      ...failedAgent, state: "connected", activeRuleIds: ["rule-2"], lastError: null,
+      agentFailures: { "rule-1": "signingFailed" },
+    }] });
+    mocks.saveHost.mockImplementationOnce((input) => Promise.resolve({ ...input.profile, retryError: "retryOffline" }));
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Key signing failed/ }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Use Private Key" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Save and Retry" }));
+    expect(dialog.getByRole("alert")).toHaveTextContent("Select a private key");
+    expect(mocks.saveHost).not.toHaveBeenCalled();
+    fireEvent.change(dialog.getByLabelText("Authentication"), { target: { value: "password" } });
+    fireEvent.change(dialog.getByLabelText("Password"), { target: { value: "must-not-cross" } });
+    fireEvent.change(dialog.getByLabelText("Authentication"), { target: { value: "privateKey" } });
+    expect(dialog.getByLabelText("Key Passphrase (Optional)")).toHaveValue("");
+    fireEvent.click(dialog.getByRole("button", { name: "Choose…" }));
+    await dialog.findByDisplayValue("/Users/tester/.ssh/id_ed25519");
+    fireEvent.click(dialog.getByRole("button", { name: "Save and Retry" }));
+    expect(await screen.findByText(/Authentication saved. Turn off offline mode/)).toBeVisible();
+    expect(mocks.saveHost).toHaveBeenCalledOnce();
+    expect(mocks.saveHost.mock.calls[0][0]).toMatchObject({
+      profile: { auth: "privateKey", privateKeyPath: "/Users/tester/.ssh/id_ed25519" },
+      secret: undefined, retryAgentRevision: 7,
+    });
+    expect(mocks.disconnectTunnel).not.toHaveBeenCalled();
+  });
+
+  it("keeps the form after a failed save and does not retry after the destination changes", async () => {
+    const { api, mocks } = createMockOpsApi({ runtimes: [failedAgent] });
+    mocks.saveHost.mockRejectedValueOnce("Keychain unavailable");
+    render(<Harness api={api} />);
+    fireEvent.click(await screen.findByRole("button", { name: /SSH Agent has no keys/ }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Use Password" }));
+    fireEvent.change(dialog.getByLabelText("Password"), { target: { value: "fixture-only" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Save and Retry" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("Keychain unavailable");
+    expect(dialog.getByLabelText("Password")).toHaveValue("fixture-only");
+    fireEvent.change(dialog.getByLabelText("Host / IP"), { target: { value: "example.test" } });
+    expect(dialog.queryByRole("button", { name: "Save and Retry" })).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+    expect(mocks.saveHost.mock.calls[1][0].retryAgentRevision).toBeUndefined();
+    expect(mocks.connectTunnel).not.toHaveBeenCalled();
   });
 
   it("loads SSH Agent only on request and removes one fingerprint after native confirmation", async () => {

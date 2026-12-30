@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref, type KeyboardEvent, type MouseEvent } from "react";
 import { Button } from "../../../design-system/Button";
 import { ModalSurface } from "../../../design-system/ModalSurface";
 import { useI18n } from "../../../i18n";
@@ -12,14 +12,16 @@ import type {
 import { SchemaObjectMenu } from "../../SchemaObjectMenu";
 import { SidebarRail } from "../../SidebarRail";
 import { OpsActivityRail } from "./OpsActivityRail";
+import type { OpenAgentRecovery, RecoveryAuth } from "./OpsAgentRecovery";
 import { OpsAgentModal } from "./OpsAgentModal";
-import { OpsHostEditorModal } from "./OpsHostEditorModal";
+import { OpsHostEditorModal, type AgentRetry } from "./OpsHostEditorModal";
 import { OpsSshImportModal } from "./OpsSshImportModal";
 import { OpsSshSidebar } from "./OpsSshSidebar";
 import { OpsTagEditorModal } from "./OpsTagEditorModal";
 import {
   OPS_SIDEBAR_MAX_WIDTH,
   OPS_SIDEBAR_MIN_WIDTH,
+  agentFailureMessage,
   startHostTunnels,
   type OpsStore,
   isTunnelActive,
@@ -30,6 +32,7 @@ import {
 import type { SshHostSession, TerminalTabColor } from "../terminal-types";
 
 export interface OpsSidebarRegionProps {
+  recoveryLauncher?: Ref<OpenAgentRecovery>;
   api: OpsPlatform;
   sandboxed?: boolean;
   sidebarId: string;
@@ -57,6 +60,7 @@ function makeUuid(): string {
 }
 
 export function OpsSidebarRegion({
+  recoveryLauncher,
   api,
   sandboxed = false,
   sidebarId,
@@ -82,7 +86,12 @@ export function OpsSidebarRegion({
   const [hostModal, setHostModal] = useState<{
     host?: SshHostProfile;
     initialTab?: "config" | "details";
+    initialAuth?: RecoveryAuth;
+    retry?: AgentRetry;
   } | null>(null);
+  useImperativeHandle(recoveryLauncher, () => (host, initialAuth) => {
+    setHostModal({ host, initialTab: "config", initialAuth });
+  }, []);
   const [tagModal, setTagModal] = useState<{ tag?: OpsTag } | null>(null);
   const [canManageKeys, setCanManageKeys] = useState(false);
   const [keysOpen, setKeysOpen] = useState(false);
@@ -137,7 +146,7 @@ export function OpsSidebarRegion({
           onNotifyRef.current(
             tRef.current("ops.toast.tunnelError", {
               value0: host.name,
-              value1: runtime.lastError ?? "",
+              value1: agentFailureMessage(tRef.current, host, runtime) ?? runtime.lastError ?? "",
             }),
           );
         } else if (runtime.state === "disconnected" && prevState === "connected") {
@@ -171,8 +180,15 @@ export function OpsSidebarRegion({
 
   const handleSaveHost = useCallback(
     async (input: SaveSshHostInput) => {
-      const saved = await api.saveHost(input);
+      const revision = input.retryAgentRevision;
+      const ruleIds = Object.keys(store.getState().runtimes[input.profile.id]?.agentFailures ?? {});
+      const { retryError, ...saved } = await api.saveHost(input);
       store.getState().upsertHost(saved);
+      if (revision !== undefined) {
+        setHostModal((current) => current?.host?.id === saved.id
+          ? { host: saved, initialTab: "details", retry: { revision, ruleIds, error: retryError } }
+          : current);
+      }
     },
     [api, store],
   );
@@ -386,7 +402,10 @@ export function OpsSidebarRegion({
 
       {hostModal && (
         <OpsHostEditorModal
+          key={hostModal.host?.auth}
+          retry={hostModal.retry}
           initialHost={hostModal.host}
+          initialAuth={hostModal.initialAuth}
           sandboxed={sandboxed}
           initialTab={hostModal.initialTab}
           defaultTagId={filter.kind === "tag" ? filter.tagId : undefined}

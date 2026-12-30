@@ -22,6 +22,8 @@ import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../../SchemaObjec
 import { OpsTunnelDetails } from "./OpsTunnelDetails";
 import type { SshHostSession } from "../terminal-types";
 import {
+  agentFailureMessage,
+  authHint,
   filterOpsHosts,
   isTunnelActive,
   resolveHostColor,
@@ -505,6 +507,9 @@ export function OpsSshSidebar({
 
   function renderHostCard(host: SshHostProfile) {
     const runtime = runtimes[host.id];
+    const recovery = agentFailureMessage(t, host, runtime);
+    const credentialHint = runtime?.lastError && authHint(t, host.auth, runtime.lastError);
+    const failure = recovery ?? (credentialHint ? t("ops.keys.backgroundDenied") : runtime?.lastError);
     const tunnelState = runtime?.state ?? "disconnected";
     const sessions = sshHostSessions?.[host.id] ?? [];
     const hasRunningSsh = sessions.some(({ status }) => status === "running");
@@ -557,7 +562,7 @@ export function OpsSshSidebar({
           />
 
           <div className="ops-host-meta" onDoubleClick={() => openHostSession(host)}
-            title={runtime?.lastError ? `${stateLabel}: ${runtime.lastError}` : `${endpoint} · ${stateLabel}`}>
+            title={failure ? `${stateLabel}: ${failure}` : `${endpoint} · ${stateLabel}`}>
             <div className="ops-host-title-line">
               <strong className="ops-host-name">{host.name}</strong>
               {host.credentialNeedsRebind && (
@@ -625,18 +630,20 @@ export function OpsSshSidebar({
           </div>
         </div>
 
-        {runtime?.lastError && tunnelState !== "reconnecting" && (
+        {failure && (recovery || tunnelState !== "reconnecting") && (
           <button
             type="button"
             className="ops-host-error-line"
-            onClick={() => onEditHost(host, host.credentialNeedsRebind ? "config" : "details")}
+            data-recovery={recovery ? "true" : undefined}
+            title={recovery ?? (credentialHint ? `${credentialHint} ${runtime?.lastError}` : failure)}
+            onClick={() => onEditHost(host, !recovery && (host.credentialNeedsRebind || credentialHint) ? "config" : "details")}
           >
             <ActionIcon name="warning" />
-            <span>{runtime.lastError}</span>
+            <span>{failure}</span>
           </button>
         )}
 
-        {host.credentialNeedsRebind && !runtime?.lastError && (
+        {host.credentialNeedsRebind && !failure && (
           <button
             type="button"
             className="ops-host-error-line"

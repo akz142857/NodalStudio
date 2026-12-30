@@ -6,7 +6,7 @@ import { useNumberShortcuts } from "../use-number-shortcuts";
 import { I18nProvider, useI18n } from "../../i18n";
 import * as agentDriver from "../../platform/agent-cli-driver";
 import type { OpsPlatform, PortForwardRule } from "../../platform/ops";
-import type { TerminalPlatform, TerminalRemoteDrop, TerminalRemotePath, TerminalRemoteTransferOutcome, TerminalStreamEvent } from "../../platform/terminal";
+import type { SessionForwardPlatform, TerminalPlatform, TerminalRemoteDrop, TerminalRemotePath, TerminalRemoteTransferOutcome, TerminalStreamEvent } from "../../platform/terminal";
 import { defaultAppSettings } from "../../platform/settings-defaults";
 import { AgentSessionTerminal } from "../agents/AgentSessionTerminal";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
@@ -968,6 +968,7 @@ describe("TerminalWorkspace", () => {
     const onTunnelStatus = vi.fn<OpsPlatform["onTunnelStatus"]>().mockResolvedValue(() => {});
     const saveHost = vi.fn<OpsPlatform["saveHost"]>(({ profile }) => Promise.resolve(profile));
     const connectTunnel = vi.fn<OpsPlatform["connectTunnel"]>();
+    const disconnectTunnel = vi.fn<OpsPlatform["disconnectTunnel"]>();
     const opsApi: OpsPlatform = {
       getCatalog: vi.fn().mockResolvedValue({
         tags: [], runtimes: [], hosts: [{
@@ -977,52 +978,133 @@ describe("TerminalWorkspace", () => {
       }),
       onTunnelStatus,
       saveHost, deleteHost: vi.fn(), duplicateHost: vi.fn(), saveTag: vi.fn(), deleteTag: vi.fn(),
-      scanSshConfig: vi.fn(), pickPrivateKey: vi.fn(), connectTunnel, disconnectTunnel: vi.fn(),
+      scanSshConfig: vi.fn(), pickPrivateKey: vi.fn(), connectTunnel, disconnectTunnel,
       disconnectAllTunnels: vi.fn(), getTunnelStatuses: vi.fn(), buildSshCommand: vi.fn(), testHost: vi.fn(),
     };
-    return { api, mocks, opsApi, listeners, onTunnelStatus, saveHost, connectTunnel };
+    const live = new Map<string, PortForwardRule[]>();
+    const update = vi.fn<SessionForwardPlatform["update"]>((sessionId, action) => {
+      let rules = live.get(sessionId) ?? [];
+      if (action.kind === "start") {
+        rules = [...rules, { ...action, kind: "local", bindHost: "127.0.0.1", enabled: true, id: "temporary" }];
+      } else if (action.kind === "stop") {
+        rules = rules.filter((rule) => rule.id !== action.id);
+      }
+      live.set(sessionId, rules);
+      return Promise.resolve(rules);
+    });
+    const onChanged = vi.fn<SessionForwardPlatform["onChanged"]>().mockResolvedValue(() => {});
+    api.sessionForwards = { update, onChanged, command: vi.fn().mockResolvedValue("ssh -N -L fixture") };
+    return { api, mocks, opsApi, listeners, onTunnelStatus, saveHost, connectTunnel, disconnectTunnel, update, live, onChanged };
   }
 
-  it("shows a preset started from SSH in Active Tunnels even if its live event precedes the reply", async () => {
-    const { api, opsApi, onTunnelStatus, connectTunnel } = createSshFixture();
-    api.discoverRemotePorts = vi.fn().mockResolvedValue([]);
-    connectTunnel.mockImplementation((hostId, ruleIds = []) => {
-      const runtime = { hostId, activeRuleIds: ruleIds, recentLogs: [] };
-      const [[publish]] = onTunnelStatus.mock.calls;
-      publish({ ...runtime, state: "connected", connectedRuleIds: ruleIds });
-      return Promise.resolve({ ...runtime, state: "connecting", connectedRuleIds: [] });
-    });
+  it("recovers background authentication from remote ports without changing the terminal session or its search", async () => {
+    const { api, opsApi, onTunnelStatus, saveHost, connectTunnel, update } = createSshFixture([{
+      id: "web", kind: "local", enabled: true, name: "Saved API", bindHost: "127.0.0.1",
+      bindPort: 18080, targetHost: "127.0.0.1", targetPort: 8080,
+    }]);
+    api.discoverRemotePorts = vi.fn().mockResolvedValue([{ port: 8080, bindAddress: "127.0.0.1", process: "node" }]);
     render(<Harness api={api} opsApi={opsApi} />);
     fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
+    const [[publish]] = onTunnelStatus.mock.calls;
+    act(() => publish({
+      hostId: "home-mini", revision: 7, activeRuleIds: [], state: "error", recentLogs: [],
+      agentFailures: { web: "emptyWithRejectedKeys" },
+      lastError: "tester@fixture: Permission denied (publickey,password,keyboard-interactive).",
+    }));
     fireEvent.click(await screen.findByRole("button", { name: "Remote Listening Ports" }));
-    const dialog = within(await screen.findByRole("dialog", { name: "Remote Listening Ports" }));
-    fireEvent.click(await dialog.findByRole("button", { name: /Web \/ API/ }));
-    await waitFor(() => expect(connectTunnel).toHaveBeenCalledTimes(1));
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    fireEvent.click(await screen.findByRole("button", { name: "Active Tunnels (1)" }));
-    const sidebar = within(screen.getByRole("complementary", { name: "SSH Hosts and Tunnels" }));
-    expect(sidebar.getByText("Web / API")).toBeVisible();
-    expect(sidebar.getByText("127.0.0.1:8080 → 127.0.0.1:8080")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Remote Listening Ports" }));
-    expect(await screen.findByText("127.0.0.1:8080")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Open" })).toBeEnabled();
-    expect(onTunnelStatus).toHaveBeenCalledTimes(1);
+    const ports = within(await screen.findByRole("dialog", { name: "Remote Listening Ports" }));
+    expect(await ports.findByText(/SSH Agent has no keys/)).toBeVisible();
+    expect(ports.queryByText(/Permission denied/)).toBeNull();
+    fireEvent.change(ports.getByRole("searchbox"), { target: { value: "8080" } });
+    expect(await ports.findByRole("button", { name: "Forward Web / API port 8080" })).toBeEnabled();
+    const useKey = ports.getByRole("button", { name: "Use Private Key" });
+    expect(fireEvent.keyDown(useKey, { key: "Enter" })).toBe(true);
+    fireEvent.click(useKey);
+    const editor = () => screen.getByRole("dialog", { name: "Edit SSH Host" });
+    expect(within(editor()).getByLabelText("Authentication")).toHaveValue("privateKey");
+    fireEvent.keyDown(editor(), { key: "Escape" });
+    expect(saveHost).not.toHaveBeenCalled();
+    expect(ports.getByRole("searchbox")).toHaveValue("8080");
+    saveHost.mockImplementationOnce(({ profile }) => {
+      publish({ hostId: "home-mini", revision: 8, state: "connected", activeRuleIds: ["web"],
+        connectedRuleIds: ["web"], recentLogs: [] });
+      return Promise.resolve({ ...profile, hasSavedSecret: true });
+    });
+    fireEvent.click(ports.getByRole("button", { name: "Use Password" }));
+    const password = within(editor()).getByLabelText("Password");
+    expect(password).toHaveFocus();
+    fireEvent.change(password, { target: { value: "fixture-only" } });
+    fireEvent.click(within(editor()).getByRole("button", { name: "Save and Retry" }));
+    expect(await screen.findByText(/1 of 1 retried tunnels/)).toBeVisible();
+    expect(saveHost).toHaveBeenCalledOnce();
+    expect(saveHost.mock.calls[0][0]).toMatchObject({
+      profile: { id: "home-mini", auth: "password" }, retryAgentRevision: 7,
+    });
+    fireEvent.keyDown(editor(), { key: "Escape" });
+    expect(ports.queryByText(/SSH Agent has no keys/)).toBeNull();
+    expect(ports.getByRole("searchbox")).toHaveValue("8080");
+    expect(await ports.findByText("127.0.0.1:18080")).toBeVisible();
+    expect(update.mock.calls.every(([, action]) => action.kind === "list")).toBe(true);
+    expect(connectTunnel).not.toHaveBeenCalled();
   });
 
-  it("retries discovery and forwarding without duplicating rules or reporting a pending tunnel as ready", async () => {
+  it("restores session presets on reopen, isolates a second terminal and never saves a host tunnel", async () => {
+    const { api, opsApi, onTunnelStatus, connectTunnel, saveHost, update, live, onChanged } = createSshFixture([{
+      id: "previous", kind: "local", enabled: true, name: "Saved API", bindHost: "127.0.0.1",
+      bindPort: 18080, targetHost: "127.0.0.1", targetPort: 8080,
+    }]);
+    api.discoverRemotePorts = vi.fn().mockResolvedValue([]);
+    render(<Harness api={api} opsApi={opsApi} />);
+    const launch = async () => fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
+    const ports = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Remote Listening Ports" }));
+      return within(await screen.findByRole("dialog", { name: "Remote Listening Ports" }));
+    };
+    await launch();
+    const [[publish]] = onTunnelStatus.mock.calls;
+    act(() => publish({ hostId: "home-mini", state: "error", activeRuleIds: [], recentLogs: [],
+      lastError: "tester@fixture: Permission denied (publickey,password,keyboard-interactive)." }));
+    expect(await screen.findByText(/Background tunnel authentication failed/)).toBeVisible();
+    const dialog = await ports();
+    expect(dialog.queryByRole("alert")).toBeNull();
+    fireEvent.click(await dialog.findByRole("button", { name: /Web \/ API/ }));
+    expect(await dialog.findByText("127.0.0.1:18080")).toBeVisible();
+    expect(update).toHaveBeenCalledWith("ssh-home-1", { kind: "start", name: "Web / API",
+      bindPort: 18080, targetHost: "127.0.0.1", targetPort: 8080 });
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    const reopened = await ports();
+    expect(await reopened.findByText("127.0.0.1:18080")).toBeVisible();
+    expect(reopened.getByText("This session")).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await launch();
+    await screen.findByRole("tab", { name: "HomeMini 2" });
+    const second = await ports();
+    await waitFor(() => expect(update).toHaveBeenCalledWith("ssh-home-2", { kind: "list" }));
+    expect(second.queryByText("127.0.0.1:18080")).toBeNull();
+    expect(live.get("ssh-home-1")).toHaveLength(1);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("tab", { name: "HomeMini" }));
+    const first = await ports();
+    expect(await first.findByText("127.0.0.1:18080")).toBeVisible();
+    live.set("ssh-home-1", []);
+    act(() => onChanged.mock.calls.at(-1)![0]("ssh-home-1"));
+    await waitFor(() => expect(first.queryByText("127.0.0.1:18080")).toBeNull());
+    expect(saveHost).not.toHaveBeenCalled();
+    expect(connectTunnel).not.toHaveBeenCalled();
+  });
+
+  it("retries discovery and session forwarding without touching saved rules or other listeners", async () => {
     const other: PortForwardRule = {
       id: "other", kind: "local", enabled: true, name: "Other",
       bindHost: "127.0.0.1", bindPort: 8080, targetHost: "other.internal", targetPort: 8080,
     };
-    const { api, opsApi, onTunnelStatus, connectTunnel, saveHost } = createSshFixture([other]);
+    const { api, opsApi, update, connectTunnel, disconnectTunnel, saveHost } = createSshFixture([other]);
     const copy = vi.fn().mockResolvedValue(undefined);
     const open = vi.fn().mockResolvedValue(undefined);
     api.writeClipboardText = copy;
     api.openUrl = open;
     api.discoverRemotePorts = vi.fn().mockRejectedValueOnce(new Error("SSH timeout"))
       .mockResolvedValue([{ port: 8080, bindAddress: "127.0.0.1", process: "node", pid: 123 }]);
-    connectTunnel.mockRejectedValueOnce(new Error("Port busy")).mockImplementation((hostId, ids = []) =>
-      Promise.resolve({ hostId, state: "connecting", activeRuleIds: ids, recentLogs: [] }));
     render(<Harness api={api} opsApi={opsApi} />);
     fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
     fireEvent.click(await screen.findByRole("button", { name: "Remote Listening Ports" }));
@@ -1031,26 +1113,31 @@ describe("TerminalWorkspace", () => {
     fireEvent.click(dialog.getByRole("button", { name: "Refresh" }));
     expect(await dialog.findByText(/node.*123/)).toBeVisible();
     const forward = () => dialog.getByRole("button", { name: "Forward Web / API port 8080" });
+    update.mockRejectedValueOnce("localPortBusy");
     fireEvent.click(forward());
-    expect(await dialog.findByRole("alert")).toHaveTextContent("Port busy");
-    const [original, rule] = saveHost.mock.calls[0][0].profile.tunnels;
-    expect(original).toEqual(other);
-    expect(rule).toMatchObject({ bindPort: 8081, targetHost: "127.0.0.1", targetPort: 8080 });
+    expect(await dialog.findByRole("alert")).toHaveTextContent("Cannot listen on local port 8081");
+    update.mockRejectedValueOnce("sessionUnavailable");
     fireEvent.click(forward());
-    await waitFor(() => expect(connectTunnel).toHaveBeenCalledTimes(2));
-    expect(saveHost).toHaveBeenCalledTimes(1);
-    expect(connectTunnel).toHaveBeenLastCalledWith("home-mini", [rule.id]);
-    expect(dialog.getByText("Connecting…")).toBeVisible();
-    expect(dialog.queryByText("Forwarded")).toBeNull();
-    const [[publish]] = onTunnelStatus.mock.calls;
-    act(() => publish({ hostId: "home-mini", state: "connected", activeRuleIds: [rule.id], recentLogs: [] }));
-    fireEvent.click(dialog.getByRole("button", { name: "Copy 127.0.0.1:8081" }));
+    await waitFor(() => expect(dialog.getByRole("alert")).toHaveTextContent("Cannot reuse this SSH connection"));
+    fireEvent.click(forward());
+    fireEvent.click(await dialog.findByRole("button", { name: "Copy 127.0.0.1:8081" }));
+    expect(saveHost).not.toHaveBeenCalled();
+    expect(connectTunnel).not.toHaveBeenCalled();
     expect(await dialog.findByText("Copied 127.0.0.1:8081")).toBeVisible();
     expect(copy).toHaveBeenCalledWith("127.0.0.1:8081");
+    fireEvent.contextMenu(dialog.getByText("127.0.0.1:8081"));
+    fireEvent.click(await screen.findByText("Copy Tunnel Command"));
+    await waitFor(() => expect(copy).toHaveBeenCalledWith("ssh -N -L fixture"));
     fireEvent.click(dialog.getByRole("button", { name: "Open" }));
     await waitFor(() => expect(open).toHaveBeenCalledWith("http://127.0.0.1:8081"));
-    act(() => publish({ hostId: "home-mini", state: "disconnected", activeRuleIds: [], recentLogs: [] }));
-    expect(forward()).toBeEnabled();
+    const stop = () => dialog.getByRole("button", { name: "Stop forwarding Web / API port 8080" });
+    update.mockRejectedValueOnce("cancelFailed");
+    fireEvent.click(stop());
+    expect(await dialog.findByRole("alert")).toHaveTextContent("Could not confirm");
+    fireEvent.click(stop());
+    await waitFor(() => expect(forward()).toBeEnabled());
+    expect(update).toHaveBeenLastCalledWith("ssh-home-1", { kind: "stop", id: "temporary" });
+    expect(disconnectTunnel).not.toHaveBeenCalled();
     expect(dialog.queryByRole("button", { name: "Open" })).toBeNull();
   });
 
@@ -1060,7 +1147,7 @@ describe("TerminalWorkspace", () => {
       id: "rule-5174", kind: "local", enabled: true, name: "Vite",
       bindHost: "127.0.0.1", bindPort: 5174, targetHost: "::1", targetPort: 5174,
     };
-    const { api, opsApi, onTunnelStatus, connectTunnel, saveHost } = createSshFixture([rule5174]);
+    const { api, opsApi, onTunnelStatus, update, saveHost } = createSshFixture([rule5174]);
     const disconnectTunnelRule = vi.fn<NonNullable<OpsPlatform["disconnectTunnelRule"]>>(() =>
       Promise.resolve({ hostId: "home-mini", state: "disconnected", activeRuleIds: [], connectedRuleIds: [], recentLogs: [] }));
     opsApi.disconnectTunnelRule = disconnectTunnelRule;
@@ -1069,9 +1156,6 @@ describe("TerminalWorkspace", () => {
       { port: 5174, bindAddress: "::1", process: "node", pid: 5104, serviceHint: "Vite" },
       { port: 7890, bindAddress: "127.0.0.1", process: "mihomo", pid: 1120, serviceHint: "Proxy" },
     ]);
-    connectTunnel.mockImplementation((hostId, ids = []) =>
-      Promise.resolve({ hostId, state: "connected", activeRuleIds: ids, connectedRuleIds: ids, recentLogs: [] }));
-
     render(<Harness api={api} opsApi={opsApi} />);
     fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
     const [[publish]] = onTunnelStatus.mock.calls;
@@ -1114,32 +1198,27 @@ describe("TerminalWorkspace", () => {
     fireEvent.change(dialog.getByLabelText("Local Port"), { target: { value: "19001" } });
     fireEvent.change(dialog.getByLabelText("Label"), { target: { value: "Metrics" } });
     fireEvent.submit(dialog.getByLabelText("Remote Port").closest("form")!);
-    await waitFor(() => expect(saveHost).toHaveBeenCalledTimes(1));
-    const savedRules = saveHost.mock.calls[0][0].profile.tunnels;
-    expect(savedRules.at(-1)).toMatchObject({
-      name: "Metrics",
-      bindPort: 19001,
-      targetPort: 9001,
-      targetHost: "127.0.0.1",
+    expect(await dialog.findByText("127.0.0.1:19001")).toBeVisible();
+    expect(update).toHaveBeenCalledWith("ssh-home-1", {
+      kind: "start", name: "Metrics", bindPort: 19001, targetPort: 9001, targetHost: "127.0.0.1",
     });
+    expect(saveHost).not.toHaveBeenCalled();
   });
 
   it("keeps a forwarded port in place from connecting to connected before promoting it to Active Tunnels", async () => {
-    const { api, opsApi, onTunnelStatus, connectTunnel } = createSshFixture();
+    const { api, opsApi, update } = createSshFixture();
     api.discoverRemotePorts = vi.fn().mockResolvedValue([
       { port: 6379, bindAddress: "127.0.0.1", process: "redis-server", pid: 777, serviceHint: "Redis" },
     ]);
-    connectTunnel.mockImplementation((hostId, ids = []) =>
-      Promise.resolve({ hostId, state: "connecting", activeRuleIds: ids, connectedRuleIds: [], recentLogs: [] }));
-
     render(<Harness api={api} opsApi={opsApi} />);
     fireEvent.click(await screen.findByRole("button", { name: "New SSH session for HomeMini" }));
     fireEvent.click(await screen.findByRole("button", { name: "Remote Listening Ports" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Remote Listening Ports" }));
 
-    fireEvent.click(await dialog.findByRole("button", { name: "Forward Redis port 6379" }));
-    await waitFor(() => expect(connectTunnel).toHaveBeenCalledTimes(1));
-
+    const forward = await dialog.findByRole("button", { name: "Forward Redis port 6379" });
+    let ready!: (rules: PortForwardRule[]) => void;
+    update.mockImplementationOnce(() => new Promise((resolve) => { ready = resolve; }));
+    fireEvent.click(forward);
     // Phase 1: stays inside Listening on Server in amber connecting state (does not vanish immediately).
     const listening = within(dialog.getByRole("region", { name: "Listening on Server" }));
     expect(listening.getByText("Connecting…")).toBeVisible();
@@ -1147,16 +1226,9 @@ describe("TerminalWorkspace", () => {
     expect(dialog.queryByRole("region", { name: "Active Tunnels" })).toBeNull();
 
     // Phase 2: transitions to green connected state IN PLACE before sliding up.
-    const ruleId = connectTunnel.mock.calls[0][1]![0];
-    const [[publish]] = onTunnelStatus.mock.calls;
-    act(() => publish({
-      hostId: "home-mini",
-      state: "connected",
-      activeRuleIds: [ruleId],
-      connectedRuleIds: [ruleId],
-      recentLogs: [],
-    }));
-    expect(listening.getByRole("button", { name: "Copy 127.0.0.1:6379" })).toBeVisible();
+    act(() => ready([{ id: "redis", kind: "local", enabled: true, name: "Redis",
+      bindHost: "127.0.0.1", bindPort: 6379, targetHost: "127.0.0.1", targetPort: 6379 }]));
+    expect(await listening.findByRole("button", { name: "Copy 127.0.0.1:6379" })).toBeVisible();
     expect(listening.getByText(":6379").closest("li")).toHaveAttribute("data-stage", "connected");
     expect(dialog.queryByRole("region", { name: "Active Tunnels" })).toBeNull();
 

@@ -64,8 +64,9 @@ import { TerminalSplitTree } from "./TerminalSplitTree";
 import { getPlatform } from "../../platform";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalTabMenu } from "./TerminalTabMenu";
+import type { OpenAgentRecovery } from "./ops/OpsAgentRecovery";
 import { OpsSidebarRegion } from "./ops/OpsSidebarRegion";
-import { createOpsStore, isProductionSshHost, startHostTunnels, stopTunnelRule, useOpsStore } from "./ops/ops-store";
+import { createOpsStore, isProductionSshHost, stopTunnelRule, useOpsStore } from "./ops/ops-store";
 import { createTerminalStore, useTerminalStore } from "./terminal-store";
 import {
   clearSavedTerminalWorkspaceLayout,
@@ -234,8 +235,6 @@ export function TerminalWorkspace({
   const tags = useOpsStore(opsStore, (state) => state.tags);
   const portRuntime = useOpsStore(opsStore, (state) =>
     remotePortsOpen && activePane?.sshHostId ? state.runtimes[activePane.sshHostId] : undefined);
-  const [forwarding, setForwarding] = useState<Record<string, number | undefined>>({});
-  const [stoppingRule, setStoppingRule] = useState<Record<string, string | undefined>>({});
   const productionHostIds = useMemo(() => {
     const ids = new Set<string>();
     for (const host of hosts) {
@@ -892,6 +891,7 @@ export function TerminalWorkspace({
     });
   }, [store]);
 
+  const openAgentRecovery = useRef<OpenAgentRecovery>(null);
   const launchQuickCommand = useRef<((command: QuickCommand) => void) | null>(null);
 
   const activeHostProfile = useMemo(
@@ -996,65 +996,20 @@ export function TerminalWorkspace({
     }).catch(() => api.openUrl(url));
   }, [api, browserBridgeSettings]);
 
-  const handleForwardDiscoveredPort = useCallback(async (
-    remotePort: number,
-    label: string,
-    targetHost: string,
-    existingId?: string,
-    requestedLocalPort?: number,
-  ) => {
-    if (!opsApi || !activeHostProfile || forwarding[activeHostProfile.id] !== undefined) return;
-    const host = activeHostProfile;
-    setForwarding((current) => ({ ...current, [host.id]: remotePort }));
-    try {
-      const ruleId = existingId ?? crypto.randomUUID();
-      const existing = host.tunnels.find((rule) => rule.id === ruleId);
-      const needsUpdate = !existing?.enabled
-        || (requestedLocalPort !== undefined && existing.bindPort !== requestedLocalPort)
-        || (existing !== undefined && existing.targetHost !== targetHost);
-      if (needsUpdate) {
-        const used = new Set(host.tunnels
-          .filter((rule) => rule.id !== ruleId && rule.enabled && rule.kind !== "remote")
-          .map((rule) => rule.bindPort));
-        let bindPort = requestedLocalPort ?? existing?.bindPort ?? remotePort;
-        if (requestedLocalPort === undefined) {
-          while (used.has(bindPort) && bindPort < 65535) bindPort++;
-        }
-        const tunnels = existing
-          ? host.tunnels.map((rule) => rule.id === ruleId
-              ? { ...rule, enabled: true, bindPort, targetHost, name: label || rule.name }
-              : rule)
-          : [...host.tunnels, {
-              id: ruleId, name: label, kind: "local" as const, enabled: true,
-              bindHost: "127.0.0.1", bindPort, targetHost, targetPort: remotePort,
-            }];
-        const saved = await opsApi.saveHost({ profile: { ...host, tunnels } });
-        opsStore.getState().upsertHost(saved);
-      }
-      opsStore.getState().setHostExpanded(host.id, true);
-      await startHostTunnels(opsStore, opsApi, host.id, [ruleId]);
-    } finally {
-      setForwarding((current) => ({ ...current, [host.id]: undefined }));
-    }
-  }, [activeHostProfile, forwarding, opsApi, opsStore]);
+  const handleStopBackgroundPort = useCallback(async (ruleId: string) => {
+    if (!opsApi?.disconnectTunnelRule || !activeHostProfile) throw new Error(t("terminal.remotePorts.stopFailed"));
+    await stopTunnelRule(opsStore, opsApi, activeHostProfile.id, ruleId);
+  }, [activeHostProfile, opsApi, opsStore, t]);
 
-  const handleStopDiscoveredPort = useCallback(async (ruleId: string) => {
-    if (!opsApi || !activeHostProfile || stoppingRule[activeHostProfile.id] !== undefined) return;
-    const host = activeHostProfile;
-    setStoppingRule((current) => ({ ...current, [host.id]: ruleId }));
-    try {
-      await stopTunnelRule(opsStore, opsApi, host.id, ruleId);
-    } finally {
-      setStoppingRule((current) => ({ ...current, [host.id]: undefined }));
+  const handleCopyRuleSshCommand = useCallback(async (ruleId: string, sessionOwned: boolean) => {
+    if (!opsApi || !activeHostProfile || !api.sessionForwards || !activeRemoteSession) {
+      throw new Error(t("terminal.copyMode.failed"));
     }
-  }, [activeHostProfile, opsApi, opsStore, stoppingRule]);
-
-  const handleCopyRuleSshCommand = useCallback(async (ruleId: string) => {
-    if (!opsApi || !activeHostProfile) return;
-    const cmd = await opsApi.buildSshCommand(activeHostProfile.id, true, ruleId);
-    const copied = await writeTerminalClipboard(cmd, api);
-    if (!copied) throw new Error(t("terminal.copyMode.failed"));
-  }, [activeHostProfile, api, opsApi, t]);
+    const cmd = sessionOwned
+      ? await api.sessionForwards.command(activeRemoteSession, ruleId)
+      : await opsApi.buildSshCommand(activeHostProfile.id, true, ruleId);
+    if (!await writeTerminalClipboard(cmd, api)) throw new Error(t("terminal.copyMode.failed"));
+  }, [activeHostProfile, activeRemoteSession, api, opsApi, t]);
 
   const activeTabBroadcastCount = useMemo(() => {
     if (activeTab?.kind !== "terminal") return 0;
@@ -1265,6 +1220,7 @@ export function TerminalWorkspace({
     >
       {opsApi && (
         <OpsSidebarRegion
+          recoveryLauncher={openAgentRecovery}
           api={opsApi}
           sandboxed={opsMode === "sandboxed"}
           sidebarId={sidebarId}
@@ -1745,10 +1701,11 @@ export function TerminalWorkspace({
             sessionId={activeRemoteSession}
             discoverPorts={api.discoverRemotePorts}
             runtime={portRuntime}
-            forwardingPort={forwarding[activeHostProfile.id] ?? null}
-            stoppingRuleId={stoppingRule[activeHostProfile.id] ?? null}
-            onForwardPort={handleForwardDiscoveredPort}
-            onStopPort={opsApi ? handleStopDiscoveredPort : undefined}
+            sessionForwards={api.sessionForwards}
+            onRecoverBackground={opsApi && opsMode !== "sandboxed"
+              ? (auth) => openAgentRecovery.current?.(activeHostProfile, auth)
+              : undefined}
+            onStopBackground={opsApi?.disconnectTunnelRule ? handleStopBackgroundPort : undefined}
             onCopyAddress={(address) => writeTerminalClipboard(address, api)}
             onCopySshCommand={opsApi ? handleCopyRuleSshCommand : undefined}
             onOpenPreviewUrl={openPreviewUrl}

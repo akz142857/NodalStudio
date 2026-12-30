@@ -4,12 +4,14 @@ import { DialogGrip } from "../../design-system/DialogGrip";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { HostTunnelRuntime, PortForwardRule, SshHostProfile } from "../../platform/ops";
-import type { RemoteListeningPort } from "../../platform/terminal";
+import type { RemoteListeningPort, SessionForwardPlatform } from "../../platform/terminal";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { isKeyboardComposing } from "../keyboard-composition";
 import { SchemaObjectMenu, type SchemaObjectMenuAction } from "../SchemaObjectMenu";
+import { OpsAgentRecovery, type RecoveryAuth } from "./ops/OpsAgentRecovery";
 import { isTunnelActive } from "./ops/ops-store";
+import { useSessionForwards } from "./useSessionForwards";
 
 interface QuickPortPreset {
   name: string;
@@ -73,6 +75,7 @@ interface PortRowModel {
   kind: "http" | "db" | "other";
   canOpenBrowser: boolean;
   rule?: PortForwardRule;
+  background: boolean;
   connected: boolean;
   pending: boolean;
   reconnecting: boolean;
@@ -88,18 +91,11 @@ export interface TerminalRemotePortsPopoverProps {
   sessionId: string;
   discoverPorts: (sessionId: string) => Promise<RemoteListeningPort[]>;
   runtime?: HostTunnelRuntime;
-  forwardingPort: number | null;
-  stoppingRuleId?: string | null;
-  onForwardPort: (
-    port: number,
-    name: string,
-    targetHost: string,
-    existingId?: string,
-    localPort?: number,
-  ) => Promise<void>;
-  onStopPort?: (ruleId: string) => Promise<void>;
+  sessionForwards?: SessionForwardPlatform;
+  onRecoverBackground?: (auth: RecoveryAuth) => void;
+  onStopBackground?: (id: string) => Promise<void>;
   onCopyAddress: (address: string) => Promise<boolean>;
-  onCopySshCommand?: (ruleId: string) => Promise<void>;
+  onCopySshCommand?: (ruleId: string, sessionOwned: boolean) => Promise<void>;
   onOpenPreviewUrl: (url: string) => Promise<void>;
   onClose: () => void;
 }
@@ -154,10 +150,9 @@ export function TerminalRemotePortsPopover({
   sessionId,
   discoverPorts,
   runtime,
-  forwardingPort,
-  stoppingRuleId = null,
-  onForwardPort,
-  onStopPort,
+  sessionForwards,
+  onStopBackground,
+  onRecoverBackground,
   onCopyAddress,
   onCopySshCommand,
   onOpenPreviewUrl,
@@ -184,7 +179,8 @@ export function TerminalRemotePortsPopover({
   const [customLocalPort, setCustomLocalPort] = useState("");
   const [customName, setCustomName] = useState("");
   const [customTargetHost, setCustomTargetHost] = useState<"127.0.0.1" | "::1">("127.0.0.1");
-  const [customExistingId, setCustomExistingId] = useState<string | undefined>(undefined);
+  const { rules, listError, onForwardPort, onStopPort, forwardingPort, stoppingRuleId } =
+    useSessionForwards(sessionForwards, sessionId, host.tunnels, refresh, onStopBackground);
   const [customError, setCustomError] = useState<string | null>(null);
 
   const [menu, setMenu] = useState<{
@@ -208,6 +204,7 @@ export function TerminalRemotePortsPopover({
   const triggerRefresh = useCallback(() => {
     setLoading(true);
     setError(null);
+    setFeedback(undefined);
     setRefresh((value) => value + 1);
   }, []);
 
@@ -250,13 +247,17 @@ export function TerminalRemotePortsPopover({
     }
   }, []);
 
-  const activeIds = useMemo(
+  const backgroundIds = useMemo(
     () => (isTunnelActive(runtime) ? runtime?.activeRuleIds ?? [] : []),
     [runtime],
   );
+  const allRules = useMemo(() => [
+    ...rules, ...host.tunnels.filter(({ id }) => backgroundIds.includes(id)),
+  ], [backgroundIds, host.tunnels, rules]);
   const connectedIds = useMemo(
-    () => (runtime?.state === "connected" ? runtime.connectedRuleIds ?? activeIds : []),
-    [activeIds, runtime],
+    () => [...rules.map(({ id }) => id),
+      ...(runtime?.state === "connected" ? runtime.connectedRuleIds ?? backgroundIds : [])],
+    [backgroundIds, rules, runtime],
   );
 
   const stagedPortSet = useMemo(() => new Set(stagedPorts), [stagedPorts]);
@@ -269,27 +270,24 @@ export function TerminalRemotePortsPopover({
     isPresetOnly = false,
   ): PortRowModel => {
     const preset = QUICK_PORT_PRESETS.find((entry) => entry.port === port);
-    const targetHost = item?.bindAddress === "::1"
-      ? "::1"
-      : explicitRule?.targetHost ?? "127.0.0.1";
+    const targetHost = explicitRule?.targetHost ?? (item?.bindAddress === "::1" ? "::1" : "127.0.0.1");
     const matches = explicitRule
       ? [explicitRule]
-      : host.tunnels.filter((rule) =>
+      : allRules.filter((rule) =>
           rule.kind === "local"
           && rule.targetPort === port
           && ["127.0.0.1", "localhost", "::1", "[::1]"].includes(rule.bindHost)
           && [targetHost, "localhost"].includes(rule.targetHost ?? "127.0.0.1"),
         );
     const rule = matches.find(({ id }) => connectedIds.includes(id))
-      ?? matches.find(({ id }) => activeIds.includes(id))
-      ?? matches.find(({ enabled }) => enabled)
       ?? matches[0];
-    const name = item?.serviceHint ?? preset?.name ?? rule?.name ?? item?.process ?? "TCP";
+    const background = Boolean(rule && backgroundIds.includes(rule.id));
+    const name = rule?.name || item?.serviceHint || preset?.name || item?.process || "TCP";
     const kind = classifyPortKind(port, name, preset);
     const connected = Boolean(rule && connectedIds.includes(rule.id));
-    const pending = forwardingPort === port || Boolean(rule && activeIds.includes(rule.id) && !connected);
+    const pending = forwardingPort === port || Boolean(rule && !connected);
     const session = rule && runtime?.sessions?.find(({ ruleIds }) => ruleIds.includes(rule.id));
-    const reconnecting = (session?.state ?? runtime?.state) === "reconnecting";
+    const reconnecting = background && (session?.state ?? runtime?.state) === "reconnecting";
     const stopping = Boolean(rule && stoppingRuleId === rule.id);
     const address = rule ? formatEndpoint(rule.bindHost, rule.bindPort) : undefined;
     const scheme = port === 443 || port === 8443 ? "https" : "http";
@@ -298,7 +296,8 @@ export function TerminalRemotePortsPopover({
       ? (connected ? "connected" : pending ? "connecting" : undefined)
       : undefined;
     return {
-      key: `port:${port}`,
+      key: explicitRule ? `rule:${explicitRule.id}` : `port:${port}`,
+      background,
       port,
       name,
       process: item?.process,
@@ -317,7 +316,7 @@ export function TerminalRemotePortsPopover({
       scheme,
       isPresetOnly,
     };
-  }, [activeIds, connectedIds, forwardingPort, host.tunnels, runtime?.sessions, runtime?.state, stagedPortSet, stoppingRuleId]);
+  }, [allRules, backgroundIds, connectedIds, forwardingPort, runtime?.sessions, runtime?.state, stagedPortSet, stoppingRuleId]);
 
   const { activeRows, listeningRows, presetRows, allRowsByPort } = useMemo(() => {
     const detectedByPort = new Map(ports.map((item) => [item.port, item]));
@@ -341,10 +340,9 @@ export function TerminalRemotePortsPopover({
     }
 
     // Surface active local tunnels whose remote port wasn't detected (e.g., presets or custom forwards).
-    for (const rule of host.tunnels) {
+    for (const rule of allRules) {
       if (rule.kind !== "local" || rule.targetPort == null) continue;
       if (matchedRuleIds.has(rule.id)) continue;
-      if (!activeIds.includes(rule.id) && !connectedIds.includes(rule.id)) continue;
       if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(rule.bindHost)) continue;
       if (!["127.0.0.1", "localhost", "::1"].includes(rule.targetHost ?? "127.0.0.1")) continue;
       const detected = detectedByPort.get(rule.targetPort);
@@ -352,7 +350,7 @@ export function TerminalRemotePortsPopover({
         && stagedPortSet.has(rule.targetPort)
         && QUICK_PORT_PRESETS.some((preset) => preset.port === rule.targetPort);
       const row = buildRowModel(rule.targetPort, detected, rule, !detected);
-      byPort.set(rule.targetPort, row);
+      if (!byPort.has(rule.targetPort)) byPort.set(rule.targetPort, row);
       matchedRuleIds.add(rule.id);
       if (!isPresetStaged) {
         active.push(row);
@@ -374,13 +372,13 @@ export function TerminalRemotePortsPopover({
       });
 
     return { activeRows: active, listeningRows: listening, presetRows: presets, allRowsByPort: byPort };
-  }, [activeIds, buildRowModel, connectedIds, host.tunnels, ports, stagedPortSet]);
+  }, [allRules, buildRowModel, ports, stagedPortSet]);
 
   const startInPlaceForward = useCallback(async (row: PortRowModel) => {
     setStagedPorts((current) => (current.includes(row.port) ? current : [...current, row.port]));
     setSelectedKey(row.key);
     try {
-      await onForwardPort(row.port, row.name, row.targetHost, row.rule?.id);
+      await onForwardPort(row.port, row.name, row.targetHost);
     } catch (err) {
       setStagedPorts((current) => current.filter((port) => port !== row.port));
       throw err;
@@ -573,13 +571,11 @@ export function TerminalRemotePortsPopover({
       setCustomLocalPort(prefill.rule ? String(prefill.rule.bindPort) : String(prefill.port));
       setCustomName(prefill.name === "TCP" ? "" : prefill.name);
       setCustomTargetHost(prefill.targetHost === "::1" ? "::1" : "127.0.0.1");
-      setCustomExistingId(prefill.rule?.id);
     } else {
       setCustomRemotePort("");
       setCustomLocalPort("");
       setCustomName("");
       setCustomTargetHost("127.0.0.1");
-      setCustomExistingId(undefined);
     }
     setCustomOpen(true);
     window.requestAnimationFrame(() => {
@@ -613,10 +609,10 @@ export function TerminalRemotePortsPopover({
     setCustomError(null);
     const label = customName.trim() || `Port ${remote}`;
     await perform(async () => {
-      await onForwardPort(remote, label, customTargetHost, customExistingId, local);
+      await onForwardPort(remote, label, customTargetHost, local);
       setCustomOpen(false);
     });
-  }, [customExistingId, customLocalPort, customName, customRemotePort, customTargetHost, onForwardPort, perform, t]);
+  }, [customLocalPort, customName, customRemotePort, customTargetHost, onForwardPort, perform, t]);
 
   const buildRowMenuActions = useCallback((row: PortRowModel): SchemaObjectMenuAction[] => {
     if (row.connected && row.address) {
@@ -639,17 +635,17 @@ export function TerminalRemotePortsPopover({
           label: t("ops.menu.copyTunnelCommand"),
           separatorBefore: true,
           run: () => void perform(async () => {
-            await onCopySshCommand(row.rule!.id);
+            await onCopySshCommand(row.rule!.id, !row.background);
             setFeedback({ message: t("terminal.remotePorts.copiedCommand") });
           }),
         });
       }
-      if (row.rule && onStopPort) {
+      if (row.rule && (!row.background || onStopBackground)) {
         actions.push({
           label: t("terminal.remotePorts.stopForward"),
           separatorBefore: true,
           danger: true,
-          run: () => void perform(() => onStopPort(row.rule!.id)),
+          run: () => void perform(() => onStopPort(row.rule!.id, row.background)),
         });
       }
       return actions;
@@ -666,7 +662,7 @@ export function TerminalRemotePortsPopover({
         run: () => openCustomForm(row),
       },
     ];
-  }, [copyRowAddress, forwardingPort, onCopySshCommand, onOpenPreviewUrl, onStopPort, openCustomForm, perform, startInPlaceForward, t]);
+  }, [copyRowAddress, forwardingPort, onCopySshCommand, onOpenPreviewUrl, onStopBackground, onStopPort, openCustomForm, perform, startInPlaceForward, t]);
 
   const openRowContextMenu = useCallback((
     event: ReactMouseEvent<HTMLElement>,
@@ -734,7 +730,7 @@ export function TerminalRemotePortsPopover({
       return;
     }
 
-    if (event.key === "Enter" && !inInput && effectiveSelectedKey) {
+    if (event.key === "Enter" && !inInput && !target?.closest("button") && effectiveSelectedKey) {
       const row = visibleOrderedRows.find((entry) => entry.key === effectiveSelectedKey);
       if (!row) return;
       event.preventDefault();
@@ -782,6 +778,7 @@ export function TerminalRemotePortsPopover({
     const isCopied = copiedKey === row.key;
     const isPromoted = promotedKeySet.has(row.key);
     const detailParts: string[] = [];
+    if (row.rule) detailParts.push(t(row.background ? "terminal.remotePorts.background" : "terminal.remotePorts.session"));
     if (row.process && row.process !== row.name) detailParts.push(row.process);
     if (row.pid) detailParts.push(`PID ${row.pid}`);
     const detailText = detailParts.join(" · ");
@@ -864,7 +861,7 @@ export function TerminalRemotePortsPopover({
                   {t("terminal.remotePorts.openBrowser")}
                 </Button>
               )}
-              {row.rule && onStopPort && (
+              {row.rule && (!row.background || onStopBackground) && (
                 <IconButton
                   icon="stop"
                   className="terminal-port-stop-btn"
@@ -873,13 +870,13 @@ export function TerminalRemotePortsPopover({
                   onClick={(event) => {
                     event.stopPropagation();
                     setStagedPorts((current) => current.filter((port) => port !== row.port));
-                    void perform(() => onStopPort(row.rule!.id));
+                    void perform(() => onStopPort(row.rule!.id, row.background));
                   }}
                 />
               )}
             </>
           ) : row.pending ? (
-            row.rule && onStopPort ? (
+            row.rule && (!row.background || onStopBackground) ? (
               <IconButton
                 icon="stop"
                 className="terminal-port-stop-btn"
@@ -888,7 +885,7 @@ export function TerminalRemotePortsPopover({
                 onClick={(event) => {
                   event.stopPropagation();
                   setStagedPorts((current) => current.filter((port) => port !== row.port));
-                  void perform(() => onStopPort(row.rule!.id));
+                  void perform(() => onStopPort(row.rule!.id, row.background));
                 }}
               />
             ) : null
@@ -912,11 +909,8 @@ export function TerminalRemotePortsPopover({
     );
   }
 
-  const inlineAlert = error
-    ? `${t("terminal.remotePorts.scanFailed")} ${error}`
-    : feedback?.failed
-      ? feedback.message
-      : runtime?.lastError ?? null;
+  const inlineAlert = feedback?.failed ? feedback.message : listError
+    ?? (error ? `${t("terminal.remotePorts.scanFailed")} ${error}` : null);
 
   const statusText = feedback && !feedback.failed
     ? feedback.message
@@ -1058,10 +1052,7 @@ export function TerminalRemotePortsPopover({
                     inputMode="numeric"
                     placeholder="8080"
                     value={customRemotePort}
-                    onChange={(event) => {
-                      setCustomRemotePort(event.target.value);
-                      setCustomExistingId(undefined);
-                    }}
+                    onChange={(event) => setCustomRemotePort(event.target.value)}
                   />
                 </label>
                 <label>
@@ -1112,12 +1103,16 @@ export function TerminalRemotePortsPopover({
               <div className="terminal-ports-alert-banner" role="alert">
                 <ActionIcon name="warning" />
                 <span>{inlineAlert}</span>
-                {error && (
+                {(error || listError) && (
                   <Button size="small" variant="ghost" onClick={triggerRefresh}>
                     {t("terminal.remotePorts.retry")}
                   </Button>
                 )}
               </div>
+            )}
+
+            {onRecoverBackground && activeTab !== "presets" && (
+              <OpsAgentRecovery host={host} runtime={runtime} inTerminal onSwitch={onRecoverBackground} />
             )}
 
             {activeTab !== "presets" && filteredActive.length > 0 && (

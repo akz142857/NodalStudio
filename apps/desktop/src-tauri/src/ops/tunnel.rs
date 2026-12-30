@@ -170,6 +170,57 @@ pub(crate) enum TunnelConnectionState {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AgentFailure {
+    Empty,
+    EmptyWithRejectedKeys,
+    Unavailable,
+    SigningFailed,
+    TooManyAttempts,
+    AdditionalAuth,
+    KeysRejected,
+    Denied,
+}
+
+// Only diagnose a failed login. An empty agent alone is normal when a default
+// identity succeeds, and a bind error after login is not an authentication error.
+fn agent_failure(lines: &[String]) -> Option<AgentFailure> {
+    let contains = |text: &str| lines.iter().any(|line| line.contains(text));
+    if lines
+        .iter()
+        .any(|line| line.starts_with("Authenticated to "))
+    {
+        return None;
+    }
+    if contains("Too many authentication failures") {
+        return Some(AgentFailure::TooManyAttempts);
+    }
+    if !contains("Permission denied (") && !contains("Authentication failed") {
+        return None;
+    }
+    let offered = contains("debug1: Offering public key:");
+    Some(if contains("partial success") {
+        AgentFailure::AdditionalAuth
+    } else if contains("agent refused operation") || contains("signing failed") {
+        AgentFailure::SigningFailed
+    } else if contains("agent contains no identities") {
+        if offered && !contains("Server accepts key:") {
+            AgentFailure::EmptyWithRejectedKeys
+        } else {
+            AgentFailure::Empty
+        }
+    } else if contains("ssh_get_authentication_socket:")
+        || contains("Could not open a connection to your authentication agent")
+    {
+        AgentFailure::Unavailable
+    } else if offered && !contains("Server accepts key:") {
+        AgentFailure::KeysRejected
+    } else {
+        AgentFailure::Denied
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostTunnelRuntime {
@@ -181,6 +232,8 @@ pub(crate) struct HostTunnelRuntime {
     pub connected_rule_ids: Vec<Uuid>,
     pub connected_at: Option<u64>,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_failures: BTreeMap<Uuid, AgentFailure>,
     pub recent_logs: Vec<String>,
     pub authenticated_keys: Vec<String>,
 }
@@ -196,6 +249,7 @@ impl HostTunnelRuntime {
             connected_rule_ids: Vec::new(),
             connected_at: None,
             last_error: None,
+            agent_failures: BTreeMap::new(),
             recent_logs: Vec::new(),
             authenticated_keys: Vec::new(),
         }
@@ -241,6 +295,7 @@ struct HostTunnels {
 #[derive(Clone, Copy)]
 pub(super) enum TunnelRequest<'a> {
     Start(Option<&'a [Uuid]>),
+    RetryAgent(u64),
     UpdateRules,
     RestartHost,
 }
@@ -296,6 +351,7 @@ impl HostTunnels {
                 .into_iter()
                 .collect(),
             connected_at,
+            agent_failures: std::mem::take(&mut self.runtime.agent_failures),
             last_error,
             recent_logs,
         };
@@ -305,6 +361,7 @@ impl HostTunnels {
     }
 
     fn stop(&mut self, app: Option<&AppHandle>) -> BTreeMap<u64, RunningTunnel> {
+        self.runtime.agent_failures.clear();
         let runs = std::mem::take(&mut self.runs);
         self.stopping.retain(|done| !done.is_cancelled());
         for run in runs.values() {
@@ -313,6 +370,25 @@ impl HostTunnels {
         }
         self.publish(app, TunnelConnectionState::Disconnected, None, Vec::new());
         runs
+    }
+
+    fn retry_agent(
+        &mut self,
+        host: &SshHostProfile,
+        revision: u64,
+        counter: &AtomicU64,
+    ) -> Result<Vec<PendingTunnel>, String> {
+        if self.runtime.revision != revision || self.runtime.agent_failures.is_empty() {
+            return Err("retrySuperseded".into());
+        }
+        let ids = self
+            .runtime
+            .agent_failures
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let rules = select_tunnel_rules(host, Some(&ids))?;
+        Ok(self.reserve(rules, true, counter))
     }
 
     fn reserve(
@@ -326,6 +402,7 @@ impl HostTunnels {
             if self.runs.values().any(|run| run.access.rule.id == rule.id) {
                 continue;
             }
+            self.runtime.agent_failures.remove(&rule.id);
             let run_id = next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
             let (log_sender, log_requests) = tokio::sync::mpsc::channel(1);
             let cancel = CancellationToken::new();
@@ -414,6 +491,10 @@ impl HostTunnels {
     }
 
     fn stop_rule(&mut self, app: Option<&AppHandle>, rule_id: Uuid) -> bool {
+        if self.runtime.agent_failures.remove(&rule_id).is_some() {
+            self.publish(app, TunnelConnectionState::Disconnected, None, Vec::new());
+            return true;
+        }
         let Some(run_id) = self
             .runs
             .iter()
@@ -724,19 +805,19 @@ fn is_ready_log_line(line: &str) -> bool {
         || line.starts_with("debug1: remote forward success")
 }
 
-fn update_run(
-    app: &AppHandle,
-    hosts: &Mutex<HashMap<Uuid, HostTunnels>>,
-    host_id: Uuid,
-    run_id: u64,
-    state: TunnelConnectionState,
-    recent_logs: Vec<String>,
-    last_error: Option<String>,
-) {
-    if let Ok(mut guard) = hosts.lock()
-        && let Some(host) = guard.get_mut(&host_id)
-        && let Some(run) = host.runs.get_mut(&run_id)
-    {
+impl HostTunnels {
+    fn update_run(
+        &mut self,
+        app: Option<&AppHandle>,
+        run_id: u64,
+        auth: OpsSshAuth,
+        state: TunnelConnectionState,
+        recent_logs: Vec<String>,
+        last_error: Option<String>,
+    ) {
+        let Some(run) = self.runs.get_mut(&run_id) else {
+            return;
+        };
         if state == TunnelConnectionState::Reconnecting {
             run.access.id = Uuid::new_v4();
         }
@@ -752,9 +833,17 @@ fn update_run(
             state,
             TunnelConnectionState::Disconnected | TunnelConnectionState::Error
         ) {
-            host.runs.remove(&run_id);
+            if state == TunnelConnectionState::Error
+                && auth == OpsSshAuth::Agent
+                && let Some(failure) = agent_failure(&recent_logs)
+            {
+                self.runtime
+                    .agent_failures
+                    .insert(run.access.rule.id, failure);
+            }
+            self.runs.remove(&run_id);
         }
-        host.publish(Some(app), state, last_error, recent_logs);
+        self.publish(app, state, last_error, recent_logs);
     }
 }
 
@@ -846,19 +935,24 @@ impl OpsTunnelManager {
                     let pending = tunnels.reserve(rules, rule_ids.is_some(), &self.next_run_id);
                     (tunnels, pending)
                 }
+                TunnelRequest::RetryAgent(revision) => {
+                    let tunnels = hosts.get_mut(&host_id).ok_or("retrySuperseded")?;
+                    let pending = tunnels.retry_agent(host, revision, &self.next_run_id)?;
+                    (tunnels, pending)
+                }
                 TunnelRequest::UpdateRules | TunnelRequest::RestartHost => {
-                    let Some(tunnels) =
-                        hosts.get_mut(&host_id).filter(|host| !host.runs.is_empty())
-                    else {
+                    let Some(tunnels) = hosts.get_mut(&host_id) else {
                         return Ok(HostTunnelRuntime::disconnected(host_id));
                     };
+                    let had_failures = !tunnels.runtime.agent_failures.is_empty();
+                    tunnels.runtime.agent_failures.clear();
                     let count = tunnels.runs.len();
                     let pending = tunnels.reserve_reconfiguration(
                         &self.configured_for_restart(host),
                         matches!(request, TunnelRequest::RestartHost),
                         &self.next_run_id,
                     );
-                    if pending.is_empty() && count != tunnels.runs.len() {
+                    if pending.is_empty() && (had_failures || count != tunnels.runs.len()) {
                         tunnels.publish(
                             Some(&app),
                             TunnelConnectionState::Disconnected,
@@ -993,15 +1087,18 @@ impl OpsTunnelManager {
             let mut attempt: usize = 0;
             let mut logs: VecDeque<String> = VecDeque::with_capacity(MAX_LOG_LINES);
             let report = |state, logs: &VecDeque<String>, error| {
-                update_run(
-                    &app,
-                    &hosts,
-                    host_id,
-                    run_id,
-                    state,
-                    logs.iter().cloned().collect(),
-                    error,
-                );
+                if let Ok(mut guard) = hosts.lock()
+                    && let Some(host) = guard.get_mut(&host_id)
+                {
+                    host.update_run(
+                        Some(&app),
+                        run_id,
+                        prepared.profile.auth,
+                        state,
+                        logs.iter().cloned().collect(),
+                        error,
+                    );
+                }
             };
 
             loop {
@@ -1123,6 +1220,15 @@ impl OpsTunnelManager {
                             }
                         }
                         status = child.wait() => {
+                            // wait() can win the race with the final Permission denied line.
+                            // A proxy process may still be holding stderr open.
+                            if let Some(reader) = stderr_lines.as_mut() {
+                                let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                                    while let Ok(Some(line)) = reader.next_line().await {
+                                        push_log(&mut logs, line);
+                                    }
+                                }).await;
+                            }
                             break Some(status);
                         }
                     }
@@ -1139,7 +1245,9 @@ impl OpsTunnelManager {
                     Some(Err(err)) => format!("SSH tunnel wait error: {err}"),
                     None => "SSH tunnel disconnected.".to_owned(),
                 };
-                push_log(&mut logs, reason.clone());
+                if logs.back() != Some(&reason) {
+                    push_log(&mut logs, reason.clone());
+                }
 
                 if !auto_reconnect || !marked_connected {
                     report(TunnelConnectionState::Error, &logs, Some(reason));
@@ -1203,7 +1311,9 @@ impl OpsTunnelManager {
     pub(crate) fn disconnect_all(&self, app: Option<&AppHandle>) {
         if let Ok(mut hosts) = self.hosts.lock() {
             let mut stopped_entries: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
-            for (&host_id, host) in hosts.iter_mut().filter(|(_, host)| !host.runs.is_empty()) {
+            for (&host_id, host) in hosts.iter_mut().filter(|(_, host)| {
+                !host.runs.is_empty() || !host.runtime.agent_failures.is_empty()
+            }) {
                 let stopped = host.stop(app);
                 let rule_ids = stopped
                     .values()
@@ -1739,4 +1849,158 @@ fn stopped_rule_stays_off_during_sibling_reconfiguration() {
         .unwrap()
         .clear_on_explicit_start(profile.id, stopped);
     assert_eq!(manager.configured_for_restart(&profile), profile);
+}
+
+#[test]
+fn agent_diagnostics_require_failed_login_and_distinguish_rejected_keys() {
+    use AgentFailure as Failure;
+    let empty =
+        "debug1: get_agent_identities: ssh_fetch_identitylist: agent contains no identities";
+    let offered = "debug1: Offering public key: /fixture/id_ed25519 ED25519";
+    let denied = "user@fixture: Permission denied (publickey,password,keyboard-interactive).";
+    let diagnose =
+        |lines: &[&str]| agent_failure(&lines.iter().map(ToString::to_string).collect::<Vec<_>>());
+    assert_eq!(
+        diagnose(&[empty, offered, denied]),
+        Some(Failure::EmptyWithRejectedKeys)
+    );
+    assert_eq!(diagnose(&[empty, denied]), Some(Failure::Empty));
+    assert_eq!(diagnose(&[offered, denied]), Some(Failure::KeysRejected));
+    assert_eq!(
+        diagnose(&[offered, "signing failed: agent refused operation", denied]),
+        Some(Failure::SigningFailed)
+    );
+    assert_eq!(
+        diagnose(&[
+            offered,
+            "Authenticated using publickey with partial success.",
+            denied
+        ]),
+        Some(Failure::AdditionalAuth)
+    );
+    assert_eq!(
+        diagnose(&["Too many authentication failures"]),
+        Some(Failure::TooManyAttempts)
+    );
+    assert_eq!(
+        diagnose(&[
+            "debug1: ssh_get_authentication_socket: No such file or directory",
+            denied
+        ]),
+        Some(Failure::Unavailable)
+    );
+    assert_eq!(diagnose(&[denied]), Some(Failure::Denied));
+    assert_eq!(
+        diagnose(&[empty, offered, "Host key verification failed."]),
+        None
+    );
+    assert_eq!(
+        diagnose(&[empty, "Authenticated to fixture", "bind: Permission denied"]),
+        None
+    );
+}
+
+#[test]
+fn agent_retry_only_reserves_failed_rules_and_never_restarts_a_sibling() {
+    let mut profile = super::tests::sample_host();
+    let mut host = HostTunnels::new(profile.id);
+    let counter = AtomicU64::new(0);
+    let runs = host.reserve(profile.tunnels.clone(), true, &counter);
+    let failed = &runs[0];
+    let sibling = &runs[1];
+    let denied = "fixture: Permission denied (publickey).".to_owned();
+    host.update_run(
+        None,
+        failed.run_id,
+        OpsSshAuth::Agent,
+        TunnelConnectionState::Error,
+        vec![denied.clone()],
+        Some(denied.clone()),
+    );
+    let old_revision = host.runtime.revision;
+    host.update_run(
+        None,
+        sibling.run_id,
+        OpsSshAuth::Agent,
+        TunnelConnectionState::Connected,
+        vec![],
+        None,
+    );
+    let current = host.runtime.revision;
+    assert_eq!(host.runtime.state, TunnelConnectionState::Connected);
+    assert_eq!(
+        host.runtime.agent_failures[&failed.rule.id],
+        AgentFailure::Denied
+    );
+    assert!(host.retry_agent(&profile, old_revision, &counter).is_err());
+    profile.auth = OpsSshAuth::Password;
+    let retry = host.retry_agent(&profile, current, &counter).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].rule.id, failed.rule.id);
+    assert!(
+        retry[0]
+            .args(&profile, &[])
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "PubkeyAuthentication=no")
+    );
+    assert!(!sibling.cancel.is_cancelled());
+    assert!(host.runs.contains_key(&sibling.run_id));
+    assert!(host.retry_agent(&profile, current, &counter).is_err());
+    // A late callback for the old worker and a failed password must not re-arm Agent recovery.
+    for (id, auth) in [
+        (failed.run_id, OpsSshAuth::Agent),
+        (retry[0].run_id, OpsSshAuth::Password),
+    ] {
+        host.update_run(
+            None,
+            id,
+            auth,
+            TunnelConnectionState::Error,
+            vec![denied.clone()],
+            Some(denied.clone()),
+        );
+    }
+    assert!(host.runtime.agent_failures.is_empty());
+}
+
+#[test]
+fn agent_retry_honors_stop_and_preserves_manual_selection() {
+    let mut profile = super::tests::sample_host();
+    profile.tunnels[1].enabled = false;
+    let mut host = HostTunnels::new(profile.id);
+    let counter = AtomicU64::new(0);
+    let runs = host.reserve(profile.tunnels.clone(), true, &counter);
+    for run in &runs {
+        let denied = "fixture: Permission denied (publickey).".to_owned();
+        host.update_run(
+            None,
+            run.run_id,
+            OpsSshAuth::Agent,
+            TunnelConnectionState::Error,
+            vec![denied.clone()],
+            Some(denied),
+        );
+    }
+    assert_eq!(host.runtime.agent_failures.len(), 2);
+    assert!(host.stop_rule(None, runs[0].rule.id));
+    profile.auth = OpsSshAuth::PrivateKey;
+    profile.private_key_path = Some("/fixture/id_ed25519".into());
+    let retry = host
+        .retry_agent(&profile, host.runtime.revision, &counter)
+        .unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].rule.id, runs[1].rule.id);
+    assert!(
+        retry[0]
+            .args(&profile, &[])
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "/fixture/id_ed25519")
+    );
+    host.stop(None);
+    assert!(
+        host.retry_agent(&profile, host.runtime.revision, &counter)
+            .is_err()
+    );
 }
