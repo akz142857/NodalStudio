@@ -560,6 +560,32 @@ fn open_external_file(dir: &cap_std::fs::Dir, root: &Path, path: &str) -> Result
     crate::code_view::files::open_in_default_editor(&full).map_err(|_| "access".to_owned())
 }
 
+// Receive only the bitmap captured by the paste gesture. The renderer supplies
+// the document path, never an absolute destination or an attachment filename.
+#[tauri::command]
+pub(crate) async fn docs_save_image(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("access".into());
+    }
+    let (id, path, bytes) = files::images::request(request.headers(), request.body())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Workspace>();
+        let slot = state.current.lock().map_err(|_| "access")?;
+        let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
+        let (repo, _) = Repository::open_directory(&s.grant.path, Some(&s.grant.identity))
+            .map_err(|_| "access")?;
+        let image = files::images::save(&repo.dir, &s.grant.path, &path, &bytes)?;
+        s.revision.fetch_add(1, Ordering::Release);
+        Ok(image)
+    })
+    .await
+    .map_err(|_| "write")?
+}
+
 #[allow(clippy::too_many_lines)]
 #[tauri::command]
 pub(crate) async fn docs_action(

@@ -10,6 +10,8 @@ use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use std::io;
 use std::time::UNIX_EPOCH;
 
+pub(super) mod images;
+
 pub(super) fn is_text(path: &str) -> bool {
     matches!(
         path.rsplit_once('.')
@@ -397,6 +399,25 @@ fn publish_copy_windows(
         })
 }
 
+fn publish_item(
+    stage: &Dir,
+    stage_name: &str,
+    destination: &Dir,
+    path: &Path,
+    candidate: &str,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = destination;
+        publish_copy_windows(stage, path, stage_name, candidate)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, stage_name);
+        publish_new(stage, "item", destination, candidate)
+    }
+}
+
 pub(super) fn copy_entry(
     dir: &Dir,
     root: &Path,
@@ -434,18 +455,13 @@ pub(super) fn copy_entry(
             &mut budget,
             created,
         )?;
-        #[cfg(not(windows))]
-        let _ = (root, name);
+        let destination = root.join(&dest_rel);
         for attempt in start_attempt..1000 {
             let candidate = copy_candidate_name(&src_name, meta.is_dir(), attempt);
             if dest_dir.symlink_metadata(&candidate).is_ok() {
                 continue;
             }
-            #[cfg(windows)]
-            let result = publish_copy_windows(stage, &root.join(&dest_rel), name, &candidate);
-            #[cfg(not(windows))]
-            let result = publish_new(stage, "item", &dest_dir, &candidate);
-            match result {
+            match publish_item(stage, name, &dest_dir, &destination, &candidate) {
                 Ok(()) => {
                     return Ok(if target_dir.is_empty() {
                         candidate

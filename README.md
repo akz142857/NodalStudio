@@ -105,6 +105,13 @@ and images. Files stay in the folder you chose. Keep private material outside
 Git worktrees. To share a document, save a reviewed copy in a repository and
 open **Code** to inspect changes before staging.
 
+While editing a Markdown file in **Docs**, paste a screenshot with ⌘V, Ctrl+V
+or **Paste** in the editor’s context menu. Docs saves the image in an
+`assets` folder beside the document and inserts a relative link at the cursor
+or in place of the selection. PNG and JPEG images up to 25 MiB are supported.
+Undo removes the link and keeps the image for redo. When sharing a document,
+include the referenced images and keep their relative paths.
+
 Optionally select text or files and review the exact request before sending
 it to a configured model API. Review the proposed draft or diff before saving.
 You can also save one Agent reply directly without making a model request.
