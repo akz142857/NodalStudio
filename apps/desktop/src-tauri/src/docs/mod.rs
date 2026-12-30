@@ -360,7 +360,13 @@ pub(crate) enum Action {
         #[serde(default)]
         duplicate: bool,
     },
-    PasteFinder,
+    PasteFinder {
+        #[serde(rename = "clipboardChangeCount")]
+        clipboard_change_count: Option<isize>,
+    },
+    DropFinder {
+        token: Uuid,
+    },
     Trash,
     Move {
         target: String,
@@ -507,35 +513,36 @@ async fn finder_action(
     not(all(target_os = "macos", not(feature = "mac-app-store"))),
     allow(clippy::unused_async)
 )]
-async fn paste_finder_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Value, String> {
+async fn paste_finder_action(
+    app: &AppHandle,
+    id: Uuid,
+    path: &str,
+    token: Option<Uuid>,
+    change_count: Option<isize>,
+) -> Result<Value, String> {
     #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
     {
-        let (destination, dest_path, search, revision) = {
+        use crate::code_view::finder::{FinderAction, LocatedItem};
+        let (item, search, revision) = {
             let state = app.state::<Workspace>();
             let slot = state.current.lock().map_err(|_| "access")?;
             let s = slot.as_ref().filter(|s| s.id == id).ok_or("access")?;
             let (repo, _) = Repository::open_directory(&s.grant.path, Some(&s.grant.identity))
                 .map_err(|_| "access")?;
             let rel = files::valid_directory(path)?;
-            let destination = crate::code_view::files::open_nested_directory(&repo.dir, &rel)
-                .map_err(|_| "missing")?;
-            let dest_path = s
-                .grant
-                .path
-                .join(&rel)
-                .canonicalize()
-                .map_err(|_| "missing")?;
-            (destination, dest_path, s.search.clone(), s.revision.clone())
+            let item =
+                LocatedItem::folder(s.grant.path.clone(), repo, rel).map_err(|_| "missing")?;
+            (item, s.search.clone(), s.revision.clone())
         };
-        let result =
-            crate::code_view::finder::paste_clipboard_into_dir(app, destination, dest_path).await?;
+        let action = token.map_or(FinderAction::Paste, |token| FinderAction::Drop { token });
+        let result = item.act(app, action, change_count).await?;
         search.invalidate(None);
         revision.fetch_add(1, Ordering::Release);
         Ok(json!(result))
     }
     #[cfg(not(all(target_os = "macos", not(feature = "mac-app-store"))))]
     {
-        let _ = (app, id, path);
+        let _ = (app, id, path, token, change_count);
         Err("unavailable".into())
     }
 }
@@ -556,6 +563,7 @@ fn open_external_file(dir: &cap_std::fs::Dir, root: &Path, path: &str) -> Result
 #[allow(clippy::too_many_lines)]
 #[tauri::command]
 pub(crate) async fn docs_action(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     id: Uuid,
     path: String,
@@ -564,8 +572,18 @@ pub(crate) async fn docs_action(
     if matches!(action, Action::Reveal | Action::CopyFinder) {
         return finder_action(&app, id, &path, action).await;
     }
-    if matches!(action, Action::PasteFinder) {
-        return paste_finder_action(&app, id, &path).await;
+    let import = match action {
+        Action::PasteFinder {
+            clipboard_change_count,
+        } => Some((None, clipboard_change_count)),
+        Action::DropFinder { token } => Some((Some(token), None)),
+        _ => None,
+    };
+    if let Some((token, count)) = import {
+        if window.label() != "main" {
+            return Err("access".into());
+        }
+        return paste_finder_action(&app, id, &path, token, count).await;
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Workspace>();
@@ -740,6 +758,30 @@ pub(crate) async fn docs_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finder_import_distinguishes_confirmed_paste_and_native_drop() {
+        let decode = |args| serde_json::from_value::<Action>(args);
+        assert!(matches!(
+            decode(json!({"kind":"pasteFinder","clipboardChangeCount":42})),
+            Ok(Action::PasteFinder {
+                clipboard_change_count: Some(42)
+            })
+        ));
+        assert!(matches!(
+            decode(json!({"kind":"pasteFinder"})),
+            Ok(Action::PasteFinder {
+                clipboard_change_count: None
+            })
+        ));
+        let expected = Uuid::new_v4();
+        assert!(matches!(
+            decode(json!({"kind":"dropFinder","token":expected})),
+            Ok(Action::DropFinder { token }) if token == expected
+        ));
+        assert!(decode(json!({"kind":"dropFinder","token":null})).is_err());
+        assert!(decode(json!({"kind":"dropFinder","paths":["note.md"]})).is_err());
+    }
+
     #[test]
     fn repository_subfolder_save_leaves_index_and_originals_alone() {
         let temp = tempfile::tempdir().unwrap();

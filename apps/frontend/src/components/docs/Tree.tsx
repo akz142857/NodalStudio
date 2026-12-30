@@ -10,6 +10,7 @@ import {
   type FileSearchMode,
 } from "../code-view/FileSearch";
 import { useTreeMove } from "../code-view/use-tree-move";
+import { useNativeTreeDrop, type SystemFileProps } from "../code-view/use-system-files";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import { usePopupPointerFocus } from "../use-popup-pointer-focus";
 import { revealListItem } from "../popup-layout";
@@ -55,6 +56,8 @@ interface TreeProps {
   onMove?: (sources: string[], targetDir: string) => void;
   onShortcutAction?: (action: TreeShortcutAction) => void;
   movable?: boolean;
+  treeDrop?: SystemFileProps["treeDrop"];
+  onFinderDrop?: (folder: string, token: string | null) => void;
 }
 
 const rowHeight = 28;
@@ -101,6 +104,8 @@ export function Tree({
   onMove,
   onShortcutAction,
   movable = false,
+  treeDrop,
+  onFinderDrop,
 }: TreeProps) {
   const { t } = useI18n();
   const id = useId();
@@ -139,6 +144,7 @@ export function Tree({
 
   const [offset, shift] = useState(0);
   const pane = useRef<HTMLDivElement>(null);
+  const pasteTarget = useRef<{ row: string; folder: string } | "root" | undefined>(undefined);
 
   const compactFolders = listOptions?.compactFolders ?? true;
   const showHidden = listOptions?.showHidden ?? false;
@@ -216,6 +222,17 @@ export function Tree({
   const editDepth = editDirectory ? editDirectory.split("/").length : 0;
   const position = Math.max(0, Math.min(cursor ?? data?.position ?? 0, total - 1));
   const current = data?.entries[position - data.offset];
+  const canDrop = !!onFinderDrop && !!treeDrop && !!data && !hidden && !edit && !selecting && !stale;
+  useNativeTreeDrop(treeDrop, pane, canDrop, (folder, token) => onFinderDrop?.(folder, token));
+
+  function paste(target: EventTarget) {
+    if (pending.current || selection?.failed || stale || edit || hidden) return;
+    const row = target instanceof Element ? target.closest<HTMLElement>("[data-code-paste-folder]") : null;
+    const picked = pasteTarget.current;
+    const targetDir = row?.dataset.codePasteFolder ?? (picked === "root" || !current ? ""
+      : picked?.row === current.path ? picked.folder : current.folder ? current.path : parent(current.path));
+    onShortcutAction?.({ kind: "paste", targetDir });
+  }
 
   useEffect(() => {
     onFocusEntry?.(current, position);
@@ -313,6 +330,7 @@ export function Tree({
   function jump(index: number, extending = false) {
     const host = pane.current;
     if (!host) return;
+    pasteTarget.current = undefined;
     if (!extending) cancelSelection();
     const next = Math.max(0, Math.min(index, total - 1));
     move(next);
@@ -376,9 +394,24 @@ export function Tree({
         tabIndex={0}
         aria-label={t("docs.files")}
         aria-multiselectable="true"
+        aria-keyshortcuts={onFinderDrop ? "Meta+V" : undefined}
         aria-busy={isFetching || selecting}
         aria-activedescendant={!edit && current ? id + "-" + position : undefined}
         onScroll={(e) => shift(pageAt(e.currentTarget.scrollTop))}
+        onClick={e => {
+          if (e.target === e.currentTarget || (e.target instanceof Element && e.target.getAttribute("role") === "presentation")) {
+            pasteTarget.current = "root";
+            e.currentTarget.focus({ preventScroll: true });
+          }
+        }}
+        onPaste={e => {
+          if (!onFinderDrop || e.defaultPrevented || edit || hidden || !data ||
+            !(e.target instanceof HTMLElement) || e.target.isContentEditable ||
+            e.target.closest("input, textarea, select, [contenteditable=true], [role=dialog], [role=menu]")) return;
+          e.preventDefault();
+          e.stopPropagation();
+          paste(e.target);
+        }}
         {...treeMove}
         onKeyDown={(e) => {
           if (
@@ -408,9 +441,8 @@ export function Tree({
             }
             if (onShortcutAction && lower === "v") {
               e.preventDefault();
-              if (pending.current || selection?.failed) return;
-              const targetDir = current ? (current.folder ? current.path : parent(current.path)) : "";
-              onShortcutAction({ kind: "paste", targetDir });
+              e.stopPropagation();
+              if (!e.repeat) paste(e.target);
               return;
             }
             if (onShortcutAction && lower === "a") {
@@ -601,6 +633,7 @@ export function Tree({
                 data-in-active-branch={inActiveBranch ? "true" : undefined}
                 data-code-move-path={movable && !edit ? entry.path : undefined}
                 data-code-drop-folder={entry.folder ? entry.path : undefined}
+                data-code-paste-folder={entry.folder ? entry.path : parent(entry.path)}
                 style={
                   {
                     top: (index + (inserting && index >= editRow ? 1 : 0)) * rowHeight,
@@ -643,11 +676,15 @@ export function Tree({
                       : undefined;
                   const menuEntry =
                     segHit && segHit !== entry.path ? { path: segHit, folder: true } : entry;
+                  pasteTarget.current = { row: entry.path, folder: menuEntry.folder ? menuEntry.path : parent(entry.path) };
                   menu(e, menuEntry, index);
                 }}
                 focusTree={() => pane.current?.focus({ preventScroll: true })}
                 onActivate={(e) => {
                   if (stale) return;
+                  const segment = e.target instanceof Element
+                    ? e.target.closest<HTMLElement>("[data-code-folder-path]")?.dataset.codeFolderPath : undefined;
+                  pasteTarget.current = { row: entry.path, folder: segment ?? (entry.folder ? entry.path : parent(entry.path)) };
                   if (e.shiftKey && onSelectChange) {
                     move(index);
                     selectRange(index);
@@ -670,10 +707,11 @@ export function Tree({
             );
           })}
         </div>
-        {Boolean(movable && onMove) && (
+        {(Boolean(movable && onMove) || canDrop) && (
           <div data-tree-root-drop="" aria-hidden="true">
             <ActionIcon name="folder" />
-            <span>{t("docs.moveToRoot")}</span>
+            <span className="docs-move-root">{t("docs.moveToRoot")}</span>
+            <span className="docs-copy-root">{t("docs.copyToRoot")}</span>
           </div>
         )}
       </div>

@@ -59,7 +59,7 @@ import {
   REVIEW_NOTES_CHANGED_EVENT,
 } from "./code-review-notes";
 import { DirectoryTree, FileViewOptions, type InlineEntryEdit } from "./CodeDirectoryTree";
-import { CodeFinderPasteDialog } from "./CodeFinderPasteDialog";
+import { useFinderPaste } from "./use-finder-paste";
 import { indexChangedPaths, navigateFiles } from "./code-directory-tree-utils";
 import { CodeDocumentBreadcrumb } from "./FileReaderToolbar";
 import { FileReview, type NoteStatus, type RenderDock, type RenderStatus } from "./CodeFileReview";
@@ -144,7 +144,6 @@ import "./code-review.css";
 
 const compactFoldersKey = "nodalstudio:code-review:compact-folders";
 const hideGitIgnoredKey = "nodalstudio:code-review:hide-git-ignored";
-const confirmFinderPasteKey = "nodalstudio:code-review:confirm-finder-paste";
 const basename = (path: string) => path.split("/").at(-1) ?? path;
 const folderName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const noChanges: readonly CodeReviewChange[] = [];
@@ -488,32 +487,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
     if (onOpenExternalUrl) onOpenExternalUrl(url);
     else if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
   }, [onOpenExternalUrl]);
-  const [confirmFinderPaste, setConfirmFinderPaste] = useState(() => {
-    try { return localStorage.getItem(confirmFinderPasteKey) !== "false"; }
-    catch { return true; }
-  });
-  const [finderPastePrompt, setFinderPastePrompt] = useState<{ names: string[]; destination?: string }>();
-  const resolveFinderPastePrompt = useRef<((skipConfirmation?: boolean) => void) | null>(null);
-  const finderDisposed = useRef(false);
-  useEffect(() => {
-    finderDisposed.current = false;
-    return () => {
-      finderDisposed.current = true;
-      resolveFinderPastePrompt.current?.();
-      resolveFinderPastePrompt.current = null;
-    };
-  }, []);
-  const updateFinderPasteConfirmation = (enabled: boolean) => {
-    setConfirmFinderPaste(enabled);
-    try { localStorage.setItem(confirmFinderPasteKey, String(enabled)); } catch { /* Use the preference for this session. */ }
-  };
-  const finishFinderPastePrompt = (skipConfirmation?: boolean) => {
-    const resolve = resolveFinderPastePrompt.current;
-    if (!resolve) return;
-    resolveFinderPastePrompt.current = null;
-    setFinderPastePrompt(undefined);
-    resolve(skipConfirmation);
-  };
+  const finderPaste = useFinderPaste(visible ? project.data?.id ?? "projects" : undefined);
   const describePaste = (result: CodePasteResult, addProjects = false): WorkspaceNotificationMessage => ({
     text: result.added === 0 ? t(addProjects ? "codeReview.projects.clipboardFoldersOnly" : "codeReview.files.pasteFailed")
       : t(addProjects ? "codeReview.projects.pastedFolders" : "codeReview.files.pastedItems", result),
@@ -589,36 +563,24 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
     },
   });
   const refreshActiveRef = useRef<(() => void) | undefined>(undefined);
-  const finderPastePending = useRef(false);
   const runFinder = async (target: CodeFinderTarget, action: CodeFinderAction, intoParent = false) => {
     const native = action === "reveal" ? finderReveal : finder;
     if (!native) return;
-    if (action === "paste") {
-      if (finderPastePending.current) return;
-      finderPastePending.current = true;
-    }
     setNotification(null);
     try {
-      let changeCount: number | undefined;
-      let skipConfirmation = false;
-      if (action === "paste" && confirmFinderPaste) {
-        const preview = await native.previewPaste();
-        if (finderDisposed.current) return;
+      let result: CodePasteResult | undefined;
+      if (action === "paste") {
         const relative = target.kind === "entry" ? (intoParent ? folderName(target.path) : target.path) : "";
         const root = target.kind === "project" ? projects.data?.projects.find((saved) => saved.id === target.id)?.name : project.data?.name;
         const destination = [root, relative].filter(Boolean).join("/");
-        const choice = await new Promise<boolean | undefined>((resolve) => {
-          resolveFinderPastePrompt.current = resolve;
-          setFinderPastePrompt({ names: preview.names, destination });
-        });
-        if (choice === undefined || finderDisposed.current) return;
-        skipConfirmation = choice;
-        changeCount = preview.changeCount;
+        result = await finderPaste.paste(destination, () => native.previewPaste(), count =>
+          count === undefined ? native.act(target, action) : native.act(target, action, count));
+        if (!result) return;
+      } else {
+        result = await native.act(target, action);
       }
-      const result = changeCount === undefined ? await native.act(target, action) : await native.act(target, action, changeCount);
       if (action === "copy") setNotification({ text: t("codeReview.copied"), tone: "success" });
       if (action === "paste" || typeof action === "object") {
-        if (result.added && skipConfirmation) updateFinderPasteConfirmation(false);
         setNotification(action === "paste" ? describePaste(result) : {
           text: result.added ? t("codeReview.files.droppedItems", result) : t("codeReview.files.dropFailed"),
           tone: result.added ? "success" : "error",
@@ -630,8 +592,6 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
       return result;
     } catch (error) {
       setNotification(typeof action === "object" ? { text: t("codeReview.files.dropFailed"), tone: "error" } : finderError(error));
-    } finally {
-      if (action === "paste") finderPastePending.current = false;
     }
   };
   const revealInFinder: RevealInFinder | undefined = finderReveal ? (target) => { void runFinder(target, "reveal"); } : undefined;
@@ -857,8 +817,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         </button>
       </div>
     )}
-    {finderPastePrompt && <CodeFinderPasteDialog {...finderPastePrompt}
-      onCancel={() => finishFinderPastePrompt()} onPaste={finishFinderPastePrompt} />}
+    {finderPaste.dialog}
     <PipelineDocumentHost.Provider value={visible ? workspace : null}>
     {project.isPending || awaitingStartupRestore ? <p className="code-review-status" role="status">{t("navigation.loadingWorkspace")}</p>
       : project.data ? <ProjectReview key={project.data.id} api={api} project={project.data} choose={choose}
@@ -880,7 +839,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         finderMenu={hasFinderMenu ? finderMenu : undefined} revealInFinder={revealInFinder}
         treeDrop={treeDrop}
         pasteFinderFiles={finder ? (projectId, path, token) => runFinder({ kind: "entry", projectId, path }, token === undefined ? "paste" : { drop: { token } }) : undefined}
-        finderPastePreference={finder ? { checked: confirmFinderPaste, toggle: () => updateFinderPasteConfirmation(!confirmFinderPaste) } : undefined}
+        finderPastePreference={finder ? finderPaste.preference : undefined}
         projectsPanel={panel} showProjects={showProjects} setShowProjects={updateShowProjects}
         animateFilesIn={explorerTransition === "to-files"} returnToFilesNonce={returnToFilesNonce}
         extensionsApi={extensionsApi} extensionsOffline={extensionsOffline} syntaxExtensionsOnly={extensionsMode === "syntax"}

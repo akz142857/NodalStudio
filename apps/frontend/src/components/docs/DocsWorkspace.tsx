@@ -7,6 +7,8 @@ import { CodeDocumentBreadcrumb, FileReaderToolbar } from "../code-view/FileRead
 import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
 import { createFileActions, fileEditActions, filePathActions } from "../code-view/file-menu-actions";
 import { FileToolbarActions } from "../code-view/FileActions";
+import { useFinderPaste } from "../code-view/use-finder-paste";
+import type { SystemFileProps } from "../code-view/use-system-files";
 import {
   useCallback,
   useContext,
@@ -28,7 +30,7 @@ import { ModalSurface } from "../../design-system/ModalSurface";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { readPanelWidth, writePanelWidth, WORKSPACE_LEFT_WIDTH } from "../../design-system/workspace-layout";
 import { useI18n } from "../../i18n";
-import type { CodeReviewProject } from "../../platform/code-review";
+import type { CodePasteResult, CodeReviewProject } from "../../platform/code-review";
 import { protectClose, docs, type Entry, type Root, type TaskSource } from "../../platform/docs";
 import { useUpdateBlocker } from "../../platform/update-guard";
 import { ActionIcon } from "../ActionIcon";
@@ -92,6 +94,7 @@ class EditorHost {
   }
 }
 interface Props {
+  treeDrop?: SystemFileProps["treeDrop"];
   allowFinder?: boolean;
   allowFinderReveal?: boolean;
   onOpenInTerminal?: (target: { cwd: string }) => void;
@@ -157,11 +160,13 @@ const widthKey = "nodalstudio:docs-width";
 
 function DocsTreeViewOptions({
   prefs,
+  confirmPaste,
   onChange,
   canRevealActive,
   onRevealActive,
 }: {
   prefs: DocsTreePrefs;
+  confirmPaste?: { checked: boolean; toggle: () => void };
   onChange: (patch: Partial<DocsTreePrefs>) => void;
   canRevealActive: boolean;
   onRevealActive: () => void;
@@ -209,6 +214,9 @@ function DocsTreeViewOptions({
               checkbox: true,
               run: () => onChange({ autoReveal: !prefs.autoReveal }),
             },
+            ...(confirmPaste ? [{
+              label: t("codeReview.files.confirmFinderPaste"), checked: confirmPaste.checked, checkbox: true, run: confirmPaste.toggle,
+            }] : []),
             {
               label: t("docs.sortBy"),
               separatorBefore: true,
@@ -251,6 +259,7 @@ function DocsTreeViewOptions({
 }
 
 export default function DocsWorkspace({
+  treeDrop,
   allowFinder = false,
   allowFinderReveal = false,
   onOpenInTerminal,
@@ -318,7 +327,14 @@ export default function DocsWorkspace({
     key: s.root?.key,
     paths: s.root ? loadDocsExpanded(s.root.key) : [],
   }));
-  const [pasteResult, setPasteResult] = useState<{ root: Root; added: number; skipped: number }>();
+  const [pasteResult, setPasteResult] = useState<{ root: Root } & (
+    { result: CodePasteResult; dropped: boolean } | { error: unknown }
+  )>();
+  useEffect(() => {
+    if (!pasteResult || !("result" in pasteResult) || pasteResult.result.skipped) return;
+    const timer = window.setTimeout(() => setPasteResult(undefined), 4000);
+    return () => window.clearTimeout(timer);
+  }, [pasteResult]);
   const [partialBatch, reportBatch] = useState<BatchFailure>();
   const [clipboard, setClipboard] = useState<{ mode: "cut" | "copy"; paths: string[] }>();
   const focusedEntryRef = useRef<{ entry?: Entry; row: number }>({ row: 0 });
@@ -402,6 +418,8 @@ export default function DocsWorkspace({
   const searching = !!search.trim();
   const markdown = tab && isText(tab.path) && !/\.txt$/i.test(tab.path);
   const outlining = !!markdown && outline && !searching && !inline;
+  const finderEnabled = allowFinder && visible && sidebar && !managing && !searching && !outlining && !inline && !s.busy;
+  const finderPaste = useFinderPaste(finderEnabled ? root?.id : undefined);
   const modifier = usesAppleKeyboard() ? "⌘" : "Ctrl+";
   const findKeys = usesAppleKeyboard() ? "⇧⌘F" : "Ctrl+Shift+F";
   const main = useRef<HTMLElement>(null);
@@ -1061,12 +1079,29 @@ export default function DocsWorkspace({
       }
       return;
     }
-    if (allowFinder) {
-      setPasteResult(undefined);
-      const result = await docs.pasteFinder(root, targetDir);
-      if (s.root !== root) return;
+    await importFinder(targetDir);
+  }
+  async function importFinder(targetDir: string, token?: string | null) {
+    if (!root || s.root !== root || s.busy || !finderEnabled) return;
+    setPasteResult(undefined);
+    const dropped = token !== undefined;
+    try {
+      if (token === null) throw new Error("codeReviewClipboardLimit");
+      const result = token !== undefined
+        ? await docs.dropFinder(root, targetDir, token)
+        : await finderPaste.paste([folderName(root.path), targetDir].filter(Boolean).join("/"),
+          docs.previewFinderPaste, count => docs.pasteFinder(root, targetDir, count));
+      if (!result || s.root !== root) return;
+      if (!result.added) throw new Error(dropped ? "dropFailed" : "pasteFailed");
       s.reload();
-      if (result.skipped) setPasteResult({ root, ...result });
+      if (targetDir) {
+        const parts = targetDir.split("/");
+        const parents = parts.map((_, index) => parts.slice(0, index + 1).join("/"));
+        setExpanded(prev => [...new Set([...parents, ...prev])].slice(0, 256));
+      }
+      setPasteResult({ root, dropped, result });
+    } catch (error) {
+      if (s.root === root) setPasteResult({ root, error: dropped && token !== null ? "dropFailed" : error });
     }
   }
   async function duplicateEntries(paths: readonly string[]) {
@@ -1244,9 +1279,9 @@ export default function DocsWorkspace({
         },
       });
       items.push(...editItems);
-      if (allowFinder && entry.folder) {
+      if (finderEnabled) {
         items.push({
-          label: t(clipboard ? "docs.pasteFromFinder" : "codeReview.files.pasteItem"),
+          label: t(clipboard ? "docs.pasteFromFinder" : entry.folder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
           run: () => run(pasteInto(folder, true)),
         });
       }
@@ -1478,6 +1513,7 @@ export default function DocsWorkspace({
                     >
                       <DocsTreeViewOptions
                         prefs={treePrefs}
+                        confirmPaste={allowFinder ? finderPaste.preference : undefined}
                         onChange={updateTreePrefs}
                         canRevealActive={Boolean(tab?.path)}
                         onRevealActive={() => {
@@ -1547,6 +1583,8 @@ export default function DocsWorkspace({
               >
                 <Tree
                   key={root.id}
+                  treeDrop={finderEnabled ? treeDrop : undefined}
+                  onFinderDrop={finderEnabled ? (path, token) => void importFinder(path, token) : undefined}
                   root={root}
                   revision={s.refresh}
                   hidden={managing || searching || outlining || !visible}
@@ -1750,8 +1788,9 @@ export default function DocsWorkspace({
           </div>
         )}
         {pasteResult && pasteResult.root === root && (
-          <div className="docs-row docs-alert" role="status">
-            {t("codeReview.files.pastedItems", { added: pasteResult.added, skipped: pasteResult.skipped })}
+          <div className="docs-row docs-alert" role={"error" in pasteResult ? "alert" : "status"}>
+            {"error" in pasteResult ? errorText(t, pasteResult.error)
+              : t(pasteResult.dropped ? "codeReview.files.droppedItems" : "codeReview.files.pastedItems", pasteResult.result)}
             <IconButton icon="close" label={t("docs.close")} onClick={() => setPasteResult(undefined)} />
           </div>
         )}
@@ -2175,6 +2214,7 @@ export default function DocsWorkspace({
         />
       )}
       {visible && moveReview.dialog}
+      {finderPaste.dialog}
       {visible && tabMenu.surface}
       {visible && menu && (
         <SchemaObjectMenu

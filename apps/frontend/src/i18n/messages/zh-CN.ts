@@ -194,6 +194,7 @@ export const zhCN = {
   "docs.cutNoticeMany": "已剪切 {count} 项",
   "docs.copyNoticeMany": "已复制 {count} 项",
   "docs.moveToRoot": "移动到根目录",
+  "docs.copyToRoot": "复制到根目录",
   "docs.typeahead": "快速定位：{query}",
   "docs.unsavedChanges": "未保存的更改",
   "docs.target": "目标位置",

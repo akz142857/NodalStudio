@@ -192,6 +192,7 @@ export const en = {
   "docs.cutNoticeMany": "Cut {count} items",
   "docs.copyNoticeMany": "Copied {count} items",
   "docs.moveToRoot": "Move to folder root",
+  "docs.copyToRoot": "Copy to folder root",
   "docs.typeahead": "Filter: {query}",
   "docs.unsavedChanges": "Unsaved changes",
   "docs.target": "Destination",

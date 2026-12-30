@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import DocsWorkspace from "./DocsWorkspace";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import type { TerminalRemoteDrop } from "../../platform/terminal";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { docs, type Root, type TaskSource } from "../../platform/docs";
@@ -1025,6 +1026,7 @@ it("offers native folder actions on empty space and opens the containing directo
   const terminal = vi.spyOn(docs, "terminalDirectory").mockResolvedValue("/private/合同");
   const reveal = vi.spyOn(docs, "reveal").mockResolvedValue();
   const copy = vi.spyOn(docs, "copyFinder").mockResolvedValue();
+  vi.spyOn(docs, "previewFinderPaste").mockResolvedValue({ names: ["Pasted Image.png"], changeCount: 12 });
   const paste = vi.spyOn(docs, "pasteFinder").mockResolvedValue({ added: 1, skipped: 0 });
   await openWorkspace([], true, ["合同/文件.md"], undefined, { allowFinder: true, onOpenInTerminal: open });
   const rootMenu = () => fireEvent.contextMenu(screen.getByRole("tree"));
@@ -1039,11 +1041,104 @@ it("offers native folder actions on empty space and opens the containing directo
   expect(copy).toHaveBeenCalledWith(root, "");
   rootMenu();
   click("Paste");
-  expect(paste).toHaveBeenCalledWith(root, "");
+  const dialog = await screen.findByRole("dialog", { name: "Paste “Pasted Image.png”?" });
+  expect(paste).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Paste" }));
+  await waitFor(() => expect(paste).toHaveBeenCalledExactlyOnceWith(root, "", 12));
+  await waitFor(() => expect(screen.getByRole("tree")).toHaveAttribute("aria-busy", "false"));
   fireEvent.contextMenu(screen.getByRole("treeitem", { name: "文件.md" }));
   click("Open in Terminal");
   await waitFor(() => expect(open).toHaveBeenCalledWith({ cwd: "/private/合同" }));
   expect(terminal).toHaveBeenCalledWith(root, "合同");
+});
+
+it("confirms native paste in the selected folder, keeps copy preferences on cancel and checks clipboard changes", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  const preview = vi.spyOn(docs, "previewFinderPaste").mockResolvedValue({ names: ["Pasted Image.png"], changeCount: 18 });
+  const paste = vi.spyOn(docs, "pasteFinder").mockRejectedValueOnce("codeReviewClipboardChanged")
+    .mockResolvedValue({ added: 1, skipped: 0 });
+  await openWorkspace([], true, [], undefined, { allowFinder: true });
+  const tree = screen.getByRole("tree");
+  const folder = screen.getByRole("treeitem", { name: "合同" });
+  fireEvent.click(folder);
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  fireEvent.keyDown(tree, { key: "v", metaKey: true, repeat: true });
+  fireEvent.keyDown(tree, { key: "v", metaKey: true, isComposing: true });
+  fireEvent.paste(screen.getByRole("searchbox"));
+  expect(preview).not.toHaveBeenCalled();
+  fireEvent.keyDown(tree, { key: "v", metaKey: true });
+  fireEvent.paste(tree);
+  const dialog = await screen.findByRole("dialog", { name: "Paste “Pasted Image.png”?" });
+  expect(preview).toHaveBeenCalledOnce();
+  expect(within(dialog).getByText("Destination: private/合同")).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("checkbox"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(paste).not.toHaveBeenCalled();
+  const preference = "nodalstudio:code-review:confirm-finder-paste";
+  expect(localStorage.getItem(preference)).toBeNull();
+  fireEvent.paste(tree);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Do not ask again" }));
+  fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("The clipboard changed");
+  expect(paste).toHaveBeenCalledExactlyOnceWith(root, "合同", 18);
+  expect(localStorage.getItem(preference)).toBeNull();
+  fireEvent.click(tree);
+  fireEvent.paste(tree);
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Do not ask again" }));
+  fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+  expect(await screen.findByText("Items pasted: 1 · skipped: 0")).toBeVisible();
+  expect(paste).toHaveBeenLastCalledWith(root, "", 18);
+  expect(localStorage.getItem(preference)).toBe("false");
+  fireEvent.click(screen.getByRole("button", { name: "View options" }));
+  fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Confirm Finder paste", checked: false }));
+  expect(localStorage.getItem(preference)).toBe("true");
+});
+
+it("routes Finder drops to compact segments and root, and disables hidden or stale drop targets", async () => {
+  const treeDrop = { current: undefined as ((event: TerminalRemoteDrop) => boolean) | undefined };
+  const drop = vi.spyOn(docs, "dropFinder").mockResolvedValue({ added: 1, skipped: 1 });
+  const paste = vi.spyOn(docs, "pasteFinder");
+  const move = vi.spyOn(docs, "move");
+  await openWorkspace([], false, [], () => Promise.resolve({ total: 2, entries: [
+    { path: "目录.md", folder: false },
+    { path: "合同/附图", folder: true, compactSegments: ["合同", "附图"] },
+  ] }), { allowFinder: true, treeDrop });
+  const tree = screen.getByRole("tree");
+  const segment = tree.querySelector('[data-code-folder-path="合同"]')!;
+  const hit = vi.fn().mockReturnValue(segment);
+  const previous = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: hit });
+  onTestFinished(() => {
+    if (previous) Object.defineProperty(document, "elementFromPoint", previous);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  });
+  const send = (event: TerminalRemoteDrop) => act(() => { treeDrop.current?.(event); });
+  const point = { x: 72, y: 44 };
+  send({ type: "over", ...point });
+  expect(segment).toHaveAttribute("data-tree-drop-active");
+  expect(tree).toHaveAttribute("data-tree-external");
+  send({ type: "leave" });
+  expect(segment).not.toHaveAttribute("data-tree-drop-active");
+  send({ type: "drop", token: "nested", ...point });
+  expect(drop).toHaveBeenCalledExactlyOnceWith(root, "合同", "nested");
+  expect(await screen.findByText("Items copied: 1 · skipped: 1")).toBeVisible();
+  await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
+  expect(docs.list).toHaveBeenCalledWith(root, 0, ["合同"], undefined);
+  hit.mockReturnValue(tree);
+  send({ type: "drop", token: null, ...point });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Copy up to 64 items");
+  drop.mockRejectedValueOnce("codeReviewFileActionUnavailable");
+  send({ type: "drop", token: "expired", ...point });
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Could not copy the dropped items"));
+  expect(drop).toHaveBeenLastCalledWith(root, "", "expired");
+  hit.mockReturnValue(document.body);
+  send({ type: "drop", token: "outside", ...point });
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "query" } });
+  expect(treeDrop.current).toBeUndefined();
+  expect(drop).toHaveBeenCalledTimes(2);
+  expect(paste).not.toHaveBeenCalled();
+  expect(move).not.toHaveBeenCalled();
 });
 
 it("keeps scope and focus while grouping lines, and marks non-editable files", async () => {

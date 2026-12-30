@@ -1,6 +1,6 @@
 import { EditorView } from "@codemirror/view";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { CodeReviewPlatform, SystemFile } from "../../platform/code-review";
 import type { TerminalRemoteDrop } from "../../platform/terminal";
@@ -87,6 +87,36 @@ it("consumes a native drop only in Code and routes project and unrelated files i
   hide();
   act(drop);
   expect(take).toHaveBeenCalledTimes(2);
+});
+
+it("lets only the visible Docs tree consume a native drop and never opens an outside drop in Code", async () => {
+  let dispatch!: (event: TerminalRemoteDrop) => void;
+  const take = vi.fn().mockResolvedValue([]);
+  const show = vi.fn();
+  const api = {
+    current: vi.fn(), choose: vi.fn(), changes: vi.fn(), directory: vi.fn(), file: vi.fn(),
+    systemFiles: {
+      take, listen: () => Promise.resolve(() => {}),
+      listenDrop: (callback) => { dispatch = callback; return Promise.resolve(() => {}); },
+    },
+  } satisfies CodeReviewPlatform;
+  const { result, rerender } = renderHook((mode: string) => useSystemFiles(api, mode === "code", show, mode === "docs"),
+    { initialProps: "docs" });
+  await waitFor(() => expect(take).toHaveBeenCalledOnce());
+  const receive = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+  result.current.treeDrop!.current = receive;
+  const event = { type: "drop" as const, x: 5, y: 10, token: "docs" };
+  act(() => dispatch(event));
+  expect(receive).toHaveBeenCalledExactlyOnceWith(event);
+  act(() => dispatch({ ...event, token: "outside" }));
+  rerender("terminal");
+  act(() => dispatch({ ...event, token: "terminal" }));
+  expect(receive).toHaveBeenLastCalledWith({ type: "leave" });
+  expect(take).toHaveBeenCalledOnce();
+  expect(show).not.toHaveBeenCalled();
+  rerender("code");
+  act(() => dispatch({ ...event, token: "code" }));
+  expect(take).toHaveBeenLastCalledWith("code");
 });
 
 it("routes Finder drops to the exact compact folder or root, never taking the token for text too", async ({ onTestFinished }) => {
