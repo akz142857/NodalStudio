@@ -3586,6 +3586,19 @@ mod tests {
         knowledge::{KnowledgeBasis, KnowledgeOrigin, annotation_version},
     };
 
+    impl LocalSemanticIndex {
+        // Exercise ranking even if a busy runner spends the interactive budget
+        // scheduling SQLite. The hard deadline has its own zero-budget test.
+        pub(crate) async fn search_for_recall(
+            &self,
+            store: &LocalSnapshotStore,
+            input: SemanticSearchInput,
+        ) -> Result<Vec<SemanticRecallHit>, sqlx::Error> {
+            self.search_with_timeout(store, input, Duration::from_secs(2))
+                .await
+        }
+    }
+
     fn make_profile(database: &str) -> DataSourceProfile {
         let now = chrono::Utc::now();
         DataSourceProfile {
@@ -3790,7 +3803,7 @@ mod tests {
 
         for (query, expected_top) in cases {
             let hits = index
-                .search(
+                .search_for_recall(
                     &store,
                     SemanticSearchInput {
                         source_id: profile.id,
@@ -3813,7 +3826,7 @@ mod tests {
 
         // Unrelated query must be filtered out as noise.
         let noise = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -3965,7 +3978,7 @@ mod tests {
 
         // Searching against historical snapshot returns empty.
         let hist_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -3980,7 +3993,7 @@ mod tests {
 
         // Searching against latest snapshot succeeds.
         let latest_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -4117,7 +4130,7 @@ mod tests {
         assert_eq!(res.indexed_tables, 1);
 
         let hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -4226,7 +4239,7 @@ mod tests {
 
         // Confirmed note recall works even for non-dictionary custom business wording.
         let note_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -4242,7 +4255,7 @@ mod tests {
 
         // Domain name recall works.
         let domain_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -4335,7 +4348,7 @@ mod tests {
             .unwrap();
 
         let before_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -4388,7 +4401,7 @@ mod tests {
         // Search BEFORE resync MUST still return semantic recall via builtin fallback and MUST NOT
         // cache an empty scope for `downloaded-pack-v2`.
         let fallback_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -4422,7 +4435,7 @@ mod tests {
             .await
             .unwrap();
         let after_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,

@@ -797,7 +797,7 @@ mod tests {
         // Shared semantic scope must also be preserved for the surviving writer connection.
         assert_eq!(semantic_index.status().await.indexed_tables, 1);
         let surviving_hits = semantic_index
-            .search(
+            .search_for_recall(
                 &state.store,
                 SemanticSearchInput {
                     source_id: writer.id,

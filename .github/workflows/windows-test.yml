@@ -1,4 +1,5 @@
 name: Windows x64 test package
+run-name: Windows ${{ github.event_name }} ${{ github.ref }} ${{ github.sha }}
 
 on:
   push:
@@ -11,11 +12,37 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-test-${{ github.ref }}
+  # Manual runs and nearby main pushes must not replace a pending release build.
+  group: windows-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  windows-scope:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B Scripts/ci_scope.py --windows
+      - name: Record verified Windows validation
+        if: steps.scope.outputs.mode == 'reuse'
+        env:
+          PRIOR_RUN: ${{ steps.scope.outputs.evidence }}
+        run: |
+          echo "Reusing frontend and Rust checks from [Windows PR run $PRIOR_RUN]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN). Rebuilding and installing on main." >> "$GITHUB_STEP_SUMMARY"
+
   frontend:
+    needs: windows-scope
+    if: needs.windows-scope.outputs.mode != 'reuse'
     runs-on: windows-2022
     # Install, typecheck and lint share the job budget with the full Vitest suite.
     timeout-minutes: 30
@@ -41,6 +68,8 @@ jobs:
           exit $LASTEXITCODE
 
   windows-rust:
+    needs: windows-scope
+    if: needs.windows-scope.outputs.mode != 'reuse'
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -131,18 +160,32 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Nodal-Studio-windows-x64-unsigned-${{ github.sha }}
+          name: Nodal-Studio-windows-x64-unsigned-${{ github.sha }}${{ job.status != 'success' && format('-diagnostic-{0}', github.run_attempt) || '' }}
           path: dist/releases/windows-*-test/
           if-no-files-found: error
           retention-days: 30
 
   # Preserve the existing required check after parallelizing its work.
   windows:
-    needs: [frontend, windows-rust, windows-package]
+    needs: [windows-scope, frontend, windows-rust, windows-package]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require all Windows validation and packaging checks
         env:
-          RESULTS: ${{ join(needs.*.result, ',') }}
-        run: test "$RESULTS" = 'success,success,success'
+          SCOPE: ${{ needs.windows-scope.result }}
+          MODE: ${{ needs.windows-scope.outputs.mode }}
+          FRONTEND: ${{ needs.frontend.result }}
+          RUST: ${{ needs.windows-rust.result }}
+          PACKAGE: ${{ needs.windows-package.result }}
+        run: |
+          set -eu
+          test "$SCOPE" = success
+          test "$PACKAGE" = success
+          case "$MODE:$FRONTEND:$RUST" in
+            full:success:success) ;;
+            reuse:skipped:skipped)
+              test "$GITHUB_EVENT_NAME" = push
+              test "$GITHUB_REF" = refs/heads/main ;;
+            *) exit 1 ;;
+          esac
