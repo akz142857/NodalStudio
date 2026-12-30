@@ -20,6 +20,7 @@ import { CodeMediaPreview } from "../code-view/CodeMediaPreview";
 import { getSelectionStats, vscodeSelection, type SelectionStats } from "../code-view/vscode-selection";
 import "../code-view/code-review.css";
 import { localPath, wikiLinks } from "./links";
+import { imagePaste } from "./image-paste";
 import { documentMediaKind, leaf, type Tab } from "./session";
 
 const externalChange = Annotation.define<boolean>();
@@ -118,6 +119,7 @@ export function Editor({
               ]
             : []),
           history(),
+          imagePaste,
           vscodeSelection({ gutterLineSelect: false }),
           search({ top: true }),
           keymap.of([...searchKeymap, ...defaultKeymap, ...historyKeymap]),
@@ -186,6 +188,9 @@ export function Editor({
   useLayoutEffect(() => {
     const view = editor.current;
     if (!view || view.state.doc.toString() === value) return;
+    // A disk refresh replaces the entire document, including the two boundaries
+    // that CodeMirror can otherwise map to valid cursor positions.
+    view.plugin(imagePaste)?.cancel();
     const anchor = Math.min(view.state.selection.main.head, value.length);
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: value },

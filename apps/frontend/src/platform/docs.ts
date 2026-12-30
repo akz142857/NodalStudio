@@ -110,6 +110,13 @@ export const docs = {
     action(root, path, "draft", { text, version }),
   save: (root: Root, path: string, text: string, version: string | null) =>
     action<DocumentText>(root, path, "save", { text, version }),
+  saveImage: (root: Root, path: string, bytes: Uint8Array) =>
+    invoke<string>("docs_save_image", bytes, {
+      headers: {
+        "x-nodal-docs-id": root.id,
+        "x-nodal-docs-path": btoa(String.fromCharCode(...new TextEncoder().encode(path))),
+      },
+    }),
   copy: (root: Root, to: Folder, path: string, text: string) =>
     action(root, path, "copyTo", { key: to.key, text, repository: to.git?.root ?? null }),
   createFile: (root: Root, path: string, text = "") => action(root, path, "createFile", { text }),

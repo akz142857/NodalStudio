@@ -54,6 +54,8 @@ import { folderName } from "./projects";
 import "../code-view/code-review.css";
 import { codeReviewSidebarMaxWidth as max, codeReviewSidebarMinWidth as min } from "../code-view/code-review-store";
 import { Editor, Media, Preview } from "./Editor";
+import { pasteSnapshot, readClipboardSnapshot, type ClipboardSnapshot } from "../clipboard-snapshot";
+import { imagePaste } from "./image-paste";
 import type { SelectionStats } from "../code-view/vscode-selection";
 import { canMoveInto } from "../code-view/use-tree-move";
 import {
@@ -976,6 +978,14 @@ export default function DocsWorkspace({
       },
     };
   }
+  function pasteAttachment(view: EditorView, snapshot: ClipboardSnapshot) {
+    if (!markdown || !tab || !visible || tab.preview || view !== editorHost.view || tab !== s.active ||
+      snapshot.text || (!snapshot.image && !snapshot.imageUnavailable)) return false;
+    const paste = view.plugin(imagePaste);
+    if (paste && snapshot.image) run(paste.insert(s, tab, snapshot.image, t("docs.screenshot")));
+    else s.fail("imageInvalid");
+    return true;
+  }
   function selectionSnapshot() {
     const view = editorHost.view;
     const range = view?.state.selection.main;
@@ -1706,6 +1716,16 @@ export default function DocsWorkspace({
       <main
         ref={main}
         className="docs-main code-review ds-surface"
+        onPasteCapture={(event) => {
+          const view = editorHost.view;
+          if (!markdown || !view || !event.clipboardData || event.defaultPrevented || view.composing || view.state.readOnly ||
+            !(event.target instanceof Element) || event.target.closest(".cm-content") !== view.contentDOM ||
+            event.target.closest("input, textarea, .docs-inline-host")) return;
+          if (pasteAttachment(view, pasteSnapshot(event.clipboardData, true))) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
         onContextMenu={(event) => {
           if (!tab || !isText(tab.path) || (event.target as Element).closest(".docs-inline-host") || !(event.target as Element).closest(".docs-preview,.cm-scroller,.cm-content"))
             return;
@@ -1752,7 +1772,16 @@ export default function DocsWorkspace({
                   {
                     label: t("codeReview.files.pasteItem"),
                     disabled: s.busy,
-                    run: () => run(navigator.clipboard.readText().then(replace)),
+                    run: () => {
+                      const start = view.state;
+                      view.focus();
+                      run(readClipboardSnapshot(!!markdown).then((snapshot) => {
+                        if (view !== editorHost.view || tab !== s.active || s.busy || start.doc !== view.state.doc ||
+                          !start.selection.eq(view.state.selection)) return;
+                        if (pasteAttachment(view, snapshot)) return;
+                        if (snapshot.text) replace(snapshot.text);
+                      }));
+                    },
                   },
                 ]
               : []),
@@ -2146,8 +2175,8 @@ export default function DocsWorkspace({
                   )}
                 </span>
                 <span role="status">
-                  {!tab.dirty && !tab.saving && !tab.error && <ActionIcon name="check" />}
-                  {tab.error && (!tab.dirty || tab.readError)
+                  {!tab.dirty && !tab.saving && !tab.savingImage && !tab.error && <ActionIcon name="check" />}
+                  {tab.savingImage ? t("docs.savingImage") : tab.error && (!tab.dirty || tab.readError)
                     ? tab.readError && tab.dirty ? t("docs.paused") : errorText(t, tab.error)
                     : t(tab.saving ? "docs.saving" : tab.dirty ? "docs.unsaved" : "docs.saved")}
                 </span>

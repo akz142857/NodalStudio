@@ -1,10 +1,12 @@
+import { undo, redo } from "@codemirror/commands";
+import { EditorView } from "@codemirror/view";
 import { useState } from "react";
 import { usesAppleKeyboard } from "../command-shortcuts";
 import DocsWorkspace from "./DocsWorkspace";
 import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import type { TerminalRemoteDrop } from "../../platform/terminal";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { docs, type Root, type TaskSource } from "../../platform/docs";
 import * as models from "../../platform/agent-models";
 import * as storage from "../code-view/agents/agent-storage";
@@ -317,6 +319,7 @@ async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles
   vi.spyOn(docs, "list").mockImplementation(list ?? ((_, offset) =>
     Promise.resolve({ total: entries.length, entries: entries.slice(offset, offset + 128) })));
   vi.spyOn(docs, "search").mockResolvedValue({ hits: [], partial: false });
+  const quitRef = { current: () => Promise.resolve(true) };
   function Workspace() {
     const [sidebar, setSidebar] = useState(true);
     return (
@@ -325,7 +328,7 @@ async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles
         sidebar={sidebar}
         {...options}
         setSidebar={setSidebar}
-        quitRef={{ current: vi.fn() }}
+        quitRef={quitRef}
         consumeReply={vi.fn()}
         openExternal={vi.fn()}
         onReview={vi.fn()}
@@ -339,6 +342,7 @@ async function openWorkspace(tabs: string[] = [], withFolder = false, extraFiles
     </QueryClientProvider>,
   );
   await screen.findByRole("treeitem", { name: "目录.md" });
+  return quitRef.current;
 }
 it("opens a document from the tree in rendered preview and allows switching to edit", async () => {
   await openWorkspace();
@@ -352,6 +356,171 @@ it("opens a document from the tree in rendered preview and allows switching to e
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   expect(screen.getByRole("button", { name: "Edit", pressed: true })).toBeVisible();
   expect(document.querySelector(".cm-content")).toHaveTextContent("# test");
+});
+
+describe("Markdown screenshot paste", () => {
+  // CodeMirror measures the selection during asynchronous image writes.
+  beforeAll(() => {
+    Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });
+    Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => new DOMRect() });
+  });
+  afterAll(() => {
+    Reflect.deleteProperty(Range.prototype, "getClientRects");
+    Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+  });
+  let flush: () => Promise<boolean>;
+  afterEach(async () => { await act(async () => { await flush(); }); });
+  const file = "团队 (A)/截图.markdown";
+  const image = { type: "image/png", size: 3, arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer) };
+  const clipboardData = { files: [image], items: [], types: ["Files"], getData: () => "" };
+
+  async function edit(path = file) {
+    vi.spyOn(docs, "backup").mockResolvedValue();
+    vi.spyOn(docs, "save").mockImplementation((_, _path, text) => Promise.resolve({ text, version: "2" }));
+    flush = await openWorkspace([path], false, [path, "second.md"]);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    return EditorView.findFromDOM(document.querySelector(".cm-content")!)!;
+  }
+
+  it("replaces the selection with a portable reference after a successful write, then supports undo and redo", async () => {
+    const save = vi.spyOn(docs, "saveImage").mockResolvedValue("团队 (A)/assets/图 1(2).png");
+    const view = await edit();
+    act(() => view.dispatch({ selection: { anchor: 2, head: 6 } }));
+    expect(fireEvent.paste(view.contentDOM, { clipboardData })).toBe(false);
+    const expected = "# ![Screenshot](assets/%E5%9B%BE%201%282%29.png)";
+    await waitFor(() => expect(view.state.doc.toString()).toBe(expected));
+    expect(view.state.selection.main.head).toBe(expected.length);
+    expect(save).toHaveBeenCalledExactlyOnceWith(root, file, new Uint8Array([1, 2, 3]));
+    await waitFor(() => expect(docs.backup).toHaveBeenCalledWith(root, file, expected, "1"));
+    act(() => { undo(view); });
+    expect(view.state.doc.toString()).toBe("# test");
+    act(() => { redo(view); });
+    expect(view.state.doc.toString()).toBe(expected);
+    expect(save).toHaveBeenCalledOnce();
+    await act(async () => { await flush(); });
+    expect(docs.save).toHaveBeenCalledWith(root, file, expected, "1");
+  });
+
+  async function startPaste(selection = { anchor: 0, head: 0 }) {
+    let done!: (path: string) => void;
+    const save = vi.spyOn(docs, "saveImage").mockImplementation(() => new Promise(resolve => { done = resolve; }));
+    const view = await edit();
+    act(() => view.dispatch({ selection }));
+    fireEvent.paste(view.contentDOM, { clipboardData });
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    return { view, save, done };
+  }
+
+  it("preserves typing and the new cursor when the image finishes later", async () => {
+    const { view, done } = await startPaste({ anchor: 6, head: 6 });
+    expect(screen.getByText("Saving image…")).toBeVisible();
+    act(() => view.dispatch({ changes: { from: 6, insert: "after" }, selection: { anchor: 11 } }));
+    done("团队 (A)/assets/new.png");
+    const expected = "# test![Screenshot](assets/new.png)after";
+    await waitFor(() => expect(view.state.doc.toString()).toBe(expected));
+    expect(view.state.selection.main.head).toBe(expected.length);
+    act(() => { undo(view); });
+    expect(view.state.doc.toString()).toBe("# testafter");
+  });
+
+  it("never inserts into a different tab when publication finishes late", async () => {
+    const { done } = await startPaste();
+    fireEvent.click(screen.getByRole("treeitem", { name: "second.md" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit", pressed: false }));
+    done("团队 (A)/assets/other.png");
+    expect(await screen.findByRole("alert")).toHaveTextContent("link was not inserted");
+    expect(document.querySelector(".cm-content")).toHaveTextContent("# test");
+    expect(docs.backup).not.toHaveBeenCalled();
+  });
+
+  it("leaves a refreshed document alone even when pasting at the very start", async () => {
+    const { view, done } = await startPaste();
+    vi.mocked(docs.read).mockResolvedValue({ text: "# updated on disk", version: "3" });
+    fireEvent.focus(window);
+    await waitFor(() => expect(view.state.doc.toString()).toBe("# updated on disk"));
+    done("团队 (A)/assets/before-refresh.png");
+    expect(await screen.findByRole("alert")).toHaveTextContent("link was not inserted");
+    expect(view.state.doc.toString()).toBe("# updated on disk");
+    expect(docs.backup).not.toHaveBeenCalled();
+  });
+
+  it("does not overwrite text typed over the original selection while saving", async () => {
+    const { view, done } = await startPaste({ anchor: 2, head: 6 });
+    act(() => view.dispatch(view.state.replaceSelection("new text")));
+    done("团队 (A)/assets/original.png");
+    expect(await screen.findByRole("alert")).toHaveTextContent("link was not inserted");
+    expect(view.state.doc.toString()).toBe("# new text");
+  });
+
+  it("blocks a second write and keeps the workspace pending until the first paste completes", async () => {
+    const { view, save, done } = await startPaste();
+    fireEvent.paste(view.contentDOM, { clipboardData });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Wait for the current image");
+    await act(async () => { expect(await flush()).toBe(false); });
+    expect(save).toHaveBeenCalledOnce();
+    done("团队 (A)/assets/first.png");
+    await waitFor(() => expect(view.state.doc.toString()).toBe("![Screenshot](assets/first.png)# test"));
+  });
+
+  it("reports invalid, oversized and unwritable images without replacing the selection", async () => {
+    const save = vi.spyOn(docs, "saveImage").mockRejectedValue("imageFolder");
+    const view = await edit();
+    act(() => view.dispatch({ selection: { anchor: 2, head: 6 } }));
+    for (const [file, message] of [
+      [{ ...image, type: "image/svg+xml" }, "PNG or JPEG"],
+      [{ ...image, size: 25 * 1024 * 1024 + 1 }, "25 MiB"],
+      [image, "assets folder"],
+    ] as const) {
+      fireEvent.paste(view.contentDOM, { clipboardData: { ...clipboardData, files: [file] } });
+      await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(message));
+      expect(view.state.doc.toString()).toBe("# test");
+      expect(view.state.selection.main).toMatchObject({ from: 2, to: 6 });
+    }
+    expect(save).toHaveBeenCalledOnce();
+    expect(docs.backup).not.toHaveBeenCalled();
+    save.mockResolvedValue("团队 (A)/assets/retry.png");
+    fireEvent.paste(view.contentDOM, { clipboardData });
+    await waitFor(() => expect(view.state.doc.toString()).toBe("# ![Screenshot](assets/retry.png)"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("reads the clipboard only once for the editor’s context menu and supports item-only snapshots", async () => {
+    const save = vi.spyOn(docs, "saveImage").mockResolvedValue("团队 (A)/assets/new.png");
+    const read = vi.fn().mockResolvedValue([{ types: ["image/png"], getType: () => Promise.resolve(image) }]);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read } });
+    onTestFinished(() => {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    });
+    const view = await edit();
+    fireEvent.contextMenu(view.contentDOM);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Paste" }));
+    await waitFor(() => expect(view.state.doc.toString()).toContain("![Screenshot](assets/new.png)"));
+    fireEvent.paste(view.contentDOM, { clipboardData: {
+      ...clipboardData, files: [], items: [{ kind: "file", type: "image/png", getAsFile: () => image }],
+    } });
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it("keeps text paste and unrelated input fields on their normal paths", async () => {
+    const save = vi.spyOn(docs, "saveImage");
+    const view = await edit();
+    fireEvent.paste(view.contentDOM, { clipboardData: { ...clipboardData, getData: () => "ordinary" } });
+    expect(view.state.doc.toString()).toContain("ordinary");
+    fireEvent.paste(screen.getByRole("searchbox"), { clipboardData });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("does not import screenshots into TXT files", async () => {
+    const save = vi.spyOn(docs, "saveImage");
+    const view = await edit("notes.txt");
+    fireEvent.paste(view.contentDOM, { clipboardData });
+    await act(async () => { await Promise.resolve(); });
+    expect(view.state.doc.toString()).toBe("# test");
+    expect(save).not.toHaveBeenCalled();
+  });
 });
 
 it("moves focus within the shortcut event, respects composition and returns to the tree on Escape", async () => {

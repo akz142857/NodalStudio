@@ -108,6 +108,7 @@ export interface Tab extends Draft {
   error?: string;
   readError?: string;
   saving?: boolean;
+  savingImage?: boolean;
   jump?: { line: number; column?: number; range?: TaskSource["range"] };
   scroll?: number;
   previewScroll?: number;
@@ -257,7 +258,7 @@ export class Session {
     }
   };
   get pending() {
-    return this.busy || this.tabs.some((tab) => tab.dirty || tab.saving);
+    return this.busy || this.tabs.some((tab) => tab.dirty || tab.saving || tab.savingImage);
   }
   get dirtyPaths(): ReadonlySet<string> {
     const set = new Set<string>();
@@ -421,7 +422,7 @@ export class Session {
       tab.cursor = Math.min(Math.max(this.recent.cursor ?? 0, 0), data.text.length);
     }
     const previous = this.temporary;
-    if (previous && (previous.dirty || previous.saving || previous.error)) {
+    if (previous && (previous.dirty || previous.saving || previous.savingImage || previous.error)) {
       this.tabState = promotePreviewTab(this.tabState, previous.path);
     }
     this.tabState = openTabInState(this.tabState, path, { preview: temporary });
@@ -559,6 +560,7 @@ export class Session {
   async close(tab: Tab, discard = false) {
     if (!discard) return this.closeTabs([tab]);
     if (!this.tabs.includes(tab)) return;
+    if (tab.savingImage) throw new Error("pending");
     if (tab.saving) await this.writes.get(tab);
     await this.backup(tab, null);
     this.removeTabs(new Set([tab]));
@@ -580,7 +582,7 @@ export class Session {
       if (tab.dirty && !tab.error && !tab.saving) await this.save(tab);
     }
     if (this.root !== root) return;
-    const blocked = this.tabs.find((tab) => closing.has(tab) && (tab.dirty || tab.saving));
+    const blocked = this.tabs.find((tab) => closing.has(tab) && (tab.dirty || tab.saving || tab.savingImage));
     if (blocked) {
       this.active = blocked;
       this.emit();

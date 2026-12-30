@@ -471,8 +471,9 @@ pub(crate) struct ReviewMedia {
     pub(crate) bytes: Vec<u8>,
 }
 
+pub(crate) const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
 fn review_media_spec(path: &Path) -> Option<(&'static str, &'static str, u64)> {
-    const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
     const MAX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
     const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
     const MAX_PDF_BYTES: u64 = 30 * 1024 * 1024;

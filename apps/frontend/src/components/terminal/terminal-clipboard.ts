@@ -2,11 +2,11 @@ import type { Terminal } from "@xterm/xterm";
 import type { TerminalPlatform } from "../../platform/terminal";
 import { parseOsc52 } from "./terminal-osc";
 
-export interface TerminalClipboardSnapshot {
-  text?: string;
-  image?: Blob;
-  imageUnavailable?: boolean;
-}
+export {
+  pasteSnapshot as terminalPasteSnapshot,
+  readClipboardSnapshot as readTerminalClipboard,
+  type ClipboardSnapshot as TerminalClipboardSnapshot,
+} from "../clipboard-snapshot";
 
 // CR, LF and tab are handled separately by xterm's paste protocol.
 export function hasTerminalPasteControls(text: string): boolean {
@@ -29,35 +29,6 @@ export function terminalPasteNeedsReview(text: string, term: Pick<Terminal, "buf
   return text.length > 32 * 1024
     || hasTerminalPasteControls(text)
     || (/[\r\n]/u.test(text) && !term.modes.bracketedPasteMode);
-}
-
-/** The native paste event supplies its own snapshot, including in macOS WebKit. */
-export function terminalPasteSnapshot(data: DataTransfer, withImages: boolean): TerminalClipboardSnapshot {
-  const text = data.getData?.("text/plain") || undefined;
-  if (!withImages) return { text };
-  const items = Array.from(data.items ?? []);
-  const image = Array.from(data.files ?? []).find((file) => file.type.startsWith("image/"))
-    ?? items.find((item) => item.kind === "file" && item.type.startsWith("image/"))?.getAsFile()
-    ?? undefined;
-  const imageUnavailable = !image && (Array.from(data.types ?? []).some((type) => type.startsWith("image/"))
-    || items.some((item) => item.type.startsWith("image/")));
-  return { text, image, imageUnavailable };
-}
-
-/** Menu and Ctrl+Shift+V paste do not carry a native paste event. */
-export async function readTerminalClipboard(withImages: boolean): Promise<TerminalClipboardSnapshot> {
-  const clipboard = navigator.clipboard;
-  if (!withImages || !clipboard?.read) return { text: await clipboard.readText() };
-  const items = await clipboard.read();
-  const imageItem = items.find((item) => item.types.some((type) => type.startsWith("image/")));
-  const imageType = imageItem?.types.find((type) => type === "image/png" || type === "image/jpeg")
-    ?? imageItem?.types.find((type) => type.startsWith("image/"));
-  const textItem = items.find((item) => item.types.includes("text/plain"));
-  const [text, image] = await Promise.all([
-    textItem?.getType("text/plain").then((blob) => blob.text()).catch(() => undefined),
-    imageType ? imageItem?.getType(imageType).catch(() => undefined) : undefined,
-  ]);
-  return { text, image, imageUnavailable: Boolean(imageType && !image) };
 }
 
 /** The host owns the context menu. Keep that click out of xterm and remote mouse reporting. */
