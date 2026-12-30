@@ -11,6 +11,7 @@ import { useState } from "react";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { codeShortcutEvent, type CodeShortcut } from "../command-shortcuts";
+import { performScopedSelectAll } from "../editor-selection";
 import type { CodeDefinitionRequest, CodeDefinitionResult, CodeDocumentHighlightRange, CodeDocumentOutlineRequest, CodeReviewCompactFolders,
   CodeChangeComparison, CodeDocumentOutlineResult, CodeFileOpenRequest, CodeLanguageStatus, CodeReviewChange, CodeReviewChanges, CodeReviewDirectory, CodeReviewPlatform, CodeReviewProject,
   CodeSavedProject, CodeSavedProjectGroup, CodeWorkspaceChangeEvent } from "../../platform/code-review";
@@ -4181,4 +4182,126 @@ it("wraps long lines in place, remembers the setting, and preserves edits and un
   } finally {
     localStorage.removeItem(key);
   }
+});
+
+function selectionWorkspace(compactSegments?: string[]) {
+  const native = vi.fn().mockResolvedValue({ added: 1, skipped: 0 });
+  const file = vi.fn().mockResolvedValue({ before: null, after: { state: "text", text: "example" }, indexOnly: false });
+  const moveEntry = vi.fn((_: string, source: string, folder: string) => Promise.resolve(folder + "/" + source.split("/").at(-1)));
+  renderWorkspace({
+    current: () => Promise.resolve({ id: "mixed", key: "mixed", name: "Mixed", git: "folder" as const, baseline: null }),
+    choose: vi.fn(), changes: vi.fn(), file, moveEntry,
+    finder: { act: native, addProjects: vi.fn(), previewPaste: () => Promise.resolve({ names: ["Photo.png", "Folder"], changeCount: 3 }) },
+    directory: (_, path) => Promise.resolve({ limited: false, entries: path === "assets" ? [
+      { name: "one.png", path: "assets/one.png", directory: false },
+      { name: "two.png", path: "assets/two.png", directory: false },
+    ] : path ? [] : [
+      { name: "assets", path: "assets", directory: true, compactSegments },
+      { name: "dest", path: "dest", directory: true },
+      { name: ".hidden", path: ".hidden", directory: false },
+      { name: "a.ts", path: "a.ts", directory: false },
+      { name: "z.ts", path: "z.ts", directory: false },
+    ] }),
+  }, new QueryClient(), undefined, false, true, true);
+  return { native, file, moveEntry };
+}
+
+it("selects visible ranges across folders without activating endpoints and copies only top-level entries", async ({ onTestFinished }) => {
+  const { native, file } = selectionWorkspace();
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  onTestFinished(() => platform.mockRestore());
+  const tree = await screen.findByRole("tree", { name: "Files" });
+  expect(tree).toHaveAttribute("aria-multiselectable", "true");
+  const row = (path: string) => within(tree).getByTitle(path);
+  const selected = () => Array.from(tree.querySelectorAll<HTMLButtonElement>('[aria-selected=true] > button'), node => node.title);
+  fireEvent.click(row("assets"));
+  await within(tree).findByTitle("assets/one.png");
+  fireEvent.click(row("dest"), { shiftKey: true });
+  expect(selected()).toEqual(["assets", "assets/one.png", "assets/two.png", "dest"]);
+  expect(row("dest")).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(row("assets/one.png"), { shiftKey: true });
+  expect(selected()).toEqual(["assets", "assets/one.png"]);
+  fireEvent.click(row("a.ts"), { metaKey: true });
+  expect(selected()).toEqual(["assets", "assets/one.png", "a.ts"]);
+  expect(file).not.toHaveBeenCalled();
+  fireEvent.keyDown(row("a.ts"), { key: "c", metaKey: true });
+  expect(native).toHaveBeenCalledExactlyOnceWith({ kind: "entries", projectId: "mixed", paths: ["assets", "a.ts"] }, "copy");
+  fireEvent.contextMenu(row("assets"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy" }));
+  expect(native).toHaveBeenCalledTimes(2);
+  fireEvent.click(row("assets"), { ctrlKey: true });
+  expect(selected()).toEqual(["assets/one.png", "a.ts"]);
+  fireEvent.copy(row("assets"));
+  expect(native).toHaveBeenLastCalledWith({ kind: "entries", projectId: "mixed", paths: ["assets/one.png", "a.ts"] }, "copy");
+  const list = tree.closest<HTMLElement>(".code-review-file-list")!;
+  fireEvent.click(list);
+  expect(selected()).toEqual([]);
+  fireEvent.keyDown(list, { key: "a", metaKey: true });
+  fireEvent.keyDown(list, { key: "c", metaKey: true });
+  expect(native).toHaveBeenLastCalledWith({ kind: "entries", projectId: "mixed", paths: ["assets", "dest", "a.ts", "z.ts"] }, "copy");
+  expect(selected()).toEqual(["assets", "assets/one.png", "assets/two.png", "dest", "a.ts", "z.ts"]);
+  fireEvent.keyDown(row("a.ts"), { key: "Escape" });
+  expect(selected()).toEqual(["a.ts"]);
+  fireEvent.keyDown(row("a.ts"), { key: "ArrowUp", shiftKey: true });
+  expect(row("dest")).toHaveFocus();
+  expect(selected()).toEqual(["dest", "a.ts"]);
+  fireEvent.click(row("z.ts"));
+  expect(selected()).toEqual(["z.ts"]);
+  await waitFor(() => expect(file).toHaveBeenCalledOnce());
+});
+
+it("keeps the native Select All command in the focused file tree with an editor open", async () => {
+  const { file } = selectionWorkspace();
+  const tree = await screen.findByRole("tree", { name: "Files" });
+  const row = await within(tree).findByTitle("a.ts");
+  fireEvent.click(row);
+  await waitFor(() => expect(file).toHaveBeenCalledOnce());
+  row.focus();
+  act(() => { expect(performScopedSelectAll()).toBe(true); });
+  expect(tree.querySelectorAll("[aria-selected=true]")).toHaveLength(4);
+  expect(row).toHaveFocus();
+});
+
+it("pastes beside a nested file and explains skipped copies", async () => {
+  const { native } = selectionWorkspace();
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  fireEvent.click(tree.getByTitle("assets"));
+  const child = await tree.findByTitle("assets/one.png");
+  native.mockResolvedValueOnce({ added: 0, skipped: 2, reason: "missing" });
+  fireEvent.paste(child);
+  const dialog = await screen.findByRole("dialog", { name: "Paste these 2 items?" });
+  expect(within(dialog).getByText("Destination: Mixed/assets")).toBeVisible();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Paste" }));
+  expect(await screen.findByText(/source is no longer available/)).toBeVisible();
+  expect(native).toHaveBeenCalledExactlyOnceWith({ kind: "entry", projectId: "mixed", path: "assets" }, "paste", 3);
+});
+
+it("drags the selected rows even when grabbing a compact folder by its prefix", async ({ onTestFinished }) => {
+  const { moveEntry } = selectionWorkspace(["icons"]);
+  const tree = await screen.findByRole("tree", { name: "Files" });
+  const folder = await within(tree).findByTitle("assets/icons");
+  fireEvent.click(folder, { metaKey: true });
+  fireEvent.click(within(tree).getByTitle("a.ts"), { metaKey: true });
+  const dest = within(tree).getByTitle("dest");
+  onTestFinished(() => { Reflect.deleteProperty(document, "elementFromPoint"); });
+  const drag = treeDrag(folder.querySelector('[data-code-folder-path="assets"]')!);
+  drag.over(dest);
+  drag.drop(dest);
+  await waitFor(() => expect(moveEntry.mock.calls).toEqual([["mixed", "assets/icons", "dest"], ["mixed", "a.ts", "dest"]]));
+});
+
+it("moves a mixed selection once per top-level entry and reports partial failures", async ({ onTestFinished }) => {
+  const { moveEntry } = selectionWorkspace();
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  fireEvent.click(tree.getByTitle("assets"));
+  const child = await tree.findByTitle("assets/one.png");
+  fireEvent.click(child, { shiftKey: true });
+  fireEvent.click(tree.getByTitle("a.ts"), { metaKey: true });
+  moveEntry.mockResolvedValueOnce("dest/assets").mockRejectedValueOnce("codeReviewEntryExists");
+  onTestFinished(() => { Reflect.deleteProperty(document, "elementFromPoint"); });
+  const drag = treeDrag(child);
+  drag.over(tree.getByTitle("dest"));
+  drag.drop(tree.getByTitle("dest"));
+  expect(await screen.findByText(/Moved 1 of 2 items/)).toBeVisible();
+  expect(moveEntry.mock.calls).toEqual([["mixed", "assets", "dest"], ["mixed", "a.ts", "dest"]]);
 });

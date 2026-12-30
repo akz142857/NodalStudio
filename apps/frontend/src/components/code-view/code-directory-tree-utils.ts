@@ -89,4 +89,5 @@ export function navigateFiles(event: KeyboardEvent<HTMLDivElement>) {
   }
   event.preventDefault();
   target?.focus();
+  return target;
 }

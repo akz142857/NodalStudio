@@ -46,10 +46,26 @@ const MAX_PASTE_ITEMS: usize = 64;
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum FinderTarget {
-    Project { id: Uuid },
-    Entry { project_id: Uuid, path: String },
-    Worktree { project_id: Uuid, path: String },
-    Dependency { project_id: Uuid, source_id: Uuid },
+    Project {
+        id: Uuid,
+    },
+    Entry {
+        project_id: Uuid,
+        path: String,
+    },
+    #[cfg(not(feature = "mac-app-store"))]
+    Entries {
+        project_id: Uuid,
+        paths: Vec<String>,
+    },
+    Worktree {
+        project_id: Uuid,
+        path: String,
+    },
+    Dependency {
+        project_id: Uuid,
+        source_id: Uuid,
+    },
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -70,6 +86,8 @@ pub(crate) enum FinderAction {
 pub(crate) struct PasteResult {
     pub(super) added: usize,
     pub(super) skipped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -111,6 +129,25 @@ impl LocatedItem {
         relative: &str,
         action: FinderAction,
     ) -> Result<Self, String> {
+        let (relative, is_directory) = Self::resolve(&directory, relative, action)?;
+        #[cfg(not(feature = "mac-app-store"))]
+        if matches!(action, FinderAction::Paste | FinderAction::Drop { .. }) && !is_directory {
+            // A folder replaced with a file after confirmation must not redirect the write.
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(Self {
+            root,
+            directory,
+            relative,
+            is_directory,
+        })
+    }
+
+    fn resolve(
+        directory: &Repository,
+        relative: &str,
+        action: FinderAction,
+    ) -> Result<(PathBuf, bool), String> {
         let mut relative = review_relative_path(relative, true).map_err(|_| UNAVAILABLE)?;
         let mut fallback = false;
         let is_directory = loop {
@@ -134,12 +171,7 @@ impl LocatedItem {
             relative.pop();
             fallback = true;
         };
-        Ok(Self {
-            root,
-            directory,
-            relative,
-            is_directory,
-        })
+        Ok((relative, is_directory))
     }
 
     pub(crate) async fn act(
@@ -165,17 +197,14 @@ impl LocatedItem {
                 let sources = if let FinderAction::Drop { token } = action {
                     use crate::terminal::remote_transfer::TransferState;
                     use tauri::Manager;
-                    if !self.is_directory {
-                        return Err(UNAVAILABLE.into());
-                    }
                     let paths = app
                         .state::<TransferState>()
                         .take_drop(token)
                         .map_err(|_| UNAVAILABLE)?;
                     PasteSources::Files(paths)
                 } else {
-                    clipboard_snapshot(app, clipboard_change_count, |items| {
-                        paste_sources(items, false)
+                    clipboard_snapshot(app, clipboard_change_count, |items, paths| {
+                        paste_sources(items, paths, false)
                     })
                     .await?
                     .1
@@ -189,11 +218,7 @@ impl LocatedItem {
 
     #[cfg(not(feature = "mac-app-store"))]
     fn paste(&self, sources: PasteSources) -> Result<PasteResult, String> {
-        let relative = if self.is_directory {
-            &self.relative
-        } else {
-            self.relative.parent().ok_or(UNAVAILABLE)?
-        };
+        let relative = &self.relative;
         let destination =
             open_nested_directory(&self.directory.dir, relative).map_err(|_| UNAVAILABLE)?;
         let sources = match sources {
@@ -207,10 +232,17 @@ impl LocatedItem {
             .map_err(|_| UNAVAILABLE)?;
         let mut result = PasteResult::default();
         for source in sources {
-            if copy_into(&source, &destination, &path).is_ok() {
-                result.added += 1;
-            } else {
-                result.skipped += 1;
+            match copy_into(&source, &destination, &path) {
+                Ok(()) => result.added += 1,
+                Err(error) => {
+                    result.skipped += 1;
+                    result.reason.get_or_insert(match error.kind() {
+                        ErrorKind::FileTooLarge => "limit",
+                        ErrorKind::InvalidInput => "unsupported",
+                        ErrorKind::NotFound => "missing",
+                        _ => "access",
+                    });
+                }
             }
         }
         Ok(result)
@@ -223,18 +255,62 @@ pub(crate) async fn copy_to_clipboard(
     path: &Path,
     is_directory: bool,
 ) -> Result<PasteResult, String> {
-    let path = path.to_str().ok_or(UNAVAILABLE)?.to_owned();
+    copy_paths(app, vec![(path.to_owned(), is_directory)]).await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) fn resolve_copy_entries(
+    root: &Path,
+    directory: &Repository,
+    paths: &[String],
+) -> Result<Vec<(PathBuf, bool)>, String> {
+    if paths.is_empty() || paths.len() > MAX_PASTE_ITEMS {
+        return Err("codeReviewClipboardLimit".into());
+    }
+    paths
+        .iter()
+        .map(|path| {
+            if path.is_empty() {
+                return Err(UNAVAILABLE.into());
+            }
+            let (relative, folder) = LocatedItem::resolve(directory, path, FinderAction::Copy)?;
+            Ok((root.join(relative), folder))
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(super) async fn copy_paths(
+    app: &AppHandle,
+    paths: Vec<(PathBuf, bool)>,
+) -> Result<PasteResult, String> {
     on_main_thread(app, move || {
-        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path), is_directory);
-        let clipboard = NSPasteboard::generalPasteboard();
-        clipboard.clearContents();
-        let object = ProtocolObject::from_ref(&*url);
-        if !clipboard.writeObjects(&NSArray::from_slice(&[object])) {
-            return Err(UNAVAILABLE.into());
-        }
-        Ok(PasteResult::default())
+        write_file_urls(&NSPasteboard::generalPasteboard(), &paths)
     })
     .await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn write_file_urls(
+    clipboard: &NSPasteboard,
+    paths: &[(PathBuf, bool)],
+) -> Result<PasteResult, String> {
+    let urls = paths
+        .iter()
+        .map(|(path, directory)| {
+            let name = NSString::from_str(path.to_str().ok_or(UNAVAILABLE)?);
+            Ok::<_, String>(NSURL::fileURLWithPath_isDirectory(&name, *directory))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let objects = urls
+        .iter()
+        .map(|url| ProtocolObject::from_ref(&**url))
+        .collect::<Vec<_>>();
+    clipboard.clearContents();
+    if !clipboard.writeObjects(&NSArray::from_slice(&objects)) {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(PasteResult::default())
 }
 
 pub(crate) async fn reveal(
@@ -266,8 +342,7 @@ async fn on_main_thread<T: Send + 'static>(
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(super) async fn clipboard_paths(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
-    clipboard_snapshot(app, None, |items| {
-        let paths = file_urls(items)?;
+    clipboard_snapshot(app, None, |_, paths| {
         if paths.is_empty() {
             Err(CLIPBOARD_EMPTY.into())
         } else {
@@ -281,7 +356,7 @@ pub(super) async fn clipboard_paths(app: &AppHandle) -> Result<Vec<PathBuf>, Str
 #[cfg(not(feature = "mac-app-store"))]
 pub(super) async fn preview_paste(app: &AppHandle) -> Result<PastePreview, String> {
     let (change_count, sources) =
-        clipboard_snapshot(app, None, |items| paste_sources(items, true)).await?;
+        clipboard_snapshot(app, None, |items, paths| paste_sources(items, paths, true)).await?;
     let names = match sources {
         PasteSources::Files(paths) => paths
             .iter()
@@ -300,7 +375,7 @@ pub(super) async fn preview_paste(app: &AppHandle) -> Result<PastePreview, Strin
 async fn clipboard_snapshot<T: Send + 'static>(
     app: &AppHandle,
     expected_change_count: Option<isize>,
-    read: impl FnOnce(&NSArray<NSPasteboardItem>) -> Result<T, String> + Send + 'static,
+    read: impl FnOnce(&NSArray<NSPasteboardItem>, Vec<PathBuf>) -> Result<T, String> + Send + 'static,
 ) -> Result<(isize, T), String> {
     on_main_thread(app, move || {
         let clipboard = NSPasteboard::generalPasteboard();
@@ -309,13 +384,52 @@ async fn clipboard_snapshot<T: Send + 'static>(
             return Err(CLIPBOARD_CHANGED.into());
         }
         let items = clipboard.pasteboardItems().ok_or(CLIPBOARD_EMPTY)?;
-        let result = read(&items);
+        let result = clipboard_files(&clipboard, &items).and_then(|paths| read(&items, paths));
         if clipboard.changeCount() != change_count {
             return Err(CLIPBOARD_CHANGED.into());
         }
         Ok((change_count, result?))
     })
     .await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn clipboard_files(
+    clipboard: &NSPasteboard,
+    items: &NSArray<NSPasteboardItem>,
+) -> Result<Vec<PathBuf>, String> {
+    let paths = file_urls(items)?;
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    // Legacy file lists are a board-level property, not a per-item UTI.
+    // Never infer filesystem access from text or an arbitrary URL.
+    if let Some(list) = clipboard.propertyListForType(ns_string!("NSFilenamesPboardType")) {
+        return legacy_paths(list.downcast_ref::<NSArray>().ok_or(UNAVAILABLE)?);
+    }
+    Ok(paths)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn legacy_paths(names: &NSArray) -> Result<Vec<PathBuf>, String> {
+    if names.count() > MAX_PASTE_ITEMS {
+        return Err("codeReviewClipboardLimit".into());
+    }
+    let mut paths = Vec::new();
+    for name in names {
+        let path = PathBuf::from(
+            name.downcast_ref::<NSString>()
+                .ok_or(UNAVAILABLE)?
+                .to_string(),
+        );
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(UNAVAILABLE.into());
+        }
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -352,9 +466,12 @@ const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 const INVALID_IMAGE: &str = "codeReviewClipboardImageInvalid";
 
 #[cfg(not(feature = "mac-app-store"))]
-fn paste_sources(items: &NSArray<NSPasteboardItem>, preview: bool) -> Result<PasteSources, String> {
+fn paste_sources(
+    items: &NSArray<NSPasteboardItem>,
+    paths: Vec<PathBuf>,
+    preview: bool,
+) -> Result<PasteSources, String> {
     // Finder can expose a file URL and a thumbnail of the same file.
-    let paths = file_urls(items)?;
     if !paths.is_empty() {
         return Ok(PasteSources::Files(paths));
     }
@@ -625,6 +742,20 @@ mod tests {
         assert!(folder.is_directory);
         assert!(locate("src/old/report.go", FinderAction::Copy).is_err());
         assert!(locate("../somewhere", FinderAction::Reveal).is_err());
+        assert!(locate("src/report.go", FinderAction::Paste).is_err());
+        let (repo, _) = Repository::open_directory(&root, None).unwrap();
+        let resolve = |paths: &[String]| resolve_copy_entries(&root, &repo, paths);
+        assert_eq!(
+            resolve(&["src".into(), "src/report.go".into()]).unwrap(),
+            [
+                (root.join("src"), true),
+                (root.join("src/report.go"), false)
+            ]
+        );
+        for invalid in ["", "../outside", ".git", "src/missing"] {
+            assert!(resolve(&["src".into(), invalid.into()]).is_err());
+        }
+        assert!(resolve(&vec!["src".into(); MAX_PASTE_ITEMS + 1]).is_err());
     }
 
     #[test]
@@ -701,7 +832,9 @@ mod tests {
         let second = NSPasteboardItem::new();
         assert!(second.setData_forType(&tiff, ns_string!("public.tiff")));
         let items = NSArray::from_slice(&[&*first, &*second]);
-        let PasteSources::Images(preview) = paste_sources(&items, true).unwrap() else {
+        let PasteSources::Images(preview) =
+            paste_sources(&items, file_urls(&items).unwrap(), true).unwrap()
+        else {
             panic!()
         };
         assert_eq!(preview.len(), 2);
@@ -710,7 +843,9 @@ mod tests {
         assert!(file_urls(&items).unwrap().is_empty());
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
         fs::write(folder.join("Pasted Image.png"), "existing").unwrap();
-        let result = target.paste(paste_sources(&items, false).unwrap()).unwrap();
+        let result = target
+            .paste(paste_sources(&items, file_urls(&items).unwrap(), false).unwrap())
+            .unwrap();
         assert_eq!((result.added, result.skipped), (2, 0));
         assert_eq!(
             fs::read(folder.join("Pasted Image.png")).unwrap(),
@@ -730,16 +865,124 @@ mod tests {
         let item = NSPasteboardItem::new();
         let items = NSArray::from_slice(&[&*item]);
         assert!(item.setString_forType(ns_string!("text"), ns_string!("public.utf8-plain-text")));
-        assert!(matches!(paste_sources(&items, false), Err(e) if e == CLIPBOARD_EMPTY));
+        assert!(
+            matches!(paste_sources(&items, file_urls(&items).unwrap(), false), Err(e) if e == CLIPBOARD_EMPTY)
+        );
         assert!(item.setData_forType(&NSData::with_bytes(b"invalid"), ns_string!("public.png")));
-        assert!(matches!(paste_sources(&items, false), Err(e) if e == INVALID_IMAGE));
+        assert!(
+            matches!(paste_sources(&items, file_urls(&items).unwrap(), false), Err(e) if e == INVALID_IMAGE)
+        );
         assert!(item.setString_forType(
             ns_string!("file:///tmp/original.png"),
             ns_string!("public.file-url")
         ));
         assert!(
-            matches!(paste_sources(&items, false), Ok(PasteSources::Files(paths)) if paths == [PathBuf::from("/tmp/original.png")])
+            matches!(paste_sources(&items, file_urls(&items).unwrap(), false), Ok(PasteSources::Files(paths)) if paths == [PathBuf::from("/tmp/original.png")])
         );
+    }
+
+    #[test]
+    #[ignore = "requires the macOS pasteboard service"]
+    fn round_trips_file_and_folder_on_private_pasteboard() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let source = root.join("photos");
+        let file = root.join("照片 #1.png");
+        let png = include_bytes!("../../icons/icon.png");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("original.png"), png).unwrap();
+        fs::write(&file, png).unwrap();
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        write_file_urls(&board, &[(source.clone(), true), (file.clone(), false)]).unwrap();
+        let items = board.pasteboardItems().unwrap();
+        let paths = clipboard_files(&board, &items).unwrap();
+        board.clearContents();
+        assert_eq!(paths, [source, file]);
+        // The same board may subsequently hold only an image, with no paths.
+        let image = objc2_foundation::NSData::with_bytes(png);
+        assert!(board.setData_forType(Some(&image), ns_string!("public.png")));
+        let images = board.pasteboardItems().unwrap();
+        assert!(clipboard_files(&board, &images).unwrap().is_empty());
+        board.clearContents();
+        let (directory, _) = Repository::open_directory(&root, None).unwrap();
+        let target = LocatedItem::locate(root.clone(), directory, "", FinderAction::Paste).unwrap();
+        let result = target.paste(PasteSources::Files(paths)).unwrap();
+        assert_eq!((result.added, result.skipped), (2, 0));
+        assert_eq!(
+            fs::read(root.join("photos copy/original.png")).unwrap(),
+            png
+        );
+        assert_eq!(fs::read(root.join("照片 #1 copy.png")).unwrap(), png);
+    }
+
+    #[test]
+    fn pastes_mixed_file_urls_and_repeated_folder_names_without_using_thumbnails() {
+        use objc2_foundation::NSData;
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let folder = root.join("资源 #1");
+        let file = root.join("样本 100%.png");
+        let png = include_bytes!("../../icons/icon.png");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("nested/input"), b"test").unwrap();
+        fs::write(&file, png).unwrap();
+        let items = [&folder, &file].map(|path| {
+            let url = NSURL::fileURLWithPath_isDirectory(
+                &NSString::from_str(path.to_str().unwrap()),
+                path.is_dir(),
+            );
+            let item = NSPasteboardItem::new();
+            assert!(item.setString_forType(
+                &url.absoluteString().unwrap(),
+                ns_string!("public.file-url")
+            ));
+            assert!(
+                item.setData_forType(&NSData::with_bytes(b"thumbnail"), ns_string!("public.png"))
+            );
+            item
+        });
+        let items = NSArray::from_retained_slice(&items);
+        let (directory, _) = Repository::open_directory(&root, None).unwrap();
+        let target = LocatedItem::locate(root.clone(), directory, "", FinderAction::Paste).unwrap();
+        for _ in 0..2 {
+            let result = target
+                .paste(paste_sources(&items, file_urls(&items).unwrap(), false).unwrap())
+                .unwrap();
+            assert_eq!(
+                (result.added, result.skipped),
+                (2, 0),
+                "{:?}",
+                result.reason
+            );
+        }
+        assert_eq!(
+            fs::read(root.join("资源 #1 copy 2/nested/input")).unwrap(),
+            b"test"
+        );
+        assert_eq!(fs::read(root.join("样本 100% copy 2.png")).unwrap(), png);
+        assert!(!root.join("Pasted Image.png").exists());
+    }
+
+    #[test]
+    fn legacy_file_lists_take_precedence_over_images_and_ignore_plain_text() {
+        use objc2_foundation::NSData;
+        let item = NSPasteboardItem::new();
+        let items = NSArray::from_slice(&[&*item]);
+        assert!(item.setString_forType(
+            ns_string!("/tmp/plain"),
+            ns_string!("public.utf8-plain-text")
+        ));
+        assert!(file_urls(&items).unwrap().is_empty());
+        let names: objc2::rc::Retained<NSArray> =
+            NSArray::from_slice(&[ns_string!("/tmp/one.png"), ns_string!("/tmp/two")]);
+        let invalid: objc2::rc::Retained<NSArray> = NSArray::from_slice(&[ns_string!("relative")]);
+        assert!(legacy_paths(&invalid).is_err());
+        assert!(item.setData_forType(&NSData::with_bytes(b"invalid"), ns_string!("public.png")));
+        for preview in [true, false] {
+            assert!(
+                matches!(paste_sources(&items, legacy_paths(&names).unwrap(), preview), Ok(PasteSources::Files(paths)) if paths == [PathBuf::from("/tmp/one.png"), PathBuf::from("/tmp/two")])
+            );
+        }
     }
 
     #[test]

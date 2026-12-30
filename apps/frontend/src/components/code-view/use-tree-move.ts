@@ -7,6 +7,14 @@ export function canMoveInto(source: string, folder: string) {
 
 export function treeDestination(list: HTMLElement, hit: Element | null, sources?: readonly string[]) {
   if (!hit || !list.contains(hit)) return;
+  // A native drop on a Code file imports beside it. Internal moves still
+  // require an explicit folder, so crossing a file cannot move anything.
+  const file = !sources && hit.closest<HTMLElement>("[data-code-entry][data-code-paste-folder]:not([aria-expanded])");
+  if (file) return { folder: file.dataset.codePasteFolder!, row: null, highlight: file };
+  if (!sources && !hit.closest("button")) {
+    const group = hit.closest<HTMLElement>("[data-code-tree-folder]");
+    if (group) return { folder: group.dataset.codeTreeFolder!, row: null, highlight: group };
+  }
   const row = hit.closest<HTMLElement>("[data-code-drop-folder]");
   const segment = row && hit.closest<HTMLElement>("[data-code-folder-path]");
   const root = hit === list || hit.closest("[data-tree-root-drop]");
@@ -108,7 +116,7 @@ export function useTreeMove(
         ghost.style.transform = "translateX(-100%)";
         ghost.textContent = sources.length > 1
           ? (options?.formatMultiLabel?.(sources.length) ?? `${sources.length} items`)
-          : source.slice(source.lastIndexOf("/") + 1);
+          : sources[0].slice(sources[0].lastIndexOf("/") + 1);
         ghost.setAttribute("aria-hidden", "true");
         document.body.append(ghost);
       }
@@ -142,7 +150,7 @@ export function useTreeMove(
       if (sources.length > 1 && options?.moveMany) {
         options.moveMany(sources, target.folder);
       } else {
-        move(source, target.folder);
+        move(sources[0], target.folder);
       }
     }
     cancel.current = reset;
