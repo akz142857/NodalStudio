@@ -1,4 +1,4 @@
-//! AppKit full-screen notifications with a scoped observer lifetime.
+//! Safe AppKit helpers for the desktop window and pasteboard.
 #![cfg(target_os = "macos")]
 
 use std::ptr::NonNull;
@@ -11,6 +11,27 @@ use objc2_app_kit::{
     NSWindowWillExitFullScreenNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
+
+/// Convert a clipboard bitmap without sending image data through the webview.
+pub fn clipboard_bitmap_png(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_foundation::{NSData, NSDictionary};
+    objc2::rc::autoreleasepool(|_| {
+        let image = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?;
+        let pixels = image.pixelsWide().checked_mul(image.pixelsHigh())?;
+        if !(1..=32_000_000).contains(&pixels) {
+            return None;
+        }
+        // SAFETY: An empty dictionary contains no keys or values of an invalid type.
+        let png = unsafe {
+            image.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        }?;
+        (png.length() <= max_bytes).then(|| png.to_vec())
+    })
+}
 
 #[derive(Clone, Copy)]
 pub enum FullscreenEvent {

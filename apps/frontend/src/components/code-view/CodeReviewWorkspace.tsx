@@ -12,7 +12,7 @@ import { EmptyState } from "../../design-system/EmptyState";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { WorkspaceVisibleContext } from "../../design-system/workspace-visibility";
 import { useI18n, type Translate } from "../../i18n";
-import { useSystemFileTab, type SystemFileProps } from "./use-system-files";
+import { useNativeTreeDrop, useSystemFileTab, type SystemFileProps } from "./use-system-files";
 import {
   resolveCodeProjectRepoKey,
   type CodeChangeComparison, type CodeDefinitionRequest, type CodeDefinitionTarget, type CodeExtension, type CodeExtensionPlatform, type CodeIndexChange,
@@ -366,7 +366,7 @@ function mapPrDiffStatus(status: string): CodeReviewChange["kind"] {
 }
 
 export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayoutStore, allowDefinitions = true, extensionsMode, allowFinder = false, allowFinderReveal = allowFinder, extensionsOffline = false,
-  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest, systemFile, onConsumeSystemFile,
+  eslintAvailability = "eslintUnavailable", activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent, fileOpenRequest, onConsumeFileOpenRequest, treeDrop, systemFile, onConsumeSystemFile,
   onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl, outlineId, outlineOpen, searchAnchor, sidebarId, sidebarOpen, setSidebarOpen }: {
   docsReview?: { projectId: string };
@@ -521,6 +521,8 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
   });
   const finderError = (error: unknown): WorkspaceNotificationMessage => ({
     text: t(String(error) === "codeReviewClipboardEmpty" ? "codeReview.files.clipboardEmpty"
+      : String(error) === "codeReviewClipboardImageLarge" ? "codeReview.files.clipboardImageLarge"
+      : String(error) === "codeReviewClipboardImageInvalid" ? "codeReview.files.clipboardImageInvalid"
       : String(error) === "codeReviewClipboardLimit" ? "codeReview.files.clipboardLimit"
         : String(error) === "codeReviewClipboardChanged" ? "codeReview.files.clipboardChanged"
         : "codeReview.files.actionFailed"),
@@ -549,7 +551,9 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         try {
           setNotification(describePaste(await finder.addProjects(), true));
         } catch (error) {
-          setNotification(finderError(error));
+          setNotification(String(error) === "codeReviewClipboardEmpty"
+            ? { text: t("codeReview.projects.clipboardFoldersOnly"), tone: "error" }
+            : finderError(error));
         }
       }
     },
@@ -613,16 +617,19 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
       }
       const result = changeCount === undefined ? await native.act(target, action) : await native.act(target, action, changeCount);
       if (action === "copy") setNotification({ text: t("codeReview.copied"), tone: "success" });
-      if (action === "paste") {
+      if (action === "paste" || typeof action === "object") {
         if (result.added && skipConfirmation) updateFinderPasteConfirmation(false);
-        setNotification(describePaste(result));
+        setNotification(action === "paste" ? describePaste(result) : {
+          text: result.added ? t("codeReview.files.droppedItems", result) : t("codeReview.files.dropFailed"),
+          tone: result.added ? "success" : "error",
+        });
         const active = client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current);
         const sameProject = target.kind === "entry" ? active?.id === target.projectId : target.kind === "project" && active?.savedProjectId === target.id;
         if (result.added && sameProject) refreshActiveRef.current?.();
       }
       return result;
     } catch (error) {
-      setNotification(finderError(error));
+      setNotification(typeof action === "object" ? { text: t("codeReview.files.dropFailed"), tone: "error" } : finderError(error));
     } finally {
       if (action === "paste") finderPastePending.current = false;
     }
@@ -871,7 +878,8 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         } : undefined}
         onSwitchWorktreeAsync={api.switchWorktree ? (path) => worktreeSwitch.mutateAsync({ id: project.data!.id, path }) : undefined}
         finderMenu={hasFinderMenu ? finderMenu : undefined} revealInFinder={revealInFinder}
-        pasteFinderFiles={finder ? (projectId, path) => runFinder({ kind: "entry", projectId, path }, "paste") : undefined}
+        treeDrop={treeDrop}
+        pasteFinderFiles={finder ? (projectId, path, token) => runFinder({ kind: "entry", projectId, path }, token === undefined ? "paste" : { drop: { token } }) : undefined}
         finderPastePreference={finder ? { checked: confirmFinderPaste, toggle: () => updateFinderPasteConfirmation(!confirmFinderPaste) } : undefined}
         projectsPanel={panel} showProjects={showProjects} setShowProjects={updateShowProjects}
         animateFilesIn={explorerTransition === "to-files"} returnToFilesNonce={returnToFilesNonce}
@@ -1201,7 +1209,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
 
 function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
-  changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, systemFile, onConsumeSystemFile, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
+  changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, treeDrop, systemFile, onConsumeSystemFile, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
   externalModalRequest = null, onConsumeExternalModalRequest, onOpenExternalUrl }: ProjectProps & CodeSidebarProps & CodeSearchProps & CodeFileOpenProps & CodeGitHubTasksProps & {
   choose: React.ReactNode;
@@ -1228,7 +1236,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   projectSwitcher?: React.ReactNode;
   finderMenu?: FinderMenu;
   revealInFinder?: RevealInFinder;
-  pasteFinderFiles?: (projectId: string, path: string) => Promise<CodePasteResult | undefined>;
+  pasteFinderFiles?: (projectId: string, path: string, token?: string) => Promise<CodePasteResult | undefined>;
   finderPastePreference?: { checked: boolean; toggle: () => void };
   allowDefinitions: boolean;
   eslintAvailability: EslintAvailability;
@@ -3099,10 +3107,21 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     }
   };
   const movable = Boolean(api.moveEntry && visible && sidebarOpen && view === "files" && !inlineEntry);
-  const treeMove = useTreeMove(movable, (folder) => {
+  const expandFolder = (folder: string) => {
     const parts = folder.split("/");
     setExpanded((current) => new Set([...current, ...parts.map((_, i) => parts.slice(0, i + 1).join("/"))]));
-  }, (source, folder) => void moveEntry(source, folder));
+  };
+  const treeMove = useTreeMove(movable, expandFolder, (source, folder) => void moveEntry(source, folder));
+  const importFiles = async (path: string, token?: string | null) => {
+    if (token === null) {
+      onGlobalNotice({ text: t("codeReview.files.clipboardLimit"), tone: "error" });
+      return;
+    }
+    const result = await pasteFinderFiles?.(project.id, path, token);
+    if (path && result?.added && !workspaceDisposedRef.current) expandFolder(path);
+  };
+  const canDrop = Boolean(treeDrop && pasteFinderFiles && visible && sidebarOpen && view === "files" && !inlineEntry);
+  useNativeTreeDrop(treeDrop, list, canDrop, (path, token) => void importFiles(path, token));
   const entryEditActions = (targetPath: string, pasteDirectory: string, isFolder: boolean, treeTrigger?: HTMLElement): SchemaObjectMenuAction[] => {
     return [
       ...filePathActions(t, targetPath, copy, api.entryAbsolutePath ? () => copyAbsolutePath(targetPath) : undefined),
@@ -3220,11 +3239,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const row = target.closest<HTMLButtonElement>("button[data-code-paste-folder]");
     const selected = selectedPasteFolder.current;
     const path = row && selected?.row === row ? selected.path : row?.dataset.codePasteFolder ?? "";
-    void pasteFinderFiles(project.id, path).then((result) => {
-      if (!path || !result?.added || workspaceDisposedRef.current) return;
-      const segments = path.split("/");
-      setExpanded((current) => new Set([...current, ...segments.map((_, index) => segments.slice(0, index + 1).join("/"))]));
-    });
+    void importFiles(path);
   };
   const tabStatusByPath = useMemo(() => {
     const map = new Map<string, TabReviewStatusInfo>();
@@ -4803,7 +4818,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
             onKeyDown={navigateFiles}>
             {view === "files" ? <>
               {changes.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
-              <DirectoryTree api={api} projectId={project.id} path="" active={active} movable={movable}
+              <DirectoryTree api={api} projectId={project.id} path="" active={active} movable={movable} dropFolders={canDrop}
                 onPickPasteFolder={pasteFinderFiles ? (row, path) => { selectedPasteFolder.current = { row, path }; } : undefined}
                 onOpen={(path, mode, options) => { learnFileAccess(path); open(path, mode, undefined, options); }} onFileMenu={fileMenu}
                 onFolderMenu={finderMenu || api.createEntry || api.entryAbsolutePath || api.renameEntry || api.deleteEntry || api.moveEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}
@@ -4814,7 +4829,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
                   else paths.forEach((path) => next.add(path));
                   return next;
                 })} inlineEdit={inlineEdit} />
-              {movable && <div data-tree-root-drop="" aria-hidden="true">
+              {(movable || canDrop) && <div data-tree-root-drop="" aria-hidden="true">
                 <ActionIcon name="folder" />{t("codeReview.tabs.rootFolder")} · {project.name}
               </div>}
             </>

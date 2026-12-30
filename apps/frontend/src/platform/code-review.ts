@@ -58,7 +58,7 @@ export type CodeFinderTarget =
   | { kind: "project"; id: string }
   | { kind: "entry" | "worktree"; projectId: string; path: string }
   | { kind: "dependency"; projectId: string; sourceId: string };
-export type CodeFinderAction = "reveal" | "copy" | "paste";
+export type CodeFinderAction = "reveal" | "copy" | "paste" | { drop: { token: string } };
 export interface CodeFinderPastePreview {
   changeCount: number;
   names: string[];
@@ -329,7 +329,7 @@ export interface CodeReviewPlatform {
   systemFiles?: {
     take(token?: string): Promise<SystemFile[]>;
     listen(callback: () => void): Promise<() => void>;
-    listenDrop?(callback: (token: string | null) => void): Promise<() => void>;
+    listenDrop?(callback: (event: import("./terminal").TerminalRemoteDrop) => void): Promise<() => void>;
   };
   current(): Promise<CodeReviewProject | null>;
   choose(): Promise<CodeReviewProject | null>;
