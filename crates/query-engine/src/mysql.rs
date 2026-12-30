@@ -15,7 +15,7 @@ pub async fn execute_mysql_query(
     request: &ExecuteQueryRequest,
     cancellation: &CancellationToken,
 ) -> Result<QueryExecutionResult, QueryError> {
-    execute(pool, request, cancellation, None).await
+    execute(pool, request, cancellation, None, None).await
 }
 
 /// Executes a bounded SELECT after verifying the default database on the query's connection.
@@ -29,7 +29,52 @@ pub async fn execute_mysql_query_for_database(
     cancellation: &CancellationToken,
     database: &str,
 ) -> Result<QueryExecutionResult, QueryError> {
-    execute(pool, request, cancellation, Some(database)).await
+    execute(pool, request, cancellation, Some(database), None).await
+}
+
+/// Checks the live database and base table before a generated sample on the same connection.
+///
+/// # Errors
+/// Rejects a changed object or returns the read-only query error.
+pub async fn execute_mysql_query_for_base_table(
+    pool: &MySqlPool,
+    request: &ExecuteQueryRequest,
+    cancellation: &CancellationToken,
+    database: &str,
+    table: &str,
+) -> Result<QueryExecutionResult, QueryError> {
+    execute(pool, request, cancellation, Some(database), Some(table)).await
+}
+
+async fn verify_base_table(
+    connection: &mut sqlx::MySqlConnection,
+    database: &str,
+    table: &str,
+) -> Result<(), QueryError> {
+    // Open without reading rows. The read transaction keeps the metadata lock
+    // through the catalog check and sample, including on MySQL 5.7.
+    let probe = format!(
+        "SELECT 1 FROM `{}`.`{}` LIMIT 0",
+        database.replace('`', "``"),
+        table.replace('`', "``")
+    );
+    sqlx::raw_sql(AssertSqlSafe(probe))
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| map_database_error(&error))?;
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT TABLE_TYPE FROM information_schema.TABLES \
+         WHERE BINARY TABLE_SCHEMA = BINARY ? AND BINARY TABLE_NAME = BINARY ?",
+    )
+    .bind(database)
+    .bind(table)
+    .fetch_optional(connection)
+    .await
+    .map_err(|error| map_database_error(&error))?;
+    if kind.as_deref() != Some("BASE TABLE") {
+        return Err(QueryError::Validation("Expected an ordinary table.".into()));
+    }
+    Ok(())
 }
 
 async fn execute(
@@ -37,6 +82,7 @@ async fn execute(
     request: &ExecuteQueryRequest,
     cancellation: &CancellationToken,
     database: Option<&str>,
+    table: Option<&str>,
 ) -> Result<QueryExecutionResult, QueryError> {
     request.validate_mysql()?;
     let started = Instant::now();
@@ -72,6 +118,9 @@ async fn execute(
         connection_id = session
             .first()
             .and_then(|row| row.try_get::<u64, _>(0).ok());
+        if let (Some(database), Some(table)) = (database, table) {
+            verify_base_table(&mut connection, database, table).await?;
+        }
         let mut columns = Vec::new();
         // Text protocol preserves DECIMAL/BIGINT, fractional dates and wide MySQL TIME values.
         let mut stream = sqlx::raw_sql(AssertSqlSafe(request.sql.clone())).fetch(&mut connection);

@@ -4902,6 +4902,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           {view === "changes" && !activePrDiff && changesView === "local" && !historical && gitScope === "all" && (codeGraphSourceId ?? activeDatabaseSourceId) && project.id && codeGraph ? (
             <CodeReviewCrossLayerImpact
               worktreeRevision={impactRevision}
+              referenceOrigin={git && api.reviewRound && !changesFailed && !editPending ? {
+                api, projectId: project.id, path: active && combinedChange && !dependency ? active : undefined,
+                key: roundWatchKey, head: git.head, indexRevision: git.indexRevision, branch: git.branch,
+              } : undefined}
               limited={Boolean(displayedLimited || changesFailed || editPending)}
               codeGraph={codeGraph}
               projectId={project.id}

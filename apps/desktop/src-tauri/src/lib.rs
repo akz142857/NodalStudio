@@ -83,6 +83,7 @@ mod database_server;
 mod file_access;
 pub use connection_security::run_askpass_helper;
 mod change_review;
+mod code_verification;
 mod code_view;
 mod database_export;
 #[cfg(target_os = "macos")]
@@ -2560,6 +2561,7 @@ pub fn run() {
                 code_view::review::pin_code_review_project,
                 code_view::review::remove_code_review_project,
                 code_view::review::refresh_code_review,
+                code_view::references::inspect_code_references,
                 code_view::review::round::code_review_round,
                 code_view::review::code_review_git_revision,
                 code_view::review::switch_code_review_worktree,
@@ -2883,6 +2885,8 @@ pub fn run() {
                 classify_sql_statement,
                 execute_write_sql,
                 table_ddl::read_table_ddl,
+                code_verification::preview_code_verification,
+                code_verification::execute_code_verification,
                 table_row_counts::read_table_row_counts,
                 sqlite_source::load_sqlite_table,
                 sqlite_source::count_sqlite_table_rows,

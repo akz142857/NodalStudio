@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import type { CodeReviewGit } from "../../platform/code-review";
 import type {
@@ -8,6 +8,8 @@ import type {
   CrossLayerBlastRadiusResult,
   GraphFreshness,
 } from "../../platform/code-graph";
+import { CodeDatabaseContext } from "./code-database-session";
+import { CodeReferenceLinks, type ReferenceOrigin } from "./CodeReferenceLinks";
 import "./CodeBlastRadiusSection.css";
 
 export interface CodeReviewCrossLayerImpactProps {
@@ -15,6 +17,7 @@ export interface CodeReviewCrossLayerImpactProps {
   projectId?: string | null;
   git?: CodeReviewGit | null;
   worktreeRevision?: string;
+  referenceOrigin?: ReferenceOrigin;
   limited?: boolean;
   sourceId?: string | null;
   snapshotId?: string | null;
@@ -56,6 +59,7 @@ export function CodeReviewCrossLayerImpact({
   projectId,
   git,
   worktreeRevision,
+  referenceOrigin,
   limited,
   sourceId,
   snapshotId,
@@ -63,6 +67,7 @@ export function CodeReviewCrossLayerImpact({
 }: CodeReviewCrossLayerImpactProps) {
   const { t, formatNumber } = useI18n();
   const panelId = useId();
+  const bridge = useContext(CodeDatabaseContext);
   const [expanded, setExpanded] = useState(false);
   const [settledKey, setSettledKey] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<{ key: string; message: string } | null>(null);
@@ -150,6 +155,7 @@ export function CodeReviewCrossLayerImpact({
     || census?.freshness?.isStale || census?.freshness?.overlayTruncated || Boolean(census?.skippedFiles) || !census;
   const tierBadge = freshness ? resolveTierBadge(freshness, t) : null;
   const impactedTables = blast?.impactedTables ?? [];
+  const source = bridge && bridge.snapshot.id === snapshotId && bridge.snapshot.sourceId === sourceId ? referenceOrigin : undefined;
 
   return (
     <section
@@ -195,6 +201,8 @@ export function CodeReviewCrossLayerImpact({
           {blast && incomplete && <p className="code-blast-status" role="status">
             {t("codeGraph.reviewImpact.partial")}
           </p>}
+          {source &&
+            <CodeReferenceLinks key={requestKey} source={{ ...source, key: JSON.stringify([requestKey, source.key]) }} tables={impactedTables} />}
           {loading ? (
             <p className="code-blast-status" role="status">{t("codeGraph.loading")}</p>
           ) : error ? (
@@ -213,7 +221,7 @@ export function CodeReviewCrossLayerImpact({
               <p className="code-blast-status">{t("codeGraph.reviewImpact.empty")}</p>
             ) : (
               <>
-                {impactedTables.length > 0 ? (
+                {impactedTables.length > 0 && !source ? (
                   <div className="code-blast-group">
                     <h4 className="code-blast-group-title">
                       {t("codeGraph.impactedTablesHeading", {

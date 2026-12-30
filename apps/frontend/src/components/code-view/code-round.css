@@ -18,10 +18,10 @@
 .code-definition-dialog.code-round-dialog {
   display: flex;
   flex-direction: column;
-  width: min(1110px, 95vw);
-  height: min(800px, 91vh);
-  max-height: 91vh;
-  margin: 4vh auto 0;
+  width: min(1110px, calc(var(--ds-viewport-width) * 0.95));
+  height: min(800px, calc(var(--ds-viewport-height) * 0.91));
+  max-height: calc(var(--ds-viewport-height) * 0.91);
+  margin: calc(var(--ds-viewport-height) * 0.04) auto 0;
   gap: 8px;
   font-size: var(--ds-text-control);
 }
@@ -109,7 +109,7 @@
   border-top: 1px solid var(--ds-separator);
 }
 .code-round-evidence {
-  max-height: 16vh;
+  max-height: calc(var(--ds-viewport-height) * 0.16);
   overflow: auto;
   overflow-wrap: anywhere;
 }

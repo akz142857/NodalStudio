@@ -210,14 +210,14 @@ pub(super) async fn ensure_captured_connection(
     tx: &mut Transaction<'_, Sqlite>,
     snapshot: &DatabaseSnapshot,
     require_receipt: bool,
-) -> Result<(), SnapshotStoreError> {
+) -> Result<Option<serde_json::Value>, SnapshotStoreError> {
     let receipt: Option<String> =
         sqlx::query_scalar("SELECT payload_json FROM change_review_receipts WHERE source_id = ?")
             .bind(snapshot.source_id.to_string())
             .fetch_optional(&mut **tx)
             .await?;
     if receipt.is_none() && !require_receipt {
-        return Ok(());
+        return Ok(None);
     }
     let receipt: serde_json::Value = serde_json::from_str(receipt.as_deref().unwrap_or("null"))?;
     let profile = knowledge::profile_in(tx, snapshot.source_id).await?;
@@ -233,7 +233,7 @@ pub(super) async fn ensure_captured_connection(
             "Refresh the schema for the current connection before continuing.",
         ));
     }
-    Ok(())
+    Ok(Some(receipt))
 }
 
 pub(super) async fn record_impacts(

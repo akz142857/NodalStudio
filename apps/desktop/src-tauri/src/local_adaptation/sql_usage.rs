@@ -76,6 +76,8 @@ struct Resolver<'a> {
     snapshot: &'a DatabaseSnapshot,
     signals: Vec<Observation>,
     seen: HashSet<(Kind, Option<String>, String)>,
+    review: bool,
+    partial: bool,
 }
 
 fn extract(sql: &str, snapshot: &DatabaseSnapshot) -> Vec<Observation> {
@@ -90,17 +92,37 @@ fn extract(sql: &str, snapshot: &DatabaseSnapshot) -> Vec<Observation> {
     let Ok(statements) = Parser::parse_sql(dialect, sql) else {
         return Vec::new();
     };
+    resolve(&statements, snapshot, false).0
+}
+
+/// Stateless binding for Code review. This never reads or updates learned usage.
+pub(crate) fn reference_bindings(
+    statements: &[Statement],
+    snapshot: &DatabaseSnapshot,
+) -> (Vec<Observation>, bool) {
+    resolve(statements, snapshot, true)
+}
+
+fn resolve(
+    statements: &[Statement],
+    snapshot: &DatabaseSnapshot,
+    review: bool,
+) -> (Vec<Observation>, bool) {
     let mut resolver = Resolver {
         snapshot,
         signals: Vec::new(),
         seen: HashSet::new(),
+        review,
+        partial: false,
     };
     for statement in statements {
         if let Statement::Query(query) = statement {
-            resolver.query(&query, &HashSet::new());
+            resolver.query(query, &HashSet::new());
+        } else {
+            resolver.partial = true;
         }
     }
-    resolver.signals
+    (resolver.signals, resolver.partial)
 }
 
 impl<'a> Resolver<'a> {
@@ -112,6 +134,8 @@ impl<'a> Resolver<'a> {
     }
 
     fn query(&mut self, query: &Query, inherited: &HashSet<String>) {
+        self.partial |=
+            query.with.is_some() || query.order_by.is_some() || !query.pipe_operators.is_empty();
         let mut shadowed = inherited.clone();
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
@@ -130,7 +154,7 @@ impl<'a> Resolver<'a> {
                 self.set(left, shadowed);
                 self.set(right, shadowed);
             }
-            _ => {}
+            _ => self.partial = true,
         }
     }
 
@@ -172,6 +196,19 @@ impl<'a> Resolver<'a> {
             [schema, name] => (Some(schema), name),
             _ => return None,
         };
+        // Views share the relation namespace. They are not verification
+        // targets, but can shadow an otherwise unique table on the search path.
+        if self.review
+            && self.snapshot.schemas.iter().any(|candidate| {
+                schema.is_none_or(|schema| self.same(&candidate.name, schema))
+                    && candidate
+                        .views
+                        .iter()
+                        .any(|view| self.same(&view.key.name, name))
+            })
+        {
+            return None;
+        }
         let mut matches = self
             .snapshot
             .schemas
@@ -204,7 +241,9 @@ impl<'a> Resolver<'a> {
             relations.push(self.relation(&source.relation, shadowed));
             for join in &source.joins {
                 let next = self.relation(&join.relation, shadowed);
-                if let Some(next) = &next {
+                if !self.review
+                    && let Some(next) = &next
+                {
                     for previous in relations[start..].iter().flatten() {
                         if previous.table_key != next.table_key {
                             let (a, b) = if previous.table_key < next.table_key {
@@ -230,12 +269,36 @@ impl<'a> Resolver<'a> {
                 };
                 if let Some(JoinConstraint::On(expression)) = constraint {
                     joins.push(expression);
+                } else if !matches!(constraint, Some(JoinConstraint::None)) {
+                    self.partial = true;
                 }
                 relations.push(next);
             }
         }
         for relation in relations.iter().flatten() {
             self.record(Kind::Table, None, relation.table_key.clone());
+        }
+        // An unresolved relation (including a CTE or a derived table) could
+        // shadow a qualifier. Do not guess its columns from another table.
+        if self.review
+            && relations
+                .iter()
+                .any(|r| r.as_ref().is_none_or(|r| r.renamed_columns))
+        {
+            self.partial = true;
+            return;
+        }
+        if self.review {
+            self.partial |= select.projection.iter().any(|item| {
+                !matches!(
+                    item,
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                )
+            }) || matches!(select.distinct, Some(sqlparser::ast::Distinct::On(_)))
+                || select.into.is_some()
+                || !select.named_window.is_empty()
+                || select.qualify.is_some()
+                || select.prewhere.is_some();
         }
         let projection = select.projection.iter().filter_map(|item| match item {
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => Some(expr),
@@ -245,6 +308,13 @@ impl<'a> Resolver<'a> {
             sqlparser::ast::GroupByExpr::Expressions(items, _) => items.as_slice(),
             sqlparser::ast::GroupByExpr::All(_) => &[],
         };
+        // GROUP BY and HAVING may resolve to output aliases depending on dialect.
+        let skip_aliases = self.review
+            && select
+                .projection
+                .iter()
+                .any(|item| matches!(item, SelectItem::ExprWithAlias { .. }));
+        self.partial |= skip_aliases && (select.having.is_some() || !group.is_empty());
         let mut visitor = ColumnVisitor {
             resolver: self,
             relations: &relations,
@@ -253,14 +323,15 @@ impl<'a> Resolver<'a> {
         for expression in projection
             .chain(joins)
             .chain(&select.selection)
-            .chain(&select.having)
-            .chain(group)
+            .chain(select.having.iter().filter(|_| !skip_aliases))
+            .chain(group.iter().filter(|_| !skip_aliases))
         {
             let _ = expression.visit(&mut visitor);
         }
     }
 
     fn record(&mut self, kind: Kind, group: Option<String>, key: String) {
+        self.partial |= self.signals.len() >= MAX_SIGNALS;
         if self.signals.len() < MAX_SIGNALS && self.seen.insert((kind, group.clone(), key.clone()))
         {
             self.signals.push(Observation {
@@ -285,6 +356,7 @@ impl<'a> Visitor for ColumnVisitor<'a, '_, '_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.resolver.partial = true;
         self.nested_queries += 1;
         ControlFlow::Continue(())
     }
@@ -353,6 +425,8 @@ impl<'a> Visitor for ColumnVisitor<'a, '_, '_> {
                 Some(relation.table_key.clone()),
                 col.name.clone(),
             );
+        } else {
+            self.resolver.partial = true;
         }
         ControlFlow::Continue(())
     }

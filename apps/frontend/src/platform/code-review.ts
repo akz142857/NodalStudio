@@ -380,6 +380,7 @@ export interface CodeReviewPlatform {
     previousHead?: string | null;
     paths: string[];
     metadataOnly?: boolean;
+    singleFile?: boolean;
   }): Promise<CodeRoundSnapshot>;
   gitRevision?(this: void, projectId: string): Promise<string>;
   subscribeWorkspaceChanges?(this: void, callback: (event: CodeWorkspaceChangeEvent) => void): Promise<() => void>;
