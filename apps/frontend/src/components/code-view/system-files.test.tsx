@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { CodeReviewPlatform, SystemFile } from "../../platform/code-review";
+import type { TerminalRemoteDrop } from "../../platform/terminal";
 import { CodeReviewWorkspace } from "./CodeReviewWorkspace";
 import { useSystemFiles } from "./use-system-files";
 
@@ -15,9 +16,11 @@ afterAll(() => {
   Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
 });
 
-function setup(project = false, initial: SystemFile[] = [], webviewDrop = false) {
+function setup(project = false, initial: SystemFile[] = [], webviewDrop = false, finder = false) {
   let nativeOpen!: () => void;
-  let drop!: (token: string | null) => void;
+  let drop!: (event: TerminalRemoteDrop) => void;
+  const native = vi.fn().mockResolvedValue({ added: 1, skipped: 0 });
+  const previewPaste = vi.fn().mockResolvedValue({ names: ["Pasted Image.png"], changeCount: 10 });
   const show = vi.fn();
   const take = vi.fn<NonNullable<CodeReviewPlatform["systemFiles"]>["take"]>().mockResolvedValueOnce(initial);
   const choose = vi.fn();
@@ -28,7 +31,9 @@ function setup(project = false, initial: SystemFile[] = [], webviewDrop = false)
     choose,
     saveEdit,
     file,
-    directory: () => Promise.resolve({ entries: [], limited: false }),
+    finder: finder ? { act: native, previewPaste, addProjects: vi.fn() } : undefined,
+    directory: (_, path) => Promise.resolve({ entries: finder && !path
+      ? [{ name: "assets", path: "assets", directory: true, compactSegments: ["icons"] }] : [], limited: false }),
     changes: () => Promise.resolve({ files: [], limited: false }),
     resolveFilePath: vi.fn((_: string, path: string) => Promise.resolve(path === "/project/main.ts" ? "main.ts" : null)),
     systemFiles: {
@@ -41,12 +46,14 @@ function setup(project = false, initial: SystemFile[] = [], webviewDrop = false)
   function Workspace({ visible }: { visible: boolean }) {
     const requests = useSystemFiles(api, visible, show);
     return <QueryClientProvider client={client}>
-      <CodeReviewWorkspace api={api} sidebarId="sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+      <CodeReviewWorkspace api={api} allowFinder={finder} sidebarId="sidebar" sidebarOpen setSidebarOpen={vi.fn()}
         outlineId="outline" outlineOpen={false} {...requests} />
     </QueryClientProvider>;
   }
   const result = render(<Workspace visible />);
-  return { file, saveEdit, choose, take, show, open: () => nativeOpen(), drop: () => drop("token"),
+  return { file, saveEdit, choose, take, show, open: () => nativeOpen(), native, previewPaste,
+    drag: (event: TerminalRemoteDrop) => drop(event),
+    drop: () => drop({ type: "drop", x: 18, y: 32, token: "token" }),
     hide: () => result.rerender(<Workspace visible={false} />) };
 }
 
@@ -80,6 +87,56 @@ it("consumes a native drop only in Code and routes project and unrelated files i
   hide();
   act(drop);
   expect(take).toHaveBeenCalledTimes(2);
+});
+
+it("routes Finder drops to the exact compact folder or root, never taking the token for text too", async ({ onTestFinished }) => {
+  const { take, native, previewPaste, drag, drop, file } = setup(true, [], false, true);
+  const row = await screen.findByRole("button", { name: "assets / icons" });
+  const segment = row.querySelector('[data-code-folder-path="assets"]')!;
+  const list = row.closest(".code-review-file-list")!;
+  const hit = vi.fn().mockReturnValue(segment);
+  const previous = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: hit });
+  onTestFinished(() => {
+    if (previous) Object.defineProperty(document, "elementFromPoint", previous);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  });
+  act(() => drag({ type: "over", x: 20, y: 30 }));
+  expect(segment).toHaveAttribute("data-tree-drop-active");
+  act(() => drag({ type: "leave" }));
+  expect(segment).not.toHaveAttribute("data-tree-drop-active");
+  act(drop);
+  expect(hit).toHaveBeenLastCalledWith(18, 32);
+  expect(native).toHaveBeenCalledExactlyOnceWith({ kind: "entry", projectId: "p", path: "assets" }, { drop: { token: "token" } });
+  expect(await screen.findByText("Items copied: 1 · skipped: 0")).toBeVisible();
+  await waitFor(() => expect(row).toHaveAttribute("aria-expanded", "true"));
+  hit.mockReturnValue(list);
+  act(() => drag({ type: "drop", x: 0, y: 1, token: "root" }));
+  expect(native).toHaveBeenLastCalledWith({ kind: "entry", projectId: "p", path: "" }, { drop: { token: "root" } });
+  act(() => drag({ type: "drop", x: 0, y: 1, token: null }));
+  expect(native).toHaveBeenCalledTimes(2);
+  expect(previewPaste).not.toHaveBeenCalled();
+  expect(take).toHaveBeenCalledOnce();
+  expect(file).not.toHaveBeenCalled();
+  hit.mockReturnValue(document.body);
+  take.mockResolvedValueOnce([{ path: "/tmp/note.txt", text: "outside" }]);
+  act(() => drag({ type: "drop", x: 500, y: 50, token: "editor" }));
+  expect(take).toHaveBeenLastCalledWith("editor");
+  expect(await screen.findByText("Read-only preview")).toBeVisible();
+  expect(native).toHaveBeenCalledTimes(2);
+});
+
+it("confirms a clipboard image in the selected folder and blocks drops while confirming", async () => {
+  const { take, native, drop } = setup(true, [], false, true);
+  const row = await screen.findByRole("button", { name: "assets / icons" });
+  fireEvent.paste(row);
+  expect(await screen.findByRole("dialog", { name: "Paste “Pasted Image.png”?" })).toBeVisible();
+  expect(screen.getByText("Destination: project/assets/icons")).toBeVisible();
+  act(drop);
+  expect(native).not.toHaveBeenCalled();
+  expect(take).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+  await waitFor(() => expect(native).toHaveBeenCalledExactlyOnceWith({ kind: "entry", projectId: "p", path: "assets/icons" }, "paste", 10));
 });
 
 it("keeps the current text visible when an unreadable file is dropped", async () => {

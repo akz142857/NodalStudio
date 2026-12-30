@@ -161,9 +161,7 @@ export class TauriPlatform implements NodalStudioPlatform {
       take: (token) => invoke("take_system_files", { token: token ?? null }),
       listen: (callback) => listen("code-review:open-files", callback, { target: { kind: "Webview", label: "main" } }),
       listenDrop: /Mac|Linux/i.test(navigator.platform) ? (callback) =>
-        listen<TerminalRemoteDrop>("terminal-remote-drop", ({ payload }) => {
-          if (payload.type === "drop") callback(payload.token);
-        }, { target: { kind: "Webview", label: "main" } }) : undefined,
+        listen<TerminalRemoteDrop>("terminal-remote-drop", ({ payload }) => callback(payload), { target: { kind: "Webview", label: "main" } }) : undefined,
     },
     current: () => invoke("get_code_review_project"),
     choose: () => invoke("choose_code_review_project"),
