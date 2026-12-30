@@ -2821,6 +2821,12 @@
   box-shadow: var(--ds-shadow-dialog);
 }
 .code-definition-dialog h2 { margin: 0; font-size: var(--ds-text-heading); }
+.code-definition-dialog.code-recovery-dialog {
+  display: flex;
+  flex-direction: column;
+  inline-size: min(920px, 92vw);
+  block-size: min(720px, 84vh);
+}
 
 .code-definition-dialog p { margin: 0; color: var(--ds-secondary); }
 .code-definition-dialog ul { margin: 0; padding: 0; list-style: none; }
@@ -3320,6 +3326,49 @@
   flex: 0 0 auto;
   margin-inline-start: auto;
 }
+
+.code-git-scope-notice {
+  margin: 0;
+  padding: 6px 8px;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  white-space: normal;
+}
+
+.code-definition-dialog.code-stage-hunks {
+  width: min(700px, 92vw);
+  overflow-wrap: anywhere;
+}
+
+.code-stage-hunks ul {
+  overflow: auto;
+  max-height: 55vh;
+}
+
+.code-stage-hunks label {
+  display: block;
+  padding-block: 4px;
+  cursor: pointer;
+}
+
+.code-stage-hunk-label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding-block: 5px;
+  font-size: var(--ds-text-caption);
+}
+
+.code-stage-hunk-text {
+  display: block;
+  padding: 3px 8px;
+  font: var(--ds-text-caption)/var(--ds-leading) var(--ds-font-mono);
+  white-space: pre-wrap;
+  background: var(--ds-positive-soft);
+}
+
+.code-stage-hunk-text[data-kind="-"] { background: var(--ds-danger-soft); }
+.code-stage-hunk-text small { display: block; color: var(--ds-secondary); }
 
 .code-review-git-badges {
   display: inline-flex;

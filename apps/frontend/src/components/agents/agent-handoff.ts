@@ -3,6 +3,8 @@ import { worktreePathKey } from "./worktree-path-key";
 import type { AgentDraftAttachment } from "./agent-draft-attachments";
 
 export interface AgentPromptRequest {
+  /** Before Agents mounts, keep the quick composer as the recovery destination. */
+  quickDispatch?: { roleId: string; onRejected: () => void };
   originRepoKey?: string;
   originDatabase?: string;
   id: number;
@@ -42,16 +44,23 @@ export function matchWorktree(cwd: string | null | undefined, worktrees: readonl
   return result;
 }
 
-export type Receipt = { id: number; state: "queued" | "draft" | "attached" | "started" | "rejected"; detail: string };
+export type Receipt = {
+  id: number;
+  state: "queued" | "draft" | "attached" | "accepted" | "started" | "completed" | "failed" | "stopped" | "uncertain" | "rejected";
+  detail: string;
+};
 
 // Reserve synchronously, including multiple events before React commits.
 // Only the consumer of the current head can advance the inbox.
 export function createHandoffInbox() {
   const pending: AgentPromptRequest[] = [];
   let sequence = 0;
+  let latest = 0;
+  const beginDispatch = () => (latest = ++sequence);
   return {
+    beginDispatch,
     enqueue(request: Omit<AgentPromptRequest, "id">) {
-      const id = ++sequence;
+      const id = beginDispatch();
       const accepted = pending.length < 16;
       if (accepted) pending.push({ ...request, id });
       return { id, accepted, head: pending[0] };
@@ -60,7 +69,8 @@ export function createHandoffInbox() {
       if (pending[0]?.id === id) pending.shift();
       return pending[0];
     },
-    reset() { pending.length = 0; },
+    isLatest(id: number) { return latest === id; },
+    reset() { pending.length = 0; latest = 0; },
   };
 }
 

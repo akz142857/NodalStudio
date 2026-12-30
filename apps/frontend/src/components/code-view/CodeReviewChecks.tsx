@@ -8,12 +8,13 @@ import { CodeFileIcon } from "./CodeReviewReader";
 import { canCheckWithExtension, isEslintSource, isMarkdown, type CheckFinding } from "./code-review-checks";
 import type { CheckedFile, CodeChecks, DisplayedCheckTarget } from "./use-code-review-checks";
 
-export function CodeReviewChecks({ checks, current, changes, extensions, batchUnavailable, locate, search, severity, collapsed, toggleFile, selected, scrollRef }: {
+export function CodeReviewChecks({ checks, current, changes, extensions, batchUnavailable, onSaveCurrent, locate, search, severity, collapsed, toggleFile, selected, scrollRef }: {
   checks: CodeChecks;
   current?: DisplayedCheckTarget;
   changes?: CodeReviewChanges;
   extensions: CodeExtension[];
-  batchUnavailable?: "folder" | "git" | "loading" | "clean";
+  onSaveCurrent?: () => void;
+  batchUnavailable?: "unsaved" | "scope" | "folder" | "git" | "loading" | "clean";
   locate: (file: CheckedFile, finding: CheckFinding) => void;
   search: string;
   severity: "all" | CheckFinding["severity"];
@@ -113,6 +114,9 @@ export function CodeReviewChecks({ checks, current, changes, extensions, batchUn
       </div>
     </section>}
     <div className="code-checks-summary">
+    {current?.problem === "unsaved" && onSaveCurrent && <Button size="small" onClick={onSaveCurrent}>{t("codeReview.edit.save")}</Button>}
+    {run && (batchUnavailable === "unsaved" || current?.problem === "unsaved") &&
+      <p role="status">{t("codeReview.checks.savedOnly")}</p>}
     {!run && <p>{current?.problem ? t(`codeReview.checks.reason.${current.problem}`)
       : !current ? t("codeReview.checks.selectFile")
         : t(current.target.indexOnly ? "codeReview.checks.index" : "codeReview.checks.workingTree")}</p>}

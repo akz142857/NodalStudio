@@ -18,6 +18,7 @@ const TOGGLE_INSPECTOR_EVENT: &str = "nodalstudio-native-toggle-inspector";
 const SELECT_ALL: &str = "workspace-select-all";
 const SELECT_ALL_EVENT: &str = "nodalstudio-native-select-all";
 const QUIT: &str = "application-quit";
+const QUIT_EVENT: &str = "nodalstudio-native-quit";
 const CODE_VIEW_EVENT: &str = "nodalstudio-native-code-view";
 const PALETTE: &str = "code-command-palette";
 const FILES: &str = "code-files";
@@ -108,7 +109,6 @@ enum MenuAction {
     EmitToMain(&'static str),
     CodeView(&'static str),
     CloseWindow,
-    Quit,
 }
 
 fn menu_action_for_id(id: &str) -> Option<MenuAction> {
@@ -123,7 +123,7 @@ fn menu_action_for_id(id: &str) -> Option<MenuAction> {
         SELECT_ALL => Some(MenuAction::EmitToMain(SELECT_ALL_EVENT)),
         CLOSE => Some(MenuAction::EmitToMain(CLOSE_EVENT)),
         CLOSE_WINDOW => Some(MenuAction::CloseWindow),
-        QUIT => Some(MenuAction::Quit),
+        QUIT => Some(MenuAction::EmitToMain(QUIT_EVENT)),
         _ => None,
     }
 }
@@ -236,6 +236,9 @@ pub(super) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
         Some(MenuAction::EmitToMain(event_name)) => {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.emit_to("main", event_name, ());
+            } else if event_name == QUIT_EVENT {
+                // No main WebView remains to own unsaved documents or handle the request.
+                app.exit(0);
             }
         }
         Some(MenuAction::CodeView(action)) => {
@@ -246,7 +249,6 @@ pub(super) fn on_menu_event(app: &AppHandle, event: &MenuEvent) {
                 let _ = window.close();
             }
         }
-        Some(MenuAction::Quit) => app.exit(0),
         None => {}
     }
 }
@@ -261,7 +263,8 @@ pub(crate) fn quit_from_keyboard(app: AppHandle) {
 mod tests {
     use super::{
         CLOSE, CLOSE_EVENT, CLOSE_WINDOW, MenuAction, NEW_TAB, NEW_TAB_EVENT, NEW_TAB_LABEL, QUIT,
-        SELECT_ALL, SELECT_ALL_EVENT, TOGGLE_INSPECTOR, TOGGLE_INSPECTOR_EVENT, menu_action_for_id,
+        QUIT_EVENT, SELECT_ALL, SELECT_ALL_EVENT, TOGGLE_INSPECTOR, TOGGLE_INSPECTOR_EVENT,
+        menu_action_for_id,
     };
 
     #[test]
@@ -304,7 +307,11 @@ mod tests {
         );
         assert_eq!(menu_action_for_id("workspace-new-terminal-tab"), None);
         assert_eq!(menu_action_for_id("unknown"), None);
-        assert_eq!(menu_action_for_id(QUIT), Some(MenuAction::Quit));
+        assert_eq!(
+            menu_action_for_id(QUIT),
+            Some(MenuAction::EmitToMain(QUIT_EVENT))
+        );
+        assert_eq!(QUIT_EVENT, "nodalstudio-native-quit");
         assert_eq!(
             menu_action_for_id(TOGGLE_INSPECTOR),
             Some(MenuAction::EmitToMain(TOGGLE_INSPECTOR_EVENT))

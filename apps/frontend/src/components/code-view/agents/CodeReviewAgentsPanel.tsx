@@ -35,6 +35,7 @@ import {
   type AgentRunRecord,
   type AgentSpawnProposal,
 } from "./agent-types";
+import { exceedsCodeToolLimit } from "../code-text-limits";
 import "./agent-panel.css";
 
 const MAX_FILE_CHARS = 12_000;
@@ -298,6 +299,10 @@ export function CodeReviewAgentsPanel({
       try {
         const fileRes = await api.file(projectId, activePath, false);
         const text = fileRes.after?.state === "text" ? fileRes.after.text : "";
+        if (fileRes.after.state === "tooLarge" || exceedsCodeToolLimit(text)) {
+          setStatusNotice({ kind: "error", text: t("codeReview.agents.fileLimit") });
+          return;
+        }
         if (text) {
           const budget = Math.min(MAX_FILE_CHARS, MAX_TOTAL_CONTEXT_CHARS - usedChars);
           const truncated = text.length > budget;

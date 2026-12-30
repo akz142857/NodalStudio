@@ -1883,3 +1883,11 @@
     outline-offset: -2px;
   }
 }
+
+.code-summary-version {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-xs, 12px);
+  max-height: 12em;
+  overflow-y: auto;
+}

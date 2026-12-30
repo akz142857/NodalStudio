@@ -1,7 +1,7 @@
 import { workspaceStorage } from "../../platform/workspace-storage";
 import { deleteWorkspaceRecordInBackground, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 
-export type LineCommentScope = "worktree" | "branch" | "file_bookmark";
+export type LineCommentScope = "worktree" | "branch" | "pr" | "file_bookmark";
 export type LineCommentStatus = "open" | "resolved" | "committed";
 
 export interface LineComment {
@@ -10,6 +10,8 @@ export interface LineComment {
   text: string;
   createdAt: string;
   scope?: LineCommentScope;
+  /** Older readers saved both PR and local diff notes as "worktree". */
+  scopeVersion?: 2;
   status?: LineCommentStatus;
   committedSha?: string;
   resolvedAt?: string;
@@ -33,42 +35,33 @@ function normalizeAnchorLine(line: string | undefined): string {
 /** Verifies a line comment's anchor against current file lines and attempts a ±15 line relocation. */
 export function relocateLineComment(
   comment: Pick<LineComment, "line" | "lineText">,
-  fileLines: readonly string[],
+  fileLines: readonly string[] | { lines: number; line: (n: number) => { text: string } },
   searchRadius = 15,
 ): LineCommentRelocationResult {
   if (!Number.isInteger(comment.line) || comment.line < 1) {
     return { status: "stale", line: comment.line };
   }
   const expected = normalizeAnchorLine(comment.lineText);
-  if (!expected) {
-    return comment.line <= fileLines.length
-      ? { status: "exact", line: comment.line }
-      : { status: "stale", line: comment.line };
+  if (!expected) return { status: "stale", line: comment.line };
+  const size = "lines" in fileLines ? fileLines.lines : fileLines.length;
+  const end = Math.min(size, comment.line + searchRadius);
+  let match: number | undefined;
+  for (let line = Math.max(1, comment.line - searchRadius); line <= end; line++) {
+    const text = "lines" in fileLines ? fileLines.line(line).text : fileLines[line - 1];
+    if (normalizeAnchorLine(text) !== expected) continue;
+    if (match !== undefined) return { status: "stale", line: comment.line };
+    match = line;
   }
-  const currentAtLine = normalizeAnchorLine(fileLines[comment.line - 1]);
-  if (currentAtLine === expected) {
-    return { status: "exact", line: comment.line };
-  }
-  for (let offset = 1; offset <= searchRadius; offset += 1) {
-    const down = comment.line + offset;
-    const up = comment.line - offset;
-    const downMatches = down <= fileLines.length && normalizeAnchorLine(fileLines[down - 1]) === expected;
-    const upMatches = up >= 1 && normalizeAnchorLine(fileLines[up - 1]) === expected;
-    if (downMatches && upMatches) {
-      return { status: "stale", line: comment.line };
-    }
-    if (downMatches) {
-      return { status: "relocated", line: down };
-    }
-    if (upMatches) {
-      return { status: "relocated", line: up };
-    }
-  }
-  return { status: "stale", line: comment.line };
+  return match === undefined ? { status: "stale", line: comment.line }
+    : { status: match === comment.line ? "exact" : "relocated", line: match };
 }
 
 export function lineCommentStatus(comment: LineComment): LineCommentStatus {
   return comment.status ?? "open";
+}
+
+export function unknownReviewSource(comment: Pick<LineComment, "scope" | "scopeVersion">) {
+  return !comment.scope || (comment.scope === "worktree" && comment.scopeVersion !== 2);
 }
 
 export function isLineCommentOpen(comment: LineComment): boolean {
@@ -163,6 +156,7 @@ export function addLineComment(
       text: trimmed,
       createdAt: new Date().toISOString(),
       scope,
+      scopeVersion: 2,
       status: "open",
       ...(anchor?.lineText ? { lineText: normalizeAnchorLine(anchor.lineText) } : {}),
       ...(anchor?.anchoredHeadSha ? { anchoredHeadSha: anchor.anchoredHeadSha } : {}),

@@ -409,20 +409,6 @@ pub(super) fn rename_review_entry(
     Ok(next_relative)
 }
 
-pub(super) fn delete_review_entry(root: &Dir, path: &str) -> Result<(), String> {
-    const FAILED: &str = "codeReviewEntryDeleteFailed";
-    let target = review_relative_path(path, false).map_err(|_| FAILED)?;
-    let name = target.file_name().and_then(|n| n.to_str()).ok_or(FAILED)?;
-    let parent_rel = target.parent().ok_or(FAILED)?;
-    let parent = open_nested_directory(root, parent_rel).map_err(|_| FAILED)?;
-    let meta = parent.symlink_metadata(name).map_err(|_| FAILED)?;
-    if meta.is_dir() {
-        parent.remove_dir_all(name).map_err(|_| FAILED.to_owned())
-    } else {
-        parent.remove_file(name).map_err(|_| FAILED.to_owned())
-    }
-}
-
 pub(super) fn move_review_entry(
     root: &Dir,
     source_path: &str,
@@ -984,7 +970,7 @@ mod creation_tests {
     }
 
     #[test]
-    fn renames_moves_and_deletes_review_entries_safely() {
+    fn renames_moves_and_refuses_to_trash_a_repository() {
         let root = tempfile::tempdir().unwrap();
         let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
         create_review_entry(&dir, "", "src", NewEntryKind::Folder).unwrap();
@@ -1026,10 +1012,10 @@ mod creation_tests {
             "codeReviewEntryMoveFailed"
         );
 
-        delete_review_entry(&dir, "dest/renamed.ts").unwrap();
-        assert!(!root.path().join("dest/renamed.ts").exists());
-        delete_review_entry(&dir, "dest").unwrap();
-        assert!(!root.path().join("dest").exists());
+        dir.create_dir("dest/.git").unwrap();
+        assert!(crate::docs::trash_entry(&dir, root.path(), "dest").is_err());
+        assert!(root.path().join("dest/renamed.ts").exists());
+        assert!(root.path().join("dest/.git").exists());
     }
 
     #[test]

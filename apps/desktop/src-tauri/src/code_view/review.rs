@@ -30,8 +30,8 @@ use super::definition::{
 use super::files::RootIdentity;
 use super::files::{
     MAX_FILE_BYTES, NewEntryKind, Repository, compare_file_names, compare_relative_paths,
-    create_review_entry, delete_review_entry, move_review_entry, open_nested_directory,
-    read_nested, read_review_media, rename_review_entry, review_relative_path,
+    create_review_entry, move_review_entry, open_nested_directory, read_nested, read_review_media,
+    rename_review_entry, review_relative_path,
 };
 #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 use super::finder::clipboard_paths;
@@ -44,6 +44,8 @@ use super::projects::{
 use super::review_index;
 use crate::file_access::{SelectionKind, pick_workspace_path_from};
 use crate::{AppState, effective_settings};
+
+mod hunks;
 
 const MAX_ENTRIES: usize = 2_000;
 const MAX_COMPACT_SEGMENTS: usize = 16;
@@ -809,6 +811,8 @@ struct GitComparison {
     baseline: Option<String>,
     baseline_changed: bool,
     index_revision: String,
+    staged_count: usize,
+    staged_limited: bool,
     worktrees: Vec<ReviewWorktree>,
     upstream: Option<String>,
     ahead: usize,
@@ -940,6 +944,8 @@ pub(super) enum FileVersion {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Document {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage_hunks: Option<Vec<hunks::StageHunk>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     edit_version: Option<String>,
     before: Option<FileVersion>,
@@ -1445,7 +1451,7 @@ impl Project {
         self.refresh_changes(false)
     }
 
-    fn git_revision(&self) -> Result<String, String> {
+    pub(super) fn git_revision(&self) -> Result<String, String> {
         let directory = self.directory()?;
         let repo = open_git(&directory, &self.root)?;
         let head = GitHead::load(&repo).map_err(|_| UNAVAILABLE)?;
@@ -1487,8 +1493,11 @@ impl Project {
                 .clone()
         };
         let index = repo.index().map_err(|_| UNAVAILABLE)?;
-        let (mut staged, mut unstaged, scoped_limited) =
-            collect_comparisons(&repo, &index, head.commit).map_err(|_| UNAVAILABLE)?;
+        let (mut staged, staged_limited, staged_count) =
+            collect_staged(&repo, &index, head.commit).map_err(|_| UNAVAILABLE)?;
+        let (mut unstaged, unstaged_limited) =
+            collect_unstaged(&repo, &index).map_err(|_| UNAVAILABLE)?;
+        let scoped_limited = staged_limited || unstaged_limited;
         for change in staged.values_mut().chain(unstaged.values_mut()) {
             change.evidence = compare_scoped(&directory, &repo, change).evidence;
         }
@@ -1506,6 +1515,8 @@ impl Project {
             baseline: baseline.commit.map(|id| id.to_string()),
             baseline_changed: baseline != head,
             index_revision: review_index_revision(&review_index::revision(&index), &head),
+            staged_count,
+            staged_limited,
             worktrees: review_worktrees(&repo),
             upstream: sync_status.upstream,
             ahead: sync_status.ahead,
@@ -1520,11 +1531,6 @@ impl Project {
             .commit
             .and_then(|id| collect_branch_changes(&repo, id).ok().flatten());
         let (branch, committed) = branch.unzip();
-        let sorted_changes = |map: &ChangeMap| -> Vec<Change> {
-            let mut items: Vec<Change> = map.values().cloned().collect();
-            items.sort_unstable_by(|a, b| compare_relative_paths(&a.path, &b.path));
-            items
-        };
         let result = Changes {
             files: sorted_changes(&files),
             staged: sorted_changes(&staged),
@@ -1557,6 +1563,17 @@ impl Project {
     }
 
     fn change_index(&self, input: &IndexChange) -> Result<(), String> {
+        self.change_index_selection(input, None)
+    }
+
+    fn change_index_selection(
+        &self,
+        input: &IndexChange,
+        hunk_ids: Option<&[String]>,
+    ) -> Result<(), String> {
+        if hunk_ids.is_some() && !matches!(input.comparison, Comparison::Unstaged) {
+            return Err(review_index::UNSUPPORTED.into());
+        }
         let relative = review_relative_path(&input.path, false).map_err(|_| STALE)?;
         let directory = self.directory()?;
         let repo = open_git(&directory, &self.root)?;
@@ -1602,6 +1619,14 @@ impl Project {
                 }
                 match input.comparison {
                     Comparison::Unstaged => {
+                        if let Some(ids) = hunk_ids {
+                            let oid = hunks::stage(&repo, &change, &document, ids)?;
+                            return review_index::set_entry(
+                                index,
+                                &relative,
+                                Some((oid, document.worktree_mode.ok_or(STALE)?)),
+                            );
+                        }
                         if change.before.is_none()
                             && repo.status_should_ignore(&relative).map_err(|_| STALE)?
                         {
@@ -1784,6 +1809,7 @@ impl Project {
             _ => None,
         };
         Ok(Document {
+            stage_hunks: None,
             edit_version: None,
             before: Some(read_blob(&repo, change.before)),
             after: read_blob(&repo, change.index),
@@ -1836,7 +1862,7 @@ impl Project {
             if !previous && GitHead::load(&repo).as_ref().ok() != Some(&head) {
                 return Err(STALE.into());
             }
-            let document = if comparison.is_some() {
+            let mut document = if comparison.is_some() {
                 let index = repo.index().map_err(|_| STALE)?;
                 if !index_matches(&index, &relative, &change) {
                     return Err(STALE.into());
@@ -1861,10 +1887,15 @@ impl Project {
             if document.evidence != change.evidence {
                 return Err(STALE.into());
             }
+            if !previous && matches!(comparison, Some(Comparison::Unstaged)) {
+                document.stage_hunks =
+                    Some(hunks::preview(&repo, &change, &document).unwrap_or_default());
+            }
             return Ok(document);
         }
         let (after, edit_version) = read_source(&directory, &relative);
         Ok(Document {
+            stage_hunks: None,
             edit_version,
             before: None,
             after,
@@ -1904,6 +1935,12 @@ pub(crate) fn open_agent_checkout(root: &Path) -> Result<git2::Repository, Strin
 }
 
 type ChangeMap = BTreeMap<String, Change>;
+
+fn sorted_changes(map: &ChangeMap) -> Vec<Change> {
+    let mut items: Vec<Change> = map.values().cloned().collect();
+    items.sort_unstable_by(|a, b| compare_relative_paths(&a.path, &b.path));
+    items
+}
 
 fn review_index_revision(index_revision: &str, head: &GitHead) -> String {
     format!(
@@ -2238,29 +2275,52 @@ fn collect_staged(
     repo: &git2::Repository,
     index: &git2::Index,
     baseline: Option<Oid>,
-) -> Result<(ChangeMap, bool), git2::Error> {
+) -> Result<(ChangeMap, bool, usize), git2::Error> {
     let tree = baseline
         .map(|id| repo.find_commit(id).and_then(|commit| commit.tree()))
         .transpose()?;
     let mut options = DiffOptions::new();
-    options.ignore_submodules(true).skip_binary_check(true);
+    // Git commits the entire index, including entries the review list cannot display.
+    options.ignore_submodules(false).skip_binary_check(true);
     let mut staged = repo.diff_tree_to_index(tree.as_ref(), Some(index), Some(&mut options))?;
     if staged.deltas().len() <= MAX_CHANGES {
         staged.find_similar(Some(DiffFindOptions::new().renames(true).rename_limit(100)))?;
     }
+    let total = staged.deltas().len();
     let (mut staged, limited) = change_list(&staged, true);
+    staged.retain(|_, change| {
+        ![change.before, change.index]
+            .into_iter()
+            .flatten()
+            .any(|entry| entry.mode == FileMode::Commit)
+    });
     for change in staged.values_mut() {
         change.comparison = Some(Comparison::Staged);
     }
-    Ok((staged, limited))
+    let incomplete = limited || staged.len() != total;
+    Ok((staged, incomplete, total))
 }
 
-fn collect_comparisons(
+pub(super) fn verify_commit_scope(
     repo: &git2::Repository,
     index: &git2::Index,
-    baseline: Option<Oid>,
-) -> Result<(ChangeMap, ChangeMap, bool), git2::Error> {
-    let (staged, staged_limited) = collect_staged(repo, index, baseline)?;
+    expected: &str,
+) -> Result<(Option<String>, Option<Oid>), String> {
+    let head = GitHead::load(repo).map_err(|_| STALE)?;
+    if review_index_revision(&review_index::revision(index), &head) != expected {
+        return Err(STALE.into());
+    }
+    let (_, limited, _) = collect_staged(repo, index, head.commit).map_err(|_| UNAVAILABLE)?;
+    if limited {
+        return Err("git_commit_incomplete::Some staged entries are hidden. Review the full index in Terminal.".into());
+    }
+    Ok((head.branch(), head.commit))
+}
+
+fn collect_unstaged(
+    repo: &git2::Repository,
+    index: &git2::Index,
+) -> Result<(ChangeMap, bool), git2::Error> {
     let mut options = DiffOptions::new();
     options.ignore_submodules(true).skip_binary_check(true);
     let unstaged = repo.diff_index_to_workdir(
@@ -2271,7 +2331,7 @@ fn collect_comparisons(
     for change in unstaged.values_mut() {
         change.comparison = Some(Comparison::Unstaged);
     }
-    Ok((staged, unstaged, staged_limited || unstaged_limited))
+    Ok((unstaged, unstaged_limited))
 }
 
 fn prepare_restore_checkout(
@@ -2376,6 +2436,7 @@ fn compare_scoped(directory: &Repository, repo: &git2::Repository, change: &Chan
         })
     };
     Document {
+        stage_hunks: None,
         edit_version: None,
         before: Some(before),
         after,
@@ -2451,7 +2512,7 @@ fn collect_previous_review(
     base: Option<Oid>,
 ) -> Result<PreviousReview, git2::Error> {
     let (files, limited) = collect_combined(directory, repo, base)?;
-    let (mut staged, staged_limited) = collect_staged(repo, index, base)?;
+    let (mut staged, staged_limited, _) = collect_staged(repo, index, base)?;
     for change in staged.values_mut() {
         change.evidence = compare_scoped(directory, repo, change).evidence;
     }
@@ -2533,6 +2594,7 @@ fn compare(directory: &Repository, repo: &git2::Repository, change: &Change) -> 
     };
     let evidence = file_evidence(change, &before, &after, index_only);
     Document {
+        stage_hunks: None,
         edit_version: None,
         before: Some(before),
         after,
@@ -2604,10 +2666,12 @@ fn read_source(directory: &Repository, path: &Path) -> (FileVersion, Option<Stri
             path.parent().ok_or(ErrorKind::InvalidInput)?,
         )?;
         let name = Path::new(path.file_name().ok_or(ErrorKind::InvalidInput)?);
-        let (file, meta) = super::files::open_regular_file_nofollow(&parent, name, MAX_FILE_BYTES)?;
+        let (file, meta) =
+            super::files::open_regular_file_nofollow(&parent, name, crate::text_file::MAX_TEXT)?;
         let mut text = String::with_capacity(usize::try_from(meta.len()).unwrap_or_default());
-        file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > MAX_FILE_BYTES {
+        file.take(crate::text_file::MAX_TEXT + 1)
+            .read_to_string(&mut text)?;
+        if text.len() as u64 > crate::text_file::MAX_TEXT {
             return Err(ErrorKind::FileTooLarge.into());
         }
         Ok((text, meta))
@@ -2615,7 +2679,11 @@ fn read_source(directory: &Repository, path: &Path) -> (FileVersion, Option<Stri
     match read() {
         Ok((text, _)) if text.contains('\0') => (FileVersion::Binary, None),
         Ok((text, meta)) => {
-            let version = super::edit::version(&meta, &text);
+            let version = if meta.len() <= MAX_FILE_BYTES && text.len() as u64 <= MAX_FILE_BYTES {
+                super::edit::version(&meta, &text)
+            } else {
+                None
+            };
             (FileVersion::Text(text), version)
         }
         Err(err) => (worktree_read_error(err.kind()), None),
@@ -3171,6 +3239,19 @@ pub(crate) async fn change_code_review_index(
         .map_err(|_| UNAVAILABLE)?
 }
 
+#[tauri::command]
+pub(crate) async fn stage_code_review_hunks(
+    project_id: Uuid,
+    input: IndexChange,
+    hunk_ids: Vec<String>,
+    state: State<'_, ReviewState>,
+) -> Result<(), String> {
+    let project = state.project(project_id)?;
+    tokio::task::spawn_blocking(move || project.change_index_selection(&input, Some(&hunk_ids)))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+
 fn entry_parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
@@ -3272,7 +3353,8 @@ pub(crate) async fn delete_code_review_entry(
     let project = state.project(project_id)?;
     tokio::task::spawn_blocking(move || {
         let root = project.directory()?;
-        delete_review_entry(&root.dir, &path)?;
+        crate::docs::trash_entry(&root.dir, &project.root, &path)
+            .map_err(|_| "codeReviewEntryDeleteFailed")?;
         project
             .file_index
             .reconcile_dirs(&[entry_parent_dir(&path), &path]);
@@ -4419,6 +4501,29 @@ mod tests {
     }
 
     #[test]
+    fn source_and_edit_limits_use_raw_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::open(temp.path().to_owned()).unwrap();
+        for size in [
+            MAX_FILE_BYTES,
+            MAX_FILE_BYTES + 1,
+            crate::text_file::MAX_TEXT,
+            crate::text_file::MAX_TEXT + 1,
+        ] {
+            let text = "a".repeat(usize::try_from(size).unwrap());
+            fs::write(temp.path().join("main.ts"), text).unwrap();
+            let doc = project
+                .read_review_file("main.ts", false, None, false)
+                .unwrap();
+            assert_eq!(doc.edit_version.is_some(), size <= MAX_FILE_BYTES);
+            assert_eq!(
+                matches!(doc.after, FileVersion::Text(_)),
+                size <= crate::text_file::MAX_TEXT
+            );
+        }
+    }
+
+    #[test]
     fn only_editable_sources_provide_the_version_for_saving() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -4690,6 +4795,85 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn stage_hunks_only_writes_verified_ranges_from_the_displayed_index() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        let path = root.path().join("a.txt");
+        fs::write(&path, "base\nkeep\nlast\n").unwrap();
+        commit(&repo, &["a.txt"]);
+        fs::write(&path, "first\nkeep\nlast\n").unwrap();
+        fs::write(root.path().join("other"), "earlier").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.add_path(Path::new("other")).unwrap();
+        index.write().unwrap();
+        let worktree = "new\nkeep\nchanged";
+        fs::write(&path, worktree).unwrap();
+        let project = Project::open(root.path().to_path_buf()).unwrap();
+        let changes = project.refresh().unwrap();
+        let request = index_request(&changes, Comparison::Unstaged, "a.txt");
+        let pieces = project
+            .read_review_file("a.txt", true, Some(Comparison::Unstaged), false)
+            .unwrap()
+            .stage_hunks
+            .unwrap();
+        assert_eq!(pieces.len(), 2);
+        let ids = [pieces[1].id.clone()];
+        let stage = |ids: &[String]| project.change_index_selection(&request, Some(ids));
+        assert_eq!(stage(&[]).unwrap_err(), STALE);
+        assert_eq!(stage(&[ids[0].clone(), ids[0].clone()]).unwrap_err(), STALE);
+        assert_eq!(stage(&["forged".into()]).unwrap_err(), STALE);
+        fs::write(&path, "newer\n").unwrap();
+        assert_eq!(stage(&ids).unwrap_err(), STALE);
+        fs::write(&path, worktree).unwrap();
+        assert_eq!(
+            index_text(&repo, "a.txt").as_deref(),
+            Some("first\nkeep\nlast\n")
+        );
+        stage(&ids).unwrap();
+        assert_eq!(stage(&ids).unwrap_err(), STALE);
+        assert_eq!(
+            index_text(&repo, "a.txt").as_deref(),
+            Some("first\nkeep\nchanged")
+        );
+        assert_eq!(index_text(&repo, "other").as_deref(), Some("earlier"));
+        assert_eq!(fs::read_to_string(path).unwrap(), worktree);
+        assert!(!repo.path().join("index.lock").exists());
+    }
+
+    #[test]
+    fn commit_scope_refuses_truncated_staged_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let mut index = repo.index().unwrap();
+        let blob = repo.blob(b"new\n").unwrap();
+        for n in 0..=MAX_CHANGES {
+            review_index::set_entry(
+                &mut index,
+                Path::new(&format!("{n:04}.txt")),
+                Some((blob, 0o100_644)),
+            )
+            .unwrap();
+        }
+        index.write().unwrap();
+        let project = Project::open(root.path().to_path_buf()).unwrap();
+        let changes = project.refresh().unwrap();
+        let git = changes.git.unwrap();
+        assert_eq!(git.staged_count, MAX_CHANGES + 1);
+        assert_eq!(changes.staged.len(), MAX_CHANGES);
+        assert!(git.staged_limited);
+        assert!(
+            verify_commit_scope(&repo, &index, &git.index_revision)
+                .unwrap_err()
+                .starts_with("git_commit_incomplete::")
+        );
     }
 
     #[test]

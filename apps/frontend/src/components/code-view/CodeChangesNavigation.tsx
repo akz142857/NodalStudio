@@ -406,6 +406,7 @@ export function CodeFilesGitFooter({
         onOpenTerminal={onOpenTerminal}
       />
     )}
+    {syncAction === "fetch" && <p className="code-git-scope-notice" role="status">{fetchLabel}</p>}
     <footer className="code-files-git-footer" role="region" aria-label={t("codeReview.gitSync.statusBar")}>
       {canOpenPopover ? (
         <details ref={menu} className="code-branch-popover" open={open}
@@ -663,6 +664,9 @@ export function CodeChangesGitFooter({
   canCommit,
   canPush,
   stagedCount,
+  hiddenStagedCount = 0,
+  uncertainCommit,
+  onDismissUncertain,
   commitMessage,
   onCommitMessageChange,
   busy,
@@ -682,6 +686,9 @@ export function CodeChangesGitFooter({
   canCommit: boolean;
   canPush: boolean;
   stagedCount: number;
+  hiddenStagedCount?: number;
+  uncertainCommit?: boolean;
+  onDismissUncertain?: () => void;
   commitMessage: string;
   onCommitMessageChange: (next: string) => void;
   busy: boolean;
@@ -689,7 +696,7 @@ export function CodeChangesGitFooter({
   syncAction: CodeGitSyncAction;
   divergedNotice: string | null;
   onDismissDiverged?: () => void;
-  onCommit: (pushAfter: boolean) => Promise<boolean>;
+  onCommit: (pushAfter: boolean, indexRevision: string) => Promise<boolean>;
   onFetch?: () => void;
   onPull?: (strategy: "ff_only" | "rebase") => void;
   onPush?: () => void;
@@ -701,14 +708,17 @@ export function CodeChangesGitFooter({
   const dockRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [commitOpen, setCommitOpen] = useState(false);
+  const [commitRevision, setCommitRevision] = useState<string>();
+  const commitOpen = commitRevision !== undefined;
+  const incomplete = Boolean(git.stagedLimited);
+  const stale = commitOpen && commitRevision !== git.indexRevision;
 
   const hasDraft = commitMessage.trim().length > 0;
-  const canOpenCommit = canCommit && stagedCount > 0;
+  const canOpenCommit = canCommit && stagedCount > 0 && !incomplete && Boolean(git.indexRevision);
   const commitInFlight = syncAction === "commit";
   const commitPushInFlight = commitOpen && syncAction === "push";
-  const popoverVisible = commitOpen && (canOpenCommit || commitInFlight || commitPushInFlight);
-  const canSubmit = hasDraft && !busy && stagedCount > 0;
+  const popoverVisible = commitOpen && !uncertainCommit && (canCommit || commitInFlight || commitPushInFlight);
+  const canSubmit = hasDraft && !busy && canOpenCommit && !stale;
   const fetchLabel = syncAction === "fetch" ? t("codeReview.gitSync.fetching") : t("codeReview.gitSync.fetch");
   const moreLabel = syncAction === "undo" ? t("codeReview.gitSync.undoingCommit") : t("codeReview.gitSync.moreActions");
   const dockActive = Boolean(syncAction !== null || busy);
@@ -718,7 +728,7 @@ export function CodeChangesGitFooter({
     const frame = requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
     const closeOutside = (event: PointerEvent) => {
       if (dockRef.current && event.target instanceof Node && !dockRef.current.contains(event.target)) {
-        setCommitOpen(false);
+        setCommitRevision(undefined);
       }
     };
     document.addEventListener("pointerdown", closeOutside);
@@ -737,16 +747,16 @@ export function CodeChangesGitFooter({
   }, [commitMessage, popoverVisible]);
 
   const submitCommit = (pushAfter: boolean) => {
-    if (!canSubmit) return;
-    void onCommit(pushAfter).then((succeeded) => {
+    if (!canSubmit || !commitRevision) return;
+    void onCommit(pushAfter, commitRevision).then((succeeded) => {
       if (succeeded) {
-        setCommitOpen(false);
+        setCommitRevision(undefined);
       }
     });
   };
 
   const hasRightActions = Boolean((canRemote && (onFetch || onPull || onPush)) || onToggleMore);
-  if (!canCommit && !hasRightActions && !divergedNotice) return null;
+  if (!canCommit && !hasRightActions && !divergedNotice && !uncertainCommit) return null;
 
   const placeholder = t("codeReview.gitSync.commitPlaceholderStaged");
   const commitLabel = syncAction === "commit"
@@ -758,6 +768,15 @@ export function CodeChangesGitFooter({
 
   return (
     <div ref={dockRef} className="code-changes-git-dock" data-busy={dockActive ? "true" : undefined}>
+      {syncAction === "fetch" && <p className="code-git-scope-notice" role="status">{fetchLabel}</p>}
+      {canCommit && incomplete && <p className="code-git-scope-notice" role="status">
+        {t("codeReview.gitSync.incomplete")}
+        {hiddenStagedCount > 0 && " " + t("codeReview.gitSync.hiddenCount", { count: formatNumber(hiddenStagedCount) })}
+      </p>}
+      {uncertainCommit && <CodeGitSyncBar
+        git={git} busy={busy} divergedNotice={t("codeReview.gitSync.unknownResult")}
+        onDismiss={() => { setCommitRevision(undefined); onDismissUncertain?.(); }} onOpenTerminal={onOpenTerminal}
+      />}
       {divergedNotice && (
         <CodeGitSyncBar
           git={canRemote ? git : { ...git, canSyncRemote: false }}
@@ -775,7 +794,7 @@ export function CodeChangesGitFooter({
           onKeyDown={(event) => {
             if (event.key !== "Escape") return;
             event.stopPropagation();
-            setCommitOpen(false);
+            setCommitRevision(undefined);
             triggerRef.current?.focus();
           }}
         >
@@ -789,11 +808,14 @@ export function CodeChangesGitFooter({
               className="code-review-tool code-git-commit-close"
               label={t("codeReview.gitSync.dismissNotice")}
               onClick={() => {
-                setCommitOpen(false);
+                setCommitRevision(undefined);
                 triggerRef.current?.focus();
               }}
             />
           </div>
+          {stale && !commitInFlight && !commitPushInFlight && (
+            <p className="code-git-scope-notice" role="alert">{t("codeReview.gitSync.snapshotChanged")}</p>
+          )}
           <textarea
             ref={textareaRef}
             className="code-git-commit-input"
@@ -853,7 +875,7 @@ export function CodeChangesGitFooter({
               aria-busy={commitInFlight || undefined}
               title={stagedCount > 0 ? summaryLabel : t("codeReview.gitSync.commitNothingStaged")}
               disabled={!canOpenCommit || busy}
-              onClick={() => setCommitOpen((prev) => !prev)}
+              onClick={() => setCommitRevision(commitOpen ? undefined : git.indexRevision)}
             >
               {commitInFlight ? <span className="ds-icon-spinner code-git-pill-spinner" aria-hidden="true" /> : <ActionIcon name="check" />}
               <span>{commitInFlight ? t("codeReview.gitSync.committing") : t("codeReview.gitSync.commitTrigger")}</span>

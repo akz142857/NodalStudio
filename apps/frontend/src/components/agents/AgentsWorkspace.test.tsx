@@ -149,6 +149,7 @@ function renderWorkspace(props?: {
   terminal?: TerminalPlatform;
   promptRequest?: AgentPromptRequest;
   onConsumePromptRequest?: (id: number) => void;
+  onPromptReceipt?: React.ComponentProps<typeof AgentsWorkspace>["onPromptReceipt"];
   localAdaptationEnabled?: boolean;
   historyPreview?: boolean;
   offlineMode?: boolean;
@@ -179,6 +180,7 @@ function renderWorkspace(props?: {
           onOpenWorktreeChanges={props?.onOpenWorktreeChanges}
           promptRequest={props?.promptRequest}
           onConsumePromptRequest={props?.onConsumePromptRequest}
+          onPromptReceipt={props?.onPromptReceipt}
           onOpenModelSettings={vi.fn()}
         />
         </DocsContext.Provider>
@@ -1539,6 +1541,11 @@ describe("AgentsWorkspace Agent Roster", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
+    const preserved = await screen.findByRole("dialog", { name: "Review before sending" });
+    expect(preserved).toHaveTextContent("Keep this unsent draft");
+    expect(preserved).toHaveTextContent("Audit PR #108 carefully");
+    fireEvent.click(within(preserved).getByRole("button", { name: "Confirm and send" }));
+
     // Review pill clears right after dispatch and persisted run carries externalRef + taskId + plan_readonly sandbox.
     await waitFor(() => {
       expect(screen.queryByText("Read-Only Review")).toBeNull();
@@ -1558,6 +1565,52 @@ describe("AgentsWorkspace Agent Roster", () => {
         externalRef: prRef,
       });
     });
+  });
+
+  it.each(["disabled", "running", "failure", "completed"])("reports GitHub dispatch only after CLI evidence (%s)", async outcome => {
+    const receipt = vi.fn<NonNullable<React.ComponentProps<typeof AgentsWorkspace>["onPromptReceipt"]>>();
+    let finish!: (result: AgentCliTurnResult) => void;
+    let fail!: (reason: Error) => void;
+    driverMocks.runAgentCliTurn.mockImplementationOnce(() => new Promise<AgentCliTurnResult>((resolve, reject) => {
+      finish = resolve;
+      fail = reject;
+    }));
+    const codeReview: CodeReviewPlatform = {
+      current: vi.fn().mockResolvedValue({ id: "repo", key: "repo", name: "demo", git: "ready", baseline: "abc" }),
+      choose: vi.fn(), directory: vi.fn(), file: vi.fn(),
+      changes: vi.fn().mockResolvedValue({ files: [], limited: false, git: { branch: "main", head: "abc",
+        worktrees: [{ path: "/tmp/dispatch", branch: "main", current: true, primary: true }] } }),
+    };
+    renderWorkspace({ codeReview, remoteAiAllowed: outcome !== "disabled", onPromptReceipt: receipt,
+      promptRequest: { id: 18, source: "github-task", prompt: "Fix packaging", interactionMode: "develop",
+        externalRef: { provider: "github", host: "github.com", repoId: "acme/app", owner: "acme", repo: "app",
+          kind: "issue", number: 18, url: "https://github.com/acme/app/issues/18" },
+        worktreePath: "/tmp/dispatch", autoStart: true, notice: "Already started" } });
+    const states = () => receipt.mock.calls.map(([item]) => item.state);
+    if (outcome === "disabled") {
+      await waitFor(() => expect(states()).toContain("draft"));
+      expect(screen.getByDisplayValue("Fix packaging")).toBeVisible();
+      expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+      expect(screen.queryByText("Already started")).toBeNull();
+      return;
+    }
+    await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledOnce());
+    expect(states()).toEqual(["accepted"]);
+    const { requestId } = driverMocks.runAgentCliTurn.mock.calls[0][0] as RunAgentCliTurnInput;
+    const emit = (id: string) => act(() => driverMocks.cliTurnListeners.forEach(handler => handler({ requestId: id, kind: "delta", text: "Hello" })));
+    emit("not-this-turn");
+    expect(states()).toEqual(["accepted"]);
+    if (outcome === "running") {
+      emit(requestId);
+      emit(requestId);
+      expect(states()).toEqual(["accepted", "started"]);
+    }
+    if (outcome === "failure") fail(new Error("launch failed"));
+    else finish({ requestId, providerSessionId: null, content: "ok", exitCode: 0, completedAt: "2026-12-06T00:12:00Z" });
+    await waitFor(() => expect(states().at(-1)).toBe(outcome === "failure" ? "failed" : "completed"));
+    if (outcome === "failure") expect(states()).not.toContain("started");
+    emit(requestId);
+    expect(states().at(-1)).toBe(outcome === "failure" ? "failed" : "completed");
   });
 
   it("auto-starts a dedicated read-only PR session in the isolated worktree when autoStart is true and reuses the session", async () => {
@@ -1595,13 +1648,18 @@ describe("AgentsWorkspace Agent Roster", () => {
       url: "https://github.com/acme/nodal/pull/42",
     };
 
-    driverMocks.runAgentCliTurn.mockResolvedValue({
+    let finishReview!: () => void;
+    driverMocks.runAgentCliTurn.mockImplementationOnce((input: RunAgentCliTurnInput) => new Promise<AgentCliTurnResult>(resolve => {
+      finishReview = () => resolve({ requestId: input.requestId, providerSessionId: null, content: "Done",
+        exitCode: 0, completedAt: "2026-12-06T00:12:00Z" });
+    })).mockResolvedValue({
       content: "Audit complete: no blocking issues.",
       exitCode: 0,
       completedAt: "2026-12-06T00:12:00Z",
     });
 
     const onConsumePromptRequest = vi.fn();
+    const receipt = vi.fn<NonNullable<React.ComponentProps<typeof AgentsWorkspace>["onPromptReceipt"]>>();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const renderWithReq = (promptRequest?: AgentPromptRequest) => (
       <LocalAdaptationEnabled.Provider value={false}>
@@ -1617,6 +1675,7 @@ describe("AgentsWorkspace Agent Roster", () => {
             sidebarOpen={true}
             promptRequest={promptRequest}
             onConsumePromptRequest={onConsumePromptRequest}
+            onPromptReceipt={receipt}
             onOpenModelSettings={vi.fn()}
           />
         </QueryClientProvider>
@@ -1661,7 +1720,7 @@ describe("AgentsWorkspace Agent Roster", () => {
       externalRef: prRef,
     });
 
-    // Dispatching a second request for the same PR reuses gh-pr-42 without duplicating tabs.
+    // A busy dedicated session leaves a second dispatch as a draft.
     rendered.rerender(
       renderWithReq({
         id: 51,
@@ -1671,7 +1730,7 @@ describe("AgentsWorkspace Agent Roster", () => {
         worktreePath: "/tmp/wt-pr-42-review",
         interactionMode: "review",
         externalRef: prRef,
-        autoStart: false,
+        autoStart: true,
       }),
     );
 
@@ -1681,11 +1740,24 @@ describe("AgentsWorkspace Agent Roster", () => {
     const rosterTabs = screen.getByRole("tablist", { name: "Project Agent Roster" }).querySelectorAll('[role="tab"]');
     expect(rosterTabs).toHaveLength(2);
     expect(screen.getByDisplayValue("Follow up on PR #42")).toBeInTheDocument();
+    expect(driverMocks.runAgentCliTurn).toHaveBeenCalledOnce();
+    expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 51, state: "draft" }));
+    finishReview();
+    await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 50, state: "completed" })));
+    rendered.rerender(renderWithReq({ id: 99, source: "github-task", prompt: "Wrong host", worktreePath: "/tmp/wt-pr-42-review",
+      interactionMode: "review", externalRef: { ...prRef, host: "enterprise.example.org" }, autoStart: true }));
+    await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 99, state: "rejected" })));
+    expect(driverMocks.runAgentCliTurn).toHaveBeenCalledOnce();
+    rendered.rerender(renderWithReq({ id: 52, source: "github-task", prompt: "One more detail", worktreePath: "/tmp/wt-pr-42-review",
+      interactionMode: "review", externalRef: prRef, autoStart: false }));
+    await waitFor(() => expect(onConsumePromptRequest).toHaveBeenCalledWith(52));
+    expect(screen.getByPlaceholderText(/Message Codex/)).toHaveValue("Follow up on PR #42\n\nOne more detail");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(2));
     expect(driverMocks.runAgentCliTurn).toHaveBeenLastCalledWith(expect.objectContaining({
       worktreePath: "/tmp/wt-pr-42-review",
     }));
+    await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 52, state: "completed" })));
     expect(screen.queryByDisplayValue("Follow up on PR #42")).not.toBeInTheDocument();
   });
 });

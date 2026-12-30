@@ -24,9 +24,11 @@ import {
 import type { CodeGraphPlatform } from "../../platform/code-graph";
 import type { RuntimeInfo } from "../../platform/types";
 import { CodeReviewCrossLayerImpact } from "../code-graph/CodeReviewCrossLayerImpact";
-import { protectClose } from "../../platform/docs";
+import { onWorkspaceStorageReset } from "../../platform/workspace-storage";
+import { changeCodeProject, isCodeWorkBlocked, pendingCodeWork, useCodeProjectChanging, useProtectedProject } from "./code-project-change";
+import { useCodeProtection } from "./CodeRecovery";
+import { newRecoveryId, pendingDraft, readRecovery, recoveryScope, scratchScope, type Draft } from "./code-recovery";
 import { maxCodeEditBytes, projectEdits } from "./code-edit-store";
-import { setUpdateBlocker, useUpdateBlocker } from "../../platform/update-guard";
 import { forgetRemovedProject, projectMutationScope, useStartupProject } from "./use-startup-project";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
@@ -46,13 +48,13 @@ import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
 import { CodeReviewCommentsPanel } from "./CodeReviewCommentsPanel";
+import { branchScopeKey, prReviewKey } from "./code-review-scope";
 import type { CodeReviewAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import {
   archiveCommittedLineComments,
   isLineCommentOpen,
   LINE_COMMENTS_CHANGED_EVENT,
   listProjectLineComments,
-  loadLineComments,
 } from "./code-review-line-comments";
 import {
   archiveCommittedReviewNotes,
@@ -73,6 +75,7 @@ import { CodePanelDivider } from "./CodePanelDivider";
 import { CodeRenameEntryDialog } from "./CodeNewEntryDialog";
 import { CodeChangesGitFooter, CodeChangesNavigation, CodeFilesGitFooter, CodeWorktreeSwitcher, type CodeChangesView, type CodeGitSyncAction } from "./CodeChangesNavigation";
 import { CodeGitReviewControls, type GitReviewFilter, type GitReviewScope } from "./CodeGitReviewControls";
+import { CodeStageHunks } from "./CodeStageHunks";
 import { changesInScope, rememberReviewedComparisons, reviewStatus } from "./code-git-review";
 import { compareRelativePaths } from "./file-sort";
 import { codeReviewKeys } from "./code-review-query-keys";
@@ -124,7 +127,6 @@ import { useActiveTask } from "../github/ActiveTaskContext";
 import {
   buildTaskBriefPrompt,
   defaultSelectedCommentKeys,
-  type ReviewCommentExcerpt,
 } from "../github/github-evidence";
 import { githubExternalKey, parseGitHubUrl, type ParsedGitHubUrl } from "../github/github-url";
 import {
@@ -137,6 +139,7 @@ import type { AgentTaskRecord, GitHubExternalRef } from "./agents/agent-types";
 import type { PipelineDraftPrProof } from "../../platform/agent-pipeline";
 import { CodeAgentDispatchModal } from "./github/CodeAgentDispatchModal";
 import { CodeDraftPrModal } from "./github/CodeDraftPrModal";
+import { collectPrSummaryInput } from "./github/pr-summary-input";
 import { CodeReviewSummaryModal } from "./github/CodeReviewSummaryModal";
 import { CodeStartWorkModal } from "./github/CodeStartWorkModal";
 import { CodeTaskDetail } from "./github/CodeTaskDetail";
@@ -171,14 +174,14 @@ type ProjectView = "tasks" | "changes" | "files" | "search" | "comments" | "exte
 type NavigatorView = "projects" | ProjectView;
 type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean, paste?: () => void) => SchemaObjectMenuAction[];
 type RevealInFinder = (target: CodeFinderTarget) => void;
-type Draft = { number: number; text: string; file?: never }
-  | { file: { path: string; text: string }; text?: never; number?: never };
-
 function draftTitle(t: Translate, draft: Draft) {
-  return draft.file ? draft.file.path : t("codeReview.draftTitle", { number: draft.number });
+  return draft.file ? draft.file.path : draft.source ? t("codeReview.edit.recoveredFile", { path: draft.source.path })
+    : t("codeReview.draftTitle", { number: draft.number });
 }
 
-function SessionReader({ draft, onCopy, onEdit, footer, ...reader }: {
+function SessionReader({ draft, onCopy, onEdit, footer, protection, draftKey, ...reader }: {
+  protection: ReturnType<typeof useCodeProtection>;
+  draftKey: string;
   draft: Draft;
   onCopy: (text: string) => void;
   onEdit: (draft: Draft) => void;
@@ -195,7 +198,12 @@ function SessionReader({ draft, onCopy, onEdit, footer, ...reader }: {
       heading={<div className="code-review-document-heading"><CodeDocumentBreadcrumb displayPath={path} /></div>}
       comparison={t("codeReview.singleFileReadOnly")} />;
   }
-  return <CodeReviewDraft {...reader} dock={reader.dock} footer={footer} title={draftTitle(t, draft)}
+  const source = draft.source;
+  return <CodeReviewDraft {...reader} dock={reader.dock} footer={footer} title={draftTitle(t, draft)} recovered={draft.recovered}
+    actions={<>
+      {source && <Button size="small" onClick={() => protection.compare(source.path, draft.text)}>{t("codeReview.edit.compare")}</Button>}
+      {protection.saveAs && <Button size="small" busy={protection.saving} onClick={() => void protection.saveAs?.(draftKey)}>{t("codeReview.edit.saveAs")}</Button>}
+    </>}
     text={draft.text} onEdit={(text) => onEdit({ ...draft, text })} />;
 }
 
@@ -211,7 +219,7 @@ function openSingleFile(file: SystemFile, t: Translate,
   }
   // Session-only tabs never enter recent project files, Git or indexing.
   // WebView2 only gives a basename, so distinct drops can have identical names.
-  const key = "\0file:" + (/[\\/]/.test(file.path) ? file.path : crypto.randomUUID());
+  const key = "\0file:" + (/[\\/]/.test(file.path) ? file.path : newRecoveryId());
   const preview = { path: file.path, text: file.text };
   setDrafts((current) => new Map(current).set(key, { file: preview }));
   open(key);
@@ -252,9 +260,14 @@ type WorkspaceViewMemory = {
   changesView: RequestedChangesView;
 };
 
-const reviewContexts = new WeakMap<CodeReviewPlatform, Map<string, ReviewContext>>();
-const scratchContexts = new WeakMap<CodeReviewPlatform, ScratchContext>();
-const workspaceViewMemories = new WeakMap<CodeReviewPlatform, WorkspaceViewMemory>();
+let reviewContexts = new WeakMap<CodeReviewPlatform, Map<string, ReviewContext>>();
+let scratchContexts = new WeakMap<CodeReviewPlatform, ScratchContext>();
+let workspaceViewMemories = new WeakMap<CodeReviewPlatform, WorkspaceViewMemory>();
+onWorkspaceStorageReset(() => {
+  reviewContexts = new WeakMap();
+  scratchContexts = new WeakMap();
+  workspaceViewMemories = new WeakMap();
+});
 
 function activeLanguageWorkspace(status: CodeLanguageStatus | undefined) {
   const workspaces = status?.state === "workspaces" ? status.workspaces : [];
@@ -334,6 +347,7 @@ interface CodeGitHubTasksProps {
 }
 
 type ActivePrDiff = {
+  host: string;
   owner: string;
   repo: string;
   number: number;
@@ -397,8 +411,11 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
   const [rememberedWorkspace] = useState(() => workspaceViewMemories.get(api));
   const [projectFilter, setProjectFilter] = useState(rememberedWorkspace?.projectFilter ?? "");
   const projectScrollTopRef = useRef(rememberedWorkspace?.projectScrollTop ?? 0);
-  const project = useQuery({ queryKey: codeReviewKeys.current, queryFn: () => api.current(), retry: false, staleTime: Infinity });
+  const activeQuery = useQuery({ queryKey: codeReviewKeys.current, queryFn: () => api.current(), retry: false, staleTime: Infinity });
+  const { data, deferred } = useProtectedProject(activeQuery.data);
+  const project = { data, isPending: !deferred && activeQuery.isPending };
   const currentProjectId = project.data?.id;
+  const changing = useCodeProjectChanging();
   const [notification, setNotification] = useState<(WorkspaceNotificationMessage & { projectId?: string; editor?: boolean }) | null>(null);
   const setProjectNotice = useCallback((message: WorkspaceNotificationMessage | null, editor = false) => {
     if (client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current)?.id !== currentProjectId) return;
@@ -459,16 +476,11 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
       setChangesView("local");
     }
   }
-  const guardProjectSwitch = () => {
-    const current = client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current);
-    if (current && projectEdits(api, current.key).pending) throw new Error("codeEditPending");
-  };
   const worktreeSwitch = useMutation({
     networkMode: "always",
     scope: projectMutationScope,
     mutationFn: ({ id, path }: { id: string; path: string }) => {
-      guardProjectSwitch();
-      return api.switchWorktree!(id, path);
+      return changeCodeProject(() => api.switchWorktree!(id, path));
     },
     onSuccess: (next) => {
       setWorktreeFocus(next.id);
@@ -509,13 +521,12 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
     scope: projectMutationScope,
     mutationFn: async (input: ProjectAction) => {
       setNotification(null);
-      if (input.kind === "add" || input.kind === "open" || input.kind === "relocate" || input.kind === "remove") guardProjectSwitch();
-      if (input.kind === "add") return api.choose();
-      if (input.kind === "open") return library?.open(input.id);
-      if (input.kind === "relocate") return library?.relocate(input.id);
+      if (input.kind === "add") return changeCodeProject(() => api.choose());
+      if (input.kind === "open") return changeCodeProject(() => library?.open(input.id));
+      if (input.kind === "relocate") return changeCodeProject(() => library?.relocate(input.id));
       if (input.kind === "remove") {
         const activeProject = client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current);
-        const removed = await library?.remove(input.id);
+        const removed = await changeCodeProject(() => library?.remove(input.id));
         if (activeProject?.savedProjectId === input.id) {
           reviewContexts.get(api)?.delete(activeProject.key);
         }
@@ -635,13 +646,14 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
       ] : []),
     ];
   };
-  const { savedProjects, awaitingStartupRestore } = useStartupProject(library, project, projects, locale, () => {
+  const { savedProjects, awaitingStartupRestore: startup } = useStartupProject(library, activeQuery, projects, locale, () => {
     setChangesView("local");
     setActivePrDiff(null);
     setUnmatchedTaskUrl(null);
     setWorktreeFocus(undefined);
     resetWorktreeSwitch();
   });
+  const awaitingStartupRestore = startup && !deferred;
   const projectBusy = managing || worktreeSwitch.isPending || awaitingStartupRestore;
   const focusProjectsFrameRef = useRef(0);
   const focusProjectsFilter = useCallback(() => {
@@ -687,7 +699,7 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
       lastHandledPendingUrlRef.current = null;
       return;
     }
-    if (project.isPending || awaitingStartupRestore || (library && projects.isPending)) return;
+    if (deferred || project.isPending || awaitingStartupRestore || (library && projects.isPending)) return;
     const parsed = parseGitHubUrl(pendingTaskUrl.url) ?? pendingTaskUrl;
     if (lastHandledPendingUrlRef.current === parsed.url) return;
     const seq = ++pendingUrlRouteSeqRef.current;
@@ -734,17 +746,24 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         const matchedSaved = bindings.find((entry): entry is CodeSavedProject => Boolean(entry));
         if (matchedSaved) {
           try {
-            const opened = await library.open(matchedSaved.id);
+            const opened = await changeCodeProject(() => library.open(matchedSaved.id));
+            // Opening has already switched the native project. Only the link
+            // routing can be superseded while the picker is in flight.
+            client.setQueryData(codeReviewKeys.current, opened);
             if (!active || seq !== pendingUrlRouteSeqRef.current) return;
             setActivePrDiff(null);
             setUnmatchedTaskUrl(null);
             setShowProjects(false);
-            client.setQueryData(codeReviewKeys.current, opened);
             setRoutedPendingTaskUrl(parsed);
             lastHandledPendingUrlRef.current = parsed.url;
             consumePendingTaskUrl();
             return;
-          } catch {
+          } catch (error) {
+            if (isCodeWorkBlocked(error)) {
+              setNotification({ text: t("codeReview.edit.pending"), tone: "warning" });
+              consumePendingTaskUrl();
+              return;
+            }
             // Fall through to read-only no-local-match banner if saved project cannot be opened.
           }
         }
@@ -762,12 +781,14 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
   }, [
     awaitingStartupRestore,
     client,
+    deferred,
     library,
     pendingTaskUrl,
     project.data,
     project.isPending,
     projects.isPending,
     savedProjects,
+    t,
   ]);
 
   const choose = project.data
@@ -791,7 +812,8 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
     <CodeOutlinePane layoutStore={layoutStore} outlineId={outlineId} outlineOpen={outlineOpen}>{outline}</CodeOutlinePane>
   ), [layoutStore, outlineId, outlineOpen]);
 
-  return <section ref={workspace} className="code-review ds-surface" aria-label={t("codeReview.title")}>
+  return <section ref={workspace} className="code-review ds-surface" aria-label={t("codeReview.title")} inert={changing} aria-busy={changing || undefined}>
+    {deferred && <div className="code-review-status" role="status">{t("codeReview.edit.deferred")}</div>}
     {unmatchedTaskUrl && (
       <div className="code-tasks-banner code-unmatched-task-banner" data-tone="warning" role="status">
         <ActionIcon name="warning" />
@@ -856,10 +878,10 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         allowDefinitions={allowDefinitions} eslintAvailability={eslintAvailability} outlineOpen={outlineOpen}
         activeDatabaseSourceId={activeDatabaseSourceId} activeDatabaseSnapshotId={activeDatabaseSnapshotId} codeGraphSourceId={codeGraphSourceId} codeGraphSnapshotId={codeGraphSnapshotId} codeGraph={codeGraph} codeTableLinks={codeTableLinks}
         systemFile={systemFile} onConsumeSystemFile={onConsumeSystemFile}
-        fileOpenRequest={fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
-        onOpenInTerminal={onOpenInTerminal}
-        onSendToAgent={onSendToAgent}
-        onSendAttachmentToAgent={onSendAttachmentToAgent}
+        fileOpenRequest={deferred ? undefined : fileOpenRequest} onConsumeFileOpenRequest={onConsumeFileOpenRequest}
+        onOpenInTerminal={deferred ? undefined : onOpenInTerminal}
+        onSendToAgent={deferred ? undefined : onSendToAgent}
+        onSendAttachmentToAgent={deferred ? undefined : onSendAttachmentToAgent}
         offlineMode={offlineMode}
         gitNetworkCliAvailable={gitNetworkCliAvailable}
         pendingTaskUrl={routedPendingTaskUrl}
@@ -867,8 +889,8 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         onOpenGitHubSettings={onOpenGitHubSettings}
         onReviewFailure={onReviewFailure}
         savedProjectPath={savedProjects.find(item => item.id === project.data?.savedProjectId)?.path}
-        onSendGitHubTaskToAgent={onSendGitHubTaskToAgent}
-        externalModalRequest={externalModalRequest}
+        onSendGitHubTaskToAgent={deferred ? undefined : onSendGitHubTaskToAgent}
+        externalModalRequest={deferred ? null : externalModalRequest}
         onConsumeExternalModalRequest={onConsumeExternalModalRequest}
         onOpenExternalUrl={onOpenExternalUrl}
         renderOutline={renderOutline} searchAnchor={searchAnchor} sidebarId={sidebarId} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen} />
@@ -917,12 +939,13 @@ function ScratchReview({ systemFile, onConsumeSystemFile, onGlobalNotice, api, p
   const { t } = useI18n();
   const visible = useContext(WorkspaceVisibleContext);
   const [remembered] = useState(() => scratchContexts.get(api));
+  const [recovery] = useState(() => remembered ? { drafts: remembered.drafts, failed: false } : readRecovery(scratchScope));
   const [tabState, setTabState] = useState<CodeTabState>(() => (
-    remembered?.tabState ?? createInitialTabState([], loadPreviewModePreference())
+    remembered?.tabState ?? createInitialTabState([...recovery.drafts.keys()], loadPreviewModePreference())
   ));
   const [selected, setSelected] = useState<string | undefined>(remembered?.selected);
-  const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
-  const draftCount = useRef(remembered?.draftCount ?? 0);
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(recovery.drafts);
+  const draftCount = useRef(remembered?.draftCount ?? drafts.size);
   const [discardTabs, setDiscardTabs] = useState<readonly string[]>();
   const wordWrap = useCodeReviewLayout(layoutStore, (state) => state.wordWrap);
   const toggleWordWrap = useCodeReviewLayout(layoutStore, (state) => state.toggleWordWrap);
@@ -936,14 +959,10 @@ function ScratchReview({ systemFile, onConsumeSystemFile, onGlobalNotice, api, p
   const active = selected && openTabs.includes(selected) ? selected : openTabs[0];
   const activeDraft = active ? drafts.get(active) : undefined;
 
-  const hasUnsavedDrafts = useMemo(() => [...drafts.values()].some((draft) => Boolean(draft.text)), [drafts]);
-  useEffect(() => {
-    setUpdateBlocker(
-      "code-drafts:scratch",
-      hasUnsavedDrafts ? "copy or discard your unsaved Code session drafts before installing the update" : undefined,
-    );
-    return () => { setUpdateBlocker("code-drafts:scratch", undefined); };
-  }, [hasUnsavedDrafts]);
+  const protection = useCodeProtection({
+    api, scope: scratchScope, drafts, failed: recovery.failed, notice: onGlobalNotice,
+    closeSaved: (key) => closeTabs([key], true, { includePinned: true }),
+  });
 
   useLayoutEffect(() => {
     scratchContexts.set(api, {
@@ -970,7 +989,8 @@ function ScratchReview({ systemFile, onConsumeSystemFile, onGlobalNotice, api, p
   const newDraft = () => {
     const number = ++draftCount.current;
     const key = `\0draft:${number}`;
-    setDrafts((current) => new Map(current).set(key, { number, text: "" }));
+    const recoveryId = newRecoveryId();
+    setDrafts((current) => new Map(current).set(key, { number, text: "", recoveryId }));
     open(key);
   };
 
@@ -981,7 +1001,7 @@ function ScratchReview({ systemFile, onConsumeSystemFile, onGlobalNotice, api, p
   const closeTabs = (paths: readonly string[], discard = false, options?: { includePinned?: boolean }) => {
     const { closedPaths, next, finalState } = closeFileTabs(tabState, active, paths, options);
     if (!closedPaths.length) return;
-    if (!discard && closedPaths.some((path) => drafts.get(path)?.text)) {
+    if (!discard && closedPaths.some((path) => pendingDraft(drafts.get(path)))) {
       setDiscardTabs(closedPaths);
       return;
     }
@@ -1098,13 +1118,23 @@ function ScratchReview({ systemFile, onConsumeSystemFile, onGlobalNotice, api, p
     contextMenu.show(event, path, fileTabs.actions(key), trigger);
   };
 
-  const detailContent = <div className="code-review-detail" ref={detail}>
+  const detailContent = <div className="code-review-detail" ref={detail} onKeyDownCapture={(event) => {
+    if (!active || !activeDraft || activeDraft.file || !protection.saveAs || isKeyboardComposing(event.nativeEvent)) return;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      event.stopPropagation();
+      void protection.saveAs(active);
+    }
+  }}>
+    {protection.status}
+    {protection.dialog}
     <header className="code-review-editor-bar" ref={toolbar} tabIndex={-1}>
       <CodeTabBar
         tabState={tabState}
         active={active}
         displayPathFor={displayPathFor}
         statusFor={() => undefined}
+        dirtyFor={(key) => pendingDraft(drafts.get(key))}
         onSelectTab={(key) => open(key)}
         {...fileTabs.bar}
         onTabContextMenu={tabMenu}
@@ -1113,7 +1143,7 @@ function ScratchReview({ systemFile, onConsumeSystemFile, onGlobalNotice, api, p
         description={formatCommandShortcut(CODE_SHORTCUTS["new-draft"])}
         aria-keyshortcuts={usesAppleKeyboard() ? "Meta+N" : "Control+N"} onClick={newDraft} />
     </header>
-    {active && activeDraft ? <SessionReader key={active} draft={activeDraft} wrap={wordWrap}
+    {active && activeDraft ? <SessionReader key={active} draft={activeDraft} draftKey={active} protection={protection} wrap={wordWrap}
       onEdit={(draft) => setDrafts((current) => new Map(current).set(active, draft))}
       outline={renderOutline()} readerRef={readerRef} onCopy={(text) => void navigator.clipboard.writeText(text).catch(() => onGlobalNotice({ text: t("codeReview.copyFailed"), tone: "error" }))} />
       : <div className="code-review-reader-body">
@@ -1236,24 +1266,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const [remembered] = useState(() => reviewContexts.get(api)?.get(project.key));
   const [editStore] = useState(() => projectEdits(api, project.key));
   const edits = useSyncExternalStore(editStore.subscribe, editStore.snapshot);
-  const [discardEdit, setDiscardEdit] = useState<string>();
   const editPending = editStore.pending;
+  const [discardEdit, setDiscardEdit] = useState<string>();
   useEffect(() => () => editStore.releaseClean(), [editStore]);
-  useUpdateBlocker(t("codeReview.edit.pending"), editPending);
-  const warnPending = useEffectEvent(() => onProjectNotice({ text: t("codeReview.edit.pending"), tone: "warning" }));
-  useEffect(() => {
-    if (!editPending) return;
-    const stop = protectClose(() => warnPending());
-    const guard = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = true;
-    };
-    window.addEventListener("beforeunload", guard);
-    return () => {
-      stop?.();
-      window.removeEventListener("beforeunload", guard);
-    };
-  }, [editPending]);
+  const [recovery] = useState(() => remembered ? { drafts: remembered.drafts, failed: false } : readRecovery(recoveryScope(project.key)));
   const extensionsKey = codeReviewKeys.extensions(project.id);
   const extensionList = useQuery({
     queryKey: extensionsKey, enabled: Boolean(extensionsApi), retry: false, staleTime: Infinity, networkMode: "always",
@@ -1349,6 +1365,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const [tabState, setTabState] = useState<CodeTabState | undefined>(() => {
     if (remembered?.tabState) return remembered.tabState;
     if (remembered?.tabs) return createInitialTabState(remembered.tabs, loadPreviewModePreference());
+    if (recovery.drafts.size) return createInitialTabState([...recovery.drafts.keys()], loadPreviewModePreference());
     return undefined;
   });
   const closedTabs = useRef<string[]>([]);
@@ -1371,8 +1388,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     });
   }, []);
   const [selected, setSelected] = useState(remembered?.selected);
-  const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => remembered?.drafts ?? new Map());
-  const draftCount = useRef(remembered?.draftCount ?? 0);
+  const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(recovery.drafts);
+  const draftCount = useRef(remembered?.draftCount ?? drafts.size);
   const [inlineEntry, setInlineEntry] = useState<{ id: number; directory: string; kind: CodeNewEntryKind; renamePath?: string }>();
   const inlineEntryIdRef = useRef(0);
   const inlineEntryReturnFocus = useRef<HTMLElement | null>(null);
@@ -1475,16 +1492,22 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   useEffect(() => {
     if (autoReady && !changes.isFetching) onChangesView(changesView);
   }, [autoReady, changes.isFetching, changesView, onChangesView]);
-  const branchView = view === "changes" && changesView === "branch" ? branch : undefined;
+  const reviewing = view === "changes" || view === "comments";
+  const branchView = reviewing && !activePrDiff && changesView === "branch" ? branch : undefined;
   const previousAvailable = Boolean(changes.data?.previousFiles && changes.data.previousStaged);
-  const historical = view === "changes" && previousReview && previousAvailable && !branchView;
-  const branchReviewKey = branchView ? JSON.stringify([project.key, "branch", branchView.target]) : undefined;
+  const historical = reviewing && !activePrDiff && previousReview && previousAvailable && !branchView;
+  const branchReviewKey = branchView ? branchScopeKey(project.key, branchView.target, git?.branch, branchView.head) : undefined;
   const localChanges = useMemo(() => changesInScope(changes.data, gitScope), [changes.data, gitScope]);
   const previousChanges = useMemo(() => changes.data?.previousStaged
     ? changesInScope({ ...changes.data, staged: changes.data.previousStaged }, "all") : noChanges, [changes.data]);
   const scoped = branchView?.files ?? (historical ? previousChanges : localChanges);
   const allScoped = useMemo(() => changesInScope(changes.data, "all"), [changes.data]);
-  const checkChanges = branchView || historical ? undefined
+  const impactRevision = useMemo(() => {
+    const entries = changes.data?.unstaged ?? changes.data?.files ?? [];
+    return JSON.stringify([entries.map(({ path, kind, evidence }) => [path, kind, evidence]),
+      entries.some((entry) => !entry.evidence) || changes.data?.limited ? searchVersion : null]);
+  }, [changes.data, searchVersion]);
+  const checkChanges = branchView || historical || activePrDiff || editPending ? undefined
     : gitScope === "all" ? changes.data : changes.data && { ...changes.data, files: localChanges };
   const byScope = useMemo(() => ({
     staged: new Map((historical ? changes.data?.previousStaged : changes.data?.staged)?.map((entry) => [entry.path, entry] as const)),
@@ -1536,14 +1559,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     if (frame?.path && frame.line >= 1) openPausedFrame.current({ path: frame.path, line: frame.line });
   }, [python.paused]);
 
-  const hasUnsavedDrafts = useMemo(() => [...drafts.values()].some((draft) => Boolean(draft.text)), [drafts]);
-  useEffect(() => {
-    setUpdateBlocker(
-      `code-drafts:${project.key}`,
-      hasUnsavedDrafts ? "copy or discard your unsaved Code session drafts before installing the update" : undefined,
-    );
-    return () => { setUpdateBlocker(`code-drafts:${project.key}`, undefined); };
-  }, [hasUnsavedDrafts, project.key]);
+  const protection = useCodeProtection({
+    api, scope: recoveryScope(project.key), projectId: project.id, drafts, store: editStore, failed: recovery.failed, notice: onGlobalNotice,
+    closeSaved: (key) => closeTabs([key], true, { includePinned: true }),
+  });
 
   useLayoutEffect(() => {
     if (filesInitially) sidebar.current?.querySelector<HTMLButtonElement>("[data-code-project-switcher]")?.focus({ preventScroll: true });
@@ -1731,9 +1750,11 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const indexMutation = useMutation({
     networkMode: "always",
     onMutate: () => onProjectNotice(null),
-    mutationFn: (input: CodeIndexChange | { all: true; comparison: CodeChangeComparison; indexRevision: string }) =>
-      "path" in input ? api.changeIndex!(projectId, input)
-        : api.changeAllIndex!(projectId, input.comparison, input.indexRevision),
+    mutationFn: (input: (CodeIndexChange & { hunkIds?: string[] }) | { all: true; comparison: CodeChangeComparison; indexRevision: string }) => {
+      if ("all" in input) return api.changeAllIndex!(projectId, input.comparison, input.indexRevision);
+      const { hunkIds, ...entry } = input;
+      return hunkIds ? api.stageHunks!(projectId, entry, hunkIds) : api.changeIndex!(projectId, entry);
+    },
     onSuccess: (_, input) => {
       if (!("path" in input)) {
         setComparisonChoices(new Map());
@@ -1744,14 +1765,15 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         });
         return;
       }
-      selectComparison(input.path, input.comparison === "staged" ? "unstaged" : "staged");
+      selectComparison(input.path, input.hunkIds || input.comparison === "staged" ? "unstaged" : "staged");
       setRestoreSelection((current) => {
         if (!current || (current.anchor !== input.path && !current.paths.includes(input.path))) return current;
         const paths = current.paths.filter((path) => path !== input.path);
         return paths.length ? { paths, anchor: current.anchor === input.path ? paths[0] : current.anchor } : undefined;
       });
       onProjectNotice({
-        text: t(input.comparison === "staged" ? "codeReview.gitReview.unstagedNotice" : "codeReview.gitReview.stagedNotice"),
+        text: t(input.hunkIds ? "codeReview.gitReview.hunksStaged"
+          : input.comparison === "staged" ? "codeReview.gitReview.unstagedNotice" : "codeReview.gitReview.stagedNotice"),
         tone: "success",
       });
     },
@@ -1817,6 +1839,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   });
   const [gitSyncAction, setGitSyncAction] = useState<CodeGitSyncAction>(null);
   const [commitMessage, setCommitMessage] = useState("");
+  const [uncertainCommit, setUncertainCommit] = useState(false);
   const [gitDivergedNotice, setGitDivergedNotice] = useState<string | null>(null);
   const [gitMoreMenuAnchor, setGitMoreMenuAnchor] = useState<HTMLButtonElement>();
   const gitSyncInFlightRef = useRef(false);
@@ -1841,6 +1864,14 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     if (raw.startsWith("git_commit_policy_unavailable::")) {
       return { text: t("codeReview.gitSync.commitPolicyUnavailable") };
     }
+    if (raw.startsWith("git_commit_result_unavailable::")) return { text: t("codeReview.gitSync.unknownResult") };
+    if (raw.startsWith("git_commit_tree_changed::")) {
+      return { text: t("codeReview.gitSync.unexpectedTree", { sha: raw.split("::")[1].slice(0, 10) }) };
+    }
+    if (raw.startsWith("git_commit_incomplete::")) return { text: t("codeReview.gitSync.incomplete") };
+    if (raw === "codeReviewIndexLocked") return { text: t("codeReview.gitReview.locked") };
+    if (raw === "codeReviewIndexUnavailable" || raw === "codeReviewUnavailable") return { text: t("codeReview.gitReview.unavailable") };
+    if (raw === "codeReviewIndexUnsupported") return { text: t("codeReview.gitReview.unsupported") };
     if (raw.startsWith("git_dirty_worktree::")) {
       return { text: t("codeReview.gitSync.dirtyWorktree") };
     }
@@ -1879,10 +1910,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     if (!api.gitFetch || !canRemoteGitSync || gitSyncInFlightRef.current) return;
     gitSyncInFlightRef.current = true;
     lastAutoFetchByProject.set(projectId, Date.now());
-    if (!silent) {
-      onProjectNotice(null);
-      setGitSyncAction("fetch");
-    }
+    if (!silent) onProjectNotice(null);
+    setGitSyncAction("fetch");
     try {
       const result = await api.gitFetch(projectId);
       if (workspaceDisposedRef.current) return;
@@ -1892,24 +1921,25 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         onProjectNotice({ text: t("codeReview.gitSync.fetched", { remote: result.remote }), tone: "success" });
       }
     } catch (err) {
-      if (!silent && !workspaceDisposedRef.current) {
-        const parsed = formatGitSyncError(err);
-        onProjectNotice({ text: parsed.text, tone: "error" });
+      if (!workspaceDisposedRef.current) {
+        onProjectNotice(silent
+          ? { text: t("codeReview.gitSync.fetchFailed"), tone: "warning" }
+          : { text: formatGitSyncError(err).text, tone: "error" });
       }
     } finally {
       gitSyncInFlightRef.current = false;
-      if (!silent && !workspaceDisposedRef.current) setGitSyncAction(null);
+      if (!workspaceDisposedRef.current) setGitSyncAction(null);
     }
   }, [api, canRemoteGitSync, formatGitSyncError, onProjectNotice, projectId, refetch, t]);
 
   const handleGitPull = useCallback(async (strategy: "ff_only" | "rebase" = "ff_only") => {
     if (!api.gitPull || !canRemoteGitSync || gitSyncInFlightRef.current) return;
-    if (editStore.pending) return setEditorNotice(t("codeReview.edit.pending"));
+    if (editStore.pending || pendingCodeWork()) return setEditorNotice(t("codeReview.edit.pending"));
     gitSyncInFlightRef.current = true;
     onProjectNotice(null);
     setGitSyncAction("pull");
     try {
-      const result = await api.gitPull(projectId, strategy);
+      const result = await changeCodeProject(() => api.gitPull!(projectId, strategy));
       if (workspaceDisposedRef.current) return;
       setGitDivergedNotice(null);
       await invalidateAfterGitChange();
@@ -1971,12 +2001,12 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
 
   const handleGitSwitchBranch = useCallback(async (branchName: string, create = false) => {
     if (!api.gitSwitchBranch || gitSyncInFlightRef.current) return;
-    if (editStore.pending) return setEditorNotice(t("codeReview.edit.pending"));
+    if (editStore.pending || pendingCodeWork()) return setEditorNotice(t("codeReview.edit.pending"));
     gitSyncInFlightRef.current = true;
     onProjectNotice(null);
     setGitSyncAction("branch");
     try {
-      const result = await api.gitSwitchBranch(projectId, branchName, create);
+      const result = await changeCodeProject(() => api.gitSwitchBranch!(projectId, branchName, create));
       if (workspaceDisposedRef.current) return;
       setGitDivergedNotice(null);
       await invalidateAfterGitChange();
@@ -1994,14 +2024,14 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     }
   }, [editStore, setEditorNotice, api, formatGitSyncError, invalidateAfterGitChange, onProjectNotice, projectId, t]);
 
-  const handleGitCommit = useCallback(async (pushAfter: boolean): Promise<boolean> => {
+  const handleGitCommit = useCallback(async (pushAfter: boolean, indexRevision: string): Promise<boolean> => {
     const message = commitMessage.trim();
     if (!api.gitCommit || !message || gitSyncInFlightRef.current) return false;
     gitSyncInFlightRef.current = true;
     setGitSyncAction("commit");
     let committed: { shortSha: string; summary: string; branch?: string | null } | null = null;
     try {
-      const result = await api.gitCommit(projectId, message);
+      const result = await api.gitCommit(projectId, message, indexRevision);
       if (workspaceDisposedRef.current) return true;
       committed = result;
       setCommitMessage("");
@@ -2037,14 +2067,19 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
       return true;
     } catch (err) {
       if (!workspaceDisposedRef.current) {
-        const parsed = formatGitSyncError(err);
-        onGlobalNotice?.({
+        const code = err instanceof Error ? err.message : String(err);
+        const parsed = code === "codeReviewStale" && !committed
+          ? { text: t("codeReview.gitSync.snapshotChanged") }
+          : formatGitSyncError(err);
+        if (!committed && code.startsWith("git_commit_result_unavailable::")) setUncertainCommit(true);
+        else onGlobalNotice?.({
           text: committed
             ? `${t("codeReview.gitSync.committed", { sha: committed.shortSha, summary: committed.summary })} · ${parsed.text}`
             : parsed.text,
           tone: "error",
         });
       }
+      if (!workspaceDisposedRef.current) await invalidateAfterGitChange();
       return Boolean(committed);
     } finally {
       gitSyncInFlightRef.current = false;
@@ -2082,26 +2117,11 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   }, [api, formatGitSyncError, git?.branch, git?.head, invalidateAfterGitChange, onGlobalNotice, projectId, t]);
 
   useEffect(() => {
-    if ((view !== "changes" && view !== "files") || !canRemoteGitSync || !api.gitFetch || gitSyncInFlightRef.current) return;
-    const now = Date.now();
-    const lastRun = lastAutoFetchByProject.get(projectId) ?? 0;
-    if (now - lastRun < AUTO_FETCH_COOLDOWN_MS) return;
-    lastAutoFetchByProject.set(projectId, now);
-    let cancelled = false;
-    gitSyncInFlightRef.current = true;
-    void api.gitFetch(projectId).then(() => {
-      if (!cancelled && !workspaceDisposedRef.current) {
-        void refetch();
-      }
-    }).catch(() => {
-      // Silent background fetch should never interrupt local workflow.
-    }).finally(() => {
-      gitSyncInFlightRef.current = false;
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, canRemoteGitSync, projectId, refetch, view]);
+    if (!visible || (view !== "changes" && view !== "files") || !canRemoteGitSync || !api.gitFetch || gitMoreMenuAnchor) return;
+    if (Date.now() - (lastAutoFetchByProject.get(projectId) ?? 0) < AUTO_FETCH_COOLDOWN_MS) return;
+    const timer = setTimeout(() => { void handleGitFetch(true); }, 0);
+    return () => clearTimeout(timer);
+  }, [api, canRemoteGitSync, gitMoreMenuAnchor, handleGitFetch, projectId, view, visible]);
 
   const gitBusy = changesBusy || indexMutation.isPending || baselineMutation.isPending || restoreMutation.isPending || gitSyncAction !== null;
   const watchGit = !hasNativeWatcher && canCompare && view === "changes" && sidebarOpen && !worktreeBusy && !gitBusy;
@@ -2631,7 +2651,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           return next;
         })}
         locate={(file, finding) => { void locateCheck(file, finding); }}
-        batchUnavailable={!canCompare ? project.git === "folder" ? "folder" : "git"
+        onSaveCurrent={active && edits.get(active)?.dirty && !edits.get(active)?.saving && !edits.get(active)?.error
+          ? () => { void saveEdit(active); } : undefined}
+        batchUnavailable={editPending ? "unsaved" : branchView || historical || activePrDiff ? "scope" : !canCompare ? project.git === "folder" ? "folder" : "git"
           : changesBusy ? "loading" : changesFailed ? "git" : !checkChanges?.files.length ? "clean" : undefined} />
         : dock === "languages" ? <CodeReviewLanguageServices status={languageQuery.data} projectName={project.name}
           enable={() => enableLanguages()} enabling={enablingLanguages} error={languageQuery.isError || enableLanguagesFailed} />
@@ -2754,8 +2776,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
       setEditorNotice(t("codeReview.edit.saving"), "info");
       return;
     }
-    if (!discard && closedPaths.some((path) => drafts.get(path)?.text || editStore.snapshot().get(path)?.dirty)) {
-      if (autoSave && !closedPaths.some((path) => drafts.get(path)?.text || edits.get(path)?.error)) {
+    if (!discard && closedPaths.some((path) => pendingDraft(drafts.get(path)) || editStore.snapshot().get(path)?.dirty)) {
+      if (autoSave && !closedPaths.some((path) => pendingDraft(drafts.get(path)) || edits.get(path)?.error)) {
         void saveAndClose(closedPaths);
         return;
       }
@@ -2782,7 +2804,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   };
   useLayoutEffect(() => {
     closeSaved.current = (paths) => {
-      if (!paths.some((path) => editStore.snapshot().get(path)?.dirty)) closeTabs(paths, true, { includePinned: true });
+      const saved = paths.filter((path) => !pendingDraft(drafts.get(path)) && !editStore.snapshot().get(path)?.dirty);
+      closeTabs(saved, true, { includePinned: true });
     };
     return () => { closeSaved.current = () => {}; };
   });
@@ -2799,7 +2822,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const newDraft = () => {
     const number = ++draftCount.current;
     const key = `\0draft:${number}`;
-    setDrafts((current) => new Map(current).set(key, { number, text: "" }));
+    const recoveryId = newRecoveryId();
+    setDrafts((current) => new Map(current).set(key, { number, text: "", recoveryId }));
     open(key);
   };
   const showDebugPanel = () => {
@@ -3438,7 +3462,19 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     [changed],
   );
 
-  const commentsReviewKey = branchReviewKey ?? project.key;
+  const commentsReviewKey = activePrDiff ? prReviewKey(project.key, activePrDiff) : branchReviewKey ?? project.key;
+  const legacyBranchKey = branchView ? JSON.stringify([project.key, "branch", branchView.target]) : undefined;
+  const legacyComments = useMemo(() => {
+    void lineCommentRevision;
+    void noteRevision;
+    if (!legacyBranchKey) return [];
+    return [
+      ...Object.entries(listProjectLineComments(legacyBranchKey)).flatMap(([path, comments]) =>
+        comments.map(({ line, text }) => `${path}:${line} — ${text}`)),
+      ...listProjectReviewNotes(legacyBranchKey).map(({ path, latest }) =>
+        `${path} — ${latest.note || t(`codeReview.${latest.status}`)}`),
+    ];
+  }, [legacyBranchKey, lineCommentRevision, noteRevision, t]);
   const lastObservedHeadRef = useRef<{ projectKey: string; head: string | null } | null>(null);
   useEffect(() => {
     if (!changes.data || changes.isPending || branchView || historical) return;
@@ -3740,32 +3776,11 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     [githubAccounts],
   );
 
-  const collectLocalLineComments = useCallback((): ReviewCommentExcerpt[] => {
-    const keys = branchReviewKey && branchReviewKey !== project.key
-      ? [branchReviewKey, project.key]
-      : [project.key];
-    const seen = new Set<string>();
-    const collected: ReviewCommentExcerpt[] = [];
-    for (const key of keys) {
-      const byPath = listProjectLineComments(key);
-      for (const filePath of Object.keys(byPath)) {
-        const openComments = loadLineComments(key, filePath, false);
-        for (const comment of openComments) {
-          if (seen.has(comment.id)) continue;
-          seen.add(comment.id);
-          collected.push({ path: filePath, line: comment.line, text: comment.text });
-        }
-      }
-    }
-    return collected;
-  }, [branchReviewKey, project.key]);
-
-  const collectLocalOverviewNote = useCallback((): string => {
-    return projectReviewNotes
-      .filter((entry) => isReviewNoteOpen(entry.latest) && entry.latest.note.trim())
-      .map((entry) => `- \`${entry.path}\`: ${entry.latest.note.trim()}`)
-      .join("\n");
-  }, [projectReviewNotes]);
+  const summaryEvidence = useMemo(() => {
+    if (!reviewSummaryModalState) return null;
+    const { detail: { item }, task } = reviewSummaryModalState;
+    return collectPrSummaryInput(project.key, item, task);
+  }, [reviewSummaryModalState, project.key]);
 
   const effectivePendingTaskUrl = localPendingTaskUrl ?? pendingTaskUrl ?? null;
   const handleConsumePendingTaskUrl = useCallback(() => {
@@ -3917,11 +3932,11 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const localTask = findMatchingTaskForDetail(detail.item);
     setReviewSummaryModalState({
       detail,
-      localHeadSha: localTask?.externalRef?.headSha ?? git?.head ?? null,
+      localHeadSha: localTask?.externalRef?.headSha ?? null,
       task: localTask,
       accountId: effectiveTaskAccountId,
     });
-  }, [effectiveTaskAccountId, findMatchingTaskForDetail, git?.head]);
+  }, [effectiveTaskAccountId, findMatchingTaskForDetail]);
 
   const openReviewSummaryForTask = useCallback(async (task: AgentTaskRecord) => {
     const ext = task.externalRef;
@@ -3940,7 +3955,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
       if (workspaceDisposedRef.current || seq !== reviewSummarySeqRef.current) return;
       setReviewSummaryModalState({
         detail,
-        localHeadSha: ext.headSha ?? git?.head ?? null,
+        localHeadSha: ext.headSha ?? null,
         task,
         accountId,
       });
@@ -3981,12 +3996,12 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
       };
       setReviewSummaryModalState({
         detail: fallbackDetail,
-        localHeadSha: ext.headSha ?? git?.head ?? null,
+        localHeadSha: ext.headSha ?? null,
         task,
         accountId,
       });
     }
-  }, [git?.head, repoBinding?.accountId]);
+  }, [repoBinding?.accountId]);
 
   const handleContinueTaskWork = useCallback((task: AgentTaskRecord) => {
     selectTask(task);
@@ -4130,6 +4145,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const diffHeadSha = createdHeadSha ?? item.headSha;
     if (diffBaseSha && diffHeadSha) {
       onSetActivePrDiff({
+        host: item.host,
         owner: item.owner,
         repo: item.repo,
         number: item.number,
@@ -4285,9 +4301,6 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const resolvedWorktreePath =
       payload.worktreePath ?? localTask?.deviceWorktreePath ?? managedWt?.worktreePath ?? currentWorktreePath;
     const sessionLabel = `#${detail.item.number} ${detail.item.title}`;
-    const noticeText = autoStart
-      ? t("codeReview.tasks.dispatchStartedNotice", { number: detail.item.number })
-      : sessionLabel;
     const externalRef: GitHubExternalRef = {
       ...localTask?.externalRef,
       provider: "github",
@@ -4306,7 +4319,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     if (onSendGitHubTaskToAgent) {
       onSendGitHubTaskToAgent({
         prompt,
-        notice: noticeText,
+        notice: sessionLabel,
         taskId: localTask?.id,
         taskRevision: localTask?.revision,
         interactionMode: mode,
@@ -4317,9 +4330,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         ...(payload.background ? { background: true } : {}),
       });
     } else {
-      onSendToAgent?.(prompt, noticeText);
+      onSendToAgent?.(prompt, sessionLabel);
     }
-  }, [currentWorktreePath, findLocalTaskForRef, findManagedWorktreeForRef, onSendGitHubTaskToAgent, onSendToAgent, t]);
+  }, [currentWorktreePath, findLocalTaskForRef, findManagedWorktreeForRef, onSendGitHubTaskToAgent, onSendToAgent]);
 
   const preparePrWorktreeForDispatch = useCallback(async (detail: GitHubTaskDetail) => {
     if (!offlineMode) {
@@ -4508,12 +4521,22 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const baseline = branchView ? t("codeReview.worktrees.branchRange", { base: branchView.base.slice(0, 10), head: branchView.head.slice(0, 10) })
     : baselineCommit ? t("codeReview.compareBase", { commit: baselineCommit.slice(0, 10) }) : t(`codeReview.git.${project.git}`);
   const alternateScope = stagedVersion && unstagedVersion;
-  const diffControls = (current: boolean) => git && active && change?.comparison && readingMode === "diff" ? <div className="code-review-git-diff-actions">
+  const diffControls = (current: boolean, hunks: CodeReviewDocument["stageHunks"]) => git && active && change?.comparison && readingMode === "diff" ? <div className="code-review-git-diff-actions">
     {alternateScope && <Segmented label={t("codeReview.gitReview.fileComparison")} value={change.comparison}
       options={[
         { value: "unstaged", label: t("codeReview.gitReview.unstaged") },
         { value: "staged", label: t("codeReview.gitReview.staged") },
       ]} onChange={(scope) => selectComparison(active, scope)} />}
+    {api.stageHunks && hunks && !historical && !branchView && !activePrDiff && change.comparison === "unstaged" && (
+      <CodeStageHunks key={JSON.stringify([projectId, change.path, change.evidence, git.indexRevision])}
+        path={change.path} hunks={hunks} disabled={!current || !indexAllowed(change)}
+        onStage={(hunkIds) => {
+          if (!current || !indexAllowed(change) || !change.evidence || !api.stageHunks) return;
+          indexMutation.mutate({
+            path: change.path, comparison: "unstaged", evidence: change.evidence, indexRevision: git.indexRevision, hunkIds,
+          });
+        }} />
+    )}
     {api.changeIndex && !historical && <Button size="small" disabled={!current || !indexAllowed(change)} onClick={() => updateIndex(change)}>
       {t(change.comparison === "staged" ? "codeReview.gitReview.unstage" : "codeReview.gitReview.stage")}
     </Button>}
@@ -4522,11 +4545,14 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     {changesFailed && !changes.data && <p className="code-review-notice" role="alert">{t("codeReview.refreshFailed")}</p>}
     <CodeWorkspaceFrame layoutStore={layoutStore} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}
       onKeyDownCapture={(event) => {
-        if (!active || !localSource || selectedGitHubTask || event.nativeEvent.isComposing) return;
-        if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s") {
+        if (!active || selectedGitHubTask || isKeyboardComposing(event.nativeEvent)) return;
+        const saveCopy = activeDraft ? !activeDraft.file : localSource && event.shiftKey && edits.has(active);
+        if (!localSource && !saveCopy) return;
+        if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "s") {
           event.preventDefault();
           event.stopPropagation();
-          void saveEdit(active);
+          if (saveCopy) void protection.saveAs?.(active);
+          else if (!event.shiftKey) void saveEdit(active);
         }
       }}>
       {(rail) => <>
@@ -4634,24 +4660,44 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           {view === "projects" ? projectsPanel
           : view === "tasks" ? null
           : view === "comments" ? <CodeReviewCommentsPanel
+            key={commentsReviewKey}
             reviewKey={commentsReviewKey}
+            legacyComments={legacyComments}
             reviewNotes={projectReviewNotes}
             lineCommentsByPath={projectLineComments}
             worktreePath={currentWorktreePath}
-            changesView={changesView}
-            headSha={git?.head ?? null}
-            onOpenLineComment={(path, line) => {
+            changesView={activePrDiff ? "pr" : branchView ? "branch" : "local"}
+            originLabel={activePrDiff ? `#${activePrDiff.number}` : branchView ? `${git?.branch ?? "HEAD"} → ${branchView.target}` : undefined}
+            headSha={activePrDiff?.headSha ?? branchView?.head ?? git?.head ?? null}
+            editStore={!activePrDiff && !branchView ? editStore : undefined}
+            readLines={async (path) => {
+              if (activePrDiff) {
+                const entry = prDiffEntryByPath.get(path);
+                if (!entry) return;
+                const doc = await codeReviewPrDiffFileContent(project.id, activePrDiff.baseSha, activePrDiff.headSha, path, entry.previousPath);
+                return doc.binary ? undefined : normalizeReviewText(doc.after).split("\n");
+              }
+              if (branchView) {
+                const change = branchView.files.find(item => item.path === path);
+                if (!change || !api.branchFile) return;
+                const doc = await api.branchFile(project.id, path);
+                return doc.evidence === change.evidence && doc.after.state === "text" ? normalizeReviewText(doc.after.text).split("\n") : undefined;
+              }
+              const doc = await api.file(project.id, path, false);
+              return doc.after.state === "text" ? normalizeReviewText(doc.after.text).split("\n") : undefined;
+            }}
+            onOpenLineComment={(path, line, comment) => {
               setMarkdownViews((current) => current.get(path) === "source" ? current : new Map(current).set(path, "source"));
-              setArrival({ key: path, destination: { position: { line: line - 1, character: 0 } } });
-              open(path, "source");
+              setArrival({ key: path, destination: { position: { line: line - 1, character: 0 }, comment } });
+              open(path, activePrDiff ? "diff" : "source");
             }}
             onOpenReviewNote={(path) => {
-              const entry = allScoped.find((item) => item.path === path);
+              const entry = (branchView?.files ?? allScoped).find((item) => item.path === path);
               open(path, entry ? "diff" : "source", entry?.comparison);
               setDock("note");
             }}
             onOpenFile={(path) => {
-              const entry = allScoped.find((item) => item.path === path);
+              const entry = (activePrDiff ? prDiffChanges : branchView?.files ?? allScoped).find((item) => item.path === path);
               open(path, entry ? "diff" : "source", entry?.comparison);
             }}
             onCopy={copy}
@@ -4749,6 +4795,14 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               </Button>
             </div>
           )}
+          {view === "changes" && activePrDiff && prDiffFilesQuery.data?.limited && (
+            <div className="code-tasks-banner code-pr-diff-banner" data-tone="warning" role="status">
+              {t("codeReview.tasks.prDiffLimited", {
+                shown: prDiffChanges.length,
+                total: prDiffFilesQuery.data.totalFiles ?? prDiffChanges.length,
+              })}
+            </div>
+          )}
           {visible && view === "changes" && !activePrDiff && !historical && currentWorktreePath && !worktreeBusy &&
             <CodeTaskAcceptance key={JSON.stringify([stableRepoKey, currentWorktreePath])}
               repoKey={stableRepoKey} path={currentWorktreePath} projectPath={savedProjectPath ?? currentWorktreePath}
@@ -4819,8 +4873,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               }} placeholder={t("codeReview.filter")} aria-label={t("codeReview.filter")} />
             </div>
           </div>}
-          {view === "changes" && !activePrDiff && (codeGraphSourceId ?? activeDatabaseSourceId) && project.id && codeGraph ? (
+          {view === "changes" && !activePrDiff && changesView === "local" && !historical && gitScope === "all" && (codeGraphSourceId ?? activeDatabaseSourceId) && project.id && codeGraph ? (
             <CodeReviewCrossLayerImpact
+              worktreeRevision={impactRevision}
+              limited={Boolean(displayedLimited || changesFailed || editPending)}
               codeGraph={codeGraph}
               projectId={project.id}
               git={git}
@@ -4886,7 +4942,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
                     </div>
                   </div>
                 )
-                : prDiffChanges.length === 0 ? <p role="status">{t("codeReview.noChanges")}</p>
+                : prDiffChanges.length === 0 && !prDiffFilesQuery.data?.limited ? <p role="status">{t("codeReview.noChanges")}</p>
                 : <ul>
                     {prDiffChanges
                       .filter((entry) => entry.path.toLocaleLowerCase().includes(query))
@@ -4962,14 +5018,18 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           </div>
           {view === "changes" && !activePrDiff && git && (
             <CodeChangesGitFooter
-              git={git}
+              key={projectId}
+              git={git.stagedLimited === undefined ? { ...git, stagedLimited: Boolean(changes.data?.localLimited ?? changes.data?.limited) } : git}
               canRemote={canRemoteGitSync}
               canCommit={Boolean(!branchView && !historical && typeof api.gitCommit === "function")}
               canPush={Boolean(canRemoteGitSync && git.branch && typeof api.gitPush === "function")}
-              stagedCount={byScope.staged.size}
+              stagedCount={git.stagedCount ?? byScope.staged.size}
+              hiddenStagedCount={Math.max(0, (git.stagedCount ?? 0) - byScope.staged.size)}
+              uncertainCommit={uncertainCommit}
+              onDismissUncertain={() => setUncertainCommit(false)}
               commitMessage={commitMessage}
               onCommitMessageChange={setCommitMessage}
-              busy={gitBusy || worktreeBusy}
+              busy={gitBusy || worktreeBusy || uncertainCommit}
               syncAction={gitSyncAction}
               divergedNotice={gitDivergedNotice}
               onDismissDiverged={() => setGitDivergedNotice(null)}
@@ -5051,12 +5111,12 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
             <CodeFilesGitFooter
               git={git}
               worktrees={worktrees}
-              canRemote={canRemoteGitSync}
-              busy={gitBusy || worktreeBusy}
+              canRemote={canRemoteGitSync && !uncertainCommit}
+              busy={gitBusy || worktreeBusy || uncertainCommit}
               switching={worktreeBusy}
               syncAction={gitSyncAction}
-              divergedNotice={gitDivergedNotice}
-              onDismissDiverged={() => setGitDivergedNotice(null)}
+              divergedNotice={uncertainCommit ? t("codeReview.gitSync.unknownResult") : gitDivergedNotice}
+              onDismissDiverged={() => uncertainCommit ? setUncertainCommit(false) : setGitDivergedNotice(null)}
               onSwitchBranch={api.gitSwitchBranch ? (branchName, create) => { void handleGitSwitchBranch(branchName, create); } : undefined}
               onSwitchWorktree={onSwitchWorktree}
               onRevealWorktreeInFinder={revealInFinder ? (path) => revealInFinder({ kind: "worktree", projectId: project.id, path }) : undefined}
@@ -5113,6 +5173,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               onCleanWorktree={(worktreePath) => { void handleCleanWorktree(worktreePath); }}
             />
           ) : <>
+          {protection.status}
+          {protection.dialog}
           <header className="code-review-editor-bar" ref={toolbar} tabIndex={-1}>
             {!sidebarOpen && <div className="code-review-header-actions">{refreshButton}{choose}</div>}
             {returnPoints.length > 0 && <IconButton icon="chevronLeft" className="code-review-tool" label={t("codeReview.definitionBack")} onClick={back} />}
@@ -5124,8 +5186,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
                 return draft ? draftTitle(t, draft) : externalFiles.get(key)?.path ?? key;
               }}
               statusFor={(key) => tabStatusByPath.get(key)}
-              dirtyFor={(key) => Boolean(edits.get(key)?.dirty)}
-              statusLabelFor={(key) => edits.get(key)?.dirty ? t("codeReview.edit.unsaved") : undefined}
+              dirtyFor={(key) => Boolean(edits.get(key)?.dirty || pendingDraft(drafts.get(key)))}
+              statusLabelFor={(key) => edits.get(key)?.dirty || pendingDraft(drafts.get(key)) ? t("codeReview.edit.unsaved") : undefined}
               onSelectTab={(key) => open(key, edits.has(key) ? "source" : undefined)}
               {...fileTabs.bar}
               onTabContextMenu={(event, key) => fileMenu(event, key, "tab")}
@@ -5141,7 +5203,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               description={formatCommandShortcut(CODE_SHORTCUTS["new-draft"])}
               aria-keyshortcuts={usesAppleKeyboard() ? "Meta+N" : "Control+N"} onClick={newDraft} />
           </header>
-          {active && activeDraft ? <SessionReader key={active} draft={activeDraft} wrap={wordWrap}
+          {active && activeDraft ? <SessionReader key={active} draft={activeDraft} draftKey={active} protection={protection} wrap={wordWrap}
             onEdit={(draft) => setDrafts((current) => new Map(current).set(active, draft))}
             outline={renderOutline()} readerRef={readerRef} dock={renderDock()} footer={renderStatus()} onCopy={copy} />
           : active && activePrDiff && activePrDiffEntry ? (
@@ -5190,7 +5252,12 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
                 })}
                 readPosition={() => readPosition(`pr:${activePrDiff.number}:${activePrDiffEntry.path}`)}
                 onPosition={(position) => savePosition(`pr:${activePrDiff.number}:${activePrDiffEntry.path}`, position)}
-                onArrival={() => setArrival(undefined)}
+                arrival={arrival?.key === activePrDiffEntry.path ? arrival.destination : undefined}
+                commentScopeKind="pr"
+                onArrival={(found) => {
+                  setArrival(undefined);
+                  if (found === false) setEditorNotice(t("codeReview.contentStale"));
+                }}
                 outline={renderOutline()}
                 dock={renderDock()}
                 footer={renderStatus()}
@@ -5206,7 +5273,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           )
           : active ? <FileReview key={JSON.stringify([active, reloadId])}
             editStore={localSource ? editStore : undefined}
+            onSaveForTools={() => { void saveEdit(active); }}
             onRevert={() => setDiscardEdit(active)}
+            onCompareDisk={(text) => protection.compare(active, text)}
+            onSaveAs={protection.saveAs ? () => void protection.saveAs?.(active) : undefined}
             onFirstEdit={() => {
               setTabState((prev) => promotePreviewTab(prev ?? currentTabState, active));
               setReadingMode(active, "source");
@@ -5284,6 +5354,11 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           <Button data-modal-focus disabled={deleteBusy} onClick={() => setDeleteEntry(undefined)}>{t("codeReview.cancel")}</Button>
           <Button variant="danger" busy={deleteBusy} onClick={() => {
             const targetPath = deleteEntry;
+            if (editStore.protects(targetPath)) {
+              setDeleteEntry(undefined);
+              setEditorNotice(t("codeReview.edit.pending"));
+              return;
+            }
             setDeleteBusy(true);
             setDeleteError(false);
             void api.deleteEntry!(project.id, targetPath)
@@ -5342,7 +5417,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           <h2>{t("codeReview.edit.closeConfirm")}</h2>
           <ul className="code-review-restore-paths">{discardTabs.map((path) => {
             const draft = drafts.get(path);
-            return (edits.get(path)?.dirty || draft?.text) && <li key={path}>{draft ? draftTitle(t, draft) : path}</li>;
+            return (edits.get(path)?.dirty || pendingDraft(draft)) && <li key={path}>{draft ? draftTitle(t, draft) : path}</li>;
           })}</ul>
         </> : <><h2>{t("codeReview.discardDraft")}</h2><p>{t("codeReview.discardDraftDetail")}</p></>}
         <div className="code-review-note-actions">
@@ -5350,8 +5425,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           <Button variant="danger" onClick={() => { closeTabs(discardTabs, true, { includePinned: true }); setDiscardTabs(undefined); }}>
             {t(discardTabs.some((path) => edits.get(path)?.dirty) ? "codeReview.edit.dontSave" : "codeReview.discardDraftConfirm")}
           </Button>
-          {discardTabs.some((path) => edits.get(path)?.dirty) && !discardTabs.some((path) => drafts.get(path)?.text) &&
-            <Button variant="primary" onClick={() => { void saveAndClose(discardTabs); }}>{t("codeReview.edit.save")}</Button>}
+          {discardTabs.some((path) => edits.get(path)?.dirty) &&
+            <Button variant="primary" onClick={() => { void saveAndClose(discardTabs.filter((path) => !pendingDraft(drafts.get(path)))); }}>
+              {t(discardTabs.some((path) => pendingDraft(drafts.get(path))) ? "codeReview.edit.saveKeepDrafts" : "codeReview.edit.save")}
+            </Button>}
         </div>
       </div>
     </ModalSurface>}
@@ -5474,15 +5551,12 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         onDismiss={() => setDraftPrModalState(null)}
       />
     )}
-    {reviewSummaryModalState && (
+    {reviewSummaryModalState && summaryEvidence && (
       <CodeReviewSummaryModal
         key={`summary-${reviewSummaryModalState.detail.item.host}/${reviewSummaryModalState.detail.item.owner}/${reviewSummaryModalState.detail.item.repo}#${reviewSummaryModalState.detail.item.number}`}
         detail={reviewSummaryModalState.detail}
         localHeadSha={reviewSummaryModalState.localHeadSha}
-        localComments={collectLocalLineComments()}
-        initialOverviewNote={collectLocalOverviewNote()}
-        modelEvidenceMarkdown={reviewSummaryModalState.task?.attachedEvidence?.modelMigrationMarkdown ?? null}
-        initialTestSummary={reviewSummaryModalState.task?.attachedEvidence?.testSummary ?? null}
+        {...summaryEvidence}
         accountId={reviewSummaryModalState.accountId}
         onOpenExternalUrl={onOpenExternalUrl}
         onDismiss={() => setReviewSummaryModalState(null)}

@@ -131,6 +131,7 @@ export class TauriPlatform implements NodalStudioPlatform {
       void getCurrentWindow().close().catch(() => {});
     }));
   }
+  onNativeQuit = (callback: () => void) => listen("nodalstudio-native-quit", callback);
   quitFromKeyboard(): Promise<void> {
     return invoke("quit_from_keyboard");
   }
@@ -187,12 +188,13 @@ export class TauriPlatform implements NodalStudioPlatform {
     updateBaseline: (projectId) => invoke("update_code_review_baseline", { projectId }),
     changeAllIndex: (projectId, comparison, indexRevision) => invoke("change_all_code_review_index", { projectId, comparison, indexRevision }),
     changeIndex: (projectId, input) => invoke("change_code_review_index", { projectId, input }),
+    stageHunks: (projectId, input, hunkIds) => invoke("stage_code_review_hunks", { projectId, input, hunkIds }),
     restoreFiles: (projectId, input) => invoke("restore_code_review_files", { projectId, input }),
     gitFetch: (projectId, remote) => invoke("code_review_git_fetch", { projectId, remote: remote ?? null }),
     gitPull: (projectId, strategy) => invoke("code_review_git_pull", { projectId, strategy: strategy ?? "ff_only" }),
     gitPush: (projectId, branch, expectedHead) => invoke("code_review_git_push_current", { projectId, branch, expectedHead }),
     gitSwitchBranch: (projectId, branch, create = false, startPoint) => invoke("code_review_git_switch_branch", { projectId, branch, create, startPoint: startPoint ?? null }),
-    gitCommit: (projectId, message) => invoke("code_review_git_commit", { projectId, message }),
+    gitCommit: (projectId, message, indexRevision) => invoke("code_review_git_commit", { projectId, message, indexRevision }),
     gitUndoCommit: (projectId, expectedBranch, expectedHead) => invoke("code_review_git_undo_commit", { projectId, expectedBranch, expectedHead }),
     directory: (projectId, path, compact) => invoke("list_code_review_directory", { projectId, path, compact }),
     createEntry: (projectId, directory, name, kind) => invoke("create_code_review_entry", { projectId, directory, name, kind }),
@@ -212,6 +214,7 @@ export class TauriPlatform implements NodalStudioPlatform {
     resolveFilePath: (projectId, path, cwd) => invoke("resolve_code_review_file_path", { projectId, path, cwd }),
     file: (projectId, path, compareFile, comparison, previous) => invoke("read_code_review_file", { projectId, path, compareFile, comparison, previous }),
     saveEdit: (projectId, path, text, version) => invoke("save_code_edit", { projectId, path, text, version }),
+    saveAs: (name, text) => invoke("save_code_copy", { name, text }),
     extensions: {
       list: (projectId) => invoke("list_code_extensions", { projectId }),
       install: (projectId) => invoke("install_code_extension", { projectId }),

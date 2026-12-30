@@ -9,6 +9,7 @@ import type {
   CodeReviewChange, CodeReviewDocument, CodeReviewPlatform, CodeReviewProject, CodeReviewVersion,
 } from "../../platform/code-review";
 import type { CodeEditStore } from "./code-edit-store";
+import { exceedsCodeToolLimit } from "./code-text-limits";
 import { ActionIcon } from "../ActionIcon";
 import { CodeFileContent, CodeFileViewSwitcher, type CodeFileView } from "./CodeFileContent";
 import { CodeMediaPreview } from "./CodeMediaPreview";
@@ -49,7 +50,7 @@ export type NoteStatus = ReviewNote["status"] | "recheck" | "pending";
 export type RenderDock = (current?: DisplayedCheckTarget, note?: { path: string; status: NoteStatus; body: ReactNode }) => ReactNode;
 export type RenderStatus = (status?: NoteStatus) => ReactNode;
 
-export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, editStore, onFirstEdit, onRevert, onRevealInFinder, onRevealFolderInFinder, onRevealFolderInTree, onRevealFileInTree, gitControls,
+export function FileReview({ api, project, path, dependency, change, mode, baseline, baselineCommit, readPosition, savePosition, onModeChange, onSaved, onRefresh, onCopy, editStore, onFirstEdit, onSaveForTools, onRevert, onCompareDisk, onSaveAs, onRevealInFinder, onRevealFolderInFinder, onRevealFolderInTree, onRevealFileInTree, gitControls,
   onDefinition, allowLanguageTools, eslintAvailability, onBack, arrival, onArrival, showOutline, locateOutline, renderOutline, renderDock, renderStatus,
   checkFiles, extensionsApi, extensions, onSyntaxActivity, readerRef, debugSource, wrap, branchReviewKey, previousReview, markdownPreviewEnabled = true, yamlPreviewEnabled = true, markdownView: controlledMarkdownView, onMarkdownViewChange }: {
   api: CodeReviewPlatform;
@@ -66,7 +67,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   yamlPreviewEnabled?: boolean;
   markdownView?: "preview" | "source";
   onMarkdownViewChange?: (next: "preview" | "source") => void;
-  gitControls?: (current: boolean) => ReactNode;
+  gitControls?: (current: boolean, hunks: CodeReviewDocument["stageHunks"]) => ReactNode;
   readPosition: (key: string) => ReadingPosition | undefined;
   savePosition: (key: string, position: ReadingPosition) => void;
   onModeChange: (mode: ReadingMode) => void;
@@ -75,7 +76,10 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   onCopy: (text: string) => void;
   editStore?: CodeEditStore;
   onFirstEdit?: () => void;
+  onSaveForTools?: () => void;
   onRevert?: () => void;
+  onCompareDisk?: (text: string) => void;
+  onSaveAs?: () => void;
   onRevealInFinder?: () => void;
   onRevealFolderInFinder?: (path: string) => void;
   onRevealFolderInTree?: (folderPath: string) => void;
@@ -138,6 +142,11 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const localSource = mode === "source" && !dependency && !branchReviewKey && !previousReview;
   const buffer = localSource ? editStore?.snapshot().get(path) : undefined;
   const raw = readWorkingTree ? workingTree.data : file.isPlaceholderData ? undefined : file.data;
+  const largeSource = useMemo(() => {
+    if (!localSource || raw?.after.state !== "text" || raw.editVersion || buffer) return false;
+    return exceedsCodeToolLimit(raw.after.text);
+  }, [buffer, localSource, raw]);
+  const unsaved = buffer?.dirty || buffer?.saving;
   // Reuse the loaded text on first edit. Only flatten the retained base
   // when the cached disk document is missing or has a different version.
   const retainedBase = buffer && raw?.editVersion !== buffer.version ? buffer.base : undefined;
@@ -178,7 +187,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const diff = diffAvailable && mode === "diff";
   const displayPath = dependency?.path ?? path;
   const mediaKind = !dependency && !branchReviewKey && !previousReview ? previewableMediaKind(displayPath) : undefined;
-  const previewKind = fullText === undefined ? undefined : codeTextPreview(displayPath,
+  const previewKind = largeSource || fullText === undefined ? undefined : codeTextPreview(displayPath,
     { markdown: markdownPreviewEnabled, yaml: yamlPreviewEnabled, svg: mediaKind === "image" });
   const isTextEncodedPdf = mediaKind === "pdf" && source.state === "text" && source.text.startsWith("%PDF-");
   const mediaSource = mediaKind && api.readMedia && !diff && (isTextEncodedPdf
@@ -194,7 +203,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       onRevealInFinder={onRevealInFinder}
       onRevealFolderInFinder={onRevealFolderInFinder}
     />
-    {gitControls?.(!file.isPlaceholderData && !file.isError)}
+    {gitControls?.(!file.isPlaceholderData && !file.isError, document.stageHunks)}
   </div>;
   const reviewKey = branchReviewKey ?? project.key;
   const noteHistory = change && evidence ? reviewHistory(reviewKey, path) : undefined;
@@ -214,9 +223,13 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
     : diff && indexOnly ? t("codeReview.index")
     : !diff && showingOriginal ? t("codeReview.originalVersion") : diff && change?.staged ? t("codeReview.hasStaged") : baseline;
   const readerText = diff ? (revised ?? "") : (fullText ?? "");
-  const liveSource = !branchReviewKey && !showingOriginal && !(diff && indexOnly);
+  const liveSource = !largeSource && !branchReviewKey && !showingOriginal && !(diff && indexOnly);
   const origin = dependency?.sourceId ? { kind: "dependency" as const, id: dependency.sourceId } : { kind: "workspace" as const, path };
-  const outline = showOutline && allowLanguageTools && liveSource && fullText !== undefined && api.documentOutline && supportsCodeNavigation(displayPath)
+  const savePrompt = <div className="code-review-status" role="status">
+    {t("codeReview.checks.reason.unsaved")}
+    {onSaveForTools && !buffer?.error && <Button size="small" disabled={buffer?.saving} onClick={onSaveForTools}>{t("codeReview.edit.save")}</Button>}
+  </div>;
+  const outline = showOutline && unsaved ? savePrompt : showOutline && allowLanguageTools && liveSource && fullText !== undefined && api.documentOutline && supportsCodeNavigation(displayPath)
     ? <CodeReviewOutline locate={locateOutline} onRefresh={onRefresh}
       queryKey={codeReviewKeys.outline(project.id, path, readWorkingTree ? workingTree.dataUpdatedAt : file.dataUpdatedAt, mode)}
       load={async (enable) => {
@@ -227,12 +240,12 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
     : undefined;
   const checkTarget = { path, mode: diff ? "diff" as const : "source" as const, evidence: diff ? evidence : null, indexOnly: diff && indexOnly,
     ...(diff && scope ? { comparison: scope } : {}) };
-  const checkProblem = checkTargetProblem(checkTarget, diff ? after : source, Boolean(dependency))
+  const checkProblem = unsaved ? "unsaved" : largeSource ? "tooLarge" : checkTargetProblem(checkTarget, diff ? after : source, Boolean(dependency))
     ?? (isEslintSource(path) && eslintAvailability !== "enabled" ? eslintAvailability : undefined);
   const matchesCheck = (target: DisplayedCheckTarget["target"]) => target.path === path && target.mode === checkTarget.mode
     && target.evidence === checkTarget.evidence && target.indexOnly === checkTarget.indexOnly && target.comparison === checkTarget.comparison;
   const checkResult = !checkProblem ? checkFiles?.find((item) => item.status === "checked" && matchesCheck(item.target)) : undefined;
-  const safeArrival = arrival && "check" in arrival && !matchesCheck({ ...arrival.check, path }) ? undefined : arrival;
+  const safeArrival = arrival && "check" in arrival && (unsaved || !matchesCheck({ ...arrival.check, path })) ? undefined : arrival;
   const preview = !diff && !safeArrival && markdownView === "preview" ? previewKind : undefined;
   function changeView(next: CodeFileView) {
     if (next === "diff") onModeChange("diff");
@@ -248,9 +261,12 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
   const dock = renderDock(branchReviewKey || previousReview ? undefined : { target: checkTarget, text: readerText, problem: checkProblem }, note);
   const status = renderStatus(noteStatus);
   return <>
+    {largeSource && <div className="code-review-status" role="status">{t("codeReview.file.readOnlyLarge")}</div>}
     {buffer?.error && <div className="code-review-status" role="alert">
       {t(buffer.error === "conflict" ? "codeReview.edit.conflict" : buffer.error === "large" ? "codeReview.edit.large"
         : buffer.error === "displaced" ? "codeReview.edit.displaced" : "codeReview.edit.failed")}
+      {onCompareDisk && <Button size="small" onClick={() => onCompareDisk(buffer.state.doc.toString())}>{t("codeReview.edit.compare")}</Button>}
+      {onSaveAs && <Button size="small" onClick={onSaveAs}>{t("codeReview.edit.saveAs")}</Button>}
       <Button size="small" onClick={() => onCopy(buffer.state.doc.toString())}>{t("codeReview.edit.copy")}</Button>
       <Button size="small" onClick={onRevert}>{t("codeReview.edit.discard")}</Button>
     </div>}
@@ -271,6 +287,7 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       text={preview && buffer ? buffer.state.doc.toString() : readerText} onCopy={onCopy} onRevealInFinder={onRevealInFinder} viewSwitcher={viewSwitcher} heading={heading}
       fallbackCopy={after.state === "missing" && diff ? original : undefined} footer={status} dock={dock} comparison={comparison}
       reviewKey={reviewKey}
+      commentScopeKind={branchReviewKey ? "branch" : undefined}
       readPosition={() => readPosition(positionKey) ?? (lastPosition.current?.key === positionKey ? lastPosition.current.position : undefined)}
       onPosition={(position) => {
         lastPosition.current = { key: positionKey, position };
@@ -281,10 +298,12 @@ export function FileReview({ api, project, path, dependency, change, mode, basel
       outline={inspector} checkResult={buffer?.dirty ? undefined : checkResult} readerRef={readerRef}
       debugSource={liveSource && !diff ? debugSource : undefined}
       wrap={wrap}
-      extensionsApi={dependency ? undefined : extensionsApi} extensions={extensions} projectId={project.id} onSyntaxActivity={onSyntaxActivity}
+      extensionsApi={dependency || largeSource ? undefined : extensionsApi} extensions={extensions} projectId={project.id} onSyntaxActivity={onSyntaxActivity}
       onBack={onBack} arrival={safeArrival} onArrival={onArrival} />
       : <>{heading}<div className="code-review-reader-body">
         <EmptyState className="code-review-placeholder" icon={<ActionIcon name="document" />} title={t(`codeReview.file.${source.state}`)} />
+        {mode === "diff" && source.state === "tooLarge" && !branchReviewKey && !previousReview && scope !== "staged" &&
+          <Button size="small" onClick={() => changeView("source")}>{t("codeReview.file.openSource")}</Button>}
         {inspector}
       </div>{dock}<div className="code-review-reading-status">{status}</div></>}
     {change && !diffAvailable && fullText !== undefined && <p className="code-review-status" role="status">{t("codeReview.diffUnavailable")}</p>}

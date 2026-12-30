@@ -3,6 +3,7 @@ import { Text } from "@codemirror/state";
 import type { Configuration, LintError } from "markdownlint";
 import type { CodeChangeComparison, CodeEslintFinding, CodeExtension, CodeReviewDocument, CodeReviewPlatform, CodeReviewVersion } from "../../platform/code-review";
 import type { ExtensionDiagnostic } from "./code-extension-runtime";
+import { exceedsCodeToolLimit } from "./code-text-limits";
 
 export const reviewDiffConfig: DiffConfig = { scanLimit: 500 };
 export const reviewDiffCollapse = { margin: 4, minSize: 10 };
@@ -27,7 +28,7 @@ export type CheckFinding = {
   range?: CheckRange;
   location: "changed" | "other" | "unknown" | "file";
 };
-export type CheckProblem = "deleted" | "dependency" | "unsupported" | "unreadable" | "binary" | "encoding" | "tooLarge"
+export type CheckProblem = "unsaved" | "deleted" | "dependency" | "unsupported" | "unreadable" | "binary" | "encoding" | "tooLarge"
   | "noEvidence" | "stale" | "config" | "configUnsupported" | "engine" | "timeout" | "extensionEngine"
   | "eslintOffline" | "eslintUnavailable" | "eslintConfig" | "eslintMissing" | "eslintUnsupported" | "eslintNode"
   | "eslintApproval" | "eslintOutput" | "eslintEngine" | "eslintIgnored" | "eslintIndex" | "eslintCancelled";
@@ -54,7 +55,7 @@ export async function contentDigest(text: string) {
 export async function readMarkdownConfig(api: CodeReviewPlatform, projectId: string) {
   const { after } = await api.file(projectId, markdownConfigPath, false).catch(() => { throw new CheckError("config"); });
   if (after.state === "missing") return { digest: null };
-  if (after.state !== "text") throw new CheckError("config");
+  if (after.state !== "text" || exceedsCodeToolLimit(after.text)) throw new CheckError("config");
   const text = normalizeReviewText(after.text);
   let parsed: unknown;
   try { parsed = JSON.parse(text); }

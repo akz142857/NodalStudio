@@ -22,7 +22,8 @@ export interface TerminalEvidenceMeta {
 export interface CodeReviewBatchMeta {
   reviewKey: string;
   worktreePath?: string | null;
-  changesView: "local" | "branch";
+  changesView: "local" | "branch" | "pr";
+  comparisonLabel?: string;
   headSha?: string | null;
   diffFingerprint?: string | null;
   commentIds: string[];
@@ -293,6 +294,7 @@ export function formatAttachmentsForPrompt(attachments: readonly AgentDraftAttac
       sections.push(`### ${item.title}\n\n${metaLine}${fence}text\n${body}\n${fence}`);
     } else if (item.kind === "code_review_batch") {
       const metaParts: string[] = [];
+      if (item.meta.comparisonLabel) metaParts.push(`Review: ${inlineEvidence(item.meta.comparisonLabel)}`);
       if (item.meta.worktreePath) metaParts.push(`Worktree: \`${item.meta.worktreePath}\``);
       if (item.meta.headSha) metaParts.push(`HEAD: \`${item.meta.headSha.slice(0, 10)}\``);
       if (item.meta.staleCount > 0) metaParts.push(`Stale comments excluded/flagged: ${item.meta.staleCount}`);

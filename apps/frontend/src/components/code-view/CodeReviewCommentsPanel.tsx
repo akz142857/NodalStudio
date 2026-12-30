@@ -1,14 +1,17 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import type { CodeReviewAgentHandoffPayload } from "../agents/agent-draft-attachments";
 import { CodeFileIcon } from "./CodeFileIcon";
+import type { CodeEditStore } from "./code-edit-store";
 import {
   deleteLineComment,
   isLineCommentOpen,
   lineCommentStatus,
+  relocateLineComment,
   setLineCommentStatus,
+  unknownReviewSource,
   type LineComment,
 } from "./code-review-line-comments";
 import {
@@ -36,6 +39,10 @@ export function CodeReviewCommentsPanel({
   worktreePath,
   changesView = "local",
   headSha,
+  legacyComments,
+  originLabel,
+  readLines,
+  editStore,
   onOpenLineComment,
   onOpenReviewNote,
   onOpenFile,
@@ -47,9 +54,13 @@ export function CodeReviewCommentsPanel({
   reviewNotes: readonly ProjectReviewNoteEntry[];
   lineCommentsByPath: Record<string, LineComment[]>;
   worktreePath?: string | null;
-  changesView?: "local" | "branch";
+  changesView?: "local" | "branch" | "pr";
   headSha?: string | null;
-  onOpenLineComment: (path: string, line: number) => void;
+  legacyComments: readonly string[];
+  originLabel?: string;
+  readLines: (path: string) => Promise<readonly string[] | undefined>;
+  editStore?: CodeEditStore;
+  onOpenLineComment: (path: string, line: number, comment: LineComment) => void;
   onOpenReviewNote: (path: string) => void;
   onOpenFile: (path: string) => void;
   onCopy: (text: string, notice?: string) => void;
@@ -127,9 +138,51 @@ export function CodeReviewCommentsPanel({
     [visibleGroups],
   );
 
-  function buildCommentsMarkdown(): string {
+  const sequence = useRef(0);
+  const [stale, setStale] = useState<string>();
+  const [positions, setPositions] = useState<Map<string, number>>(new Map());
+  useLayoutEffect(() => () => { sequence.current++; }, [visibleGroups, headSha, reviewKey, worktreePath]);
+
+  // Re-read the exact comparison at action time. Never forward an incomplete batch.
+  async function verify(groups: readonly FileReviewGroup[], action: "jump" | "copy" | "agent" | "copyOne") {
+    const request = ++sequence.current;
+    const verified = new Map<string, number>();
+    const bufferAt = (path: string) => editStore?.snapshot().get(path);
+    const snapshots = groups.map(({ path }) => ({ path, doc: bufferAt(path)?.state.doc }));
+    setStale(undefined);
+    for (const { path, comments } of groups) {
+      if (!comments.length) continue;
+      const buffer = bufferAt(path);
+      const lines = buffer?.dirty ? buffer.state.doc : await readLines(path).catch(() => undefined);
+      if (request !== sequence.current) return;
+      for (const item of comments) {
+        const match = lines && relocateLineComment(item, lines);
+        if (!match || match.status === "stale" || (action !== "jump" && unknownReviewSource(item))) {
+          setStale(`${path}:${item.line}`);
+          return;
+        }
+        verified.set(item.id, match.line);
+      }
+    }
+    // Earlier paths can change while later reads are pending, even during autosave.
+    for (const { path, doc } of snapshots) {
+      const current = bufferAt(path);
+      if (current?.state.doc !== doc || (action === "agent" && (current?.dirty || current?.saving))) {
+        setStale(path);
+        return;
+      }
+    }
+    setPositions(previous => new Map([...previous, ...verified]));
+    const { path, comments } = groups[0];
+    if (action === "jump" || action === "copyOne") {
+      const item = comments[0];
+      const line = verified.get(item.id)!;
+      if (action === "jump") onOpenLineComment(path, line, item);
+      else onCopy(`${path}:${line} — ${item.text}`);
+      return;
+    }
     const sections: string[] = [];
-    for (const group of visibleGroups) {
+    for (const group of groups) {
       const lines: string[] = [`### \`${group.path}\``];
       if (group.reviewNote) {
         const statusLabel = t(`codeReview.${group.reviewNote.latest.status}`);
@@ -137,24 +190,15 @@ export function CodeReviewCommentsPanel({
         lines.push(`- [${statusLabel}] ${noteText || t("codeReview.commentsPanel.noNoteText")}`);
       }
       for (const comment of group.comments) {
-        lines.push(`- \`${group.path}:${comment.line}\`: ${comment.text}`);
+        lines.push(`- \`${group.path}:${verified.get(comment.id)}\`: ${comment.text}`);
       }
       sections.push(lines.join("\n"));
     }
-    return sections.join("\n\n");
-  }
-
-  function copyAllAsMarkdown() {
-    if (!visibleGroups.length) return;
-    onCopy(
-      buildCommentsMarkdown(),
-      t("codeReview.commentsPanel.copiedAll", { count: visibleCount }),
-    );
-  }
-
-  function sendAllToAgent() {
-    if (!visibleGroups.length || (!onSendAttachmentToAgent && !onSendToAgent)) return;
-    const markdown = buildCommentsMarkdown();
+    const markdown = sections.join("\n\n");
+    if (action === "copy") {
+      onCopy(markdown, t("codeReview.commentsPanel.copiedAll", { count: visibleCount }));
+      return;
+    }
     const prompt = `${t("codeReview.commentsPanel.agentPromptLead", { count: visibleCount })}\n\n${markdown}`;
     const notice = t("codeReview.commentsPanel.sentToAgent", { count: visibleCount });
     if (onSendAttachmentToAgent) {
@@ -175,10 +219,11 @@ export function CodeReviewCommentsPanel({
             reviewKey,
             worktreePath: worktreePath ?? null,
             changesView,
+            comparisonLabel: originLabel,
             headSha: headSha ?? null,
             commentIds,
             filePaths,
-            staleCount: 0,
+            staleCount: commentIds.length - verified.size,
           },
         },
         prompt,
@@ -206,8 +251,8 @@ export function CodeReviewCommentsPanel({
   return (
     <section className="code-comments-panel" aria-label={title}>
       <header className="code-review-header">
-        {(worktreePath || headSha) && <code className="code-comments-origin" title={[worktreePath, headSha].filter(Boolean).join(" · ")}>
-          {worktreePath?.split(/[\\/]/).filter(Boolean).at(-1)}{headSha ? ` @ ${headSha.slice(0, 8)}` : ""}
+        {(worktreePath || headSha || originLabel) && <code className="code-comments-origin" title={[originLabel, worktreePath, headSha].filter(Boolean).join(" · ")}>
+          {originLabel ?? worktreePath?.split(/[\\/]/).filter(Boolean).at(-1)}{headSha ? ` @ ${headSha.slice(0, 8)}` : ""}
         </code>}
         <div className="code-review-header-actions" role="group" aria-label={t("codeReview.panelActions", { name: title })}>
           {(onSendAttachmentToAgent || onSendToAgent) && (
@@ -216,7 +261,7 @@ export function CodeReviewCommentsPanel({
               className="code-review-tool"
               label={t("codeReview.commentsPanel.sendToAgent")}
               disabled={visibleCount === 0}
-              onClick={sendAllToAgent}
+              onClick={() => void verify(visibleGroups, "agent")}
             />
           )}
           <IconButton
@@ -224,7 +269,7 @@ export function CodeReviewCommentsPanel({
             className="code-review-tool"
             label={t("codeReview.commentsPanel.copyAll")}
             disabled={visibleCount === 0}
-            onClick={copyAllAsMarkdown}
+            onClick={() => void verify(visibleGroups, "copy")}
           />
         </div>
       </header>
@@ -256,6 +301,11 @@ export function CodeReviewCommentsPanel({
         </div>
       )}
       <div className="code-comments-body">
+        {stale && <p role="alert" className="code-review-status">{t("codeReview.commentsPanel.stale", { path: stale })}</p>}
+        {legacyComments.length > 0 && <details className="code-review-status">
+          <summary>{t("codeReview.commentsPanel.legacy", { count: legacyComments.length })}</summary>
+          {legacyComments.map((text, index) => <p key={index}>{text}</p>)}
+        </details>}
         {allGroups.length === 0 ? (
           <div className="code-comments-empty">
             <p className="code-comments-empty-title">{t("codeReview.commentsPanel.empty")}</p>
@@ -332,9 +382,12 @@ export function CodeReviewCommentsPanel({
                           <button
                             type="button"
                             className="code-comments-item-button"
-                            onClick={() => onOpenLineComment(group.path, comment.line)}
+                            onClick={() => void verify([{ path: group.path, comments: [comment] }], "jump")}
                           >
-                            <span className="code-comments-line-tag">{`L${comment.line}`}</span>
+                            <span className="code-comments-line-tag">{`L${positions.get(comment.id) ?? comment.line}`}</span>
+                            {unknownReviewSource(comment)
+                              ? <span className="code-comments-kind-tag">{t("codeReview.commentsPanel.unknownSource")}</span>
+                              : !comment.lineText && <span className="code-comments-kind-tag">{t("codeReview.commentsPanel.unverified")}</span>}
                             {commentLifecycle !== "open" && (
                               <span className="code-comments-lifecycle-tag" data-lifecycle={commentLifecycle}>
                                 {t(commentLifecycle === "committed" ? "codeReview.commentsPanel.statusCommitted" : "codeReview.commentsPanel.statusResolved")}
@@ -355,7 +408,7 @@ export function CodeReviewCommentsPanel({
                               icon="copy"
                               className="code-review-tool"
                               label={t("codeReview.copy")}
-                              onClick={() => onCopy(`${group.path}:${comment.line} — ${comment.text}`)}
+                              onClick={() => void verify([{ path: group.path, comments: [comment] }], "copyOne")}
                             />
                             <IconButton
                               icon="trash"

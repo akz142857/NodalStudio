@@ -7,6 +7,7 @@ import { docs, type TaskSource } from "../../platform/docs";
 import { resolveCodeProjectRepoKey } from "../../platform/code-review";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { projectMutationScope } from "../code-view/use-startup-project";
+import { changeCodeProject, isCodeWorkBlocked } from "../code-view/code-project-change";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
@@ -64,7 +65,7 @@ export function DocTransfer({ source: initial, close }: { source: DocSource; clo
         uniqueLink(associations.projects) !== candidate
       )
         throw new Error("changed");
-      const opened = await library.open(project.id);
+      const opened = await changeCodeProject(() => library.open(project.id));
       await client.cancelQueries({ queryKey: codeReviewKeys.current, exact: true });
       client.setQueryData(codeReviewKeys.current, opened);
       void client.invalidateQueries({ queryKey: codeReviewKeys.projects });
@@ -73,7 +74,7 @@ export function DocTransfer({ source: initial, close }: { source: DocSource; clo
     },
     onMutate: () => setError(""),
     onSuccess: bind,
-    onError: () => setError(t("docs.changed")),
+    onError: error => setError(t(isCodeWorkBlocked(error) ? "codeReview.edit.pending" : "docs.changed")),
   });
   const stale = !restore.isPending && (bridge.repo ?? "") !== source.repo;
   const locked = busy || restore.isPending;

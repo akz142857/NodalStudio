@@ -20,6 +20,10 @@ use std::{
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
+pub(crate) fn trash_entry(dir: &cap_std::fs::Dir, root: &Path, path: &str) -> Result<(), String> {
+    files::change(dir, root, path, None)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Grant {
     id: Uuid,

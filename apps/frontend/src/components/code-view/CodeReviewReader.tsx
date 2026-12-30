@@ -1,4 +1,5 @@
 import type { CodeEditStore } from "./code-edit-store";
+import { codeProjectChanging } from "./code-project-change";
 import { FileReaderToolbar } from "./FileReaderToolbar";
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from "react";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
@@ -24,7 +25,7 @@ import { codeFileType, fileExtension } from "./code-review-file-types";
 import { createCodeFindPanel, replaceKeys } from "./code-review-find";
 import { codeReferenceHighlights } from "./code-review-references";
 import { diffHunkNavigationExtension, diskUpdateDecorations, sourceChangeDecorations, sourceChanges, type SourceChange } from "./code-review-source-changes";
-import { addLineComment, deleteLineComment, LINE_COMMENTS_CHANGED_EVENT, loadLineComments, type LineComment } from "./code-review-line-comments";
+import { addLineComment, deleteLineComment, LINE_COMMENTS_CHANGED_EVENT, loadLineComments, relocateLineComment, unknownReviewSource, type LineComment } from "./code-review-line-comments";
 import { lineCommentExtension } from "./code-review-line-comment-extension";
 import { trackReaderScopes, type ReaderScope } from "./code-review-sticky-scroll";
 import { pythonDebugSourceExtension, type PythonDebugSource } from "./python-debug-source";
@@ -53,6 +54,7 @@ const vsixMarks: Record<string, Decoration> = {
   function: Decoration.mark({ class: "cm-vsix-variable" }),
 };
 const sourcePairing = [closeBrackets(), keymap.of(closeBracketsKeymap)];
+const protectProjectSwitch = EditorState.changeFilter.of(() => !codeProjectChanging());
 const readerSearchKeys: readonly KeyBinding[] = [
   { key: "Ctrl-g", scope: "editor search-panel", run: openLinePrompt },
   ...replaceKeys,
@@ -155,7 +157,9 @@ function readerPhrases(t: Translate) {
   });
 }
 
-export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, readerRef, wrap = false }: {
+export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, readerRef, wrap = false, recovered, actions }: {
+  recovered?: boolean;
+  actions?: ReactNode;
   title: string;
   text: string;
   onEdit: (text: string) => void;
@@ -186,6 +190,7 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
       parent: host.current,
       doc: draft.current.text,
       extensions: [
+        protectProjectSwitch,
         attrsSlot.of(EditorView.contentAttributes.of({ "aria-label": draft.current.title, role: "textbox", spellcheck: "false" })),
         phrasesSlot.of(readerPhrases(draft.current.t)), wrapping.current.of([]), sourceTheme, vscodeSelection(), codeColumnSelection, sourcePairing, lineNumbers(), history(),
         highlightActiveLine(), highlightActiveLineGutter(),
@@ -212,8 +217,9 @@ export function CodeReviewDraft({ title, text, onEdit, outline, dock, footer, re
   }, [t, title, wrap]);
   return <>
     <div className="code-review-reader-toolbar">
-      <div className="code-review-reader-context"><span className="code-review-status-context">{t("codeReview.draftSession")}</span></div>
+      <div className="code-review-reader-context"><span className="code-review-status-context">{t(recovered ? "codeReview.edit.recovered" : "codeReview.draftSession")}</span></div>
       <div className="code-review-reader-actions" role="group" aria-label={t("codeReview.readerActions")}>
+        {actions}
         <IconButton icon="search" className="code-review-tool" data-code-find="" label={t("codeReview.find")}
           onClick={() => { if (editor.current) openSearchPanel(editor.current); }} />
       </div>
@@ -239,7 +245,7 @@ export interface ReadingPosition {
   scroll: ReturnType<EditorView["scrollSnapshot"]>;
 }
 
-export type DefinitionArrival = { position: CodeDefinitionPosition; match?: string } | { viewport: ReadingPosition }
+export type DefinitionArrival = { position: CodeDefinitionPosition; match?: string; comment?: Pick<LineComment, "line" | "lineText"> } | { viewport: ReadingPosition }
   | { check: { mode: "diff" | "source"; evidence: string | null; indexOnly: boolean; text: string; range?: CheckRange } };
 
 export interface DefinitionGesture {
@@ -343,7 +349,7 @@ function ReaderBreakpoint({ caret, source }: { caret: Caret; source: PythonDebug
 }
 
 export function CodeReviewReader({ path, text, edit, original, sourceBaseline, sourceFileChange, diskBaseline, onCopy, onRevealInFinder, viewSwitcher, heading, fallbackCopy, footer, dock, comparison, readPosition, onPosition,
-  onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false, lineCommentsEnabled = true }: {
+  onDefinition, onReferences, onBack, arrival, onArrival, outline, checkResult, projectId = "", reviewKey, commentScopeKind, extensionsApi, extensions = noExtensions, onSyntaxActivity, readerRef, debugSource, wrap = false, lineCommentsEnabled = true }: {
   path: string;
   text: string;
   edit?: { store: CodeEditStore; version: string; onFirstChange?: () => void };
@@ -370,6 +376,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
   checkResult?: CheckedFile;
   projectId?: string;
   reviewKey?: string;
+  commentScopeKind?: "pr" | "branch";
   extensionsApi?: CodeExtensionPlatform;
   extensions?: CodeExtension[];
   onSyntaxActivity?: (path: string, activity: ExtensionActivity) => void;
@@ -401,6 +408,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     items: lineCommentsEnabled ? loadLineComments(commentScope, path) : noLineComments,
   }));
   const currentCommentKey = `${commentScope}\0${path}`;
+  const [staleCopy, setStaleCopy] = useState<{ key: string; line: number }>();
   useEffect(() => {
     if (!lineCommentsEnabled) return;
     const sync = () => setCommentState({ key: currentCommentKey, items: loadLineComments(commentScope, path) });
@@ -484,7 +492,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
     });
     const extensions: Extension[] = [
       EditorState.readOnly.of(!editable),
-      ...(store ? [history(), sourcePairing, EditorView.domEventHandlers({
+      ...(store ? [protectProjectSwitch, history(), sourcePairing, EditorView.domEventHandlers({
         compositionstart: () => store.setComposing(path, true),
         compositionend: () => store.setComposing(path, false),
       })] : []),
@@ -623,7 +631,7 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
           onOpenComposer: (line) => setComposerState({ key: currentCommentKey, line }),
           onCloseComposer: () => setComposerState({ key: currentCommentKey, line: null }),
           onSubmitComment: (line, body) => {
-            const scope = normalizedOriginal !== undefined ? "worktree" : "file_bookmark";
+            const scope = commentScopeKind ?? (normalizedOriginal !== undefined ? "worktree" : "file_bookmark");
             const lineText = line <= view.state.doc.lines ? view.state.doc.line(line).text : undefined;
             const next = addLineComment(commentScope, path, line, body, scope, { lineText });
             setCommentState({ key: currentCommentKey, items: next });
@@ -633,11 +641,16 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
             const next = deleteLineComment(commentScope, path, id);
             setCommentState({ key: currentCommentKey, items: next });
           },
-          onCopyComment: (comment) => onCopy(`${path}:${comment.line} — ${comment.text}`),
+          onCopyComment: (comment) => {
+            const match = relocateLineComment(comment, view.state.doc);
+            if (match.status === "stale" || unknownReviewSource(comment)) return setStaleCopy({ key: currentCommentKey, line: comment.line });
+            setStaleCopy(undefined);
+            onCopy(`${path}:${match.line} — ${comment.text}`);
+          },
         }),
       ),
     });
-  }, [canNavigate, commentScope, composerLine, currentCommentKey, definitionAt, doc, highlightsAvailable, language, lineComments, lineCommentsEnabled, normalizedOriginal, normalizedText, onCopy, path, t]);
+  }, [canNavigate, commentScope, commentScopeKind, composerLine, currentCommentKey, definitionAt, doc, highlightsAvailable, language, lineComments, lineCommentsEnabled, normalizedOriginal, normalizedText, onCopy, path, t]);
 
   useLayoutEffect(() => {
     const view = editor.current;
@@ -689,6 +702,14 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
         view.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
       }
     } else {
+      // The sidebar read and the editor load may resolve against different revisions.
+      if (arrival.comment) {
+        const verified = relocateLineComment(arrival.comment, doc);
+        if (verified.status === "stale" || verified.line !== arrival.position.line + 1) {
+          onArrival?.(false);
+          return;
+        }
+      }
       const line = doc.line(Math.min(arrival.position.line + 1, doc.lines));
       const offset = Math.min(line.from + arrival.position.character, line.to);
       const end = Math.min(offset + (arrival.match?.length ?? 0), line.to);
@@ -763,6 +784,9 @@ export function CodeReviewReader({ path, text, edit, original, sourceBaseline, s
         </div>}
         {debugSource && <ReaderBreakpoint caret={caret} source={debugSource} />}
     </FileReaderToolbar>
+    {staleCopy?.key === currentCommentKey && <p role="alert" className="code-review-status">
+      {t("codeReview.commentsPanel.stale", { path: `${path}:${staleCopy.line}` })}
+    </p>}
     <div className="code-review-reader-body">
       <div className="code-review-reader-frame">
         <div className="code-review-reader-host ds-editor-frame" ref={host}

@@ -20,6 +20,7 @@ import {
   type AgentPresenceStore,
 } from "./agent-presence-store";
 import { usePremountAgentAwareness } from "./state/use-premount-agent-awareness";
+import type { Receipt } from "./agent-handoff";
 import { worktreePathKey, worktreeReasons, type ManagedWorktreeItem } from "./managed-worktree-items";
 import "./topbar-agent-hub.css";
 
@@ -39,11 +40,13 @@ export interface TopbarAgentHubProps {
   managedWorktrees?: readonly ManagedWorktreeItem[];
   onInspectWorktrees?: (path: string | null) => void;
   onRefreshWorktrees?: () => void;
+  onBeginDispatch?: (label: string) => (state: Receipt["state"]) => void;
   onDispatchFallback?: (input: {
     roleId: string;
     prompt: string;
     switchToAgents: boolean;
-  }) => void;
+    onRejected: () => void;
+  }) => boolean;
 }
 
 const DEFAULT_FALLBACK_AVATARS: readonly AgentAvatarPortraitId[] = [
@@ -61,6 +64,7 @@ export function TopbarAgentHub({
   managedWorktrees = [],
   onInspectWorktrees,
   onRefreshWorktrees,
+  onBeginDispatch,
   onDispatchFallback,
 }: TopbarAgentHubProps) {
   const { t } = useI18n();
@@ -107,7 +111,7 @@ export function TopbarAgentHub({
     DEFAULT_FALLBACK_AVATARS,
   );
   const [customTarget, setCustomTarget] = useState<{ scopeKey: string; memberId: string } | null>(null);
-  const [quickPrompt, setQuickPrompt] = useState("");
+  const [quickDrafts, setQuickDrafts] = useState<Record<string, string>>({});
   const [dismissedChipIds, setDismissedChipIds] = useState<Record<string, boolean>>({});
   const [decisionReplies, setDecisionReplies] = useState<Record<string, string>>({});
 
@@ -130,6 +134,12 @@ export function TopbarAgentHub({
     () => members.find((m) => m.id === selectedTargetId) ?? members[0] ?? null,
     [members, selectedTargetId],
   );
+  const originRepoKey = projectRepoKey ?? selectedTargetMember?.repoKey;
+  const quickDraftKey = JSON.stringify([originRepoKey, selectedTargetId]);
+  const quickPrompt = quickDrafts[quickDraftKey] ?? "";
+  function setQuickPrompt(text: string) {
+    setQuickDrafts(current => ({ ...current, [quickDraftKey]: text }));
+  }
 
   function handleSelectDispatchTarget(memberId: string) {
     setCustomTarget({ scopeKey: squadScopeKey, memberId });
@@ -318,20 +328,36 @@ export function TopbarAgentHub({
       : "";
     const composed = `${contextHeader}${trimmed}`;
     const targetId = selectedTargetId || members[0]?.id || LEAD_AGENT_ID;
+    const restorePrompt = () => {
+      // Preserve edits made while preflight was pending, even if the user switched targets.
+      setQuickDrafts(current => ({ ...current, [quickDraftKey]: [quickPrompt, current[quickDraftKey]].filter(Boolean).join("\n\n") }));
+    };
     if (actions.dispatchQuickPrompt) {
+      const report = onBeginDispatch?.(selectedTargetMember?.label ?? t("agentsWorkspace.leadAgent"));
+      let started = false;
+      setQuickPrompt("");
       actions.dispatchQuickPrompt({
         roleId: targetId,
+        originRepoKey,
         prompt: composed,
         switchToAgents,
+        onDispatchStatus(state) {
+          report?.(state);
+          if (state === "started") started = true;
+          if (!started && (state === "failed" || state === "rejected")) {
+            restorePrompt();
+          }
+        },
       });
-    } else if (onDispatchFallback) {
-      onDispatchFallback({
+    } else {
+      if (!onDispatchFallback?.({
         roleId: targetId,
         prompt: composed,
         switchToAgents,
-      });
+        onRejected: restorePrompt,
+      })) return;
+      setQuickPrompt("");
     }
-    setQuickPrompt("");
     setOpen(false);
   }
 

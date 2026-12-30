@@ -29,6 +29,19 @@ const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_ACCEPT_JSON: &str = "application/vnd.github+json";
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostPrCommentInput {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+    pub expected_base_sha: String,
+    pub expected_head_sha: String,
+    pub body: String,
+    pub account_id: Option<String>,
+}
+
 /// Detects hidden HTML comments (`<!--`) in untrusted GitHub issue/PR/comment markdown bodies.
 pub fn has_hidden_html_comments(text: &str) -> bool {
     text.contains("<!--")
@@ -1229,34 +1242,78 @@ impl<'a> GitHubClient<'a> {
         })
     }
 
-    /// Posts a summary comment on a pull request or issue (`POST /repos/{owner}/{repo}/issues/{number}/comments`).
+    /// Re-read both commits on the same account without consulting the detail cache.
+    /// GitHub issue comments have no atomic compare-and-post operation.
     ///
     /// # Errors
-    /// Returns a structured GitHub error if validation fails or GitHub rejects the comment.
+    /// Rejects missing or changed revisions, offline transitions and HTTP errors.
     pub async fn post_pr_summary_comment(
         &self,
-        host: &str,
-        owner: &str,
-        repo: &str,
-        number: u64,
-        comment_body: &str,
+        input: &PostPrCommentInput,
         token: &Zeroizing<String>,
+        ensure_online: impl FnOnce() -> Result<(), String>,
     ) -> Result<GitHubCommentItem, String> {
-        let clean_host = normalize_host(host)?;
-        let clean_owner = validate_repo_segment(owner, "owner")?;
-        let clean_repo = validate_repo_segment(repo, "repository")?;
-        if number == 0 {
-            return Err(github_err(ERR_VALIDATION, "PR number must be positive."));
-        }
-        if comment_body.trim().is_empty() {
-            return Err(github_err(ERR_VALIDATION, "Comment body cannot be empty."));
+        let clean_host = normalize_host(&input.host)?;
+        let clean_owner = validate_repo_segment(&input.owner, "owner")?;
+        let clean_repo = validate_repo_segment(&input.repo, "repository")?;
+        let number = input.number;
+        let comment_body = &input.body;
+        if number == 0
+            || comment_body.trim().is_empty()
+            || valid_head_sha(Some(&input.expected_base_sha)).is_none()
+            || valid_head_sha(Some(&input.expected_head_sha)).is_none()
+        {
+            return Err(github_err(
+                ERR_VALIDATION,
+                "A PR, both revisions and a comment are required.",
+            ));
         }
 
+        let pr_url = self.build_api_url(
+            &clean_host,
+            &format!("/repos/{clean_owner}/{clean_repo}/pulls/{number}"),
+            &[],
+        )?;
+        let response = self
+            .http
+            .get(pr_url)
+            .header("Accept", GITHUB_ACCEPT_JSON)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header("Cache-Control", "no-cache")
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_bounded_text(response).await?;
+        if !status.is_success() {
+            return Err(map_github_http_error(status, &headers, &body, &clean_host));
+        }
+        let pr: Value = serde_json::from_str(&body)
+            .map_err(|_| github_err(ERR_NETWORK, "GitHub returned invalid PR response JSON."))?;
+        let full_name = format!("{clean_owner}/{clean_repo}");
+        if pr.get("number").and_then(Value::as_u64) != Some(number)
+            || !pr
+                .pointer("/base/repo/full_name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(&full_name))
+            || pr.pointer("/base/sha").and_then(Value::as_str) != Some(&input.expected_base_sha)
+            || pr.pointer("/head/sha").and_then(Value::as_str) != Some(&input.expected_head_sha)
+        {
+            return Err(github_err(
+                "git_branch_head_changed",
+                "The reviewed PR changed. Refresh and review again.",
+            ));
+        }
+
+        ensure_online()?;
         let url = self.build_api_url(
             &clean_host,
             &format!("/repos/{clean_owner}/{clean_repo}/issues/{number}/comments"),
             &[],
         )?;
+        let uncertain = || github_err("comment_unconfirmed", "Check the PR before posting again.");
         let response = self
             .http
             .post(url)
@@ -1266,26 +1323,19 @@ impl<'a> GitHubClient<'a> {
             .json(&json!({ "body": comment_body }))
             .send()
             .await
-            .map_err(map_reqwest_error)?;
+            .map_err(|_| uncertain())?;
 
         let status = response.status();
+        if status.is_server_error() {
+            return Err(uncertain());
+        }
         let headers = response.headers().clone();
-        let body = read_bounded_text(response).await?;
+        let body = read_bounded_text(response).await.map_err(|_| uncertain())?;
         if !status.is_success() {
             return Err(map_github_http_error(status, &headers, &body, &clean_host));
         }
-        let parsed: Value = serde_json::from_str(&body).map_err(|_| {
-            github_err(
-                ERR_NETWORK,
-                "GitHub returned invalid comment response JSON.",
-            )
-        })?;
-        parse_comment_item(&parsed, false).ok_or_else(|| {
-            github_err(
-                ERR_NETWORK,
-                "GitHub returned an unexpected comment payload.",
-            )
-        })
+        let parsed: Value = serde_json::from_str(&body).map_err(|_| uncertain())?;
+        parse_comment_item(&parsed, false).ok_or_else(uncertain)
     }
 
     /// Starts the GitHub `OAuth` Device Authorization Flow (`POST /login/device/code`).
@@ -3169,6 +3219,58 @@ mod tests {
             .unwrap_err();
         assert!(rl_err.starts_with("rate_limited::"));
         assert!(rl_err.contains("60s"));
+    }
+
+    #[tokio::test]
+    async fn summary_rechecks_both_revisions_before_posting() {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&posts);
+        let base = spawn_mock_server(Arc::new(move |method, path, raw| {
+            if method == "GET" && path.trim_end_matches('?') == "/repos/org/app/pulls/77" {
+                assert!(raw.to_lowercase().contains("cache-control: no-cache"));
+                return (200, vec![], json!({
+                    "number":77, "base":{"sha":"abcd","repo":{"full_name":"org/app"}}, "head":{"sha":"1234"}
+                }).to_string());
+            }
+            if method == "POST" && path.trim_end_matches('?') == "/repos/org/app/issues/77/comments" {
+                hits.fetch_add(1, Ordering::SeqCst);
+                return (201, vec![], json!({"id": 10, "body": "summary"}).to_string());
+            }
+            (500, vec![], "{}".into())
+        })).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = GitHubClient::with_base_overrides(&http, &base, &base);
+        let token = Zeroizing::new("test".to_owned());
+        for (number, expected_base, expected_head) in [
+            (77, "abcd", ""),
+            (77, "ffff", "1234"),
+            (77, "abcd", "4321"),
+            (78, "abcd", "1234"),
+            (77, "abcd", "1234"),
+        ] {
+            let result = client
+                .post_pr_summary_comment(
+                    &PostPrCommentInput {
+                        host: "github.com".into(),
+                        owner: "org".into(),
+                        repo: "app".into(),
+                        number,
+                        expected_base_sha: expected_base.into(),
+                        expected_head_sha: expected_head.into(),
+                        body: "summary".into(),
+                        account_id: None,
+                    },
+                    &token,
+                    || Ok(()),
+                )
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                (number, expected_base, expected_head) == (77, "abcd", "1234"),
+                "{result:?}"
+            );
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

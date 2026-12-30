@@ -7,6 +7,7 @@ import { isKeyboardComposing } from "../keyboard-composition";
 import { useI18n } from "../../i18n";
 import type {
   CodeContentSearchOptions,
+  CodeSearchSkipped,
   CodeDefinitionPosition,
   CodeReviewPlatform,
   CodeSearchMatch,
@@ -326,6 +327,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
     files: { path: string; matches: CodeSearchMatch[] }[];
     done: boolean;
     limited: boolean;
+    skipped?: CodeSearchSkipped;
     error: string | null;
   }>({ runId: 0, runKey: "", queryScope: "", files: [], done: false, limited: false, error: null });
 
@@ -360,6 +362,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
           files: prev.runId === runId ? prev.files : [],
           done: true,
           limited: event.limited,
+          skipped: event.skipped,
           error: null,
         }));
       }
@@ -501,6 +504,7 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
     })
     : t("codeReview.contentEmpty");
 
+  const skipped = streamSearch ? streamState.skipped : content.data?.skipped;
   const limited = isQuerySynced && !isSearching && (streamSearch ? (streamMatchesRun && streamState.limited) : Boolean(content.data?.limited));
   const hasFilters = Boolean(include.trim() || exclude.trim());
   const filtersVisible = showFilters;
@@ -597,6 +601,8 @@ export function CodeContentSearch({ api, projectId, query, onQuery, inPopup = fa
     </div>
     <div className="code-quick-open-status" role={searchError ? "alert" : "status"} data-error={Boolean(searchError) || undefined} hidden={!contentStatus}>
       {contentStatus}
+      {limited && skipped && (skipped.tooLarge > 0 || skipped.unreadable > 0) &&
+        <div>{t("codeReview.contentSkipped", { tooLarge: skipped.tooLarge, unreadable: skipped.unreadable })}</div>}
       {limited && <div title={t("codeReview.contentLimited")}>{t(inPopup ? "codeReview.contentLimited" : "codeReview.contentPartial")}</div>}
     </div>
     {contextMenu.surface}

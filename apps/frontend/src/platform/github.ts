@@ -13,6 +13,7 @@ export type GitHubErrorCode =
   | "not_found"
   | "rate_limited"
   | "network"
+  | "comment_unconfirmed"
   | "offline"
   | "validation"
   | "oauth_unconfigured"
@@ -247,6 +248,8 @@ export interface PrDiffFileEntry {
 }
 
 export interface PrDiffSummary {
+  totalFiles?: number;
+  limited?: boolean;
   baseSha: string;
   headSha: string;
   mergeBaseSha: string;
@@ -329,6 +332,8 @@ export interface CreateDraftPrInput {
 }
 
 export interface PostPrCommentInput {
+  expectedBaseSha: string;
+  expectedHeadSha: string;
   host: string;
   owner: string;
   repo: string;
@@ -350,6 +355,7 @@ const KNOWN_ERROR_CODES = new Set<GitHubErrorCode>([
   "not_found",
   "rate_limited",
   "network",
+  "comment_unconfirmed",
   "offline",
   "validation",
   "oauth_unconfigured",

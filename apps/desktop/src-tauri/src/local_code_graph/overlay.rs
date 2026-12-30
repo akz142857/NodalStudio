@@ -250,9 +250,18 @@ pub(crate) fn collect_dirty_files(repo: &git2::Repository) -> DirtyWorktreeScan 
     // 1. HEAD tree -> index (staged changes)
     let mut index_opts = DiffOptions::new();
     index_opts.ignore_submodules(true).skip_binary_check(true);
-    let head_tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+    let mut partial = false;
+    let head_tree = match repo.head().and_then(|head| head.peel_to_tree()) {
+        Ok(tree) => Some(tree),
+        Err(err) => {
+            partial = err.code() != git2::ErrorCode::UnbornBranch;
+            None
+        }
+    };
     if let Ok(diff) = repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut index_opts)) {
-        record_diff_deltas(&diff, &mut merged);
+        partial |= record_diff_deltas(&diff, &mut merged);
+    } else {
+        partial = true;
     }
 
     // 2. index -> workdir (unstaged + untracked changes)
@@ -263,11 +272,13 @@ pub(crate) fn collect_dirty_files(repo: &git2::Repository) -> DirtyWorktreeScan 
         .include_untracked(true)
         .recurse_untracked_dirs(true);
     if let Ok(diff) = repo.diff_index_to_workdir(None, Some(&mut workdir_opts)) {
-        record_diff_deltas(&diff, &mut merged);
+        partial |= record_diff_deltas(&diff, &mut merged);
+    } else {
+        partial = true;
     }
 
     let total_dirty_files = merged.len();
-    let truncated = total_dirty_files > MAX_OVERLAY_FILES;
+    let truncated = partial || total_dirty_files > MAX_OVERLAY_FILES;
     let files = merged.into_iter().take(MAX_OVERLAY_FILES).collect();
 
     DirtyWorktreeScan {
@@ -277,48 +288,39 @@ pub(crate) fn collect_dirty_files(repo: &git2::Repository) -> DirtyWorktreeScan 
     }
 }
 
-fn record_diff_deltas(diff: &git2::Diff<'_>, out: &mut BTreeMap<String, DirtyFileKind>) {
+// Return whether any changed path could not be represented in the overlay.
+fn record_diff_deltas(diff: &git2::Diff<'_>, out: &mut BTreeMap<String, DirtyFileKind>) -> bool {
+    let mut partial = false;
     for delta in diff.deltas() {
-        let status = delta.status();
-        match status {
-            Delta::Deleted => {
-                if let Some(old_path) = delta.old_file().path().and_then(normalize_rel_path)
-                    && is_safe_mcp_relative_path(&old_path)
-                {
-                    out.insert(old_path, DirtyFileKind::Deleted);
-                }
+        let mut record = |path: Option<&Path>, kind| {
+            if let Some(path) = path.and_then(normalize_rel_path)
+                && is_safe_mcp_relative_path(&path)
+            {
+                out.insert(path, kind);
+            } else {
+                partial = true;
             }
+        };
+        match delta.status() {
+            Delta::Deleted => record(delta.old_file().path(), DirtyFileKind::Deleted),
             Delta::Renamed => {
-                if let Some(old_path) = delta.old_file().path().and_then(normalize_rel_path)
-                    && is_safe_mcp_relative_path(&old_path)
-                {
-                    out.insert(old_path, DirtyFileKind::Deleted);
-                }
-                if let Some(new_path) = delta.new_file().path().and_then(normalize_rel_path)
-                    && is_safe_mcp_relative_path(&new_path)
-                {
-                    out.insert(new_path, DirtyFileKind::Modified);
-                }
+                record(delta.old_file().path(), DirtyFileKind::Deleted);
+                record(delta.new_file().path(), DirtyFileKind::Modified);
             }
             Delta::Added
             | Delta::Modified
             | Delta::Copied
             | Delta::Typechange
             | Delta::Untracked
-            | Delta::Conflicted => {
-                if let Some(path) = delta
-                    .new_file()
-                    .path()
-                    .or_else(|| delta.old_file().path())
-                    .and_then(normalize_rel_path)
-                    && is_safe_mcp_relative_path(&path)
-                {
-                    out.insert(path, DirtyFileKind::Modified);
-                }
-            }
-            Delta::Unmodified | Delta::Ignored | Delta::Unreadable => {}
+            | Delta::Conflicted => record(
+                delta.new_file().path().or_else(|| delta.old_file().path()),
+                DirtyFileKind::Modified,
+            ),
+            Delta::Unreadable => partial = true,
+            Delta::Unmodified | Delta::Ignored => {}
         }
     }
+    partial
 }
 
 fn normalize_rel_path(path: &Path) -> Option<String> {
@@ -334,6 +336,7 @@ pub(crate) fn compute_worktree_fingerprint(
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"overlay-v1\0");
+    hasher.update([u8::from(dirty.truncated)]);
     hasher.update((dirty.total_dirty_files as u64).to_le_bytes());
     let mut dir_cache: HashMap<PathBuf, Option<cap_std::fs::Dir>> = HashMap::new();
 
@@ -460,17 +463,20 @@ pub(crate) fn build_worktree_overlay(
     snapshot: Option<&DatabaseSnapshot>,
     source_id: Option<Uuid>,
 ) -> WorktreeOverlay {
+    let mut partial = dirty.truncated;
     let mut suppressed_paths = HashSet::new();
     let mut dirty_paths = BTreeSet::new();
     let mut file_contents: Vec<(String, String)> = Vec::new();
 
     for (rel_path, kind) in &dirty.files {
         if !is_safe_mcp_relative_path(rel_path) {
+            partial = true;
             continue;
         }
         match kind {
-            // Deleted paths tombstone their stale base records.
+            // Deleted paths suppress base records but cannot seed live impact traversal.
             DirtyFileKind::Deleted => {
+                partial = true;
                 suppressed_paths.insert(rel_path.clone());
             }
             DirtyFileKind::Modified => {
@@ -484,6 +490,8 @@ pub(crate) fn build_worktree_overlay(
                 {
                     suppressed_paths.insert(rel_path.clone());
                     file_contents.push((rel_path.clone(), content));
+                } else {
+                    partial = true;
                 }
             }
         }
@@ -550,7 +558,7 @@ pub(crate) fn build_worktree_overlay(
         edges: overlay_edges,
         table_lineage,
         dirty_file_count: dirty.total_dirty_files,
-        truncated: dirty.truncated,
+        truncated: partial,
     }
 }
 
@@ -721,6 +729,7 @@ pub(crate) fn scan_workspace_census_counts(canonical_root: &Path) -> WorkspaceCe
     for entry in walker {
         seen_entries += 1;
         if seen_entries > MAX_CENSUS_WALK_ENTRIES {
+            scan.skipped_files += 1;
             break;
         }
         let Ok(entry) = entry else {
