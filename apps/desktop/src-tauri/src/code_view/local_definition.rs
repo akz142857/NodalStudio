@@ -255,7 +255,7 @@ fn read_candidate(
     path: &str,
     bytes: &mut u64,
 ) -> Option<String> {
-    let (file, len) = open_search_file(root, cache, path).ok()?;
+    let (file, len) = open_search_file(root, cache, path, MAX_FILE_BYTES).ok()?;
     if len > *bytes {
         return None;
     }

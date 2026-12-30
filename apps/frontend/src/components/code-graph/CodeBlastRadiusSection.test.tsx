@@ -684,6 +684,25 @@ describe("CodeReviewCrossLayerImpact", () => {
     });
   }
 
+  it("refreshes an expanded local diff on new worktree evidence and warns instead of giving a false all-clear", async () => {
+    const { codeGraph, blastRadius } = makeCodeGraphMock({
+      blastResult: makeDiffResult({ nodes: [], edges: [], impactedTables: [], truncated: true }),
+    });
+    const impact = (revision: string) => (
+      <Wrapper>
+        <CodeReviewCrossLayerImpact codeGraph={codeGraph} projectId="p" sourceId="s" worktreeRevision={revision} />
+      </Wrapper>
+    );
+    const { rerender } = render(impact("first"));
+    fireEvent.click(screen.getByRole("button", { name: /Cross-layer impact/i }));
+    expect(await screen.findByText(/Coverage is incomplete/)).toBeVisible();
+    expect(screen.queryByText(/No database tables or upstream callers/)).toBeNull();
+    rerender(impact("first"));
+    expect(blastRadius).toHaveBeenCalledTimes(1);
+    rerender(impact("second"));
+    await waitFor(() => expect(blastRadius).toHaveBeenCalledTimes(2));
+  });
+
   it("hides when sourceId or codeGraph is absent", () => {
     const { codeGraph } = makeCodeGraphMock();
     const first = render(

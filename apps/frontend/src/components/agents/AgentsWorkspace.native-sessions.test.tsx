@@ -21,6 +21,7 @@ import { ActiveTaskProvider } from "../github/ActiveTaskContext";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import { loadDiscussion } from "./lead-discussion";
 import { AgentsWorkspace } from "./AgentsWorkspace";
+import { createAgentPresenceStore } from "./agent-presence-store";
 import type { CompareRunRecord } from "./compare/compare-run";
 import { AgentSessionTerminal } from "./AgentSessionTerminal";
 import type { NativePreviewTurn } from "./native-session-reader";
@@ -113,6 +114,7 @@ let bookmarks: Map<string, string>;
 let createdSessions: number;
 let sessionStates: Map<string, LocalSessionState>;
 let beforeSessionSave: (() => Promise<void>) | undefined;
+let beforeTaskLookup: (() => Promise<void>) | undefined;
 let pipelineFixture: ProjectPipeline | null;
 
 function transport() {
@@ -163,6 +165,7 @@ function transport() {
       case "list_local_session_run_links": return { ...links };
       case "list_local_session_runs": return linkedRuns.filter(run => links[run.id] === args?.localSessionId).map(run => JSON.stringify(run));
       case "find_task_local_session":
+        if (beforeTaskLookup) await beforeTaskLookup();
         return rows.find(row => row.taskId === args?.taskId && row.roleId === args?.roleId && row.worktreePath === args?.worktreePath) ?? null;
       case "get_legacy_session_engines": return [];
       case "list_linked_comparisons": return linkedBoards.map(board => JSON.stringify(board));
@@ -263,6 +266,7 @@ describe("project-native Codex conversations", () => {
     createdSessions = 0;
     sessionStates = new Map();
     beforeSessionSave = undefined;
+    beforeTaskLookup = undefined;
     turns = [turn(1)];
     externalSessions = [];
     externalTurns = {};
@@ -2536,6 +2540,90 @@ describe("project-native Codex conversations", () => {
     await waitFor(() => expect(runAgentCliTurn).toHaveBeenCalledTimes(2));
     expect(vi.mocked(runAgentCliTurn).mock.calls[1][0]).toMatchObject({ cliSandbox: "plan_readonly", worktreePath: cwd });
     await waitFor(() => expect(screen.queryByRole("region", { name: "Queued messages" })).not.toBeInTheDocument());
+  });
+
+  it("delivers a delayed GitHub draft without taking focus back from another conversation of the same role", async () => {
+    discoverable = [];
+    rows = [
+      { ...summary, source: "nodal", roleId: "lead", taskId: "task-42" },
+      { ...unviewed, source: "nodal", roleId: "lead" },
+    ];
+    const query = client();
+    const codeReview = project(tree);
+    const receipt = vi.fn();
+    const view = (dispatch = false) => <QueryClientProvider client={query}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={codeReview} managedWorktrees={[]} onPromptReceipt={receipt}
+        promptRequest={dispatch ? { id: 42, source: "github-task", prompt: "Review packaging", taskId: "task-42", worktreePath: tree } : undefined} />
+    </QueryClientProvider>;
+    const rendered = render(view());
+    fireEvent.click(await screen.findByRole("button", { name: /Taoist Brows.*Lead Agent/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Migration conversation/ }));
+    let release: (() => void) | undefined;
+    beforeTaskLookup = () => new Promise(resolve => { release = resolve; });
+    rendered.rerender(view(true));
+    await waitFor(() => expect(release).toBeDefined());
+    const other = screen.getByRole("tab", { name: /Unviewed conversation/ });
+    fireEvent.click(other);
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "New conversation draft" } });
+    other.focus();
+    beforeTaskLookup = undefined;
+    vi.useFakeTimers();
+    try {
+      await act(() => { release?.(); return Promise.resolve(); });
+      // Let the delayed composer focus request fire if one was incorrectly scheduled.
+      await act(() => vi.advanceTimersByTimeAsync(50).then(() => undefined));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 42, state: "draft" }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("New conversation draft");
+    expect(other).toHaveFocus();
+    fireEvent.click(screen.getByRole("tab", { name: /Migration conversation/ }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("Review packaging");
+    expect(runAgentCliTurn).not.toHaveBeenCalled();
+  });
+
+  it("does not start a second GitHub turn while the first native session is being saved", async () => {
+    discoverable = [];
+    const receipt = vi.fn();
+    const query = client();
+    const codeReview = project(tree);
+    let resumeSave: (() => void) | undefined;
+    beforeSessionSave = () => new Promise(resolve => { resumeSave = resolve; });
+    const dispatch = (id: number) => <QueryClientProvider client={query}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={codeReview} managedWorktrees={[]} onPromptReceipt={receipt}
+        promptRequest={{ id, source: "github-task", prompt: `Dispatch ${id}`, autoStart: true, worktreePath: tree,
+          interactionMode: "develop", externalRef: { provider: "github", host: "github.com", repoId: "fixture/repo",
+            owner: "fixture", repo: "repo", kind: "issue", number: 42, url: "https://github.com/fixture/repo/issues/42" } }} />
+    </QueryClientProvider>;
+    const view = render(dispatch(1));
+    await waitFor(() => expect(resumeSave).toBeDefined());
+    view.rerender(dispatch(2));
+    await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 2, state: "draft" })));
+    expect(screen.getByDisplayValue("Dispatch 2")).toBeVisible();
+    beforeSessionSave = undefined;
+    await act(() => { resumeSave?.(); return Promise.resolve(); });
+    await waitFor(() => expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ id: 1, state: "completed" })));
+    expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
+    expect(screen.getByDisplayValue("Dispatch 2")).toBeVisible();
+  });
+
+  it("returns a failed quick dispatch to the top bar without inserting a second draft in the role", async () => {
+    discoverable = [];
+    const presenceStore = createAgentPresenceStore();
+    const report = vi.fn();
+    vi.mocked(runAgentCliTurn).mockRejectedValueOnce(new Error("Unable to launch"));
+    render(<QueryClientProvider client={client()}>
+      <AgentsWorkspace nativeSessionsEnabled codeReview={project(tree)} managedWorktrees={[]} presenceStore={presenceStore} />
+    </QueryClientProvider>);
+    await screen.findByRole("textbox", { name: "Message" });
+    await waitFor(() => expect(presenceStore.getState().members.some(item => item.isLead)).toBe(true));
+    act(() => presenceStore.getState().actions.dispatchQuickPrompt?.({
+      roleId: "lead", originRepoKey: "repo", prompt: "Top bar only", switchToAgents: false, onDispatchStatus: report,
+    }));
+    await waitFor(() => expect(report).toHaveBeenCalledWith("failed"));
+    expect(runAgentCliTurn).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
   });
 
   it("keeps a GitHub review request as a pinned draft when automatic launch sees another commit", async () => {

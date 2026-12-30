@@ -5,7 +5,11 @@ import { isKeyboardComposing } from "./keyboard-composition";
 
 export const QUIT_CONFIRM_MS = 1000;
 
-export function ConfirmQuitShortcut({ confirm, onQuit }: { confirm: boolean; onQuit: () => Promise<void | string> }) {
+export function ConfirmQuitShortcut({ confirm, onQuit, onNativeQuit }: {
+  confirm: boolean;
+  onQuit: () => Promise<void | string>;
+  onNativeQuit?: (callback: () => void) => Promise<() => void>;
+}) {
   const { t } = useI18n();
   const [hint, setHint] = useState<string>();
   const [hintHost, setHintHost] = useState<Element | null>(null);
@@ -36,6 +40,7 @@ export function ConfirmQuitShortcut({ confirm, onQuit }: { confirm: boolean; onQ
       dismissHint = window.setTimeout(clearPrompt, 1600);
     };
     const quit = () => {
+      if (disposed) return;
       cancel();
       if (quitting) return;
       quitting = true;
@@ -89,6 +94,11 @@ export function ConfirmQuitShortcut({ confirm, onQuit }: { confirm: boolean; onQ
       // Wait for the chord to be released so repeats cannot reach the next app.
       if (confirmed) quit();
     };
+    const native = onNativeQuit?.(() => {
+      if (disposed) return;
+      setHintHost(document.activeElement?.closest("dialog[open]") ?? null);
+      quit();
+    });
     window.addEventListener("keydown", keydown, true);
     window.addEventListener("keypress", keypress, true);
     window.addEventListener("keyup", keyup, true);
@@ -97,6 +107,7 @@ export function ConfirmQuitShortcut({ confirm, onQuit }: { confirm: boolean; onQ
     document.addEventListener("visibilitychange", cancel);
     return () => {
       disposed = true;
+      void native?.then(unlisten => unlisten()).catch(() => {});
       window.removeEventListener("keydown", keydown, true);
       window.removeEventListener("keypress", keypress, true);
       window.removeEventListener("keyup", keyup, true);
@@ -105,7 +116,7 @@ export function ConfirmQuitShortcut({ confirm, onQuit }: { confirm: boolean; onQ
       document.removeEventListener("visibilitychange", cancel);
       window.clearTimeout(dismissHint);
     };
-  }, [confirm, t]);
+  }, [confirm, onNativeQuit, t]);
 
   return hint ? createPortal(<div className="quit-shortcut-hint" role="status">
     {hint}

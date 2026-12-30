@@ -16,6 +16,7 @@ import { hasActiveKeyboardComposition } from "../keyboard-composition";
 import { checkDocs, DocsContext, snapshotDoc, taskLink, useDocLinks, type DocSource, type DocTaskReturnTarget } from "./handoff";
 import type { Proposal } from "./inline-assistant";
 import { errorText } from "./error";
+import { changeCodeProject } from "../code-view/code-project-change";
 import type { Session } from "./session";
 
 type Draft = Exclude<Proposal, { kind: "answer" }>;
@@ -62,7 +63,7 @@ export function InlineProposal({ value, change, source, session, pending, setPen
     scope: projectMutationScope,
     mutationFn: async (id: string) => {
       if (!library || !live.current || live.current.repo !== repo) throw new Error("changed");
-      const project = await library.open(id);
+      const project = await changeCodeProject(() => library.open(id));
       await client.cancelQueries({ queryKey: codeReviewKeys.current, exact: true });
       client.setQueryData(codeReviewKeys.current, project);
       void client.invalidateQueries({ queryKey: codeReviewKeys.projects });

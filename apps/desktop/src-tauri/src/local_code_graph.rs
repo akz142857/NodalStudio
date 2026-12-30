@@ -899,7 +899,7 @@ impl LocalCodeGraph {
                 return Ok::<_, String>((WorktreeOverlay::default(), live_lineage, behind));
             };
             let dirty = collect_dirty_files(repo);
-            if dirty.files.is_empty() {
+            if dirty.files.is_empty() && !dirty.truncated {
                 return Ok((WorktreeOverlay::default(), live_lineage, behind));
             }
 
@@ -2932,6 +2932,7 @@ mod tests {
         );
         let (directory, _git, _identity) = resolve_repo_identity(&target).unwrap();
         let overlay = build_worktree_overlay(&directory, &dirty, &built.symbols, None, None);
+        assert!(overlay.truncated);
         assert!(overlay.dirty_paths.contains("src/big.ts"));
         assert!(!overlay.suppressed_paths.contains("src/big.ts"));
         assert!(overlay.suppressed_paths.contains("src/a.ts"));
@@ -2943,6 +2944,7 @@ mod tests {
             truncated: false,
         };
         let tombstoned = build_worktree_overlay(&directory, &deleted, &built.symbols, None, None);
+        assert!(tombstoned.truncated);
         assert!(tombstoned.suppressed_paths.contains("src/a.ts"));
         assert!(!tombstoned.dirty_paths.contains("src/a.ts"));
     }

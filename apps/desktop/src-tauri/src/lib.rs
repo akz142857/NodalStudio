@@ -2565,6 +2565,7 @@ pub fn run() {
                 code_view::review::read_code_review_branch_file,
                 code_view::review::update_code_review_baseline,
                 code_view::review::change_code_review_index,
+                code_view::review::stage_code_review_hunks,
                 code_view::review::change_all_code_review_index,
                 code_view::review::restore_code_review_files,
                 code_view::review::list_code_review_directory,
@@ -2777,6 +2778,7 @@ pub fn run() {
                 code_view::review::resolve_code_review_file_path,
                 code_view::review::read_code_review_file,
                 code_view::edit::save_code_edit,
+                code_view::edit::save_code_copy,
                 #[cfg(all(
                     target_os = "macos",
                     not(feature = "code-syntax-only"),

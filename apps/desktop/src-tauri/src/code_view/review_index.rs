@@ -165,15 +165,24 @@ pub(super) fn with_locked_index<T>(
     run(&mut index)
 }
 
-/// Lock the real index before opening the scratch copy. The scratch index is
-/// written with libgit2, then published by renaming our Git-compatible lock file.
-pub(super) fn update(
+/// Keep the real Git lock throughout the lifetime of the private copy. A CLI
+/// commit may edit this copy via hooks, but only `update()` may publish a copy.
+pub(super) struct LockedCopy {
+    lock: IndexLock,
+    permissions: Option<Permissions>,
+    scratch: tempfile::TempDir,
+}
+
+impl LockedCopy {
+    pub(super) fn path(&self) -> PathBuf {
+        self.scratch.path().join(INDEX_NAME)
+    }
+}
+
+pub(super) fn locked_copy(
     repo: &Repository,
     directory: &files::Repository,
-    expected_revision: &str,
-    edit: impl FnOnce(&mut Index) -> Result<(), String>,
-    validate: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<LockedCopy, String> {
     let (metadata, dir) = metadata_directory(repo, directory)?;
     let lock = IndexLock::acquire(dir)?;
     let permissions = match lock.dir.symlink_metadata(INDEX_NAME) {
@@ -195,6 +204,22 @@ pub(super) fn update(
         let mut copy = fs::File::create(&draft).map_err(|_| UNAVAILABLE)?;
         io::copy(&mut current, &mut copy).map_err(|_| UNAVAILABLE)?;
     }
+    Ok(LockedCopy {
+        lock,
+        permissions,
+        scratch,
+    })
+}
+
+pub(super) fn update(
+    repo: &Repository,
+    directory: &files::Repository,
+    expected_revision: &str,
+    edit: impl FnOnce(&mut Index) -> Result<(), String>,
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let copy = locked_copy(repo, directory)?;
+    let draft = copy.path();
     let mut index = Index::open_ext(&draft, repo.object_format()).map_err(|_| UNSUPPORTED)?;
     if revision(&index) != expected_revision {
         return Err(STALE.into());
@@ -204,7 +229,7 @@ pub(super) fn update(
     }
     edit(&mut index)?;
     index.write().map_err(|_| UNAVAILABLE)?;
-    lock.commit(&draft, permissions, validate)
+    copy.lock.commit(&draft, copy.permissions, validate)
 }
 
 pub(super) fn set_entry(

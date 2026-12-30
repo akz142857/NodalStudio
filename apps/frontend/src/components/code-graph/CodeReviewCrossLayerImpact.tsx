@@ -14,6 +14,8 @@ export interface CodeReviewCrossLayerImpactProps {
   codeGraph?: CodeGraphPlatform;
   projectId?: string | null;
   git?: CodeReviewGit | null;
+  worktreeRevision?: string;
+  limited?: boolean;
   sourceId?: string | null;
   snapshotId?: string | null;
   onOpenLocation?: (path: string, line?: number | null) => void;
@@ -53,6 +55,8 @@ export function CodeReviewCrossLayerImpact({
   codeGraph,
   projectId,
   git,
+  worktreeRevision,
+  limited,
   sourceId,
   snapshotId,
   onOpenLocation,
@@ -81,6 +85,7 @@ export function CodeReviewCrossLayerImpact({
     git?.branch,
     git?.head,
     git?.indexRevision,
+    worktreeRevision,
     sourceId ?? null,
     snapshotId ?? null,
     refreshNonce,
@@ -141,6 +146,8 @@ export function CodeReviewCrossLayerImpact({
   }
 
   const freshness = blast?.freshness ?? census?.freshness ?? null;
+  const incomplete = limited || blast?.truncated || freshness?.isStale || freshness?.overlayTruncated
+    || census?.freshness?.isStale || census?.freshness?.overlayTruncated || Boolean(census?.skippedFiles) || !census;
   const tierBadge = freshness ? resolveTierBadge(freshness, t) : null;
   const impactedTables = blast?.impactedTables ?? [];
 
@@ -161,7 +168,7 @@ export function CodeReviewCrossLayerImpact({
           <span>{t("codeGraph.reviewImpact.title")}</span>
         </span>
         <span className="code-blast-badges">
-          {blast ? (
+          {blast && (!incomplete || impactedTables.length + callerNodes.length > 0) ? (
             <span className="code-blast-badge" data-tone="accent">
               {t("codeGraph.reviewImpact.counts", {
                 tables: formatNumber(impactedTables.length),
@@ -184,6 +191,10 @@ export function CodeReviewCrossLayerImpact({
 
       {expanded ? (
         <div id={panelId} className="code-review-cross-layer-body">
+          <p className="code-blast-status">{t("codeGraph.reviewImpact.scope")}</p>
+          {blast && incomplete && <p className="code-blast-status" role="status">
+            {t("codeGraph.reviewImpact.partial")}
+          </p>}
           {loading ? (
             <p className="code-blast-status" role="status">{t("codeGraph.loading")}</p>
           ) : error ? (
@@ -198,7 +209,7 @@ export function CodeReviewCrossLayerImpact({
               </button>
             </div>
           ) : blast ? (
-            impactedTables.length === 0 && callerNodes.length === 0 ? (
+            !incomplete && impactedTables.length === 0 && callerNodes.length === 0 ? (
               <p className="code-blast-status">{t("codeGraph.reviewImpact.empty")}</p>
             ) : (
               <>

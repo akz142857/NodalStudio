@@ -151,6 +151,7 @@ import {
 } from "./managed-worktree-items";
 import { useActiveTask } from "../github/ActiveTaskContext";
 import { forgetRemovedProject, projectMutationScope, useStartupProject } from "../code-view/use-startup-project";
+import { changeCodeProject, isCodeWorkBlocked } from "../code-view/code-project-change";
 import { codeReviewKeys } from "../code-view/code-review-query-keys";
 import {
   AgentAvatar,
@@ -470,6 +471,19 @@ function pullRequestHead(ref?: GitHubExternalRef | null) {
   return ref?.kind === "pr" ? ref.headSha ?? null : null;
 }
 
+function runReceiptState(result: QueuedTurnResult | undefined): Receipt["state"] {
+  return result === "completed" || result === "uncertain" ? result
+    : result === "stopped" || result === "superseded" ? "stopped" : "failed";
+}
+
+// A native session has a transient UUID until its first persistence completes.
+function liveRoleInCheckout(turns: Record<string, LiveTurnStream>, repo: string, roleId: string, path: string) {
+  const target = worktreePathKey(path);
+  return Object.values(turns).some(turn => turn.repoKey === repo && turn.roleId === roleId
+    && turn.workspaceScopeKey.startsWith(`${repo}:`)
+    && worktreePathKey(turn.workspaceScopeKey.slice(repo.length + 1)) === target);
+}
+
 function pinnedTaskCommit(task?: AgentTaskRecord | null) {
   return task?.interactionMode === "review" ? task.targetCommit ?? pullRequestHead(task.externalRef) : null;
 }
@@ -762,7 +776,9 @@ export function AgentsWorkspace({
   const pendingCaret = useRef<{ key: string; text: string; offset: number } | undefined>(undefined);
   const suggestionListId = useId();
   const [composerFocusTick, setComposerFocusTick] = useState(0);
+  const navigationRevision = useRef(0);
   const consumedPromptIdRef = useRef<number | undefined>(undefined);
+  const pendingStarts = useRef(new Map<string, () => void>());
   const { tasks: activeRepoTasks, activeTask: activeGitHubTask, setActiveTaskId, selectTask, openDraftPr } = useActiveTask();
   const [githubTaskMetaBySession, setGithubTaskMetaBySession] = useState<
     Record<string, SessionGitHubTaskMeta>
@@ -810,8 +826,9 @@ export function AgentsWorkspace({
 
   useEffect(() => {
     if (composerFocusTick === 0) return;
+    const revision = navigationRevision.current;
     const timer = window.setTimeout(() => {
-      composerRef.current?.focus();
+      if (visibleRef.current && revision === navigationRevision.current) composerRef.current?.focus();
     }, 30);
     return () => window.clearTimeout(timer);
   }, [composerFocusTick]);
@@ -1339,7 +1356,7 @@ export function AgentsWorkspace({
     const fallbackBranch = changesQuery.data?.git?.branch ?? "HEAD";
     setPullingProjectId(targetProjectId);
     try {
-      const result = await codeReview.gitPull(targetProjectId, "ff_only");
+      const result = await changeCodeProject(() => codeReview.gitPull!(targetProjectId, "ff_only"));
       if (!agentsMountedRef.current) return;
       void queryClient.invalidateQueries({ queryKey: codeReviewKeys.changes(targetProjectId) });
       void queryClient.invalidateQueries({ queryKey: codeReviewKeys.files(targetProjectId) });
@@ -1355,6 +1372,10 @@ export function AgentsWorkspace({
       }
     } catch (err) {
       if (!agentsMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      if (isCodeWorkBlocked(err)) {
+        showToast(t("codeReview.edit.pending"), "error");
+        return;
+      }
       const raw = err instanceof Error ? err.message : String(err);
       const detail = raw.includes("::") ? raw.slice(raw.indexOf("::") + 2) : raw;
       showToast(detail || t("settings.operationFailed"), "error");
@@ -1503,6 +1524,7 @@ export function AgentsWorkspace({
     let unlisten: (() => void) | null = null;
     void listenAgentCliTurnEvents((ev) => {
       if (disposed || !isCurrentWorkspace()) return;
+      if (ev.kind !== "error" && ev.kind !== "done") pendingStarts.current.get(ev.requestId)?.();
       applyDiscussionEvent(ev);
       turnsStore.getState().applyCliEvent(ev);
       if (ev.kind === "session" && ev.providerSessionId) {
@@ -1535,7 +1557,8 @@ export function AgentsWorkspace({
   useEffect(() => {
     let disposed = false;
     const listening = listenCodexAppServerTurnEvents((event) => {
-      if (disposed) return;
+      if (disposed || !isCurrentWorkspace()) return;
+      pendingStarts.current.get(event.requestId)?.();
       turnsStore.getState().applyCodexEvent(event);
       if (event.kind !== "approval" || event.approval.status !== "pending") return;
       const latest = turnsStore.getState().byRequestId[event.requestId];
@@ -1552,7 +1575,7 @@ export function AgentsWorkspace({
       disposed = true;
       void listening.then(unlisten => unlisten());
     };
-  }, [turnsStore]);
+  }, [isCurrentWorkspace, turnsStore]);
 
   // Hydrate locally persisted SQLite orchestrator plans for the current repository on mount / repo switch.
   useEffect(() => {
@@ -1835,7 +1858,10 @@ export function AgentsWorkspace({
   const hasActiveAgent = Boolean(selectedLocalSession) || installedTools.includes(activeRuntime.tool);
   const activeAvatar = useMemo(() => resolveAgentIdentity(activeSession), [activeSession]);
   const workspaceScopeKey = `${repoKey}:${activeWorktreePath ?? ""}`;
-  const sessionScopeKey = (sessionId: string) => `${workspaceScopeKey}:${sessionId}`;
+  const sessionScopeKey = (sessionId: string) => {
+    const bound = sessionWorktreePathByKey[`${repoKey}:${sessionId}`];
+    return `${repoKey}:${bound ?? activeWorktreePath ?? ""}:${sessionId}`;
+  };
   const activeTool: AgentNativeTool = activeRuntime.tool;
 
   const loadModelCatalog = useCallback((tool: AgentNativeTool) => {
@@ -1874,6 +1900,12 @@ export function AgentsWorkspace({
   const activeSessionWorktreePath = selectedLocalSession ? selectedLocalSession.cwd : resolveSessionWorktreePath(activeSession);
   const activeConversationId = selectedLocalSession?.localSessionId ?? activeSession.id;
   const activeSessionKey = selectedLocalSession ? `${repoKey}:session:${activeConversationId}` : sessionScopeKey(activeSession.id);
+  // A role can own several native conversations. Track navigation independently
+  // of prompt delivery, including switching away and back during an IPC lookup.
+  useLayoutEffect(() => {
+    navigationRevision.current++;
+  }, [selectedSessionId, selectedLocalSession?.localSessionId, workspaceScopeKey, visible, viewMode,
+    detailsTab, conversationCanvasRepoKey, taskConversation?.roleId]);
   const orchestratorMode = modeBySession[activeSessionKey] ?? "auto";
   function changeSessionMode(key: string, mode: OrchestratorMode) {
     setLeadPrefs(prefs => {
@@ -2715,6 +2747,7 @@ export function AgentsWorkspace({
   const executeStreamingTurnRef = useRef<
     ((params: {
       session: AgentRoleRecord;
+      onDispatchStatus?: (state: Receipt["state"]) => void;
       userMessage: string;
       conversation?: LocalAgentSession | null;
       taskMeta?: SessionGitHubTaskMeta;
@@ -2734,6 +2767,7 @@ export function AgentsWorkspace({
     consumedPromptIdRef.current = promptRequest.id;
     const reject = (detail: string) => {
       showToast(detail, "error");
+      promptRequest.quickDispatch?.onRejected();
       onPromptReceipt?.({ id: promptRequest.id, state: "rejected", detail });
       onConsumePromptRequest?.(promptRequest.id);
     };
@@ -2802,6 +2836,7 @@ export function AgentsWorkspace({
       background,
     } = promptRequest;
     const targetRepoKey = repoKey;
+    const initialNavigation = navigationRevision.current;
     const targetSourceId = context?.sourceId;
     const mountTableIds = context?.ids;
     const matchedCwdWorktree = worktreePath || matchWorktree(sourceCwd, changesQuery.data?.git?.worktrees ?? []);
@@ -2815,6 +2850,11 @@ export function AgentsWorkspace({
 
     void (async () => {
       let targetSession: AgentRoleRecord = activeSession;
+      if (promptRequest.quickDispatch) {
+        const target = effectiveSessions.find(item => item.id === promptRequest.quickDispatch?.roleId);
+        if (!target) return reject(t("handoff.projectChanged"));
+        targetSession = target;
+      }
       if (background) {
         const lead = effectiveSessions.find(session => session.isLead);
         if (!lead || !taskId || !useSessionList || !sessionProjectRoot || !effectiveTargetWorktree
@@ -2825,7 +2865,7 @@ export function AgentsWorkspace({
         }
         targetSession = lead;
       }
-      const directDraft = !background && source !== "github-task" && selectedLocalSession && !readonlyConversation
+      const directDraft = !background && !promptRequest.quickDispatch && source !== "github-task" && selectedLocalSession && !readonlyConversation
         && (!matchedCwdWorktree || worktreePathKey(selectedLocalSession.worktreePath ?? selectedLocalSession.cwd ?? "")
           === worktreePathKey(matchedCwdWorktree));
       if (!directDraft && !resolvedExternalRef && matchedCwdWorktree) {
@@ -2842,6 +2882,13 @@ export function AgentsWorkspace({
         const dedicatedId = githubTaskSessionId(resolvedExternalRef);
         const existing = effectiveSessions.find((item) => item.id === dedicatedId);
         if (existing) {
+          const previous = existing.externalRef;
+          if (!previous || previous.host.toLowerCase() !== resolvedExternalRef.host.toLowerCase()
+            || previous.owner.toLowerCase() !== resolvedExternalRef.owner.toLowerCase()
+            || previous.repo.toLowerCase() !== resolvedExternalRef.repo.toLowerCase()
+            || previous.kind !== resolvedExternalRef.kind || previous.number !== resolvedExternalRef.number) {
+            return reject(t("handoff.projectChanged"));
+          }
           targetSession = existing;
         } else {
           const usedPortraitIds = effectiveSessions.map((item) => resolveAgentIdentity(item).portraitId);
@@ -2869,38 +2916,35 @@ export function AgentsWorkspace({
           } catch {
             // Keep in-memory dedicated session even if storage fails.
           }
+          if (!isCurrentWorkspace() || repoKeyRef.current !== targetRepoKey) return reject(t("handoff.projectChanged"));
           targetSession = created;
           setSessions((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
         }
-        setSelectedSessionId(targetSession.id);
-        setSelection(null);
-      }
-
-      if (matchedCwdWorktree && deliveryMode !== "attach") {
-        setSessionWorktreePathByKey((prev) => (
-          prev[`${targetRepoKey}:${targetSession.id}`] === matchedCwdWorktree
-            ? prev
-            : { ...prev, [`${targetRepoKey}:${targetSession.id}`]: matchedCwdWorktree }
-        ));
       }
 
       let existingTaskConversation: LocalAgentSession | null = null;
       if (useSessionList && taskId && effectiveTargetWorktree && source === "github-task") {
         try {
           existingTaskConversation = await findTaskLocalSession(sessionProjectRoot, taskId, targetSession.id, effectiveTargetWorktree);
-          if (existingTaskConversation && !background) selectConversation(existingTaskConversation, true);
+          if (!isCurrentWorkspace() || repoKeyRef.current !== targetRepoKey) return reject(t("handoff.projectChanged"));
         } catch (error) {
           reject(parseAgentError(error).message);
           return;
         }
       }
-      // Composer state is keyed by the open project and role, or native conversation.
-      // The execution directory of a linked worktree is tracked separately.
-      const currentScopeSessionKey = `${targetRepoKey}:${activeWorktreePath ?? ""}:${targetSession.id}`;
+      // Give a linked role exactly one composer. Never mirror it into the foreground checkout.
+      if (!background && matchedCwdWorktree && !directDraft && !existingTaskConversation && deliveryMode !== "attach") {
+        setSessionWorktreePathByKey((prev) => (
+          prev[`${targetRepoKey}:${targetSession.id}`] === matchedCwdWorktree
+            ? prev
+            : { ...prev, [`${targetRepoKey}:${targetSession.id}`]: matchedCwdWorktree }
+        ));
+      }
+      const boundWorktree = sessionWorktreePathByKey[`${targetRepoKey}:${targetSession.id}`];
+      const draftPath = deliveryMode === "attach" ? boundWorktree ?? activeWorktreePath : matchedCwdWorktree ?? boundWorktree ?? activeWorktreePath;
       const targetSessionKey = directDraft ? activeSessionKey
         : existingTaskConversation ? `${targetRepoKey}:session:${existingTaskConversation.localSessionId}`
-        : source === "github-task" ? `${targetRepoKey}:${effectiveTargetWorktree ?? ""}:${targetSession.id}`
-        : currentScopeSessionKey;
+        : `${targetRepoKey}:${draftPath ?? ""}:${targetSession.id}`;
 
       const attaching = deliveryMode === "attach" && incomingAttachments?.length;
       const merged = attaching ? mergeAttachments(attachmentsBySession[targetSessionKey] ?? [], incomingAttachments) : undefined;
@@ -2908,27 +2952,14 @@ export function AgentsWorkspace({
         reject(t("handoff.attachmentsFull"));
         return;
       }
-      if (!background && source !== "github-task" && !directDraft) {
-        setSelectedSessionId(targetSession.id);
-        setSelection(null);
-      }
-      if (!background && source === "github-task") {
-        const nextMeta: SessionGitHubTaskMeta = {
-          repoKey: targetRepoKey,
-          taskId: taskId ?? null,
-          taskRevision,
-          interactionMode: interactionMode ?? "develop",
-          ...(resolvedExternalRef ? { externalRef: resolvedExternalRef } : {}),
-        };
-        updateSessionGitHubTaskMeta(targetSessionKey, nextMeta);
-        if (currentScopeSessionKey !== targetSessionKey) {
-          updateSessionGitHubTaskMeta(currentScopeSessionKey, nextMeta);
+      const reveal = !background && navigationRevision.current === initialNavigation;
+      if (reveal && existingTaskConversation) {
+        selectConversation(existingTaskConversation, true);
+      } else if (reveal) {
+        if (!directDraft) {
+          setSelectedSessionId(targetSession.id);
+          setSelection(null);
         }
-      } else if (!background) {
-        updateSessionGitHubTaskMeta(targetSessionKey, null);
-      }
-
-      if (!background) {
         showConversationCanvas(targetRepoKey);
         switchViewMode("chat");
       }
@@ -2946,29 +2977,31 @@ export function AgentsWorkspace({
         });
       }
 
+      const inUse = Boolean(messageQueueStore.getState().queues[targetSessionKey]
+        || (!existingTaskConversation && effectiveTargetWorktree
+          && liveRoleInCheckout(turnsStore.getState().byRequestId, targetRepoKey, targetSession.id, effectiveTargetWorktree))
+        || liveTurnForSession(existingTaskConversation?.localSessionId ?? targetSession.id));
       const canAutoStart = Boolean(
         source === "github-task"
           && autoStart
           && effectiveTargetWorktree
           && !remoteAiBlocked
-          && !messageQueueStore.getState().queues[targetSessionKey]
+          && !inUse
           && executeStreamingTurnRef.current,
       );
 
       if (background && !canAutoStart) {
-        showToast(tRef.current("agentPipeline.startUnavailable"), "error");
-        onConsumePromptRequest?.(id);
-        return;
+        return reject(tRef.current("agentPipeline.startUnavailable"));
       }
       if (canAutoStart) {
-        if (notice) {
-          showToast(notice, "ok");
-        }
-        onPromptReceipt?.({ id, state: "started", detail: targetSession.label });
+        const report = (state: Receipt["state"]) => {
+          if (isCurrentWorkspace()) onPromptReceipt?.({ id, state, detail: targetSession.label });
+        };
         onConsumePromptRequest?.(id);
         const planningScope = background && taskId ? `${targetRepoKey}:${taskId}` : null;
         if (planningScope) setPlanningTasks(current => [...current, planningScope]);
-        void executeStreamingTurnRef.current?.({
+        void executeStreamingTurnRef.current!({
+          onDispatchStatus: report,
           session: targetSession,
           userMessage: prompt,
           worktreePathOverride: effectiveTargetWorktree,
@@ -2976,46 +3009,49 @@ export function AgentsWorkspace({
           taskMeta: { repoKey: targetRepoKey, taskId: taskId ?? null, taskRevision, interactionMode: interactionMode ?? "develop", externalRef: resolvedExternalRef },
           forceReadOnlySandbox: interactionMode === "review" || background,
           ...(background ? { orchestratorModeOverride: "orchestrate" as const, backgroundProjectPath: sessionProjectRoot } : {}),
-        }).finally(() => {
+        }).then(result => {
+          report(runReceiptState(result));
+        }, () => report("failed")).finally(() => {
           if (planningScope) setPlanningTasks(current => current.filter(scope => scope !== planningScope));
         });
         return;
       }
 
+      updateSessionGitHubTaskMeta(targetSessionKey, source === "github-task" ? {
+        repoKey: targetRepoKey,
+        taskId: taskId ?? null,
+        taskRevision,
+        interactionMode: interactionMode ?? "develop",
+        ...(resolvedExternalRef ? { externalRef: resolvedExternalRef } : {}),
+      } : null);
       if (merged) {
         setAttachmentsBySession((prev) => ({ ...prev, [targetSessionKey]: merged }));
       }
       if (!merged || (source === "terminal-output" && prompt.trim())) {
         setDraftBySession((prev) => {
           const draft = prev[targetSessionKey];
-          if (source !== "github-task" && deliveryMode !== "replace_draft") {
-            // Keep unsent work, and never mirror a database prompt into another session.
-            return { ...prev, [targetSessionKey]: draft ? `${draft}\n\n${prompt}` : prompt };
-          }
-          return {
-            ...prev,
-            [targetSessionKey]: prompt,
-            ...(currentScopeSessionKey !== targetSessionKey ? { [currentScopeSessionKey]: prompt } : {}),
-          };
+          return { ...prev, [targetSessionKey]: draft && draft !== prompt && deliveryMode !== "replace_draft"
+            ? `${draft}\n\n${prompt}` : prompt };
         });
       }
-      setHandoffBySession((previous) => ({ ...previous, [targetSessionKey]: source === "github-task" ? [] : [
+      setHandoffBySession((previous) => ({ ...previous, [targetSessionKey]: [
         ...(deliveryMode === "replace_draft" ? [] : previous[targetSessionKey] ?? []),
         { id, source, originDatabase: promptRequest.originDatabase },
       ] }));
       const mounted = context && !remoteAiBlocked && databaseRemoteAiAllowed;
+      const fallback = autoStart ? (remoteAiBlocked ? remoteAiBlockMessage : inUse ? t("handoff.busy") : t("agentPipeline.startUnavailable")) : undefined;
       onPromptReceipt?.({ id, state: merged || mounted ? "attached" : "draft",
-        detail: context && !mounted ? t("agentsWorkspace.tableContextBlocked") : targetSession.label });
-      setComposerFocusTick((n) => n + 1);
+        detail: fallback ?? (context && !mounted ? t("agentsWorkspace.tableContextBlocked") : targetSession.label) });
+      if (reveal) setComposerFocusTick((n) => n + 1);
       if (context && (remoteAiBlocked || !databaseRemoteAiAllowed)) {
         showToast(t("agentsWorkspace.tableContextBlocked"), "error");
-      } else if (notice) {
+      } else if (notice && !autoStart) {
         showToast(notice, "ok");
       }
       onConsumePromptRequest?.(id);
     })();
   }, [
-    selectConversation, leadSession, sessionProjectRoot, useSessionList, resolveSessionWorktreePath,
+    selectConversation, leadSession, sessionProjectRoot, useSessionList, resolveSessionWorktreePath, isCurrentWorkspace, liveTurnForSession, remoteAiBlockMessage, turnsStore,
     activeAvatar,
     activeGitHubTask,
     activeRepoTasks,
@@ -3150,10 +3186,10 @@ export function AgentsWorkspace({
     scope: projectMutationScope,
     mutationFn: async (input: ProjectAction) => {
       if (!codeReview) return undefined;
-      if (input.kind === "add") return codeReview.choose();
-      if (input.kind === "open") return library?.open(input.id);
-      if (input.kind === "relocate") return library?.relocate(input.id);
-      if (input.kind === "remove") return library?.remove(input.id);
+      if (input.kind === "add") return changeCodeProject(() => codeReview.choose());
+      if (input.kind === "open") return changeCodeProject(() => library?.open(input.id));
+      if (input.kind === "relocate") return changeCodeProject(() => library?.relocate(input.id));
+      if (input.kind === "remove") return changeCodeProject(() => library?.remove(input.id));
       if (input.kind === "pin") await library?.pin(input.id, input.pinned);
       if (input.kind === "group") await library?.editGroups(input.input);
       if (input.kind === "pasteProjects" && finder) {
@@ -3165,6 +3201,9 @@ export function AgentsWorkspace({
         }
       }
       return undefined;
+    },
+    onError: error => {
+      if (isCodeWorkBlocked(error)) showToast(t("codeReview.edit.pending"), "error");
     },
     onSuccess: async (result, input) => {
       if (input.kind === "remove") forgetRemovedProject(input.id);
@@ -4075,7 +4114,9 @@ Task: `
   }
 
   async function executeStreamingTurn(params: {
+    quickDispatch?: boolean;
     session: AgentRoleRecord;
+    onDispatchStatus?: (state: Receipt["state"]) => void;
     conversation?: LocalAgentSession | null;
     taskMeta?: SessionGitHubTaskMeta;
     userMessage: string;
@@ -4120,16 +4161,16 @@ Task: `
     const liveId = conversation?.localSessionId ?? (useIndex ? crypto.randomUUID() : params.session.id);
     const newDraftKey = useIndex && !conversation && params.consumeComposerDraft ? sessionScopeKey(params.session.id) : null;
     if (newDraftKey && submittingDrafts.current.has(newDraftKey)) return;
+    if (params.quickDispatch && liveRoleInCheckout(turnsStore.getState().byRequestId, turnRepoKey, params.session.id, effectiveWorktreePath)) return;
     if (!cleanPrompt || liveTurnForSession(liveId)) return;
     if (!queued && keptTerminals.some((entry) => entry.repoKey === repoKey
       && (conversation ? entry.localSessionId === liveId : !entry.localSessionId && entry.sessionId === params.session.id))) {
-      if (!params.consumeComposerDraft) {
-        const scopedKey = `${repoKey}:${effectiveWorktreePath}:${params.session.id}`;
-        const activeScopedKey = sessionScopeKey(params.session.id);
+      if (!params.consumeComposerDraft && !params.quickDispatch) {
+        const scopedKey = conversation ? `${repoKey}:session:${conversation.localSessionId}`
+          : `${repoKey}:${effectiveWorktreePath}:${params.session.id}`;
         setDraftBySession((prev) => ({
           ...prev,
           [scopedKey]: prev[scopedKey] || retryText,
-          ...(activeScopedKey !== scopedKey ? { [activeScopedKey]: prev[activeScopedKey] || retryText } : {}),
         }));
       }
       showToast(t("agentsWorkspace.progress.terminalOwns"), "error");
@@ -4183,10 +4224,8 @@ Task: `
       item.meta.engine !== turnRuntime.tool || item.excerpt !== item.meta.text))) {
       showToast(t("docs.changed"),"error"); return;
     }
-    const rawTurnGitHubMeta = queued || params.backgroundProjectPath ? params.taskMeta : params.taskMeta ?? githubTaskMetaBySession[scopedSessionKey]
-      ?? githubTaskMetaBySessionRef.current[scopedSessionKey]
-      ?? githubTaskMetaBySession[sessionScopeKey(params.session.id)]
-      ?? githubTaskMetaBySessionRef.current[sessionScopeKey(params.session.id)]
+    const rawTurnGitHubMeta = queued || params.backgroundProjectPath ? params.taskMeta : params.taskMeta ?? githubTaskMetaBySession[submittedDraftKey]
+      ?? githubTaskMetaBySessionRef.current[submittedDraftKey]
       ?? null;
     const turnGitHubMeta = rawTurnGitHubMeta?.repoKey === repoKey ? rawTurnGitHubMeta : null;
     const turnTaskId = conversation?.taskId ?? turnGitHubMeta?.taskId ?? null;
@@ -4272,9 +4311,8 @@ Task: `
         externalRef: turnGitHubMeta?.externalRef ?? null,
       });
     }
-    if (!queued && !params.handoffId && !params.backgroundProjectPath) {
+    if (params.consumeComposerDraft && !queued && !params.handoffId && !params.backgroundProjectPath) {
       updateSessionGitHubTaskMeta(submittedDraftKey, null);
-      if (!params.consumeComposerDraft && activeScopedKey !== scopedSessionKey) updateSessionGitHubTaskMeta(activeScopedKey, null);
       setHandoffBySession((prev) => ({ ...prev, [submittedDraftKey]: [] }));
       setDraftBySession((prev) => ({ ...prev, [submittedDraftKey]: "" }));
       if (submittedReferences.length) {
@@ -4342,13 +4380,10 @@ Task: `
       setDraftBySession(previous => previous[key] ? previous : { ...previous, [key]: draft.text });
     }
     function restoreDraft() {
+      if (params.quickDispatch) return;
       const key = recoveryDraftKey();
-      setDraftBySession(previous => {
-        const next = { ...previous };
-        for (const scope of params.consumeComposerDraft ? [key] : [scopedSessionKey, activeScopedKey]) {
-          next[scope] = previous[scope] || (preflightFailure === "review" && draftBySession[scope]) || retryText;
-        }
-        return next;
+      setDraftBySession(previous => previous[key] ? previous : {
+        ...previous, [key]: (preflightFailure === "review" && draftBySession[key]) || retryText,
       });
       const quote = params.composerDraft?.quote;
       if (quote) setForwardedQuoteBySession(previous => previous[key] ? previous : { ...previous, [key]: quote });
@@ -4590,7 +4625,17 @@ Task: `
       }
       if (!isCurrentWorkspace()) return;
       waitingForCliResult = true;
-      for (const origin of submittedOrigins ?? []) onPromptReceipt?.({ id: origin.id, state: "started", detail: params.session.label });
+      if (params.onDispatchStatus || submittedOrigins?.length) {
+        const report = (state: Receipt["state"]) => {
+          params.onDispatchStatus?.(state);
+          for (const origin of submittedOrigins ?? []) onPromptReceipt?.({ id: origin.id, state, detail: params.session.label });
+        };
+        report("accepted");
+        pendingStarts.current.set(requestId, () => {
+          pendingStarts.current.delete(requestId);
+          report("started");
+        });
+      }
       const result = await runAgentCliTurn({
         handoffId: params.handoffId,
         projectMemoryRepoKey: !params.handoffId && !params.reviewHandoff && !params.compareBaseCommit && !conversation?.providerSessionId ? turnTask?.repoKey : undefined,
@@ -4621,6 +4666,7 @@ Task: `
         browserRepoKey: repoKey || null,
         browserBinaryPath: browserBridgeSettings?.customBinaryPath?.trim() || null,
       });
+      pendingStarts.current.delete(requestId);
       waitingForCliResult = false;
       if (!isCurrentWorkspace()) return;
       initialRun.nativePromptDigest = result.nativePromptDigest ?? initialRun.nativePromptDigest;
@@ -4710,6 +4756,7 @@ Task: `
       turnResult = "completed";
       return turnResult;
     } catch (error) {
+      pendingStarts.current.delete(requestId);
       if (!isCurrentWorkspace()) return;
       const parsed = parseAgentError(error);
       if (parsed.code === "factory_reset") {
@@ -4755,13 +4802,7 @@ Task: `
         restoreReferences();
         if (preflightFailure === "review" && turnGitHubMeta) {
           const key = recoveryDraftKey();
-          setGithubTaskMetaBySession(previous => {
-            const next = { ...previous };
-            for (const scope of params.consumeComposerDraft ? [key] : [scopedSessionKey, activeScopedKey]) {
-              next[scope] = previous[scope] ?? turnGitHubMeta;
-            }
-            return next;
-          });
+          setGithubTaskMetaBySession(previous => previous[key] ? previous : { ...previous, [key]: turnGitHubMeta });
         }
         restoreHandoff();
         restoreDraft();
@@ -4769,6 +4810,11 @@ Task: `
       if (!params.onPlanningResult && !queued && !interruptedForSend && (!queueKey || !messageQueueStore.getState().queues[queueKey])) showToast(errorMessage, "error");
       return turnResult;
     } finally {
+      pendingStarts.current.delete(requestId);
+      if (isCurrentWorkspace() && submittedOrigins?.length) {
+        const state = runReceiptState(turnResult);
+        for (const origin of submittedOrigins) onPromptReceipt?.({ id: origin.id, state, detail: params.session.label });
+      }
       activeLeadRunsRef.current.delete(runId);
       const interruptedForSend = interruptToSendRequested.current.delete(requestId);
       stopRequested.current.delete(requestId);
@@ -4966,7 +5012,8 @@ Task: `
       return;
     }
     try {
-      await codeReview.switchWorktree(activeProject.id, candidate.worktreePath);
+      const opened = await changeCodeProject(() => codeReview.switchWorktree!(activeProject.id, candidate.worktreePath));
+      if (opened) queryClient.setQueryData(codeReviewKeys.current, opened);
       await queryClient.invalidateQueries({ queryKey: codeReviewKeys.current });
       await queryClient.invalidateQueries({ queryKey: codeReviewKeys.changes(activeProject.id) });
       showToast(
@@ -4975,8 +5022,7 @@ Task: `
       );
       onOpenCodeMode?.();
     } catch (err) {
-      const parsed = parseAgentError(err);
-      showToast(parsed.message, "error");
+      showToast(isCodeWorkBlocked(err) ? t("codeReview.edit.pending") : parseAgentError(err).message, "error");
     }
   }, [activeProject, codeReview, onOpenCodeMode, queryClient, showToast, t]);
 
@@ -5247,18 +5293,20 @@ Task: `
       resolveDecision: (decisionId, approved, answer) => {
         void presenceActionsRef.current.handleOrchestratorDecision(decisionId, approved, answer);
       },
-      dispatchQuickPrompt: ({ roleId, prompt, switchToAgents }) => {
+      dispatchQuickPrompt: ({ roleId, prompt, switchToAgents, originRepoKey, onDispatchStatus }) => {
         const cur = presenceActionsRef.current;
         const target = roleId ? cur.availableTeam.find((s) => s.id === roleId) : cur.availableTeam.find(s => s.isLead);
-        if (!target) return;
+        if (!target || (originRepoKey && originRepoKey !== repoKeyRef.current)) return onDispatchStatus("rejected");
         if (switchToAgents) {
           cur.handleSelectSession(target.id);
           cur.onSwitchToAgentsMode?.();
         }
         void cur.executeStreamingTurn({
+          quickDispatch: true,
           session: target,
           userMessage: prompt,
-        });
+          onDispatchStatus,
+        }).then(result => onDispatchStatus(runReceiptState(result)), () => onDispatchStatus("failed"));
       },
       createNewAgent: () => {
         presenceActionsRef.current.onSwitchToAgentsMode?.();
@@ -5854,7 +5902,9 @@ Task: `
   const enterShortcut = formatCommandShortcut("Enter", appleComposer);
   const altEnterShortcut = formatCommandShortcut("Alt+Enter", appleComposer);
 
-  const origins = handoffBySession[activeSessionKey] ?? [];
+  // GitHub has its own task review controls. Keep its receipts without adding a
+  // second confirmation, while preserving other sources already in the draft.
+  const origins = (handoffBySession[activeSessionKey] ?? []).filter(origin => origin.source !== "github-task");
   const currentDocs = attachmentsBySession[activeSessionKey]?.filter(item=>item.kind==="docs") ?? [];
   const checkingDocs = useRef(false);
   const [validatingDocs, setValidatingDocs] = useState(false);

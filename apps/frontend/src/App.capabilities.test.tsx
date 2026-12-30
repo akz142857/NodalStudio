@@ -1,4 +1,6 @@
 import { selectWorkspaceGeneration, workspaceGeneration, workspaceStorage } from "./platform/workspace-storage";
+import { EditorState } from "@codemirror/state";
+import { projectEdits } from "./components/code-view/code-edit-store";
 import { docs } from "./platform/docs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -428,6 +430,39 @@ describe("App capability integration", () => {
     } finally {
       Reflect.deleteProperty(platform, "onNativeCodeView");
       Reflect.deleteProperty(platform, "syncCodeViewMenu");
+      Reflect.deleteProperty(platform, "codeReview");
+    }
+  });
+
+  it("rechecks Code before committing a native Quit requested during an edit", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const platform = getPlatform();
+    const quit = vi.fn().mockResolvedValue(undefined);
+    let nativeQuit: (() => void) | undefined;
+    Object.defineProperty(platform, "codeReview", { configurable: true, value: {
+      current: () => Promise.resolve(null), choose: vi.fn(), changes: vi.fn(), file: vi.fn(), directory: vi.fn(),
+    } });
+    Object.defineProperty(platform, "quitFromKeyboard", { configurable: true, value: quit });
+    Object.defineProperty(platform, "onNativeQuit", { configurable: true, value: (listener: () => void) => {
+      nativeQuit = listener;
+      return Promise.resolve(() => { nativeQuit = undefined; });
+    } });
+    const edits = projectEdits(platform.codeReview!, "local");
+    try {
+      await mount("desktop");
+      await waitFor(() => expect(nativeQuit).toBeDefined());
+      act(() => {
+        nativeQuit?.();
+        edits.change("file.ts", "v1", EditorState.create().doc, EditorState.create({ doc: "changed" }));
+      });
+      expect(await screen.findByText(/discard your changes and drafts in Code/)).toBeVisible();
+      expect(quit).not.toHaveBeenCalled();
+      edits.close(["file.ts"]);
+      act(() => { nativeQuit?.(); nativeQuit?.(); });
+      await waitFor(() => expect(quit).toHaveBeenCalledOnce());
+    } finally {
+      Reflect.deleteProperty(platform, "onNativeQuit");
+      Reflect.deleteProperty(platform, "quitFromKeyboard");
       Reflect.deleteProperty(platform, "codeReview");
     }
   });

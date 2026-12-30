@@ -1,6 +1,7 @@
 import type { Translate } from "../../i18n";
 
 const messages = {
+  codeEditPending: "codeReview.edit.pending",
   displaced: "docs.displaced",
   access: "docs.access",
   invalid: "docs.invalid",

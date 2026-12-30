@@ -19,7 +19,8 @@ use uuid::Uuid;
 use crate::github::types::{ERR_OFFLINE, github_err};
 
 use super::files::{open_nested_directory, read_file, review_relative_path};
-use super::review::{Project, ReviewState, STALE, UNAVAILABLE, open_git};
+use super::review::{Project, ReviewState, STALE, UNAVAILABLE, open_git, verify_commit_scope};
+use super::review_index;
 use super::worktree_bootstrap::{WorktreeBootstrapSummary, bootstrap_new_worktree};
 
 const MAX_PR_TEMPLATE_BYTES: u64 = 128 * 1024;
@@ -119,6 +120,8 @@ pub(crate) struct PrDiffSummary {
     pub base_sha: String,
     pub head_sha: String,
     pub merge_base_sha: String,
+    pub total_files: usize,
+    pub limited: bool,
     pub files: Vec<PrDiffFileEntry>,
 }
 
@@ -1908,7 +1911,8 @@ fn pr_diff_files_in_repo(
             .map_err(|err| format!("pr_diff_failed::{err}"))?;
     }
 
-    let delta_count = diff.deltas().len().min(MAX_PR_DIFF_FILES);
+    let total_files = diff.deltas().len();
+    let delta_count = total_files.min(MAX_PR_DIFF_FILES);
     let mut files = Vec::with_capacity(delta_count);
     for idx in 0..delta_count {
         let Some(delta) = diff.get_delta(idx) else {
@@ -1973,6 +1977,8 @@ fn pr_diff_files_in_repo(
         base_sha: base_commit.id().to_string(),
         head_sha: head_commit.id().to_string(),
         merge_base_sha: merge_base_oid.to_string(),
+        total_files,
+        limited: files.len() < total_files,
         files,
     })
 }
@@ -2168,7 +2174,7 @@ async fn run_git_network_command(
     args: &[&str],
     error_prefix: &str,
 ) -> Result<String, String> {
-    run_git_command(repo_root, args, error_prefix, None).await
+    run_git_command(repo_root, args, error_prefix, None, None).await
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -2177,6 +2183,7 @@ async fn run_git_command(
     args: &[&str],
     error_prefix: &str,
     input: Option<&[u8]>,
+    index_path: Option<&Path>,
 ) -> Result<String, String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
@@ -2194,6 +2201,12 @@ async fn run_git_command(
         .env("SSH_ASKPASS", "")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .kill_on_drop(true);
+    if let Some(index_path) = index_path {
+        cmd.env("GIT_INDEX_FILE", index_path)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR");
+    }
     if std::env::var_os("GIT_SSH_COMMAND").is_none() && !repo_has_custom_ssh_command(repo_root) {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
@@ -2226,7 +2239,13 @@ async fn run_git_command(
     };
     let output = tokio::time::timeout(GIT_NETWORK_TIMEOUT, operation)
         .await
-        .map_err(|_| format!("{error_prefix}::Git command timed out"))?
+        .map_err(|_| {
+            if index_path.is_some() {
+                COMMIT_UNKNOWN.to_owned()
+            } else {
+                format!("{error_prefix}::Git command timed out")
+            }
+        })?
         .map_err(|err| format!("{error_prefix}::Could not run git: {err}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3069,7 +3088,37 @@ pub(crate) async fn code_review_git_switch_branch(
     .map_err(|_| UNAVAILABLE.to_owned())?
 }
 
+const COMMIT_UNKNOWN: &str = "git_commit_result_unavailable::The local commit could not be verified. Check the branch and Git log before retrying.";
+
+struct CommitScope {
+    branch: Option<String>,
+    parent: Option<Oid>,
+    tree: Oid,
+}
+
+impl CommitScope {
+    fn verify(&self, repo: &git2::Repository) -> Result<GitCommitResult, String> {
+        let (branch, head) = read_head_branch_and_sha(repo);
+        let commit = repo
+            .head()
+            .and_then(|reference| reference.peel_to_commit())
+            .map_err(|_| COMMIT_UNKNOWN)?;
+        if branch != self.branch
+            || head != Some(commit.id().to_string())
+            || commit.parent_count() != usize::from(self.parent.is_some())
+            || commit.parent_id(0).ok() != self.parent
+        {
+            return Err(COMMIT_UNKNOWN.into());
+        }
+        if commit.tree_id() != self.tree {
+            return Err(format!("git_commit_tree_changed::{}", commit.id()));
+        }
+        Ok(git_commit_result(&commit, branch))
+    }
+}
+
 struct PreparedCommit<'repo> {
+    scope: CommitScope,
     signature: git2::Signature<'static>,
     parent: Option<git2::Commit<'repo>>,
     tree: git2::Tree<'repo>,
@@ -3077,7 +3126,9 @@ struct PreparedCommit<'repo> {
 
 fn prepare_commit<'repo>(
     repo: &'repo git2::Repository,
+    index: &mut git2::Index,
     message: &str,
+    expected: &str,
 ) -> Result<PreparedCommit<'repo>, String> {
     let trimmed = message.trim();
     if trimmed.is_empty() {
@@ -3102,18 +3153,16 @@ fn prepare_commit<'repo>(
         Err(err) => return Err(format!("git_commit_failed::{err}")),
     };
 
-    let mut index = repo
-        .index()
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    index
-        .read(true)
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
     if index.has_conflicts() {
         return Err("git_commit_conflicts::Resolve merge conflicts before committing.".to_owned());
     }
+    let (branch, previous) = verify_commit_scope(repo, index, expected)?;
+    if parent.as_ref().map(git2::Commit::id) != previous {
+        return Err(STALE.into());
+    }
 
     let tree_id = index
-        .write_tree()
+        .write_tree_to(repo)
         .map_err(|err| format!("git_commit_failed::{err}"))?;
     let tree = repo
         .find_tree(tree_id)
@@ -3129,6 +3178,11 @@ fn prepare_commit<'repo>(
     }
 
     Ok(PreparedCommit {
+        scope: CommitScope {
+            branch,
+            parent: previous,
+            tree: tree_id,
+        },
         signature,
         parent,
         tree,
@@ -3202,37 +3256,57 @@ fn git_commit_result(commit: &git2::Commit<'_>, branch: Option<String>) -> GitCo
 }
 
 #[cfg(any(test, feature = "mac-app-store"))]
-fn commit_in_repo(repo: &git2::Repository, message: &str) -> Result<GitCommitResult, String> {
+fn commit_with_libgit(
+    repo: &git2::Repository,
+    index: &mut git2::Index,
+    message: &str,
+    expected: &str,
+) -> Result<GitCommitResult, String> {
     let PreparedCommit {
         signature,
         parent,
         tree,
-    } = prepare_commit(repo, message)?;
+        scope,
+    } = prepare_commit(repo, index, message, expected)?;
     check_sandbox_commit_policy(repo)?;
     let normalized = format!("{}\n", message.trim());
     let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+    let map_error = |err: git2::Error| format!("git_commit_failed::{err}");
     let oid = repo
-        .commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            &normalized,
-            &tree,
-            &parents,
+        .commit(None, &signature, &signature, &normalized, &tree, &parents)
+        .map_err(map_error)?;
+    // Lock both HEAD and its target, including an unborn branch, before publishing.
+    let mut transaction = repo.transaction().map_err(map_error)?;
+    transaction.lock_ref("HEAD").map_err(map_error)?;
+    let reference = scope
+        .branch
+        .as_ref()
+        .map(|branch| format!("refs/heads/{branch}"));
+    if let Some(name) = &reference {
+        transaction.lock_ref(name).map_err(map_error)?;
+    }
+    verify_commit_scope(repo, index, expected)?;
+    transaction
+        .set_target(
+            reference.as_deref().unwrap_or("HEAD"),
+            oid,
+            Some(&signature),
+            &format!("commit: {}", message.lines().next().unwrap_or_default()),
         )
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    let (branch, _) = read_head_branch_and_sha(repo);
-    let commit = repo
-        .find_commit(oid)
-        .map_err(|err| format!("git_commit_failed::{err}"))?;
-    Ok(git_commit_result(&commit, branch))
+        .map_err(map_error)?;
+    transaction.commit().map_err(|_| COMMIT_UNKNOWN)?;
+    let result = scope.verify(repo)?;
+    if result.commit_sha != oid.to_string() {
+        return Err(COMMIT_UNKNOWN.into());
+    }
+    Ok(result)
 }
 
-/// Creates a local staged commit, honoring Git hooks and signing when Git is available.
 #[tauri::command]
 pub(crate) async fn code_review_git_commit(
     project_id: String,
     message: String,
+    index_revision: String,
     state: State<'_, ReviewState>,
 ) -> Result<GitCommitResult, String> {
     let project = resolve_active_project(&state, &project_id)?;
@@ -3241,70 +3315,77 @@ pub(crate) async fn code_review_git_commit(
         tokio::task::spawn_blocking(move || {
             let directory = project.directory()?;
             let repo = open_git(&directory, &project.root)?;
-            commit_in_repo(&repo, &message)
+            review_index::with_locked_index(&repo, &directory, |index| {
+                commit_with_libgit(&repo, index, &message, &index_revision)
+            })
         })
         .await
-        .map_err(|_| UNAVAILABLE.to_owned())?
+        .map_err(|_| COMMIT_UNKNOWN.to_owned())?
     }
     #[cfg(not(feature = "mac-app-store"))]
-    {
-        let (root, branch, previous) = tokio::task::spawn_blocking(move || {
-            let directory = project.directory()?;
-            let repo = open_git(&directory, &project.root)?;
-            let (branch, head) = read_head_branch_and_sha(&repo);
-            Ok::<_, String>((project.root.clone(), branch, head))
-        })
-        .await
-        .map_err(|_| UNAVAILABLE.to_owned())??;
-        commit_with_git(&root, &message, branch, previous).await
-    }
+    commit_with_git(project, &message, index_revision).await
 }
 
 #[cfg(not(feature = "mac-app-store"))]
 async fn commit_with_git(
-    root: &Path,
+    project: Arc<Project>,
     message: &str,
-    branch: Option<String>,
-    previous: Option<String>,
+    expected: String,
 ) -> Result<GitCommitResult, String> {
-    let expected = (branch.clone(), previous.clone());
-    let path = root.to_owned();
     let candidate_message = message.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let repo =
-            git2::Repository::open(&path).map_err(|err| format!("git_commit_failed::{err}"))?;
-        if read_head_branch_and_sha(&repo) != expected {
-            return Err(STALE.into());
-        }
+    let active = Arc::clone(&project);
+    let (copy, scope) = tokio::task::spawn_blocking(move || {
+        let directory = active.directory()?;
+        let repo = open_git(&directory, &active.root)?;
+        let copy = review_index::locked_copy(&repo, &directory)?;
+        let mut index = git2::Index::open_ext(&copy.path(), repo.object_format())
+            .map_err(|_| review_index::UNSUPPORTED)?;
         let PreparedCommit {
+            scope,
             signature,
-            parent,
             tree,
-        } = prepare_commit(&repo, &candidate_message)?;
-        drop((signature, parent, tree));
-        Ok::<(), String>(())
+            parent,
+        } = prepare_commit(&repo, &mut index, &candidate_message, &expected)?;
+        drop((signature, tree, parent));
+        Ok::<_, String>((copy, scope))
     })
     .await
     .map_err(|_| UNAVAILABLE.to_owned())??;
-    run_git_command(
-        root,
+    let result = run_git_command(
+        &project.root,
         &["commit", "--file=-"],
         "git_commit_failed",
         Some(message.trim().as_bytes()),
+        Some(&copy.path()),
     )
-    .await?;
-    let path = root.to_owned();
+    .await;
     tokio::task::spawn_blocking(move || {
-        let repo = git2::Repository::open(&path).map_err(|err| format!("git_commit_result_unavailable::{err}"))?;
-        let reference = branch.as_ref().map_or_else(|| "HEAD".into(), |name| format!("refs/heads/{name}"));
-        let commit = repo.find_reference(&reference).and_then(|head| head.peel_to_commit())
-            .map_err(|err| format!("git_commit_result_unavailable::{err}"))?;
-        let parent = commit.parent_id(0).ok().map(|oid| oid.to_string());
-        if parent != previous {
-            return Err("git_commit_result_unavailable::Git committed, but the branch changed before the result could be verified. Check the log before pushing.".into());
+        // Keep the real index locked until the final verification, even for hooks.
+        let _copy = copy;
+        let directory = project.directory().map_err(|_| COMMIT_UNKNOWN)?;
+        let repo = open_git(&directory, &project.root).map_err(|_| COMMIT_UNKNOWN)?;
+        if let Err(error) = result {
+            let (branch, head) = read_head_branch_and_sha(&repo);
+            return if branch == scope.branch && head == scope.parent.map(|id| id.to_string()) {
+                Err(error)
+            } else {
+                Err(COMMIT_UNKNOWN.into())
+            };
         }
-        Ok(git_commit_result(&commit, branch))
-    }).await.map_err(|_| UNAVAILABLE.to_owned())?
+        scope.verify(&repo)
+    })
+    .await
+    .map_err(|_| COMMIT_UNKNOWN.to_owned())?
+}
+
+#[cfg(test)]
+fn commit_in_repo(repo: &git2::Repository, message: &str) -> Result<GitCommitResult, String> {
+    let project = Project::open(repo.workdir().unwrap().to_path_buf())?;
+    let directory = project.directory()?;
+    let expected = project.git_revision()?;
+    review_index::with_locked_index(repo, &directory, |index| {
+        commit_with_libgit(repo, index, message, &expected)
+    })
 }
 
 fn undo_last_commit_in_repo(
@@ -3806,6 +3887,21 @@ mod tests {
         drop(tree);
         drop(base_commit);
         (repo, merge_base_oid, base_tip_oid, head_oid)
+    }
+
+    #[test]
+    fn pr_diff_reports_the_full_count_before_limiting_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, base) = init_repo_with_commit(temp.path(), &[("base", "base")], "base");
+        let paths: Vec<_> = (0..=MAX_PR_DIFF_FILES)
+            .map(|i| format!("file-{i}"))
+            .collect();
+        let files: Vec<_> = paths.iter().map(|path| (path.as_str(), "new")).collect();
+        let head = commit_files(&repo, temp.path(), &files, "many");
+        let result = pr_diff_files_in_repo(&repo, &base.to_string(), &head.to_string()).unwrap();
+        assert_eq!(result.files.len(), MAX_PR_DIFF_FILES);
+        assert_eq!(result.total_files, MAX_PR_DIFF_FILES + 1);
+        assert!(result.limited);
     }
 
     #[test]
@@ -4891,11 +4987,66 @@ mod tests {
 
     #[cfg(all(not(feature = "mac-app-store"), unix))]
     #[tokio::test]
+    async fn desktop_git_commit_binds_index_and_branch_and_detects_hook_changes() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let (repo, original) = init_repo_with_commit(root, &[("base.txt", "base")], "base");
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test Author").unwrap();
+        config
+            .set_str("user.email", "test@example.invalid")
+            .unwrap();
+        config.set_str("core.hooksPath", "custom-hooks").unwrap();
+        config.set_bool("commit.gpgsign", false).unwrap();
+        let project = Arc::new(Project::open(root.to_path_buf()).unwrap());
+        let mut index = repo.index().unwrap();
+        fs::write(root.join("staged"), "one").unwrap();
+        index.add_path(Path::new("staged")).unwrap();
+        index.write().unwrap();
+        let before = project.git_revision().unwrap();
+        fs::write(root.join("staged"), "two").unwrap();
+        index.add_path(Path::new("staged")).unwrap();
+        index.write().unwrap();
+        let attempt = |revision| commit_with_git(Arc::clone(&project), "test", revision);
+        assert_eq!(attempt(before).await.unwrap_err(), STALE);
+        let before_switch = project.git_revision().unwrap();
+        repo.branch("new", &repo.find_commit(original).unwrap(), false)
+            .unwrap();
+        repo.set_head("refs/heads/new").unwrap();
+        assert_eq!(attempt(before_switch).await.unwrap_err(), STALE);
+        let before_hook = project.git_revision().unwrap();
+        let original_index = fs::read(repo.path().join("index")).unwrap();
+        let lock = repo.path().join("index.lock");
+        fs::write(&lock, "busy").unwrap();
+        assert_eq!(
+            attempt(before_hook.clone()).await.unwrap_err(),
+            "codeReviewIndexLocked"
+        );
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "busy");
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(repo.head().unwrap().target(), Some(original));
+        install_rejecting_hook(root, "custom-hooks");
+        fs::write(root.join("extra"), "hook").unwrap();
+        fs::write(
+            root.join("custom-hooks/pre-commit"),
+            "#!/bin/sh\ntest -f .git/index.lock || exit 1\ngit add extra\n",
+        )
+        .unwrap();
+        let error = attempt(before_hook).await.unwrap_err();
+        let committed = repo.head().unwrap().target().unwrap();
+        assert_eq!(error, format!("git_commit_tree_changed::{committed}"));
+        assert_ne!(repo.head().unwrap().target(), Some(original));
+        assert_eq!(fs::read(repo.path().join("index")).unwrap(), original_index);
+        assert!(!lock.exists());
+    }
+
+    #[cfg(all(not(feature = "mac-app-store"), unix))]
+    #[tokio::test]
     async fn desktop_git_commit_honors_the_hook_and_signing_requirement() {
         let sandbox = tempfile::tempdir().unwrap();
         let root = sandbox.path();
         let (repo, original) = init_repo_with_commit(root, &[("base.txt", "base")], "base");
-        let branch = read_head_branch_and_sha(&repo).0;
+        let project = Arc::new(Project::open(root.to_path_buf()).unwrap());
         let mut config = repo.config().unwrap();
         config.set_str("user.name", "Test Author").unwrap();
         config
@@ -4907,7 +5058,8 @@ mod tests {
         let mut index = repo.index().unwrap();
         index.add_path(Path::new("staged")).unwrap();
         index.write().unwrap();
-        let error = commit_with_git(root, "changes", branch.clone(), Some(original.to_string()))
+        let expected = project.git_revision().unwrap();
+        let error = commit_with_git(Arc::clone(&project), "changes", expected.clone())
             .await
             .unwrap_err();
         assert!(error.contains("fixture hook rejected commit"), "{error}");
@@ -4918,15 +5070,13 @@ mod tests {
         config
             .set_str("gpg.program", root.join("missing-gpg").to_str().unwrap())
             .unwrap();
-        let error = commit_with_git(root, "changes", branch.clone(), Some(original.to_string()))
+        let error = commit_with_git(Arc::clone(&project), "changes", expected.clone())
             .await
             .unwrap_err();
         assert!(error.contains("failed to write commit object"), "{error}");
         assert_eq!(repo.head().unwrap().target(), Some(original));
         config.set_bool("commit.gpgsign", false).unwrap();
-        let committed = commit_with_git(root, "changes", branch, Some(original.to_string()))
-            .await
-            .unwrap();
+        let committed = commit_with_git(project, "changes", expected).await.unwrap();
         assert_eq!(committed.summary, "changes");
     }
 

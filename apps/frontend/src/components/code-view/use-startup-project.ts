@@ -4,6 +4,8 @@ import { useMutation, useQueryClient, type QueryClient, type UseQueryResult } fr
 import type { CodeProjectCatalog, CodeProjectLibrary, CodeReviewProject, CodeSavedProject, CodeSavedProjectGroup } from "../../platform/code-review";
 import { deleteWorkspaceRecordInBackground, hydrateWorkspaceRecordsFromSqlite, syncWorkspaceRecordInBackground } from "../../platform/workspace-records";
 import { codeReviewKeys } from "./code-review-query-keys";
+import { changeCodeProject, isCodeWorkBlocked } from "./code-project-change";
+import { readRecovery, scratchScope } from "./code-recovery";
 
 const lastProjectIdKey = "nodalstudio:code-review:last-project-id";
 export const projectMutationScope = { id: "code-review-active-project" };
@@ -84,13 +86,13 @@ export function useStartupProject(
       if (!first) return;
       await hydrateWorkspaceRecordsFromSqlite();
       const stillEmpty = () => generation === workspaceGeneration() && client.getQueryData(codeReviewKeys.current) === null;
-      if (!stillEmpty()) return;
+      if (!stillEmpty() || readRecovery(scratchScope).drafts.size) return;
       const id = readLastProjectId();
       const target = savedProjects.find(entry => entry.id === id) ?? first;
       try {
-        return await projects.open(target.id);
-      } catch {
-        if (target.id !== first.id && stillEmpty()) return projects.open(first.id);
+        return await changeCodeProject(() => projects.open(target.id));
+      } catch (error) {
+        if (!isCodeWorkBlocked(error) && target.id !== first.id && stillEmpty()) return changeCodeProject(() => projects.open(first.id));
       }
     },
     onSuccess: async opened => {

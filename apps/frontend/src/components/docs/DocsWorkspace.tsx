@@ -8,6 +8,7 @@ import { useContentSearchShortcut } from "../code-view/file-search-shortcuts";
 import { createFileActions, fileEditActions, filePathActions } from "../code-view/file-menu-actions";
 import { FileToolbarActions } from "../code-view/FileActions";
 import { useFinderPaste } from "../code-view/use-finder-paste";
+import { changeCodeProject } from "../code-view/code-project-change";
 import type { SystemFileProps } from "../code-view/use-system-files";
 import {
   useCallback,
@@ -2272,7 +2273,7 @@ export default function DocsWorkspace({
             if (!(await s.flush())) throw new Error("pending");
             const prefix = root.git?.relative.replaceAll("\\", "/");
             const path = tab && [prefix, tab.path].filter(Boolean).join("/");
-            onReview(await docs.review(root), path);
+            onReview(await changeCodeProject(() => docs.review(root)), path);
           }}
         />
       )}

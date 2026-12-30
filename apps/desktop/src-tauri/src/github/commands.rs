@@ -8,7 +8,8 @@ use zeroize::Zeroizing;
 use super::{
     cache::GitHubState,
     client::{
-        CreateDraftPrParams, GitHubClient, ListTasksParams, TaskDetailParams, TaskStatusParams,
+        CreateDraftPrParams, GitHubClient, ListTasksParams, PostPrCommentInput, TaskDetailParams,
+        TaskStatusParams,
         packaging::{PackagingInput, PackagingStatus},
     },
     credentials, oauth,
@@ -106,17 +107,6 @@ pub struct CreateDraftPrInput {
     pub body: String,
     pub head: String,
     pub base: String,
-    pub account_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PostPrCommentInput {
-    pub host: String,
-    pub owner: String,
-    pub repo: String,
-    pub number: u64,
-    pub body: String,
     pub account_id: Option<String>,
 }
 
@@ -836,14 +826,11 @@ pub async fn github_post_pr_summary_comment(
         false,
         |_account, token| {
             let client = &client;
-            let host = &input.host;
-            let owner = &input.owner;
-            let repo = &input.repo;
-            let number = input.number;
-            let body = &input.body;
+            let input = &input;
+            let app_state = &app_state;
             async move {
                 client
-                    .post_pr_summary_comment(host, owner, repo, number, body, &token)
+                    .post_pr_summary_comment(input, &token, || ensure_online(app_state))
                     .await
             }
         },

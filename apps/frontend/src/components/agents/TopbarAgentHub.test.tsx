@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createAgentPresenceStore,
   sortPresenceMembers,
+  type AgentPresenceActions,
   type AgentPresenceMember,
 } from "./agent-presence-store";
 import { TopbarAgentHub } from "./TopbarAgentHub";
@@ -204,7 +205,7 @@ describe("TopbarAgentHub & agent-presence-store", () => {
   it("renders approval status, resolves pending decisions in place, and dispatches background prompts without jumping", () => {
     const store = createAgentPresenceStore();
     const resolveDecision = vi.fn();
-    const dispatchQuickPrompt = vi.fn();
+    const dispatchQuickPrompt = vi.fn<NonNullable<AgentPresenceActions["dispatchQuickPrompt"]>>();
     const cancelTurn = vi.fn();
     const focusAgent = vi.fn();
 
@@ -297,11 +298,33 @@ describe("TopbarAgentHub & agent-presence-store", () => {
     const textarea = screen.getByPlaceholderText(/Run in background/);
     fireEvent.change(textarea, { target: { value: "Review indexes" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
-    expect(dispatchQuickPrompt).toHaveBeenCalledWith({
+    expect(dispatchQuickPrompt.mock.calls[0][0]).toMatchObject({
       roleId: "dev",
+      originRepoKey: "repo_1",
       prompt: "[Context Table: public.orders]\n\nReview indexes",
       switchToAgents: false,
     });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: "Assign: Taoist Brows" }));
+    const composer = screen.getByPlaceholderText(/Run in background/);
+    fireEvent.change(composer, { target: { value: "Lead draft" } });
+    act(() => dispatchQuickPrompt.mock.calls[0][0].onDispatchStatus("failed"));
+    expect(composer).toHaveValue("Lead draft");
+    fireEvent.click(screen.getByRole("button", { name: "Assign: Builder" }));
+    expect(composer).toHaveValue("Review indexes");
+  });
+
+  it("restores a quick draft if the queued fallback is rejected after Agents mounts", () => {
+    const fallback = vi.fn<NonNullable<Parameters<typeof TopbarAgentHub>[0]["onDispatchFallback"]>>().mockReturnValue(true);
+    renderHub({ store: createAgentPresenceStore(), inAgentsMode: false, onOpenAgentsWorkspace: vi.fn(), onDispatchFallback: fallback });
+    const trigger = screen.getByRole("button", { name: "Active agents squad" });
+    fireEvent.click(trigger);
+    const input = screen.getByPlaceholderText(/Run in background/);
+    fireEvent.change(input, { target: { value: "Keep this" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    act(() => fallback.mock.calls[0][0].onRejected());
+    fireEvent.click(trigger);
+    expect(screen.getByPlaceholderText(/Run in background/)).toHaveValue("Keep this");
   });
 
   it("keeps Worktree warnings independent from agent activity and routes each row", () => {

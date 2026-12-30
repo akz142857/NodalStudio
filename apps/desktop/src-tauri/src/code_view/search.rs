@@ -17,8 +17,9 @@ use tauri::ipc::Channel;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::files::{MAX_FILE_BYTES, open_nested_directory, open_regular_file_nofollow};
+use super::files::{open_nested_directory, open_regular_file_nofollow};
 use super::review::{Project, ReviewState, UNAVAILABLE};
+use crate::text_file::MAX_TEXT;
 
 const MAX_MATCHES: usize = 2_000;
 const MAX_MATCHES_PER_FILE: usize = 200;
@@ -69,6 +70,7 @@ pub(crate) struct ContentSearchOptions {
 pub(crate) struct ContentSearchResult {
     files: Vec<MatchingFile>,
     limited: bool,
+    skipped: SearchSkipped,
 }
 
 #[derive(Clone, Serialize)]
@@ -81,6 +83,7 @@ pub(crate) enum ContentSearchStreamEvent {
     },
     Done {
         limited: bool,
+        skipped: SearchSkipped,
         #[serde(rename = "totalMatches")]
         total_matches: usize,
         #[serde(rename = "totalFiles")]
@@ -338,6 +341,13 @@ fn search_single_reader(
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchSkipped {
+    too_large: usize,
+    unreadable: usize,
+}
+
 struct WorkerContext<'a> {
     root_dir: &'a Dir,
     paths: &'a [String],
@@ -346,6 +356,8 @@ struct WorkerContext<'a> {
     limited: &'a AtomicBool,
     total_matches: &'a AtomicUsize,
     total_bytes: &'a AtomicUsize,
+    too_large: AtomicUsize,
+    unreadable: AtomicUsize,
     next_index: &'a AtomicUsize,
 }
 
@@ -353,6 +365,7 @@ pub(super) fn open_search_file(
     root_dir: &Dir,
     dir_cache: &mut HashMap<String, Option<Dir>>,
     relative: &str,
+    limit: u64,
 ) -> Result<(cap_std::fs::File, u64), std::io::Error> {
     let path = Path::new(relative);
     let file_name = path
@@ -377,7 +390,7 @@ pub(super) fn open_search_file(
     let Some(folder) = folder else {
         return Err(std::io::ErrorKind::NotFound.into());
     };
-    open_regular_file_nofollow(folder, Path::new(file_name), MAX_FILE_BYTES)
+    open_regular_file_nofollow(folder, Path::new(file_name), limit)
         .map(|(file, meta)| (file, meta.len()))
 }
 
@@ -401,14 +414,18 @@ fn run_search_worker(ctx: &WorkerContext<'_>, tx: &std::sync::mpsc::Sender<Match
         let Some(rel_path) = ctx.paths.get(idx) else {
             break;
         };
-        let (file, raw_len) = match open_search_file(ctx.root_dir, &mut dir_cache, rel_path) {
-            Ok(opened) => opened,
-            Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-                ctx.limited.store(true, Ordering::Relaxed);
-                continue;
-            }
-            Err(_) => continue,
-        };
+        let (file, raw_len) =
+            match open_search_file(ctx.root_dir, &mut dir_cache, rel_path, MAX_TEXT) {
+                Ok(opened) => opened,
+                Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                    ctx.too_large.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                Err(_) => {
+                    ctx.unreadable.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
         let file_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
         let prev_bytes = ctx.total_bytes.fetch_add(file_len, Ordering::Relaxed);
         if prev_bytes.saturating_add(file_len) > MAX_SEARCH_BYTES {
@@ -425,10 +442,11 @@ fn run_search_worker(ctx: &WorkerContext<'_>, tx: &std::sync::mpsc::Sender<Match
         let Some((mut hits, hit_cap)) = search_single_reader(
             &mut searcher,
             ctx.matcher,
-            file.take(MAX_FILE_BYTES),
+            file.take(raw_len),
             budget,
             ctx.cancellation,
         ) else {
+            ctx.unreadable.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         if hit_cap {
@@ -466,7 +484,7 @@ fn run_parallel_search(
     exclude: Option<&GlobSet>,
     cancellation: &CancellationToken,
     mut on_file: impl FnMut(MatchingFile, usize) + Send,
-) -> Result<(bool, usize, usize), String> {
+) -> Result<(bool, usize, usize, SearchSkipped), String> {
     if cancellation.is_cancelled() {
         return Err(SEARCH_CANCELLED.into());
     }
@@ -505,6 +523,8 @@ fn run_parallel_search(
         limited: &limited,
         total_matches: &total_matches,
         total_bytes: &total_bytes,
+        too_large: AtomicUsize::new(0),
+        unreadable: AtomicUsize::new(0),
         next_index: &next_index,
     };
 
@@ -537,10 +557,15 @@ fn run_parallel_search(
     if cancellation.is_cancelled() {
         return Err(SEARCH_CANCELLED.into());
     }
+    let skipped = SearchSkipped {
+        too_large: ctx.too_large.load(Ordering::Relaxed),
+        unreadable: ctx.unreadable.load(Ordering::Relaxed),
+    };
     Ok((
-        limited.load(Ordering::Relaxed),
+        limited.load(Ordering::Relaxed) || skipped.too_large > 0 || skipped.unreadable > 0,
         delivered_matches,
         total_files,
+        skipped,
     ))
 }
 
@@ -564,7 +589,7 @@ pub(crate) async fn search_code_review_content(
     let scan_project = project.clone();
     tokio::task::spawn_blocking(move || {
         let mut files = Vec::new();
-        let (limited, _, _) = run_parallel_search(
+        let (limited, _, _, skipped) = run_parallel_search(
             &scan_project,
             &matcher,
             include.as_ref(),
@@ -573,7 +598,11 @@ pub(crate) async fn search_code_review_content(
             |file, _| files.push(file),
         )?;
         files.sort_by(|left, right| left.path.cmp(&right.path));
-        Ok(ContentSearchResult { files, limited })
+        Ok(ContentSearchResult {
+            files,
+            limited,
+            skipped,
+        })
     })
     .await
     .map_err(|_| UNAVAILABLE)?
@@ -601,7 +630,7 @@ pub(crate) async fn stream_code_review_search(
     tokio::task::spawn_blocking(move || {
         let mut buffered = Vec::new();
         let mut last_flush = Instant::now();
-        let (limited, total_matches, total_files) = run_parallel_search(
+        let (limited, total_matches, total_files, skipped) = run_parallel_search(
             &scan_project,
             &matcher,
             include.as_ref(),
@@ -629,6 +658,7 @@ pub(crate) async fn stream_code_review_search(
         }
         let _ = on_event.send(ContentSearchStreamEvent::Done {
             limited,
+            skipped,
             total_matches,
             total_files,
         });
@@ -693,7 +723,7 @@ mod tests {
         let matcher = build_matcher("READ", &opts).unwrap();
         let include = build_glob_set(&opts.include).unwrap();
         let mut files = Vec::new();
-        let (limited, total_matches, _) = run_parallel_search(
+        let (limited, total_matches, _, _) = run_parallel_search(
             &project,
             &matcher,
             include.as_ref(),
@@ -718,7 +748,7 @@ mod tests {
         let rx_matcher = build_matcher(r"read\w+", &rx_opts).unwrap();
         let exclude = build_glob_set(&rx_opts.exclude).unwrap();
         let mut rx_files = Vec::new();
-        let (_, _, _) = run_parallel_search(
+        let (_, _, _, _) = run_parallel_search(
             &project,
             &rx_matcher,
             None,
@@ -729,6 +759,33 @@ mod tests {
         .unwrap();
         assert_eq!(rx_files.len(), 1);
         assert_eq!(rx_files[0].path, "app.ts");
+    }
+
+    #[test]
+    fn searches_large_sources_but_reports_files_over_the_read_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut text = "x\n".repeat(usize::try_from(MAX_TEXT / 2 - 4).unwrap());
+        text.push_str("needle!\n");
+        fs::write(root.join("large.ts"), &text).unwrap();
+        text.push('x');
+        fs::write(root.join("over.ts"), &text).unwrap();
+        let project = Project::open(root.to_owned()).unwrap();
+        let matcher = build_matcher("needle", &ContentSearchOptions::default()).unwrap();
+        let (limited, hits, files, skipped) = run_parallel_search(
+            &project,
+            &matcher,
+            None,
+            None,
+            &CancellationToken::new(),
+            |file, _| assert_eq!(file.path, "large.ts"),
+        )
+        .unwrap();
+        assert!(limited);
+        assert_eq!(
+            (hits, files, skipped.too_large, skipped.unreadable),
+            (1, 1, 1, 0)
+        );
     }
 
     #[cfg(unix)]
@@ -747,7 +804,7 @@ mod tests {
         let project = Project::open(temp.path().to_owned()).unwrap();
         let matcher = build_matcher("needle", &ContentSearchOptions::default()).unwrap();
         let mut files = Vec::new();
-        let (_, _, _) = run_parallel_search(
+        let (_, _, _, _) = run_parallel_search(
             &project,
             &matcher,
             None,
@@ -786,7 +843,7 @@ mod tests {
             SEARCH_CANCELLED
         );
         let mut found = Vec::new();
-        let (limited, _, _) =
+        let (limited, _, _, _) =
             run_parallel_search(&project, &matcher, None, None, &current, |f, _| {
                 found.push(f);
             })

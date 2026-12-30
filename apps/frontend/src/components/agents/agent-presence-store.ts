@@ -1,4 +1,5 @@
 import { createStore, useStore, type StoreApi } from "zustand";
+import type { Receipt } from "./agent-handoff";
 import type {
   AgentAvatarPortraitId,
   AgentNativeTool,
@@ -69,8 +70,10 @@ export interface AgentPresenceActions {
   resolveDecision?: (decisionId: string, approved: boolean, answer?: string) => void;
   dispatchQuickPrompt?: (input: {
     roleId: string;
+    originRepoKey?: string;
     prompt: string;
     switchToAgents: boolean;
+    onDispatchStatus: (state: Receipt["state"]) => void;
   }) => void;
   createNewAgent?: () => void;
   openRunDiff?: (item: AgentPresenceReviewItem) => void;

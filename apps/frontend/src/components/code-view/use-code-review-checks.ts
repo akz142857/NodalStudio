@@ -1,3 +1,4 @@
+import { maxCodeEditBytes as maxCheckFileBytes } from "./code-text-limits";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CodeEslintTool, CodeExtension, CodeReviewChanges, CodeReviewPlatform, CodeReviewProject } from "../../platform/code-review";
 import {
@@ -42,7 +43,6 @@ export type CheckRun = {
   files: CheckedFile[];
 };
 
-const maxCheckFileBytes = 512 * 1024;
 const maxCheckFindings = 2_000;
 const maxBatchFiles = 200;
 const maxBatchBytes = 16 * 1024 * 1024;

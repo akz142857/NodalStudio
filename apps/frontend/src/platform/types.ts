@@ -1191,6 +1191,7 @@ export interface NodalStudioPlatform {
   onNativeCodeView?(callback: (action: CodeViewAction) => void): Promise<() => void>;
   syncCodeViewMenu?(state: CodeViewMenuState | null): Promise<void>;
   onNativeCloseShortcut?(callback: (closeWindow: () => void) => void): Promise<() => void>;
+  onNativeQuit?: (callback: () => void) => Promise<() => void>;
   quitFromKeyboard?(): Promise<void>;
   onWriteAuditFailure?(callback: (id: string) => void): Promise<() => void>;
   onNativeNewTabShortcut?(callback: () => void): Promise<() => void>;

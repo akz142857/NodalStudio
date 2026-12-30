@@ -301,6 +301,7 @@ function isLegacyWorkspaceKey(key: string): boolean {
     || key.startsWith("nodalstudio.saved-queries.v1:")
     || key.startsWith("nodalstudio.query-draft.v1:")
     || key.startsWith("nodalstudio-global-note-draft:")
+    || key.startsWith("nodalstudio.code-recovery.v1:")
     || key.startsWith("nodalstudio:preflight-reviews:v1:")
     || /^nodalstudio:code-review:[^:]+:.+/.test(key)
     || /^nodalstudio:table-data:(column-widths|filter|sort|page-size|page-number):/.test(key);

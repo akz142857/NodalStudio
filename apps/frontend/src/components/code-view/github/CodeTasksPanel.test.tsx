@@ -20,6 +20,9 @@ import { resetInMemoryAgentStoreForTests } from "../agents/agent-storage";
 import type { AgentTaskRecord } from "../agents/agent-types";
 import { CodeAgentDispatchModal } from "./CodeAgentDispatchModal";
 import { CodeDraftPrModal, type CodeDraftPrModalProps } from "./CodeDraftPrModal";
+import { addLineComment } from "../code-review-line-comments";
+import { prReviewKey } from "../code-review-scope";
+import { collectPrSummaryInput } from "./pr-summary-input";
 import { CodeReviewSummaryModal } from "./CodeReviewSummaryModal";
 import { CodeStartWorkModal } from "./CodeStartWorkModal";
 import { CodeTaskDetail } from "./CodeTaskDetail";
@@ -1032,12 +1035,35 @@ describe("CodeDraftPrModal", () => {
 });
 
 describe("CodeReviewSummaryModal", () => {
+  it("includes only findings from the reviewed revision and excludes evidence retained across a task rebind", () => {
+    const item = makeTaskItem({ kind: "pr", number: 19, baseSha: "abcd", headSha: "1234" });
+    const project = "checkout-summary-19";
+    const key = prReviewKey(project, item);
+    const oldKey = prReviewKey(project, { ...item, headSha: "5678" });
+    addLineComment(project, "a.ts", 1, "private");
+    addLineComment(oldKey, "a.ts", 2, "old", "pr");
+    addLineComment(key, "a.ts", 3, "current", "pr");
+    const task = {
+      externalRef: { ...item, provider: "github" as const },
+      attachedEvidence: { testedCommitSha: "5678", testSummary: "old tests", modelMigrationMarkdown: "old schema" },
+    };
+    const selected = collectPrSummaryInput(project, item, task);
+    expect(selected.localComments).toEqual([{ path: "a.ts", line: 3, text: "current" }]);
+    expect(selected.additionalComments).toEqual([{ path: "a.ts", text: "private" }]);
+    expect(selected.initialTestSummary).toBeNull();
+    expect(selected.initialModelSelected).toBe(false);
+    expect(collectPrSummaryInput("other", item).localComments).toEqual([]);
+    task.attachedEvidence.testedCommitSha = "1234";
+    expect(collectPrSummaryInput(project, item, task).initialTestSummary).toBe("old tests");
+  });
+
   it("composes review summary markdown and posts PR comment", async () => {
     const prDetail = makeTaskDetail({
       item: makeTaskItem({
         kind: "pr",
         number: 55,
         title: "Add schema migration",
+        baseSha: "abc123",
         url: "https://github.com/octocat/hello-world/pull/55",
         headSha: "abcdef123456",
       }),
@@ -1081,11 +1107,68 @@ describe("CodeReviewSummaryModal", () => {
       expect(githubApi.githubPostPrSummaryComment).toHaveBeenCalledTimes(1);
     });
     const postInput = vi.mocked(githubApi.githubPostPrSummaryComment).mock.calls[0][0];
-    expect(postInput.number).toBe(55);
+    expect(postInput).toMatchObject({ number: 55, expectedBaseSha: "abc123", expectedHeadSha: "abcdef123456" });
+    expect(postInput.body).toBe((preview as HTMLTextAreaElement).value + "\n\nReviewed abc123 … abcdef123456");
     expect(postInput.body).toContain("Guard null session token");
     expect(onPosted).toHaveBeenCalledWith(posted);
     expect(onOpenExternalUrl).toHaveBeenCalledWith(posted.url);
     expect(screen.getByRole("button", { name: "Comment Posted" })).toBeDisabled();
+  });
+
+  it.each(["comment_unconfirmed", "git_branch_head_changed"])("prevents repeat submission after %s", async (code) => {
+    const post = vi.mocked(githubApi.githubPostPrSummaryComment).mockRejectedValueOnce(new Error(code + "::failed"));
+    const item = makeTaskItem({ kind: "pr", baseSha: "aa", headSha: "bb" });
+    renderWithI18n(<CodeReviewSummaryModal detail={makeTaskDetail({ item })} localComments={[]}
+      initialModelSelected={false} modelEvidenceMarkdown="older model" onDismiss={vi.fn()} />);
+    const preview = screen.getByLabelText<HTMLTextAreaElement>("Export Review Summary");
+    expect(preview.value).not.toContain("older model");
+    const submit = screen.getByRole("button", { name: /Post PR Comment/ });
+    fireEvent.click(submit);
+    await screen.findByText(code === "comment_unconfirmed" ? /Posting could not be confirmed/ : /Cannot verify this PR/);
+    expect(submit).toBeDisabled();
+    fireEvent.keyDown(preview, { key: "Enter", ctrlKey: true });
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it("resets manual text and the selected findings when switching PRs", () => {
+    const draft = (number: number) => <TestWrapper>
+      <CodeReviewSummaryModal detail={makeTaskDetail({ item: makeTaskItem({ kind: "pr", number, baseSha: "aa", headSha: "bb" }) })}
+        localComments={[{ path: "file.ts", text: "PR note " + number }]} onDismiss={vi.fn()} />
+    </TestWrapper>;
+    const { rerender } = render(draft(1));
+    const field = () => screen.getByLabelText<HTMLTextAreaElement>("Export Review Summary");
+    fireEvent.change(field(), { target: { value: "private edit" } });
+    rerender(draft(2));
+    expect(field().value).toContain("PR note 2");
+    expect(field().value).not.toContain("private edit");
+  });
+
+  it("blocks stale handwritten text on every send path, keeps unverified comments opt-in and preserves the old draft", () => {
+    const item = makeTaskItem({ kind: "pr", number: 44, baseSha: "aa", headSha: "bb" });
+    const renderSummary = (texts: string[]) => (
+      <CodeReviewSummaryModal
+        detail={makeTaskDetail({ item })}
+        localComments={texts.map((text) => ({ path: text + ".ts", text }))}
+        additionalComments={[{ path: "private.ts", text: "local only" }]}
+        onDismiss={vi.fn()}
+      />
+    );
+    const { rerender } = renderWithI18n(renderSummary(["first", "second"]));
+    const preview = screen.getByLabelText<HTMLTextAreaElement>("Export Review Summary");
+    expect(preview.value).not.toContain("local only");
+    fireEvent.change(preview, { target: { value: preview.value + " my edit" } });
+    fireEvent.click(screen.getByLabelText(/first\.ts/));
+    expect(screen.getByRole("button", { name: "Copy Markdown" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Post PR Comment/ })).toBeDisabled();
+    fireEvent.change(preview, { target: { value: preview.value + "!" } });
+    fireEvent.keyDown(preview, { key: "Enter", metaKey: true });
+    expect(githubApi.githubPostPrSummaryComment).not.toHaveBeenCalled();
+    rerender(<TestWrapper>{renderSummary(["second", "first"])}</TestWrapper>);
+    fireEvent.click(screen.getByRole("button", { name: "Regenerate Markdown" }));
+    expect(preview.value).toContain("second.ts");
+    expect(preview.value).not.toContain("first.ts");
+    expect(screen.getByText(/my edit/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy Markdown" })).toBeEnabled();
   });
 
   it("preserves manual markdown edits until Regenerate Markdown is clicked and supports per-comment & overview selection", () => {

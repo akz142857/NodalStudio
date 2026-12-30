@@ -1,7 +1,12 @@
 import type { EditorState, Text } from "@codemirror/state";
 import type { CodeReviewPlatform } from "../../platform/code-review";
+import { onWorkspaceStorageReset, workspaceGeneration } from "../../platform/workspace-storage";
+import { CodeRecoveryCopy, recoveryScope } from "./code-recovery";
+import { pendingCodeWork } from "./code-project-change";
 
-export const maxCodeEditBytes = 512 * 1024;
+import { exceedsCodeToolLimit, maxCodeEditBytes } from "./code-text-limits";
+
+export { maxCodeEditBytes };
 
 function requiresRecovery(error?: string) {
   return error === "conflict" || error === "displaced";
@@ -14,12 +19,35 @@ interface EditBuffer {
   state: EditorState;
   saving: boolean;
   dirty: boolean;
+  copying?: boolean;
   error?: string;
   timer?: ReturnType<typeof setTimeout>;
+  recovery?: CodeRecoveryCopy;
+}
+
+const scheduled = new Set<EditBuffer>();
+function cancelAutoSave(file: EditBuffer) {
+  clearTimeout(file.timer);
+  scheduled.delete(file);
 }
 
 // CodeMirror owns the document. Notify the workspace only on status transitions.
 export class CodeEditStore {
+  private readonly generation = workspaceGeneration();
+  private readonly scope?: string;
+  constructor(key?: string) {
+    if (key) this.scope = recoveryScope(key);
+  }
+  private checkpoint(path: string, file: EditBuffer, immediate = false) {
+    if (!this.scope || this.generation !== workspaceGeneration()) return;
+    if (!file.dirty && !file.saving) {
+      file.recovery?.clear();
+      return;
+    }
+    const copy = file.recovery ??= new CodeRecoveryCopy(this.scope);
+    const { version, state: { doc } } = file;
+    copy.schedule(() => ({ text: doc.toString(), source: { path, version } }), immediate);
+  }
   private buffers = new Map<string, EditBuffer>();
   private listeners = new Set<() => void>();
   private composing?: string;
@@ -53,16 +81,31 @@ export class CodeEditStore {
     if (file) this.schedule(path, file);
   }
   private schedule(path: string, file: EditBuffer) {
-    clearTimeout(file.timer);
-    if (!this.autoSave || this.composing === path || !file.dirty || file.saving || file.error) return;
-    file.timer = setTimeout(() => this.autoSave?.(path), 1000);
+    cancelAutoSave(file);
+    if (this.generation !== workspaceGeneration()) return;
+    if (!this.autoSave || this.composing === path || !file.dirty || file.saving || file.copying || file.error) return;
+    scheduled.add(file);
+    file.timer = setTimeout(() => {
+      scheduled.delete(file);
+      if (this.generation === workspaceGeneration()) this.autoSave?.(path);
+    }, 1000);
+  }
+  // The user chose a different destination. Never write the original while
+  // the native picker is open. Resume auto-save on a subsequent edit.
+  beginSaveCopy(path: string) {
+    const file = this.buffers.get(path);
+    if (!file || file.saving || file.copying) return;
+    cancelAutoSave(file);
+    file.copying = true;
+    return () => { file.copying = false; };
   }
   close(paths: readonly string[]) {
     let changed = false;
     for (const path of paths) {
       const file = this.buffers.get(path);
       if (!file || file.saving) continue;
-      clearTimeout(file.timer);
+      cancelAutoSave(file);
+      file.recovery?.clear();
       this.buffers.delete(path);
       changed = true;
     }
@@ -81,7 +124,7 @@ export class CodeEditStore {
     if (!current || file !== this.buffers.get(path) || file.saving || requiresRecovery(file.error)
       || file.version !== version || current.editVersion === version) return;
     if (!file.dirty) return this.close([path]);
-    clearTimeout(file.timer);
+    cancelAutoSave(file);
     file.error = "conflict";
     this.publish();
   }
@@ -94,6 +137,7 @@ export class CodeEditStore {
     const retry = file.error !== undefined && !requiresRecovery(file.error);
     const notify = !existing || dirty !== file.dirty || retry;
     file.dirty = dirty;
+    this.checkpoint(path, file);
     if (retry) file.error = undefined;
     this.schedule(path, file);
     if (notify) this.publish();
@@ -105,17 +149,19 @@ export class CodeEditStore {
   }
   async save(api: Pick<CodeReviewPlatform, "saveEdit">, projectId: string, path: string) {
     const file = this.buffers.get(path);
-    if (!file?.dirty || file.saving || file.error === "displaced" || !api.saveEdit) return false;
+    if (this.generation !== workspaceGeneration() || !file?.dirty || file.saving || file.copying || file.error === "displaced" || !api.saveEdit) return false;
     const snapshot = file.state.doc;
-    clearTimeout(file.timer);
+    cancelAutoSave(file);
     file.saving = true;
+    this.checkpoint(path, file, true);
     file.error = undefined;
     this.publish();
     try {
       if (snapshot.length > maxCodeEditBytes) throw new Error("large");
       const text = snapshot.toString();
-      if (new TextEncoder().encode(text).length > maxCodeEditBytes) throw new Error("large");
+      if (exceedsCodeToolLimit(text)) throw new Error("large");
       file.version = await api.saveEdit(projectId, path, text, file.version);
+      if (this.generation !== workspaceGeneration()) return false;
       file.base = snapshot;
       file.dirty = !snapshot.eq(file.state.doc);
       return true;
@@ -126,13 +172,18 @@ export class CodeEditStore {
       return false;
     } finally {
       file.saving = false;
+      this.checkpoint(path, file, true);
       this.schedule(path, file);
       this.publish();
     }
   }
 }
 
-const projects = new WeakMap<CodeReviewPlatform, Map<string, CodeEditStore>>();
+let projects = new WeakMap<CodeReviewPlatform, Map<string, CodeEditStore>>();
+onWorkspaceStorageReset(() => {
+  for (const file of scheduled) cancelAutoSave(file);
+  projects = new WeakMap();
+});
 
 export function projectEdits(api: CodeReviewPlatform, key: string) {
   let stores = projects.get(api);
@@ -142,13 +193,14 @@ export function projectEdits(api: CodeReviewPlatform, key: string) {
   }
   let store = stores.get(key);
   if (!store) {
-    store = new CodeEditStore();
+    store = new CodeEditStore(key);
     stores.set(key, store);
   }
   return store;
 }
 
 export function hasPendingCodeEdits(api?: CodeReviewPlatform) {
+  if (pendingCodeWork()) return true;
   if (!api) return false;
   for (const store of projects.get(api)?.values() ?? []) {
     if (store.pending) return true;

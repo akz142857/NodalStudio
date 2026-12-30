@@ -83,6 +83,8 @@ export interface CodeReviewChange {
 }
 
 export interface CodeReviewGit {
+  stagedCount?: number;
+  stagedLimited?: boolean;
   branch: string | null;
   head?: string | null;
   baseline: string | null;
@@ -180,7 +182,16 @@ export interface CodeReviewDirectory {
 export type CodeReviewVersion = { state: "text"; text: string }
   | { state: "missing" | "binary" | "encoding" | "tooLarge" | "unreadable" };
 
+export interface CodeStageHunk {
+  id: string;
+  oldStart: number;
+  newStart: number;
+  removed: string;
+  added: string;
+}
+
 export interface CodeReviewDocument {
+  stageHunks?: CodeStageHunk[];
   editVersion?: string;
   before: CodeReviewVersion | null;
   after: CodeReviewVersion;
@@ -223,11 +234,14 @@ export interface CodeContentSearchOptions {
   exclude?: string;
 }
 
+export interface CodeSearchSkipped { tooLarge: number; unreadable: number }
+
 export type CodeContentSearchStreamEvent =
   | { kind: "batch"; files: { path: string; matches: CodeSearchMatch[] }[]; totalMatches: number }
-  | { kind: "done"; limited: boolean; totalMatches: number; totalFiles: number };
+  | { kind: "done"; limited: boolean; skipped?: CodeSearchSkipped; totalMatches: number; totalFiles: number };
 
 export interface CodeContentSearchResult {
+  skipped?: CodeSearchSkipped;
   files: { path: string; matches: CodeSearchMatch[] }[];
   limited: boolean;
 }
@@ -328,6 +342,7 @@ export interface CodeWorkspaceChangeEvent {
 
 export interface CodeReviewPlatform {
   saveEdit?(projectId: string, path: string, text: string, version: string): Promise<string>;
+  saveAs?(name: string, text: string): Promise<string | null>;
   systemFiles?: {
     take(token?: string): Promise<SystemFile[]>;
     listen(callback: () => void): Promise<() => void>;
@@ -349,12 +364,13 @@ export interface CodeReviewPlatform {
   updateBaseline?(this: void, projectId: string): Promise<CodeReviewChanges>;
   changeAllIndex?(projectId: string, comparison: CodeChangeComparison, indexRevision: string): Promise<void>;
   changeIndex?(projectId: string, input: CodeIndexChange): Promise<void>;
+  stageHunks?(projectId: string, input: CodeIndexChange, hunkIds: string[]): Promise<void>;
   restoreFiles?(projectId: string, input: CodeRestoreChanges): Promise<{ restored: number }>;
   gitFetch?(projectId: string, remote?: string): Promise<CodeGitSyncResult>;
   gitPull?(projectId: string, strategy?: "ff_only" | "rebase"): Promise<CodeGitSyncResult>;
   gitPush?(projectId: string, branch: string, expectedHead: string): Promise<CodeGitSyncResult>;
   gitSwitchBranch?(projectId: string, branch: string, create?: boolean, startPoint?: string): Promise<CodeGitSwitchBranchResult>;
-  gitCommit?(projectId: string, message: string): Promise<CodeGitCommitResult>;
+  gitCommit?(projectId: string, message: string, indexRevision: string): Promise<CodeGitCommitResult>;
   gitUndoCommit?(projectId: string, expectedBranch: string | null, expectedHead: string): Promise<CodeGitUndoCommitResult>;
   directory(projectId: string, path: string, compact?: CodeReviewCompactFolders): Promise<CodeReviewDirectory>;
   createEntry?(projectId: string, directory: string, name: string, kind: CodeNewEntryKind): Promise<string>;

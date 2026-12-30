@@ -7,11 +7,18 @@ it("refuses a seventeenth handoff without evicting, and ignores old acknowledgem
   const enqueue = () => inbox.enqueue({ source: "query-sql", prompt: "draft" });
   for (let i = 1; i <= 16; i++) expect(enqueue()).toMatchObject({ accepted: true, id: i, head: { id: 1 } });
   expect(enqueue()).toMatchObject({ accepted: false, id: 17, head: { id: 1 } });
+  expect(inbox.isLatest(1)).toBe(false);
+  expect(inbox.isLatest(17)).toBe(true);
   expect(inbox.consume(4)?.id).toBe(1);
   for (let i = 1; i < 16; i++) expect(inbox.consume(i)?.id).toBe(i + 1);
   inbox.reset();
+  expect(inbox.isLatest(17)).toBe(false);
   expect(enqueue().head?.id).toBe(18);
   expect(inbox.consume(16)?.id).toBe(18);
+  const direct = inbox.beginDispatch();
+  expect(inbox.isLatest(direct)).toBe(true);
+  expect(inbox.isLatest(18)).toBe(false);
+  expect(inbox.consume(18)).toBeUndefined();
 });
 
 it("admits updates at capacity but rejects an overflowing attachment batch atomically", () => {

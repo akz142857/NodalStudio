@@ -15,8 +15,10 @@ const lineCommentsKey = "nodalstudio:code-review:line-comments:v1";
 const preflightKey = `nodalstudio:preflight-reviews:v1:${JSON.stringify([reportSnapshot.sourceId, reportSnapshot.fingerprint])}`;
 const pendingOrder = "nodalstudio:navigation-order:modes:pending";
 const noteKey = "nodalstudio:code-review:project:a.ts";
+const codeRecoveryKey = "nodalstudio.code-recovery.v1:tree%3Aproject:local-draft";
 
 function seedLegacyCache() {
+  localStorage.setItem(codeRecoveryKey, JSON.stringify({ text: "local-only-draft" }));
   localStorage.setItem(draftKey, JSON.stringify({ draft: "SELECT old" }));
   localStorage.setItem("nodalstudio.saved-queries.v1:db", JSON.stringify([{ id: "1", name: "saved", sql: "SELECT old" }]));
   localStorage.setItem(lineCommentsKey, JSON.stringify({ project: { "a.ts": [{ id: "1", line: 1, text: "old" }] } }));
@@ -81,6 +83,7 @@ it("migrates all legacy records once when the desktop has never been reset", asy
   await records.hydrateWorkspaceRecordsFromSqlite();
   const writes = invoke.mock.calls.filter(([command]) => command === "batch_upsert_workspace_records");
   expect(writes).toHaveLength(1);
+  expect(JSON.stringify(writes)).not.toContain("local-only-draft");
   expect(writes[0][1]?.workspaceResetGeneration).toBeNull();
   expect(writes[0][1]?.records?.map((record) => record.entityType).sort()).toEqual([
     "code_review_line_comment", "code_review_note", "preflight_review", "query_draft", "saved_query", "user_preference",
@@ -103,7 +106,7 @@ it.each([false, true])("never restores an old cache across restarts and repeated
   }
   expect(records.resetWorkspaceStorage("first")).toBe(!denied);
   expect(await readVisibleData()).toEqual(empty);
-  for (const key of [draftKey, lineCommentsKey, preflightKey, noteKey, pendingOrder]) {
+  for (const key of [draftKey, lineCommentsKey, preflightKey, noteKey, pendingOrder, codeRecoveryKey]) {
     expect(localStorage.getItem(key) !== null).toBe(denied);
   }
 

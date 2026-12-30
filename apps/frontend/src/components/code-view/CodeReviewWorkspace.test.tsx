@@ -1,4 +1,9 @@
 import { resetWorkspaceStorage } from "../../platform/workspace-records";
+import * as docsPlatform from "../../platform/docs";
+import { assertUpdateCanRestart } from "../../platform/update-guard";
+import { hasPendingCodeEdits } from "./code-edit-store";
+import { changeCodeProject } from "./code-project-change";
+import { readRecovery, recoveryScope, scratchScope } from "./code-recovery";
 import { selectWorkspaceGeneration } from "../../platform/workspace-storage";
 import { EditorView } from "@codemirror/view";
 import { highlightingFor } from "@codemirror/language";
@@ -18,6 +23,8 @@ import type { CodeDefinitionRequest, CodeDefinitionResult, CodeDocumentHighlight
 import { CodeReviewWorkspace } from "./CodeReviewWorkspace";
 import { codeReviewKeys } from "./code-review-query-keys";
 import { reviewHistory, saveReviewNote } from "./code-review-notes";
+import { addLineComment } from "./code-review-line-comments";
+import { branchScopeKey } from "./code-review-scope";
 
 vi.mock("./code-review-checks", async (original) => {
   const module = await original<typeof import("./code-review-checks")>();
@@ -3138,6 +3145,50 @@ it("aggregates inline comments and file review notes in the Comments & Reviews p
   window.localStorage.removeItem(`nodalstudio:code-review:${project.key}:src/app.ts`);
 });
 
+it("keeps branch review when opening Comments and only exports verified lines on that branch", async () => {
+  const project = { id: "comments-context", key: "comments-context", name: "test", git: "ready", baseline: "head" } as const;
+  const path = "app.ts";
+  const file = { path, previousPath: null, kind: "modified" as const, staged: false, indexOnly: false, evidence: "ef" };
+  const key = branchScopeKey(project.key, "main", "feature", "head");
+  addLineComment(project.key, path, 1, "Local only", "worktree", { lineText: "local" });
+  addLineComment(key, path, 1, "Branch only", "branch", { lineText: "moved" });
+  addLineComment(JSON.stringify([project.key, "branch", "main"]), path, 1, "Legacy");
+  const onSendAttachmentToAgent = vi.fn<NonNullable<Parameters<typeof CodeReviewWorkspace>[0]["onSendAttachmentToAgent"]>>();
+  let text = "intro\nmoved";
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project), choose: vi.fn(), directory: vi.fn(),
+    changes: () => Promise.resolve({ files: [file], limited: false, unstaged: [file], staged: [],
+      git: { branch: "feature", baseline: "head", head: "head", baselineChanged: false, indexRevision: "rev", worktrees: [] },
+      branchChanges: { base: "base", head: "head", target: "main", files: [file], limited: false } }),
+    file: () => Promise.resolve({ before: { state: "text", text: "" }, after: { state: "text", text: "local" }, indexOnly: false, evidence: "ef" }),
+    branchFile: () => Promise.resolve({ before: { state: "text", text: "" }, after: { state: "text", text }, indexOnly: false, evidence: "ef" }),
+  };
+  render(<QueryClientProvider client={new QueryClient()}>
+    <CodeReviewWorkspace api={api} sidebarId="sidebar" sidebarOpen setSidebarOpen={vi.fn()}
+      outlineId="outline" outlineOpen={false} onSendAttachmentToAgent={onSendAttachmentToAgent} />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: /Against main/ }));
+  await screen.findByText("Branch only");
+  fireEvent.click(projectNavigator().getByRole("button", { name: /Comments & Reviews/ }));
+  const panel = within(await screen.findByRole("complementary", { name: "Comments & Reviews" }));
+  expect(panel.getByText("Branch only")).toBeVisible();
+  expect(panel.queryByText("Local only")).toBeNull();
+  expect(panel.getByText(/Legacy/)).toBeInTheDocument();
+  fireEvent.click(panel.getByText("Branch only"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 2, Col 1"));
+  fireEvent.click(panel.getByRole("button", { name: "Send to Agent to Fix" }));
+  await waitFor(() => expect(onSendAttachmentToAgent).toHaveBeenCalledTimes(1));
+  expect(onSendAttachmentToAgent.mock.calls[0][0].attachment.excerpt).toContain("app.ts:2");
+  expect(onSendAttachmentToAgent.mock.calls[0][0].attachment.excerpt).not.toContain("Legacy");
+  text = "moved\nother\nmoved";
+  fireEvent.click(panel.getByRole("button", { name: "Send to Agent to Fix" }));
+  await panel.findByRole("alert");
+  expect(onSendAttachmentToAgent).toHaveBeenCalledTimes(1);
+  fireEvent.click(projectNavigator().getByRole("button", { name: /Changes/ }));
+  expect(screen.getByRole("button", { name: /Against main/ })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Go to line" })).toHaveTextContent("Ln 2, Col 1");
+});
+
 it("auto-archives worktree review notes and line comments after commit and allows viewing or reopening them under Archived", async () => {
   window.localStorage.removeItem("nodalstudio:code-review:line-comments:v1");
   const project = { id: "commit-archive", key: "commit-archive", name: "Archive", git: "ready", baseline: "def456" } as const;
@@ -3404,7 +3455,7 @@ it("streams content search with options, collapsible file groups, multi-match hi
           },
         ],
       });
-      onEvent({ kind: "done", limited: false, totalMatches: 2, totalFiles: 1 });
+      onEvent({ kind: "done", limited: true, skipped: { tooLarge: 3, unreadable: 1 }, totalMatches: 2, totalFiles: 1 });
       return Promise.resolve();
     },
   );
@@ -3436,6 +3487,7 @@ it("streams content search with options, collapsible file groups, multi-match hi
   // File header displays filename, relative directory, match count badge, and supports collapsing.
   const fileGroupBtn = await screen.findByRole("button", { name: /ios-task\.md.*docs\/plans.*2/ });
   expect(fileGroupBtn).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText(/Skipped 3 files over 2 MiB/)).toBeVisible();
   const options = screen.getAllByRole("option");
   expect(options).toHaveLength(2);
   // First line renders multiple <mark> highlights from `ranges`.
@@ -3917,6 +3969,109 @@ it("shows branch switching and sync controls in the Files footer and consolidate
   await waitFor(() => expect(gitSwitchBranch).toHaveBeenCalledWith(project.id, "feat/new-branch", true));
 });
 
+it("stages only checked backend hunks, never the whole file", async () => {
+  const project = { id: "hunks", key: "hunks", name: "Hunks", git: "ready", baseline: "abc" } as const;
+  const change = { path: "a.txt", previousPath: null, kind: "modified", comparison: "unstaged",
+    staged: false, indexOnly: false, evidence: "e1" } as const;
+  const stageHunks = vi.fn().mockResolvedValue(undefined);
+  const changeIndex = vi.fn();
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), directory: () => Promise.resolve({ entries: [], limited: false }),
+    stageHunks, changeIndex,
+    changes: () => Promise.resolve({ files: [change], unstaged: [change], staged: [], limited: false,
+      git: { branch: "main", baseline: "abc", baselineChanged: false, head: "abc", indexRevision: "idx" } }),
+    file: () => Promise.resolve({
+      before: { state: "text", text: "keep\ncontext\nend\n" }, after: { state: "text", text: "new\nkeep\ncontext\nupdated" },
+      evidence: "e1", indexOnly: false, stageHunks: [
+        { id: "one", oldStart: 0, newStart: 1, removed: "", added: "new\n" },
+        { id: "two", oldStart: 3, newStart: 4, removed: "end\n", added: "updated" },
+      ],
+    }),
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Stage hunks…" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Stage selected hunks" }));
+  expect(dialog.getByRole("button", { name: "Stage selected (0)" })).toBeDisabled();
+  expect(dialog.getByText("No newline at end of file")).toBeVisible();
+  expect(dialog.getByRole("checkbox", { name: "Insert starting at new line 1" })).not.toBeChecked();
+  fireEvent.click(dialog.getByRole("checkbox", { name: "Old line 3 → new line 4" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Stage selected (1)" }));
+  await waitFor(() => expect(stageHunks).toHaveBeenCalledWith(project.id,
+    { path: "a.txt", comparison: "unstaged", evidence: "e1", indexRevision: "idx" }, ["two"]));
+  expect(changeIndex).not.toHaveBeenCalled();
+});
+
+it("binds the commit popover to its snapshot and stops unknown commits before push", async () => {
+  const project = { id: "review-commit", key: "review-commit", name: "Reviewed commit", git: "ready", baseline: "abc" } as const;
+  const staged = { path: "a.txt", previousPath: null, kind: "modified", comparison: "staged",
+    staged: true, indexOnly: true, evidence: "e1" } as const;
+  const snapshot = (indexRevision: string, stagedLimited = false): CodeReviewChanges => ({
+    files: [staged], staged: [staged], unstaged: [], limited: stagedLimited,
+    git: { branch: "main", head: "abc", baseline: "abc", baselineChanged: false,
+      indexRevision, canSyncRemote: true, stagedCount: stagedLimited ? 1001 : 1, stagedLimited },
+  });
+  const client = new QueryClient();
+  const gitPush = vi.fn();
+  const gitCommit = vi.fn().mockRejectedValue("git_commit_result_unavailable::fixture");
+  let current = snapshot("before");
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), directory: () => Promise.resolve({ entries: [], limited: false }),
+    gitCommit, gitPush, changes: () => Promise.resolve(current),
+    file: () => Promise.resolve({
+      before: { state: "text", text: "a\n" }, after: { state: "text", text: "b\n" }, evidence: "e1", indexOnly: true,
+    }),
+  }, client);
+  const trigger = await screen.findByRole("button", { name: /Commit\s*1/ });
+  fireEvent.click(trigger);
+  const input = await screen.findByRole("textbox", { name: "Commit message" });
+  fireEvent.change(input, { target: { value: "ready" } });
+  current = snapshot("after");
+  act(() => { client.setQueryData(codeReviewKeys.changes(project.id), current); });
+  expect(await screen.findByText(/The branch or staged files changed/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Commit (1)" })).toBeDisabled();
+  fireEvent.keyDown(input, { key: "Enter", metaKey: true, shiftKey: true });
+  expect(gitCommit).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Escape" });
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("button", { name: /Commit & Push/ }));
+  expect(await screen.findByText(/The local commit could not be verified/)).toBeVisible();
+  expect(gitCommit).toHaveBeenCalledWith(project.id, "ready", "after");
+  expect(gitPush).not.toHaveBeenCalled();
+  current = snapshot("overflow", true);
+  act(() => { client.setQueryData(codeReviewKeys.changes(project.id), current); });
+  expect(await screen.findByText(/Some staged files are hidden/)).toHaveTextContent("Hidden files: 1,000");
+  expect(trigger).toBeDisabled();
+  fireEvent.click(projectNavigator().getByRole("button", { name: "Files" }));
+  expect(await screen.findByText(/The local commit could not be verified/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Push/ })).toBeNull();
+});
+
+it("shows busy state through slow automatic fetch and does not replay blocked Git actions", async () => {
+  const project = { id: "slow-fetch", key: "slow-fetch", name: "Slow", git: "ready", baseline: "abc" } as const;
+  let fail!: () => void;
+  const gitFetch = vi.fn().mockImplementation(() => new Promise((_resolve, reject) => { fail = () => reject(new Error("slow")); }));
+  const gitPush = vi.fn().mockResolvedValue({ branch: "main", remote: "origin" });
+  renderWorkspace({
+    current: () => Promise.resolve(project), choose: vi.fn(), directory: () => Promise.resolve({ entries: [], limited: false }),
+    gitFetch, gitPush, file: vi.fn(),
+    changes: () => Promise.resolve({ files: [], unstaged: [], staged: [], limited: false,
+      git: { branch: "main", baseline: "abc", baselineChanged: false, head: "abc", indexRevision: "idx",
+        canSyncRemote: true, ahead: 1, upstream: "origin/main" } }),
+  });
+  await waitFor(() => expect(gitFetch).toHaveBeenCalledTimes(1));
+  expect(await screen.findByText("Fetching…")).toBeVisible();
+  const push = await screen.findByRole("button", { name: "Push 1↑" });
+  expect(push).toBeDisabled();
+  fireEvent.click(push);
+  fireEvent.click(push);
+  await act(() => { fail(); return Promise.resolve(); });
+  expect(await screen.findByText(/Could not refresh remote status/)).toBeVisible();
+  expect(screen.queryByText("Fetching…")).not.toBeInTheDocument();
+  expect(push).toBeEnabled();
+  expect(gitPush).not.toHaveBeenCalled();
+  fireEvent.click(push);
+  await waitFor(() => expect(gitPush).toHaveBeenCalledOnce());
+});
+
 it("commits strictly staged changes from the Changes bottom bar popover and supports commit and push", async () => {
   const project = { id: "git-commit", key: "git-commit", name: "Git Commit", git: "ready", baseline: "abc1234" } as const;
   let head = "abc1234";
@@ -4009,7 +4164,7 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
   expect(input).toHaveValue("feat: commit staged only");
   fireEvent.click(commitPopover.getByRole("button", { name: "Commit & Push (⌘⇧↵)" }));
 
-  await waitFor(() => expect(gitCommit).toHaveBeenCalledWith(project.id, "feat: commit staged only"));
+  await waitFor(() => expect(gitCommit).toHaveBeenCalledWith(project.id, "feat: commit staged only", "rev-1"));
   view.rerender(workspace(false));
   await act(() => {
     finishCommit();
@@ -4033,6 +4188,133 @@ it("commits strictly staged changes from the Changes bottom bar popover and supp
 
 const autoSavePreference = "nodalstudio:code-review:auto-save";
 
+it("recovers a worktree edit as a separate draft and blocks native close, updates, quit and project changes", async ({ onTestFinished }) => {
+  const project = { id: "first-session", key: "recover-a", name: "Local", git: "folder", baseline: null } as const;
+  const scope = recoveryScope(project.key);
+  let nativeClose: (() => void) | undefined;
+  const protect = vi.spyOn(docsPlatform, "protectClose").mockImplementation((callback) => {
+    nativeClose = callback;
+    return () => { nativeClose = undefined; };
+  });
+  onTestFinished(() => { protect.mockRestore(); localStorage.removeItem(autoSavePreference); });
+  localStorage.setItem(autoSavePreference, "false");
+  const choose = vi.fn();
+  const saveEdit = vi.fn();
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project), choose, changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ limited: false, entries: [{ name: "a.ts", path: "a.ts", directory: false }] }),
+    file: () => Promise.resolve({ editVersion: "v1", before: null, after: { state: "text", text: "a" }, evidence: null, indexOnly: false }),
+    saveEdit, saveAs: vi.fn(),
+  };
+  const first = renderWorkspace(api);
+  fireEvent.click(within(await screen.findByRole("tree", { name: "Files" })).getByRole("button", { name: "a.ts" }));
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "a.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 1, insert: "b" } }));
+  act(() => editor.dispatch({ changes: { from: 2, insert: "c" } }));
+  first.unmount();
+  localStorage.removeItem(autoSavePreference);
+  const restored = { ...api, current: () => Promise.resolve({ ...project, id: "new-session" }) };
+  renderWorkspace(restored);
+  expect(await screen.findByRole("textbox", { name: "Recovered · a.ts" })).toHaveTextContent("abc");
+  expect(hasPendingCodeEdits(restored)).toBe(true);
+  expect(() => assertUpdateCanRestart()).toThrow(/drafts in Code/);
+  await expect(changeCodeProject(choose)).rejects.toThrow("codeEditPending");
+  expect(choose).not.toHaveBeenCalled();
+  expect(nativeClose).toBeDefined();
+  act(() => nativeClose?.());
+  expect(await screen.findByText(/discard your changes and drafts in Code/)).toBeVisible();
+  expect(saveEdit).not.toHaveBeenCalled();
+  fireEvent(window, new Event(codeShortcutEvent("close-tab"), { cancelable: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard and close" }));
+  expect(readRecovery(scope).drafts.size).toBe(0);
+  expect(nativeClose).toBeUndefined();
+  expect(hasPendingCodeEdits(restored)).toBe(false);
+  expect(() => assertUpdateCanRestart()).not.toThrow();
+});
+
+it("preserves a newer scratch draft if Save As completes after further typing", async () => {
+  let finish!: (path: string) => void;
+  const saveAs = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(null), choose: vi.fn(), changes: vi.fn(), directory: vi.fn(), file: vi.fn(), saveAs,
+  };
+  const first = renderWorkspace(api);
+  fireEvent.click(await screen.findByRole("button", { name: "New code draft" }));
+  const editor = EditorView.findFromDOM(screen.getByRole("textbox", { name: "Untitled-1" }))!;
+  act(() => editor.dispatch({ changes: { from: 0, insert: "first" } }));
+  fireEvent.keyDown(editor.contentDOM, { key: "s", ctrlKey: true });
+  fireEvent.keyDown(editor.contentDOM, { key: "s", ctrlKey: true });
+  expect(saveAs).toHaveBeenCalledTimes(1);
+  act(() => editor.dispatch({ changes: { from: 5, insert: " plus" } }));
+  await act(async () => { finish("/outside/first.txt"); await Promise.resolve(); });
+  first.unmount();
+  renderWorkspace({ ...api });
+  expect(await screen.findByRole("textbox", { name: "Untitled-1" })).toHaveTextContent("first plus");
+  expect(screen.getByText(/Recovered draft/)).toBeVisible();
+  fireEvent(window, new Event(codeShortcutEvent("close-tab"), { cancelable: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard and close" }));
+  expect(readRecovery(scratchScope).drafts.size).toBe(0);
+});
+
+it("blocks editing during project selection then protects the local draft after cancellation", async () => {
+  let finish!: () => void;
+  const choose = vi.fn(() => new Promise<null>(resolve => { finish = () => resolve(null); }));
+  renderWorkspace({ current: () => Promise.resolve(null), choose, changes: vi.fn(), directory: vi.fn(), file: vi.fn() });
+  fireEvent.click(await screen.findByRole("button", { name: "New code draft" }));
+  const editor = EditorView.findFromDOM(screen.getByRole("textbox", { name: "Untitled-1" }))!;
+  let open!: Promise<null>;
+  act(() => { open = changeCodeProject(choose); });
+  act(() => editor.dispatch({ changes: { from: 0, insert: "too early" } }));
+  expect(editor.state.doc.toString()).toBe("");
+  await act(async () => { finish(); await open; });
+  act(() => editor.dispatch({ changes: { from: 0, insert: "draft" } }));
+  await expect(changeCodeProject(choose)).rejects.toThrow("codeEditPending");
+  expect(choose).toHaveBeenCalledOnce();
+  expect(editor.state.doc.toString()).toBe("draft");
+  fireEvent(window, new Event(codeShortcutEvent("close-tab"), { cancelable: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard and close" }));
+});
+
+it("defers a passive current-project update until both the edit and draft are handled", async ({ onTestFinished }) => {
+  localStorage.setItem(autoSavePreference, "false");
+  onTestFinished(() => localStorage.removeItem(autoSavePreference));
+  const client = new QueryClient();
+  const project = { id: "a", key: "a", name: "First", git: "folder", baseline: null } as const;
+  const next = { ...project, id: "b", key: "b", name: "Second" };
+  const api: CodeReviewPlatform = {
+    current: () => Promise.resolve(project), choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: (id) => Promise.resolve({ limited: false, entries: [{ name: id + ".ts", path: id + ".ts", directory: false }] }),
+    file: () => Promise.resolve({ editVersion: "v1", before: null, after: { state: "text", text: "a" }, evidence: null, indexOnly: false }),
+    saveEdit: vi.fn().mockResolvedValue("v2"),
+  };
+  renderWorkspace(api, client);
+  fireEvent.click(await screen.findByRole("button", { name: "a.ts" }));
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "a.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 1, insert: "b" } }));
+  fireEvent.click(screen.getByRole("button", { name: "New code draft" }));
+  const draft = EditorView.findFromDOM(screen.getByRole("textbox", { name: "Untitled-1" }))!;
+  act(() => draft.dispatch({ changes: { from: 0, insert: "notes" } }));
+  const switchTo = (value: typeof project | typeof next) => act(() => { client.setQueryData(codeReviewKeys.current, value); });
+  switchTo(next);
+  expect(await screen.findByText(/Code will switch projects/)).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "Untitled-1" })).toHaveTextContent("notes");
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(false);
+  expect(() => assertUpdateCanRestart()).toThrow(/drafts in Code/);
+  switchTo(project);
+  await waitFor(() => expect(screen.queryByText(/Code will switch projects/)).toBeNull());
+  switchTo(next);
+  await screen.findByText(/Code will switch projects/);
+  fireEvent(window, new Event(codeShortcutEvent("close-all-tabs"), { cancelable: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Save files and keep drafts" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Close a.ts" })).toBeNull());
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(false);
+  fireEvent(window, new Event(codeShortcutEvent("close-tab"), { cancelable: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard and close" }));
+  expect(await screen.findByRole("button", { name: "b.ts" })).toBeVisible();
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true);
+  expect(() => assertUpdateCanRestart()).not.toThrow();
+});
+
 function editableWorkspace(saveEdit: NonNullable<CodeReviewPlatform["saveEdit"]>) {
   const project = { id: "local", key: "editable", name: "Local", git: "folder", baseline: null } as const;
   const api: CodeReviewPlatform = {
@@ -4047,6 +4329,37 @@ function editableWorkspace(saveEdit: NonNullable<CodeReviewPlatform["saveEdit"]>
   renderWorkspace(api);
   return api;
 }
+
+it("prevents checks of an older Markdown version until save finishes", async ({ onTestFinished }) => {
+  localStorage.setItem(autoSavePreference, "false");
+  onTestFinished(() => localStorage.removeItem(autoSavePreference));
+  const path = "notes.md";
+  let text = "# notes";
+  const saveEdit = vi.fn<NonNullable<CodeReviewPlatform["saveEdit"]>>().mockImplementation((_id, _path, value) => {
+    text = value;
+    return Promise.resolve("v2");
+  });
+  renderWorkspace({
+    current: () => Promise.resolve({ id: "md", key: "checks-edit", name: "Local", git: "folder", baseline: null }),
+    choose: vi.fn(), changes: () => Promise.resolve({ files: [], limited: false }),
+    directory: () => Promise.resolve({ limited: false, entries: [{ name: path, path, directory: false }] }),
+    file: () => Promise.resolve({ editVersion: text === "# notes" ? "v1" : "v2", before: null,
+      after: { state: "text", text }, evidence: null, indexOnly: false }),
+    saveEdit,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: path }));
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: path }))!;
+  fireEvent.click(screen.getByRole("button", { name: /^Show Checks/ }));
+  const current = () => screen.getByRole("button", { name: "Check Current File" });
+  expect(current()).toBeEnabled();
+  act(() => editor.dispatch({ changes: { from: 7, insert: "!" } }));
+  expect(current()).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Check Changed Files" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(current()).toBeEnabled());
+  expect(saveEdit).toHaveBeenCalledOnce();
+  expect(text).toBe("# notes!");
+});
 
 it("keeps edits and undo history across tabs, protects close, and saves only the submitted version", async ({ onTestFinished }) => {
   localStorage.setItem(autoSavePreference, "false");
@@ -4106,10 +4419,63 @@ it("retains the working buffer on a disk conflict and requires explicit discard"
   fireEvent.keyDown(editor.contentDOM, { key: "s", ctrlKey: true });
   expect(await screen.findByRole("alert")).toHaveTextContent("changed on disk");
   expect(editor.state.doc.toString()).toBe("mine");
+  fireEvent.click(screen.getByRole("button", { name: "Compare with disk" }));
+  const compare = within(await screen.findByRole("dialog", { name: "Compare with disk" }));
+  await waitFor(() => expect(compare.getByRole("textbox")).toHaveTextContent("mine"));
+  fireEvent.click(compare.getByRole("button", { name: "Close" }));
   fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
   const dialog = screen.getByRole("dialog", { name: "Discard unsaved changes?" });
   fireEvent.click(within(dialog).getByRole("button", { name: "Discard changes" }));
   expect(await screen.findByRole("textbox", { name: "code.ts" })).toHaveTextContent("original");
+});
+
+it("saves existing files on mixed close and leaves the draft protected until Save As succeeds", async ({ onTestFinished }) => {
+  localStorage.setItem(autoSavePreference, "false");
+  onTestFinished(() => localStorage.removeItem(autoSavePreference));
+  const save = vi.fn().mockResolvedValue("v2");
+  const api = editableWorkspace(save);
+  const saveAs = vi.fn().mockResolvedValueOnce(null).mockRejectedValueOnce("exists").mockResolvedValueOnce("/outside/example.txt");
+  api.saveAs = saveAs;
+  const tree = within(await screen.findByRole("tree", { name: "Files" }));
+  fireEvent.click(tree.getByRole("button", { name: "code.ts" }));
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "code.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 8, insert: "!" } }));
+  fireEvent.click(screen.getByRole("button", { name: "New code draft" }));
+  const draft = EditorView.findFromDOM(screen.getByRole("textbox", { name: "Untitled-1" }))!;
+  act(() => draft.dispatch({ changes: { from: 0, insert: "draft" } }));
+  fireEvent(window, new Event(codeShortcutEvent("close-all-tabs"), { cancelable: true }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save files and keep drafts" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Close code.ts" })).toBeNull());
+  expect(save).toHaveBeenCalledExactlyOnceWith("local", "code.ts", "original!", "v1");
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(false);
+  fireEvent.keyDown(draft.contentDOM, { key: "s", metaKey: true });
+  await waitFor(() => expect(saveAs).toHaveBeenCalledTimes(1));
+  expect(screen.getByRole("textbox", { name: "Untitled-1" })).toHaveTextContent("draft");
+  fireEvent.click(screen.getByRole("button", { name: "Save As…" }));
+  expect(await screen.findByText(/already exists. Choose a different name/)).toBeVisible();
+  expect(readRecovery(recoveryScope("editable")).drafts.size).toBe(1);
+  fireEvent.click(screen.getByRole("button", { name: "Save As…" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Close Untitled-1" })).toBeNull());
+  expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true);
+});
+
+it("retains a previously empty draft edited while Save and Close awaits a file", async () => {
+  let finish!: (version: string) => void;
+  const save = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+  editableWorkspace(save);
+  fireEvent.click(within(await screen.findByRole("tree", { name: "Files" })).getByRole("button", { name: "code.ts" }));
+  const editor = EditorView.findFromDOM(await screen.findByRole("textbox", { name: "code.ts" }))!;
+  act(() => editor.dispatch({ changes: { from: 8, insert: "!" } }));
+  fireEvent.click(screen.getByRole("button", { name: "New code draft" }));
+  const draft = EditorView.findFromDOM(screen.getByRole("textbox", { name: "Untitled-1" }))!;
+  fireEvent(window, new Event(codeShortcutEvent("close-all-tabs"), { cancelable: true }));
+  expect(save).toHaveBeenCalledOnce();
+  act(() => draft.dispatch({ changes: { from: 0, insert: "newer" } }));
+  await act(async () => { finish("v2"); await Promise.resolve(); });
+  expect(screen.getByRole("textbox", { name: "Untitled-1" })).toHaveTextContent("newer");
+  expect(screen.queryByRole("button", { name: "Close code.ts" })).toBeNull();
+  fireEvent(window, new Event(codeShortcutEvent("close-tab"), { cancelable: true }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard and close" }));
 });
 
 it("auto-saves by default after a pause and remembers opting out", async () => {

@@ -402,7 +402,7 @@ export function App() {
   const [receipt, setReceipt] = useState<Receipt>();
   const [auditFailure, setAuditFailure] = useState<string>();
   useEffect(() => {
-    if (!receipt || receipt.state === "rejected") return;
+    if (!receipt || receipt.state === "rejected" || receipt.state === "failed" || receipt.state === "uncertain") return;
     const timer = window.setTimeout(() => setReceipt(undefined), 4500);
     return () => window.clearTimeout(timer);
   }, [receipt]);
@@ -1882,6 +1882,7 @@ export function App() {
     if (hasPendingCodeEdits(platform.codeReview)) { switchWorkspace("code"); return t("codeReview.edit.pending"); }
     if (!(await docsQuit.current())) { switchWorkspace("docs"); return t("docs.pending"); }
     if (!(await globalNote.prepareToQuit())) return t("globalNote.quitPending");
+    if (hasPendingCodeEdits(platform.codeReview)) { switchWorkspace("code"); return t("codeReview.edit.pending"); }
     await platform.quitFromKeyboard?.();
   };
   const hasCodeWorkspace = Boolean(platform.codeReview && desktopShortcuts);
@@ -1891,6 +1892,12 @@ export function App() {
     Boolean(hasTerminalWorkspace && runtime.data?.distribution !== "macAppStore" && usesAppleKeyboard()),
   );
   const codeVisible = mode === "code" && hasCodeWorkspace;
+  const showPendingCode = useEffectEvent(() => { if (hasCodeWorkspace) switchWorkspace("code"); });
+  useEffect(() => {
+    const show = () => showPendingCode();
+    window.addEventListener("nodalstudio:code-pending", show);
+    return () => window.removeEventListener("nodalstudio:code-pending", show);
+  }, []);
   const terminalVisible = mode === "terminal" && hasTerminalWorkspace;
   const [quickTerminalDrawerOpen, setQuickTerminalDrawerOpen] = useState(false);
   const [quickTerminalDrawerMounted, setQuickTerminalDrawerMounted] = useState(false);
@@ -2913,8 +2920,8 @@ export function App() {
             floatingTooltip={t("business.dismiss")} onClick={() => setAuditFailure(undefined)} />
         </div>}
         {receipt && (() => {
-          const tone = receipt.state === "rejected" ? "error"
-            : receipt.state === "attached" || receipt.state === "started" ? "success" : "info";
+          const tone = receipt.state === "rejected" || receipt.state === "failed" || receipt.state === "uncertain" ? "error"
+            : receipt.state === "attached" || receipt.state === "started" || receipt.state === "completed" ? "success" : "info";
           const icon = tone === "success" ? "check" : tone;
           return <div className="workspace-receipt-item" role={tone === "error" ? "alert" : "status"} data-tone={tone}>
             <ActionIcon name={icon} />
@@ -3090,7 +3097,14 @@ export function App() {
               managedWorktrees={projectManagedWorktrees}
               onInspectWorktrees={inspectManagedWorktree}
               onRefreshWorktrees={managedWorktreePath ? () => void managedWorktrees.refetch() : undefined}
-              onDispatchFallback={({ prompt, switchToAgents }) => {
+              onBeginDispatch={(detail) => {
+                const id = agentInbox.beginDispatch();
+                setReceipt(undefined);
+                return (state) => {
+                  if (agentInbox.isLatest(id)) setReceipt({ id, state, detail });
+                };
+              }}
+              onDispatchFallback={({ prompt, switchToAgents, roleId, onRejected }) => {
                 const source = mode === "database"
                   ? "database"
                   : mode === "code"
@@ -3098,7 +3112,7 @@ export function App() {
                     : mode === "terminal"
                       ? "terminal-output"
                       : "model";
-                sendPromptToAgent({ source, prompt, switchToWorkspace: Boolean(switchToAgents) });
+                return sendPromptToAgent({ source, prompt, switchToWorkspace: Boolean(switchToAgents), quickDispatch: { roleId, onRejected } });
               }}
             />
           ) : null}
@@ -3695,7 +3709,7 @@ export function App() {
                 onLocateTable={locateTableFromAgents}
                 onOpenTableInDatabase={runtime.data?.kind === "desktop" ? openTableInDatabaseFromAgents : undefined}
                 promptRequest={agentPromptRequest}
-                onPromptReceipt={(next) => setReceipt((old) => old?.state === "rejected" && next.state !== "rejected" ? old : next)}
+                onPromptReceipt={(next) => { if (agentInbox.isLatest(next.id)) setReceipt(next); }}
                 onConsumePromptRequest={(id) => setAgentPromptRequest(agentInbox.consume(id))}
                 presenceStore={agentPresenceStore}
                 onSwitchToAgentsMode={() => switchWorkspace("agents")}
@@ -4189,6 +4203,11 @@ export function App() {
             setActiveConnectionId(undefined);
             queryClient.removeQueries({ queryKey: codeReviewKeys.all });
             queryClient.setQueryData(codeReviewKeys.current, null);
+            setCodeMounted(false);
+            setCodeFileOpenRequest(undefined);
+            setPendingGitHubTaskUrl(null);
+            setExternalTaskModalRequest(null);
+            setDocsReview(undefined);
             saveStoredOrchestrationByRepo({});
             agentInbox.reset();
             setAgentPromptRequest(undefined);
@@ -4228,7 +4247,7 @@ export function App() {
       ) : null}
       {commandPaletteOpen ? <CommandPalette commands={commands} onRun={runWorkspaceCommand} onClose={() => setCommandPaletteOpen(false)} /> : null}
       {desktopShortcuts && appleKeyboard && platform.quitFromKeyboard &&
-        <ConfirmQuitShortcut confirm={settings.app.general.confirmBeforeQuit} onQuit={quitFromKeyboard} />}
+        <ConfirmQuitShortcut confirm={settings.app.general.confirmBeforeQuit} onNativeQuit={platform.onNativeQuit} onQuit={quitFromKeyboard} />}
       <TopbarModeContextMenu
         menu={modeContextMenu}
         canStash={orderedModes.length > 1}
