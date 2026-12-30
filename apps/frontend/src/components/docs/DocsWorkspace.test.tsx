@@ -834,8 +834,12 @@ describe("Docs Explorer VS Code parity", () => {
     const mod = usesAppleKeyboard() ? { metaKey: true } : { ctrlKey: true };
     fireEvent.scroll(tree, { target: { scrollTop: 96 * 28 } });
     await screen.findByLabelText("148.md");
+    await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
     fireEvent.keyDown(tree, { ...mod, key: "a" });
     await screen.findByRole("button", { name: "Move 150 Items to Trash" });
+    // The selection survives a watcher refresh, but shortcuts deliberately
+    // ignore the previous page while the new one is loading.
+    await waitFor(() => expect(tree).toHaveAttribute("aria-busy", "false"));
     fireEvent.keyDown(tree, { ...mod, key: "c" });
     expect(screen.getByText("Copied 150 items")).toBeVisible();
     fireEvent.keyDown(tree, { ...mod, key: "x" });
