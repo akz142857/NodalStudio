@@ -1,6 +1,10 @@
 name: Windows release acceptance
 
 on:
+  workflow_run:
+    workflows: [Windows x64 test package]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       build_run:
@@ -25,16 +29,40 @@ permissions:
   actions: read
 
 jobs:
+  plan:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_sha == github.sha)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.versions.outputs.version }}
+      baseline: ${{ steps.versions.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B Scripts/windows_upgrade.py
+
   upgrade:
+    needs: plan
+    if: needs.plan.outputs.version != ''
     runs-on: windows-2022
     timeout-minutes: 20
     env:
-      BUILD_RUN: ${{ inputs.build_run }}
-      SOURCE_COMMIT: ${{ inputs.source_commit }}
-      RELEASE_VERSION: ${{ inputs.version }}
-      BASELINE_VERSION: ${{ inputs.baseline_version }}
+      BUILD_RUN: ${{ inputs.build_run || github.event.workflow_run.id }}
+      SOURCE_COMMIT: ${{ inputs.source_commit || github.event.workflow_run.head_sha }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      BASELINE_VERSION: ${{ needs.plan.outputs.baseline }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Validate release inputs
         run: |
           if ($env:BUILD_RUN -notmatch '^\d+$' -or $env:SOURCE_COMMIT -notmatch '^[a-f0-9]{40}$') { throw 'Invalid build provenance inputs.' }
@@ -47,22 +75,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Download source-verified installer and clean-install evidence
         env:
           GH_TOKEN: ${{ github.token }}
+          TRIGGER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:SOURCE_COMMIT) { throw 'Main moved. Use the new main build.' }
           $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $run.conclusion -ne 'success' -or $run.head_sha -ne $env:SOURCE_COMMIT -or
+              ($env:TRIGGER_ATTEMPT -and $run.run_attempt -ne $env:TRIGGER_ATTEMPT) -or
               $run.path -ne '.github/workflows/windows-test.yml' -or $run.event -ne 'push' -or
               $run.head_branch -ne 'main' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
             throw 'Expected a passing Windows package run from a main push at the exact commit.'
           }
           gh run download $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --name "Nodal-Studio-windows-x64-unsigned-$env:SOURCE_COMMIT" --dir dist/releases
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $manifest = Get-Content "dist/releases/windows-$env:RELEASE_VERSION-test/manifest.json" -Raw | ConvertFrom-Json
-          if ($manifest.sourceCommit -ne $env:SOURCE_COMMIT -or $manifest.sourceDirty -or $manifest.version -ne $env:RELEASE_VERSION) { throw 'Unexpected release provenance.' }
-          $receipt = Get-Content "dist/releases/windows-$env:RELEASE_VERSION-test/evidence/lifecycle.json" -Raw | ConvertFrom-Json
-          if ($receipt.status -ne 'passed' -or $receipt.installerSha256 -ne $manifest.sha256) { throw 'Missing clean-install acceptance.' }
+          python -B Scripts/windows_upgrade.py --verify clean
       - name: Download published Windows upgrade baseline
         run: |
           New-Item baseline -ItemType Directory | Out-Null
@@ -75,10 +107,13 @@ jobs:
           if ((Get-AuthenticodeSignature "baseline/$name").Status -ne 'NotSigned') { throw 'Unexpected baseline signature.' }
       - name: Install baseline, persist data, upgrade and uninstall
         run: ./Scripts/test_windows_package.ps1 -BaselineInstaller "$pwd/baseline/Nodal-Studio_${env:BASELINE_VERSION}_windows-x64-unsigned-setup.exe" -BaselineVersion $env:BASELINE_VERSION
+      - name: Match the upgrade receipt to the clean installation
+        run: python -B Scripts/windows_upgrade.py --verify upgrade
       - name: Upload installer and acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Nodal-Studio-${{ inputs.version }}-windows-upgrade-acceptance
-          path: dist/releases/windows-${{ inputs.version }}-test/
+          name: Nodal-Studio-${{ needs.plan.outputs.version }}-windows-upgrade-acceptance${{ job.status != 'success' && format('-diagnostic-{0}', github.run_attempt) || '' }}
+          path: dist/releases/windows-${{ needs.plan.outputs.version }}-test/
+          if-no-files-found: error
           retention-days: 30

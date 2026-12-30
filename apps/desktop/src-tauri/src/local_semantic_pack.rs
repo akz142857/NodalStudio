@@ -1684,7 +1684,7 @@ mod tests {
             .await
             .unwrap();
         let before_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -1759,7 +1759,7 @@ mod tests {
         assert_eq!(sync.indexed_tables, 2);
 
         let after_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -1778,7 +1778,7 @@ mod tests {
 
         // Built-in clusters remain merged and functional too.
         let builtin_hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,
@@ -2345,7 +2345,7 @@ mod tests {
 
         // Search recalls the bilingual matching table through the neural embedder.
         let hits = index
-            .search(
+            .search_for_recall(
                 &store,
                 SemanticSearchInput {
                     source_id: profile.id,

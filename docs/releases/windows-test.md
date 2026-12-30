@@ -53,8 +53,11 @@ debugger. It verifies rendered UI, native IPC, SQLite settings/source persistenc
 and Credential Manager persistence after closing/relaunching the application.
 It then removes the disposable source/credential and verifies silent uninstall.
 JSON receipts and screenshots are uploaded beside the package as a GitHub Actions
-artifact, retained for 30 days. Always check that the workflow and
-`evidence/lifecycle.json` passed: failed runs also upload diagnostic files.
+artifact, retained for 30 days. Failed jobs add `-diagnostic-<attempt>` to the
+artifact name. Always check the successful run and `evidence/lifecycle.json`.
+For a verified merge, main can reuse the PR's frontend and Rust validations.
+The package build and installation checks still run on main. See the
+[release workflow](pipeline.md) for the separate upgrade receipts.
 
 The lifecycle script only runs on a fresh GitHub Actions runner and refuses to
 use an existing Nodal Studio data directory. Test credentials are disposable;
