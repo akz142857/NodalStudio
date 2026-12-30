@@ -137,26 +137,7 @@ impl LocatedItem {
             }
             #[cfg(not(feature = "mac-app-store"))]
             FinderAction::Copy => {
-                let path = self
-                    .root
-                    .join(&self.relative)
-                    .to_str()
-                    .ok_or(UNAVAILABLE)?
-                    .to_owned();
-                on_main_thread(app, move || {
-                    let url = NSURL::fileURLWithPath_isDirectory(
-                        &NSString::from_str(&path),
-                        self.is_directory,
-                    );
-                    let clipboard = NSPasteboard::generalPasteboard();
-                    clipboard.clearContents();
-                    let object = ProtocolObject::from_ref(&*url);
-                    if !clipboard.writeObjects(&NSArray::from_slice(&[object])) {
-                        return Err(UNAVAILABLE.into());
-                    }
-                    Ok(PasteResult::default())
-                })
-                .await
+                copy_to_clipboard(app, &self.root.join(&self.relative), self.is_directory).await
             }
             #[cfg(not(feature = "mac-app-store"))]
             FinderAction::Paste => {
@@ -192,6 +173,26 @@ impl LocatedItem {
         }
         Ok(result)
     }
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn copy_to_clipboard(
+    app: &AppHandle,
+    path: &Path,
+    is_directory: bool,
+) -> Result<PasteResult, String> {
+    let path = path.to_str().ok_or(UNAVAILABLE)?.to_owned();
+    on_main_thread(app, move || {
+        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path), is_directory);
+        let clipboard = NSPasteboard::generalPasteboard();
+        clipboard.clearContents();
+        let object = ProtocolObject::from_ref(&*url);
+        if !clipboard.writeObjects(&NSArray::from_slice(&[object])) {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(PasteResult::default())
+    })
+    .await
 }
 
 pub(crate) async fn reveal(

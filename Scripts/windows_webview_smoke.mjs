@@ -1,8 +1,9 @@
 // Connect only to the disposable installed application's loopback WebView2 debugger.
 // No browser automation dependencies or test-only application commands are bundled.
 import assert from 'node:assert/strict';
-import { writeFile, readFile, mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { writeFile, readFile, mkdir, mkdtemp, stat } from 'node:fs/promises';
+import { join, toNamespacedPath } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const [port, phase, output, expectedVersion] = process.argv.slice(2);
 assert(['seed', 'verify'].includes(phase));
@@ -71,6 +72,55 @@ async function verifyWorkspace(mode, panelSelector) {
   }
   assert.fail(`Workspace did not render after switching: ${mode}`);
 }
+
+async function verifyDocs() {
+  // Only the disposable install profile created by test_windows_package.ps1.
+  // Seed a recent folder in the on-disk format, then let the installed app
+  // revalidate its NTFS identity, start its watcher and run real searches.
+  assert.equal(process.platform, 'win32');
+  assert.equal(process.env.GITHUB_ACTIONS, 'true');
+  assert.deepEqual(await invoke('docs_folders'), []);
+  const folder = await mkdtemp(join(process.env.RUNNER_TEMP, 'Docs 验收 '));
+  const file = join(folder, '指南.md');
+  await writeFile(file, '# Guide\n\nDocsProbeBefore\n', { flag: 'wx' });
+  const { dev, ino } = await stat(folder, { bigint: true });
+  const grant = { id: randomUUID(), path: toNamespacedPath(folder),
+    identity: [JSON.rawJSON(String(dev)), JSON.rawJSON(String(ino))] };
+  await writeFile(join(process.env.LOCALAPPDATA, 'com.claycosmos.nodalstudio', 'docs', 'folders.json'),
+    JSON.stringify([grant]), { flag: 'wx' });
+
+  async function waitFor(expression, description) {
+    for (let i = 0; i < 60; i++) {
+      if (await evaluate(`Boolean(${expression})`)) return;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    assert.fail(`Docs: ${description}`);
+  }
+  await verifyWorkspace('docs', '.docs-recent button');
+  await evaluate(`document.querySelector('.docs-recent button').click()`);
+  await waitFor(`document.querySelector('.docs-tree-item')?.textContent.includes('指南.md')`, 'missing Unicode file');
+  for (const selector of ['.docs-project-header header', '.docs-tree', '.docs-tree-item']) {
+    // Use a cancelable event to include the app-wide native menu suppression.
+    await evaluate(`document.querySelector('${selector}').dispatchEvent(new MouseEvent('contextmenu',
+      { bubbles: true, cancelable: true, button: 2, clientX: 90, clientY: 155 }))`);
+    await waitFor(`document.querySelector('.schema-object-menu [role=menuitem]')`, `no menu on ${selector}`);
+    const labels = await evaluate(`document.querySelector('.schema-object-menu').innerText`);
+    assert.match(labels, /New File|新建文件/);
+    assert.match(labels, /Copy Path|复制路径/);
+    assert.equal(/Move to Trash|移到废纸篓/.test(labels), selector === '.docs-tree-item');
+    await command('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor(`!document.querySelector('.schema-object-menu')`, 'Escape failed to dismiss menu');
+  }
+  await evaluate(`document.querySelector('.docs-search input').focus()`);
+  await command('Input.insertText', { text: 'DocsProbe' });
+  const hit = `document.querySelector('.docs-hit[title="指南.md"][data-docs-line="3"]')`;
+  await waitFor(`${hit}?.textContent.includes('DocsProbeBefore')`, 'body search or line number');
+  await writeFile(file, '# Guide\n\nDocsProbeAfter\n');
+  await waitFor(`${hit}?.textContent.includes('DocsProbeAfter')`, 'external edit was not reflected in results');
+  const screenshot = await command('Page.captureScreenshot', { format: 'png' });
+  await writeFile(join(output, 'windows-docs.png'), Buffer.from(screenshot.data, 'base64'));
+}
 try {
   const workspaceReady = `(() => {
     const selected = document.querySelector('#root .app-shell > .topbar .segmented button[data-navigation-item][aria-pressed="true"]');
@@ -131,6 +181,8 @@ try {
     const cleared = await invoke('get_security_status', { input: { sourceId } });
     assert.equal(cleared.databaseCredentialConfigured, false);
     checks.push('source and disposable credential removed');
+    await verifyDocs();
+    checks.push('Docs recent folder, tree menus, grouped search, external changes in WebView2');
     for (const [mode, panel] of [
       ['agents', '.agents-workspace-main'],
       ['terminal', '.terminal-workspace'],
@@ -141,7 +193,7 @@ try {
     ]) {
       await verifyWorkspace(mode, panel);
     }
-    checks.push('all five desktop workspaces render and Agents can be reopened');
+    checks.push('all six desktop workspaces render and Agents can be reopened');
   }
   const screenshot = await command('Page.captureScreenshot', { format: 'png' });
   await writeFile(join(output, `windows-${phase}.png`), Buffer.from(screenshot.data, 'base64'));

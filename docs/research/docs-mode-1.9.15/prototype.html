@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Nodal Studio · 文档模式交互原型</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg:#222325;--side:#1c1d1f;--panel:#202123;--bar:#1e1f21;--field:#191a1c;--tile:#292b2e;
+  --line:#37393c;--rule:#303235;--high:#f2f3f5;--fg:#dce0e5;--mid:#afb4bc;--dim:#a0a6b0;
+  --accent:#7bbaff;--blue:#1672dc;--select:#173e65;--hover:#323539;--mint:#66d2a0;--gold:#f2bb71;
+  --warnbg:#352c22;--red:#ff928e;--redbg:#412728;--greenbg:#19372e;--shadow:0 8px 22px #0004,0 2px 5px #0003;
+  --mono:ui-monospace,SFMono-Regular,Consolas,monospace;
+  font:13px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+[data-theme=light] {
+  color-scheme:light;
+  --bg:#fff;--side:#f4f5f7;--panel:#fafbfc;--bar:#f5f6f8;--field:#fff;--tile:#f0f2f4;
+  --line:#d8dbe1;--rule:#e4e7ec;--high:#171b23;--fg:#2d3139;--mid:#505866;--dim:#616979;
+  --accent:#005ebe;--blue:#126bd2;--select:#d4e9ff;--hover:#e6eaf0;--mint:#09714b;--gold:#945000;
+  --warnbg:#fff3df;--red:#ad3034;--redbg:#ffeaea;--greenbg:#e3f6e9;--shadow:0 8px 24px #20345e14,0 2px 6px #20345e0e;
+}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+body {margin:0;height:100vh;height:100dvh;overflow:hidden;color:var(--fg);background:var(--bg);-webkit-font-smoothing:antialiased}
+button,input,select,textarea{color:inherit;font:inherit}
+button{display:inline-flex;gap:6px;align-items:center;justify-content:center;border:1px solid transparent;cursor:pointer;min-height:28px;padding:3px 8px;border-radius:6px;background:none;line-height:1.4}
+button:enabled:hover{background:var(--hover);color:var(--high)}
+button:disabled{opacity:.55;cursor:default}
+button:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+input,textarea,select{background:var(--field);border:1px solid var(--line);border-radius:6px;padding:7px 9px;min-width:0;max-width:100%;accent-color:var(--blue)}
+input[type=checkbox]{height:15px;width:15px;flex:none;margin:3px 0 0}
+textarea{resize:vertical;line-height:1.6}
+svg{width:16px;height:16px;flex:none;vertical-align:-3px;stroke:currentColor;stroke-width:1.65;fill:none;stroke-linecap:round;stroke-linejoin:round}
+h1,h2,h3,h4,strong,b{font-weight:600;color:var(--high)}
+h1,h2,h3,h4,p,pre{margin:0}
+h2{font-size:15px}
+small,.small{font-size:12px;color:var(--mid)}
+a,.link{color:var(--accent);padding-inline:0}
+a:hover,.link:hover{text-decoration:underline}
+button.link:enabled:hover{color:var(--accent);background:none}
+.icon{width:28px;flex:none;padding:0;color:var(--mid)}
+.primary,.secondary{font-weight:500;min-height:33px;padding:6px 12px}
+.secondary{background:var(--tile);border-color:var(--line)}
+.primary{background:var(--blue);color:white}
+.primary:enabled:hover{background:#1166c9;color:#fff}
+.flex{display:flex;gap:8px;align-items:center;min-width:0}
+.grow{flex:1;min-width:0}
+.fill{width:100%}
+.end{margin-left:auto}
+.wrap{flex-wrap:wrap}
+.clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.muted{color:var(--dim)}
+.blue{color:var(--accent)}
+.green{color:var(--mint)}
+.gold{color:var(--gold)}
+.red{color:var(--red)}
+.purple{color:#ab83f7}
+.stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+[hidden]{display:none!important}
+#app{height:100%;display:grid;grid-template-rows:minmax(0,1fr) auto}
+#workspace{display:flex;min-height:0;position:relative}
+#side,#review,main{display:flex;flex-direction:column;min-height:0;min-width:0}
+#side{width:clamp(250px,22vw,322px);background:var(--side);border-right:1px solid var(--line);flex:none}
+#review{width:clamp(326px,27vw,408px);background:var(--panel);border-left:1px solid var(--line);flex:none}
+.row{min-height:39px;display:flex;gap:4px;align-items:center;padding:4px 10px;border-bottom:1px solid var(--line);flex:none}
+#side .row{padding-inline:12px 8px}
+#side .row strong{font-size:14px}
+#side .row svg{width:17px;height:17px}
+.search{border:1px solid var(--line);background:var(--field);color:var(--dim);border-radius:7px;margin:10px;display:flex;align-items:center;padding:0 5px 0 9px;gap:6px}
+.search:focus-within{outline:2px solid var(--accent);outline-offset:-1px}
+.search input,.search select{border:0;outline:0;background:transparent;padding:7px 0;color:var(--fg)}
+.search input{width:0;flex:1}
+.search ::placeholder{color:var(--dim)}
+.search select{font-size:12px;padding:0 2px 0 5px;cursor:pointer;max-width:73px;border-left:1px solid var(--line);border-radius:0}
+.segment{display:inline-flex;align-items:center;border-radius:7px;background:var(--field);padding:2px;flex:none;border:1px solid var(--line)}
+.segment button{font-size:12px;color:var(--mid);min-height:23px;padding:2px 10px;border-radius:5px}
+.segment [aria-pressed=true]{background:var(--hover);color:var(--high);font-weight:550}
+#switcher{margin:0 10px 10px}
+#switcher button{flex:1}
+#list{overflow:auto;flex:1;padding:0 8px 10px}
+#list>button:not(.link){width:100%;justify-content:flex-start;text-align:left;min-height:31px;padding-inline:8px;gap:7px}
+#list .file.child{padding-left:41px;position:relative}
+#list .file.child:before{content:"";position:absolute;top:0;bottom:0;left:15px;border-left:1px solid var(--line)}
+#list .file[aria-current=true],#list .outline[aria-current=true]{background:var(--select);color:var(--high)}
+#list .file svg{width:17px;height:17px}
+#list .file .toggle{width:10px;display:flex;align-items:center;justify-content:center;color:var(--mid)}
+#list .file .toggle svg{width:13px;height:13px}
+#list .num{color:var(--dim);font:11px var(--mono)}
+#list .result{display:block;padding-block:7px}
+#list .result small{display:block;white-space:normal;overflow-wrap:anywhere;margin:4px 2px 0 23px}
+#list .message{padding:12px 9px}
+#list .message p{margin-top:5px}
+#list .outline{overflow-wrap:anywhere}
+#list .outline.selected{color:var(--accent)}
+.sidefoot{padding:9px 11px;border-top:1px solid var(--line);color:var(--dim);font-size:12px}
+main{flex:1}
+#tabs{background:var(--bar);gap:6px;padding:3px 7px}
+#tabstrip{overflow:auto;scrollbar-width:none;display:flex;gap:4px;align-items:center;flex:1;min-width:0}
+.tab{white-space:nowrap;border:1px solid transparent;border-radius:7px;display:flex;align-items:center;color:var(--mid);flex:none;max-width:205px}
+.tab>button:first-child{min-width:0}
+.tab button.icon{width:21px;margin-right:2px;min-height:21px}
+.tab .icon svg{width:12px;height:12px}
+.tab.active{background:var(--hover);box-shadow:inset 0 -2px var(--accent);color:var(--high);font-weight:550}
+#toolbar{min-height:42px;color:var(--mid);gap:10px}
+#toolbar .segment svg{width:13px;height:13px}
+#toolbar .on{color:var(--accent);background:var(--select)}
+#path{display:flex;align-items:center;gap:6px;font-size:12px}
+#path svg{width:12px;height:12px}
+#page{overflow:auto;flex:1;position:relative;outline:0}
+article{margin:auto;max-width:814px;padding:32px clamp(28px,3.1vw,58px) 70px;font-size:15px;line-height:1.85;overflow-wrap:anywhere}
+article h1{font-size:clamp(23px,2vw,29px);letter-spacing:-.035em;line-height:1.42;margin:0 0 14px}
+article h2{margin:25px 0 12px;padding-bottom:5px;border-bottom:1px solid var(--line);font-size:18px}
+article h3{margin:24px 0 8px;font-size:16px}
+article p{margin-bottom:12px}
+article button.link{font-size:inherit}
+article table{width:100%;border-collapse:separate;border-spacing:0;overflow:hidden;border:1px solid var(--line);border-radius:7px;font-size:14px;line-height:1.6;text-align:left}
+article td,article th{padding:8px 14px;border-bottom:1px solid var(--line)}
+article tr:last-child td{border-bottom:0}
+article th{color:var(--mid);background:var(--tile);font-weight:550}
+article td:first-child,article th:first-child{width:39%;border-right:1px solid var(--line);font-variant-numeric:tabular-nums}
+article .anchor{display:inline;border-radius:3px;background:var(--select);color:var(--high);box-shadow:0 0 0 3px var(--select);cursor:text}
+article .hit{background:var(--warnbg);color:var(--gold);border-radius:3px}
+article .changed{background:var(--greenbg);color:var(--mint)}
+#pick{width:fit-content;max-width:100%;display:flex;align-items:center;flex-wrap:wrap;gap:2px;background:var(--tile);border:1px solid color-mix(in srgb,var(--mid) 35%,var(--line));border-radius:8px;padding:3px;margin:7px 0 17px;box-shadow:var(--shadow);font-size:13px}
+#pick button:first-child{color:var(--accent)}
+.vline{border-left:1px solid var(--line);height:17px}
+#edit{display:block;resize:none;width:100%;height:100%;border:0;border-radius:0;background:var(--bg);padding:24px;outline-offset:-2px;font:14px/1.85 var(--mono)}
+.yaml{padding:22px;font:14px/1.85 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.yaml span{display:inline-block;width:32px;color:var(--dim);user-select:none}
+#status,.demobar{font-size:12px;display:flex;align-items:center;gap:10px;border-top:1px solid var(--line);color:var(--mid);padding:5px 12px;min-height:28px}
+#status svg,.demobar svg{width:14px;height:14px}
+.demobar{min-height:36px;background:var(--field);padding:3px 10px 3px 16px;flex-wrap:wrap;gap:4px}
+.demobar strong{color:var(--mid)}
+.demobar button{font-size:12px}
+.demobar .flag{color:var(--accent);display:inline-flex;gap:6px;align-items:center;margin-right:6px}
+#review .row{padding:4px 10px 4px 17px;gap:8px}
+#review .row h2{font-size:14px}
+#content{padding:20px;flex:1;overflow:auto;overflow-wrap:anywhere;outline:0}
+#content h3{font-size:17px;line-height:1.45;margin:7px 0}
+#content h4{font-size:13px}
+#content .intro{font-size:13px;color:var(--mid);margin:4px 0 18px}
+#content hr{border:0;border-top:1px solid var(--line);margin:18px 0}
+#content label:not(.flex){display:flex;flex-direction:column;gap:6px}
+#content p,dialog p{line-height:1.7}
+#content .source{border-left:2px solid var(--accent);padding:0 0 0 12px;margin:14px 0 18px}
+#content .source.warn{border-color:var(--gold)}
+#content .source p{font-size:14px;line-height:1.8;white-space:pre-wrap}
+#content .source b{color:var(--accent)}
+#content .source.warn b{color:var(--gold)}
+#content .source small{display:block;margin-bottom:6px}
+#content .source .link{font-size:12px;text-align:left;padding:0;min-height:24px}
+#content .note{border-radius:7px;background:var(--tile);padding:12px;line-height:1.7}
+#content .warning{color:var(--gold);background:var(--warnbg)}
+#content .check{align-items:flex-start;font-size:13px}
+#content .eyebrow{font-size:12px;display:flex;align-items:center;gap:6px;font-weight:550}
+#content .test{display:flex;align-items:center;gap:8px;padding:11px 0;border-bottom:1px solid var(--line)}
+#content .test span:last-child{margin-left:auto;font-size:12px}
+#content .diff{padding:10px 12px;border-radius:5px;line-height:1.7;display:flex;gap:10px}
+#content .old{color:var(--red);background:var(--redbg);margin-bottom:5px}
+#content .new{color:var(--mint);background:var(--greenbg)}
+#content pre{margin:8px 0 0;white-space:pre-wrap;word-break:break-word;font:12px/1.65 var(--mono)}
+#content details{margin-top:12px}
+summary{cursor:pointer;color:var(--accent)}
+#actions{border-top:1px solid var(--line);padding:13px 18px 15px;gap:8px;flex:none}
+#actions:empty{display:none}
+#actions button{flex-grow:1}
+#actions small{font-size:11.5px;display:flex;gap:6px;align-items:flex-start}
+#actions small svg{margin-top:2px;width:14px;height:14px}
+dialog{background:var(--bg);border:1px solid var(--line);border-radius:14px;color:var(--fg);max-height:85dvh;width:min(450px,93vw);box-shadow:var(--shadow);padding:21px}
+dialog::backdrop,#scrim{background:rgba(0,0,0,.4)}
+dialog h2{font-size:17px}
+dialog ol{padding-left:20px;line-height:1.9}
+#scrim{display:none}
+#toast{position:fixed;z-index:9;bottom:52px;left:50%;transform:translateX(-50%);background:var(--tile);border:1px solid var(--line);border-radius:9px;box-shadow:var(--shadow);padding:11px 16px;max-width:85vw;width:max-content}
+@media(max-width:1150px){#side{width:240px} #review{width:316px}article{padding:26px}#toolbar{gap:6px}}
+@media(max-width:1050px){
+  #side{position:absolute;inset:0 auto 0 0;width:min(310px,90vw);box-shadow:var(--shadow);z-index:4}
+  #scrim:not([hidden]){position:absolute;inset:0;display:block;z-index:3;border-radius:0}
+}
+@media(max-width:805px){
+  #review{position:absolute;inset:0 0 0 auto;width:min(390px,100vw);box-shadow:var(--shadow);z-index:2}
+  #scrim.review{display:block;position:absolute;inset:0;z-index:1;border-radius:0}
+  #content{padding:16px}
+  article{padding:22px}
+  .wide{display:none}
+}
+@media(max-width:540px){
+  #path,.wide,.brand,.demobar .hint{display:none}
+  #toolbar .segment button{padding-inline:6px}
+  .demobar{padding-inline:8px}
+  .demobar .flag{margin-right:auto}
+  #status{gap:5px;font-size:11.5px}
+  #content h3{font-size:16px}
+  #actions{padding:10px 15px}
+}
+@media(max-height:700px){
+  #content{padding:12px 16px}
+  #content .stack{gap:8px}
+  #content .intro{margin-bottom:10px}
+  #content hr{margin:12px 0}
+  #actions{padding:10px 14px;gap:6px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="workspace">
+    <aside id="side" aria-label="当前文件夹">
+      <div class="row" id="sidehead"></div>
+      <div class="search">
+        <span id="lens"></span>
+        <input id="q" type="search" autocomplete="off" aria-label="搜索文档">
+        <select id="scope" aria-label="搜索范围"><option value="text">正文</option><option value="name">文件名</option></select>
+      </div>
+      <div class="segment" id="switcher"></div>
+      <div id="list"></div>
+      <div class="sidefoot flex" id="foot"></div>
+    </aside>
+    <main aria-label="文档">
+      <div id="tabs" class="row"></div>
+      <div id="toolbar" class="row"></div>
+      <div id="page" tabindex="-1"></div>
+      <div id="status"></div>
+    </main>
+    <button type="button" id="scrim" data-do="dismiss" aria-label="收起面板" hidden></button>
+    <aside id="review" aria-label="选段操作">
+      <div id="heading" class="row"></div>
+      <div id="content" tabindex="-1"></div>
+      <div id="actions" class="stack"></div>
+    </aside>
+  </div>
+  <footer class="demobar" id="demo"></footer>
+</div>
+<div id="toast" role="status" hidden></div>
+<dialog id="modal" aria-labelledby="modalTitle"></dialog>
+<script>
+"use strict";
+const original = "# TinyASR · 离线转写\n\n让记者在没有网络的采访现场，也能把长录音转成文字。录音和转写结果保存在本机。\n\n## 导入限制\n\n离线模式下，单个音频文件最长支持 60 分钟。\n\n超过上限时，保留原文件，提示用户分段后再导入。在线模式沿用原规则。\n\n## 验收条件\n\n| 输入时长 | 预期行为 |\n| --- | --- |\n| 59 分 59 秒 | 正常导入 |\n| 60 分 00 秒 | 正常导入 |\n| 60 分 01 秒 | 拒绝导入，提示分段 |\n\n## 相关资料\n\n[使用指南](使用指南.md) · [访谈摘录](../访谈摘录.md)\n\n## 内部备注\n\n下一次访谈安排在周五，不写入任务。";
+
+const $=id=>document.getElementById(id);
+const shapes={
+  md:'<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M5.5 15V9l3 3 3-3v6m5-6v6m-2-2 2 2 2-2"/>',
+  folder:'<path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  open:'<path d="M3 18V6a2 2 0 0 1 2-2h5l2 2h6a2 2 0 0 1 2 2M3 18l2-7a2 2 0 0 1 2-1h15l-2.5 9a2 2 0 0 1-2 1H5a2 2 0 0 1-2-2Z"/>',
+  file:'<path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h6"/>',
+  plus:'<path d="M5 12h14M12 5v14"/>',
+  new:'<path d="M14 3H5v18h14V8Zm0 0v5h5m-7 3v7m-3.5-3.5h7"/>',
+  search:'<circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/>',
+  compare:'<path d="M9 5H4v14h5m6-14h5v14h-5m-3-16v18M7 9h2m-2 4h2m6-4h2m-2 4h2"/>',
+  check:'<path d="m4 12 5 5L20 6"/>',close:'<path d="M6 6l12 12M6 18 18 6"/>',
+  circle:'<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+  panel:'<rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M9 4v16"/>',
+  agent:'<rect x="4" y="8" width="16" height="12" rx="4"/><path d="M12 8V4m-1-1h2M8.5 13v2m7-2v2M2 13v2m20-2v2"/>',
+  target:'<rect x="3" y="3" width="18" height="18" rx="4"/><path d="m7 12 3.5 3.5L17 9"/>',
+  lock:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
+  note:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.25"/>',
+  alert:'<path d="M12 3 2 20h20ZM12 9v4m0 3v.2"/>',
+  right:'<path d="m9 6 6 6-6 6"/>',down:'<path d="m6 9 6 6 6-6"/>',back:'<path d="m15 6-6 6 6 6"/>',
+  arrow:'<path d="M4 12h16m-7-7 7 7-7 7"/>',jump:'<path d="M6 18 18 6M7 6h11v11"/>',
+  undo:'<path d="M3 5v7h7m-7 0a9 9 0 1 1 3 7"/>',
+  edit:'<path d="m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1Zm10-10 4 4"/>',
+  branch:'<path d="M6 5v12m2-5c7 0 10 0 10-5"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="4" r="2"/>',
+  code:'<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1m0-14-1 1M6 18l-1 1"/>',
+  menu:'<path d="M3 6h18M3 12h12M3 18h16"/>',
+  config:'<path d="M3 5h4m4 0h10M3 12h10m4 0h4M3 19h6m4 0h8"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="19" r="2"/>',
+  history:'<path d="M3 4v6h6m-6 0a9 9 0 1 1 2 8m7-11v5l3 2"/>'
+};
+const ic=(k,cl='')=>`<svg aria-hidden="true" viewBox="0 0 24 24" class="${cl}">${shapes[k]||''}</svg>`;
+const esc=v=>String(v).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const btn=(act,label,cl='',extra='')=>`<button type="button" data-do="${esc(act)}" class="${cl}" ${extra}>${label}</button>`;
+const icon=(act,k,label)=>btn(act,ic(k),'icon',`aria-label="${label}" title="${label}"`);
+const pressed=on=>`aria-pressed="${on}"`;
+const mobile=()=>matchMedia('(max-width:805px)').matches;
+const drawer=()=>matchMedia('(max-width:1050px)').matches;
+const prd='Github/TinyASR.md',guide='Github/使用指南.md',yaml='示例配置.yaml',interview='访谈摘录.md';
+const sentence=original.split('\n')[6], old=sentence.replace('60','30');
+const guideStart=`# 使用指南\n\n## 导入音频\n\n${old}`;
+const seed={
+  [prd]:original,[guide]:guideStart,[yaml]:'transcribe:\n  mode: offline\n  file_limit_min: 30',
+  [interview]:'# 访谈摘录\n\n多数访谈持续 45 分钟，分段会打断整理。'
+};
+const name=path=>path.split('/').pop();
+const fileIcon=path=>path===yaml?ic('config','purple'):ic('md','blue');
+let files,opened,active,expanded,side,mode,panel,selection,searchLine,edit,draft,task,proof,targetVersion,savedVersion,ask,toastId;
+function initial(){
+  files={...seed};opened=[prd];active=prd;expanded=new Set(['Github']);side=!drawer();mode='files';panel=mobile()?'':'compare';
+  selection={path:prd,line:7,text:sentence,version:original};
+  searchLine=0;edit=false;draft=task=proof=targetVersion=savedVersion=ask=null;
+  $('scope').value='text';$('q').value='';$('toast').hidden=true;
+  render();$('page').scrollTop=0;
+}
+function notify(msg){
+  $('toast').textContent=msg;$('toast').hidden=false;
+  clearTimeout(toastId);toastId=setTimeout(()=>$('toast').hidden=true,3000);
+}
+function demoBar(){
+  $('demo').innerHTML=`<span class="flag">${ic('compare')} 交互原型</span><strong class="brand">Nodal Studio · 文档</strong>
+    <span class="muted hint">　合成示例，操作仅在本页生效</span><div class="grow"></div>
+    ${btn('help',ic('note')+' 演示步骤')}${btn('reset',ic('undo')+' 重置')}${icon('theme','sun','切换深浅色')}`;
+}
+function layout(){
+  $('side').hidden=!side;$('review').hidden=!panel;
+  const over=side&&drawer(),cover=!!panel&&mobile()&&!over;
+  $('scrim').hidden=!(over||cover);$('scrim').className=cover?'review':'';
+  document.querySelector('main').inert=over||cover;
+  $('review').inert=over;
+  $('side').inert=cover;
+}
+function list(){
+  const isName=$('scope').value==='name',term=$('q').value.trim().toLowerCase();
+  $('q').placeholder=isName?'按文件名或路径搜索':'搜索 Markdown 和 TXT';
+  $('sidehead').innerHTML=`${icon('hide','panel','收起文件夹')}<strong class="grow">NSDocs</strong>${icon('new','new','新建文档')}${icon('scopeInfo','note','查看搜索范围')}`;
+  $('lens').innerHTML=ic('search');
+  $('switcher').hidden=!!term;
+  $('switcher').innerHTML=btn('files','文件','',pressed(mode==='files'))+btn('outline','本页大纲','',pressed(mode==='outline'));
+  $('foot').innerHTML=`${ic('folder')}<span class="grow">本地文件夹</span>${btn('scopeInfo','搜索范围','link')}`;
+  const result=(path,line,snippet)=>btn(`go|${line}|${path}`,`<span class="flex">${fileIcon(path)} <span class="clip">${esc(name(path))}</span>${line?`<span class="num end">L${line}</span>`:''}</span><small>${esc(snippet)}</small>`,'result');
+  if(term){
+    const hits=[];
+    for(const [path,text] of Object.entries(files)){
+      if(isName){
+        if(path.toLowerCase().includes(term)) hits.push(result(path,0,path));
+      }else if(path!==yaml){
+        text.split('\n').forEach((v,i)=>{if(v.toLowerCase().includes(term)) hits.push(result(path,i+1,v))});
+      }
+    }
+    const scope=isName?'文件名和路径':'Markdown 与 TXT 正文';
+    $('list').innerHTML=`<div class="message small" role="status">${scope} · ${hits.length} 条结果
+        ${!hits.length?`<p><strong>此范围内没有匹配</strong></p>${!isName?`<p>配置文件、源码和媒体的正文不在搜索范围内。</p>${btn('changeScope','改搜文件名 '+ic('arrow'),'link')}`:btn('changeScope','改搜正文 '+ic('arrow'),'link')}`:''}</div>`+hits.join('');
+    return;
+  }
+  if(mode==='outline'){
+    $('list').innerHTML=files[active].split('\n').map((s,i)=>{
+      const m=/^(#{1,3}) (.*)/.exec(s);
+      return m?btn(`go|${i+1}|${active}`,`${esc(m[2])}<span class="num end">L${i+1}</span>`,'outline',`style="padding-left:${m[1].length*11}px"`):'';
+    }).join('')||'<p class="small message">这份文件没有 Markdown 标题。</p>';
+    return;
+  }
+  const row=path=>btn('go|0|'+path,`${path.includes('/')?'':'<span class="toggle"></span>'}${fileIcon(path)}<span class="clip">${esc(name(path))}</span>${path===yaml?`<span class="end small">${ic('lock')} 只读</span>`:''}`,`file${path.includes('/')?' child':''}`,`aria-current="${path===active}" title="${esc(path)}"`);
+  $('list').innerHTML=['Agent Ensemble','Github','Harness'].map(folder=>{
+    const open=expanded.has(folder);
+    return btn('folder|'+folder,`<span class="toggle">${ic(open?'down':'right')}</span>${ic(open?'open':'folder','blue')}${folder}`,'file',`aria-expanded="${open}"`)+
+      (open?Object.keys(files).filter(p=>p.startsWith(folder+'/')).map(row).join('')||'<p class="message small">　　空文件夹</p>':'');
+  }).join('')+Object.keys(files).filter(p=>!p.includes('/')).map(row).join('');
+}
+function bars(){
+  $('tabs').innerHTML=(!side?icon('show','panel','展开文件夹'):'')+`<div id="tabstrip">${opened.map(p=>`<div class="tab ${p===active?'active':''}">${btn('go|0|'+p,fileIcon(p)+`<span class="clip">${esc(name(p))}</span>`,'',`aria-current="${p===active}"`)}${opened.length>1?icon('close|'+p,'close','关闭 '+esc(name(p))):''}</div>`).join('')}</div>`+icon('new','plus','新建 Markdown');
+  $('tabstrip').querySelector('.active')?.scrollIntoView({block:'nearest',inline:'nearest'});
+  const readOnly=active===yaml,hasPick=selection?.path===active;
+  $('toolbar').innerHTML=(readOnly?`<span class="small">${ic('lock')} 只读预览</span>`:
+    `<div class="segment">${btn('preview',ic('file')+'预览','',pressed(!edit))}${btn('edit',ic('edit')+'编辑','',pressed(edit))}</div>`)+
+    `<div id="path" class="grow clip">${active.includes('/')?'Github '+ic('right'):''}<span class="clip">${esc(name(active))}</span></div><span class="end"></span>`+
+    (readOnly?btn('scopeInfo','为何只读？','link'):(!edit&&hasPick?btn('compare',ic('compare')+' 查依据',panel==='compare'?'on':''):'')
+     + (task?btn('resume',ic('target')+' 任务',panel&&panel!=='compare'?'on':''):!edit?btn('outline',ic('menu')+' 大纲'):''));
+  $('status').innerHTML=readOnly?`${ic('lock')} YAML · 只读 <span class="end">仅可按文件名检索</span>`:
+    `<span>Markdown</span>${!edit&&hasPick?`<span class="muted">L${selection.line} · 已选 ${selection.text.length} 字符</span>`:''}<span class="end">${ic('check','green')} 本页暂存</span>`;
+}
+function picker(){
+  return `<div id="pick" role="group" aria-label="选段操作">${btn('compare',ic('compare')+'查依据')}<span class="vline"></span>${btn(task?'resume':'task',ic('target')+(task?'查看任务':'建任务'))}${btn('ask',ic('agent')+'问 Agent')}</div>`;
+}
+function draw(jump=0){
+  const area=$('page'),text=files[active];
+  if(edit){
+    area.innerHTML=`<textarea id="edit" aria-label="编辑 Markdown" spellcheck="false">${esc(text)}</textarea>`;
+    $('edit').oninput=e=>{files[active]=e.target.value;list()};
+    return;
+  }
+  if(active===yaml){
+    area.innerHTML=`<pre class="yaml">${text.split('\n').map((s,i)=>`<span>${i+1}</span><b class="purple">${esc(s.split(':')[0])}</b>${esc(s.slice(s.indexOf(':')))}`).join('\n')}</pre>`;
+    return;
+  }
+  let lines=text.split('\n'),out='';
+  if(!text) out='<p class="muted">文档为空。切换到编辑开始书写。</p>';
+  for(let i=0;i<lines.length;i++){
+    const s=lines[i],n=i+1;
+    if(!s.trim())continue;
+    const cls=n===searchLine?'hit':savedVersion===files[guide]&&active===guide&&s===sentence?'changed':'';
+    const attr=`id="L${n}" class="${cls}"`;
+    const heading=/^(#{1,3}) (.*)/.exec(s);
+    if(heading){out+=`<h${heading[1].length} ${attr}>${esc(heading[2])}</h${heading[1].length}>`;continue}
+    if(s.startsWith('|')&&/^\| *---/.test(lines[i+1]||'')){
+      let body='<table>';
+      for(;i<lines.length&&lines[i].startsWith('|');i++){
+        const tag=i===n-1?'th':'td';
+        if(i!==n)body+=`<tr id="L${i+1}" class="${searchLine===i+1?'hit':''}">${lines[i].split('|').slice(1,-1).map(v=>`<${tag}>${esc(v.trim())}</${tag}>`).join('')}</tr>`;
+      }
+      i--;out+=body+'</table>';continue;
+    }
+    if(s===original.split('\n')[20]){
+      out+=`<p ${attr}>${btn('go|0|'+guide,'使用指南 '+ic('jump'),'link')}　·　${btn('go|0|'+interview,'访谈摘录 '+ic('jump'),'link')}</p>`;
+      continue;
+    }
+    const chosen=selection?.path===active&&selection.line===n&&selection.version===text&&s.includes(selection.text);
+    const pos=chosen?s.indexOf(selection.text):-1;
+    const body=chosen?esc(s.slice(0,pos))+`<span class="anchor">${esc(selection.text)}</span>`+esc(s.slice(pos+selection.text.length)):esc(s);
+    out+=`<p ${attr} data-line="${n}">${body}</p>`+(chosen?picker():'');
+  }
+  area.innerHTML=`<article>${out}</article>`;
+  if(jump) $('L'+jump)?.scrollIntoView({block:'center'});
+}
+
+const samplePick=s=>s?.path===prd&&s.line===7&&s.text===sentence&&s.version===original;
+const current=s=>s&&files[s.path]===s.version;
+const atGuide=()=>files[guide].split('\n')[4]===old;
+const matchGuide=()=>samplePick(selection)&&atGuide();
+const highlight=t=>esc(t).replace(/(?:60|30) 分钟/g,'<b>$&</b>');
+const quote=(path,n,text,type,warning=false)=>`<div class="source ${warning?'warn':''}">
+  <small>${type}</small><p>${highlight(text)}</p>
+  ${btn(`source|${n}|${path}`,`${esc(name(path))} · L${n} ${ic('jump')}`,'link')}</div>`;
+const selectedQuote=s=>quote(s.path,s.line,s.text,'当前选段');
+const info=t=>`<small>${ic('lock')}${t}</small>`;
+const primary=(act,label,disabled=false)=>btn(act,label,'primary',disabled?'disabled':'');
+function section(title,ico,html,buttons='',back=''){
+  $('heading').innerHTML=(back?icon(back,'back','返回'):ic(ico,'blue'))+`<h2 class="grow">${title}</h2>`+icon('dismiss','close','关闭选段面板');
+  $('content').innerHTML=html;
+  $('content').scrollTop=0;
+  $('actions').innerHTML=buttons;
+}
+const testLabels=['59:59  正常导入','60:00  正常导入','60:01  拒绝并提示分段'];
+const acceptance=testLabels.join('\n');
+const sourceBlocked=()=>section('需要重新选择','alert','<h3>来源已经变化</h3><p>这段文字的版本已失效。请回到文档，重新选择要使用的文字。</p>',btn('dismiss','回到文档','secondary'));
+function panelView(){
+  layout();
+  if(!panel)return;
+  if(['task','compare','ask','answer'].includes(panel)&&!current(selection))return sourceBlocked();
+  if(panel==='compare'){
+    const pair=matchGuide();
+    let html=pair?
+      `<div class="eyebrow gold">${ic('alert')} 两处说法不同</div><h3>单个音频最长能导入多久？</h3>
+       <p class="intro">需求写的是 60 分钟，使用指南仍写着 30 分钟。请核对哪条规则适用。</p>`:
+      `<div class="eyebrow muted">${ic('search')} 本地检索</div><h3>对照当前文件夹</h3><p class="intro">按所选文字查找相同表述。</p>`;
+    html+=selectedQuote(selection);
+    const other=Object.entries(files).filter(([path])=>path!==yaml&&path!==selection.path).flatMap(([path,text])=>
+      text.split('\n').flatMap((s,i)=>s.includes(selection.text)?[quote(path,i+1,s,'相同表述')]:[]));
+    if(pair)html+=quote(guide,5,old,'关联资料 · 命中「单个音频文件」',true);
+    else html+=other.slice(0,3).join('')||'<p class="note">未找到其他相同表述。可在侧栏缩短关键词继续找。</p>';
+    html+=`<hr><h4>${ic('lock','muted')} 仅在本机对照</h4><p class="intro">查找限于 NSDocs 中的 Markdown 和 TXT。${pair?'使用指南只用于对照。':''}建任务时仅带入选段。</p>`;
+    section('查依据','compare',html,
+      primary(task?'resume':'task',task?'查看已建任务 '+ic('arrow'):'用选段建任务 '+ic('arrow'))+btn('ask',ic('agent')+' 选择资料后问 Agent','secondary'));
+  }
+  if(panel==='task'){
+    if(task)return show('resume');
+    if(!draft||draft.pick!==selection)draft={pick:selection,project:'TinyASR',title:samplePick(selection)?'离线转写支持 60 分钟音频':selection.text.slice(0,36),goal:selection.text,criteria:samplePick(selection)?acceptance:'',keep:true};
+    section('新建任务草稿','target',`<div class="stack">
+      <label>目标代码项目<select id="project"><option>TinyASR</option><option>DemoPlayer</option></select></label>
+      <p class="note warning" role="alert" id="wrong" hidden>当前项目是 TinyASR。切换项目后需重新核对来源，此处已停止保存。</p>
+      <details><summary>仅此选段 · ${esc(name(selection.path))} · L${selection.line}</summary><p>${esc(selection.text)}</p></details>
+      <label>任务名称<input id="title" value="${esc(draft.title)}"></label>
+      <label>目标<textarea id="goal" rows="2">${esc(draft.goal)}</textarea></label>
+      <label>验收条件<textarea id="criteria" rows="3" placeholder="逐行填写可检查的结果">${esc(draft.criteria)}</textarea></label>
+      <label class="flex check"><input id="keep" type="checkbox" ${draft.keep?'checked':''}>在本机保留来源定位</label>
+      <small>验收条件为预设样例，可编辑。保存草稿不会启动执行。</small></div>`,
+      info('任务字段会进入项目历史，可能同步。此演示仅暂存在本页。')+primary('save','仅保存任务草稿'),'compare');
+    $('project').value=draft.project;
+    function validate(){
+      for(const k of ['project','title','goal','criteria'])draft[k]=$(k).value;
+      draft.keep=$('keep').checked;
+      $('wrong').hidden=draft.project==='TinyASR';
+      $('actions').querySelector('button').disabled=!$('wrong').hidden||!draft.title.trim()||!draft.goal.trim()||!draft.criteria.trim();
+    }
+    $('content').querySelectorAll('input,select,textarea').forEach(el=>el.oninput=validate);
+    validate();
+  }
+  if(panel==='ask'){
+    if(!ask||ask.pick!==selection)ask={pick:selection,include:false,question:matchGuide()?'两份资料对时长上限的描述一致吗？':'请概括这段话。'};
+    const available=matchGuide();
+    if(!available)ask.include=false;
+    section('问 Agent','agent',`<div class="stack"><label>问题<textarea id="question" rows="2">${esc(ask.question)}</textarea></label>
+      <h4>将使用的资料 · <span id="count"></span></h4>
+      <div class="note small"><strong>S1　${esc(name(selection.path))} · L${selection.line}</strong><p>${esc(selection.text)}</p></div>
+      ${available?`<label class="flex check"><input id="extra" type="checkbox" ${ask.include?'checked':''}><span>加入使用指南第 5 行<br><small>${esc(old)}</small></span></label>`:''}
+      <small>真实发送时，模型服务商可能保留相对路径、选段和你的问题。示例模型不联网。</small>
+      <details><summary>预览完整模拟请求</summary><pre id="payload"></pre></details>
+      <div role="alert" id="over" class="gold"></div></div>`,
+      primary('answer','模拟发送并查看回答')+info('仅演示请求范围，未连接真实模型。'),'compare');
+    const sync=()=>{
+      ask.question=$('question').value;ask.include=!!$('extra')?.checked;
+      const sources=[{id:'S1',path:selection.path,line:selection.line,text:selection.text}];
+      if(ask.include)sources.push({id:'S2',path:guide,line:5,text:old});
+      const payload=JSON.stringify({instruction:ask.question,sources},null,2);
+      $('count').textContent=`${sources.length} 段`;
+      $('payload').textContent='根据给定摘录回答。请注明出处，指出矛盾。\n\n'+payload;
+      $('over').textContent=payload.length>28000?'请求过长，请缩小选段。':'';
+      $('actions').querySelector('button').disabled=payload.length>28000||!ask.question.trim();
+    };
+    $('question').oninput=sync;if($('extra'))$('extra').onchange=sync;sync();
+  }
+  if(panel==='answer'){
+    section('示例回答','agent',`<div class="eyebrow muted">固定样例，仅展示所选来源</div>
+      <h3>${ask.include?'两份材料对上限的说明不一致':'只选了一份资料'}</h3>
+      <p>${ask.include?'需求规定最长 60 分钟 [S1]，指南写着 30 分钟 [S2]。两者都不能证明当前程序的实际表现，建议先验证边界条件。':'可以从选段核对下列内容 [S1]。如果要对照其他文件，需要先明确加入相应资料。'}</p>
+      ${quote(selection.path,selection.line,selection.text,'S1 · 选段')}${ask.include?quote(guide,5,old,'S2 · 使用指南',true):''}`,
+      primary(task?'resume':'task',task?'查看任务':'用原选段建任务')+btn('ask','重新选择资料','secondary'),'ask');
+  }
+  if(panel==='saved'&&task){
+    section('任务草稿','target',`<div class="eyebrow green">${ic('circle')} 已保存，尚未执行</div><h3>${esc(task.title)}</h3><p class="intro">TinyASR · 演示任务 #42</p>
+      <div class="stack"><div class="note">${esc(task.goal)}</div><h4>验收条件</h4>
+      <pre>${esc(task.criteria)}</pre><small>${task.keep?'本机来源已关联。':'未保留本机来源。'} 未提交代码，也未调用模型。</small>
+      ${task.sample?'':'<p class="gold">自定义任务没有对应的示例证据。重置后可体验预置的验收流程。</p>'}</div>`,
+      (task.sample?primary('fail','模拟返回验收结果 '+ic('arrow')):btn('reset','重置示例','secondary'))+info('真实的执行与审查仍在 Agents 和 Code 中完成。'));
+  }
+  if(panel==='evidence'&&task){
+    const pass=proof==='pass',valid=current(task.pick);
+    const ok=pass&&valid&&atGuide();
+    section('任务验收','target',`<div class="eyebrow ${!valid?'gold':pass?'green':'red'}">${ic(ok?'circle':'alert')} ${!valid?'需求已变更':pass?'3 / 3 通过':'2 / 3 通过'}</div>
+      <h3>${esc(task.title)}</h3><p class="intro">TinyASR · #42 · 修订 1 · 模拟结果</p>
+      ${testLabels.map((s,i)=>`<div class="test">${ic(i!==2||pass?'circle':'alert',i!==2||pass?'green':'red')} ${s} <span class="${i!==2||pass?'green':'red'}">${i!==2||pass?'通过':'未通过'}</span></div>`).join('')}
+      <details open><summary>查看本次证据</summary><pre>import_duration.spec.ts\nHEAD ${pass?'4bc9821':'1c9d8ae'} · ${pass?'运行 02':'运行 01'}\n${pass?'3601 秒 → 已拒绝，原文件保留':'3601 秒 → 仍被接受，预期拒绝'}</pre></details>
+      <hr><p class="note ${ok?'':'warning'}">${!valid?'原始段落的版本变了。请先回到需求核对。':!pass?'超出上限的测试失败。不能据此更新使用指南。':!atGuide()?'指南原句已变更，需重新选择目标。':'示例任务已整体通过，可以逐字审阅对使用指南的建议。'}</p>`,
+      (valid&&!pass?primary('pass','模拟修复并复验'):'')+btn('review','审阅指南更新 '+ic('arrow'),ok?'primary':'secondary',ok?'':'disabled')+
+      (!valid||pass&&!ok?btn('reset','重置示例','secondary'):'')+info('模拟数据不代表真实测试。'));
+  }
+  if(panel==='diff'){
+    const stale=targetVersion!==files[guide]||!current(task.pick)||proof!=='pass'||!atGuide();
+    section('审阅更新','edit',`<div class="eyebrow ${stale?'gold':'green'}">${ic(stale?'alert':'circle')}${stale?'内容已过期':'验收通过 · 仅改 1 行'}</div>
+      <h3>使用指南.md · L5</h3><p class="intro">目标为 Github/使用指南.md。原始需求和其他段落保持不变。</p>
+      <div class="diff old"><strong>−</strong><span>${old}</span></div><div class="diff new"><strong>+</strong><span>${sentence}</span></div>
+      <hr><div class="flex">${ic('target','muted')} TinyASR · #42 · 修订 1</div><p class="intro">依据为模拟运行 02，HEAD 4bc9821</p>
+      ${stale?'<p class="note warning" role="alert">复核后文档发生变化，已停止写入。重新核对会保留外部修改。</p>':btn('external','模拟指南被外部编辑','link')}`,
+      (stale&&atGuide()&&current(task.pick)?primary('recheck','重新核对差异'):'')+primary('apply','应用这一处',stale)+btn('cancelDiff','取消更新','secondary'),'evidence');
+  }
+  if(panel==='done'){
+    const canUndo=files[guide]===savedVersion;
+    section('更新结果','circle',`<div class="eyebrow green">${ic('circle')} 已应用到示例文档</div>
+      <h3>${canUndo&&current(task.pick)?'指南与需求现在一致':'上次更新记录'}</h3>${quote(guide,5,sentence,'本次替换')}<p class="note">${canUndo?'本次操作只修改了使用指南第 5 行。':'文档又有改动，无法直接撤销。'}</p>`,
+      primary('origin','回到需求')+btn('undo',ic('undo')+' 撤销更新','secondary',canUndo?'':'disabled'));
+  }
+}
+
+function render(jump=0){
+  layout();list();bars();draw(jump);panelView();demoBar();
+}
+function show(next){
+  if(drawer())side=false;
+  if(next==='resume')next=savedVersion?'done':proof?'evidence':'saved';
+  panel=next;bars();panelView();
+  if(panel)$('content').focus({preventScroll:true});
+  else $('page').focus({preventScroll:true});
+}
+function go(path,line=0,keep=false){
+  if(!Object.hasOwn(files,path))return;
+  active=path;edit=false;searchLine=line;
+  if(drawer())side=false;
+  if(!keep||mobile())panel='';
+  if(!opened.includes(path))opened.push(path);
+  if(path.includes('/'))expanded.add(path.split('/')[0]);
+  render(line);if(!line)$('page').scrollTop=0;
+  $('page').focus({preventScroll:true});
+}
+function dialog(title,body,foot=btn('ok','知道了','primary')){
+  $('modal').innerHTML=`<div class="stack"><div class="flex"><h2 id="modalTitle" class="grow">${title}</h2>${icon('ok','close','关闭弹窗')}</div>${body}<div class="flex end">${foot}</div></div>`;
+  $('modal').showModal();
+}
+function makeFile(){
+  const raw=$('filename').value.trim(),path=/\.md$/i.test(raw)?raw:raw+'.md';
+  if(!raw||/[\\/:|*?"<>\x00-\x1f]/.test(raw)||raw.startsWith('.')||Object.keys(files).some(p=>p.toLowerCase()===path.toLowerCase())){
+    $('nameIssue').textContent='请使用新的、不含路径的文件名。';return;
+  }
+  files[path]='# '+path.slice(0,-3)+'\n\n';$('modal').close();
+  $('q').value='';mode='files';go(path);action('edit');
+  $('edit').selectionStart=$('edit').selectionEnd=files[path].length;
+}
+function dismiss(){
+  if(drawer()&&side){side=false;render();$('page').focus({preventScroll:true});return}
+  show('');
+}
+function find(scope){
+  side=true;$('scope').value=scope;layout();bars();list();
+  $('q').focus();$('q').select();
+}
+function action(key){
+  const [a,b,c]=key.split('|');
+  switch(a){
+    case 'go':return go(c,+b);
+    case 'source':return go(c,+b,true);
+    case 'origin':return go(prd,7);
+    case 'folder':
+      if(expanded.has(b))expanded.delete(b);else expanded.add(b);
+      list();$('list').querySelector(`[data-do="folder|${b}"]`)?.focus();break;
+    case 'show':side=true;layout();bars();$('q').focus();break;
+    case 'hide':side=false;layout();bars();$('page').focus();break;
+    case 'close':
+      if(opened.length===1)return;
+      opened=opened.filter(p=>p!==b);
+      if(active===b)go(opened.at(-1));else bars();
+      break;
+    case 'outline':case 'files':
+      side=true;mode=a;$('q').value='';layout();list();bars();
+      $('switcher').querySelector('[aria-pressed=true]').focus();break;
+    case 'new':
+      dialog('新建示例文档','<label class="stack">文件名<input id="filename" placeholder="我的笔记.md" maxlength="80" autofocus></label><small>只在本页内创建 Markdown 文档，刷新后清除。</small><p id="nameIssue" role="alert" class="gold"></p>',btn('ok','取消','secondary')+primary('create','新建'));
+      $('filename').focus();break;
+    case 'create':return makeFile();
+    case 'edit':
+      if(active===yaml||edit)return;
+      edit=true;panel='';searchLine=0;render();$('edit').focus();break;
+    case 'preview':
+      if(!edit)return;
+      edit=false;if(selection&&!current(selection))selection=null;
+      render();$('page').focus();break;
+    case 'scopeInfo':
+      dialog('本地搜索范围',`<p><strong>正文</strong>　当前文件夹下可读取的 Markdown 和 TXT。桌面端只检索磁盘上不超过 2 MiB 的 UTF-8 文本，跳过隐藏项。</p>
+      <p><strong>文件名</strong>　可以查找配置、源码和媒体的相对路径。此类文件在文档模式中只读，正文不参与检索。</p><p>试试搜索「分钟」或按文件名查「yaml」。</p>`);break;
+    case 'changeScope':find($('scope').value==='text'?'name':'text');break;
+    case 'task':case 'compare':case 'ask':case 'answer':case 'resume':case 'evidence':
+      if(a==='compare'&&panel==='compare'&&active!==selection?.path)return go(selection.path,selection.line,true);
+      show(a);break;
+    case 'save':
+      if(panel!=='task'||!draft||task||draft.project!=='TinyASR'||!current(draft.pick))return;
+      task={...draft,sample:samplePick(draft.pick)&&draft.keep&&draft.title==='离线转写支持 60 分钟音频'&&draft.criteria===acceptance&&draft.goal===sentence};
+      show('saved');break;
+    case 'fail':case 'pass':
+      if(!task?.sample)return;
+      proof=a;show('evidence');break;
+    case 'review':case 'recheck':
+      if(proof!=='pass'||!current(task.pick)||!atGuide())return;
+      targetVersion=files[guide];panel='diff';go(guide,5,true);show('diff');break;
+    case 'external':
+      if(panel!=='diff'||targetVersion!==files[guide])return;
+      files[guide]+='\n\n外部补充：请保留录音原件。';render(5);break;
+    case 'apply':
+      if(panel!=='diff'||proof!=='pass'||!current(task.pick)||!atGuide()||targetVersion!==files[guide])return;
+      {const lines=files[guide].split('\n');lines[4]=sentence;savedVersion=files[guide]=lines.join('\n')}
+      searchLine=0;panel='done';active=guide;if(!opened.includes(guide))opened.push(guide);render(5);$('content').focus();break;
+    case 'cancelDiff':case 'undo':
+      if(a==='undo'){
+        if(panel!=='done'||files[guide]!==savedVersion)return;
+        files[guide]=targetVersion;savedVersion=null;notify('已撤销本次替换');
+      }
+      panel='evidence';render();break;
+    case 'dismiss':return dismiss();
+    case 'theme':
+      document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark';break;
+    case 'help':
+      dialog('从一段需求到一次文档更新',`<p>原型使用虚构的 TinyASR 示例。刷新或重置会清除修改。</p>
+        <ol><li>在需求中选中 60 分钟那句，点「查依据」。</li><li>点「用选段建任务」，保留示例字段并保存。</li><li>模拟验收失败，修复并复验后审阅更新。</li><li>试试外部编辑，然后重新核对、应用或撤销。</li></ol>
+        <p class="small">也可试用文件搜索、大纲、编辑和模拟问答。本页不访问真实目录，不调用模型，不运行代码项目。</p>`,btn('ok','继续当前进度','secondary')+primary('restart','从头演示'));break;
+    case 'ok':$('modal').close();break;
+    case 'reset':dialog('重置示例？','<p>将清除本页内的文档修改和模拟任务，恢复初始选段。</p>',btn('ok','取消','secondary')+primary('restart','确认重置'));break;
+    case 'restart':$('modal').close();initial();break;
+  }
+}
+document.addEventListener('click',e=>{
+  const actionButton=e.target.closest('button[data-do]');
+  if(actionButton&&!actionButton.disabled)action(actionButton.dataset.do);
+});
+function pickText(){
+  if(edit||active===yaml||$('modal').open)return;
+  const chosen=window.getSelection();
+  if(!chosen||chosen.isCollapsed)return;
+  const range=chosen.getRangeAt(0),start=range.startContainer;
+  const p=(start.nodeType===Node.ELEMENT_NODE?start:start.parentElement)?.closest('p[data-line]');
+  if(!p||!p.contains(range.endContainer)||!$('page').contains(p))return;
+  const text=chosen.toString().trim();if(!text)return;
+  const line=Number(p.dataset.line);
+  if(!files[active].split('\n')[line-1].includes(text))return;
+  selection={path:active,line,text,version:files[active]};ask=draft=null;
+  panel='';searchLine=0;render();$('pick')?.scrollIntoView({block:'nearest'});
+}
+$('page').addEventListener('mouseup',e=>{if(e.target.closest('p[data-line]'))pickText()});
+$('page').addEventListener('keyup',e=>{if(e.key==='Shift')pickText()});
+$('q').addEventListener('input',e=>{if(!e.isComposing)list()});
+$('q').addEventListener('compositionend',list);
+$('scope').addEventListener('change',()=>find($('scope').value));
+document.addEventListener('keydown',e=>{
+  if(e.isComposing||e.keyCode===229)return;
+  if($('modal').open){
+    if(e.target===$('filename')&&e.key==='Enter')makeFile();
+    return;
+  }
+  if(e.metaKey||e.ctrlKey){
+    const key=e.key.toLowerCase();
+    if(key==='p'||key==='f'&&e.shiftKey){e.preventDefault();find(key==='p'?'name':'text');return}
+    if(key==='s'&&edit){e.preventDefault();notify('已暂存在本页，刷新后清除');return}
+  }
+  if(e.target===$('q')&&e.key==='Enter'){
+    $('list').querySelector('button.result')?.click();return;
+  }
+  if(e.key==='Escape'){
+    if(e.target===$('q')&&$('q').value){e.preventDefault();$('q').value='';list()}
+    else if(drawer()&&side||panel)dismiss();
+    else if(edit)action('preview');
+    else if(selection){selection=null;bars();draw()}
+  }
+});
+matchMedia('(max-width:1050px)').addEventListener('change',()=>{side=!drawer();layout();bars()});
+matchMedia('(max-width:805px)').addEventListener('change',layout);
+initial();
+
+</script>
+</body>
+</html>

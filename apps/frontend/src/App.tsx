@@ -2845,7 +2845,11 @@ export function App() {
       openCode: openCodeReview,
       updateDocument: input => {
         setDocsReply({ text: input.text, update: input.evidence ? {
-          ...input, returnToTask: () => { setDocsReply(undefined); switchWorkspace(mode); },
+          ...input, returnToTask: () => {
+            setDocsReply(undefined);
+            if (input.returnToTask) input.returnToTask();
+            else switchWorkspace(mode);
+          },
         } : input });
         switchWorkspace("docs");
       },
@@ -3532,6 +3536,9 @@ export function App() {
             <div className="workspace-mode-content" hidden={!docsVisible}>
               <Suspense fallback={<div className="workspace-loading" role="status">{t("navigation.loadingWorkspace")}</div>}>
                 <DocsWorkspace sidebarId={docsSidebarId} sidebar={docsSidebar} setSidebar={setDocsSidebar}
+                  allowFinder={runtime.data?.codeFinderActions === true}
+                  allowFinderReveal={runtime.data?.codeFinderReveal === true || runtime.data?.codeFinderActions === true}
+                  onOpenInTerminal={canOpenProjectTerminal ? openTerminalAt : undefined}
                   showDocs={() => switchWorkspace("docs")} quitRef={docsQuit} reply={docsReply} consumeReply={() => setDocsReply(undefined)}
                   openExternal={openExternalUrl} onReview={(project, path) => {
                     queryClient.setQueryData(codeReviewKeys.current, project);

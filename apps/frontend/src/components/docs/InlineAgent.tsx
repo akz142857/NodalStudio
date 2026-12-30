@@ -220,10 +220,11 @@ export function InlineAgent({ request, active, session, root, collapse, saveAs, 
               {!connection && <option value="">{t("docs.engine")}</option>}
               {connections.data?.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
-            <div>{connection?.endpoint} · {model}</div>
+            <div>{connection?.provider} · {connection?.endpoint} · {model}</div>
             <div>{t("docs.scope")}</div>
             <details>
-              <summary>S1 · {source.path}<ActionIcon name="chevronDown" /></summary>
+              <summary>S1 · {source.path}{source.line && " · L" + source.line +
+                (source.endLine && source.endLine !== source.line ? "–" + source.endLine : "")}<ActionIcon name="chevronDown" /></summary>
               <pre>{source.text}</pre>
             </details>
             <strong>{t("docs.requestPreview")}</strong>

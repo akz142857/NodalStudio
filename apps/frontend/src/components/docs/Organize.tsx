@@ -10,7 +10,8 @@ import type { AgentConnectionRecord } from "../code-view/agents/agent-types";
 import { ActionIcon } from "../ActionIcon";
 import { Editor } from "./Editor";
 import { hasActiveKeyboardComposition } from "../keyboard-composition";
-import { retrieve, fitSources, type SearchProgress, type Findings } from "./retrieve";
+import { SourcePicker } from "./SourcePicker";
+import { retrieve, type SearchProgress, type Findings } from "./retrieve";
 import { citations } from "./links";
 import { errorText } from "./error";
 import type { Session } from "./session";
@@ -29,6 +30,7 @@ interface Props {
   root: Root;
   intent: Intent;
   initial: Source[];
+  candidates?: string[];
   initialQuestion?: string;
   target?: Source;
   update?: {
@@ -41,14 +43,16 @@ interface Props {
   close: () => void;
   saveAs: (text: string, sources: Source[]) => void;
 }
-export function Organize({ session, root, intent, initial, initialQuestion, target, update, close, saveAs }: Props) {
+export function Organize({ session, root, intent, initial, candidates = [], initialQuestion, target, update, close, saveAs }: Props) {
   const { t } = useI18n();
   const [sources, setSources] = useState(initial);
   const [keywords, setKeywords] = useState<string>();
   const [searching, progress] = useState<SearchProgress>();
-  const [found, showFound] = useState<
-    Pick<Findings, "partial" | "missing"> & { matched: boolean; skipped: string[] }
-  >();
+  const [found, showFound] = useState<Findings>();
+  const [shown, showMore] = useState(20);
+  const [limitError, setLimitError] = useState(false);
+  const named = found?.names.filter(path => !found.matches.some(hit => hit.path === path) && !found.missing.includes(path)) ?? [];
+  const choices = [...new Set([...candidates, ...named])];
   const lookup = useRef<AbortController | undefined>(undefined);
   const [reading, read] = useState(false);
   const [connections, setConnections] = useState<AgentConnectionRecord[]>([]);
@@ -98,28 +102,20 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
     showFound(undefined);
     progress(undefined);
     fail("");
-    setSources((current) => current.filter((file) => initial.includes(file)));
+    setLimitError(false);
   }
   async function search(term: string) {
     if (running || hasActiveKeyboardComposition(document.activeElement)) return;
     resetLookup(term);
     if (!term.trim()) return;
-    const manual = sources.filter((file) => initial.includes(file));
+    showMore(20);
     const controller = new AbortController();
     lookup.current = controller;
     progress("looking");
     try {
       const results = await retrieve(session, root, term, controller.signal, progress);
       if (controller.signal.aborted || root !== session.root) return;
-      const candidates = results.matches.filter((hit) => !manual.some((item) => item.path === hit.path));
-      const { included, skipped } = fitSources(intent, instruction, manual, candidates);
-      setSources(included);
-      showFound({
-        partial: results.partial || !!skipped.length,
-        matched: results.matches.length > 0,
-        missing: results.missing,
-        skipped: skipped.map((file) => file.path + " · L" + file.line),
-      });
+      showFound(results);
     } catch (err) {
       if (!controller.signal.aborted) fail(errorText(t, err));
     } finally {
@@ -128,6 +124,18 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
         lookup.current = undefined;
       }
     }
+  }
+  function include(source: Source, replace?: Source) {
+    if (!replace && sources.some(file => file.path === source.path && file.range?.from === source.range?.from &&
+      file.range?.to === source.range?.to && file.text === source.text)) return;
+    const next = replace ? sources.map(file => file === replace ? source : file) : [...sources, source];
+    if (next.length + Number(!!target) > 8 ||
+        prepareMessages(intent, instruction, next, target, update)[1].content.length > DOCS_CONTEXT_LIMIT) {
+      setLimitError(true);
+      return;
+    }
+    setLimitError(false);
+    setSources(next);
   }
   const partial = !!found?.partial;
   const limited = partial ? "\n\n> " + t("docs.limitedAnswer") : "";
@@ -152,6 +160,7 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
       !connection ||
       !model ||
       overLimit ||
+      (!target?.range && !sources.length) ||
       running ||
       searching ||
       guard.current.id ||
@@ -322,14 +331,14 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
                     ))}
                   </select>
                 </label>
-                <p>{connection && model ? connection.endpoint + " · " + model : t("docs.noModel")}</p>
+                <p>{connection && model ? connection.provider + " · " + connection.endpoint + " · " + model : t("docs.noModel")}</p>
                 <textarea
                   data-modal-focus
                   disabled={running}
                   placeholder={t("docs.question")}
                   aria-label={t("docs.question")}
                   value={instruction}
-                  onChange={(e) => prompt(e.target.value)}
+                  onChange={(e) => { setLimitError(false); prompt(e.target.value); }}
                 />
                 {intent !== "update" && (
                   <div className="docs-recall">
@@ -374,7 +383,7 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
                                     ? "docs.verifying"
                                     : "docs.looking",
                               )
-                            : found && !found.matched && !found.partial
+                            : found && !found.matches.length && !named.length && !found.partial
                               ? t("docs.unsupported")
                               : null}
                           {partial && <p>{t("docs.partial")}</p>}
@@ -383,15 +392,32 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
                               {t("docs.unavailableSources")} {found.missing.join(", ")}
                             </p>
                           )}
-                          {!!found?.skipped.length && (
-                            <p>
-                              {t("docs.skippedSources")} {found.skipped.join(", ")}
-                            </p>
-                          )}
                         </div>
                       </>
                     )}
                   </div>
+                )}
+                {(!!found?.matches.length || !!choices.length) && (
+                  <>
+                    <strong>{t("docs.candidates")}</strong>
+                    {found?.matches.map(hit => {
+                      const added = sources.some(item => item.path === hit.path &&
+                        (!item.selection || (item.range?.from === hit.range.from && item.range.to === hit.range.to)));
+                      return <div key={hit.path + ":" + hit.line} className="docs-row">
+                        <details><summary>{describe(hit)}</summary><pre>{hit.text}</pre></details>
+                        <Button size="small" disabled={added || running || !!searching}
+                          onClick={() => include(hit)}>{t("docs.addExcerpt")}</Button>
+                      </div>;
+                    })}
+                    {choices.slice(0, shown).map(path => (
+                      <div key={path} className="docs-row">
+                        <span>{path} {named.includes(path) && t("docs.byNameOnly")}</span>
+                        <SourcePicker session={session} path={path} disabled={running || !!searching}
+                          whole={!named.includes(path)} add={source => include(source)} />
+                      </div>
+                    ))}
+                    {choices.length > shown && <Button size="small" onClick={() => showMore(shown + 20)}>{t("docs.more")}</Button>}
+                  </>
                 )}
                 <p className="docs-location">
                   <ActionIcon name="info" />
@@ -399,9 +425,12 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
                 </p>
                 <strong>
                   {t("docs.references")} · {sources.length}
+                  <small className="docs-budget">{t("docs.sourceBudget", {
+                    count: sources.length + Number(!!target), length: messages[1].content.length,
+                  })}</small>
                 </strong>
                 {sources.map((s, index) => (
-                  <div className="docs-row docs-source-row" key={s.path + ":" + s.line}>
+                  <div className="docs-row docs-source-row" key={s.path + ":" + s.line + ":" + index}>
                     <details>
                       <summary>
                         S{index + 1} · {describe(s)} {s.selection && !s.range && t("docs.selection")}{" "}
@@ -409,11 +438,13 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
                       </summary>
                       <pre>{s.text}</pre>
                     </details>
+                    {!s.selection && <SourcePicker session={session} path={s.path} disabled={running || !!searching}
+                      add={source => include(source, s)} />}
                     <Button
                       size="small"
                       aria-label={t("docs.remove") + " " + describe(s)}
                       disabled={running || !!searching}
-                      onClick={() => setSources(sources.filter((x) => x !== s))}
+                      onClick={() => { setLimitError(false); setSources(sources.filter((_, i) => i !== index)); }}
                     >
                       {t("docs.remove")}
                     </Button>
@@ -432,7 +463,7 @@ export function Organize({ session, root, intent, initial, initialQuestion, targ
                   <pre>{messages.map((m) => m.content).join("\n\n")}</pre>
                 </details>
               </div>
-              {overLimit && <p role="alert">{t("docs.limit")}</p>}
+              {(limitError || overLimit) && <p role="alert">{t("docs.limit")} {limitError && t("docs.notAdded")}</p>}
             </>
           ) : (
             <>

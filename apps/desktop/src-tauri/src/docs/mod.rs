@@ -346,6 +346,8 @@ pub(crate) enum Action {
     OpenPdf,
     OpenExternal,
     Reveal,
+    CopyFinder,
+    TerminalDirectory,
     Revision,
     Close,
     Mkdir,
@@ -434,7 +436,12 @@ fn open_pdf(dir: &cap_std::fs::Dir, root: &std::path::Path, path: &str) -> Resul
     crate::code_view::files::open_in_default_editor(&root.join(path)).map_err(|_| "media".into())
 }
 
-async fn reveal_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Value, String> {
+async fn finder_action(
+    app: &AppHandle,
+    id: Uuid,
+    path: &str,
+    action: Action,
+) -> Result<Value, String> {
     let (full, is_dir) = {
         let state = app.state::<Workspace>();
         let slot = state.current.lock().map_err(|_| "access")?;
@@ -453,6 +460,15 @@ async fn reveal_action(app: &AppHandle, id: Uuid, path: &str) -> Result<Value, S
             (full, meta.is_dir())
         }
     };
+    if matches!(action, Action::CopyFinder) {
+        #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
+        {
+            crate::code_view::finder::copy_to_clipboard(app, &full, is_dir).await?;
+            return Ok(Value::Null);
+        }
+        #[cfg(not(all(target_os = "macos", not(feature = "mac-app-store"))))]
+        return Err("access".into());
+    }
     #[cfg(target_os = "macos")]
     {
         crate::code_view::finder::reveal(app, &full, is_dir).await?;
@@ -545,8 +561,8 @@ pub(crate) async fn docs_action(
     path: String,
     action: Action,
 ) -> Result<Value, String> {
-    if matches!(action, Action::Reveal) {
-        return reveal_action(&app, id, &path).await;
+    if matches!(action, Action::Reveal | Action::CopyFinder) {
+        return finder_action(&app, id, &path, action).await;
     }
     if matches!(action, Action::PasteFinder) {
         return paste_finder_action(&app, id, &path).await;
@@ -610,6 +626,10 @@ pub(crate) async fn docs_action(
             Repository::open_directory(root, Some(&s.grant.identity)).map_err(|_| "access")?;
         let dir = &repo.dir;
         match action {
+            Action::TerminalDirectory => {
+                let full = files::terminal_directory(dir, root, &path)?;
+                return Ok(json!(full.to_str().ok_or("invalid")?));
+            }
             Action::Read => return Ok(json!(files::read(dir, &path)?)),
             Action::PreviewText => return Ok(json!(files::preview_text(dir, &path)?)),
             Action::Media => return files::media(dir, &path),

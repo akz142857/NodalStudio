@@ -49,8 +49,8 @@ document.addEventListener(
       const ok = () =>
         shown(row) &&
         (!target || row.title === target) &&
-        (!target || row.querySelector("small")?.textContent === (target === "离线新增.md" ? "3" : "7")) &&
-        (!query.startsWith("order ") || row.querySelector("small")?.textContent === "3") &&
+        (!target || row.dataset.docsLine === (target === "离线新增.md" ? "3" : "7")) &&
+        (!query.startsWith("order ") || row.dataset.docsLine === "3") &&
         (!expected || row.textContent.includes("资料-" + expected + ".md"));
       function complete() {
         const status = pane?.querySelector(".docs-results-count");
@@ -60,7 +60,7 @@ document.addEventListener(
         if (empty) return rows.length === 0 && /No matches|没有匹配|未找到|无匹配/.test(status.textContent);
         if (query.startsWith("e2eboth")) {
           return rows.length === 2 && ["资料-97861.md", "离线新增.md"].every((name) =>
-            Array.from(rows).some((hit) => hit.title === name && shown(hit) && hit.querySelector("small")?.textContent === (name === "离线新增.md" ? "3" : "7")),
+            Array.from(rows).some((hit) => hit.title === name && shown(hit) && hit.dataset.docsLine === (name === "离线新增.md" ? "3" : "7")),
           );
         }
         return ok() && rows.length === 1;

@@ -588,6 +588,7 @@ export function Tree({
                 role="treeitem"
                 tabIndex={-1}
                 className="docs-tree-item"
+                aria-description={!entry.folder && !isText(entry.path) ? t("docs.previewHint") : undefined}
                 aria-level={level}
                 aria-selected={
                   selected.length > 1
@@ -657,6 +658,11 @@ export function Tree({
                   activate(entry, e.metaKey || e.ctrlKey);
                 }}
               >
+                {!entry.folder && !isText(entry.path) && (
+                  <span className="docs-read-only" title={t("docs.previewHint")} aria-hidden="true">
+                    <ActionIcon name="lock" />{t("docs.readOnly")}
+                  </span>
+                )}
                 {isDirty && (
                   <span className="docs-tree-dirty-dot" title={t("docs.unsavedChanges")} aria-hidden="true" />
                 )}
@@ -705,9 +711,14 @@ export function Matches({
 }) {
   const { t } = useI18n();
   const { results, error, cancelled, retry } = useMatches(root, term, byName);
-  if (error) return <p role="alert">{error}</p>;
+  if (error) return <p role="alert">{error} <button type="button" className="docs-link" onClick={retry}>{t("docs.retry")}</button></p>;
   const idle = !term.trim();
   const hits: Results["hits"] = idle ? opened : (results?.hits ?? []);
+  const groups = new Map<string, Results["hits"]>();
+  for (const hit of hits) {
+    if (!groups.has(hit.path)) groups.set(hit.path, []);
+    groups.get(hit.path)!.push(hit);
+  }
   const progress = results?.indexing;
   const pending = cancelled || !results || !!progress || !!results.restoring;
   return (
@@ -737,28 +748,32 @@ export function Matches({
         </div>
       ) : (
         <div className="docs-results-count" role="status">
-          {results.hits.length ? t("docs.results") + " · " + results.hits.length : t("docs.empty")}
+          {!hits.length ? t("docs.empty") : byName ? t("docs.results") + " · " + hits.length :
+            t(groups.size === 1 ? hits.length === 1 ? "docs.groupedSingle" : "docs.groupedOneFile" : "docs.grouped",
+              { files: groups.size, lines: hits.length })}
         </div>
       )}
-      {!pending && results?.partial && <p className="docs-partial">{t("docs.partial")}</p>}
-      {!pending && !results?.partial && !hits.length && <p>{t("docs.searchHint")}</p>}
-      {hits.map((hit) => (
-        <button
-          className="docs-hit"
-          key={hit.path + ":" + hit.line}
-          title={hit.path}
-          onClick={() => open(hit.path, hit.line)}
-        >
-          <strong>
-            <CodeFileIcon path={hit.path} />
-            <bdi>{highlight(leaf(hit.path), term)}</bdi>
-            {hit.line && <small>{hit.line}</small>}
-          </strong>
-          {hit.path.includes("/") && (
-            <span dir="auto">{highlight(hit.path.slice(0, hit.path.lastIndexOf("/")), term)}</span>
-          )}
-          {hit.snippet && <span>{highlight(hit.snippet, term)}</span>}
-        </button>
+      {!pending && results?.partial && <p className="docs-partial">{t("docs.partialHint")}
+        {" "}<button type="button" className="docs-link" onClick={retry}>{t("docs.retry")}</button></p>}
+      {!pending && !results?.partial && !hits.length && <p>{t(byName ? "docs.searchHint" : "docs.bodyHint")}</p>}
+      {Array.from(groups, ([path, rows]) => (
+        <div key={path} className="docs-match-group">
+          {rows.map((hit, index) => (
+            <button type="button" className="docs-hit" key={hit.line ?? index} title={path} data-docs-line={hit.line}
+              aria-label={hit.line ? path + " L" + hit.line + " " + (hit.snippet ?? "") : path}
+              onClick={() => open(path, hit.line)}>
+              {!index && <>
+                <strong>
+                  <CodeFileIcon path={path} />
+                  <bdi>{highlight(leaf(path), term)}</bdi>
+                  {rows.length > 1 && <small>{rows.length}</small>}
+                </strong>
+                {path.includes("/") && <span dir="auto">{highlight(parent(path), term)}</span>}
+              </>}
+              {hit.line && <span><small>L{hit.line}</small> {highlight(hit.snippet ?? "", term)}</span>}
+            </button>
+          ))}
+        </div>
       ))}
     </>
   );
@@ -769,6 +784,7 @@ function useMatches(root: Root, term: string, byName: boolean) {
   const [results, set] = useState<Results>();
   const [error, fail] = useState("");
   const [cancelled, cancel] = useState(false);
+  const [attempt, refresh] = useState(0);
   const [last, remember] = useState({ root, term, byName });
   if (root !== last.root || term !== last.term || byName !== last.byName) {
     remember({ root, term, byName });
@@ -803,14 +819,16 @@ function useMatches(root: Root, term: string, byName: boolean) {
       live = false;
       if (started && !settled) void docs.search(root, request, null, byName).catch(() => null);
     };
-  }, [root, term, byName, cancelled, t]);
+  }, [root, term, byName, cancelled, attempt, t]);
   return {
     results,
     error,
     cancelled,
     retry: () => {
       set(undefined);
-      cancel(!cancelled);
+      fail("");
+      if (error || results?.partial && !results.indexing && !results.restoring) refresh(n => n + 1);
+      else cancel(!cancelled);
     },
   };
 }
@@ -884,7 +902,7 @@ export function DocsQuickOpen({
         aria-controls={id}
         aria-activedescendant={active < 0 ? undefined : id + "-" + active}
         aria-label={t(files ? "codeReview.quickOpen" : "codeReview.projectContent")}
-        placeholder={t(files ? "codeReview.quickOpenPlaceholder" : "docs.search")}
+        placeholder={t(files ? "codeReview.quickOpenPlaceholder" : "docs.searchText")}
         value={query}
         onChange={(event) => {
           setQuery(event.target.value);
@@ -929,7 +947,7 @@ export function DocsQuickOpen({
             : term.trim() && (!results || results.indexing || results.restoring)
               ? t("docs.looking")
               : results?.partial
-                ? t("docs.partial")
+                ? t("docs.partialHint")
                 : !hits.length
                   ? t(term.trim() ? "docs.empty" : "docs.findHint")
                   : t("codeReview.quickOpenHint"))}
