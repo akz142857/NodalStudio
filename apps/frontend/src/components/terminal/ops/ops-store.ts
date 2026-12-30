@@ -1,9 +1,11 @@
+import type { Translate } from "../../../i18n";
 import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
 import type {
   HostTunnelRuntime,
   OpsCatalogSnapshot,
   OpsPlatform,
+  OpsSshAuth,
   OpsTag,
   SshHostProfile,
   TunnelProbeResult,
@@ -255,6 +257,20 @@ export function stopTunnelRule(
   const disconnect = api.disconnectTunnelRule;
   if (!disconnect) return api.disconnectTunnel(hostId);
   return runTunnelCommand(store, hostId, () => disconnect.call(api, hostId, ruleId));
+}
+
+export function agentFailureMessage(t: Translate, host: SshHostProfile, runtime?: HostTunnelRuntime) {
+  if (host.auth !== "agent" || !runtime?.agentFailures) return undefined;
+  const reasons = new Set(host.tunnels.map(({ id }) => runtime.agentFailures?.[id]).filter((reason) => reason != null));
+  return [...reasons].map((reason) => t(`ops.recovery.${reason}`)).join(" ") || undefined;
+}
+
+export function authHint(t: Translate, auth: OpsSshAuth, message: string) {
+  if (/too many authentication failures/i.test(message)) return t("ops.keys.many");
+  if (/agent refused operation|signing failed/i.test(message)) return t("ops.keys.locked");
+  if (!/permission denied.*(?:publickey|password|keyboard-interactive)|authentication failed/i.test(message)) return null;
+  if (auth === "password") return t("ops.keys.passwordDenied");
+  return t(auth === "agent" ? "ops.keys.agentDenied" : "ops.keys.privateDenied");
 }
 
 export function isTunnelActive(runtime?: HostTunnelRuntime): boolean {

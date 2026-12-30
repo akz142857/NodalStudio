@@ -3031,6 +3031,8 @@ pub fn run() {
                 terminal::screenshot::terminal_cancel_screenshot_upload,
                 terminal::remote_files::terminal_read_remote_path,
                 terminal::remote_ports::terminal_discover_remote_ports,
+                terminal::session_forwards::terminal_session_forwards,
+                terminal::session_forwards::terminal_session_forward_command,
                 terminal::inline_ai::terminal_inline_ai_suggest,
                 terminal::ssh_pool::terminal_measure_ssh_rtt,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]

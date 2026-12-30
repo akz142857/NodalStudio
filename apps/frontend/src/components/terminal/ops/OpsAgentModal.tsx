@@ -1,3 +1,4 @@
+import { authHint } from "./ops-store";
 import { DialogGrip } from "../../../design-system/DialogGrip";
 import { memo, useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../../design-system/Button";
@@ -22,11 +23,7 @@ function agentError(t: Translate, code: unknown) {
 
 export function AuthHint({ auth, message }: { auth: OpsSshAuth; message: string }) {
   const { t } = useI18n();
-  if (/too many authentication failures/i.test(message)) return t("ops.keys.many");
-  if (/agent refused operation|signing failed/i.test(message)) return t("ops.keys.locked");
-  if (!/permission denied.*(?:publickey|password)|authentication failed/i.test(message)) return null;
-  if (auth === "password") return t("ops.keys.passwordDenied");
-  return t(auth === "agent" ? "ops.keys.agentDenied" : "ops.keys.privateDenied");
+  return authHint(t, auth, message);
 }
 
 export function VerifiedKeys({ fingerprints, tunnel = false }: { fingerprints?: string[]; tunnel?: boolean }) {

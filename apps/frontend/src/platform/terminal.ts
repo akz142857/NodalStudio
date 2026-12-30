@@ -1,3 +1,5 @@
+import type { PortForwardRule } from "./ops";
+
 export type TerminalSessionKind = "local" | "sandboxLocal" | "ssh";
 export type TerminalCwdSource =
   | "authorizedFolder"
@@ -211,6 +213,17 @@ export interface TerminalFocusReport {
   overlay: boolean;
 }
 
+export type SessionForwardAction =
+  | { kind: "list" }
+  | { kind: "start"; name: string; targetHost: string; targetPort: number; bindPort: number }
+  | { kind: "stop"; id: string };
+
+export interface SessionForwardPlatform {
+  update(sessionId: string, action: SessionForwardAction): Promise<PortForwardRule[]>;
+  command(sessionId: string, id: string): Promise<string>;
+  onChanged(callback: (sessionId: string) => void): Promise<() => void>;
+}
+
 export interface TerminalPlatform {
   listProfiles(): Promise<TerminalShellProfile[]>;
   spawn(
@@ -238,6 +251,7 @@ export interface TerminalPlatform {
   uploadScreenshot?(sessionId: string, bytes: Uint8Array, signal?: AbortSignal): Promise<string>;
   /** Pass null to open the SSH terminal's current working directory. */
   readRemotePath?: (sessionId: string, path: string | null, expectedKind?: TerminalRemotePath["kind"]) => Promise<TerminalRemotePath>;
+  sessionForwards?: SessionForwardPlatform;
   discoverRemotePorts?: (sessionId: string) => Promise<RemoteListeningPort[]>;
   measureSshRtt?: (sessionId: string) => Promise<SshRttSnapshot>;
   suggestInlineAiCommand?: (input: TerminalInlineAiInput) => Promise<TerminalInlineAiSuggestion>;

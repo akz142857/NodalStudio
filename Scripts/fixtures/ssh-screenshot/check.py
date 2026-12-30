@@ -84,7 +84,8 @@ StrictModes no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 AllowAgentForwarding no
-AllowTcpForwarding no
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:*
 LogLevel ERROR
 PidFile {root}/pid
 """)
@@ -122,6 +123,7 @@ PidFile {root}/pid
         subprocess.run([
             "cargo", "test", "--locked", "-p", "nodalstudio-desktop", "--lib",
             "--", "--ignored", "--exact", "--test-threads=1",
+            "terminal::session_forwards::tests::reuses_authenticated_master_and_cancels_only_its_own_listener",
             "terminal::remote_files::tests::reads_paths_over_an_existing_ssh_connection",
             "terminal::remote_transfer::copy::tests::transfers_files_and_folders_over_the_terminal_connection",
             "terminal::screenshot::tests::real_ssh_upload_and_offline_cleanup",

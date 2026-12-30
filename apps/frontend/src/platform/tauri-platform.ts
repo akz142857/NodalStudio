@@ -310,6 +310,11 @@ export class TauriPlatform implements NodalStudioPlatform {
       }
     },
     readRemotePath: (sessionId, path, expectedKind) => invoke("terminal_read_remote_path", { sessionId, path, expectedKind }),
+    sessionForwards: {
+      update: (sessionId, action) => invoke("terminal_session_forwards", { sessionId, action }),
+      command: (sessionId, id) => invoke("terminal_session_forward_command", { sessionId, id }),
+      onChanged: (callback) => listen<string>("terminal-forwards-changed", (event) => callback(event.payload)),
+    },
     discoverRemotePorts: (sessionId) => invoke("terminal_discover_remote_ports", { sessionId }),
     measureSshRtt: (sessionId) => invoke("terminal_measure_ssh_rtt", { sessionId }),
     suggestInlineAiCommand: (input) => invoke("terminal_inline_ai_suggest", { input }),

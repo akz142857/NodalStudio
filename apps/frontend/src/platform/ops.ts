@@ -83,7 +83,11 @@ export type TunnelProbeResult =
   | "tlsVerified" | "tlsFailed" | "greeting" | "silent" | "closed"
   | "unavailable" | "unsupported" | "socksReady" | "socksFailed" | "timedOut";
 
+export type AgentFailure = "empty" | "emptyWithRejectedKeys" | "unavailable" | "signingFailed"
+  | "tooManyAttempts" | "additionalAuth" | "keysRejected" | "denied";
+
 export interface HostTunnelRuntime {
+  agentFailures?: Record<string, AgentFailure>;
   sessions?: TunnelSession[];
   hostId: string;
   revision?: number;
@@ -116,6 +120,8 @@ export interface OpsCatalogSnapshot {
 }
 
 export interface SaveSshHostInput {
+  /** Only the failed rules from this runtime revision may be retried after saving. */
+  retryAgentRevision?: number;
   profile: SshHostProfile;
   secret?: string;
   clearSecret?: boolean;
@@ -167,7 +173,7 @@ export interface PrivilegeFillResult {
 export interface OpsPlatform {
   agent?: SshAgentApi;
   getCatalog(): Promise<OpsCatalogSnapshot>;
-  saveHost(input: SaveSshHostInput): Promise<SshHostProfile>;
+  saveHost(input: SaveSshHostInput): Promise<SshHostProfile & { retryError?: string }>;
   deleteHost(hostId: string): Promise<boolean>;
   duplicateHost(hostId: string): Promise<SshHostProfile>;
   saveTag(tag: OpsTag): Promise<OpsTag>;

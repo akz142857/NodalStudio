@@ -2868,7 +2868,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 .terminal-port-row {
   display: grid;
-  grid-template-columns: 5.75rem minmax(0, 1fr) 12.75rem 5.75rem;
+  grid-template-columns: 5.75rem minmax(0, 1fr) 12.75rem minmax(6.5rem, max-content);
   align-items: center;
   gap: 10px;
   min-height: 40px;
@@ -2959,6 +2959,12 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   gap: 6px;
   min-width: 0;
   overflow: hidden;
+}
+
+.terminal-port-row[data-active="true"] .terminal-port-col-service {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
 }
 
 .terminal-port-name {
@@ -3106,6 +3112,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 .terminal-remote-ports-dialog .terminal-port-open-btn,
 .terminal-remote-ports-dialog .terminal-port-forward-btn {
+  white-space: nowrap;
   height: 24px;
   min-height: 24px;
   padding: 0 9px;
@@ -4215,6 +4222,11 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   white-space: nowrap;
 }
 
+.ops-host-error-line[data-recovery="true"] span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .ops-host-group {
   border-top: 1px solid color-mix(in srgb, var(--ds-separator) 65%, transparent);
 }
@@ -5117,6 +5129,36 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   background: var(--ds-danger-soft);
   color: var(--ds-danger);
   font-size: var(--ds-text-caption);
+}
+
+.ops-auth-recovery {
+  display: grid;
+  gap: var(--ds-space-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ops-auth-recovery[data-terminal="true"] {
+  margin-bottom: var(--ds-space-3);
+  background: var(--ds-warning-soft);
+  color: var(--ds-text);
+  border-color: color-mix(in srgb, var(--ds-warning) 42%, var(--ds-border));
+}
+
+.ops-auth-recovery[data-terminal="true"] strong {
+  color: var(--ds-warning);
+}
+
+.ops-auth-actions > span {
+  margin-inline-end: auto;
+  color: var(--ds-secondary);
+}
+
+.ops-auth-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
 }
 
 .ops-test-banner {

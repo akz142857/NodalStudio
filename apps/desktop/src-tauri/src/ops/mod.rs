@@ -218,14 +218,18 @@ async fn ensure_online(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn can_reuse_saved_secret(saved: &SshHostProfile, candidate: &SshHostProfile) -> bool {
+fn same_ssh_endpoint(saved: &SshHostProfile, candidate: &SshHostProfile) -> bool {
     saved.id == candidate.id
         && saved.host.eq_ignore_ascii_case(&candidate.host)
         && saved.port == candidate.port
         && saved.username == candidate.username
-        && saved.auth == candidate.auth
         && saved.proxy_jump_host_id == candidate.proxy_jump_host_id
         && saved.proxy_jump_raw == candidate.proxy_jump_raw
+}
+
+fn can_reuse_saved_secret(saved: &SshHostProfile, candidate: &SshHostProfile) -> bool {
+    same_ssh_endpoint(saved, candidate)
+        && saved.auth == candidate.auth
         && saved.private_key_path == candidate.private_key_path
 }
 
@@ -296,6 +300,41 @@ pub(crate) struct SaveSshHostInput {
     pub secret: Option<String>,
     #[serde(default)]
     pub clear_secret: bool,
+    pub retry_agent_revision: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedSshHost {
+    #[serde(flatten)]
+    profile: SshHostProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_error: Option<String>,
+}
+
+fn validate_agent_recovery(
+    existing: Option<&SshHostProfile>,
+    input: &SaveSshHostInput,
+) -> Result<(), String> {
+    let profile = &input.profile;
+    let Some(previous) = existing else {
+        return Err("retryHostChanged".into());
+    };
+    if previous.auth != catalog::OpsSshAuth::Agent
+        || profile.auth == catalog::OpsSshAuth::Agent
+        || !same_ssh_endpoint(previous, profile)
+        || previous.tunnels != profile.tunnels
+        || previous.auto_reconnect != profile.auto_reconnect
+        || previous.known_hosts_path != profile.known_hosts_path
+    {
+        return Err("retryHostChanged".into());
+    }
+    if profile.auth == catalog::OpsSshAuth::Password
+        && (input.clear_secret || input.secret.as_deref().is_none_or(str::is_empty))
+    {
+        return Err("retryPasswordRequired".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -328,7 +367,7 @@ pub(crate) async fn ops_save_host(
     app: AppHandle,
     state: State<'_, OpsState>,
     input: SaveSshHostInput,
-) -> Result<SshHostProfile, String> {
+) -> Result<SavedSshHost, String> {
     let lock = Arc::clone(&state.catalog_lock);
     let app_clone = app.clone();
     let (saved, all_hosts, reconfigure) = tauri::async_runtime::spawn_blocking(move || {
@@ -337,18 +376,23 @@ pub(crate) async fn ops_save_host(
             .map_err(|_| "Ops catalog lock was poisoned.".to_owned())?;
         let path = catalog_path(&app_clone)?;
         let mut catalog = OpsCatalog::load(&path)?;
+        let existing = catalog
+            .hosts
+            .iter()
+            .find(|existing| existing.id == input.profile.id);
+        if input.retry_agent_revision.is_some() {
+            validate_agent_recovery(existing, &input)?;
+        }
         let mut profile = input.profile;
         #[cfg(feature = "sandboxed-ops-ssh")]
         tunnel::validate_sandbox_host(&profile)?;
 
-        let existing = catalog
-            .hosts
-            .iter()
-            .find(|existing| existing.id == profile.id);
         let endpoint_changed =
             existing.is_some_and(|existing| !can_reuse_saved_secret(existing, &profile));
         let reconfigure = existing.and_then(|existing| {
-            if endpoint_changed
+            if let Some(revision) = input.retry_agent_revision {
+                Some(TunnelRequest::RetryAgent(revision))
+            } else if endpoint_changed
                 || existing.known_hosts_path != profile.known_hosts_path
                 || existing.auto_reconnect != profile.auto_reconnect
                 || input.clear_secret
@@ -381,14 +425,31 @@ pub(crate) async fn ops_save_host(
     .await
     .map_err(|error| format!("Could not save SSH host: {error}"))??;
 
+    // Saving succeeded. A failed retry must not prompt another credential write.
+    let mut retry_error = None;
     if let Some(request) = reconfigure {
-        let _ = state
-            .tunnels
-            .connect(app, &saved, &all_hosts, request)
-            .await;
+        if matches!(request, TunnelRequest::RetryAgent(_)) {
+            retry_error = if ensure_online(&app).await.is_err() {
+                Some("retryOffline".into())
+            } else {
+                state
+                    .tunnels
+                    .connect(app, &saved, &all_hosts, request)
+                    .await
+                    .err()
+            };
+        } else {
+            let _ = state
+                .tunnels
+                .connect(app, &saved, &all_hosts, request)
+                .await;
+        }
     }
 
-    Ok(saved)
+    Ok(SavedSshHost {
+        profile: saved,
+        retry_error,
+    })
 }
 
 #[tauri::command]
@@ -734,6 +795,35 @@ mod tests {
             has_saved_secret: false,
             credential_needs_rebind: false,
         }
+    }
+
+    #[test]
+    fn recovery_requires_the_same_destination_and_valid_new_credentials() {
+        let host = sample_host();
+        let mut input = super::SaveSshHostInput {
+            profile: host.clone(),
+            retry_agent_revision: Some(42),
+            secret: None,
+            clear_secret: false,
+        };
+        let validate =
+            |input: &super::SaveSshHostInput| super::validate_agent_recovery(Some(&host), input);
+        assert!(validate(&input).is_err());
+        input.profile.auth = OpsSshAuth::Password;
+        assert!(validate(&input).is_err());
+        input.secret = Some("fixture".into());
+        assert!(validate(&input).is_ok());
+        input.profile.port = 2222;
+        assert!(validate(&input).is_err());
+        input.profile.port = host.port;
+        input.profile.tunnels[0].bind_port += 1;
+        assert!(validate(&input).is_err());
+        let wire = serde_json::to_value(super::SavedSshHost {
+            profile: host.clone(),
+            retry_error: None,
+        })
+        .unwrap();
+        assert_eq!(wire, serde_json::to_value(host).unwrap());
     }
 
     #[test]

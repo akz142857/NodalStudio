@@ -273,6 +273,7 @@ pub(crate) struct PtySession {
     closed: AtomicBool,
     reaped: Arc<AtomicBool>,
     ssh_resources: Option<super::SshTerminalResources>,
+    pub(super) forwards: Arc<super::session_forwards::SessionForwards>,
     pub(super) screenshot_upload: super::screenshot::ScreenshotUploadSlot,
     #[cfg(any(all(unix, not(feature = "mac-app-store")), windows))]
     _shell_startup: Option<tempfile::TempDir>,
@@ -500,6 +501,7 @@ impl PtySession {
             closed: AtomicBool::new(false),
             reaped,
             ssh_resources,
+            forwards: Arc::default(),
             screenshot_upload: super::screenshot::ScreenshotUploadSlot::default(),
             #[cfg(any(all(unix, not(feature = "mac-app-store")), windows))]
             _shell_startup: shell_startup,
