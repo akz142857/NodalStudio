@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { createHandoffInbox, matchWorktree, mergeAttachments, recoverAttachments } from "./agent-handoff";
+import { createHandoffInbox, matchesReviewWorktree, matchWorktree, mergeAttachments, recoverAttachments } from "./agent-handoff";
 import type { AgentDraftAttachment } from "./agent-draft-attachments";
 
 it("refuses a seventeenth handoff without evicting, and ignores old acknowledgements across resets", () => {
@@ -38,4 +38,13 @@ it("routes a nested source to the longest whole worktree path", () => {
   expect(matchWorktree("/private/tmp/project/nested/src", trees)).toBe(trees[0].path);
   expect(matchWorktree("/tmp/project/nested2/src", trees)).toBe(trees[1].path);
   expect(matchWorktree("/tmp/project2/src", trees)).toBeNull();
+});
+
+it("accepts native session subdirectories without trusting a foreign or nested checkout", () => {
+  const path = "/tmp/project";
+  const trees = [{ path: "/tmp/project/fix" }];
+  expect(matchesReviewWorktree("/private/tmp/project/src", path, trees)).toBe(true);
+  expect(matchesReviewWorktree("/tmp/project/fix/src", path, trees)).toBe(false);
+  expect(matchesReviewWorktree("/tmp/project/../other", path, trees)).toBe(false);
+  expect(matchesReviewWorktree("/tmp/project2", path, trees)).toBe(false);
 });

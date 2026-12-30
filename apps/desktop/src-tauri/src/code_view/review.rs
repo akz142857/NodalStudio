@@ -46,6 +46,7 @@ use crate::file_access::{SelectionKind, pick_workspace_path_from};
 use crate::{AppState, effective_settings};
 
 mod hunks;
+pub(crate) mod round;
 
 const MAX_ENTRIES: usize = 2_000;
 const MAX_COMPACT_SEGMENTS: usize = 16;
@@ -4651,7 +4652,7 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 
-    fn commit(repo: &git2::Repository, paths: &[&str]) -> Oid {
+    pub(super) fn commit(repo: &git2::Repository, paths: &[&str]) -> Oid {
         let mut index = repo.index().unwrap();
         for path in paths {
             index.add_path(Path::new(path)).unwrap();

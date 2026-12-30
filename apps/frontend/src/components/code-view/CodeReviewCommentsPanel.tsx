@@ -3,6 +3,7 @@ import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import type { CodeReviewAgentHandoffPayload } from "../agents/agent-draft-attachments";
+import { prepareRound, roundError as reasonFor, type RoundContext } from "./code-review-rounds";
 import { CodeFileIcon } from "./CodeFileIcon";
 import type { CodeEditStore } from "./code-edit-store";
 import {
@@ -34,6 +35,7 @@ const folderName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf(
 
 export function CodeReviewCommentsPanel({
   reviewKey,
+  roundContext,
   reviewNotes,
   lineCommentsByPath,
   worktreePath,
@@ -51,6 +53,7 @@ export function CodeReviewCommentsPanel({
   onSendAttachmentToAgent,
 }: {
   reviewKey: string;
+  roundContext?: RoundContext;
   reviewNotes: readonly ProjectReviewNoteEntry[];
   lineCommentsByPath: Record<string, LineComment[]>;
   worktreePath?: string | null;
@@ -139,6 +142,23 @@ export function CodeReviewCommentsPanel({
   );
 
   const sequence = useRef(0);
+  const sending = useRef(false);
+  const [preparing, setPreparing] = useState(false);
+  const [roundError, setRoundError] = useState<ReturnType<typeof reasonFor>>();
+  async function send() {
+    if (sending.current) return;
+    sending.current = true;
+    setPreparing(true);
+    setRoundError(undefined);
+    try {
+      await verify(visibleGroups, "agent");
+    } catch (error) {
+      setRoundError(reasonFor(error));
+    } finally {
+      sending.current = false;
+      setPreparing(false);
+    }
+  }
   const [stale, setStale] = useState<string>();
   const [positions, setPositions] = useState<Map<string, number>>(new Map());
   useLayoutEffect(() => () => { sequence.current++; }, [visibleGroups, headSha, reviewKey, worktreePath]);
@@ -204,7 +224,7 @@ export function CodeReviewCommentsPanel({
     if (onSendAttachmentToAgent) {
       const commentIds = visibleGroups.flatMap((group) => group.comments.map((comment) => comment.id));
       const filePaths = visibleGroups.map((group) => group.path);
-      onSendAttachmentToAgent({
+      const payload: CodeReviewAgentHandoffPayload = {
         attachment: {
           id: `code_review_batch:${reviewKey}:${commentIds.join(",") || filePaths.join(",")}`,
           kind: "code_review_batch",
@@ -230,7 +250,11 @@ export function CodeReviewCommentsPanel({
         notice,
         switchToWorkspace: true,
         worktreePath: worktreePath ?? null,
-      });
+      };
+      const ready = roundContext
+        ? await prepareRound(roundContext, payload, groups, verified, () => request === sequence.current)
+        : payload;
+      if (request === sequence.current) onSendAttachmentToAgent(ready);
       return;
     }
     onSendToAgent?.(prompt, notice);
@@ -260,8 +284,8 @@ export function CodeReviewCommentsPanel({
               icon="ai"
               className="code-review-tool"
               label={t("codeReview.commentsPanel.sendToAgent")}
-              disabled={visibleCount === 0}
-              onClick={() => void verify(visibleGroups, "agent")}
+              disabled={visibleCount === 0 || preparing} busy={preparing}
+              onClick={() => void send()}
             />
           )}
           <IconButton
@@ -273,6 +297,7 @@ export function CodeReviewCommentsPanel({
           />
         </div>
       </header>
+      {roundError && <p role="alert" className="code-review-status">{t(`codeReview.round.${roundError}`)}</p>}
       {allGroups.length > 0 && (
         <div className="code-comments-controls">
           <div className="code-comments-filters" role="group" aria-label={title}>

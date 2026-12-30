@@ -92,11 +92,11 @@ function readStore(): CommentStore {
   }
 }
 
-function writeStore(store: CommentStore): void {
+function writeStore(store: CommentStore, strict = false): void {
   try {
     workspaceStorage.setItem(STORAGE_KEY, JSON.stringify(store));
   } catch {
-    // Ignore storage quota / privacy mode failures.
+    if (strict) throw new Error("storage");
   }
 }
 
@@ -175,6 +175,7 @@ export function setLineCommentStatus(
   id: string,
   status: LineCommentStatus,
   committedSha?: string | null,
+  strict = false,
 ): LineComment[] {
   if (!reviewKey || !path) return [];
   const store = readStore();
@@ -194,7 +195,7 @@ export function setLineCommentStatus(
   });
   if (!changed) return next;
   store[reviewKey] = { ...project, [path]: next };
-  writeStore(store);
+  writeStore(store, strict);
   syncPathCommentsToSqlite(reviewKey, path, next);
   notifyLineCommentsChanged();
   return next;

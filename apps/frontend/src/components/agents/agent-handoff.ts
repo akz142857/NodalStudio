@@ -29,6 +29,14 @@ export interface AgentPromptRequest {
 
 export type DraftOrigin = Pick<AgentPromptRequest, "id" | "source" | "originDatabase">;
 
+export function matchesCommit(head: string | null, expected: string) {
+  if (!head) return false;
+  const actual = head.toLowerCase();
+  const fixed = expected.toLowerCase();
+  return actual === fixed || (/^[a-f0-9]{7,40}$/.test(actual) && /^[a-f0-9]{7,40}$/.test(fixed)
+    && (actual.startsWith(fixed) || fixed.startsWith(actual)));
+}
+
 export function matchWorktree(cwd: string | null | undefined, worktrees: readonly { path: string }[]) {
   if (!cwd) return null;
   const directory = worktreePathKey(cwd);
@@ -42,6 +50,13 @@ export function matchWorktree(cwd: string | null | undefined, worktrees: readonl
     }
   }
   return result;
+}
+
+// A continued native session can run in a subdirectory. Its cwd must still
+// belong to the checkout whose revision we are about to verify.
+export function matchesReviewWorktree(cwd: string, path: string, worktrees: readonly { path: string }[]) {
+  if (worktreePathKey(cwd).split("/").includes("..")) return false;
+  return matchWorktree(cwd, [{ path }, ...worktrees]) === path;
 }
 
 export type Receipt = {
