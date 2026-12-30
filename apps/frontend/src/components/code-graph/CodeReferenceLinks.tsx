@@ -2,8 +2,8 @@ import { useContext, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform, CodeReviewVersion } from "../../platform/code-review";
-import { canonicalTableKey } from "../../platform/code-graph";
-import type { FileReferences } from "../../platform/code-database";
+import { useReferenceRows } from "./use-reference-rows";
+import { useDeliverySample } from "../code-view/delivery-samples";
 import { workspaceGeneration } from "../../platform/workspace-storage";
 import { hasPendingCodeEdits } from "../code-view/code-edit-store";
 import { SampleSummary } from "./CodeDatabaseReview";
@@ -18,6 +18,10 @@ export interface ReferenceOrigin {
   indexRevision: string;
   branch: string | null;
   round?: {
+    reviewKey?: string;
+    base?: string;
+    taskId?: string;
+    taskRevision?: number;
     revision: string;
     before?: CodeReviewVersion | null;
     after?: CodeReviewVersion | null;
@@ -81,6 +85,7 @@ function ReferenceList({ source, tables, bridge }: Props & { bridge: Bridge }) {
     networkMode: "always", retry: false, staleTime: Infinity, gcTime: 0,
   });
   const { references, partial, revision, limited } = query.data ?? {};
+  const record = useDeliverySample(revision, round);
   const from = (round ? t("codeReview.round.title") : t("codeGraph.reviewImpact.title"))
     + (path ? " · " + path + (round?.line ? ":" + round.line : "") : "");
   const current = () => mounted.current && generation === workspaceGeneration() && !hasPendingCodeEdits(api);
@@ -90,32 +95,12 @@ function ReferenceList({ source, tables, bridge }: Props & { bridge: Bridge }) {
     return !metadata.limited && !metadata.diverged && metadata.revision === revision && current()
       && (!round || await round.validate());
   };
-  const link = (name: string, column?: string, labelSource = from) => {
-    const table = bridge.lookup(name);
-    const label = column ?? name;
-    if (!table || (column && !table.columns.some(c => c.name === column))) {
-      return <span key={label}>{label} · {t("codeDb.unresolved")}</span>;
-    }
-    return <button type="button" key={label} title={t("codeDb.open", { name: column ? name + " / " + column : name })}
-      onClick={event => {
-        if (lifetime.current) bridge.open({
-          projectId, label: labelSource, current, verify, closed: lifetime.current.signal, publish: setReceipt,
-          trigger: event.currentTarget, canVerify: Boolean(!query.isError && !limited && revision && api.reviewRound),
-        }, table, column);
-      }}>
-      {label}
-    </button>;
-  };
-  const side = (refs: FileReferences, title: string) => refs.tables.length > 0 && <div className="code-ref-side">
-    <strong>{title}</strong>
-    {refs.tables.map(ref => {
-      const name = canonicalTableKey(ref.schema, ref.table);
-      return <div key={name} className="code-ref-row">
-        {link(name)}{ref.candidate && <span>{t("codeDb.candidate")}</span>}
-        {ref.columns.length > 0 && <span className="code-ref-columns">{ref.columns.map(column => link(name, column))}</span>}
-      </div>;
-    })}
-  </div>;
+  const { link, side } = useReferenceRows(bridge, from, (trigger, table, labelSource, column) => {
+    if (lifetime.current) bridge.open({
+      projectId, label: labelSource, current, verify, closed: lifetime.current.signal, publish: value => { setReceipt(value); record(value); },
+      trigger, canVerify: Boolean(!query.isError && !limited && revision && api.reviewRound),
+    }, table, column);
+  });
   const identical = references && JSON.stringify(references.before.tables) === JSON.stringify(references.after.tables);
   return <>
     <div className="code-ref-panel">

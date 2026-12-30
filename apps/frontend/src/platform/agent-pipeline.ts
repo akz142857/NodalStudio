@@ -16,6 +16,7 @@ export interface PipelinePlan {
   planVersion: number;
   repoKey: string;
   taskId: string;
+  taskRevision?: number | null;
   worktreePath: string;
   paused: boolean;
   taskCancelled?: boolean;

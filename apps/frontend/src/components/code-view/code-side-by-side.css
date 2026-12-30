@@ -1,0 +1,60 @@
+.code-split {
+  width: min(1520px, calc(var(--ds-viewport-width) * 0.96));
+  height: calc(var(--ds-viewport-height) * 0.92);
+  margin: calc(var(--ds-viewport-height) * 0.04) auto 0;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-size: var(--ds-text-control);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-dialog);
+  overflow: hidden;
+}
+.code-split header {
+  display: flex;
+  gap: var(--ds-space-2);
+  align-items: center;
+  padding: 8px 12px;
+}
+.code-split header strong {
+  margin-inline-end: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-split header > :not(strong) { flex: none; }
+.code-split-labels {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: var(--ds-sidebar);
+  border-block: 1px solid var(--ds-separator);
+}
+.code-split-labels span, .code-split footer {
+  padding: 6px 12px;
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+.code-split-labels span + span,
+.code-split .cm-mergeViewEditor + .cm-mergeViewEditor { border-inline-start: 1px solid var(--ds-separator); }
+/* MergeView measures DOM line heights in screen pixels and inserts CSS
+   spacers. Scale the font instead of scaling those spacers a second time. */
+.code-split-views {
+  min-height: 0;
+  zoom: calc(1 / var(--ui-scale, 1));
+}
+.code-split-views .cm-mergeView { height: 100%; overflow: auto; }
+.code-split-views .cm-mergeViewEditor .cm-editor .cm-scroller {
+  overflow: visible;
+  font-size: calc(max(12px, var(--monospace-font-size, 12px)) * var(--ui-scale, 1));
+}
+.code-split-views .cm-merge-a .cm-changedLine { background-color: var(--ds-danger-soft); }
+.code-split-views .cm-merge-b .cm-changedLine { background-color: color-mix(in srgb, var(--ds-positive) 15%, transparent); }
+.code-split-views .cm-merge-b .cm-activeLine { outline: 1px solid var(--ds-accent); outline-offset: -1px; }
+.code-split footer {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-top: 1px solid var(--ds-separator);
+}

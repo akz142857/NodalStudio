@@ -182,6 +182,39 @@ export interface CodeReviewDirectory {
 export type CodeReviewVersion = { state: "text"; text: string }
   | { state: "missing" | "binary" | "encoding" | "tooLarge" | "unreadable" };
 
+export interface CodeHistoryScope {
+  head: string;
+  branch: string | null;
+}
+
+export interface CodeHistoryCommit {
+  oid: string;
+  author: string;
+  time: number;
+  summary: string;
+  deleted: boolean;
+}
+
+export interface CodeHistoryPage {
+  scope: CodeHistoryScope;
+  entries: CodeHistoryCommit[];
+  next: number | null;
+  limited: boolean;
+}
+
+export interface CodeLineOrigins {
+  commits: CodeHistoryCommit[];
+  /** Committed line number (zero-based) to commit index. Null marks an unresolved origin. */
+  lines: (number | null)[];
+  limited: boolean;
+}
+
+export interface CodeFileHistoryApi {
+  list(projectId: string, path: string, scope: CodeHistoryScope | undefined, offset: number): Promise<CodeHistoryPage>;
+  read(projectId: string, path: string, scope: CodeHistoryScope, oid: string): Promise<CodeReviewVersion>;
+  blame(projectId: string, path: string, scope: CodeHistoryScope, oid: string): Promise<CodeLineOrigins>;
+}
+
 export interface CodeRoundFile {
   path: string;
   digest: string | null;
@@ -382,6 +415,7 @@ export interface CodeReviewPlatform {
     metadataOnly?: boolean;
     singleFile?: boolean;
   }): Promise<CodeRoundSnapshot>;
+  fileHistory?: CodeFileHistoryApi;
   gitRevision?(this: void, projectId: string): Promise<string>;
   subscribeWorkspaceChanges?(this: void, callback: (event: CodeWorkspaceChangeEvent) => void): Promise<() => void>;
   switchWorktree?(projectId: string, path: string): Promise<CodeReviewProject>;

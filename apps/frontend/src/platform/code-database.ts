@@ -13,6 +13,19 @@ export interface FileReferences {
   partial: boolean;
 }
 
+export interface CodeRange {
+  baseSha: string;
+  headSha: string;
+}
+
+export interface RangeImpact extends CodeRange {
+  total: number;
+  scanned: number;
+  partial: boolean;
+  files: { path: string; previousPath?: string | null; before: FileReferences; after: FileReferences }[];
+  calls: { caller: string; line: number; callee: string; targetLine: number; table: string; schema: string; before: boolean }[];
+}
+
 export interface VerificationTarget {
   sourceId: string;
   snapshotId: string;
@@ -31,6 +44,7 @@ export interface VerificationSample {
 }
 
 export interface CodeDatabasePlatform {
+  inspectRange?(input: CodeRange & { projectId: string; sourceId: string; snapshotId: string }): Promise<RangeImpact>;
   inspect(input: {
     projectId: string;
     sourceId: string;
@@ -44,6 +58,7 @@ export interface CodeDatabasePlatform {
 }
 
 export const codeDatabase: CodeDatabasePlatform = {
+  inspectRange: input => invoke("inspect_code_range", { input }),
   inspect: input => invoke("inspect_code_references", { input }),
   preview: input => invoke("preview_code_verification", { input }),
   execute(input, registered) {

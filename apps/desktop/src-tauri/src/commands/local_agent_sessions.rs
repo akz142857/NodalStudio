@@ -175,6 +175,14 @@ fn repository_anchor(path: &Path) -> Result<(PathBuf, Option<git2::Repository>),
     Ok((common, Some(repo)))
 }
 
+// Keep launch validation independent of the number of linked worktrees.
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) fn same_project_checkout(project: &Path, checkout: &Path) -> Result<bool, String> {
+    let (anchor, repository) = repository_anchor(project)?;
+    let (other_anchor, other_repository) = repository_anchor(checkout)?;
+    Ok(anchor == other_anchor && repository.is_some() == other_repository.is_some())
+}
+
 // The launcher holds the worktree activity gate. Recheck only the bound checkout.
 #[cfg(not(feature = "mac-app-store"))]
 pub(crate) fn recheck_execution_checkout(

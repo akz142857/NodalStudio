@@ -194,6 +194,18 @@ const DirectoryBranch = memo(function DirectoryBranch({
     return { key, props, idle: <EntryRow key={key} {...props} isOpen={false} isCurrent={false} /> };
   }), [visible, present, changed, changedPaths, showHidden, compact, live, inlineEdit, movable, multiSelect,
     onOpen, onFileMenu, onFolderMenu, onToggle, onPickPasteFolder, dropFolders]);
+  // Reusing individual rows still leaves React reconciling every sibling on
+  // each arrow key. Keep idle groups intact without adding DOM to the tree.
+  // While editing, keep a flat keyed list throughout the tree so inserted
+  // siblings cannot move the active input into a different group.
+  const groups = useMemo(() => {
+    const blocks = [];
+    for (let i = 0; i < rows.length; i += 96) {
+      const block = rows.slice(i, i + 96);
+      blocks.push({ block, idle: <Fragment key={i}>{block.map(row => row.idle)}</Fragment> });
+    }
+    return blocks;
+  }, [rows]);
   const root = useRef<HTMLUListElement>(null);
   const tabStop = useRef<HTMLButtonElement | null>(null);
   // Roving focus changes only two buttons. Keep the last focused row as
@@ -254,7 +266,12 @@ const DirectoryBranch = memo(function DirectoryBranch({
           <InlineEntryField entry={newEntry} />
         </li>
         {rows.slice(inlineInsertIndex).map(renderEntry)}
-      </> : rows.map(renderEntry)}
+      </> : inlineEdit ? rows.map(renderEntry) : groups.map(({ block, idle }) => {
+        const touched = block.some(({ props: { entry, folder } }) => entry.path === active
+          || selection?.has(folder?.tail ?? entry.path) || (entry.directory && expanded.has(entry.path))
+          || (reveal && (folder ? folder.paths.includes(reveal.path) : entry.path === reveal.path)));
+        return touched ? <Fragment key={idle.key}>{block.map(renderEntry)}</Fragment> : idle;
+      })}
     </ul>}
   </>;
 });

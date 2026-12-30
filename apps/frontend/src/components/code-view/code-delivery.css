@@ -1,0 +1,71 @@
+.code-delivery-entry {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  padding: 7px 12px;
+  min-width: 0;
+  text-align: start;
+  font-weight: 500;
+  font-size: var(--ds-text-control);
+  color: var(--ds-text);
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--ds-separator);
+}
+.code-delivery-entry:hover { background-color: var(--ds-hover); }
+.code-delivery-entry span {
+  margin-inline-end: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-delivery {
+  width: min(620px, calc(var(--ds-viewport-width) * 0.94));
+  max-height: calc(var(--ds-viewport-height) * 0.88);
+  margin: calc(var(--ds-viewport-height) * 0.06) auto 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-size: var(--ds-text-control);
+  line-height: 1.45;
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-dialog);
+  overflow: hidden;
+}
+.code-delivery header {
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-2);
+  border-bottom: 1px solid var(--ds-separator);
+}
+.code-delivery header strong { margin-inline-end: auto; font-size: var(--ds-text-body); }
+.code-delivery-body {
+  padding: 12px 18px 18px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  scrollbar-gutter: stable;
+  white-space: normal;
+}
+.code-delivery-body p, .code-delivery-body dd { margin: 0; }
+.code-delivery-body dl { margin: 10px 0; border-top: 1px solid var(--ds-separator); }
+.code-delivery-body dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr);
+  gap: var(--ds-space-3);
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ds-separator);
+}
+.code-delivery-body dt { font-weight: 600; }
+.code-delivery-body dt span { font-weight: 400; }
+.code-delivery-body dt span, .code-delivery-body > p:last-child, .code-delivery-body small {
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+}
+.code-delivery-body dd[data-result="passed"] { color: var(--ds-positive); }
+.code-delivery-body dd[data-result="failed"] { color: var(--ds-danger); }
+@media (max-width: 530px) {
+  .code-delivery-body dl > div { grid-template-columns: 1fr; gap: var(--ds-space-1); }
+}
