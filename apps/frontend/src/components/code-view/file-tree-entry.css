@@ -24,11 +24,11 @@
   font-size: var(--ds-text-control);
 }
 
-:is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree button[data-code-row]:hover:not([aria-current="true"], [data-folder-change]) {
+:is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree button[data-code-row]:hover:not([aria-current="true"], [data-folder-change], [aria-selected="true"] > button) {
   background: color-mix(in srgb, var(--ds-text) 6%, transparent);
 }
 
-:is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree button[data-code-row][aria-current="true"] {
+:is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree :is(button[data-code-row][aria-current="true"], [aria-selected="true"] > button[data-code-entry]) {
   color: var(--ds-text);
   background: var(--code-tree-selected);
   font-weight: var(--ds-weight-medium);
@@ -51,17 +51,17 @@
 .code-review-tree :is(button[data-code-row], .code-review-tree-inline-row) > .code-review-folder-icon {
   color: var(--code-tree-accent);
 }
-.code-review-tree button[data-code-row][aria-current="true"] > svg { color: currentColor; }
+.code-review-tree :is(button[data-code-row][aria-current="true"], [aria-selected="true"] > button[data-code-entry]) > svg { color: currentColor; }
 
 @media (prefers-contrast: more), (forced-colors: active) {
-  :is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree button[data-code-row][aria-current="true"]:not(:focus-visible) {
+  :is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree :is(button[data-code-row][aria-current="true"], [aria-selected="true"] > button[data-code-entry]):not(:focus-visible) {
     outline: 1px solid var(--code-tree-accent);
     outline-offset: var(--ds-focus-inset);
   }
 }
 
 @media (forced-colors: active) {
-  :is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree button[data-code-row][aria-current="true"] {
+  :is(.code-review, .docs-workspace) .code-review-file-list .code-review-tree :is(button[data-code-row][aria-current="true"], [aria-selected="true"] > button[data-code-entry]) {
     color: HighlightText;
     background: Highlight;
     forced-color-adjust: none;

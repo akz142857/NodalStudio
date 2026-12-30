@@ -2821,6 +2821,17 @@ pub(crate) async fn code_review_finder_action(
             .await
             .map_err(|_| UNAVAILABLE)??
         }
+        #[cfg(not(feature = "mac-app-store"))]
+        FinderTarget::Entries { project_id, paths } if matches!(action, FinderAction::Copy) => {
+            let project = app.state::<ReviewState>().project(project_id)?;
+            // Validate the whole selection against one project root before writing anything.
+            let entries = tokio::task::spawn_blocking(move || {
+                super::finder::resolve_copy_entries(&project.root, &project.directory()?, &paths)
+            })
+            .await
+            .map_err(|_| UNAVAILABLE)??;
+            return super::finder::copy_paths(&app, entries).await;
+        }
         FinderTarget::Worktree { project_id, path } if matches!(action, FinderAction::Reveal) => {
             let project = app.state::<ReviewState>().project(project_id)?;
             tokio::task::spawn_blocking(move || {

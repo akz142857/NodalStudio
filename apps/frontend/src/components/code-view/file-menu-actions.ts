@@ -36,6 +36,7 @@ export function fileEditActions(
     copy?: () => void;
     duplicate?: () => void;
     source?: string;
+    pasteLabel?: string;
     pasteMode?: "cut" | "copy";
     paste?: () => void;
     rename?: () => void;
@@ -72,7 +73,7 @@ export function fileEditActions(
   );
   if (canPaste && paste) {
     actions.push({
-      label: t(folder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
+      label: options.pasteLabel ?? t(folder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
       separatorBefore: actions.length === 0,
       trailing: trailing?.paste,
       run: paste,

@@ -33,7 +33,9 @@ function setup(project = false, initial: SystemFile[] = [], webviewDrop = false,
     file,
     finder: finder ? { act: native, previewPaste, addProjects: vi.fn() } : undefined,
     directory: (_, path) => Promise.resolve({ entries: finder && !path
-      ? [{ name: "assets", path: "assets", directory: true, compactSegments: ["icons"] }] : [], limited: false }),
+      ? [{ name: "assets", path: "assets", directory: true, compactSegments: ["icons"] }]
+      : finder && path === "assets/icons" ? [{ name: "logo.png", path: "assets/icons/logo.png", directory: false }]
+      : [], limited: false }),
     changes: () => Promise.resolve({ files: [], limited: false }),
     resolveFilePath: vi.fn((_: string, path: string) => Promise.resolve(path === "/project/main.ts" ? "main.ts" : null)),
     systemFiles: {
@@ -154,6 +156,28 @@ it("routes Finder drops to the exact compact folder or root, never taking the to
   expect(take).toHaveBeenLastCalledWith("editor");
   expect(await screen.findByText("Read-only preview")).toBeVisible();
   expect(native).toHaveBeenCalledTimes(2);
+});
+
+it("imports drops on a nested file and between rows without reading PNGs as UTF-8", async ({ onTestFinished }) => {
+  const { take, native, drop } = setup(true, [], false, true);
+  fireEvent.click(await screen.findByRole("button", { name: "assets / icons" }));
+  const row = await screen.findByRole("button", { name: "logo.png" });
+  const hit = vi.fn().mockReturnValue(row.querySelector("svg"));
+  const previous = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: hit });
+  onTestFinished(() => {
+    if (previous) Object.defineProperty(document, "elementFromPoint", previous);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  });
+  act(drop);
+  hit.mockReturnValue(row.parentElement);
+  act(drop);
+  expect(native).toHaveBeenCalledTimes(2);
+  for (const [target, action] of native.mock.calls) {
+    expect(target).toEqual({ kind: "entry", projectId: "p", path: "assets/icons" });
+    expect(action).toEqual({ drop: { token: "token" } });
+  }
+  expect(take).toHaveBeenCalledOnce();
 });
 
 it("confirms a clipboard image in the selected folder and blocks drops while confirming", async () => {

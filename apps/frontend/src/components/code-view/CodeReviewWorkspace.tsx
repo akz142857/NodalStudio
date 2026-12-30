@@ -1,3 +1,5 @@
+import { useCodeTreeSelection } from "./use-code-tree-selection";
+import { topLevelPaths } from "./tree-paths";
 import { useContentSearchShortcut } from "./file-search-shortcuts";
 import { canMoveInto, useTreeMove } from "./use-tree-move";
 import { createFileActions, fileEditActions, filePathActions } from "./file-menu-actions";
@@ -167,7 +169,7 @@ type CodeOutlineProps = { outlineId: string; outlineOpen: boolean };
 type CodeSearchProps = { searchAnchor?: RefObject<HTMLButtonElement | null> };
 type ProjectView = "tasks" | "changes" | "files" | "search" | "comments" | "extensions";
 type NavigatorView = "projects" | ProjectView;
-type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean) => SchemaObjectMenuAction[];
+type FinderMenu = (target: CodeFinderTarget, intoParent?: boolean, paste?: () => void) => SchemaObjectMenuAction[];
 type RevealInFinder = (target: CodeFinderTarget) => void;
 type Draft = { number: number; text: string; file?: never }
   | { file: { path: string; text: string }; text?: never; number?: never };
@@ -581,10 +583,15 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
       }
       if (action === "copy") setNotification({ text: t("codeReview.copied"), tone: "success" });
       if (action === "paste" || typeof action === "object") {
-        setNotification(action === "paste" ? describePaste(result) : {
+        const notice: WorkspaceNotificationMessage = action === "paste" ? describePaste(result) : {
           text: result.added ? t("codeReview.files.droppedItems", result) : t("codeReview.files.dropFailed"),
           tone: result.added ? "success" : "error",
-        });
+        };
+        const reason = result.reason && t(`codeReview.files.paste.${result.reason}`);
+        setNotification(reason ? {
+          text: result.added ? `${notice.text} · ${reason}` : reason,
+          tone: result.added ? "warning" : "error",
+        } : notice);
         const active = client.getQueryData<CodeReviewProject | null>(codeReviewKeys.current);
         const sameProject = target.kind === "entry" ? active?.id === target.projectId : target.kind === "project" && active?.savedProjectId === target.id;
         if (result.added && sameProject) refreshActiveRef.current?.();
@@ -617,14 +624,14 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
     }
   };
   const hasFinderMenu = Boolean(finder || finderReveal || onOpenInTerminal);
-  const finderMenu: FinderMenu = (target, intoParent) => {
+  const finderMenu: FinderMenu = (target, intoParent, paste) => {
     const showTerminal = canOpenTargetInTerminal(target);
     return [
       ...(finderReveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: () => void runFinder(target, "reveal") }] : []),
       ...(showTerminal ? [{ label: t("codeReview.files.openInTerminal"), separatorBefore: !finderReveal, run: () => openTargetInTerminal(target) }] : []),
       ...(finder ? [
         { label: t("codeReview.files.copyItem"), run: () => void runFinder(target, "copy") },
-        { label: t(intoParent ? "codeReview.files.pasteIntoFolder" : "codeReview.files.pasteItem"), run: () => void runFinder(target, "paste", intoParent) },
+        { label: t(intoParent ? "codeReview.files.pasteIntoFolder" : "codeReview.files.pasteItem"), run: paste ?? (() => void runFinder(target, "paste", intoParent)) },
       ] : []),
     ];
   };
@@ -838,6 +845,9 @@ export function CodeReviewWorkspace({ docsReview, api, layoutStore: suppliedLayo
         onSwitchWorktreeAsync={api.switchWorktree ? (path) => worktreeSwitch.mutateAsync({ id: project.data!.id, path }) : undefined}
         finderMenu={hasFinderMenu ? finderMenu : undefined} revealInFinder={revealInFinder}
         treeDrop={treeDrop}
+        copyFinderFiles={finder ? (paths) => void runFinder(paths.length === 1
+          ? { kind: "entry", projectId: project.data!.id, path: paths[0] }
+          : { kind: "entries", projectId: project.data!.id, paths }, "copy") : undefined}
         pasteFinderFiles={finder ? (projectId, path, token) => runFinder({ kind: "entry", projectId, path }, token === undefined ? "paste" : { drop: { token } }) : undefined}
         finderPastePreference={finder ? finderPaste.preference : undefined}
         projectsPanel={panel} showProjects={showProjects} setShowProjects={updateShowProjects}
@@ -1166,7 +1176,7 @@ function CodeDockFrame({ layoutStore, dock, dockId, dockLabel, onEscape, childre
   </>;
 }
 
-function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
+function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, refreshRef, quickOpenInitially, filesInitially, projectSwitcher, finderMenu, revealInFinder, copyFinderFiles, pasteFinderFiles, finderPastePreference, allowDefinitions, eslintAvailability, activeDatabaseSourceId, activeDatabaseSnapshotId, codeGraphSourceId, codeGraphSnapshotId, codeGraph, codeTableLinks, sidebarId, sidebarOpen, setSidebarOpen,
   outlineOpen, renderOutline, searchAnchor, extensionsApi, extensionsOffline, syntaxExtensionsOnly, projectsPanel, showProjects, setShowProjects, animateFilesIn, returnToFilesNonce,
   changesView: requestedView, onChangesView, worktreeBusy, focusWorktree, onSwitchWorktree, onSwitchWorktreeAsync, activePrDiff, onSetActivePrDiff, onGlobalNotice, onProjectNotice, onOpenFolder, fileOpenRequest, onConsumeFileOpenRequest, treeDrop, systemFile, onConsumeSystemFile, onOpenInTerminal, onSendToAgent, onSendAttachmentToAgent,
   onReviewFailure, offlineMode = false, gitNetworkCliAvailable = true, pendingTaskUrl = null, onConsumePendingTaskUrl, onOpenGitHubSettings, onSendGitHubTaskToAgent,
@@ -1195,6 +1205,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   projectSwitcher?: React.ReactNode;
   finderMenu?: FinderMenu;
   revealInFinder?: RevealInFinder;
+  copyFinderFiles?: (paths: string[]) => void;
   pasteFinderFiles?: (projectId: string, path: string, token?: string) => Promise<CodePasteResult | undefined>;
   finderPastePreference?: { checked: boolean; toggle: () => void };
   allowDefinitions: boolean;
@@ -3027,19 +3038,20 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
       .then((absolute) => copy(absolute))
       .catch(() => setEditorNotice(t("codeReview.files.actionFailed"), "error"));
   };
+  const treeSelection = useCodeTreeSelection(list, sidebarOpen && view === "files", active,
+    [project.id, view, sidebarOpen, compactFolders, showHidden, hideGitIgnored, inlineEntry?.id].join(":"), reveal);
   const movingEntry = useRef(false);
-  const moveEntry = async (source: string, folder: string) => {
-    if (!api.moveEntry || movingEntry.current || !canMoveInto(source, folder)) return;
-    const destination = folder ? folder + "/" + basename(source) : basename(source);
+  const moveMany = async (paths: string[], folder: string) => {
+    if (!api.moveEntry || movingEntry.current) return;
+    const sources = paths.filter(source => canMoveInto(source, folder));
+    if (!sources.length) return;
     const inside = (path: string, parent: string) => path === parent || path.startsWith(parent + "/");
     const protectedPath = (path: string) => editStore.protects(path) ||
       [...drafts].some(([key, draft]) => draft.text && inside(key, path));
-    if (protectedPath(source) || protectedPath(destination)) return setEditorNotice(t("codeReview.edit.pending"));
-    movingEntry.current = true;
-    try {
-      const next = await api.moveEntry(project.id, source, folder);
-      refreshAfterLocalMutation([folderName(source), folder], [source, next], [source, next]);
-      if (workspaceDisposedRef.current || next === source) return;
+    const blocked = (source: string) => protectedPath(source) || protectedPath(folder ? folder + "/" + basename(source) : basename(source));
+    if (sources.some(blocked)) return setEditorNotice(t("codeReview.edit.pending"));
+    if (new Set(sources.map(basename)).size !== sources.length) return setEditorNotice(t("codeReview.files.alreadyExists"), "error");
+    const remapMovedEntry = (source: string, next: string) => {
       const remap = (path: string) => inside(path, source) ? next + path.slice(source.length) : path;
       setCutEntry((cut) => cut && inside(cut, source) ? undefined : cut);
       setExpanded((folders) => new Set(Array.from(folders, remap)));
@@ -3057,12 +3069,29 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         setRecentFiles((files) => [...new Set(files.map(remap))]);
         closedTabs.current = closedTabs.current.map(remap);
       }
-      revealFile(next);
+    };
+    const moved: string[] = [];
+    movingEntry.current = true;
+    try {
+      for (const source of sources) {
+        if (workspaceDisposedRef.current) return;
+        if (blocked(source)) throw new Error("codeEditPending");
+        const next = await api.moveEntry(project.id, source, folder);
+        moved.push(next);
+        if (!workspaceDisposedRef.current && next !== source) remapMovedEntry(source, next);
+      }
     } catch (error) {
-      if (!workspaceDisposedRef.current) setEditorNotice(t(String(error) === "codeReviewEntryExists"
-        ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"), "error");
+      if (!workspaceDisposedRef.current) setEditorNotice(moved.length
+        ? t("codeReview.files.partialMove", { moved: moved.length, total: sources.length })
+        : t(String(error) === "codeReviewEntryExists" ? "codeReview.files.alreadyExists" : "codeReview.files.moveFailed"), "error");
     } finally {
       movingEntry.current = false;
+      if (moved.length) {
+        const originals = sources.slice(0, moved.length);
+        const changed = [...originals, ...moved];
+        refreshAfterLocalMutation([...originals.map(folderName), folder], changed, changed);
+        if (!workspaceDisposedRef.current) revealFile(moved[moved.length - 1]);
+      }
     }
   };
   const movable = Boolean(api.moveEntry && visible && sidebarOpen && view === "files" && !inlineEntry);
@@ -3070,7 +3099,11 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const parts = folder.split("/");
     setExpanded((current) => new Set([...current, ...parts.map((_, i) => parts.slice(0, i + 1).join("/"))]));
   };
-  const treeMove = useTreeMove(movable, expandFolder, (source, folder) => void moveEntry(source, folder));
+  const treeMove = useTreeMove(movable, expandFolder, (source, folder) => void moveMany([source], folder), {
+    resolveSources: (source) => topLevelPaths(treeSelection.pathsFor(source)),
+    moveMany: (sources, folder) => void moveMany(sources, folder),
+    formatMultiLabel: (count) => t("docs.clipboardCount", { count }),
+  });
   const importFiles = async (path: string, token?: string | null) => {
     if (token === null) {
       onGlobalNotice({ text: t("codeReview.files.clipboardLimit"), tone: "error" });
@@ -3086,11 +3119,12 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
       ...filePathActions(t, targetPath, copy, api.entryAbsolutePath ? () => copyAbsolutePath(targetPath) : undefined),
       ...fileEditActions(t, targetPath, isFolder, {
         source: cutEntry,
+        pasteLabel: pasteFinderFiles ? t("codeReview.files.moveCutHere") : undefined,
         cut: api.moveEntry ? () => {
           setCutEntry(targetPath);
           setEditorNotice(t("codeReview.files.cutNotice", { name: basename(targetPath) }), "success");
         } : undefined,
-        paste: api.moveEntry && cutEntry ? () => void moveEntry(cutEntry, pasteDirectory) : undefined,
+        paste: api.moveEntry && cutEntry ? () => void moveMany([cutEntry], pasteDirectory) : undefined,
         rename: api.renameEntry ? () => {
           if (editStore.protects(targetPath)) return setEditorNotice(t("codeReview.edit.pending"));
           if (treeTrigger) startInlineEntry(folderName(targetPath), isFolder ? "folder" : "file", treeTrigger, targetPath);
@@ -3173,16 +3207,52 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     onDismiss: (restoreFocus) => dismissInlineEntry(inlineEntry.id, restoreFocus),
     onSaved: (path) => finishInlineEntryRef.current?.(inlineEntry, path),
   } : undefined;
+  const copyEntries = (paths: string[]) => {
+    setCutEntry(undefined);
+    copyFinderFiles?.(topLevelPaths(paths));
+  };
+  const selectionMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string, folder: boolean) => {
+    const rowPath = event.currentTarget.dataset.codeEntry ?? path;
+    const paths = treeSelection.pathsFor(rowPath);
+    if (paths.length < 2) {
+      treeSelection.single(rowPath);
+      return false;
+    }
+    contextMenu.show(event, t("docs.clipboardCount", { count: paths.length }), [
+      ...(copyFinderFiles ? [{ label: t("codeReview.files.copyItem"), run: () => copyEntries(paths) }] : []),
+      ...(pasteFinderFiles ? [{
+        label: t(folder ? "codeReview.files.pasteItem" : "codeReview.files.pasteIntoFolder"),
+        run: () => void importFiles(folder ? path : folderName(path)),
+      }] : []),
+      { label: t("codeReview.files.copyRelativePaths"), run: () => copy(paths.join("\n")) },
+    ]);
+    return true;
+  };
   const folderMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string) => {
     const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    if (selectionMenu(event, path, true)) return;
     const actions = [
       ...createActions(path, trigger),
-      ...(finderMenu?.({ kind: "entry", projectId: project.id, path }) ?? []),
+      ...(finderMenu?.({ kind: "entry", projectId: project.id, path }, false, () => void importFiles(path)) ?? []),
       ...entryEditActions(path, path, true, event.currentTarget),
     ];
     if (actions.length) contextMenu.show(event, path ? basename(path) : project.name, actions);
   };
   const selectedPasteFolder = useRef<{ row: HTMLButtonElement; path: string } | null>(null);
+  const receiveFinderCopy = (event: KeyboardEvent<HTMLElement> | React.ClipboardEvent<HTMLElement>) => {
+    if (!copyFinderFiles || view !== "files" || !sidebarOpen || event.defaultPrevented) return;
+    const row = event.target;
+    if (!(row instanceof HTMLElement) || (!row.dataset.codeEntry && row !== list.current)) return;
+    if ("key" in event && (isKeyboardComposing(event.nativeEvent)
+      || !matchesCodeShortcut(event.nativeEvent, "Mod+C", usesAppleKeyboard()))) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if ("repeat" in event && event.repeat) return;
+    const picked = selectedPasteFolder.current;
+    const paths = treeSelection.selectedPaths(row.dataset.codeEntry);
+    if (!paths.length) return;
+    copyEntries(paths.length === 1 && paths[0] === row.dataset.codeEntry && picked?.row === row ? [picked.path] : paths);
+  };
   const receiveFinderPaste = (event: KeyboardEvent<HTMLElement> | React.ClipboardEvent<HTMLElement>) => {
     if (!pasteFinderFiles || view !== "files" || !sidebarOpen || event.defaultPrevented) return;
     if (event.type === "keydown") {
@@ -3238,6 +3308,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     (keys, options) => closeTabs(keys, false, options), contextMenu, reviewedOrStagedOpenTabs);
 
   const fileMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, key: string, source: "tree" | "changes" | "tab", comparison?: CodeChangeComparison) => {
+    if (source === "tree" && selectionMenu(event, key, false)) return;
     const draft = drafts.get(key);
     const external = externalFiles.get(key);
     const path = draft ? draftTitle(t, draft) : external?.path ?? key;
@@ -3253,7 +3324,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const reveal = !draft ? revealFileInFinder(key, external) : undefined;
     const diskActions = draft || external || edited?.kind === "deleted"
       ? reveal ? [{ label: t("codeReview.files.revealFinder"), separatorBefore: true, run: reveal }] : []
-      : finderMenu?.({ kind: "entry", projectId: project.id, path: key }, true) ?? [];
+      : finderMenu?.({ kind: "entry", projectId: project.id, path: key }, true, () => void importFiles(folderName(key))) ?? [];
     const useEntryEditActions = !draft && !external && edited?.kind !== "deleted" && (source === "tree" || source === "changes");
     contextMenu.show(event, path, [
       ...(!draft && !external && edited?.kind !== "deleted" ? [{ label: t("codeReview.menu.openSource"), run: () => {
@@ -4511,7 +4582,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         </nav>
         <aside ref={sidebar} id={sidebarId} className="code-review-sidebar"
           aria-label={view === "files" ? t("codeReview.projectFiles") : viewLabels[view]} hidden={!sidebarOpen}
-          aria-keyshortcuts={view === "files" && pasteFinderFiles ? "Meta+V" : undefined}
+          aria-keyshortcuts={view === "files" && pasteFinderFiles ? "Meta+C Meta+V Meta+A" : undefined}
           onKeyDown={receiveFinderPaste} onPaste={receiveFinderPaste}>
           <CodeTasksPanel
             projectId={project.id}
@@ -4767,17 +4838,30 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
             />
           ) : null}
           <div className="code-review-file-list" ref={list} {...treeMove} aria-busy={view === "changes" && changesBusy || undefined}
-            tabIndex={view === "files" && pasteFinderFiles ? -1 : undefined}
+            tabIndex={view === "files" ? -1 : undefined}
             onFocusCapture={() => { selectedPasteFolder.current = null; }}
+            onClickCapture={(event) => {
+              treeMove.onClickCapture?.(event);
+              if (view === "files") treeSelection.click(event);
+            }}
+            onDoubleClickCapture={(event) => {
+              if (view === "files" && (event.shiftKey || event.ctrlKey || event.metaKey)) event.stopPropagation();
+            }}
             onClick={(event) => {
-              if (view !== "files" || !pasteFinderFiles || !(event.target instanceof Element) || event.target.closest("button, input")) return;
+              if (view !== "files" || !(event.target instanceof Element) || event.target.closest("button, input")) return;
+              treeSelection.single("");
               event.currentTarget.focus({ preventScroll: true });
             }}
             onContextMenu={(event) => { if (view === "files" && event.target === event.currentTarget) folderMenu(event, ""); }}
-            onKeyDown={navigateFiles}>
+            onCopy={receiveFinderCopy}
+            onKeyDown={(event) => {
+              if (view !== "files") return void navigateFiles(event);
+              receiveFinderCopy(event);
+              treeSelection.navigate(event);
+            }}>
             {view === "files" ? <>
               {changes.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
-              <DirectoryTree api={api} projectId={project.id} path="" active={active} movable={movable} dropFolders={canDrop}
+              <DirectoryTree api={api} projectId={project.id} path="" active={active} multiSelect selection={treeSelection.selected} movable={movable} dropFolders={canDrop}
                 onPickPasteFolder={pasteFinderFiles ? (row, path) => { selectedPasteFolder.current = { row, path }; } : undefined}
                 onOpen={(path, mode, options) => { learnFileAccess(path); open(path, mode, undefined, options); }} onFileMenu={fileMenu}
                 onFolderMenu={finderMenu || api.createEntry || api.entryAbsolutePath || api.renameEntry || api.deleteEntry || api.moveEntry ? folderMenu : undefined} reveal={reveal} showHidden={showHidden}

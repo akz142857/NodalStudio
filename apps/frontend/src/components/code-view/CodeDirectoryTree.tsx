@@ -93,6 +93,8 @@ interface DirectoryProps {
   path: string;
   depth?: number;
   active?: string;
+  selection?: ReadonlySet<string>;
+  multiSelect?: boolean;
   onPickPasteFolder?: (row: HTMLButtonElement, path: string) => void;
   onOpen: (path: string, mode: ReadingMode, options?: { preview?: boolean }) => void;
   onFileMenu?: (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, path: string, source: "tree") => void;
@@ -133,7 +135,7 @@ export function DirectoryTree(props: DirectoryProps) {
 }
 
 const DirectoryBranch = memo(function DirectoryBranch({
-  api, projectId, path, depth = 0, active, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal,
+  api, projectId, path, depth = 0, active, selection, multiSelect, onPickPasteFolder, onOpen, onFileMenu, onFolderMenu, reveal,
   showHidden, hideGitIgnored = false, compact, changedPaths = noChangedPaths, expanded, onToggle, inlineEdit,
   emptyMessage, showLoading = true, onRefreshError, readDirectory = true, dropFolders, movable,
 }: DirectoryProps) {
@@ -185,12 +187,12 @@ const DirectoryBranch = memo(function DirectoryBranch({
       ? folderRow(entry, changedPaths, showHidden, Boolean(compact && onDisk && live), inlineEdit)
       : undefined;
     const props = {
-      entry, kind: changed?.get(key)?.kind, onDisk, folder, canDrag: movable && onDisk && live,
+      entry, kind: changed?.get(key)?.kind, onDisk, folder, multiSelect, canDrag: movable && onDisk && live,
       rename: inlineEdit?.rename?.path === entry.path && onDisk ? inlineEdit : undefined,
       onOpen, onFileMenu, onFolderMenu, onToggle, onPickPasteFolder, dropFolders,
     };
     return { key, props, idle: <EntryRow key={key} {...props} isOpen={false} isCurrent={false} /> };
-  }), [visible, present, changed, changedPaths, showHidden, compact, live, inlineEdit, movable,
+  }), [visible, present, changed, changedPaths, showHidden, compact, live, inlineEdit, movable, multiSelect,
     onOpen, onFileMenu, onFolderMenu, onToggle, onPickPasteFolder, dropFolders]);
   const root = useRef<HTMLUListElement>(null);
   const tabStop = useRef<HTMLButtonElement | null>(null);
@@ -214,12 +216,14 @@ const DirectoryBranch = memo(function DirectoryBranch({
   const renderEntry = ({ key, props, idle }: typeof rows[number]) => {
     const { entry, folder, onDisk } = props;
     const isOpen = entry.directory && expanded.has(entry.path);
-    const isCurrent = entry.path === active;
-    const revealThis = reveal && (folder ? folder.paths.includes(reveal.path) : entry.path === reveal.path);
-    if (!isOpen && !isCurrent && !revealThis) return idle;
     const tail = folder?.tail ?? entry.path;
-    return <EntryRow key={key} {...props} isOpen={isOpen} isCurrent={isCurrent} revealRow={revealThis ? revealRow : undefined}>
-      {entry.directory && isOpen && <DirectoryBranch api={api} projectId={projectId} path={tail} depth={depth + 1} active={active}
+    const isCurrent = entry.path === active;
+    const isSelected = selection ? onDisk && selection.has(tail) : isCurrent;
+    const revealThis = reveal && (folder ? folder.paths.includes(reveal.path) : entry.path === reveal.path);
+    if (!isOpen && !isSelected && !isCurrent && !revealThis) return idle;
+    return <EntryRow key={key} {...props} isOpen={isOpen} isCurrent={isCurrent} isSelected={isSelected} revealRow={revealThis ? revealRow : undefined}
+      dragSelection={isSelected && selection && selection.size > 1}>
+      {entry.directory && isOpen && <DirectoryBranch api={api} projectId={projectId} path={tail} depth={depth + 1} active={active} selection={selection} multiSelect={multiSelect}
         onPickPasteFolder={onPickPasteFolder} onOpen={onOpen}
         onFileMenu={onFileMenu} onFolderMenu={onFolderMenu} reveal={reveal}
         showHidden={showHidden} hideGitIgnored={hideGitIgnored} compact={compact} changedPaths={changedPaths} expanded={expanded} onToggle={onToggle}
@@ -232,7 +236,8 @@ const DirectoryBranch = memo(function DirectoryBranch({
     {readDirectory && directory.data?.limited && <p role="status">{t("codeReview.limited")}</p>}
     {readDirectory && directory.isSuccess && visible.length === 0 && !isCreatingHere && emptyMessage && <p>{emptyMessage}</p>}
     {(visible.length > 0 || isCreatingHere) && <ul className="code-review-tree" role={isRoot ? "tree" : "group"}
-      ref={isRoot ? root : undefined}
+      ref={isRoot ? root : undefined} aria-multiselectable={isRoot && multiSelect || undefined}
+      data-code-tree-folder={dropFolders ? path : undefined}
       onFocusCapture={isRoot ? (event) => {
         const row = event.target;
         if (!(row instanceof HTMLButtonElement) || !row.hasAttribute("data-code-row")) return;
@@ -254,13 +259,15 @@ const DirectoryBranch = memo(function DirectoryBranch({
   </>;
 });
 
-type EntryRowProps = Pick<DirectoryProps, "onOpen" | "onFileMenu" | "onFolderMenu" | "onToggle" | "onPickPasteFolder" | "dropFolders"> & {
+type EntryRowProps = Pick<DirectoryProps, "onOpen" | "onFileMenu" | "onFolderMenu" | "onToggle" | "onPickPasteFolder" | "dropFolders" | "multiSelect"> & {
   entry: TreeEntry;
   kind?: TreeEntry["kind"];
   onDisk: boolean;
   canDrag?: boolean;
   isOpen: boolean;
   isCurrent: boolean;
+  isSelected?: boolean;
+  dragSelection?: boolean;
   rename?: InlineEntryEdit;
   folder?: ReturnType<typeof folderRow>;
   revealRow?: React.Ref<HTMLButtonElement>;
@@ -269,7 +276,7 @@ type EntryRowProps = Pick<DirectoryProps, "onOpen" | "onFileMenu" | "onFolderMen
 
 // Only the selected, expanded or changed rows need to rebuild their icons,
 // labels and handlers. React Query shares unchanged entries across refreshes.
-const EntryRow = memo(function EntryRow({ entry, kind, onDisk, canDrag, isOpen, isCurrent, rename, folder,
+const EntryRow = memo(function EntryRow({ entry, kind, onDisk, canDrag, isOpen, isCurrent, isSelected = false, dragSelection, rename, folder, multiSelect,
   revealRow, onOpen, onFileMenu, onFolderMenu, onToggle, onPickPasteFolder, dropFolders, children }: EntryRowProps) {
   const { t } = useI18n();
   const { names, paths, tail } = folder ?? { names: [entry.name], paths: [entry.path], tail: entry.path };
@@ -287,9 +294,10 @@ const EntryRow = memo(function EntryRow({ entry, kind, onDisk, canDrag, isOpen, 
     : onFileMenu && ((event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => onFileMenu(event, entry.path, "tree"));
   return <li role="treeitem" aria-label={rename ? undefined : label} aria-expanded={entry.directory ? isOpen : undefined}
     className={rename ? "code-review-tree-inline-edit" : undefined}
-    aria-selected={entry.directory && !isCurrent ? undefined : isCurrent}>
-    {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <FileTreeRow path={entry.path} folder={entry.directory} open={isOpen} label={label} current={isCurrent} tabIndex={-1}
-      data-code-paste-folder={onPickPasteFolder && entry.directory && onDisk ? tail : undefined}
+    aria-selected={multiSelect ? (onDisk ? isSelected : undefined) : entry.directory && !isCurrent ? undefined : isCurrent}>
+    {rename ? <InlineEntryField key={rename.id} entry={rename} expanded={isOpen} /> : <FileTreeRow path={entry.path} folder={entry.directory} open={isOpen} label={label} current={isCurrent && isSelected} tabIndex={-1}
+      data-code-entry={multiSelect && onDisk ? tail : undefined}
+      data-code-paste-folder={onPickPasteFolder && onDisk ? (entry.directory ? tail : tail.substring(0, tail.lastIndexOf("/"))) : undefined}
       data-code-move-path={canDrag ? tail : undefined}
       data-code-drop-folder={(canDrag || dropFolders) && entry.directory && onDisk ? tail : undefined}
       data-folder-change={entry.directory ? kind : undefined}
@@ -312,7 +320,7 @@ const EntryRow = memo(function EntryRow({ entry, kind, onDisk, canDrag, isOpen, 
       onKeep={() => onOpen(entry.path, onDisk ? "source" : "diff", { preview: false })}
       nameContent={compacted ? <span className="code-review-compact-name" aria-hidden="true">
         <span className="code-review-filename code-review-compact-prefix">{names.slice(0, -1).map((name, index) => <Fragment key={paths[index]}>
-          {index ? " / " : ""}<span data-code-move-path={canDrag ? paths[index] : undefined}
+          {index ? " / " : ""}<span data-code-move-path={canDrag && !dragSelection ? paths[index] : undefined}
             data-code-folder-path={paths[index]}>{name}</span>
         </Fragment>)}</span>
         <span className="code-review-compact-separator">/</span>

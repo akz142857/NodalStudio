@@ -56,6 +56,7 @@ export interface CodeProjectLibrary {
 
 export type CodeFinderTarget =
   | { kind: "project"; id: string }
+  | { kind: "entries"; projectId: string; paths: string[] }
   | { kind: "entry" | "worktree"; projectId: string; path: string }
   | { kind: "dependency"; projectId: string; sourceId: string };
 export type CodeFinderAction = "reveal" | "copy" | "paste" | { drop: { token: string } };
@@ -64,6 +65,7 @@ export interface CodeFinderPastePreview {
   names: string[];
 }
 export interface CodePasteResult {
+  reason?: "missing" | "unsupported" | "limit" | "access";
   added: number;
   skipped: number;
 }
