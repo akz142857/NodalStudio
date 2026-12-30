@@ -1,5 +1,44 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { CodeReviewPlatform, SystemFile } from "../../platform/code-review";
+import type { TerminalRemoteDrop } from "../../platform/terminal";
+import { treeDestination } from "./use-tree-move";
+
+type TreeDrop = RefObject<((event: TerminalRemoteDrop) => boolean) | undefined>;
+
+export function useNativeTreeDrop(handlerRef: TreeDrop | undefined, list: RefObject<HTMLDivElement | null>,
+  enabled: boolean, onDrop: (path: string, token: string | null) => void) {
+  const drop = useEffectEvent(onDrop);
+  useLayoutEffect(() => {
+    if (!enabled || !handlerRef) return;
+    let highlighted: HTMLElement | undefined;
+    let root: HTMLElement | undefined;
+    const clear = () => {
+      highlighted?.removeAttribute("data-tree-drop-active");
+      root?.removeAttribute("data-tree-can-root");
+      highlighted = root = undefined;
+    };
+    handlerRef.current = (event) => {
+      const container = list.current;
+      const hit = container && event.type !== "leave" ? document.elementFromPoint(event.x, event.y) : null;
+      const target = container && treeDestination(container, hit);
+      if (!container || event.type !== "over" || !container.contains(hit)) {
+        clear();
+      } else {
+        root = container;
+        root.dataset.treeCanRoot = "";
+        if (highlighted !== target?.highlight) {
+          highlighted?.removeAttribute("data-tree-drop-active");
+          highlighted = target?.highlight;
+          if (highlighted) highlighted.dataset.treeDropActive = "";
+        }
+      }
+      if (event.type !== "drop" || !target) return false;
+      drop(target.folder, event.token);
+      return true;
+    };
+    return () => { handlerRef.current = undefined; clear(); };
+  }, [handlerRef, list, enabled]);
+}
 
 // WebView2 keeps native drops disabled for HTML drag and drop. A File grants
 // read access to the dropped bytes, without revealing a filesystem path.
@@ -16,6 +55,7 @@ async function readDrop(file: File): Promise<SystemFile> {
 }
 
 export function useSystemFiles(api: CodeReviewPlatform | undefined, visible: boolean, showCode: () => void) {
+  const treeDrop: TreeDrop = useRef(undefined);
   const [queue, setQueue] = useState<SystemFile[]>([]);
   const receive = useEffectEvent((files: SystemFile[], drop: boolean) => {
     if (!files.length) return;
@@ -45,8 +85,15 @@ export function useSystemFiles(api: CodeReviewPlatform | undefined, visible: boo
         return String(error) === "limit" ? [{ path: "", error: "limit" }] : [];
       }), false);
     }).catch(() => undefined);
-    const stopDrop = system.listenDrop?.((token) => {
-      if (!disposed && acceptDrop()) enqueue(token ? system.take(token) : Promise.resolve([{ path: "", error: "limit" }]), true);
+    const stopDrop = system.listenDrop?.((event) => {
+      if (disposed || (event.type !== "drop" && !treeDrop.current)) return;
+      if (!acceptDrop()) {
+        treeDrop.current?.({ type: "leave" });
+        return;
+      }
+      // Only one consumer may take the native drop token.
+      if (treeDrop.current?.(event) || event.type !== "drop") return;
+      enqueue(event.token ? system.take(event.token) : Promise.resolve([{ path: "", error: "limit" }]), true);
     }).catch(() => undefined);
     const drag = (e: DragEvent) => {
       if (!acceptDrop() || !e.dataTransfer?.types.includes("Files")) return;
@@ -70,12 +117,14 @@ export function useSystemFiles(api: CodeReviewPlatform | undefined, visible: boo
     };
   }, [system]);
   return {
+    treeDrop: system?.listenDrop ? treeDrop : undefined,
     systemFile: queue[0] as SystemFile | undefined,
     onConsumeSystemFile: (file: SystemFile) => setQueue((current) => current[0] === file ? current.slice(1) : current),
   };
 }
 
 export interface SystemFileProps {
+  treeDrop?: TreeDrop;
   systemFile?: SystemFile;
   onConsumeSystemFile?: (file: SystemFile) => void;
 }

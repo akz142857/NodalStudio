@@ -12,9 +12,9 @@ use cap_std::{
 };
 #[cfg(not(feature = "mac-app-store"))]
 use objc2::runtime::ProtocolObject;
-#[cfg(not(feature = "mac-app-store"))]
-use objc2_app_kit::NSPasteboard;
 use objc2_app_kit::NSWorkspace;
+#[cfg(not(feature = "mac-app-store"))]
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
 #[cfg(not(feature = "mac-app-store"))]
 use objc2_foundation::ns_string;
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -60,6 +60,10 @@ pub(crate) enum FinderAction {
     Copy,
     #[cfg(not(feature = "mac-app-store"))]
     Paste,
+    #[cfg(not(feature = "mac-app-store"))]
+    Drop {
+        token: Uuid,
+    },
 }
 
 #[derive(Default, Serialize)]
@@ -159,8 +163,25 @@ impl LocatedItem {
                 .await
             }
             #[cfg(not(feature = "mac-app-store"))]
-            FinderAction::Paste => {
-                let (_, sources) = clipboard_snapshot(app, clipboard_change_count).await?;
+            FinderAction::Paste | FinderAction::Drop { .. } => {
+                let sources = if let FinderAction::Drop { token } = action {
+                    use crate::terminal::remote_transfer::TransferState;
+                    use tauri::Manager;
+                    if !self.is_directory {
+                        return Err(UNAVAILABLE.into());
+                    }
+                    let paths = app
+                        .state::<TransferState>()
+                        .take_drop(token)
+                        .map_err(|_| UNAVAILABLE)?;
+                    PasteSources::Files(paths)
+                } else {
+                    clipboard_snapshot(app, clipboard_change_count, |items| {
+                        paste_sources(items, false)
+                    })
+                    .await?
+                    .1
+                };
                 tokio::task::spawn_blocking(move || self.paste(sources))
                     .await
                     .map_err(|_| UNAVAILABLE)?
@@ -169,7 +190,7 @@ impl LocatedItem {
     }
 
     #[cfg(not(feature = "mac-app-store"))]
-    fn paste(&self, sources: Vec<PathBuf>) -> Result<PasteResult, String> {
+    fn paste(&self, sources: PasteSources) -> Result<PasteResult, String> {
         let relative = if self.is_directory {
             &self.relative
         } else {
@@ -177,6 +198,10 @@ impl LocatedItem {
         };
         let destination =
             open_nested_directory(&self.directory.dir, relative).map_err(|_| UNAVAILABLE)?;
+        let sources = match sources {
+            PasteSources::Images(images) => return paste_images(images, &destination),
+            PasteSources::Files(paths) => paths,
+        };
         let path = self
             .root
             .join(relative)
@@ -227,7 +252,7 @@ pub(crate) async fn paste_clipboard_into_dir(
     destination: Dir,
     destination_path: PathBuf,
 ) -> Result<PasteResult, String> {
-    let (_, sources) = clipboard_snapshot(app, None).await?;
+    let sources = clipboard_paths(app).await?;
     tokio::task::spawn_blocking(move || {
         let mut result = PasteResult::default();
         for source in sources {
@@ -245,17 +270,30 @@ pub(crate) async fn paste_clipboard_into_dir(
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(super) async fn clipboard_paths(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
-    clipboard_snapshot(app, None).await.map(|(_, paths)| paths)
+    clipboard_snapshot(app, None, |items| {
+        let paths = file_urls(items)?;
+        if paths.is_empty() {
+            Err(CLIPBOARD_EMPTY.into())
+        } else {
+            Ok(paths)
+        }
+    })
+    .await
+    .map(|(_, paths)| paths)
 }
 
 #[cfg(not(feature = "mac-app-store"))]
 pub(super) async fn preview_paste(app: &AppHandle) -> Result<PastePreview, String> {
-    let (change_count, paths) = clipboard_snapshot(app, None).await?;
-    let names = paths
-        .iter()
-        .filter_map(|path| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect();
+    let (change_count, sources) =
+        clipboard_snapshot(app, None, |items| paste_sources(items, true)).await?;
+    let names = match sources {
+        PasteSources::Files(paths) => paths
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect(),
+        PasteSources::Images(images) => images.into_iter().map(|image| image.name).collect(),
+    };
     Ok(PastePreview {
         change_count,
         names,
@@ -263,10 +301,11 @@ pub(super) async fn preview_paste(app: &AppHandle) -> Result<PastePreview, Strin
 }
 
 #[cfg(not(feature = "mac-app-store"))]
-async fn clipboard_snapshot(
+async fn clipboard_snapshot<T: Send + 'static>(
     app: &AppHandle,
     expected_change_count: Option<isize>,
-) -> Result<(isize, Vec<PathBuf>), String> {
+    read: impl FnOnce(&NSArray<NSPasteboardItem>) -> Result<T, String> + Send + 'static,
+) -> Result<(isize, T), String> {
     on_main_thread(app, move || {
         let clipboard = NSPasteboard::generalPasteboard();
         let change_count = clipboard.changeCount();
@@ -274,27 +313,140 @@ async fn clipboard_snapshot(
             return Err(CLIPBOARD_CHANGED.into());
         }
         let items = clipboard.pasteboardItems().ok_or(CLIPBOARD_EMPTY)?;
-        let mut seen = HashSet::new();
-        let paths: Vec<_> = items
-            .iter()
-            .filter_map(|item| {
-                let value = item.stringForType(ns_string!("public.file-url"))?;
-                clipboard_path(&value)
-            })
-            .filter(|path| path.file_name().is_some() && seen.insert(path.clone()))
-            .take(MAX_PASTE_ITEMS + 1)
-            .collect();
+        let result = read(&items);
         if clipboard.changeCount() != change_count {
-            Err(CLIPBOARD_CHANGED.into())
-        } else if paths.is_empty() {
-            Err(CLIPBOARD_EMPTY.into())
-        } else if paths.len() > MAX_PASTE_ITEMS {
-            Err("codeReviewClipboardLimit".into())
-        } else {
-            Ok((change_count, paths))
+            return Err(CLIPBOARD_CHANGED.into());
         }
+        Ok((change_count, result?))
     })
     .await
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn file_urls(items: &NSArray<NSPasteboardItem>) -> Result<Vec<PathBuf>, String> {
+    let mut seen = HashSet::new();
+    let paths: Vec<_> = items
+        .iter()
+        .filter_map(|item| clipboard_path(&*item.stringForType(ns_string!("public.file-url"))?))
+        .filter(|path| path.file_name().is_some() && seen.insert(path.clone()))
+        .take(MAX_PASTE_ITEMS + 1)
+        .collect();
+    if paths.len() > MAX_PASTE_ITEMS {
+        return Err("codeReviewClipboardLimit".into());
+    }
+    Ok(paths)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+enum PasteSources {
+    Files(Vec<PathBuf>),
+    Images(Vec<ClipboardImage>),
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+struct ClipboardImage {
+    name: String,
+    tiff: bool,
+    data: Vec<u8>,
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(not(feature = "mac-app-store"))]
+const INVALID_IMAGE: &str = "codeReviewClipboardImageInvalid";
+
+#[cfg(not(feature = "mac-app-store"))]
+fn paste_sources(items: &NSArray<NSPasteboardItem>, preview: bool) -> Result<PasteSources, String> {
+    // Finder can expose a file URL and a thumbnail of the same file.
+    let paths = file_urls(items)?;
+    if !paths.is_empty() {
+        return Ok(PasteSources::Files(paths));
+    }
+    let types = [
+        ns_string!("public.png"),
+        ns_string!("public.jpeg"),
+        ns_string!("public.tiff"),
+    ];
+    let mut images = Vec::new();
+    let mut remaining = MAX_CLIPBOARD_BYTES;
+    for item in items {
+        let available = item.types();
+        let Some(kind) = types.into_iter().find(|ty| available.containsObject(ty)) else {
+            continue;
+        };
+        if images.len() == MAX_PASTE_ITEMS {
+            return Err("codeReviewClipboardLimit".into());
+        }
+        let jpeg = kind == ns_string!("public.jpeg");
+        let tiff = kind == ns_string!("public.tiff");
+        let ext = if jpeg { "jpg" } else { "png" };
+        let name = if images.is_empty() {
+            format!("Pasted Image.{ext}")
+        } else {
+            format!("Pasted Image {}.{ext}", images.len() + 1)
+        };
+        // Don't ask a lazy pasteboard provider for image data until confirmed.
+        let data = if preview {
+            Vec::new()
+        } else {
+            let data = item.dataForType(kind).ok_or(INVALID_IMAGE)?;
+            remaining = remaining
+                .checked_sub(data.length())
+                .ok_or("codeReviewClipboardImageLarge")?;
+            let bytes = data.to_vec();
+            let valid = if tiff {
+                bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")
+            } else if jpeg {
+                bytes.starts_with(b"\xff\xd8\xff")
+            } else {
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            };
+            if !valid {
+                return Err(INVALID_IMAGE.into());
+            }
+            bytes
+        };
+        images.push(ClipboardImage { name, tiff, data });
+    }
+    if images.is_empty() {
+        return Err(CLIPBOARD_EMPTY.into());
+    }
+    Ok(PasteSources::Images(images))
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn paste_images(images: Vec<ClipboardImage>, destination: &Dir) -> Result<PasteResult, String> {
+    use std::io::Write;
+    let mut result = PasteResult::default();
+    let mut invalid = false;
+    for image in images {
+        let bytes = if image.tiff {
+            macos_window::clipboard_bitmap_png(&image.data, MAX_CLIPBOARD_BYTES)
+        } else {
+            Some(image.data)
+        };
+        let Some(bytes) = bytes.filter(|data| !data.is_empty()) else {
+            result.skipped += 1;
+            invalid = true;
+            continue;
+        };
+        let name = OsStr::new(&image.name);
+        if stage_copy(destination, name, false, |staging| {
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            staging.open_with(name, &options)?.write_all(&bytes)
+        })
+        .is_ok()
+        {
+            result.added += 1;
+        } else {
+            result.skipped += 1;
+        }
+    }
+    if result.added == 0 && invalid {
+        return Err(INVALID_IMAGE.into());
+    }
+    Ok(result)
 }
 
 #[cfg(not(feature = "mac-app-store"))]
@@ -332,17 +484,29 @@ fn copy_into(source: &Path, destination: &Dir, destination_path: &Path) -> io::R
     {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let temporary = format!(".nodal-copy-{}", Uuid::new_v4());
-    destination.create_dir(&temporary)?;
-    let staging = destination.open_dir_nofollow(&temporary)?;
-    let result = (|| {
+    stage_copy(destination, name, metadata.is_dir(), |staging| {
         let mut quota = CopyQuota {
             remaining_entries: MAX_PASTE_ENTRIES,
             remaining_bytes: MAX_PASTE_BYTES,
         };
-        copy_entry(&parent, &staging, name, 0, &mut quota)?;
+        copy_entry(&parent, staging, name, 0, &mut quota)
+    })
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+fn stage_copy(
+    destination: &Dir,
+    name: &OsStr,
+    directory: bool,
+    write: impl FnOnce(&Dir) -> io::Result<()>,
+) -> io::Result<()> {
+    let temporary = format!(".nodal-copy-{}", Uuid::new_v4());
+    destination.create_dir(&temporary)?;
+    let staging = destination.open_dir_nofollow(&temporary)?;
+    let result = (|| {
+        write(&staging)?;
         for attempt in 0..1000 {
-            let candidate = copy_name(name, metadata.is_dir(), attempt);
+            let candidate = copy_name(name, directory, attempt);
             match rustix::fs::renameat_with(
                 &staging,
                 name,
@@ -479,6 +643,87 @@ mod tests {
             Some(path)
         );
         assert!(clipboard_path(ns_string!("https://example.invalid/file")).is_none());
+    }
+
+    #[test]
+    fn saves_pasteboard_images_in_the_target_folder_without_overwriting() {
+        use objc2_app_kit::NSBitmapImageRep;
+        use objc2_foundation::NSData;
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let folder = root.join("assets");
+        fs::create_dir(&folder).unwrap();
+        let (directory, _) = Repository::open_directory(&root, None).unwrap();
+        let target = LocatedItem::locate(root, directory, "assets", FinderAction::Paste).unwrap();
+        let png = include_bytes!("../../icons/icon.png");
+        let bitmap = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(png)).unwrap();
+        let tiff = bitmap.TIFFRepresentation().unwrap();
+        let first = NSPasteboardItem::new();
+        assert!(first.setData_forType(&tiff, ns_string!("public.tiff")));
+        assert!(first.setData_forType(&NSData::with_bytes(png), ns_string!("public.png")));
+        let second = NSPasteboardItem::new();
+        assert!(second.setData_forType(&tiff, ns_string!("public.tiff")));
+        let items = NSArray::from_slice(&[&*first, &*second]);
+        let PasteSources::Images(preview) = paste_sources(&items, true).unwrap() else {
+            panic!()
+        };
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].name, "Pasted Image.png");
+        assert!(preview[0].data.is_empty());
+        assert!(file_urls(&items).unwrap().is_empty());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        fs::write(folder.join("Pasted Image.png"), "existing").unwrap();
+        let result = target.paste(paste_sources(&items, false).unwrap()).unwrap();
+        assert_eq!((result.added, result.skipped), (2, 0));
+        assert_eq!(
+            fs::read(folder.join("Pasted Image.png")).unwrap(),
+            b"existing"
+        );
+        assert_eq!(fs::read(folder.join("Pasted Image copy.png")).unwrap(), png);
+        let converted = fs::read(folder.join("Pasted Image 2.png")).unwrap();
+        assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&converted)).unwrap();
+        assert_eq!(decoded.pixelsWide(), bitmap.pixelsWide());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn prefers_file_urls_to_thumbnails_and_rejects_invalid_image_bytes() {
+        use objc2_foundation::NSData;
+        let item = NSPasteboardItem::new();
+        let items = NSArray::from_slice(&[&*item]);
+        assert!(item.setString_forType(ns_string!("text"), ns_string!("public.utf8-plain-text")));
+        assert!(matches!(paste_sources(&items, false), Err(e) if e == CLIPBOARD_EMPTY));
+        assert!(item.setData_forType(&NSData::with_bytes(b"invalid"), ns_string!("public.png")));
+        assert!(matches!(paste_sources(&items, false), Err(e) if e == INVALID_IMAGE));
+        assert!(item.setString_forType(
+            ns_string!("file:///tmp/original.png"),
+            ns_string!("public.file-url")
+        ));
+        assert!(
+            matches!(paste_sources(&items, false), Ok(PasteSources::Files(paths)) if paths == [PathBuf::from("/tmp/original.png")])
+        );
+    }
+
+    #[test]
+    fn copies_native_drop_bytes_into_a_nested_folder_and_keeps_the_original() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let folder = root.join("src/assets");
+        fs::create_dir_all(&folder).unwrap();
+        let source = root.join("照片.png");
+        let png = include_bytes!("../../icons/icon.png");
+        fs::write(&source, png).unwrap();
+        let action =
+            serde_json::from_value(serde_json::json!({"drop": {"token": Uuid::new_v4()}})).unwrap();
+        let (directory, _) = Repository::open_directory(&root, None).unwrap();
+        let target = LocatedItem::locate(root, directory, "src/assets", action).unwrap();
+        let result = target
+            .paste(PasteSources::Files(vec![source.clone()]))
+            .unwrap();
+        assert_eq!(result.added, 1);
+        assert_eq!(fs::read(folder.join("照片.png")).unwrap(), png);
+        assert_eq!(fs::read(source).unwrap(), png);
     }
 
     #[test]

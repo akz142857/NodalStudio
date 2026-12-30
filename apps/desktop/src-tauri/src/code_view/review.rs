@@ -2790,11 +2790,20 @@ pub(crate) async fn edit_code_review_project_groups(
 #[cfg(target_os = "macos")]
 #[tauri::command]
 pub(crate) async fn code_review_finder_action(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     target: FinderTarget,
     action: FinderAction,
     clipboard_change_count: Option<isize>,
 ) -> Result<PasteResult, String> {
+    if window.label() != "main" {
+        return Err(UNAVAILABLE.into());
+    }
+    #[cfg(not(feature = "mac-app-store"))]
+    if matches!(action, FinderAction::Drop { .. }) && !matches!(target, FinderTarget::Entry { .. })
+    {
+        return Err(UNAVAILABLE.into());
+    }
     let item = match target {
         FinderTarget::Project { id } => {
             with_project_catalog(app.clone(), move |_, _, catalog| {

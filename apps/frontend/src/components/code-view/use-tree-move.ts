@@ -5,14 +5,15 @@ export function canMoveInto(source: string, folder: string) {
   return folder !== parent && folder !== source && !folder.startsWith(source + "/");
 }
 
-function destination(list: HTMLElement, sources: readonly string[], hit: Element | null) {
+export function treeDestination(list: HTMLElement, hit: Element | null, sources?: readonly string[]) {
   if (!hit || !list.contains(hit)) return;
   const row = hit.closest<HTMLElement>("[data-code-drop-folder]");
   const segment = row && hit.closest<HTMLElement>("[data-code-folder-path]");
   const root = hit === list || hit.closest("[data-tree-root-drop]");
   const folder = root ? "" : segment?.dataset.codeFolderPath ?? row?.dataset.codeDropFolder;
-  if (folder === undefined || !sources.some((source) => canMoveInto(source, folder))) return;
-  if (sources.some((source) => folder === source || folder.startsWith(source + "/"))) return;
+  if (folder === undefined) return;
+  if (sources && !sources.some((source) => canMoveInto(source, folder))) return;
+  if (sources?.some((source) => folder === source || folder.startsWith(source + "/"))) return;
   return { folder, row, highlight: segment ?? row ?? list };
 }
 
@@ -61,7 +62,7 @@ export function useTreeMove(
     }
     function updateTarget() {
       const hit = document.elementFromPoint(x, y);
-      const target = destination(list, sources, hit);
+      const target = treeDestination(list, hit, sources);
       if (highlight === target?.highlight) return;
       clearTarget();
       if (!target) return;
@@ -135,7 +136,7 @@ export function useTreeMove(
     }
     function onUp(e: PointerEvent) {
       if (e.pointerId !== pointerId) return;
-      const target = ghost && destination(list, sources, document.elementFromPoint(e.clientX, e.clientY));
+      const target = ghost && treeDestination(list, document.elementFromPoint(e.clientX, e.clientY), sources);
       reset();
       if (!target) return;
       if (sources.length > 1 && options?.moveMany) {
