@@ -111,7 +111,7 @@ impl IndexLock {
     }
 
     fn commit(
-        mut self,
+        &mut self,
         draft: &Path,
         permissions: Option<Permissions>,
         validate: impl FnOnce() -> Result<(), String>,
@@ -177,6 +177,15 @@ impl LockedCopy {
     pub(super) fn path(&self) -> PathBuf {
         self.scratch.path().join(INDEX_NAME)
     }
+
+    // Retain the Git lock on failure while a caller restores its worktree edit.
+    pub(super) fn publish(
+        &mut self,
+        validate: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.lock
+            .commit(&self.path(), self.permissions.take(), validate)
+    }
 }
 
 pub(super) fn locked_copy(
@@ -218,7 +227,7 @@ pub(super) fn update(
     edit: impl FnOnce(&mut Index) -> Result<(), String>,
     validate: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let copy = locked_copy(repo, directory)?;
+    let mut copy = locked_copy(repo, directory)?;
     let draft = copy.path();
     let mut index = Index::open_ext(&draft, repo.object_format()).map_err(|_| UNSUPPORTED)?;
     if revision(&index) != expected_revision {
@@ -229,7 +238,7 @@ pub(super) fn update(
     }
     edit(&mut index)?;
     index.write().map_err(|_| UNAVAILABLE)?;
-    copy.lock.commit(&draft, copy.permissions, validate)
+    copy.publish(validate)
 }
 
 pub(super) fn set_entry(

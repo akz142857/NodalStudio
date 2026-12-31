@@ -1,10 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
-import { useContext, useState, useSyncExternalStore } from "react";
+import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type { CodeReviewGit } from "../../platform/code-review";
-import { githubGetTaskStatus, type TaskStatusInput } from "../../platform/github";
+import { githubGetTaskDetail, githubGetTaskStatus, type GitHubTaskItem, type TaskStatusInput } from "../../platform/github";
 import { ActionIcon } from "../ActionIcon";
 import { IconButton } from "../IconButton";
 import { inCheckout } from "../agents/task-acceptance";
@@ -15,7 +15,7 @@ import { ProjectTests } from "./CodeRoundEvidence";
 import { hasPendingCodeEdits } from "./code-edit-store";
 import { itemSources, reviewFingerprint, type RoundContext } from "./code-review-rounds";
 import { atLocation, readRounds, roundRevision, roundStoreFailed, subscribeRounds, supersededItems } from "./code-round-store";
-import { checkResult } from "./delivery-ci";
+import { checkResult, checkTone } from "../../lib/github-sync/checks";
 import { matchingSample, type BoundSample } from "./delivery-samples";
 import "./code-delivery.css";
 
@@ -39,6 +39,7 @@ interface Props {
   accountId: string | null;
   offline: boolean;
   sample?: BoundSample;
+  onInspectPr?: (item: GitHubTaskItem) => void;
   onComments(this: void): void;
   onRefresh(this: void): void;
 }
@@ -48,8 +49,26 @@ const queryOptions = {
   refetchOnWindowFocus: false, refetchOnReconnect: false,
 } as const;
 
-function PullChecks({ pr, head, accountId, offline, nonce }: Pick<Props, "pr" | "accountId" | "offline"> & { head?: string | null; nonce: number }) {
+function PullChecks({ pr, head, accountId, offline, nonce, onInspectPr }: Pick<Props, "pr" | "accountId" | "offline" | "onInspectPr"> & { head?: string | null; nonce: number }) {
   const { t } = useI18n();
+  const mounted = useRef(false);
+  const [opening, setOpening] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  async function inspect() {
+    if (!pr || !head || offline || opening || !onInspectPr) return;
+    setOpening(true);
+    setFailed(false);
+    try {
+      const { host, owner, repo, number } = pr;
+      const detail = await githubGetTaskDetail({ host, owner, repo, number, kind: "pr", accountId, forceRefresh: true });
+      const item = detail.item;
+      if (detail.fromCache || item.kind !== "pr" || item.host !== host || item.owner !== owner ||
+        item.repo !== repo || item.number !== number || item.headSha !== head) throw new Error("changed");
+      if (mounted.current) onInspectPr(item);
+    } catch { setFailed(true); }
+    finally { setOpening(false); }
+  }
   const checks = useQuery({
     ...queryOptions,
     queryKey: ["code-delivery-checks", pr?.host, pr?.owner, pr?.repo, pr?.number, head, accountId, nonce],
@@ -67,6 +86,11 @@ function PullChecks({ pr, head, accountId, offline, nonce }: Pick<Props, "pr" | 
     <dd data-result={result} role="status">{t(`codeDelivery.ci.${result}`)}
       {checks.data?.checksSyncedAt && ["passed", "failed", "pending"].includes(result) &&
         <small> · {new Date(checks.data.checksSyncedAt).toLocaleTimeString()}</small>}
+      {result === "failed" && checks.data?.checks.filter(c => checkTone(c) === "failure").map((c, i) =>
+        <p key={i}>{c.name} · {c.conclusion}</p>)}
+      {pr && onInspectPr && !offline && head && result !== "loading" && result !== "mismatch" &&
+        <Button size="small" variant="ghost" busy={opening} onClick={() => void inspect()}>{t("codeCi.inspect")}</Button>}
+      {failed && <p role="alert">{t("codeCi.unavailable")}</p>}
     </dd>
   </div>;
 }
@@ -133,7 +157,7 @@ export function CodeDeliveryCheck(props: Props) {
 }
 
 function Checklist({ context: ctx, watchKey, reviewKey, notesKey, git, tasks, staged, incomplete, projectPath,
-  sample, comments, offline, accountId, pr, rangeBase, rangeHead, incremental, onClose, onRefresh, onComments }: Props & { onClose(this: void): void }) {
+  sample, comments, offline, accountId, pr, rangeBase, rangeHead, incremental, onClose, onRefresh, onComments, onInspectPr }: Props & { onClose(this: void): void }) {
   const { t } = useI18n();
   const db = useContext(CodeDatabaseContext);
   const version = useSyncExternalStore(subscribeRounds, roundRevision);
@@ -193,7 +217,9 @@ function Checklist({ context: ctx, watchKey, reviewKey, notesKey, git, tasks, st
               <ProjectTests delivery task={task} repoKey={ctx.repoKey} path={ctx.path} projectPath={projectPath} head={head ?? null}
                 fingerprint={proof.fingerprint} startedAt={counts.startedAt} /> : !proof ? unavailable : t("codeReview.roundEvidence.stale")}</dd>
           </div>
-          <PullChecks pr={pull} head={head} accountId={accountId} offline={offline} nonce={nonce} />
+          <PullChecks key={JSON.stringify([pull, head, accountId, offline, nonce])} onInspectPr={onInspectPr && (item => {
+            onClose(); onInspectPr(item);
+          })} pr={pull} head={head} accountId={accountId} offline={offline} nonce={nonce} />
           <div>
             <dt>{t("codeDelivery.database")}{db && <span> · {db.sourceLabel && db.sourceLabel + " / "}{db.snapshot.database.name}</span>}</dt>
             <dd>{!proof ? unavailable : db && receipt ? <SampleSummary receipt={receipt} /> : t("codeDelivery.noSample")}</dd>

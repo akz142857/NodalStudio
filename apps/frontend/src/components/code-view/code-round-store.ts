@@ -5,6 +5,10 @@ import { worktreePathKey } from "../agents/worktree-path-key";
 
 const itemSchema = z.object({
   path: z.string(), commentId: z.string().optional(), line: z.number().int().positive().optional(),
+  external: z.object({
+    diagnosed: z.boolean().optional(), kind: z.enum(["thread", "ci"]), id: z.string().max(512),
+    url: z.string().max(2048), number: z.number().int().positive(),
+  }).optional(),
   version: z.string(), decision: z.object({
     kind: z.enum(["accepted", "returned", "reopened"]), revision: z.string(), at: z.number(),
   }).optional(),
@@ -18,6 +22,10 @@ const recordSchema = z.object({
   taskId: z.string().optional(), taskRevision: z.number().optional(),
   files: z.array(z.object({ path: z.string(), digest: z.string().nullable(), dirty: z.boolean() })),
   items: z.array(itemSchema).min(1),
+  pull: z.object({
+    host: z.string(), owner: z.string(), repo: z.string(), number: z.number().int().positive(),
+    baseSha: z.string(), headSha: z.string(), headRef: z.string(), accountId: z.string().min(1),
+  }).optional(),
   run: z.object({
     id: z.string(), startedAt: z.number(), state: z.enum(["accepted", "started", "completed", "failed", "stopped", "uncertain"]),
   }).optional(),
@@ -33,6 +41,10 @@ export type RoundLocation = Pick<ReviewRound, "projectKey" | "repoKey" | "path" 
 const key = "nodalstudio.code-rounds.v1";
 export const maxRecords = 12;
 const retained = new Map<string, Map<string, CodeReviewVersion>>();
+// Keep the approved display text available in this session only. On restart
+// we can re-read the exact version using the persisted IDs and digests.
+const externalText = new Map<string, ReadonlyMap<string, string>>();
+export const roundText = (id: string, version: string) => externalText.get(id)?.get(version);
 const liveRuns = new Set<string>();
 const listeners = new Set<() => void>();
 let revision = 0;
@@ -50,6 +62,7 @@ export function subscribeRounds(notify: () => void) {
 }
 onWorkspaceStorageReset(() => {
   retained.clear();
+  externalText.clear();
   liveRuns.clear();
   failed = false;
   changed();
@@ -81,6 +94,7 @@ function write(records: ReviewRound[]) {
     changed();
     throw new Error("storage", { cause: error });
   }
+  for (const id of externalText.keys()) if (!records.some(r => r.id === id)) externalText.delete(id);
   for (const id of retained.keys()) if (!records.some(r => r.id === id)) retained.delete(id);
   changed();
 }
@@ -92,7 +106,7 @@ export function runState(round: ReviewRound) {
   return run.state;
 }
 
-export function saveRound(round: ReviewRound, snapshot: CodeRoundSnapshot) {
+export function saveRound(round: ReviewRound, snapshot: CodeRoundSnapshot, display?: ReadonlyMap<string, string>) {
   const records = readRounds(true);
   if (records.length >= maxRecords) {
     let evict = records.length - 1;
@@ -102,6 +116,7 @@ export function saveRound(round: ReviewRound, snapshot: CodeRoundSnapshot) {
   }
   // Parsing strips any accidental extra fields before persistence.
   write([recordSchema.parse(round), ...records]);
+  if (display) externalText.set(round.id, display);
   retained.set(round.id, new Map(snapshot.files.filter(f => f.dirty).map(f => [f.path, f.after])));
   // Only uncommitted baselines need memory. Older ones explicitly degrade.
   if (retained.size > 3) retained.delete(retained.keys().next().value!);

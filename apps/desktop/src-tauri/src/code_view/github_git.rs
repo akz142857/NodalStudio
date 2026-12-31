@@ -24,6 +24,9 @@ use super::review::{Project, ReviewState, STALE, UNAVAILABLE, open_git, verify_c
 use super::review_index;
 use super::worktree_bootstrap::{WorktreeBootstrapSummary, bootstrap_new_worktree};
 
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) mod closeout;
+
 const MAX_PR_TEMPLATE_BYTES: u64 = 128 * 1024;
 const MAX_PR_DIFF_FILES: usize = 1_000;
 const MAX_PR_BLOB_BYTES: u64 = 2 * 1024 * 1024;
@@ -2246,6 +2249,15 @@ async fn run_git_command(
     cmd.current_dir(repo_root)
         .args(["-c", "credential.interactive=never"])
         .args(args)
+        // Repository selection belongs to the active authorized project, never
+        // to a Git command that happened to launch the application.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
@@ -2254,10 +2266,7 @@ async fn run_git_command(
         .env("SSH_ASKPASS_REQUIRE", "never")
         .kill_on_drop(true);
     if let Some(index_path) = index_path {
-        cmd.env("GIT_INDEX_FILE", index_path)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR");
+        cmd.env("GIT_INDEX_FILE", index_path);
     }
     if std::env::var_os("GIT_SSH_COMMAND").is_none() && !repo_has_custom_ssh_command(repo_root) {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");

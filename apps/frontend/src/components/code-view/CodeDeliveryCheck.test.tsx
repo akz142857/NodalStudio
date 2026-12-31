@@ -31,11 +31,13 @@ it.each([
   [{ headSha: "other" }, "mismatch"], [{ number: 7 }, "mismatch"],
   [{ fromCache: true }, "unknown"], [{ checksError: "limited" }, "unknown"],
   [{ checksSyncedAt: null }, "unknown"], [{ checksSyncedAt: "invalid" }, "unknown"],
-  [{ checks: [] }, "unknown"], [{ checks: [check, { ...check, conclusion: "neutral" }] }, "unknown"],
-  [{ checks: [check, { ...check, conclusion: "skipped" }] }, "unknown"],
+  [{ checks: [] }, "empty"], [{ checks: [check, { ...check, conclusion: "neutral" }] }, "neutral"],
+  [{ checks: [check, { ...check, conclusion: "skipped" }] }, "skipped"],
   [{ checks: [check, { ...check, status: "queued", conclusion: null }] }, "pending"],
   [{ checks: [{ ...check, status: "in_progress", conclusion: null }, { ...check, conclusion: "failure" }] }, "failed"],
   [{ checkState: "pending" }, "unknown"],
+  [{ checksVerified: false }, "unknown"], [{ fromCache: true, checksVerified: true }, "passed"],
+  [{ checks: [check, { ...check, conclusion: "cancelled" }] }, "cancelled"],
 ] satisfies [Partial<GitHubTaskStatusSnapshot>, string][])("classifies only complete CI for this PR and commit %j", (update, result) => {
   expect(checkResult({ ...snapshot, ...update }, 4, head)).toBe(result);
 });

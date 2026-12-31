@@ -1,0 +1,42 @@
+.code-ci-failures,
+.code-ci-failure,
+.code-pr-fix-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--ds-space-2);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  min-width: 0;
+}
+.code-ci-failure {
+  border-top: 1px solid var(--ds-separator);
+  padding: var(--ds-space-3);
+}
+.code-ci-controls {
+  display: flex;
+  gap: var(--ds-space-2);
+  flex-wrap: wrap;
+}
+.code-ci-failure li button {
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: transparent;
+  color: var(--ds-accent);
+  border: 0;
+  cursor: pointer;
+}
+.code-ci-failure ul { padding-inline-start: 16px; }
+.code-ci-failure p { margin-block: 4px; }
+.code-pr-fix-body { padding: 14px 18px; overflow: auto; }
+.code-pr-fix-body p { margin: 0; }
+.code-pr-fix-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  margin-block: 6px;
+  padding: 8px;
+  background: var(--ds-hover);
+  border-radius: var(--ds-radius-control);
+}
+.code-pr-fix-body .code-ci-controls { justify-content: flex-end; }

@@ -906,6 +906,34 @@ impl GitHubState {
         Ok(record)
     }
 
+    // A later rebind of the same path must survive a delayed closeout.
+    #[cfg(not(feature = "mac-app-store"))]
+    pub(crate) async fn delete_matching_managed_worktree(
+        &self,
+        binding: &GitHubManagedWorktreeRecord,
+    ) -> Result<bool, String> {
+        let Some(pool) = self.try_open_existing().await? else {
+            return Ok(false);
+        };
+        let affected = sqlx::query(
+            "DELETE FROM github_managed_worktrees
+             WHERE repo_key = ? AND worktree_path = ? AND external_key = ?
+               AND purpose = ? AND branch IS ? AND head_sha IS ? AND updated_at = ?",
+        )
+        .bind(&binding.repo_key)
+        .bind(&binding.worktree_path)
+        .bind(&binding.external_key)
+        .bind(&binding.purpose)
+        .bind(&binding.branch)
+        .bind(&binding.head_sha)
+        .bind(&binding.updated_at)
+        .execute(&pool)
+        .await
+        .map_err(|_| "Unable to delete the GitHub managed worktree record.".to_owned())?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
     /// Deletes a managed worktree record by `(repo_key, worktree_path)`.
     ///
     /// # Errors

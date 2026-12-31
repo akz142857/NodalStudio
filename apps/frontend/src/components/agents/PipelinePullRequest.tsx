@@ -1,7 +1,8 @@
 import { useEffect, useRef } from "react";
 import { Button } from "../../design-system/Button";
 import { useI18n } from "../../i18n";
-import { normalizeGitHubCheckTone, useGitHubTaskStatusSync } from "../../lib/github-sync";
+import { checkResult, checkTone } from "../../lib/github-sync/checks";
+import { useGitHubTaskStatusSync } from "../../lib/github-sync";
 import { updateAgentPipeline, type PipelineCiFailure, type PipelinePackagingConfig, type PipelineHandoff } from "../../platform/agent-pipeline";
 import { openPlatformExternalUrl } from "../../platform/open-external-url";
 import { notifyAgentRecordsChanged } from "../code-view/agents/agent-storage";
@@ -49,24 +50,25 @@ export function PipelinePullRequest({
   if (!reference || !number) return null;
   const checksPending = Boolean(status.error || status.isRateLimitPaused || offline || remote?.checksError
     || (remote && !remote.checksSyncedAt));
-  const tone = headMatches && !checksPending ? normalizeGitHubCheckTone(remote?.checkState ?? null) : "unknown";
+  const tone = remote && verification?.headSha && headMatches && !checksPending ? checkResult(remote, number, verification.headSha) : "unknown";
   const label = remote?.state === "merged" ? t("codeReview.tasks.mergedBadge")
     : remote?.state === "closed" ? t("codeReview.tasks.closedBadge")
     : historical ? t("agentPipeline.ciHistorical")
     : remote?.headSha && !headMatches ? t("agentPipeline.prHeadNeedsVerification")
-    : tone === "success" ? t("activeTask.ciPassing")
-    : tone === "failure" ? t("activeTask.ciFailing")
+    : tone === "passed" ? t("activeTask.ciPassing")
+    : tone === "failed" ? t("activeTask.ciFailing")
     : tone === "pending" ? t("activeTask.ciPending")
+    : tone === "skipped" || tone === "neutral" || tone === "cancelled" || tone === "empty" ? t(`codeDelivery.ci.${tone}`)
     : t("agentPipeline.ciUnavailable");
-  const failure = tone === "failure" && remote?.headSha && remote.state === "open"
+  const failure = tone === "failed" && remote?.headSha && remote.state === "open"
     ? {
       headSha: remote.headSha,
       number,
-      checks: remote.checks.filter(check => check.conclusion && !["success", "neutral", "skipped"].includes(check.conclusion)),
+      checks: remote.checks.filter(check => checkTone(check) === "failure"),
     } : null;
   return <div className="agents-task-field">
     <strong>{label}</strong>
-    {tone === "success" && remote?.state === "open" && !remote.isDraft && <p>{t("agentPipeline.awaitingMerge")}</p>}
+    {tone === "passed" && remote?.state === "open" && !remote.isDraft && <p>{t("agentPipeline.awaitingMerge")}</p>}
     {remote?.headSha && <p><code>{remote.headSha.slice(0, 12)}</code></p>}
     {remote?.state === "merged" && !headMatches && <p>{t(historical
       ? "agentPipeline.ciHistorical" : "agentPipeline.prHeadNeedsVerification")}</p>}

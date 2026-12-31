@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { CheckDiagnostics } from "./CheckDiagnostics";
+import { checkTone as checkDotTone, type CheckTone } from "../../../lib/github-sync/checks";
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Button } from "../../../design-system/Button";
 import { useI18n } from "../../../i18n";
 import {
@@ -8,7 +10,7 @@ import {
 } from "../../../lib/github-sync";
 import {
   isGitHubDesktopAvailable,
-  type GitHubCheckItem,
+
   type GitHubManagedWorktreeRecord,
   type GitHubTaskDetail,
   type GitHubTaskItem,
@@ -24,6 +26,7 @@ import {
 } from "../../github/github-evidence";
 import type { AgentTaskRecord } from "../agents/agent-types";
 import { MarkdownContent } from "../CodeMarkdownPreview";
+import { PrReviewPanel } from "./PrReviewPanel";
 import { CodeTaskReviewContext } from "./CodeTaskReviewContext";
 import "./code-tasks.css";
 
@@ -32,10 +35,13 @@ export interface CodeTaskDetailProps {
   repoKey?: string;
   item: GitHubTaskItem;
   accountId?: string | null;
+  offline?: boolean;
+  onRequestFix?: (item: GitHubTaskItem, feedback: import("./pr-feedback").PrFeedback[], accountId?: string) => void;
   isRepoMatched?: boolean;
   reviewPrBusy?: boolean;
   existingLocalTask?: AgentTaskRecord | null;
   managedWorktree?: GitHubManagedWorktreeRecord | null;
+  renderCloseout?: (item: GitHubTaskItem) => ReactNode;
   onBackToFiles: () => void;
   onStartWork: (detail: GitHubTaskDetail) => void;
   onContinueWork: (task: AgentTaskRecord, detail: GitHubTaskDetail) => void;
@@ -52,21 +58,6 @@ export interface CodeTaskDetailProps {
   onOpenFileAtLine?: (path: string, line?: number | null) => void;
   onOpenFolder?: () => void;
   onOpenExternalUrl?: (url: string) => void;
-}
-
-function checkDotTone(check: GitHubCheckItem): "success" | "failure" | "pending" | "unknown" {
-  const value = (check.conclusion ?? check.status ?? "").toLowerCase();
-  if (!value) return "unknown";
-  if (value === "success" || value === "passed" || value === "neutral" || value === "skipped") {
-    return "success";
-  }
-  if (value === "failure" || value === "error" || value === "timed_out" || value === "cancelled" || value === "action_required") {
-    return "failure";
-  }
-  if (value === "queued" || value === "in_progress" || value === "pending" || value === "waiting" || value === "requested") {
-    return "pending";
-  }
-  return "unknown";
 }
 
 function stateBadgeTone(item: GitHubTaskItem): "positive" | "logical" | "danger" | undefined {
@@ -106,10 +97,13 @@ function formatDateTime(iso: string, locale: string): string {
 export function CodeTaskDetail({
   item,
   accountId = null,
+  offline = false,
+  onRequestFix,
   isRepoMatched = true,
   reviewPrBusy = false,
   existingLocalTask = null,
   managedWorktree = null,
+  renderCloseout,
   onBackToFiles,
   onStartWork,
   onContinueWork,
@@ -316,7 +310,8 @@ export function CodeTaskDetail({
     }
   };
 
-  const checkStatusLabel = (tone: "success" | "failure" | "pending" | "unknown"): string => {
+  const checkStatusLabel = (tone: CheckTone): string => {
+    if (tone === "cancelled" || tone === "skipped" || tone === "neutral") return t(`codeCi.${tone}`);
     if (tone === "success") return t("codeReview.tasks.checkStatusPassing");
     if (tone === "failure") return t("codeReview.tasks.checkStatusFailing");
     if (tone === "pending") return t("codeReview.tasks.checkStatusPending");
@@ -529,7 +524,8 @@ export function CodeTaskDetail({
                   </>
                 )}
 
-                {currentDetail.item.state !== "open" && managedWorktree && (
+                {currentDetail.item.kind === "pr" && currentDetail.item.state === "merged" && !currentDetail.item.isFork && renderCloseout
+                  ? renderCloseout(currentDetail.item) : currentDetail.item.state !== "open" && managedWorktree && (
                   <Button size="small" variant="danger" onClick={() => onCleanWorktree(managedWorktree.worktreePath)}>
                     <ActionIcon name="trash" />
                     <span>{t("codeReview.tasks.cleanWorktree")}</span>
@@ -722,6 +718,8 @@ export function CodeTaskDetail({
                       );
                     })}
                   </ul>
+                  <CheckDiagnostics item={activeItem} checks={currentDetail.checks} accountId={accountId ?? currentDetail.accountId ?? null}
+                    offline={offline} onFix={isRepoMatched ? onRequestFix : undefined} />
                 </div>
               )}
 
@@ -756,6 +754,19 @@ export function CodeTaskDetail({
                     ))}
                   </ul>
                 </div>
+              )}
+
+              {currentDetail.item.kind === "pr" && (
+                <PrReviewPanel
+                  key={detailIdentityKey}
+                  item={currentDetail.item}
+                  accountId={accountId}
+                  offline={offline}
+                  matched={isRepoMatched}
+                  onRequestFix={onRequestFix}
+                  onChanged={() => void detailSync.refreshNow()}
+                  openExternal={openExternal}
+                />
               )}
 
               {currentDetail.comments.length > 0 && (

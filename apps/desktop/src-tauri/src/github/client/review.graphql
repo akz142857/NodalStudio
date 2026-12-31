@@ -1,0 +1,43 @@
+query CodeReview($owner: String!, $repo: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      id number headSha: headRefOid baseSha: baseRefOid updatedAt
+      state isDraft locked mergeable mergeStateStatus reviewDecision
+      baseRef {
+        branchProtectionRule {
+          requiresStatusChecks requiredStatusCheckContexts
+          requiresApprovingReviews requiredApprovingReviewCount
+        }
+      }
+      statusCheckRollup {
+        contexts(first: 100) {
+          totalCount
+          nodes {
+            ... on CheckRun {
+              name status conclusion isRequired(pullRequestNumber: $number)
+            }
+            ... on StatusContext {
+              name: context state isRequired(pullRequestNumber: $number)
+            }
+          }
+        }
+      }
+      reviewThreads(first: 40) {
+        totalCount
+        nodes {
+          id path diffSide line originalLine isResolved isOutdated
+          viewerCanReply viewerCanResolve
+          comments(first: 20) {
+            totalCount
+            nodes {
+              id body updatedAt url author { login }
+              originalCommit { oid }
+            }
+          }
+        }
+      }
+    }
+  }
+}

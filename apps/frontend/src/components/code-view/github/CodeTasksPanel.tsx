@@ -1,3 +1,4 @@
+import type { CheckTone } from "../../../lib/github-sync/checks";
 import {
   useCallback,
   useContext,
@@ -499,7 +500,7 @@ export function CodeTasksPanel({
     const base = listSync.items;
     if (!activeExtraPages || activeExtraPages.items.length === 0) return base;
     const seen = new Set(base.map((it) => `${it.kind}:${it.number}`));
-    const extraMerged = mergeLiveStatusIntoItems(activeExtraPages.items, liveStatusByItem);
+    const extraMerged = mergeLiveStatusIntoItems(activeExtraPages.items, liveStatusByItem, effectiveAccountId);
     const combined = [...base];
     for (const nextItem of extraMerged) {
       const key = `${nextItem.kind}:${nextItem.number}`;
@@ -509,7 +510,7 @@ export function CodeTasksPanel({
       }
     }
     return combined;
-  }, [canFetchList, listSync.items, activeExtraPages, liveStatusByItem]);
+  }, [canFetchList, listSync.items, activeExtraPages, liveStatusByItem, effectiveAccountId]);
 
   const hasNextPage = activeExtraPages ? activeExtraPages.hasNextPage : (listSync.data?.hasNextPage ?? false);
   const nextPage = activeExtraPages ? activeExtraPages.nextPage : (listSync.data?.nextPage ?? null);
@@ -838,7 +839,8 @@ export function CodeTasksPanel({
     buttons?.[nextIndex]?.focus();
   };
 
-  const checkStatusLabel = (tone: "success" | "failure" | "pending" | "unknown"): string => {
+  const checkStatusLabel = (tone: CheckTone): string => {
+    if (tone === "cancelled" || tone === "skipped" || tone === "neutral") return t(`codeCi.${tone}`);
     if (tone === "success") return t("codeReview.tasks.checkStatusPassing");
     if (tone === "failure") return t("codeReview.tasks.checkStatusFailing");
     if (tone === "pending") return t("codeReview.tasks.checkStatusPending");

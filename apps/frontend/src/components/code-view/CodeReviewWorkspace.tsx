@@ -31,7 +31,7 @@ import { onWorkspaceStorageReset } from "../../platform/workspace-storage";
 import { changeCodeProject, isCodeWorkBlocked, pendingCodeWork, useCodeProjectChanging, useProtectedProject } from "./code-project-change";
 import { useCodeProtection } from "./CodeRecovery";
 import { newRecoveryId, pendingDraft, readRecovery, recoveryScope, scratchScope, type Draft } from "./code-recovery";
-import { maxCodeEditBytes, projectEdits } from "./code-edit-store";
+import { hasPendingCodeEdits, maxCodeEditBytes, projectEdits } from "./code-edit-store";
 import { forgetRemovedProject, projectMutationScope, useStartupProject } from "./use-startup-project";
 import { ActionIcon, type ActionIconName } from "../ActionIcon";
 import { IconButton } from "../IconButton";
@@ -51,6 +51,7 @@ import { usePythonDebug } from "./use-python-debug";
 import { CodeReviewLanguageServices } from "./CodeReviewLanguageServices";
 import { CodeReviewExtensions, type ExtensionActivity } from "./CodeReviewExtensions";
 import { CodeDeliveryCheck } from "./CodeDeliveryCheck";
+import { CodeConflictResolver } from "./CodeConflictResolver";
 import { useDeliverySamples, SampleProvider } from "./delivery-samples";
 import { CodeRoundAccess } from "./CodeRoundAccess";
 import { readRounds } from "./code-round-store";
@@ -153,6 +154,10 @@ import { CodeDraftPrModal } from "./github/CodeDraftPrModal";
 import { collectPrSummaryInput } from "./github/pr-summary-input";
 import { CodeReviewSummaryModal } from "./github/CodeReviewSummaryModal";
 import { CodeStartWorkModal } from "./github/CodeStartWorkModal";
+import { CodePrCloseout } from "./github/CodePrCloseout";
+import { CodePrFix } from "./github/CodePrFix";
+import type { FixRequest } from "./github/pr-fix-round";
+import { matchesDevelopmentTask } from "./github/pr-fix-evidence";
 import { CodeTaskDetail } from "./github/CodeTaskDetail";
 import { CodeTasksPanel, type CodeTasksLiveStatus } from "./github/CodeTasksPanel";
 import "./github/code-tasks.css";
@@ -1292,6 +1297,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const edits = useSyncExternalStore(editStore.subscribe, editStore.snapshot);
   const editPending = editStore.pending;
   const [discardEdit, setDiscardEdit] = useState<string>();
+  const [conflictPath, setConflictPath] = useState<string>();
+  const [pendingConflict, setPendingConflict] = useState(false);
   useEffect(() => () => editStore.releaseClean(), [editStore]);
   const [recovery] = useState(() => remembered ? { drafts: remembered.drafts, failed: false } : readRecovery(recoveryScope(project.key)));
   const extensionsKey = codeReviewKeys.extensions(project.id);
@@ -1376,6 +1383,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
   const view = projectsPanel && showProjects ? "projects" : projectView;
   const [restoreSelection, setRestoreSelection] = useState<{ paths: readonly string[]; anchor: string }>();
   const indexRowAction = useRef<HTMLButtonElement>(null);
+  const [prFix, setPrFix] = useState<FixRequest>();
   const [selectedGitHubTask, setSelectedGitHubTask] = useState<{
     item: GitHubTaskItem;
     binding: GitHubRepoBinding | null;
@@ -1599,6 +1607,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
 
   const protection = useCodeProtection({
     api, scope: recoveryScope(project.key), projectId: project.id, drafts, store: editStore, failed: recovery.failed, notice: onGlobalNotice,
+    pendingConflict: Boolean(conflictPath && pendingConflict),
     closeSaved: (key) => closeTabs([key], true, { includePinned: true }),
   });
 
@@ -3438,7 +3447,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     const staged = entry.comparison === "staged";
     const rowIndexBusy = Boolean(indexPending && indexInput && "path" in indexInput && indexInput.path === entry.path && indexInput.comparison === entry.comparison);
     const rowRestoreBusy = Boolean(restoreMutation.isPending && restoreMutation.variables?.files.some((item) => item.path === entry.path));
-    const actionCount = Number(canRestore) + Number(showIndexAction);
+    const resolveConflict = entry.kind === "conflict" && api.conflicts && !historical && !branchView && !activePrDiff;
+    const actionCount = Number(canRestore) + Number(showIndexAction) + Number(Boolean(resolveConflict));
     const selectedForReset = canRestore && restoreSelectedPaths.has(entry.path);
     return <li key={entry.path} className="code-review-change-row" data-restore-selected={selectedForReset || undefined}
       data-action-count={actionCount || undefined}
@@ -3473,6 +3483,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         </span>
       </button>
       {actionCount > 0 && <div className="code-review-row-actions">
+        {resolveConflict && <IconButton icon="git" className="code-review-row-action"
+          label={t("codeConflict.resolvePath", { path: entry.path })} floatingTooltip={t("codeConflict.title")}
+          onClick={event => { event.currentTarget.focus(); setConflictPath(entry.path); }} />}
         {canRestore && <IconButton icon="undo" className="code-review-row-action"
           busy={rowRestoreBusy}
           label={t(untracked ? "codeReview.gitReview.discardNewPath" : "codeReview.gitReview.restorePath", { path: entry.path })}
@@ -3778,6 +3791,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
     return "main";
   }, [git?.branch, git?.worktrees]);
 
+  useEffect(() => {
+    setPrFix(undefined);
+  }, [selectedGitHubTask, project.id, repoBinding?.accountId, offlineMode]);
   const effectiveTaskAccountId = selectedGitHubTask?.binding?.accountId ?? repoBinding?.accountId ?? null;
 
   const selectedTaskRepoMatched = useMemo(() => {
@@ -4630,7 +4646,10 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
           });
         }} />
     )}
-    {api.changeIndex && !historical && <Button size="small" disabled={!current || !indexAllowed(change)} onClick={() => updateIndex(change)}>
+    {change.kind === "conflict" && api.conflicts && !historical && !branchView && !activePrDiff
+      ? <Button size="small" onClick={event => { event.currentTarget.focus(); setConflictPath(change.path); }}>
+        {t("codeConflict.title")}
+      </Button> : api.changeIndex && !historical && <Button size="small" disabled={!current || !indexAllowed(change)} onClick={() => updateIndex(change)}>
       {t(change.comparison === "staged" ? "codeReview.gitReview.unstage" : "codeReview.gitReview.stage")}
     </Button>}
   </div> : undefined;
@@ -4917,6 +4936,7 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               incomplete={Boolean(changes.isError || git.stagedLimited || editPending || worktreeBusy || gitBusy || refreshingChanges
                 || (activePrDiff ? !prImpact || prDiffFilesQuery.isError || prImpact.limited : displayedLimited))}
               comments={totalCommentsCount} notesKey={noteRevision + "/" + lineCommentRevision} onComments={() => setView("comments")}
+              onInspectPr={item => { setView("tasks"); setSelectedGitHubTask({ item, binding: repoBinding }); }}
               offline={offlineMode} pr={activePrDiff} accountId={effectiveTaskAccountId} sample={delivery.sample} onRefresh={refreshChanges} />}
           {visible && view === "changes" && !activePrDiff && !historical && currentWorktreePath && !worktreeBusy &&
             <CodeTaskAcceptance key={JSON.stringify([stableRepoKey, currentWorktreePath])}
@@ -5253,6 +5273,21 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         </aside>
         </SampleProvider>
         {rail}
+        {prFix && selectedGitHubTask && visible && onSendAttachmentToAgent && !offlineMode &&
+          taskRefKey(prFix.item) === taskRefKey(selectedGitHubTask.item) &&
+          <CodePrFix request={prFix} context={roundContext} watchKey={deliveryWatchKey}
+            available={!rangeBlocked && !gitBusy && git?.head === prFix.item.headSha &&
+              githubMetaLoadedProjectId === project.id && selectedTaskRepoMatched &&
+              (!effectiveTaskAccountId || effectiveTaskAccountId === prFix.accountId) &&
+              currentManagedWorktree?.purpose !== "review" && (!checkoutTask ||
+                (matchesDevelopmentTask(checkoutTask, prFix.item) && roundContext?.taskId === checkoutTask.id))}
+            onCancel={() => setPrFix(undefined)}
+            onDraft={payload => {
+              setPrFix(undefined);
+              onSetActivePrDiff(null);
+              setView("changes");
+              onSendAttachmentToAgent(payload);
+            }} />}
         <div className="code-review-detail" ref={detail}>
           {selectedGitHubTask ? (
             <CodeTaskDetail
@@ -5261,9 +5296,30 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               repoKey={project.key}
               item={selectedGitHubTask.item}
               accountId={effectiveTaskAccountId}
+              offline={offlineMode}
+              onRequestFix={onSendAttachmentToAgent && !offlineMode ? (item, feedback, account) => {
+                setPrFix({ item, feedback, accountId: account ?? effectiveTaskAccountId });
+              } : undefined}
               isRepoMatched={selectedTaskRepoMatched}
               reviewPrBusy={reviewPrBusy}
               existingLocalTask={findLocalTaskForRef(selectedGitHubTask.item)}
+              renderCloseout={item => {
+                const primary = git?.worktrees?.find(tree => tree.primary);
+                const remote = selectedGitHubTask.binding?.remoteName ?? repoBinding?.remoteName
+                  ?? gitRemotes.find(entry => matchesRepoCoordinates(entry.host, entry.owner, entry.repo, item))?.name ?? "origin";
+                return <CodePrCloseout
+                  key={JSON.stringify([project.id, stableRepoKey, effectiveTaskAccountId, item.host, item.owner, item.repo,
+                    item.number, item.headSha, item.baseRef, item.headRef, remote, offlineMode, gitNetworkCliAvailable, primary?.path, primary?.current])}
+                  projectId={project.id} repoKey={stableRepoKey} item={item} accountId={effectiveTaskAccountId}
+                  offline={offlineMode} unavailable={!gitNetworkCliAvailable || !primary} remote={remote}
+                  primaryPath={primary?.path} inPrimary={Boolean(primary?.current)} busy={gitBusy || worktreeBusy}
+                  pendingEdits={editPending || hasPendingCodeEdits(api)} onReturn={primary && onSwitchWorktreeAsync ? () => void revealTask(primary.path) : undefined}
+                  onRefresh={() => {
+                    if (workspaceDisposedRef.current) return;
+                    refreshChanges();
+                    window.dispatchEvent(new Event(AGENT_RECORDS_CHANGED_EVENT));
+                  }} />;
+              }}
               managedWorktree={findManagedWorktreeForRef(selectedGitHubTask.item)}
               onBackToFiles={() => setSelectedGitHubTask(null)}
               onStartWork={(detailData) => { if (allowTaskRef(detailData.item)) setStartWorkDetail(detailData); }}
@@ -5532,6 +5588,18 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
         });
       } : undefined}
       onDismiss={() => setQuickOpen(undefined)} />}
+    {conflictPath && api.conflicts && <CodeConflictResolver key={JSON.stringify([projectId, conflictPath])}
+      api={api.conflicts} path={conflictPath} projectId={projectId} indexRevision={git?.indexRevision}
+      onPendingChange={setPendingConflict}
+      pendingEdits={editPending} busy={gitBusy || worktreeBusy || !visible || changesFailed}
+      onClose={() => setConflictPath(undefined)}
+      onResolved={() => {
+        setConflictPath(undefined);
+        if (!editStore.protects(conflictPath)) finishEdit(conflictPath);
+        selectComparison(conflictPath, "staged");
+        refreshProject();
+        onProjectNotice({ text: t("codeConflict.done", { path: conflictPath }), tone: "success" });
+      }} />}
     {discardEdit && <ModalSurface label={t("codeReview.edit.confirm")} onDismiss={() => setDiscardEdit(undefined)}>
       <div className="code-definition-dialog ds-surface">
         <h2>{t("codeReview.edit.confirm")}</h2>

@@ -1,5 +1,7 @@
 //! Tauri IPC commands for GitHub accounts, `OAuth` Device Flow, repository bindings, tasks, mutations, and managed worktrees.
 
+pub mod reviews;
+
 use chrono::Utc;
 use serde::Deserialize;
 use tauri::State;
@@ -10,6 +12,7 @@ use super::{
     client::{
         CreateDraftPrParams, GitHubClient, ListTasksParams, PostPrCommentInput, TaskDetailParams,
         TaskStatusParams,
+        diagnostics::{DiagnosticInput, DiagnosticReport},
         packaging::{PackagingInput, PackagingStatus},
     },
     credentials, oauth,
@@ -687,6 +690,34 @@ pub async fn github_get_task_status(
     Ok(snapshot)
 }
 
+/// Loads failure evidence on demand. The client never takes a URL from the webview.
+///
+/// # Errors
+/// Returns an error if the selected PR, commit or check no longer matches.
+#[tauri::command]
+pub async fn github_diagnose_check(
+    input: DiagnosticInput,
+    state: State<'_, GitHubState>,
+    app_state: State<'_, crate::AppState>,
+) -> Result<DiagnosticReport, String> {
+    let _access = state.begin_operation().await?;
+    ensure_online(&app_state)?;
+    let client = GitHubClient::new(state.http_client()?);
+    let (_, report) = run_with_account_token(
+        &state,
+        &input.host,
+        input.account_id.as_deref(),
+        false,
+        |_, token| {
+            let input = &input;
+            let client = &client;
+            async move { client.diagnose_check(input, &token).await }
+        },
+    )
+    .await?;
+    Ok(report)
+}
+
 /// Reads the configured workflow and artifacts for a linked PR's merge commit.
 ///
 /// # Errors
@@ -840,6 +871,29 @@ pub async fn github_post_pr_summary_comment(
         .clear_http_cache_for_repo(&account.id, &input.host, &input.owner, &input.repo)
         .await;
     Ok(comment)
+}
+
+#[cfg(not(feature = "mac-app-store"))]
+pub(crate) async fn verify_merged_pull(
+    state: &GitHubState,
+    target: &super::client::closeout::MergedPull,
+) -> Result<(GitHubAccountSummary, String), String> {
+    let client = GitHubClient::new(state.http_client()?);
+    run_with_account_token(
+        state,
+        &target.host,
+        target.account_id.as_deref(),
+        false,
+        |account, token| {
+            let client = &client;
+            async move {
+                client
+                    .verify_merged_pull(state, &account.id, &token, target)
+                    .await
+            }
+        },
+    )
+    .await
 }
 
 /// Lists GitHub-managed worktree records for a local repository key.

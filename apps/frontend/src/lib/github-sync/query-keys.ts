@@ -35,6 +35,11 @@ export function makeGitHubItemKey(
   return `${makeGitHubRepoKey(host, owner, repo)}#${kind}:${number}`;
 }
 
+/** Keep row IDs stable for list deltas while partitioning the live status cache. */
+export function liveStatusKey(itemKey: string, accountId?: string | null): string {
+  return accountId ? JSON.stringify([itemKey, accountId]) : itemKey;
+}
+
 export function makeGitHubListScopeKey(params: GitHubTaskListKeyParams): string {
   const repoKey = makeGitHubRepoKey(params.host, params.owner, params.repo);
   const accountPart = (params.accountId ?? "auto").trim() || "auto";

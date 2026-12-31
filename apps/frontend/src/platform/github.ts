@@ -91,6 +91,8 @@ export interface GitHubCommentItem {
 }
 
 export interface GitHubCheckItem {
+  runId?: string;
+  statusId?: string;
   name: string;
   status: string;
   conclusion: string | null;
@@ -98,6 +100,7 @@ export interface GitHubCheckItem {
 }
 
 export interface GitHubTaskDetail {
+  accountId?: string;
   item: GitHubTaskItem;
   body: string;
   hasHiddenHtmlComments: boolean;
@@ -131,6 +134,7 @@ export interface GitHubTaskStatusSnapshot {
   checks: GitHubCheckItem[];
   checksError?: string | null;
   checksSyncedAt?: string | null;
+  checksVerified?: boolean;
   headSha: string | null;
   mergeCommitSha?: string | null;
   baseBranch?: string | null;

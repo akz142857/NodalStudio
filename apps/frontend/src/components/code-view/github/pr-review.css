@@ -1,0 +1,64 @@
+.pr-review,
+.pr-review-composer {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--ds-secondary);
+  font-size: var(--ds-text-control);
+}
+
+.pr-review-composer > *,
+.pr-review-conditions > div {
+  min-width: 0;
+}
+
+.pr-review-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-2);
+}
+
+.pr-review-composer .pr-review-bar {
+  justify-content: flex-end;
+}
+
+.pr-review-conditions,
+.pr-review-thread {
+  display: grid;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-3);
+  border: 1px solid var(--ds-separator);
+  border-radius: var(--ds-radius-group);
+  background: var(--ds-field);
+}
+
+.pr-review-conditions {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  margin: 0;
+  font-size: var(--ds-text-caption);
+}
+
+.pr-review-conditions dd {
+  color: var(--ds-text);
+  margin: 2px 0 0;
+}
+
+.pr-review-thread {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pr-review-comment {
+  padding-block-start: var(--ds-space-2);
+  border-block-start: 1px solid var(--ds-separator);
+}
+
+.pr-review-comment pre,
+.pr-review-composer pre,
+.pr-review-composer blockquote {
+  margin: 4px 0;
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  color: var(--ds-text);
+  font: inherit;
+}
