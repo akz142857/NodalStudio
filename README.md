@@ -23,8 +23,8 @@ Download the Community edition from
 The macOS `.dmg` is notarized and supports Apple Silicon and Intel. The Windows
 `.exe` installer is unsigned and supports x64.
 
-In **Code**, choose **Open Folder…** to add a local project. In **Model**, choose
-**Add** to connect to PostgreSQL or MySQL, or to open a local SQLite file.
+In **Code**, choose **Open Folder…** to add a local project. Open **Database**
+or **Model** to connect to PostgreSQL or MySQL, or open a local SQLite file.
 
 ![The Code workspace reviewing a Git diff](docs/resource/Code.png)
 
@@ -82,8 +82,16 @@ directly from the host list when pasting sensitive images.
 
 ### Database
 
-Keep table data and SQL tabs open for each connection. Save queries, export
-results, and review database writes before execution where supported.
+Keep table data and SQL tabs open per connection. Save queries and export the
+rows a query returned. In PostgreSQL and MySQL, the editor detects writes and
+asks you to review them before execution. In SQLite, review one supported DDL
+statement at a time and use the table editor for row changes. Check pending
+SQLite edits before clicking **Save**, which commits the batch directly.
+
+Global and connection read-only locks block writes. While a SQL write is
+running, switch tabs and keep its tab open. Use **Recent writes** to check
+local records for the current connection. If the outcome is unclear or the
+record is missing, verify the database before retrying.
 
 ### Model
 
@@ -94,7 +102,7 @@ which saved descriptions and logical relationships need another look.
 Models and snapshots are available locally. To share a model, export an
 [offline HTML viewer](docs/OFFLINE_VIEWER.md) or commit descriptions and logical
 relationships using the [Git workspace format](docs/GIT_WORKSPACE.md). The
-[capability matrix](docs/CAPABILITIES.md) lists PostgreSQL and MySQL feature
+[capability matrix](docs/CAPABILITIES.md) lists PostgreSQL, MySQL and SQLite feature
 support in the desktop app and Web Viewer.
 
 ### Docs

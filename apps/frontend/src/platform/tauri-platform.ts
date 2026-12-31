@@ -59,6 +59,7 @@ import type {
   NetworkRowData,
   NetworkTableChangesInput,
   NetworkTableChangesPreview,
+  NetworkTableSaveError,
   SaveNetworkTableChangesResult,
   SqlClassificationReport,
   WriteSqlExecutionResult,
@@ -689,8 +690,17 @@ export class TauriPlatform implements NodalStudioPlatform {
     return invoke<NetworkTableChangesPreview>("preview_network_table_changes", { input });
   }
 
-  saveNetworkTableChanges(input: NetworkTableChangesInput): Promise<SaveNetworkTableChangesResult> {
-    return invoke<SaveNetworkTableChangesResult>("save_network_table_changes", { input });
+  async saveNetworkTableChanges(input: NetworkTableChangesInput): Promise<SaveNetworkTableChangesResult> {
+    try {
+      return await invoke<SaveNetworkTableChangesResult>("save_network_table_changes", { input });
+    } catch (error) {
+      if (error && typeof error === "object" && "kind" in error && "message" in error && typeof error.message === "string"
+        && (error.kind === "failed" || error.kind === "rolledBack" || error.kind === "outcomeUnknown" || error.kind === "partialWritePossible")) {
+        throw error;
+      }
+      // An interrupted IPC response or an older host cannot prove that the write failed.
+      throw Object.assign(new Error("Table save outcome unconfirmed."), { kind: "outcomeUnknown" as const }) satisfies NetworkTableSaveError;
+    }
   }
 
   cancelQuery(queryId: string): Promise<boolean> {

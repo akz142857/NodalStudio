@@ -41,7 +41,7 @@
       ws_database_alt:
         "Nodal Studio 的 Database 工作区界面，展示带表名自动补全的 SQL 编辑器、Global Read-Only 状态与查询执行结果区",
       ws_database_caption:
-        "为每个连接保留表数据与 SQL 标签页，支持保存查询、导出结果，并在支持时于执行前确认写入语句；代理生成的 SQL 可直接打开核对后再运行。",
+        "在每个连接中保留表数据与 SQL 标签页，保存查询、导出已返回的行。核对代理生成的 SQL 后再执行，写入结果可在本机“最近写入”中回查。",
       ws_terminal_alt:
         "Nodal Studio 的 Terminal 工作区界面，展示左侧已保存 SSH 主机与端口转发隧道列表及右侧项目本地命令行",
       ws_terminal_caption:
@@ -68,7 +68,7 @@
       dl_eyebrow: "Community 社区版",
       dl_title: "从 GitHub Releases 获取桌面安装包",
       dl_desc:
-        "Nodal Studio 社区版以 MIT 协议开源。安装完成后，在 Code 中选择 Open Folder… 打开本地项目，或在 Model 中点击 Add 连接 PostgreSQL、MySQL 或本地 SQLite 文件。",
+        "Nodal Studio 社区版以 MIT 协议开源。安装后，在 Code 中选择 Open Folder… 打开本地项目，或在 Database 或 Model 中连接 PostgreSQL、MySQL 或打开本机 SQLite 文件。",
       dl_mac_title: "macOS (.dmg)",
       dl_mac_badge: "已公证",
       dl_mac_desc:
@@ -96,7 +96,7 @@
         "在 Agents → New Task 中开启「Assign models for implementation and review」后，可选两个已安装引擎或同一引擎的两个模型（如同时安装 Codex 与 Google Antigravity 时，建议由 Antigravity 实现、Codex 审查）。主代理只读规划，实现者按序修改，独立只读审查者复核结果，重规划会生成新修订并保留原有证据。",
       faq_q4: "Model 和 Database 支持哪些数据库？",
       faq_a4:
-        "支持连接 PostgreSQL、MySQL 或打开本地 SQLite 文件。Model 提供 ER 图、前后快照对比、Review changes 及离线 HTML / Git 工作区格式导出；Database 保留表数据与 SQL 标签页，支持保存查询、导出结果及执行前写入审查。",
+        "可连接 PostgreSQL、MySQL 或打开本机 SQLite 文件。Model 提供 ER 图与结构快照对比。Database 支持查数和导出已返回的行。PostgreSQL 与 MySQL 自动识别 SQL 写入并要求复核。SQLite 可逐条复核受支持的 DDL，修改数据行请使用表编辑器。",
       faq_q5: "遇到问题或想参与贡献应该去哪里？",
       faq_a5_prefix: "请前往 ",
       faq_a5_suffix:
@@ -147,7 +147,7 @@
       ws_database_alt:
         "Nodal Studio Database workspace showing an SQL query tab with table autocomplete, Global Read-Only status, and results pane",
       ws_database_caption:
-        "Keep table data and SQL tabs open per connection, save queries, export results, and review writes before execution where supported. Open agent-generated SQL directly to inspect it first.",
+        "Keep table and SQL tabs open per connection. Save queries, export returned rows and review agent-generated SQL before running it. Check Recent writes for local records.",
       ws_terminal_alt:
         "Nodal Studio Terminal workspace showing saved SSH hosts and port-forward tunnels on the left with a local project shell on the right",
       ws_terminal_caption:
@@ -174,7 +174,7 @@
       dl_eyebrow: "Community edition",
       dl_title: "Download desktop builds from GitHub Releases",
       dl_desc:
-        "Nodal Studio Community edition is open source under the MIT License. After installing, choose Open Folder… in Code to add a local project, or click Add in Model to connect PostgreSQL, MySQL, or a local SQLite file.",
+        "Nodal Studio Community edition is open source under the MIT License. Choose Open Folder… in Code to add a local project. Open Database or Model to connect to PostgreSQL or MySQL, or open a local SQLite file.",
       dl_mac_title: "macOS (.dmg)",
       dl_mac_badge: "Notarized",
       dl_mac_desc:
@@ -202,7 +202,7 @@
         "Enable Assign models for implementation and review in Agents → New Task to pick two installed engines or two models from one engine (with Codex and Google Antigravity installed, the suggested pairing uses Antigravity for implementation and Codex for review). The Lead plans read-only, the implementer edits in order, an independent read-only reviewer checks the result, and replanning creates a new revision preserving prior evidence.",
       faq_q4: "Which databases are supported in Model and Database?",
       faq_a4:
-        "Connect to PostgreSQL or MySQL, or open a local SQLite file. Model provides ER diagrams, snapshot diffs, Review changes, and offline HTML or Git workspace export; Database keeps table data and SQL tabs per connection with saved queries, exports, and pre-execution write review where supported.",
+        "Connect to PostgreSQL or MySQL, or open a local SQLite file. Model shows ER diagrams and schema changes. Database lets you run queries and export returned rows. PostgreSQL and MySQL detect SQL writes for review. SQLite supports one reviewed DDL statement at a time and row changes through the table editor.",
       faq_q5: "Where can I report bugs or contribute?",
       faq_a5_prefix: "Use ",
       faq_a5_suffix:

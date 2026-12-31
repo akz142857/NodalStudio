@@ -1,0 +1,83 @@
+{
+  "PostgreSQL 17": {
+    "events": [
+      {
+        "stage": "ready",
+        "engine": "postgres",
+        "t": 2.057
+      },
+      {
+        "stage": "locked-read",
+        "t": 2.444
+      },
+      {
+        "stage": "ui-save-verified",
+        "t": 2.614
+      },
+      {
+        "stage": "view-draft-restored",
+        "t": 2.796
+      },
+      {
+        "stage": "done",
+        "engine": "postgres",
+        "auditRecords": 1,
+        "t": 2.801
+      }
+    ],
+    "independentReadback": "passed"
+  },
+  "MySQL 8.4": {
+    "events": [
+      {
+        "stage": "ready",
+        "engine": "mysql",
+        "t": 2.086
+      },
+      {
+        "stage": "locked-read",
+        "t": 2.401
+      },
+      {
+        "stage": "ui-save-verified",
+        "t": 2.542
+      },
+      {
+        "stage": "view-draft-restored",
+        "t": 2.726
+      },
+      {
+        "stage": "done",
+        "engine": "mysql",
+        "auditRecords": 1,
+        "t": 2.728
+      }
+    ],
+    "independentReadback": "passed"
+  },
+  "PostgreSQL 17 delayed commit": {
+    "events": [
+      {
+        "stage": "ready",
+        "engine": "postgres",
+        "t": 2.9
+      },
+      {
+        "stage": "locked-read",
+        "t": 3.195
+      },
+      {
+        "stage": "unknown-locked",
+        "t": 8.961
+      },
+      {
+        "stage": "done",
+        "engine": "postgres",
+        "outcome": "unknown",
+        "auditRecords": 1,
+        "t": 16.756
+      }
+    ],
+    "independentReadback": "passed"
+  }
+}

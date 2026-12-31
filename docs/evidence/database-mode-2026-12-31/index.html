@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nodal Studio · 数据库工作台交互评审</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#192b37;--muted:#516571;--line:#d5dee3;--green:#0a615b;--blue:#075fca;--danger:#ae2031}
+body{margin:0;color:var(--ink);background:#f5f7f8;font:15px/1.68 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+header,main,footer{max-width:1510px;margin:auto;padding:0 clamp(16px,3.4vw,60px)}
+header,.bar,.brand,.section-hd,.framefoot,.samplebar{display:flex;align-items:center;gap:12px;justify-content:space-between}
+header{height:68px;font-size:14px}
+.brand{font-weight:680;letter-spacing:-.015em;font-size:16px}
+header svg{background:var(--green);border-radius:8px;padding:5px}
+code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.mono{font-size:12px;letter-spacing:.035em;color:var(--muted)}
+h1,h2,h3,p,figure,pre{margin:0}
+h1{font-size:clamp(27px,2.5vw,40px);letter-spacing:-.04em;line-height:1.3;margin:18px 0 7px}
+.lede{color:var(--muted);font-size:16px}
+nav{margin:28px 0 20px;display:flex;flex-wrap:wrap;gap:6px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+button,a{font:inherit;cursor:pointer}button{border:0;color:inherit;background:transparent;padding:0}a{color:var(--green);text-underline-offset:4px}
+button:focus-visible,a:focus-visible{outline:3px solid #1682fd;outline-offset:3px}
+nav button{border-radius:7px;padding:8px 15px;font-weight:560;color:#475963;font-size:14px}
+nav button span{font:12px ui-monospace,monospace;margin-right:9px;opacity:.85}
+nav button:hover{background:#e3e9ed}
+nav button[aria-pressed=true]{color:white;background:#18383b}
+.panel{display:grid;grid-template-columns:minmax(0,1fr) minmax(293px,26%);gap:clamp(20px,2vw,36px);align-items:start}
+figure{min-width:0}
+.bar{margin-bottom:10px;flex-wrap:wrap;min-height:34px}
+.switch{display:inline-flex;background:#e3e9ec;border-radius:8px;gap:2px;padding:3px}
+.switch button{font-size:13px;padding:4px 12px;border-radius:6px;color:#455961;font-weight:570}
+.switch button[aria-pressed=true]{color:#152934;background:white;box-shadow:0 1px 4px #18274522}
+.frame{border:1px solid #cbd6dc;overflow:hidden;border-radius:12px;background:white;box-shadow:0 4px 18px #0d243308}
+.frame a{display:block;cursor:zoom-in}.frame img{display:block;width:100%;height:auto}
+.framefoot{font-size:13px;color:var(--muted);margin-top:10px;align-items:flex-start}.framefoot a{white-space:nowrap}
+aside{padding:4px 0}
+.label{display:inline-block;border-radius:5px;font-weight:650;letter-spacing:.03em;background:#e1ecec;color:var(--green);font-size:12px;padding:3px 9px}
+.label.urgent{color:#a61a2e;background:#f9e4e6}
+h2{font-size:clamp(20px,1.65vw,27px);line-height:1.43;margin:15px 0 10px;letter-spacing:-.02em}
+aside p{color:#40555f;font-size:14.5px}
+aside section{border-top:1px solid var(--line);margin-top:19px;padding-top:16px}
+aside h3{color:var(--green);font-size:14px;letter-spacing:.04em;margin-bottom:6px}
+aside ul{padding-left:1.15em;margin:0;font-size:14px}aside li+li{margin-top:5px}
+footer{margin:30px auto 36px;color:var(--muted);font-size:13px}
+.mock{background:#e8edef;display:flex;justify-content:center;align-items:center;min-height:clamp(390px,33vw,535px);padding:30px 18px;color:#242628}
+.card{border-radius:13px;background:#fff;width:min(600px,100%);padding:24px;box-shadow:0 8px 32px #19283b16;font-size:14px}
+.card h3{font-size:21px;margin:9px 0}.card p{font-size:14px;color:#495361;margin-bottom:12px}
+.prod,.lock,.pill{display:inline-block;border-radius:5px;padding:2px 7px;font-size:12px;font-weight:650}
+.prod{background:#b32632;color:white}.lock{background:#e6f1ff;color:#0458ae}.pill{background:#fff1cd;color:#805007}
+.box,.notice{padding:12px 15px;border-radius:7px;margin:13px 0 16px;border:1px solid #d7dfe3;background:#f6f8f9}
+.notice{background:#fff8e8;border-color:#efdaa6;color:#734914}
+.actions{display:flex;gap:9px;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:16px}
+.control{background:white;border:1px solid #cbd4db;padding:6px 10px;border-radius:7px;font-weight:550;font-size:13px}
+.primary{background:#0766ce;border-color:#0766ce;color:white}
+.codebox{font:13px/1.85 ui-monospace,monospace;overflow-wrap:anywhere;margin:15px 0;border:1px solid #d3dbe0;border-radius:7px;padding:12px 16px}
+.codebox b{color:#0067c9}.comment{color:#276858}
+.samplebar{flex-wrap:wrap;font-weight:600}
+.dense{container-type:inline-size;background:#1f1f1f;color:#ededed}
+.workspace{height:66.6667cqw;font-size:1.48cqw;line-height:1.4;font-weight:500;display:grid;grid-template-rows:5.7cqw 1fr;overflow:hidden}
+.drow{display:flex;align-items:center;gap:1.4cqw;padding:0 1.6cqw;border-bottom:1px solid #434343}
+.drow strong{color:#fff}.grow{flex:1}.weak{color:#bababa}.sky{color:#8abdff}
+.dlayout{display:grid;grid-template-columns:24% 1fr;min-height:0}
+.tree{padding:1.4cqw;border-right:1px solid #404040;line-height:2.5}
+.tree div{border-radius:.5cqw;padding:0 .8cqw;background:#383838;margin-top:1.5cqw}
+.dmain{display:grid;grid-template-rows:4.7cqw 5.7cqw 18.5cqw 5cqw 4.3cqw 1fr 3.2cqw;min-width:0;overflow:hidden}
+.qtext{background:#272727;font:1.55cqw/1.8 ui-monospace,monospace;padding:1.6cqw;border-bottom:2px solid #505050}
+.dmain .prod,.run{border-radius:.55cqw;padding:.32cqw .8cqw;font-size:1.35cqw}.run{background:#0969d3;color:white}
+.data{display:grid;grid-template-columns:7% 36% 38% 19%;align-items:center}
+.data span{padding:0 1cqw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.head{background:#2b2b2b}.lines{overflow:hidden}.lines .data{height:3.75cqw;border-bottom:1px solid #393939;font-size:1.38cqw}
+.dmain .last{color:#bbb;font-size:1.3cqw}
+@media(max-width:960px){.panel{grid-template-columns:1fr}aside{display:grid;grid-template-columns:1fr 1fr;gap:18px}aside section{margin-top:0}aside>div:first-child{grid-column:1/-1}nav{margin:19px 0 12px}nav button{padding:6px 11px}}
+@media(max-width:600px){header .mono{font-size:10px}header{height:56px}aside{display:block}aside section{margin-top:16px}.mock{padding:12px}.card{padding:15px}.switch button{padding:5px 9px}nav button{padding:6px 8px}nav button span{margin-right:5px}.lede{font-size:14px}.bar{gap:6px}}
+</style>
+</head>
+<body>
+<header><div class="brand"><svg aria-hidden="true" width="29" height="29" viewBox="0 0 22 22" fill="none" stroke="white" stroke-width="1.8"><ellipse cx="11" cy="5" rx="8" ry="3"/><path d="M3 5v12c0 4 16 4 16 0V5M3 11c0 4 16 4 16 0"/></svg>Nodal Studio</div><span class="mono">2026.12.31　/　81b026b9</span></header>
+<main>
+<h1>数据库工作台交互评审</h1>
+<p class="lede">先让用户看清写入结果、保住草稿、分清历史与实时数据，再提高查数效率。</p>
+<nav aria-label="选择评审场景"></nav>
+<div class="panel">
+<figure>
+<div class="bar"><div class="switch" role="group" aria-label="选择对照状态"></div><span class="mono" id="tip"></span></div>
+<div class="frame" id="screen"></div>
+<figcaption class="framefoot"><span id="caption"></span><a id="full" target="_blank" rel="noopener">查看原图 ↗</a></figcaption>
+</figure>
+<aside aria-live="polite"></aside>
+</div>
+</main>
+<footer>实测图取自桌面前端的浏览器模拟，使用合成数据和模拟平台响应。设计提案为静态示意，所有操作均不连接数据库。</footer>
+<script>
+const mock=body=>'<div class="mock"><div class="card">'+body+'</div></div>'
+const chip='<span class="prod">PROD</span>'
+const prop=(html,caption)=>({tab:'设计提案',html,caption})
+const img=(tab,src,caption)=>({tab,src:src+'.png',caption})
+const cases=[
+{nav:'提交结果',tag:'P0 · 重复操作风险',title:'回执丢失后，主按钮仍让人再提交一次',detail:'提示同时出现“保存失败”“整批变更将自动回滚”和英文的提交结果未知。模拟回执丢失后再点确认，第二次请求与第一次完全相同。',design:'把状态改成“提交结果待核实”。保留原草稿，只开放只读核对和稍后处理。无法唯一定位行时，明确要求人工复核。',checks:['同一预览只发送一次提交请求。','已回滚、结果未知和审计缺失分别展示。','关闭弹窗或重开标签都不能直接重发原批次。'],items:[
+img('当前界面','unknown-1440','模拟 PostgreSQL 新增一行，服务端是否已提交未知。没有真实写入。'),
+prop(mock('<div class="samplebar"><span class="pill">等待核实</span>'+chip+'</div><h3>尚未收到提交确认</h3><p>这条记录可能已写入。草稿已保留，请先核对数据库中的记录。</p><div class="box"><b>Shop / East　·　Commerce</b><br><code>public.customers</code>　计划新增 1 行</div><div class="notice">可按已知主键只读查询。查到同一条记录也需要核对内容和来源。</div><div class="actions"><span class="control">稍后核对</span><span class="control primary">按主键核对</span></div>'),'建议的待核实状态。只读核对不会再次执行写入。')]},
+{nav:'视图草稿',tag:'P0 · 草稿丢失',title:'看一次数据，刚改过的视图定义就消失了',detail:'在已有视图的 SQL 开头加入 draft_441，出现未保存标记。点“查看数据”再回“定义”，标记和编辑内容都消失，保存按钮变灰。',design:'由标签页持有草稿。区分“已发布数据”和“定义草稿”，两种视图共享同一标签。把“删除视图”移出保存区域。',checks:['切换后正文、脏标记和撤销栈保留。','未发布的定义不用于读取线上数据。','若基线改变，提示比较，禁止静默覆盖。'],items:[
+img('编辑后','edited-1440','留意首行注释、棕色圆点和蓝色“保存视图”。'),
+img('往返后','returned-1440','同一标签的“查看数据 → 定义”往返，期间没有重置、保存或确认放弃。'),
+prop(mock('<div class="samplebar"><span>public.order_totals</span>'+chip+'</div><div class="box">已发布数据　　<b style="color:#075fca">定义草稿 •</b>　　依赖对象</div><p>查看数据时将使用已发布的视图。你的修改会留在这里。</p><div class="codebox"><span class="comment">/* draft_441 */</span><br><b>SELECT</b> customer_id, sum(total) AS amount<br><b>FROM</b> public.orders<br><b>GROUP BY</b> customer_id</div><div class="actions"><span class="control">更多操作</span><span class="control primary">预览修改</span></div>'),'建议将可编辑、尚未发布的定义与当前数据明确分开。')]},
+{nav:'历史快照',tag:'P1 · 结果解释',title:'历史结构旁的 SQL 仍读取当前数据',detail:'先建 SQL 页，在模型中选取旧快照，再切回数据库。新建入口消失，已有页却仍可发送只读请求。用户看不到历史提示或返回最新结构的入口。',design:'跨模式保留历史状态条。旧快照下允许编辑、复制和查看已标注时间的旧结果。切回最新结构并核对目标后，由用户主动运行。',checks:['按钮和快捷键在历史态发出零次查询。','草稿保留，旧结果带来源及执行时间。','返回最新后不自动重跑。'],items:[
+img('模型中','old-1440','模型顶部明确提示历史工作区，右侧选中 10 月 1 日的快照。'),
+img('回到数据库','old-query-1440','旧 SQL 页发出实时查询请求，模拟返回 18 行。结构快照不含历史业务行。'),
+prop(mock('<div class="samplebar"><span>Commerce　·　PostgreSQL</span>'+chip+'</div><div class="notice"><b>正在查看历史结构　2026-10-01 16:00</b><br>这份快照没有保存当时的行数据。已暂停实时查询。</div><div class="codebox"><b>SELECT</b> id, customer_id, total<br><b>FROM</b> public.orders</div><div class="actions"><span class="control">复制 SQL</span><span class="control primary">返回最新结构</span></div>'),'这里的“返回”只切换结构版本，执行需用户再次操作。')]},
+{nav:'结果密度',tag:'P1 · 可读性',title:'最小窗口首屏只能看全两行结果',detail:'默认 110% 缩放，中文深色与英文浅色在 960 × 640 均显示两行完整数据。宽屏时 PROD 出现四次，查询标题旁的灰字红底对比度约为 1.22∶1。',design:'合并连接和执行工具栏，结果行数只出现一次。生产环境在执行目标附近突出，保留写入确认。紧凑窗口优先给表格留空间，保留拖动分隔线。',checks:['同一任务首屏至少四行完整数据。','生产标记文字对比度目标至少 4.5∶1。','读写状态带文字，不只靠颜色区分。'],items:[
+img('最小窗口','sql-960','960 × 640，三行 SQL，18 行模拟结果，未拖动分隔线。'),
+img('常用窗口','sql-1440','1440 × 920，完整可见 6 行。对照四处 PROD 的位置与字色。'),
+prop('<div class="dense"><div class="workspace"><div class="drow"><b>Nodal Studio</b>　代码　智能体　终端　模型　<strong class="sky">数据库</strong>　文档<span class="grow"></span><span class="weak">搜索表或字段　⌘ F</span></div><div class="dlayout"><div class="tree"><small class="weak">连接</small><br><b>Shop / East</b><br><span class="weak">PostgreSQL</span><div>orders</div><br>⌄　public<br>　　 orders<br>⌄　archive<br>　　 orders</div><div class="dmain"><div class="drow"><span class="weak">orders</span><strong>SQL 1　•</strong><span class="grow"></span>＋ 新建 SQL</div><div class="drow">'+chip+'<b>Commerce</b><span class="sky">全局只读</span><span class="grow"></span>上限 100⌄　<span class="run">运行查询　⌘ R</span>　•••</div><div class="qtext"><span class="weak">1　</span><b class="sky">SELECT</b> id, customer_id, total<br><span class="weak">2　</span><b class="sky">FROM</b> public.orders<br><span class="weak">3　</span><b class="sky">WHERE</b> total &gt; 0;</div><div class="drow"><strong>结果 18</strong><span class="weak">消息　历史</span><span class="grow"></span>分析　导出　展开</div><div class="data head"><span>#</span><span>id</span><span>customer_id</span><span>total</span></div><div class="lines">'+Array.from({length:8},(_,i)=>'<div class="data mono" style="color:#eee"><span class="weak">'+(i+1)+'</span><span>0481fd86-d246-48fb-9f43-…</span><span>0732ca98-d246-48fb-9f43-…</span><span>'+((i+1)*4.75).toFixed(2)+'</span></div>').join('')+'</div><div class="drow last">当前结果　·　26 毫秒<span class="grow"></span>添加到 AI 画布</div></div></div></div></div>','960 × 640 比例的布局草案，预留约 5 行。实际容量需在桌面 WebView 复测。')]},
+{nav:'首次使用与搜索',tag:'P1 · 首次查数',title:'首次连接和第一次找表都需要更清楚的默认动作',detail:'未连接时中央仅提示打开数据库，操作在左栏。连接后从左栏选表会看到数据，在顶部搜索同一张表并回车却切到模型。',design:'空状态直接复用添加连接和打开 SQLite 的入口。数据库模式搜索回车预览表，另列“在模型中定位”和“用于查询”。预览需要联机时先说明。',checks:['收起侧栏后仍有添加连接入口。','同名表显示 schema 和目标库。','预览不覆盖未保存的标签页。'],items:[
+img('未连接','start-960','左栏有添加入口，中央没有可点击操作。'),
+img('搜索表','search-960','选中 public.orders 时，底部有“查看关系”和“用于查询”，回车默认跳到模型。'),
+prop(mock('<div class="samplebar"><b>在 Commerce 中查找</b><span class="lock">全局只读</span></div><div class="codebox">orders</div><div class="box"><div class="samplebar"><code>public.<b>orders</b></code><span style="color:#075fca">预览数据　↵</span></div></div><div class="samplebar"><code>archive.<b>orders</b></code></div><div class="actions"><span class="control">在模型中定位</span><span class="control">用于查询</span></div>'),'将默认目的地写在选中项旁，保留跨模式的显式动作。')]}
+]
+const q=s=>document.querySelector(s)
+const nav=q('nav'),bar=q('.switch')
+function button(name,action,on){
+ const el=document.createElement('button')
+ el.innerHTML=name
+ el.setAttribute('aria-pressed',String(on))
+ el.onclick=action
+ return el
+}
+function show(i,j=0){
+ const item=cases[i],slide=item.items[j]
+ Array.from(nav.children).forEach((el,k)=>el.setAttribute('aria-pressed',String(k===i)))
+ if(bar.dataset.current!==String(i)){
+   bar.replaceChildren(...item.items.map((s,k)=>button(s.tab,()=>show(i,k),k===j)))
+   bar.dataset.current=i
+ }
+ Array.from(bar.children).forEach((el,k)=>el.setAttribute('aria-pressed',String(k===j)))
+ q('#tip').textContent=slide.src?(slide.src.includes('960')?'960 × 640':'1440 × 920'):'概念示意 · 未上线'
+ q('#screen').innerHTML=slide.src?'<a target="_blank" rel="noopener" href="'+slide.src+'"><img alt="'+slide.caption+'" src="'+slide.src+'"></a>':slide.html
+ q('#full').hidden=!slide.src
+ if(slide.src)q('#full').href=slide.src
+ q('#caption').textContent=slide.caption
+ q('aside').innerHTML='<div><span class="label '+(i<2?'urgent':'')+'">'+item.tag+'</span><h2>'+item.title+'</h2><p>'+item.detail+'</p></div><section><h3>建议调整</h3><p>'+item.design+'</p></section><section><h3>验收条件</h3><ul>'+item.checks.map(c=>'<li>'+c+'</li>').join('')+'</ul></section>'
+}
+cases.forEach((item,i)=>nav.append(button('<span>0'+(i+1)+'</span>'+item.nav,()=>show(i),i===0)))
+show(0)
+</script>
+</body>
+</html>

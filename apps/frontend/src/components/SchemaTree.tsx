@@ -58,6 +58,7 @@ interface SchemaTreeProps {
   onNewView?: (schema: string, materialized: boolean) => void;
   onRefreshMaterializedView?: (view: ViewDefinition) => void;
   onDropView?: (view: ViewDefinition) => void;
+  hasViewDraft?: (schema: string, name: string) => boolean;
   onNewRoutine?: (schema: string, kind: RoutineKind) => void;
   onDropRoutine?: (program: ProgramDefinition) => void;
 }
@@ -207,7 +208,7 @@ const SchemaObjectRows = memo(function SchemaObjectRows({ objects, dialect, sele
 });
 
 /** Filtering expands matches without changing the user's normal disclosure state. */
-export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onAddPersonalAlias, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject, runtimeKind, readOnlyLock = false, eventSchedulerStatus, onNewMySqlEvent, onToggleMySqlEventStatus, onDropMySqlEvent, onNewView, onRefreshMaterializedView, onDropView, onNewRoutine, onDropRoutine }: SchemaTreeProps) {
+export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObjects = false, savedQueries, onOpenSavedQuery, onNewQuery, onDeleteSavedQuery, selectedTable, rowCounts, onSelectTable, onPinTable, onOpenTable, onAddPersonalAlias, onOpenView, onPinView, onShowDefinition, onExportTable, onDumpSchema, onOpenQuery, onAskAgent, navigation, selectedObject, onOpenObject, onPinObject, onCloseObject, runtimeKind, readOnlyLock = false, eventSchedulerStatus, onNewMySqlEvent, onToggleMySqlEventStatus, onDropMySqlEvent, onNewView, onRefreshMaterializedView, onDropView, hasViewDraft, onNewRoutine, onDropRoutine }: SchemaTreeProps) {
   const { t: bt } = useI18n();
   const source = useContext(ConnectionSourceContext);
   const TYPE_LABEL = {
@@ -421,7 +422,10 @@ export function SchemaTree({ snapshot, databaseMode = false, queriesBeforeObject
             : []),
           ...(databaseMode && canMutateDesktop && onDropView
             ? [{
-                label: bt(menuObject.materialized ? "viewDesigner.dropMaterializedView" : "viewDesigner.dropView"),
+                label: hasViewDraft?.(menuObject.key.schema, menuObject.key.name)
+                  ? bt("viewDesigner.resolveBeforeDrop")
+                  : bt(menuObject.materialized ? "viewDesigner.dropMaterializedView" : "viewDesigner.dropView"),
+                disabled: hasViewDraft?.(menuObject.key.schema, menuObject.key.name),
                 separatorBefore: true,
                 run: () => onDropView(menuObject),
               }]

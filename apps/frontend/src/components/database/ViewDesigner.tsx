@@ -1,5 +1,6 @@
 import { DialogGrip } from "../../design-system/DialogGrip";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useState } from "react";
+import { useStore } from "zustand";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import type {
@@ -15,7 +16,8 @@ import type {
   ViewDdlAction,
   ViewDefinition,
 } from "../../platform/types";
-import type { SchemaDdlTarget } from "../../platform/schema-ddl";
+import { schemaDdlTargetKey, type SchemaDdlTarget } from "../../platform/schema-ddl";
+import { createViewEditSession, type ViewDesignerTab, type ViewDraft, type ViewEditSession } from "./view-edit-session";
 import { WorkspaceNotification, type WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { ActionIcon } from "../ActionIcon";
 import { ConnectionEnvironmentBadge } from "../ConnectionEnvironmentBadge";
@@ -38,23 +40,6 @@ import {
   type ViewDialect,
 } from "./view-sql";
 import "./object-designer.css";
-
-type ViewDesignerTab = "editor" | "advanced" | "sql" | "dependencies";
-
-interface ViewDraft {
-  schema: string;
-  name: string;
-  query: string;
-  materialized: boolean;
-  algorithm: MySqlViewAlgorithm;
-  definer: string;
-  securityType: SqlSecurityType;
-  checkOption: ViewCheckOption;
-  securityInvoker: boolean;
-  securityBarrier: boolean;
-  withData: boolean;
-  comment: string;
-}
 
 function createInitialViewDraft(
   mode: "create" | "edit",
@@ -94,6 +79,15 @@ function createInitialViewDraft(
     withData: true,
     comment: view.comment ?? "",
   };
+}
+
+// All fields are scalar. Avoid serializing the entire SQL on every input event.
+function sameViewDraft(left: ViewDraft, right: ViewDraft) {
+  if (left === right) return true;
+  for (const key of Object.keys(left) as (keyof ViewDraft)[]) {
+    if (left[key] !== right[key]) return false;
+  }
+  return true;
 }
 
 function draftToAction(mode: "create" | "edit", dialect: ViewDialect, draft: ViewDraft): ViewDdlAction {
@@ -301,6 +295,7 @@ export function ViewConfirmDialog({
 }
 
 export interface ViewDesignerProps {
+  editSession?: ViewEditSession;
   mode: "create" | "edit";
   platform: NodalStudioPlatform;
   snapshot: DatabaseSnapshot;
@@ -324,6 +319,7 @@ export interface ViewDesignerProps {
 }
 
 export function ViewDesigner({
+  editSession,
   mode,
   platform,
   snapshot,
@@ -351,15 +347,14 @@ export function ViewDesigner({
     () => createInitialViewDraft(mode, dialect, schema, view, defaultMaterialized),
     [defaultMaterialized, dialect, mode, schema, view],
   );
-  const [baseline, setBaseline] = useState<ViewDraft>(initialDraft);
-  const [draft, setDraft] = useState<ViewDraft>(initialDraft);
-  const [activeTab, setActiveTab] = useState<ViewDesignerTab>("editor");
-  const [wrap, setWrap] = useState(true);
+  const [localSession] = useState(() => editSession ?? createViewEditSession());
+  const session = editSession ?? localSession;
+  const { pending, editor, activeTab: selectedTab, wrap, executing, feedback } = useStore(session);
+  const activeTab = selectedTab === "dependencies" && !view ? "editor" : selectedTab;
+  const draft = pending?.draft ?? initialDraft;
+  const dirty = Boolean(pending);
   const [copyFeedback, setCopyFeedback] = useState<WorkspaceNotificationMessage>();
-  const [pendingAction, setPendingAction] = useState<ViewDdlAction | undefined>();
-  const [executing, setExecuting] = useState(false);
-  const [modalError, setModalError] = useState<string | undefined>();
-  const [feedback, setFeedback] = useState<{ tone: "positive" | "warning" | "danger"; message: string } | undefined>();
+  const setFeedback = (value: typeof feedback) => session.setState({ feedback: value });
   const [refreshConcurrently, setRefreshConcurrently] = useState(false);
 
   const nameInputId = useId();
@@ -376,55 +371,43 @@ export function ViewDesigner({
   const commentId = useId();
 
   const isWeb = runtimeKind === "web";
-  const matchingTarget = ddlTarget?.databaseType === dialect ? ddlTarget : undefined;
+  const matchingTarget = ddlTarget?.databaseType === dialect && ddlTarget.sourceId === snapshot.sourceId ? ddlTarget : undefined;
+  const target = useMemo(() => matchingTarget && schemaDdlTargetKey(matchingTarget), [matchingTarget]);
+  const missing = mode === "edit" && !view;
+  // New snapshots of unrelated tables do not invalidate this editor. A different
+  // definition or connection must never inherit an earlier draft's write intent.
+  const conflict = Boolean(pending && (missing || (target && target !== pending.target)
+    || !sameViewDraft(pending.baseline, initialDraft)));
   const isPgMatviewEdit = dialect === "postgreSql" && mode === "edit" && Boolean(view?.materialized);
-  const isReadOnly = isWeb || readOnlyLock || historyPreview || !matchingTarget;
+  const isReadOnly = isWeb || readOnlyLock || historyPreview || !matchingTarget || missing;
   // PostgreSQL does not support CREATE OR REPLACE MATERIALIZED VIEW; edits require drop + recreate,
   // while Refresh Materialized View and Drop remain available.
-  const canEdit = !isReadOnly && !isPgMatviewEdit;
+  const canEdit = !isReadOnly && !isPgMatviewEdit && !conflict && !executing;
 
-  const dirty = useMemo(
-    () => canEdit && JSON.stringify(draft) !== JSON.stringify(baseline),
-    [baseline, canEdit, draft],
-  );
-  const dirtyRef = useRef(dirty);
   useLayoutEffect(() => {
-    dirtyRef.current = dirty;
-  }, [dirty]);
-
-  const targetIdentity = `${mode}:${schema}:${view?.key.name ?? ""}:${defaultMaterialized ? "mat" : "reg"}`;
-  const prevTargetIdentityRef = useRef(targetIdentity);
-  const prevSnapshotIdRef = useRef(snapshot.id);
-  const syncNextSnapshotRef = useRef(false);
-  const preserveFeedbackOnNextTransitionRef = useRef(false);
-
-  useEffect(() => {
-    if (prevTargetIdentityRef.current !== targetIdentity) {
-      prevTargetIdentityRef.current = targetIdentity;
-      prevSnapshotIdRef.current = snapshot.id;
-      syncNextSnapshotRef.current = false;
-      setBaseline(initialDraft);
-      setDraft(initialDraft);
-      if (preserveFeedbackOnNextTransitionRef.current) {
-        preserveFeedbackOnNextTransitionRef.current = false;
-      } else {
-        setFeedback(undefined);
-      }
-      return;
-    }
-    if (prevSnapshotIdRef.current !== snapshot.id) {
-      prevSnapshotIdRef.current = snapshot.id;
-      if (syncNextSnapshotRef.current || !dirtyRef.current) {
-        syncNextSnapshotRef.current = false;
-        setBaseline(initialDraft);
-        setDraft(initialDraft);
-      }
-    }
-  }, [initialDraft, snapshot.id, targetIdentity]);
-
-  useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
+
+  // Only a reviewed revision can be saved or discarded, including late editor events.
+  const [review, setReview] = useState<{
+    action: ViewDdlAction | "reset" | "compare";
+    pending: typeof pending;
+    target: typeof target;
+    initialDraft: ViewDraft;
+    connectionEnvironment: typeof connectionEnvironment;
+    isReadOnly: boolean;
+  }>();
+  if (review && (review.pending !== pending || review.target !== target || review.isReadOnly !== isReadOnly
+    || review.connectionEnvironment !== connectionEnvironment || !sameViewDraft(review.initialDraft, initialDraft))) {
+    setReview(undefined);
+  }
+  function beginReview(action: ViewDdlAction | "reset" | "compare") {
+    if (session.getState().executing) return;
+    if (typeof action === "object" && feedback?.tone === "danger") setFeedback(undefined);
+    setReview({ action, pending, target, initialDraft, connectionEnvironment, isReadOnly });
+  }
+  const pendingAction = typeof review?.action === "object" ? review.action : undefined;
+  const modalError = pendingAction && feedback?.tone === "danger" ? feedback.message : undefined;
 
   const validationError = useMemo(() => {
     if (!draft.name.trim()) return t("viewDesigner.validationNameRequired");
@@ -436,7 +419,8 @@ export function ViewDesigner({
   }, [dialect, draft, t]);
 
   const previewAction = useMemo(() => draftToAction(mode, dialect, draft), [dialect, draft, mode]);
-  const previewSql = useMemo(() => buildViewDdl(dialect, previewAction), [dialect, previewAction]);
+  const previewSql = useMemo(() => activeTab === "sql" ? buildViewDdl(dialect, previewAction) : "",
+    [activeTab, dialect, previewAction]);
 
   const definerUser = dialect === "mySql" ? extractDefinerUser(draft.definer) : undefined;
   const showRdsDefinerWarning = Boolean(
@@ -462,60 +446,72 @@ export function ViewDesigner({
       : snapshot.database.name);
 
   function patchDraft(patch: Partial<ViewDraft>) {
-    setDraft((current) => ({ ...current, ...patch }));
+    if (!canEdit || !target) return;
+    session.setState((current) => {
+      if (current.executing) return current;
+      const previous = current.pending?.draft ?? initialDraft;
+      const next = { ...previous, ...patch };
+      if (sameViewDraft(next, previous)) return current;
+      return {
+        pending: sameViewDraft(next, initialDraft)
+          ? undefined : { draft: next, baseline: initialDraft, target },
+        feedback: undefined,
+      };
+    });
   }
 
   async function executeAction(action: ViewDdlAction) {
-    if (!matchingTarget) return;
-    setExecuting(true);
-    setModalError(undefined);
+    const current = session.getState();
+    if (!matchingTarget || !target || isReadOnly || conflict || current.executing || current.pending !== pending
+      || (action.kind === "drop" && dirty)) return;
+    session.setState({ executing: true, feedback: undefined });
     try {
       const receipt = await platform.executeViewDdl(buildViewDdlInput(matchingTarget, action));
+      setReview(undefined);
       if (receipt.kind === "refreshed") {
-        syncNextSnapshotRef.current = true;
-        onDdlCommitted?.(matchingTarget, receipt.capture);
-        if (action.kind === "create") {
-          preserveFeedbackOnNextTransitionRef.current = true;
-          const createdKey: ObjectKey = {
-            kind: "view",
-            schema: action.spec.schema,
-            name: action.spec.name,
-          };
-          const createdView = receipt.capture?.snapshot.schemas
-            .find((item) => item.name === createdKey.schema)
-            ?.views.find((item) => item.key.name === createdKey.name);
-          setBaseline(draft);
-          onDirtyChange?.(false);
-          setFeedback({ tone: "positive", message: t("viewDesigner.feedback.created", { value0: action.spec.name }) });
-          if (createdView) onViewCreated?.(createdKey, createdView);
-          else onViewCreated?.(createdKey);
-        } else if (action.kind === "replace") {
-          setBaseline(draft);
-          onDirtyChange?.(false);
-          setFeedback({ tone: "positive", message: t("viewDesigner.feedback.saved", { value0: action.spec.name }) });
-        } else if (action.kind === "refreshMaterialized") {
-          setFeedback({ tone: "positive", message: t("viewDesigner.feedback.refreshed", { value0: action.name }) });
-        } else if (action.kind === "drop") {
-          onDirtyChange?.(false);
-          setFeedback({ tone: "positive", message: t("viewDesigner.feedback.dropped", { value0: action.name }) });
-          onViewDropped?.({ kind: "view", schema: action.schema, name: action.name });
+        const captured = receipt.capture.snapshot;
+        if (captured.sourceId !== matchingTarget.sourceId || captured.database.databaseType !== dialect
+          || captured.database.name !== snapshot.database.name) {
+          setFeedback({ tone: "warning", message: t("dbContext.mismatch") });
+          return;
         }
-        setPendingAction(undefined);
-      } else if (receipt.kind === "refreshFailed") {
+        onDdlCommitted?.(matchingTarget, receipt.capture);
+      }
+      // Never clear a newer draft if the owner changed during the round trip.
+      if (session.getState().pending !== pending) return;
+      if (receipt.kind === "outcomeUnknown") {
+        setFeedback({ tone: "warning", message: t("viewDesigner.feedback.outcomeUnknown") });
+        return;
+      }
+      if (action.kind === "drop") {
+        // Only a completed drop may close the executing tab.
+        session.setState({ executing: false });
+        onViewDropped?.({ kind: "view", schema: action.schema, name: action.name });
+      }
+      if (receipt.kind === "refreshFailed") {
         setFeedback({ tone: "warning", message: t("viewDesigner.feedback.refreshFailed", { value0: receipt.message }) });
-        setPendingAction(undefined);
-        if (action.kind === "drop") {
-          onDirtyChange?.(false);
-          onViewDropped?.({ kind: "view", schema: action.schema, name: action.name });
+      } else if (action.kind === "create" || action.kind === "replace") {
+        const key: ObjectKey = { kind: "view", schema: action.spec.schema, name: action.spec.name };
+        const published = receipt.capture.snapshot.schemas.find((item) => item.name === key.schema)
+          ?.views.find((item) => item.key.name === key.name);
+        session.setState({
+          pending: undefined, editor: { current: null },
+          committed: published && { view: published, snapshotId: snapshot.id, target },
+          feedback: { tone: "positive", message: t(action.kind === "create"
+            ? "viewDesigner.feedback.created" : "viewDesigner.feedback.saved", { value0: action.spec.name }) },
+        });
+        if (action.kind === "create") {
+          if (published) onViewCreated?.(key, published);
+          else onViewCreated?.(key);
         }
       } else {
-        setFeedback({ tone: "warning", message: t("viewDesigner.feedback.outcomeUnknown") });
-        setPendingAction(undefined);
+        setFeedback({ tone: "positive", message: t(action.kind === "drop"
+          ? "viewDesigner.feedback.dropped" : "viewDesigner.feedback.refreshed", { value0: action.name }) });
       }
     } catch (error) {
-      setModalError(error instanceof Error ? error.message : String(error));
+      setFeedback({ tone: "danger", message: error instanceof Error ? error.message : String(error) });
     } finally {
-      setExecuting(false);
+      if (session.getState().executing) session.setState({ executing: false });
     }
   }
 
@@ -534,10 +530,29 @@ export function ViewDesigner({
     isWeb
     || readOnlyLock
     || historyPreview
+    || conflict
     || isPgMatviewEdit
     || feedback
     || (canEdit && validationError),
   );
+
+  const dropButton = !isReadOnly && mode === "edit" && view ? (
+    <button
+      type="button"
+      className="obj-btn-danger-subtle"
+      disabled={dirty || executing}
+      onClick={() => {
+        beginReview({
+          kind: "drop",
+          schema: view.key.schema,
+          name: view.key.name,
+          materialized: view.materialized,
+        });
+      }}
+    >
+      {view.materialized ? t("viewDesigner.dropMaterializedView") : t("viewDesigner.dropView")}
+    </button>
+  ) : null;
 
   return (
     <section className="obj-designer ds-surface" aria-label={t("viewDesigner.designerLabel")}>
@@ -568,22 +583,22 @@ export function ViewDesigner({
             label={t("viewDesigner.sectionsLabel")}
             value={activeTab}
             options={tabOptions}
-            onChange={setActiveTab}
+            onChange={(next) => session.setState({ activeTab: next })}
           />
         </div>
 
         <div className="obj-designer-actions">
-          {mode === "edit" && onOpenViewData ? (
+          {mode === "edit" && view && onOpenViewData ? (
             <button type="button" onClick={onOpenViewData}>
-              {t("viewDesigner.openData")}
+              {t(dirty ? "viewDesigner.publishedData" : "viewDesigner.openData")}
             </button>
           ) : null}
           {!isReadOnly && isPgMatviewEdit && view ? (
             <button
               type="button"
+              disabled={executing || conflict}
               onClick={() => {
-                setModalError(undefined);
-                setPendingAction({
+                beginReview({
                   kind: "refreshMaterialized",
                   schema: view.key.schema,
                   name: view.key.name,
@@ -594,44 +609,23 @@ export function ViewDesigner({
               {t("viewDesigner.refreshShort")}
             </button>
           ) : null}
-          {!isReadOnly && dirty ? (
+          {dirty && !historyPreview && !isWeb ? (
             <button
               type="button"
               className="obj-btn-ghost"
-              onClick={() => {
-                setDraft(baseline);
-                setFeedback(undefined);
-              }}
+              disabled={executing}
+              onClick={() => beginReview("reset")}
             >
               {t("viewDesigner.discard")}
             </button>
           ) : null}
-          {!isReadOnly && mode === "edit" && view ? (
-            <button
-              type="button"
-              className="obj-btn-danger-subtle"
-              onClick={() => {
-                setModalError(undefined);
-                setPendingAction({
-                  kind: "drop",
-                  schema: view.key.schema,
-                  name: view.key.name,
-                  materialized: view.materialized,
-                });
-              }}
-            >
-              {view.materialized ? t("viewDesigner.dropMaterializedView") : t("viewDesigner.dropView")}
-            </button>
-          ) : null}
+          {isPgMatviewEdit ? dropButton : null}
           {!isReadOnly && !isPgMatviewEdit ? (
             <button
               type="button"
               className="ds-primary"
               disabled={!canSave}
-              onClick={() => {
-                setModalError(undefined);
-                setPendingAction(previewAction);
-              }}
+              onClick={() => beginReview(previewAction)}
             >
               {mode === "create" ? t("viewDesigner.create") : t("viewDesigner.save")}
             </button>
@@ -708,8 +702,21 @@ export function ViewDesigner({
               <span>{t("viewDesigner.pgMatviewRebuildInfo")}</span>
             </div>
           ) : null}
-          {feedback ? (
-            <div className="obj-designer-banner" data-tone={feedback.tone} role="status">
+          {conflict ? (
+            <div className="obj-designer-banner" data-tone="warning" role="alert">
+              <ActionIcon name="warning" />
+              <span>{t(missing ? "viewDesigner.missingDraft" : "viewDesigner.conflict")}</span>
+              {view ? (
+                <button type="button" onClick={() => beginReview("compare")}>{t("viewDesigner.compare")}</button>
+              ) : (
+                <button type="button" onClick={() => session.setState({ activeTab: "sql" })}>
+                  {t("viewDesigner.tab.sqlPreview")}
+                </button>
+              )}
+            </div>
+          ) : null}
+          {feedback && !modalError ? (
+            <div className="obj-designer-banner" data-tone={feedback.tone} role={feedback.tone === "danger" ? "alert" : "status"}>
               <ActionIcon name={feedback.tone === "positive" ? "check" : "warning"} />
               <span>{feedback.message}</span>
               <button
@@ -734,6 +741,7 @@ export function ViewDesigner({
       <div className="obj-designer-body">
         {activeTab === "editor" ? (
           <ObjectSqlEditor
+            editorHistory={editor}
             dialect={dialect}
             value={draft.query}
             label={t("viewDesigner.queryEditorLabel")}
@@ -741,7 +749,7 @@ export function ViewDesigner({
             wrap={wrap}
             readOnly={!canEdit}
             onChange={(nextQuery) => patchDraft({ query: nextQuery })}
-            onToggleWrap={() => setWrap((current) => !current)}
+            onToggleWrap={() => session.setState({ wrap: !wrap })}
           />
         ) : null}
 
@@ -999,9 +1007,9 @@ export function ViewDesigner({
                                 <div className="obj-hig-control">
                                   <button
                                     type="button"
+                                    disabled={executing || conflict}
                                     onClick={() => {
-                                      setModalError(undefined);
-                                      setPendingAction({
+                                      beginReview({
                                         kind: "refreshMaterialized",
                                         schema: view.key.schema,
                                         name: view.key.name,
@@ -1077,6 +1085,17 @@ export function ViewDesigner({
                   </div>
                 </div>
               ) : null}
+              {!isPgMatviewEdit && dropButton ? (
+                <div className="obj-hig-section">
+                  <p className="obj-hig-section-label">{t("viewDesigner.dropView")}</p>
+                  <div className="obj-hig-card">
+                    <div className="obj-hig-row obj-hig-row-switch">
+                      <span>{t(dirty ? "viewDesigner.dropDirty" : "viewDesigner.dropHint")}</span>
+                      {dropButton}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -1103,7 +1122,7 @@ export function ViewDesigner({
                   >
                     {t("viewDesigner.copyDdl")}
                   </button>
-                  {!isWeb && onOpenSqlTab ? (
+                  {!isWeb && !conflict && onOpenSqlTab ? (
                     <button
                       type="button"
                       onClick={() => onOpenSqlTab(previewSql, `${draft.name.trim() || "view"}.sql`)}
@@ -1131,7 +1150,53 @@ export function ViewDesigner({
         ) : null}
       </div>
 
-      {pendingAction ? (
+      {review?.action === "compare" && conflict && view ? (
+        <ModalSurface label={t("viewDesigner.compare")} onDismiss={() => setReview(undefined)}>
+          <div className="db-workbench-dialog-backdrop">
+            <section className="obj-confirm-dialog ds-surface">
+              <div className="obj-confirm-heading">
+                <h3>{t("viewDesigner.compare")}</h3>
+                <code>{connectionLabel} · {view.key.schema}.{view.key.name}</code>
+              </div>
+              {([
+                ["viewDesigner.currentDefinition", initialDraft],
+                ["viewDesigner.draftDefinition", draft],
+              ] as const).map(([label, definition]) => (
+                <div key={label} className="obj-confirm-field">
+                  <span className="obj-confirm-field-label">{t(label)}</span>
+                  <pre className="obj-confirm-sql" tabIndex={0} aria-label={t(label)}>
+                    {buildViewDdl(dialect, draftToAction("create", dialect, definition))}
+                  </pre>
+                </div>
+              ))}
+              <div className="db-workbench-dialog-actions">
+                <button type="button" data-modal-focus onClick={() => setReview(undefined)}>{t("business.close")}</button>
+              </div>
+            </section>
+          </div>
+        </ModalSurface>
+      ) : null}
+      {review?.action === "reset" && dirty ? (
+        <ModalSurface label={t("viewDesigner.confirmReset")} onDismiss={() => setReview(undefined)}>
+          <div className="db-workbench-dialog-backdrop">
+            <section className="db-workbench-dialog ds-surface">
+              <h3>{t("viewDesigner.confirmReset")}</h3>
+              <p>{t("viewDesigner.resetDetail")}</p>
+              <div className="db-workbench-dialog-actions">
+                <button type="button" data-modal-focus onClick={() => setReview(undefined)}>{t("business.cancel")}</button>
+                <button type="button" className="ds-danger" onClick={() => {
+                  const current = session.getState();
+                  if (!current.executing && current.pending === review.pending) {
+                    session.setState({ pending: undefined, editor: { current: null }, feedback: undefined, activeTab: "editor" });
+                  }
+                  setReview(undefined);
+                }}>{t("viewDesigner.discard")}</button>
+              </div>
+            </section>
+          </div>
+        </ModalSurface>
+      ) : null}
+      {pendingAction && !isReadOnly && !conflict ? (
         <ViewConfirmDialog
           dialect={dialect}
           action={pendingAction}
@@ -1141,10 +1206,7 @@ export function ViewDesigner({
           busy={executing}
           error={modalError}
           onConfirm={(effectiveAction) => { void executeAction(effectiveAction); }}
-          onCancel={() => {
-            setPendingAction(undefined);
-            setModalError(undefined);
-          }}
+          onCancel={() => setReview(undefined)}
         />
       ) : null}
       <WorkspaceNotification message={copyFeedback} onDismiss={() => setCopyFeedback(undefined)} />

@@ -490,9 +490,10 @@ async fn execute(
     let token = CancellationToken::new();
     let _cancel = token.clone().drop_guard();
     let id = input.query_id;
-    query::register_active_read_query(state, input.target.source_id, id, token.clone())
-        .await
-        .map_err(|_| "busy")?;
+    let registration =
+        query::register_active_read_query(state, input.target.source_id, id, token.clone())
+            .await
+            .map_err(|_| "busy")?;
     // No await after registration until a detached owner is responsible for cleanup.
     let state = state.clone();
     tokio::spawn(async move {
@@ -503,7 +504,7 @@ async fn execute(
         .catch_unwind()
         .await
         .unwrap_or(Err(FAILED));
-        state.active_queries.lock().await.remove(&id);
+        registration.finish().await;
         if token.is_cancelled() {
             Err(CANCELLED)
         } else {
@@ -792,7 +793,7 @@ mod tests {
         assert!(state.active_queries.lock().await.is_empty());
         let duplicate = input(&state, &target).await;
         let first = CancellationToken::new();
-        query::register_active_read_query(
+        let _registration = query::register_active_read_query(
             &state,
             target.source_id,
             duplicate.query_id,

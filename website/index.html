@@ -325,7 +325,7 @@
                 <figcaption class="shot-caption">
                   <span class="caption-badge">Database</span>
                   <p data-i18n="ws_database_caption">
-                    为每个连接保留表数据与 SQL 标签页，支持保存查询、导出结果，并在支持时于执行前确认写入语句；代理生成的 SQL 可直接打开核对后再运行。
+                    在每个连接中保留表数据与 SQL 标签页，保存查询、导出已返回的行。核对代理生成的 SQL 后再执行，写入结果可在本机“最近写入”中回查。
                   </p>
                 </figcaption>
               </figure>
@@ -429,7 +429,7 @@
               从 GitHub Releases 获取桌面安装包
             </h2>
             <p class="section-desc" data-i18n="dl_desc">
-              Nodal Studio 社区版以 MIT 协议开源。安装完成后，在 Code 中选择 Open Folder… 打开本地项目，或在 Model 中点击 Add 连接 PostgreSQL、MySQL 或本地 SQLite 文件。
+              Nodal Studio 社区版以 MIT 协议开源。安装后，在 Code 中选择 Open Folder… 打开本地项目，或在 Database 或 Model 中连接 PostgreSQL、MySQL 或打开本机 SQLite 文件。
             </p>
           </div>
 
@@ -540,7 +540,7 @@
               <summary data-i18n="faq_q4">Model 和 Database 支持哪些数据库？</summary>
               <div class="faq-answer">
                 <p data-i18n="faq_a4">
-                  支持连接 PostgreSQL、MySQL 或打开本地 SQLite 文件。Model 提供 ER 图、前后快照对比、Review changes 及离线 HTML / Git 工作区格式导出；Database 保留表数据与 SQL 标签页，支持保存查询、导出结果及执行前写入审查。
+                  可连接 PostgreSQL、MySQL 或打开本机 SQLite 文件。Model 提供 ER 图与结构快照对比。Database 支持查数和导出已返回的行。PostgreSQL 与 MySQL 自动识别 SQL 写入并要求复核。SQLite 可逐条复核受支持的 DDL，修改数据行请使用表编辑器。
                 </p>
               </div>
             </details>

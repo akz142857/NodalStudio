@@ -2,7 +2,7 @@ import { EmptyState } from "../../design-system/EmptyState";
 import { useI18n, useEventTranslator } from "../../i18n";
 import type { DatabaseType, NodalStudioPlatform, QueryExecutionResult } from "../../platform";
 import type { TableSort } from "../../platform/table-data-preferences";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 
 import { CellValueInspector } from "./CellValueInspector";
 import { isJsonLikeCell } from "./cell-value-inspector";
@@ -18,7 +18,25 @@ import { DataColumnHeader } from "../DataColumnHeader";
 import { isDataRowMenuShortcut, useDataRowCopy, type DataRowMenuEvent } from "../use-data-row-copy";
 import type { useTableColumnWidths } from "../use-table-column-widths";
 
-const PAGE_SIZE = 200;
+// Keep the normal 200-row page for narrow results. Sample only rows that
+// will be rendered even on the smallest page. Do not parse off-page JSON.
+// This bounds typical layout work, not the size of individual values.
+const DEFAULT_PAGE_SIZE = 200;
+function queryPageSize(result: QueryExecutionResult): number {
+  const sample = 25;
+  if (result.rows.length <= sample) return DEFAULT_PAGE_SIZE;
+  let chars = 0;
+  for (let i = 0; i < sample; i++) {
+    for (const cell of result.rows[i]) {
+      if (cell.kind === "text") chars += cell.value.length;
+      if (cell.kind === "json") chars += cell.raw?.length ?? 0;
+    }
+  }
+  for (const size of [DEFAULT_PAGE_SIZE, 100, 50]) {
+    if (size * result.columns.length <= 2000 && size * chars <= sample * 256 * 1024) return size;
+  }
+  return sample;
+}
 
 function defaultColumnWidth(name: string, databaseType: string): number {
   const contentHint = /uuid|timestamp|json|text/i.test(databaseType) ? 220 : 130;
@@ -34,7 +52,7 @@ type ColumnSort = {
 
 export type QueryRowChangeState = "insert" | "update" | "delete";
 
-export function QueryResultGrid({ result, platform, dialect, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
+export const QueryResultGrid = memo(function QueryResultGrid({ result, platform, dialect, columnSort, columnComments, tableColumnWidths, statementTable, tablePage, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
   result?: QueryExecutionResult;
   platform?: NodalStudioPlatform;
   dialect?: DatabaseType;
@@ -64,7 +82,8 @@ export function QueryResultGrid({ result, platform, dialect, columnSort, columnC
       else setLayout((current) => ({ scope, widths: { ...(current.scope === scope ? current.widths : {}), [index]: width } }));
     }}
     saveColumnWidth={tableColumnWidths && ((index, width) => tableColumnWidths.save(result.columns[index].name, width))} />;
-}
+});
+
 function ResultGrid({ result, platform, dialect, columnSort, columnComments, columnWidths, resizeColumn, saveColumnWidth, statementTable, tableRowOffset, scrollRef, focusRowIndex, rowStates, rowStatusLabels, onActiveRowChange, onRowDoubleClick }: {
   result: QueryExecutionResult; platform?: NodalStudioPlatform; dialect?: DatabaseType; columnSort?: ColumnSort;
   columnComments?: ReadonlyMap<string, string | null>;
@@ -109,10 +128,14 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
   function copyRows() {
     void rowCopy.copy(JSON.stringify({ columns: result.columns, rows: selected.map((i) => result.rows[i].map(resultCellText)) }, null, 2));
   }
+  // Editable table previews already have server-side paging and absolute
+  // row identities. Only standalone SQL grids adapt their local page size.
+  const serverPage = Boolean(columnSort || tableRowOffset !== undefined);
+  const pageSize = useMemo(() => serverPage ? DEFAULT_PAGE_SIZE : queryPageSize(result), [serverPage, result]);
   const validFocus = focusRowIndex !== undefined && Number.isInteger(focusRowIndex) && focusRowIndex >= 0 && focusRowIndex < result.rows.length
     ? focusRowIndex : undefined;
   const [gridState, setGridState] = useState<{ page: number; selectedRow: number | null }>({
-    page: validFocus !== undefined ? Math.floor(validFocus / PAGE_SIZE) : 0,
+    page: validFocus !== undefined ? Math.floor(validFocus / pageSize) : 0,
     selectedRow: validFocus ?? null,
   });
   const [lastFocusRow, setLastFocusRow] = useState<number | undefined>(validFocus);
@@ -120,7 +143,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
   if (resultId !== result.queryId) {
     setResultId(result.queryId);
     setGridState({
-      page: validFocus !== undefined ? Math.floor(validFocus / PAGE_SIZE) : 0,
+      page: validFocus !== undefined ? Math.floor(validFocus / pageSize) : 0,
       selectedRow: validFocus ?? null,
     });
     setLastFocusRow(validFocus);
@@ -134,20 +157,23 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
   } else if (lastFocusRow !== validFocus) {
     setLastFocusRow(validFocus);
     if (validFocus !== undefined) {
-      setGridState({ page: Math.floor(validFocus / PAGE_SIZE), selectedRow: validFocus });
+      setGridState({ page: Math.floor(validFocus / pageSize), selectedRow: validFocus });
       setSelected([validFocus]);
     }
   }
   const page = gridState.page;
-  const setPage = (update: (value: number) => number) => setGridState((current) => ({ ...current, page: update(current.page), selectedRow: null }));
-  const visibleRows = useMemo(() => result.rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE), [page, result.rows]);
+  const setPage = (update: (value: number) => number) => {
+    setActiveCell(undefined);
+    setGridState((current) => ({ ...current, page: update(current.page), selectedRow: null }));
+  };
+  const visibleRows = useMemo(() => result.rows.slice(page * pageSize, (page + 1) * pageSize), [page, pageSize, result.rows]);
   const jsonLikeByRow = useMemo(() => visibleRows.map((row) => row.map((cell, index) => {
     const column = result.columns[index];
     return column && isJsonLikeCell(cell, column.databaseType);
   })), [result.columns, visibleRows]);
   const selectedRows = useMemo(() => new Set(selected), [selected]);
   if (!result.columns.length) return <div className="query-empty-state">{bt("business.queryReturnedNoRows")}</div>;
-  const pageCount = Math.max(1, Math.ceil(result.rows.length / PAGE_SIZE));
+  const pageCount = Math.max(1, Math.ceil(result.rows.length / pageSize));
   const widths = result.columns.map((column, index) => columnWidths[index] ?? Math.max(profiling ? 220 : 0, defaultColumnWidth(column.name, column.databaseType)));
   const hasRowStatus = Boolean(rowStatusLabels);
   const rowHeadingWidth = hasRowStatus ? 128 : 88;
@@ -156,14 +182,14 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
     const { key } = event;
     if (key === "Enter" || key === " ") {
       event.preventDefault();
-      selectRow(page * PAGE_SIZE + index, key === " ", event.shiftKey);
+      selectRow(page * pageSize + index, key === " ", event.shiftKey);
       return;
     }
     if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return;
     event.preventDefault();
     const next = key === "Home" ? 0 : key === "End" ? visibleRows.length - 1 : index + (key === "ArrowDown" ? 1 : -1);
     if (!visibleRows[next]) return;
-    selectRow(page * PAGE_SIZE + next, false, event.shiftKey);
+    selectRow(page * pageSize + next, false, event.shiftKey);
     event.currentTarget.closest("tbody")?.rows[next]?.focus();
   }
   function openCopyMenu(event: DataRowMenuEvent, index: number) {
@@ -215,7 +241,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
           setColumn(column === i ? undefined : i);
         }}><span className="profile-quality" aria-hidden="true"><i style={{ width: `${p.total ? (p.total-p.nulls)/p.total*100 : 0}%` }} /></span><span>{bt("business.notNULL")} {p.total ? ((p.total-p.nulls)/p.total*100).toFixed(0) : 0}{bt("business.nULL")} {p.nulls}</span><small>{p.distinct === null ? bt("business.incompleteUnavailable") : bt("business.distinctOccurOnce", { value0: p.distinct, value1: p.unique ?? "—" })}</small><span className="profile-spark" aria-hidden="true">{(p.numeric?.bins ?? p.top).map((v,j,all) => <i key={j} style={{ height: `${Math.max(5, v.count/Math.max(1,...all.map((b) => b.count))*100)}%` }} />)}</span></button></th>)}</tr> : null}</thead>
         <tbody>{visibleRows.map((row, rowIndex) => {
-          const absoluteRowIndex = page * PAGE_SIZE + rowIndex;
+          const absoluteRowIndex = page * pageSize + rowIndex;
           const rowNumber = (tableRowOffset ?? 0) + absoluteRowIndex + 1;
           const isSelected = selectedRows.has(absoluteRowIndex);
           const rowState = rowStates?.[absoluteRowIndex];
@@ -223,7 +249,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
           return <tr key={absoluteRowIndex} aria-selected={isSelected} data-selected={isSelected || undefined} data-focused-row={validFocus === absoluteRowIndex || undefined} data-change={rowState}
             aria-description={rowStatusLabel}
             aria-keyshortcuts="Shift+F10" onContextMenu={(event) => openCopyMenu(event, absoluteRowIndex)}
-            tabIndex={absoluteRowIndex === (gridState.selectedRow ?? page * PAGE_SIZE) ? 0 : -1}
+            tabIndex={absoluteRowIndex === (gridState.selectedRow ?? page * pageSize) ? 0 : -1}
             onClick={(event) => selectRow(absoluteRowIndex, event.metaKey || event.ctrlKey, event.shiftKey)}
             onDoubleClick={() => onRowDoubleClick?.(absoluteRowIndex)}
             onKeyDown={(event) => {
@@ -268,7 +294,7 @@ function ResultGrid({ result, platform, dialect, columnSort, columnComments, col
         onClose={() => setInspectedCell(undefined)}
       />
     ) : null}
-    {pageCount > 1 ? <footer className="query-result-pagination"><span>{bt("business.rowsDetailDetail")} {page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, result.rows.length)} {bt("business.of")} {result.rows.length}</span><button type="button" disabled={page === 0} onClick={() => setPage((value) => value - 1)}>{bt("business.previous")}</button><button type="button" disabled={page + 1 >= pageCount} onClick={() => setPage((value) => value + 1)}>{bt("business.next")}</button></footer> : null}
+    {pageCount > 1 ? <footer className="query-result-pagination"><span>{bt("business.rowsDetailDetail")} {page * pageSize + 1}–{Math.min((page + 1) * pageSize, result.rows.length)} {bt("business.of")} {result.rows.length}</span><button type="button" disabled={page === 0} onClick={() => setPage((value) => value - 1)}>{bt("business.previous")}</button><button type="button" disabled={page + 1 >= pageCount} onClick={() => setPage((value) => value + 1)}>{bt("business.next")}</button></footer> : null}
     </div>
   );
 }

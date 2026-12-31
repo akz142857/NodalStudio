@@ -1137,6 +1137,7 @@ export type NetworkTableRowChange =
 
 export interface FetchNetworkTableRowInput {
   sourceId: string;
+  profileUpdatedAt?: string;
   schema: string;
   table: string;
   key: NetworkKeyPredicate[];
@@ -1167,6 +1168,12 @@ export interface NetworkTableChangesPreview {
   insertCount: number;
   updateCount: number;
   deleteCount: number;
+}
+
+export interface NetworkTableSaveError {
+  kind: "failed" | "rolledBack" | "outcomeUnknown" | "partialWritePossible";
+  message: string;
+  operationId?: string;
 }
 
 export interface SaveNetworkTableChangesResult {

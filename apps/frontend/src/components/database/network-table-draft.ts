@@ -327,6 +327,20 @@ export function countNetworkDraftChanges(
   };
 }
 
+/** Resolve the intended key, including explicit inserts and updates that change a key.
+ * Generated/default keys cannot be inferred from the preview. */
+export function reviewRowKey(change: NetworkTableRowChange, keyColumns: string[]): NetworkKeyPredicate[] | undefined {
+  if (change.kind === "delete") return change.key;
+  const key: NetworkKeyPredicate[] = [];
+  for (const column of keyColumns) {
+    const field = change.fields.find((item) => item.column === column)
+      ?? (change.kind === "update" ? change.key.find((item) => item.column === column) : undefined);
+    if (!field || field.value.kind === "null" || field.value.kind === "default") return undefined;
+    key.push({ column, databaseType: field.databaseType, value: field.value });
+  }
+  return key.length ? key : undefined;
+}
+
 export function buildNetworkTableChanges(
   drafts: ReadonlyMap<string, NetworkRowDraft>,
   columns: readonly NetworkColumnMeta[],
