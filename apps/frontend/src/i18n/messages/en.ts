@@ -6362,6 +6362,8 @@ export const en = {
   "terminal.localProfiles.title": "Local Terminal Profiles",
   "terminal.localProfiles.manage": "Manage Local Profiles…",
   "terminal.localProfiles.addNew": "New Local Profile",
+  "terminal.localProfiles.edit": "Edit Local Profile",
+  "terminal.localProfiles.nameLabel": "Name (required)",
   "terminal.localProfiles.open": "Open",
   "terminal.localProfiles.shellLabel": "Shell",
   "terminal.localProfiles.defaultShell": "System default shell",
