@@ -4,9 +4,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -16,6 +19,41 @@ REPO = Path(__file__).resolve().parents[3]
 def executable(path, script):
     path.write_text("#!/bin/sh\nset -eu\n" + script)
     path.chmod(0o700)
+
+
+def darwin_proxy(sshd, config):
+    """Give macOS sshd -i a real peer address for its audit session."""
+    # Close the ephemeral listener before starting sshd. Only the connected
+    # pair owned by this fixture may carry the test session.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client = socket.create_connection(listener.getsockname())
+        server, peer = listener.accept()
+        if peer != client.getsockname():
+            raise RuntimeError("Unexpected peer in local SSH fixture")
+    with client, subprocess.Popen([sshd, "-i", "-e", "-f", config], stdin=server, stdout=server) as daemon:
+        server.close()
+
+        def forward_input():
+            try:
+                while data := os.read(0, 65536):
+                    client.sendall(data)
+                client.shutdown(socket.SHUT_WR)
+            except OSError:
+                # The master can close its connection during teardown.
+                return
+
+        threading.Thread(target=forward_input, daemon=True).start()
+        try:
+            while data := client.recv(65536):
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+        finally:
+            client.close()
+            if daemon.poll() is None:
+                daemon.terminate()
+        return daemon.wait(timeout=5)
 
 
 def write_large_png(path):
@@ -89,11 +127,14 @@ PermitOpen 127.0.0.1:*
 LogLevel ERROR
 PidFile {root}/pid
 """)
+    proxy = [sshd, "-i", "-e", "-f", str(config)]
+    if sys.platform == "darwin":
+        proxy = [sys.executable, str(Path(__file__).resolve()), "--darwin-proxy", sshd, str(config)]
     ssh = [
         "ssh", "-F", "/dev/null", "-oIdentitiesOnly=yes", "-oIdentityAgent=none",
         "-i", root / "client", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
         f"-oUserKnownHostsFile={root}/known", "-oGlobalKnownHostsFile=/dev/null",
-        f"-oProxyCommand={shlex.quote(sshd)} -i -e -f {shlex.quote(str(config))}",
+        f"-oProxyCommand={shlex.join(proxy)}",
         "-oControlMaster=auto", "-oControlPersist=no",
     ]
     target = f"{getpass.getuser()}@fixture"
@@ -139,5 +180,7 @@ PidFile {root}/pid
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--darwin-proxy"]:
+        sys.exit(darwin_proxy(*sys.argv[2:]))
     with tempfile.TemporaryDirectory(prefix="nsimg", dir="/tmp") as directory:
         run(Path(directory))

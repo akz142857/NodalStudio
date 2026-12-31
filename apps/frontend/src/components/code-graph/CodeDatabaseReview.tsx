@@ -51,7 +51,7 @@ export function DatabaseCheck({ api, platform, snapshot, profile, parent, enviro
     parentRevision: parent?.updatedAt, schema: table.key.schema, table: table.key.name, column: column || undefined,
   };
   const preview = useQuery({
-    queryKey: ["code-db-preview", target],
+    queryKey: ["code-db-preview", visit.binding, target],
     queryFn: async () => {
       const draft = await api.preview(target);
       if (!draft?.binding || !draft.sql) throw new Error("failed");

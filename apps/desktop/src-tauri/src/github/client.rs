@@ -172,6 +172,29 @@ struct PrChecks {
 }
 
 impl PrChecks {
+    fn from_sources(
+        runs_res: Result<(Value, bool), String>,
+        status_res: Result<(Value, bool), String>,
+    ) -> Self {
+        let mut checks = Self {
+            items: Vec::new(),
+            from_cache: runs_res.as_ref().is_ok_and(|(_, cached)| *cached)
+                && status_res.as_ref().is_ok_and(|(_, cached)| *cached),
+            error: runs_res
+                .as_ref()
+                .err()
+                .or_else(|| status_res.as_ref().err())
+                .cloned(),
+        };
+        if let Ok((runs, _)) = runs_res {
+            checks.items.extend(parse_check_runs(&runs));
+        }
+        if let Ok((status, _)) = status_res {
+            checks.items.extend(parse_commit_statuses(&status));
+        }
+        checks
+    }
+
     fn summary(&self) -> Option<String> {
         if self.error.is_some() {
             Some("unknown".into())
@@ -613,6 +636,8 @@ impl<'a> GitHubClient<'a> {
             let mut items = Vec::new();
             let mut page = 1;
             let mut expected = None;
+            let mut seen_ids = HashSet::new();
+            let mut seen_contexts = HashSet::new();
             loop {
                 let url = self.build_api_url(host, &path, &query)?;
                 let response = self
@@ -620,8 +645,16 @@ impl<'a> GitHubClient<'a> {
                     .await?;
                 all_from_cache &= response.from_cache;
                 let mut value = response.value;
-                if let Some(total) = value.get("total_count").and_then(Value::as_u64)
-                    && expected.replace(total).is_some_and(|old| old != total)
+                if value
+                    .get("sha")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sha| sha != head_sha)
+                    || value
+                        .get("total_count")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|total| {
+                            expected.replace(total).is_some_and(|old| old != total)
+                        })
                 {
                     return Err(github_err(
                         ERR_NETWORK,
@@ -634,16 +667,11 @@ impl<'a> GitHubClient<'a> {
                     .ok_or_else(|| {
                         github_err(ERR_NETWORK, "GitHub returned an invalid CI response.")
                     })?;
+                // A rerun can move a row across pages without changing total_count.
+                // Reject overlapping pages before folding jobs by name.
                 if items.len() + entries.len() > 2000
-                    || entries.iter().any(|row| {
-                        let name = if key == "statuses" { "context" } else { "name" };
-                        row.get(name)
-                            .and_then(Value::as_str)
-                            .is_none_or(|name| name.trim().is_empty())
-                            || row
-                                .get("head_sha")
-                                .and_then(Value::as_str)
-                                .is_some_and(|sha| sha != head_sha)
+                    || !entries.iter().all(|row| {
+                        unique_check_row(row, key, head_sha, &mut seen_ids, &mut seen_contexts)
                     })
                 {
                     return Err(github_err(
@@ -655,7 +683,7 @@ impl<'a> GitHubClient<'a> {
                 let Some(next) = response.next_page else {
                     break;
                 };
-                if next <= page || next > 20 {
+                if next != page + 1 || next > 20 {
                     return Err(github_err(
                         ERR_NETWORK,
                         "GitHub returned invalid CI pagination.",
@@ -685,23 +713,7 @@ impl<'a> GitHubClient<'a> {
             ),
             fetch("status", "statuses", vec![]),
         );
-        let mut checks = PrChecks {
-            items: Vec::new(),
-            from_cache: runs_res.as_ref().is_ok_and(|(_, cached)| *cached)
-                && status_res.as_ref().is_ok_and(|(_, cached)| *cached),
-            error: runs_res
-                .as_ref()
-                .err()
-                .or_else(|| status_res.as_ref().err())
-                .cloned(),
-        };
-        if let Ok((runs, _)) = runs_res {
-            checks.items.extend(parse_check_runs(&runs));
-        }
-        if let Ok((status, _)) = status_res {
-            checks.items.extend(parse_commit_statuses(&status));
-        }
-        checks
+        PrChecks::from_sources(runs_res, status_res)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2412,6 +2424,23 @@ fn sanitize_external_check_url(raw: &str) -> Option<String> {
     }
 }
 
+fn unique_check_row(
+    row: &Value,
+    key: &str,
+    head: &str,
+    ids: &mut HashSet<u64>,
+    contexts: &mut HashSet<String>,
+) -> bool {
+    let status = key == "statuses";
+    let Some(name) = row[if status { "context" } else { "name" }].as_str() else {
+        return false;
+    };
+    !name.trim().is_empty()
+        && row["head_sha"].as_str().is_none_or(|sha| sha == head)
+        && row["id"].as_u64().is_none_or(|id| ids.insert(id))
+        && (!status || contexts.insert(name.to_owned()))
+}
+
 fn parse_check_runs(value: &Value) -> Vec<GitHubCheckItem> {
     // A rerun supersedes its earlier attempt, but two workflows can both
     // have a job called "build". Keep their outcomes independent.
@@ -2782,6 +2811,54 @@ mod tests {
         assert_eq!(partial.check_state.as_deref(), Some("unknown"));
         assert!(partial.checks_synced_at.is_none());
         assert!(partial.checks_error.unwrap().starts_with("forbidden::"));
+    }
+
+    #[tokio::test]
+    async fn partial_or_mixed_ci_pages_cannot_report_success() {
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        let base = spawn_mock_server(Arc::new(|_, path, _| {
+            let (path, query) = path.split_once('?').unwrap_or((path, ""));
+            let mut headers = Vec::new();
+            let value = if path.ends_with("/check-runs") {
+                if !query.contains("&page=") {
+                    let next = if path.contains("/gap/") { 3 } else { 2 };
+                    headers.push(("Link".to_owned(), format!("<https://api.github.com{path}?per_page=100&page={next}>; rel=\"next\"")));
+                }
+                let id = if query.contains("&page=") && !path.contains("/overlap/") { 2 } else { 1 };
+                json!({"total_count": 2, "check_runs": [{"id": id, "name": format!("job-{id}"), "status": "completed", "conclusion": "success"}]})
+            } else if path.contains("/contexts/") {
+                json!({"statuses": [{"context":"deploy", "state":"success"}, {"context":"deploy", "state":"failure"}]})
+            } else {
+                let sha = if path.contains("/drift/") { "other" } else { HEAD };
+                json!({"sha": sha, "statuses": []})
+            };
+            (200, headers, value.to_string())
+        })).await;
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let state = GitHubState::new_with_client(dir.path(), http.clone());
+        let client = GitHubClient::with_base_overrides(&http, &base, &base);
+        let token = Zeroizing::new("test".to_owned());
+        for repo in ["complete", "overlap", "gap", "contexts", "drift"] {
+            let checks = client
+                .fetch_pr_checks(
+                    &state,
+                    "account",
+                    &token,
+                    "github.com",
+                    "org",
+                    repo,
+                    HEAD,
+                    CacheFetchMode::ForceRefresh,
+                )
+                .await;
+            let expected = if repo == "complete" {
+                "success"
+            } else {
+                "unknown"
+            };
+            assert_eq!(checks.summary().as_deref(), Some(expected), "{repo}");
+        }
     }
 
     #[tokio::test]

@@ -268,7 +268,7 @@ function RoundDialog({ round, rounds, context, watchKey, tasks, projectPath, onS
             try { forgetRound(round.id); close(); } catch { setError("storage"); }
           }}>{t("codeReview.round.forget")}</Button>
         </> : <Button size="small" variant="ghost" disabled={busy} onClick={() => setDeleting(true)}>{t("codeReview.round.forget")}</Button>)}
-        {round.pull && !run && onSend && !deleting && <Button size="small" busy={busy} onClick={() => void restore()}>
+        {round.pull && !run && newer.size === 0 && onSend && !deleting && <Button size="small" busy={busy} onClick={() => void restore()}>
           {t("codeCi.restore")}</Button>}
         {returned > 0 && onSend && !deleting && <Button variant="primary" size="small" disabled={locked} onClick={() => void resend()}>
           {t("codeReview.round.resend", { count: returned })}</Button>}

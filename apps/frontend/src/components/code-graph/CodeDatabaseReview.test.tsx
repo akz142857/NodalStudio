@@ -226,6 +226,50 @@ it("expires a prepared draft when its source is replaced", async () => {
   expect(view.execute).not.toHaveBeenCalled();
 });
 
+it("expires an open check on an endpoint switch even when the profile revision is reused", async () => {
+  const view = harness();
+  await view.prepare();
+  const next = { ...db, host: "replacement.test" };
+  view.move("one", next);
+  expect(screen.getByRole("status")).toHaveTextContent("changed");
+  expect(screen.queryByText(sql)).toBeNull();
+  expect(view.execute).not.toHaveBeenCalled();
+});
+
+it("cancels a registered check if the SSH destination changes and ignores its late response", async () => {
+  const view = harness();
+  await view.prepare();
+  let finish!: () => void;
+  view.execute.mockImplementationOnce((input, registered) => new Promise(resolve => {
+    registered();
+    finish = () => resolve({ queryId: input.queryId, sampled: 42, nulls: 0, durationMs: 5 });
+  }));
+  fireEvent.click(button("Run read-only check"));
+  await waitFor(() => expect(view.execute).toHaveBeenCalledOnce());
+  view.move("one", { ...db, security: {
+    tls: {}, ssh: { host: "relay.test", port: 22, username: "reader", authentication: "agent" },
+  } });
+  expect(view.cancelQuery).toHaveBeenCalledWith(view.execute.mock.calls[0][0].queryId);
+  await act(async () => { finish(); await Promise.resolve(); });
+  expect(screen.getByRole("status")).toHaveTextContent("changed");
+  fireEvent.click(button("Back to Code"));
+  expect(screen.queryByText(/rows sampled/)).toBeNull();
+});
+
+it("does not attribute a completed sample to a new endpoint with the same ID and timestamp", async () => {
+  const view = harness();
+  await view.prepare();
+  fireEvent.click(button("Run read-only check"));
+  await within(screen.getByRole("dialog")).findByText("80 rows sampled · 3 nulls");
+  fireEvent.click(button("Back to Code"));
+  view.move("one", { ...db });
+  expect(screen.getByText("80 rows sampled · 3 nulls")).toBeVisible();
+  view.move("one", { ...db, host: "replacement.test" });
+  expect(screen.queryByText(/rows sampled/)).toBeNull();
+  view.move("one", db);
+  expect(screen.queryByText(/rows sampled/)).toBeNull();
+});
+
 it("accepts only a matching aggregate with bounded integer counts", () => {
   const value: VerificationSample = { queryId: "q", sampled: 100, nulls: 20, durationMs: 12 };
   expect(validSample(value, "q", "total")).toBe(true);

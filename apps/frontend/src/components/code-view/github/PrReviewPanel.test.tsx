@@ -4,7 +4,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../../i18n";
 import { invoke } from "../../../platform/desktop-invoke";
 import type { GitHubTaskItem } from "../../../platform/github";
-import { PrReviewPanel } from "./PrReviewPanel";
+import { assertUpdateCanRestart } from "../../../platform/update-guard";
+import { changeCodeProject, pendingCodeWork } from "../code-project-change";
+import { PrReviewPanel, ReviewDraftBoundary } from "./PrReviewPanel";
 import { originalUrl, requiredChecks, threadFeedback, readReview, type ReviewSnapshot, type ReviewThread } from "./pr-review";
 
 vi.mock("../../../platform/desktop-invoke", () => ({ invoke: vi.fn() }));
@@ -133,6 +135,61 @@ it("does not resubmit after an unknown result, and Escape cancels without writin
   expect(invoke).toHaveBeenCalledTimes(2);
 });
 
+it("keeps an unsent reply through Escape, project changes and restart until explicit discard", async () => {
+  await openPanel();
+  fireEvent.click(screen.getByText("Reply to thread"));
+  const dialog = screen.getByRole("dialog");
+  const modal = within(dialog);
+  const field = modal.getByRole("textbox");
+  expect(pendingCodeWork()).toBe(false);
+  fireEvent.change(field, { target: { value: "Please keep this reply" } });
+  expect(pendingCodeWork()).toBe(true);
+  expect(assertUpdateCanRestart).toThrow();
+  const switchProject = vi.fn();
+  await expect(changeCodeProject(switchProject)).rejects.toThrow("codeEditPending");
+  expect(switchProject).not.toHaveBeenCalled();
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(modal.getByText("Keep draft")).toHaveFocus();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(field).toHaveValue("Please keep this reply");
+  expect(field).toHaveFocus();
+  fireEvent.click(modal.getByText("Preview"));
+  fireEvent.click(modal.getByText("Cancel"));
+  fireEvent.click(modal.getByText("Discard and close"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(pendingCodeWork()).toBe(false);
+  expect(assertUpdateCanRestart).not.toThrow();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("keeps only the user's local text when an account reset removes the PR (attempted: %s)", async attempted => {
+  vi.mocked(invoke).mockResolvedValueOnce(snapshot);
+  const view = render(<ReviewDraftBoundary><PrReviewPanel {...props} /></ReviewDraftBoundary>, { wrapper: Wrapper });
+  fireEvent.click(screen.getByText("Check on GitHub"));
+  fireEvent.click(await screen.findByText("Reply to thread"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "My private draft" } });
+  if (attempted) {
+    fireEvent.click(screen.getByText("Preview"));
+    vi.mocked(invoke).mockRejectedValueOnce("comment_unconfirmed::unknown");
+    fireEvent.click(screen.getByText("Confirm on GitHub"));
+    await screen.findByRole("alert");
+  }
+  view.rerender(<ReviewDraftBoundary>{null}</ReviewDraftBoundary>);
+  const modal = within(screen.getByRole("dialog"));
+  expect(modal.getByRole("textbox")).toHaveValue("My private draft");
+  expect(modal.getByRole("textbox")).toHaveAttribute("readonly");
+  expect(modal.queryByText(/org\/test|@dev|fix the parser|Confirm on GitHub/)).toBeNull();
+  expect(Boolean(modal.queryByRole("alert"))).toBe(attempted);
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  expect(assertUpdateCanRestart).toThrow();
+  expect(pendingCodeWork()).toBe(true);
+  fireEvent.click(modal.getByText("Discard and close"));
+  expect(pendingCodeWork()).toBe(false);
+  expect(assertUpdateCanRestart).not.toThrow();
+  expect(invoke).toHaveBeenCalledTimes(attempted ? 2 : 1);
+});
+
 it("drops late results after a task switch and skips network while offline", async () => {
   let resolve!: (value: ReviewSnapshot) => void;
   const pending = new Promise<ReviewSnapshot>(done => { resolve = done; });
@@ -169,6 +226,7 @@ it.each([
   expect(modal.queryByText("Confirm on GitHub")).toBeNull();
   expect(modal.queryByText("Preview")).toBeNull();
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  fireEvent.click(modal.getByText("Discard and close"));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByText("Check on GitHub")).toBeVisible();
   expect(invoke).toHaveBeenCalledTimes(1);

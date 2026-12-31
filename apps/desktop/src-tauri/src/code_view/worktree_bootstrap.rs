@@ -835,9 +835,20 @@ mod tests {
             "module.exports = 42;\n"
         );
 
-        // Removing the managed worktree must succeed cleanly (ignored files do not dirty status)
-        // AND must leave primary `node_modules` completely intact!
-        remove_managed_worktree_in_repo(&repo, &wt_path, false).unwrap();
+        // A bootstrapped copy can diverge from the primary even though Git ignores it.
+        std::fs::write(wt_path.join(".env.local"), "worktree only\n").unwrap();
+        assert!(remove_managed_worktree_in_repo(&repo, &wt_path, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join(".env.local")).unwrap(),
+            "worktree only\n"
+        );
+        // Explicit discard removes the local copies and link, never its target.
+        remove_managed_worktree_in_repo(&repo, &wt_path, true).unwrap();
+        assert!(!wt_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join(".env.local")).unwrap(),
+            "API_URL=http://localhost:3000\n"
+        );
         assert!(
             repo_dir.join("node_modules/pkg/index.js").is_file(),
             "primary worktree node_modules must remain intact after removing managed worktree"

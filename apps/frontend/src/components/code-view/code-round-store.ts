@@ -178,11 +178,12 @@ export function recordRoundRun(ids: readonly string[], runId: string, state: Rou
 }
 
 export function supersededItems(round: ReviewRound, records: ReviewRound[]) {
+  const versions = new Set(round.items.map(item => item.version));
   const newer = new Set<string>();
   for (const record of records) {
     if (record.id === round.id) break;
     if (record.reviewKey !== round.reviewKey || !atLocation(record, round)) continue;
-    for (const item of record.items) newer.add(item.version);
+    for (const item of record.items) if (versions.has(item.version)) newer.add(item.version);
   }
   return newer;
 }

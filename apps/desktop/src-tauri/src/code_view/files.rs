@@ -399,13 +399,21 @@ pub(super) fn rename_review_entry(
         if !same_entry {
             return Err("codeReviewEntryExists".into());
         }
-    }
-    parent
-        .rename(old_name, &parent, new_name)
-        .map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => "codeReviewEntryExists".to_owned(),
-            _ => FAILED.to_owned(),
+        // Case-only rename on a case-insensitive volume. The existing target
+        // must be the source itself and not a second name for a hard link.
+        parent
+            .rename(old_name, &parent, new_name)
+            .map_err(|_| FAILED)?;
+    } else {
+        // A concurrent writer can claim an unused name after the lookup.
+        // Never retry an exclusive rename with a replacing rename.
+        crate::text_file::publish_new(&parent, old_name, &parent, new_name).map_err(|error| {
+            match error.as_str() {
+                "exists" => "codeReviewEntryExists",
+                _ => FAILED,
+            }
         })?;
+    }
     Ok(next_relative)
 }
 
@@ -967,6 +975,50 @@ mod creation_tests {
         let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
         assert!(create_review_entry(&dir, "link", "outside", NewEntryKind::Folder).is_err());
         assert!(!outside.path().join("outside").exists());
+    }
+
+    #[test]
+    fn concurrent_renames_keep_both_sources_when_the_target_is_shared() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        for attempt in 0..16 {
+            let first = format!("left-{attempt}");
+            let second = format!("right-{attempt}");
+            let target = format!("shared-{attempt}");
+            dir.write(&first, "left").unwrap();
+            dir.write(&second, "right").unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let rename = |name: &str| {
+                barrier.wait();
+                rename_review_entry(&dir, name, &target)
+            };
+            let (left, right) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| rename(&first));
+                let b = rename(&second);
+                (a.join().unwrap(), b)
+            });
+            let (loser, saved, survivor, original) = if left.is_ok() {
+                (right, "left", &second, "right")
+            } else {
+                (left, "right", &first, "left")
+            };
+            assert_eq!(loser.unwrap_err(), "codeReviewEntryExists");
+            assert_eq!(dir.read_to_string(&target).unwrap(), saved);
+            assert_eq!(dir.read_to_string(survivor).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn case_only_rename_keeps_contents_and_updates_directory_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        dir.write("readme.md", "text").unwrap();
+        rename_review_entry(&dir, "readme.md", "README.md").unwrap();
+        assert_eq!(dir.read_to_string("README.md").unwrap(), "text");
+        assert_eq!(
+            dir.entries().unwrap().next().unwrap().unwrap().file_name(),
+            "README.md"
+        );
     }
 
     #[test]

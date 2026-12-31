@@ -88,11 +88,14 @@ pub(super) struct Connection {
 
 impl Connection {
     pub fn release(self, writer: Option<&SessionWriter>) {
+        self.release_with_budget(writer, Budget::current());
+    }
+
+    fn release_with_budget(self, writer: Option<&SessionWriter>, budget: Budget) {
         let session = writer.map(|writer| writer.0.clone());
         if (self.scope.mode == Mode::Discussion) != session.is_none() {
             return;
         }
-        let budget = Budget::current();
         let Ok(mut pool) = POOL.lock() else { return };
         if pool.generation != self.generation {
             return;

@@ -159,6 +159,7 @@ import { CodePrFix } from "./github/CodePrFix";
 import type { FixRequest } from "./github/pr-fix-round";
 import { matchesDevelopmentTask } from "./github/pr-fix-evidence";
 import { CodeTaskDetail } from "./github/CodeTaskDetail";
+import { ReviewDraftBoundary } from "./github/PrReviewPanel";
 import { CodeTasksPanel, type CodeTasksLiveStatus } from "./github/CodeTasksPanel";
 import "./github/code-tasks.css";
 import "./code-review.css";
@@ -5289,7 +5290,8 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               onSendAttachmentToAgent(payload);
             }} />}
         <div className="code-review-detail" ref={detail}>
-          {selectedGitHubTask ? (
+          <ReviewDraftBoundary>
+          {selectedGitHubTask && (
             <CodeTaskDetail
               key={`${selectedGitHubTask.item.host}/${selectedGitHubTask.item.owner}/${selectedGitHubTask.item.repo}#${selectedGitHubTask.item.kind}:${selectedGitHubTask.item.number}`}
               projectId={project.id}
@@ -5353,7 +5355,9 @@ function ProjectReview({ api, project, savedProjectPath, choose, layoutStore, re
               onOpenExternalUrl={onOpenExternalUrl}
               onCleanWorktree={(worktreePath) => { void handleCleanWorktree(worktreePath); }}
             />
-          ) : <>
+          )}
+          </ReviewDraftBoundary>
+          {!selectedGitHubTask && <>
           {protection.status}
           {protection.dialog}
           <header className="code-review-editor-bar" ref={toolbar} tabIndex={-1}>

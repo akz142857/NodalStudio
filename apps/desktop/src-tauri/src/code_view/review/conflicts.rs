@@ -210,21 +210,33 @@ impl WorkingFile {
                 Ok(())
             }
             Err(error) => {
-                if !text_file::load(&self.folder, name, LIMIT)
-                    .is_ok_and(|doc| doc.version == written.version)
-                    || !text_file::load(&self.folder, &backup, LIMIT)
-                        .is_ok_and(|doc| doc.version == original.version)
-                {
+                let current = working_file(&self.folder, Path::new(name)).map_err(|_| RECOVERY)?;
+                if current.version != written.version || current.permissions != self.permissions {
                     return Err(RECOVERY.into());
                 }
-                let (file, _) = crate::code_view::files::open_regular_file_nofollow(
+                let (file, meta) = crate::code_view::files::open_regular_file_nofollow(
                     &self.folder,
                     Path::new(&backup),
                     LIMIT,
                 )
                 .map_err(|_| RECOVERY)?;
-                file.set_permissions(self.permissions.clone())
-                    .map_err(|_| RECOVERY)?;
+                let bytes = text_file::read_open_bytes(
+                    file.try_clone().map_err(|_| RECOVERY)?,
+                    &meta,
+                    LIMIT,
+                )
+                .map_err(|_| RECOVERY)?;
+                if bytes != self.raw.as_bytes()
+                    || text_file::version(&meta, &self.raw) != original.version
+                {
+                    return Err(RECOVERY.into());
+                }
+                // Windows exposes only the read-only bit here. A new backup is
+                // already writable and its read handle cannot change attributes.
+                if meta.permissions() != self.permissions {
+                    file.set_permissions(self.permissions.clone())
+                        .map_err(|_| RECOVERY)?;
+                }
                 drop(file);
                 text_file::replace_existing(
                     &self.folder,
@@ -463,6 +475,7 @@ mod tests {
         let (temp, project, input) = fixture();
         let root = temp.path();
         let original = fs::read(root.join(SOURCE)).unwrap();
+        let permissions = fs::metadata(root.join(SOURCE)).unwrap().permissions();
         let old_index = fs::read(root.join(".git/index")).unwrap();
         assert!(
             resolve(&project, SOURCE, &input, || {
@@ -474,6 +487,11 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(root.join(SOURCE)).unwrap(), original);
+        assert_eq!(
+            fs::metadata(root.join(SOURCE)).unwrap().permissions(),
+            permissions
+        );
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), old_index);
         let input = Resolution {
             version: inspect(&project, SOURCE).unwrap().version,
             ..input
@@ -499,6 +517,36 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(backup.path()).unwrap(), original);
         assert_eq!(fs::read(root.join(".git/index")).unwrap(), old_index);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_keeps_a_concurrent_permission_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, project, input) = fixture();
+        let path = temp.path().join(SOURCE);
+        let original = fs::read(&path).unwrap();
+        let changed_mode = fs::metadata(&path).unwrap().permissions().mode() ^ 0o100;
+        let result = resolve(&project, SOURCE, &input, || {
+            fs::set_permissions(&path, fs::Permissions::from_mode(changed_mode)).unwrap();
+            Err(STALE.into())
+        });
+        assert_eq!(result.unwrap_err(), RECOVERY);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode(),
+            changed_mode
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), input.text);
+        assert!(
+            fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".nodal-doc-")
+                    && fs::read(entry.path()).unwrap() == original)
+        );
     }
 
     #[test]

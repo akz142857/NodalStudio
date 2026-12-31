@@ -154,6 +154,28 @@ it("reloads the selected thread on return, rejects resolution and never stores t
   await expect(validateRoundAttachments([returned.attachment], api, target)).rejects.toThrow("stale");
 });
 
+it("restores unrelated drafts but prevents dispatching a superseded batch from the queue", async () => {
+  const other = { ...check, runId: "124", name: "Build" };
+  vi.mocked(githubGetTaskDetail).mockResolvedValue({ ...detail, checks: [check, other] });
+  const draft = await preparePrFix(context, request, labels, valid);
+  const first = readRounds()[0];
+  const separate = await preparePrFix(context, { ...request, feedback: [ciFeedback(other)] }, labels, valid);
+  expect((await restoreFixDraft(context, first, valid, labels.lead)).attachment).toEqual(draft.attachment);
+  await validateRoundAttachments([draft.attachment, separate.attachment], api, target);
+  const replacement = await preparePrFix(context, request, labels, valid);
+  await expect(restoreFixDraft(context, first, valid, labels.lead)).rejects.toThrow("stale");
+  await expect(validateRoundAttachments([draft.attachment], api, target)).rejects.toThrow("stale");
+  await validateRoundAttachments([replacement.attachment, separate.attachment], api, target);
+  render(<QueryClientProvider client={new QueryClient()}><CodeRoundAccess context={context} tasks={[]}
+    projectPath="/work" watchKey="v" onCopy={vi.fn()} onSend={vi.fn()} /></QueryClientProvider>);
+  fireEvent.click(screen.getByText("Review fixes"));
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: first.id } });
+  expect(screen.getByText("Continued in a newer round")).toBeVisible();
+  expect(screen.queryByText("Restore Agent draft")).toBeNull();
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: separate.attachment.meta.roundId } });
+  expect(screen.getByText("Restore Agent draft")).toBeVisible();
+});
+
 it("reconstructs an unsent draft by ID and rechecks an unbound checkout on the actual turn", async () => {
   const draft = await preparePrFix(context, request, labels, valid);
   const [saved] = readRounds(true);

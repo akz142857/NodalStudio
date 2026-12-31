@@ -1,13 +1,11 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CompareWithDisk, type CompareCopy } from "./CodeDiskComparison";
 import { useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
-import { protectClose } from "../../platform/docs";
-import { useUpdateBlocker } from "../../platform/update-guard";
 import { workspaceGeneration } from "../../platform/workspace-storage";
 import type { WorkspaceNotificationMessage } from "../WorkspaceNotification";
 import { CodeRecoveryCopy, flushCodeRecovery, pendingDraft, recoveryFailed, subscribeRecovery, type Draft } from "./code-recovery";
-import { useCodeWorkGuard } from "./code-project-change";
+import { useCodeExitGuard } from "./use-code-exit-guard";
 import type { CodeEditStore } from "./code-edit-store";
 
 export function useCodeProtection({ api, scope, projectId, drafts, store, failed, notice, closeSaved, pendingConflict }: {
@@ -29,7 +27,6 @@ export function useCodeProtection({ api, scope, projectId, drafts, store, failed
   const mounted = useRef(false);
   const hasDrafts = Array.from(drafts.values()).some(pendingDraft);
   const pending = hasDrafts || Boolean(store?.pending) || saving || Boolean(pendingConflict);
-  const warn = useEffectEvent(() => notice({ text: t("codeReview.edit.pending"), tone: "warning" }));
   const storageFailure = useSyncExternalStore(subscribeRecovery, recoveryFailed);
   const copies = useRef(new Map<string, CodeRecoveryCopy>());
   const previous = useRef(drafts);
@@ -52,8 +49,7 @@ export function useCodeProtection({ api, scope, projectId, drafts, store, failed
     }
     previous.current = drafts;
   }, [closeSaved, drafts, generation, scope]);
-  useCodeWorkGuard(pending);
-  useUpdateBlocker(t("codeReview.edit.pending"), pending);
+  useCodeExitGuard(pending, () => notice({ text: t("codeReview.edit.pending"), tone: "warning" }));
   useLayoutEffect(() => {
     mounted.current = true;
     window.addEventListener("pagehide", flushCodeRecovery);
@@ -65,24 +61,6 @@ export function useCodeProtection({ api, scope, projectId, drafts, store, failed
       flushCodeRecovery();
     };
   }, []);
-  useEffect(() => {
-    if (!pending) return;
-    const stop = protectClose(() => {
-      flushCodeRecovery();
-      window.dispatchEvent(new Event("nodalstudio:code-pending"));
-      warn();
-    });
-    const guard = (event: BeforeUnloadEvent) => {
-      flushCodeRecovery();
-      event.preventDefault();
-      event.returnValue = true;
-    };
-    window.addEventListener("beforeunload", guard);
-    return () => {
-      stop?.();
-      window.removeEventListener("beforeunload", guard);
-    };
-  }, [pending]);
 
   const saveAs = async (key: string) => {
     const draft = drafts.get(key);
