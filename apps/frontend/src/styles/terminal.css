@@ -2,6 +2,8 @@
 .terminal-workspace {
   --terminal-header-height: var(--ds-workspace-toolbar-height);
 
+  position: relative;
+
   display: flex;
   flex-direction: row;
   width: 100%;
@@ -35,9 +37,29 @@
   min-width: 0;
   min-height: 0;
   background: var(--ds-sidebar);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.terminal-session-details[data-overlay] {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  z-index: 30;
+  max-width: 100%;
+  border-inline-start: 1px solid var(--ds-separator);
+  box-shadow: var(--ds-shadow-floating);
+}
+
+.terminal-session-details > * {
+  flex-shrink: 0;
 }
 
 .terminal-session-details > header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--ds-sidebar);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -50,41 +72,96 @@
 }
 
 .terminal-session-details h2 {
+  flex: auto;
   margin: 0;
   font-size: var(--ds-text-control);
   font-weight: var(--ds-weight-emphasis);
   line-height: 1.25;
 }
 
-.terminal-session-details > :is(dl, p) {
-  min-height: 0;
+.terminal-session-details > :is(dl, p, .terminal-command-history, .terminal-diagnostics-hud) {
   margin: 0;
   padding: var(--ds-space-3);
-  overflow: auto;
   overflow-wrap: anywhere;
+}
+
+.terminal-session-details > dl,
+.terminal-failure dl {
+  display: grid;
+  grid-template-columns: minmax(0, 36%) minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--ds-space-2);
+  font-size: var(--ds-text-caption);
 }
 
 .terminal-session-details dt {
   color: var(--ds-secondary);
-  font-size: var(--ds-text-caption);
 }
 
 .terminal-session-details dd {
-  margin: var(--ds-space-1) 0 var(--ds-space-3);
+  margin: 0;
   user-select: text;
 }
 
-.terminal-details-agent-action {
-  padding: 0 var(--ds-space-3) var(--ds-space-3);
+.terminal-failure {
+  display: grid;
+  gap: var(--ds-space-2);
+  padding: var(--ds-space-3);
+  background: var(--ds-surface);
+  border-bottom: 1px solid var(--ds-separator);
+  font-size: var(--ds-text-caption);
+  overflow-wrap: anywhere;
 }
 
-.terminal-details-agent-action button {
-  width: 100%;
+.terminal-failure header {
+  display: flex;
+  gap: var(--ds-space-2);
+  align-items: center;
+}
+
+.terminal-failure h3 {
+  flex: auto;
+  font-size: var(--ds-text-control);
+  font-weight: var(--ds-weight-emphasis);
+  margin: 0;
+}
+
+.terminal-failure dl,
+.terminal-failure p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.terminal-failure p {
+  color: var(--ds-secondary);
+}
+
+.terminal-failure .terminal-failure-directory {
+  color: var(--ds-warning);
+}
+
+.terminal-failure-command {
+  border-inline-start: 2px solid var(--ds-danger);
+  padding: var(--ds-space-2);
+  background: color-mix(in srgb, var(--ds-danger) 6%, transparent);
+  font: var(--ds-text-control) / 1.5 var(--ds-font-mono);
+  white-space: pre-wrap;
+  user-select: text;
+  overflow: auto;
+  max-height: 7.5em;
+}
+
+.terminal-failure:not([data-failed]) .terminal-failure-command {
+  background: var(--ds-subtle);
+  border-inline-start-color: var(--ds-accent);
+}
+
+.terminal-failure > button {
   justify-content: center;
   gap: var(--ds-space-2);
 }
 
-.terminal-details-agent-action svg {
+.terminal-failure > button svg {
   width: 14px;
   height: 14px;
   flex: none;
@@ -742,7 +819,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 .terminal-tab[data-unread="true"]:not([data-active="true"]) .terminal-tab-label,
 .terminal-tab[data-unread="true"]:not([data-active="true"]) .terminal-tab-icon {
-  color: var(--ds-success);
+  color: var(--ds-positive);
 }
 
 .terminal-tab-attention-dot {
@@ -758,7 +835,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   width: 6px;
   height: 6px;
   border-radius: var(--ds-radius-pill);
-  background: var(--ds-success);
+  background: var(--ds-positive);
   flex: none;
 }
 
@@ -1265,7 +1342,9 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 /* Single Terminal Pane */
 .terminal-pane {
-  --terminal-identity-height: 27px;
+  --terminal-identity-height: 30px;
+
+  container: terminal-pane / inline-size;
 
   position: relative;
   display: flex;
@@ -1304,17 +1383,85 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
   text-overflow: ellipsis;
 }
 
-.terminal-pane-identity bdi {
-  flex: 1 0 50%;
+.terminal-pane-identity bdi:first-of-type {
   color: var(--ds-text);
+  flex: 0 1 auto;
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.terminal-pane-identity .terminal-pane-path {
+  flex: 1 3 34%;
+  font-family: var(--ds-font-mono);
 }
 
 .terminal-pane[data-active] .terminal-pane-identity {
+  background: color-mix(in srgb, var(--ds-accent) 7%, var(--ds-surface));
   box-shadow: inset 2px 0 var(--ds-accent);
 }
 
+.terminal-pane[data-active] .terminal-pane-identity[data-writable="false"] {
+  background: color-mix(in srgb, var(--ds-warning) 8%, var(--ds-surface));
+  box-shadow: inset 2px 0 var(--ds-warning);
+}
+
 .terminal-pane-current {
+  color: var(--ds-accent);
   font-weight: var(--ds-weight-emphasis);
+  flex: none;
+}
+
+.terminal-pane-identity[data-writable="false"] .terminal-pane-current {
+  color: var(--ds-warning);
+}
+
+.terminal-pane-production,
+.terminal-pane-failure {
+  flex: none;
+  padding-inline: var(--ds-space-1);
+  border: 0;
+  border-radius: var(--ds-radius-small);
+  background: color-mix(in srgb, var(--ds-danger) 11%, transparent);
+  color: var(--ds-danger);
+  font-size: var(--ds-text-caption);
+  font-weight: var(--ds-weight-emphasis);
+}
+
+.terminal-pane-failure {
+  cursor: pointer;
+  font-family: var(--ds-font-mono);
+}
+
+.terminal-pane-failure:hover {
+  text-decoration: underline;
+}
+
+.terminal-pane-conn-badge[data-state="active"]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-inline-end: var(--ds-space-1);
+  background: var(--ds-positive);
+  vertical-align: middle;
+}
+
+.terminal-pane-conn-badge[data-state="active"] {
+  color: var(--ds-positive);
+  background: transparent;
+}
+
+@container terminal-pane (width < 460px) {
+  .terminal-pane-identity { gap: var(--ds-space-1); }
+  .terminal-pane-rtt-badge { display: none; }
+}
+
+@container terminal-pane (width < 360px) {
+  .terminal-pane-identity .terminal-pane-path { display: none; }
+}
+
+@container terminal-pane (width < 260px) {
+  .terminal-pane-identity :is(svg, .terminal-pane-current, .terminal-pane-conn-badge[data-state="active"]) { display: none; }
 }
 
 .terminal-pane-conn-badge {
@@ -1709,31 +1856,35 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 /* Find Bar */
 .terminal-find-bar {
-  position: absolute;
-  top: var(--ds-space-2);
-  right: var(--ds-space-3);
-  z-index: 20;
-  display: flex;
-  flex-wrap: wrap;
-  width: max-content;
-  max-width: calc(100% - 2 * var(--ds-space-3));
-  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto repeat(6, 26px);
   align-items: center;
+  flex: none;
   gap: 4px;
   padding: 4px 6px;
-  border: 1px solid var(--ds-border);
-  border-radius: var(--ds-radius-menu);
+  border-bottom: 1px solid var(--ds-separator);
   background: var(--ds-surface);
-  box-shadow: var(--ds-shadow-floating);
 }
 
-.terminal-pane:has(> .terminal-pane-identity) > .terminal-find-bar {
-  top: calc(var(--terminal-identity-height) + var(--ds-space-2));
+.terminal-find-bar > button:first-of-type { grid-column: 3; }
+
+@container terminal-pane (width < 410px) {
+  .terminal-find-bar {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 2px;
+    padding-inline: 3px;
+  }
+
+  .terminal-find-bar .terminal-find-input { grid-column: span 4; }
+  .terminal-find-bar .terminal-find-input:only-of-type:not(:has(+ .terminal-find-count)) { grid-column: span 6; }
+  .terminal-find-bar .terminal-find-count { grid-column: span 2; }
+  .terminal-find-bar > button:first-of-type { grid-column: 1; }
+  .terminal-find-bar > button { min-width: 0; padding: 0; }
 }
 
 .terminal-find-input {
-  flex: 1 1 180px;
-  width: 180px;
+  width: 100%;
+  box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
   min-height: 0;
@@ -1754,6 +1905,9 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .terminal-find-count {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 0 4px;
   color: var(--ds-tertiary);
   font-size: var(--ds-text-caption);
@@ -3318,7 +3472,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .terminal-pane-rtt-badge[data-tier="good"] {
-  color: var(--ds-success);
+  color: var(--ds-positive);
 }
 
 .terminal-pane-rtt-badge[data-tier="warn"] {
@@ -3389,7 +3543,7 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 }
 
 .terminal-hostkey-box[data-status="verified"] {
-  border-color: color-mix(in srgb, var(--ds-success) 45%, var(--ds-border));
+  border-color: color-mix(in srgb, var(--ds-positive) 45%, var(--ds-border));
 }
 
 .terminal-quick-drawer {
@@ -5952,4 +6106,20 @@ button.terminal-menu-item[data-danger="true"]:focus-visible:not(:disabled) .term
 
 .ops-agent-success {
   color: var(--ds-positive);
+}
+
+/* Keep the failure bar in the host padding, outside the first character cell. */
+.terminal-command-failure {
+  min-inline-size: 100%;
+  background: color-mix(in srgb, var(--ds-danger) 8%, transparent);
+  pointer-events: none;
+}
+
+.terminal-command-failure::before {
+  content: "";
+  position: absolute;
+  inset-block: 1px;
+  inset-inline-start: -3px;
+  border-inline-start: 2px solid var(--ds-danger);
+  border-radius: var(--ds-radius-pill);
 }

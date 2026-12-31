@@ -139,6 +139,10 @@ pub(crate) struct SshHostProfile {
     pub auto_connect_tunnels: bool,
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
+    /// Local, explicit consent for a fresh interactive shell after network loss.
+    /// The legacy `auto_reconnect` setting only controls background tunnels.
+    #[serde(default)]
+    pub auto_reconnect_shell: bool,
     #[serde(default)]
     pub notify_on_status_change: bool,
     #[serde(default)]
@@ -406,6 +410,11 @@ impl OpsCatalog {
         let local_known_hosts = existing.and_then(|item| item.known_hosts_path.clone());
         profile.private_key_path = local_key_path;
         profile.known_hosts_path = local_known_hosts;
+        profile.auto_reconnect_shell = !disable_auto_connect
+            && !clear_credentials
+            && existing.is_some_and(|item| {
+                item.auto_reconnect_shell && super::same_ssh_endpoint(item, &profile)
+            });
         if disable_auto_connect {
             profile.auto_connect_tunnels = false;
         }

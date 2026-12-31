@@ -6,7 +6,7 @@ import { NewPipelineTaskSheet } from "./NewPipelineTaskSheet";
 import { DOCS_CONTEXT_LIMIT } from "../docs/sources";
 import { useDocSuggestions } from "./use-doc-suggestions";
 import { checkDocs, snapshotDoc, type DocSource, type DocTaskReturnTarget, DocsContext } from "../docs/handoff";
-import { HandoffReview } from "./HandoffReview";
+import { HandoffReview, TerminalEvidenceOrigin } from "./HandoffReview";
 import { readPanelWidth, WORKSPACE_LEFT_WIDTH, writePanelWidth } from "../../design-system/workspace-layout";
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { startTransition, useCallback, useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -553,6 +553,7 @@ export function AgentsWorkspace({
   onOpenInTerminal,
   onOpenSqlInQuery: onOpenWorkspaceSql,
   onRunInTerminal,
+  onRevealTerminalCommand,
   onOpenDatabaseMode,
   onOpenCodeMode,
   onLocateTable: onLocateWorkspaceTable,
@@ -610,6 +611,7 @@ export function AgentsWorkspace({
   onOpenInTerminal?: (target: { cwd?: string; relativePath?: string }) => void;
   onOpenSqlInQuery?: (sql: string, snapshot?: DatabaseSnapshot) => void;
   onRunInTerminal?: (target: { command: string; cwd?: string }) => void;
+  onRevealTerminalCommand?: (paneId: string, commandId: string) => boolean;
   onOpenDatabaseMode?: () => void;
   onOpenCodeMode?: () => void;
   onLocateTable?: (table: AgentTableRef, snapshot?: DatabaseSnapshot) => void;
@@ -7255,6 +7257,8 @@ Task: `
                             {activeAttachments.map((item) => {
                               const isExpanded = expandedAttachmentId === item.id;
                               const trackedReview = item.kind === "code_review_batch" && item.meta.roundId !== undefined;
+                              const source = item.kind === "terminal_command" && item.meta.paneId !== "quick-drawer-pane"
+                                && item.meta.commandId ? { paneId: item.meta.paneId, commandId: item.meta.commandId } : undefined;
                               return (
                                 <div key={item.id} className="agents-composer-attachment-card" data-expanded={isExpanded ? "true" : "false"}>
                                   <div className="agents-composer-attachment-bar">
@@ -7318,6 +7322,18 @@ Task: `
                                   {isExpanded && (
                                     <div className="agents-composer-attachment-preview">
                                       {trackedReview && <small>{t("codeReview.roundEvidence.frozen")}</small>}
+                                      {(item.kind === "terminal_command" || item.kind === "terminal_selection") && (
+                                        <div className="agents-terminal-evidence-origin">
+                                          <TerminalEvidenceOrigin meta={item.meta} />
+                                          {source && onRevealTerminalCommand && (
+                                            <button type="button" className="agents-composer-quote-btn" onClick={() => {
+                                              if (!onRevealTerminalCommand(source.paneId, source.commandId)) {
+                                                showToast(t("terminal.history.sourceUnavailable"), "error");
+                                              }
+                                            }}>{t("terminal.history.revealSource")}</button>
+                                          )}
+                                        </div>
+                                      )}
                                       <textarea
                                         className="agents-composer-attachment-editor"
                                         rows={Math.min(5, Math.max(2, item.excerpt.split("\n", 5).length))}

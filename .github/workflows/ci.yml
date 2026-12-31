@@ -121,6 +121,12 @@ jobs:
       - run: cargo test -p nodalstudio-desktop --features code-extensions --locked --lib 'code_view::'
       - run: cargo test -p nodalstudio-desktop --features mac-app-store --locked --lib 'code_view::extensions::'
       - run: cargo test --workspace --locked
+      - name: Exercise loopback SSH transfers, files, screenshots and forwards
+        run: python3 Scripts/fixtures/ssh-screenshot/check.py
+        timeout-minutes: 5
+      - name: Verify isolated SSH agent integration
+        run: cargo test --locked -p nodalstudio-desktop --lib -- --ignored --exact ops::agent::tests::isolated_agent_round_trip
+        timeout-minutes: 5
 
   # Preserve the existing rust check and fail it if either lane was lost.
   rust:

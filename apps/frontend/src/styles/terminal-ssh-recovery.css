@@ -1,0 +1,47 @@
+.terminal-ssh-previous {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 45%;
+  overflow: auto;
+  color: var(--ds-secondary);
+  background: var(--ds-surface);
+  border-block-end: 1px solid var(--ds-separator);
+  font-size: var(--ds-text-caption);
+  overflow-wrap: anywhere;
+}
+
+.terminal-ssh-previous summary {
+  cursor: pointer;
+  padding: var(--ds-space-1) var(--ds-space-2);
+}
+
+.terminal-ssh-previous-actions,
+.terminal-ssh-countdown,
+.terminal-pane-status-banner.terminal-ssh-status,
+.terminal-ssh-status .terminal-pane-status-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ds-space-1);
+}
+
+.terminal-ssh-previous-actions {
+  padding-inline: var(--ds-space-2);
+}
+
+.terminal-ssh-previous-actions span {
+  flex: 1 1 180px;
+}
+
+.terminal-ssh-previous pre {
+  margin: var(--ds-space-2);
+  color: var(--ds-text);
+  white-space: pre-wrap;
+  user-select: text;
+  unicode-bidi: plaintext;
+}
+
+.terminal-pane-status-banner.terminal-ssh-status {
+  max-height: 80%;
+  overflow: auto;
+}

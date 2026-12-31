@@ -4,11 +4,13 @@ import { Terminal as WorkspaceTerminal } from "@xterm/xterm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen as ui, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
-import { createElement } from "react";
+import { createElement, createRef } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../i18n";
 import type { CodeReviewPlatform } from "../../platform/code-review";
 import type { TerminalPlatform, TerminalStreamEvent } from "../../platform/terminal";
+import { formatAttachmentsForPrompt } from "../agents/agent-draft-attachments";
+import { mergeAttachments } from "../agents/agent-handoff";
 import type { TerminalCodeNavigation } from "./TerminalPane";
 import { TerminalWorkspace, type TerminalWorkspaceProps } from "./TerminalWorkspace";
 import { clearSavedTerminalWorkspaceLayout } from "./terminal-persistence";
@@ -449,12 +451,14 @@ function TerminalWorkspaceHarness(props: TerminalWorkspaceProps) {
 }
 
 async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
-  verifyCursor = false, suggestInlineAiCommand, classifyCommand, sessionKind = "local",
+  verifyCursor = false, previewInlineAiCommand, suggestInlineAiCommand, classifyCommand, sessionKind = "local", onSendAttachmentToAgent,
 }: {
   verifyCursor?: boolean;
   classifyCommand?: TerminalPlatform["classifyCommand"];
+  previewInlineAiCommand?: TerminalPlatform["previewInlineAiCommand"];
   suggestInlineAiCommand?: TerminalPlatform["suggestInlineAiCommand"];
   sessionKind?: "local" | "ssh";
+  onSendAttachmentToAgent?: TerminalWorkspaceProps["onSendAttachmentToAgent"];
 } = {}) {
   configureTerminalTestEnvironment(true);
   vi.stubGlobal("OffscreenCanvas", undefined);
@@ -470,7 +474,8 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
   const spawn = vi.fn<TerminalPlatform["spawn"]>((_, onEvent) => {
     stream = onEvent;
     const index = terminalOpen.mock.contexts.length;
-    return Promise.resolve({ sessionId: index === 1 ? "running-cli" : `pane-${index}`, shellName: "zsh", initialCwd: "/project", pid: 1000, sessionKind });
+    return Promise.resolve({ sessionId: index === 1 ? "running-cli" : `pane-${index}`,
+      shellName: sessionKind === "ssh" ? "Staging Alias" : "zsh", initialCwd: "/project", pid: 1000, sessionKind });
   });
   const writeToPty = vi.fn<TerminalPlatform["write"]>().mockResolvedValue(undefined);
   const writeClipboardText = vi.fn<NonNullable<TerminalPlatform["writeClipboardText"]>>().mockResolvedValue(undefined);
@@ -494,6 +499,7 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
     openUrl,
     openLocalPath,
     resolveLocalPath,
+    previewInlineAiCommand,
     suggestInlineAiCommand,
     classifyCommand,
     getCwd: vi.fn<TerminalPlatform["getCwd"]>().mockResolvedValue("/project"),
@@ -514,8 +520,9 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
     document.head.append(styles);
     onTestFinished(() => styles.remove());
   }
+  const reveal = createRef<(paneId: string, commandId: string) => boolean>();
   const workspace = (detailsOpen: boolean) => createElement(QueryClientProvider, { client: queryClient, children: createElement(TerminalWorkspaceHarness, {
-    api, visible: true, detailsOpen, codeReview: { file }, codeNavigation: { projectId: "project", resolve, open: openInCode },
+    api, visible: true, detailsOpen, revealCommandRef: reveal, onSendAttachmentToAgent, codeReview: { file }, codeNavigation: { projectId: "project", resolve, open: openInCode },
   }) });
   const { unmount, rerender } = render(workspace(false));
   const details = (open: boolean) => rerender(workspace(open));
@@ -528,7 +535,8 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
   act(() => term.resize(28, 10));
   const write = (text: string) => act(async () => {
     stream?.({ kind: "data", bytes: Array.from(new TextEncoder().encode(text)) });
-    await new Promise<void>((done) => term.write("", done));
+    const current = terminalOpen.mock.contexts.at(-1) as WorkspaceTerminal;
+    await new Promise<void>((done) => current.write("", done));
   });
   const isAlternate = buffer === "alternate";
   await write(`${osc133("A")}project> cli\r\n${osc7("localhost/project/analysis")}${osc133("C")}${isAlternate ? "\x1b[?1049h" : "history\r\n".repeat(20)}\x1b[?1000h\x1b[?1006h`);
@@ -562,7 +570,7 @@ async function openLiveTerminal(buffer: "normal" | "alternate" = "normal", {
     if (verifyCursor) expect(getComputedStyle(element).cursor).not.toBe("pointer");
   };
 
-  return { term, details, terminals: terminalOpen.mock.contexts, element, write, pointAt, click, hover, release, openUrl, openLocalPath, resolveLocalPath, openInCode, file, spawn, kill, writeToPty, writeClipboardText };
+  return { term, details, reveal, terminals: terminalOpen.mock.contexts, element, write, pointAt, click, hover, release, openUrl, openLocalPath, resolveLocalPath, openInCode, file, spawn, kill, writeToPty, writeClipboardText };
 }
 
 const programSelection = (text: string) => `\x1b]52;c;${btoa(String.fromCharCode(...new TextEncoder().encode(text)))}\x07`;
@@ -816,6 +824,42 @@ describe("terminal input boundaries", () => {
     expect(writes()).toEqual([["pane-2", "one\rtwo"], ["pane-2", "\r"]]);
   });
 
+  it("preserves a draft at a secondary prompt until the next primary prompt", async () => {
+    const { active, chip, writes } = await setup();
+    await act(() => { commitText(active.textarea!, "echo partial"); return Promise.resolve(); });
+    await act(() => new Promise<void>(done => active.write("\r\n" + osc133("A;k=s") + "continue> ", done)));
+    chip();
+    expect(await ui.findByText(/draft present/)).toBeVisible();
+    expect(writes()).toEqual([["running-cli", "echo partial"]]);
+    fireEvent.click(ui.getByRole("button", { name: "Cancel" }));
+    await act(() => new Promise<void>(done => active.write("\r\n" + osc133("A") + "project> ", done)));
+    chip();
+    await waitFor(() => expect(writes().at(-1)).toEqual(["running-cli", "echo test\r"]));
+  });
+
+  it.each(["prompt", "edit", "sensitive"] as const)("checks the next line after a fast integrated shell response (%s)", async (mode) => {
+    const { active, writes, writeToPty } = await setup();
+    let finish!: () => void;
+    writeToPty.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    await act(async () => {
+      fireEvent.paste(active.textarea!, { clipboardData: { getData: () => "echo one\necho two", items: [], files: [] } });
+      await Promise.resolve();
+    });
+    const line = ui.getByRole("button", { name: "Send line by line" });
+    await waitFor(() => expect(line).toBeEnabled());
+    fireEvent.click(line);
+    await waitFor(() => expect(writes()).toEqual([["running-cli", "echo one\r"]]));
+    // The first program can finish and print the next prompt before the write ACK.
+    const prompt = mode === "sensitive" ? "Password: " : "project> ";
+    await act(() => new Promise<void>(done => active.write(
+      osc133("C") + "one\r\n" + osc133("D;0") + osc133("A") + prompt, done)));
+    if (mode === "edit") act(() => commitText(active.textarea!, "manual"));
+    await act(async () => { finish(); await new Promise(resolve => setTimeout(resolve, 150)); });
+    const expected = [["running-cli", "echo one\r"]];
+    if (mode !== "sensitive") expected.push(["running-cli", mode === "edit" ? "manual" : "echo two"]);
+    expect(writes()).toEqual(expected);
+  });
+
   it("stops a slow line sender when the user leaves the pane before the first ACK", async () => {
     const { active, writes, writeToPty, spawn } = await setup();
     let finish!: () => void;
@@ -866,16 +910,49 @@ describe("terminal input boundaries", () => {
   });
 });
 
+it("keeps an inline AI insertion and the next Return in its original pane during broadcast", async () => {
+  const { term, spawn, terminals, writeToPty } = await openLiveTerminal("normal", {
+    previewInlineAiCommand: ({ prompt }) => Promise.resolve({
+      origin: "https://fixture.example", model: "fixture", userPrompt: prompt, reviewKey: "confirmed",
+    }),
+    suggestInlineAiCommand: () => Promise.resolve({
+      command: "pwd", explanation: "Print the working directory", model: "fixture",
+      risk: { level: "readOnly", requiresExplicitConfirmation: false, reasons: [], categories: [] },
+    }),
+  });
+  fireEvent.keyDown(term.textarea!, { key: "d", code: "KeyD", keyCode: 68, metaKey: true });
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+  fireEvent.click(ui.getByRole("button", { name: /Toggle Broadcast Sync/ }));
+  const active = terminals.at(-1) as WorkspaceTerminal;
+  act(() => key(active.textarea!, "keydown", "i", 73, { metaKey: true }));
+  fireEvent.change(await ui.findByRole("textbox", { name: /Describe a command/ }), { target: { value: "Show my directory" } });
+  fireEvent.click(ui.getByRole("button", { name: "Preview request" }));
+  fireEvent.click(await ui.findByRole("button", { name: "Generate" }));
+  writeToPty.mockClear();
+  fireEvent.click(await ui.findByRole("button", { name: "Insert in terminal" }));
+  expect(await ui.findByText("Isolated (not syncing)")).toBeVisible();
+  fireEvent.keyDown(active.textarea!, { key: "Enter", keyCode: 13 });
+  await act(() => Promise.resolve());
+  expect(writeToPty.mock.calls.map(([session, data]) =>
+    [session, typeof data === "string" ? data : new TextDecoder().decode(data)])).toEqual([["pane-2", "pwd"], ["pane-2", "\r"]]);
+});
+
 it("runs an inline AI command only into the original terminal at a confirmed empty prompt", async () => {
   const suggest = vi.fn<NonNullable<TerminalPlatform["suggestInlineAiCommand"]>>().mockResolvedValue({
     command: "pwd", explanation: "Print the working directory", model: "fixture",
     risk: { level: "readOnly", requiresExplicitConfirmation: false, reasons: [], categories: [] },
   });
-  const { term, write, writeToPty } = await openLiveTerminal("normal", { suggestInlineAiCommand: suggest });
+  const { term, write, writeToPty } = await openLiveTerminal("normal", {
+    previewInlineAiCommand: ({ prompt }) => Promise.resolve({
+      origin: "https://fixture.example", model: "fixture", userPrompt: prompt, reviewKey: "confirmed",
+    }),
+    suggestInlineAiCommand: suggest,
+  });
   act(() => key(term.textarea!, "keydown", "i", 73, { metaKey: true }));
   const prompt = await ui.findByRole("textbox", { name: /Describe a command/ });
   fireEvent.change(prompt, { target: { value: "Show my directory" } });
-  fireEvent.click(ui.getByRole("button", { name: "Generate" }));
+  fireEvent.click(ui.getByRole("button", { name: "Preview request" }));
+  fireEvent.click(await ui.findByRole("button", { name: "Generate" }));
   const run = await ui.findByRole("button", { name: "Run" });
   const writes = writeToPty.mock.calls.length;
   fireEvent.click(run);
@@ -1008,6 +1085,146 @@ async function openHistory() {
   return { history, onExit, term, write };
 }
 
+it("attaches an SSH failure at its original directory after cd, never routing it to a local checkout", async () => {
+  const send = vi.fn<NonNullable<TerminalWorkspaceProps["onSendAttachmentToAgent"]>>();
+  const { term, write, details, element, pointAt, resolveLocalPath } =
+    await openLiveTerminal("normal", { sessionKind: "ssh", onSendAttachmentToAgent: send });
+  await write(`\x1b[?1000l\x1b[?1006l${osc133("D;0")}${osc133("A")}$ pnpm test\r\n` +
+    `${osc7("server.test/srv/A")}${osc133("C;cmd=pnpm%20test")}FAIL src/test.ts:12\r\n${osc133("D;1")}` +
+    `${osc133("A")}$ cd /srv/B\r\n${osc7("server.test/srv/A")}${osc133("C;cmd=cd%20/srv/B")}${osc133("D;0")}` +
+    `${osc7("server.test/srv/B")}${osc133("A")}$ inspect\r\n${osc7("server.test/srv/B")}${osc133("C;cmd=inspect")}next output\r\n${osc133("D;0")}`);
+  details(true);
+  const row = (await ui.findByText("pnpm test", { selector: ".terminal-command-history-label" })).closest("li")!;
+  fireEvent.click(within(row).getByRole("button", { name: "Debug Command Output with Agent" }));
+  const payload = send.mock.calls[0][0];
+  expect(payload.cwd).toBeUndefined();
+  const failure = payload.attachment!;
+  expect(failure.meta).toMatchObject({ isRemote: true, cwd: "/srv/A", sshHostName: "Staging Alias",
+    commandText: "pnpm test", exitCode: 1 });
+  expect(failure.meta.startedAt).toBeTypeOf("string");
+  expect(failure.excerpt).toBe("FAIL src/test.ts:12");
+  expect(formatAttachmentsForPrompt([failure])).not.toMatch(/Staging Alias|\/srv\/B/);
+
+  fireEvent.contextMenu(element, pointAt("FAIL src"));
+  fireEvent.click(await ui.findByText("Add Command to Agent Draft"));
+  expect(send.mock.calls[1][0]).toMatchObject({ attachment: { id: failure.id }, switchToWorkspace: false });
+  expect(send.mock.calls[1][0].cwd).toBeUndefined();
+  expect(resolveLocalPath).not.toHaveBeenCalled();
+
+  const nextRow = term.buffer.active.baseY + term.buffer.active.cursorY - 1;
+  act(() => term.select(0, nextRow, 11));
+  act(() => key(term.textarea!, "keydown", "i", 73, { metaKey: true }));
+  const prompt = await ui.findByRole("textbox", { name: /Describe a command/ });
+  fireEvent.change(prompt, { target: { value: "Compare" } });
+  fireEvent.click(ui.getByRole("button", { name: "Include latest error" }));
+  fireEvent.click(ui.getByRole("button", { name: "Include selection" }));
+  fireEvent.click(ui.getByRole("button", { name: "Continue in Agents" }));
+  expect(send.mock.calls[2][0]).toMatchObject({
+    prompt: "Compare",
+    attachment: { id: failure.id, meta: { cwd: "/srv/A", exitCode: 1 } },
+    additionalAttachment: { kind: "terminal_selection", excerpt: "next output", meta: { cwd: "/srv/B" } },
+  });
+  expect(send.mock.calls[2][0].cwd).toBeUndefined();
+  expect(ui.getByText(/The current directory has changed/)).toBeVisible();
+  fireEvent.click(ui.getByRole("button", { name: "Review agent draft" }));
+  expect(send.mock.calls[3][0]).toMatchObject({ attachment: { id: failure.id }, switchToWorkspace: true });
+  expect(send.mock.calls[3][0].cwd).toBeUndefined();
+});
+
+it("keeps unknown SSH origins unknown and distinguishes equal command numbers across reconnects", async () => {
+  const send = vi.fn<NonNullable<TerminalWorkspaceProps["onSendAttachmentToAgent"]>>();
+  const { details, write, spawn, reveal, writeToPty } = await openLiveTerminal("normal", { sessionKind: "ssh", onSendAttachmentToAgent: send });
+  details(true);
+  const sendFailure = async (text: string) => {
+    await write(`${osc133("D;0")}${osc133("A")}$ verify\r\n${osc133("C;cmd=verify")}` +
+      `${osc7("localhost/late")}${text}\r\n${osc133("D;2")}${osc7("localhost/current")}${osc133("A")}`);
+    const row = (await ui.findByText("verify", { selector: ".terminal-command-history-label" })).closest("li")!;
+    fireEvent.click(within(row).getByRole("button", { name: "Debug Command Output with Agent" }));
+    return send.mock.calls.at(-1)![0].attachment!;
+  };
+  const first = await sendFailure("first output");
+  if (first.kind !== "terminal_command") throw new Error("Expected command evidence");
+  const revealFirst = () => reveal.current!(first.meta.paneId, first.meta.commandId!);
+  const writes = writeToPty.mock.calls.length;
+  act(() => { expect(revealFirst()).toBe(true); });
+  expect(writeToPty).toHaveBeenCalledTimes(writes);
+  expect(first.meta.cwd).toBeUndefined();
+  expect(formatAttachmentsForPrompt([first])).toContain("Source: SSH (remote)");
+  expect(formatAttachmentsForPrompt([first])).toContain("Remote Directory: unknown");
+  act(() => spawn.mock.calls[0][1]({ kind: "exit", exitCode: 255 }));
+  fireEvent.click(await ui.findByRole("button", { name: "Reconnect" }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+  await write(`${osc133("A")}$ cli\r\n${osc133("C")}opened again\r\n`);
+  const second = await sendFailure("second output");
+  act(() => { expect(revealFirst()).toBe(false); });
+  expect(second.meta.paneId).toBe(first.meta.paneId);
+  expect(second.meta.commandId).not.toBe(first.meta.commandId);
+  expect(mergeAttachments([first], [first, second])?.map(item => item.excerpt)).toEqual(["first output", "second output"]);
+});
+
+it("returns to the exact failed command across tabs without replaying it", async () => {
+  const send = vi.fn<NonNullable<TerminalWorkspaceProps["onSendAttachmentToAgent"]>>();
+  const { details, write, spawn, reveal, writeToPty, kill } = await openLiveTerminal("normal", { onSendAttachmentToAgent: send });
+  await write(`${osc133("D;0")}${osc133("A")}$ first\r\n${osc133("C;cmd=first")}old failure\r\n${osc133("D;1")}`);
+  details(true);
+  fireEvent.click(await ui.findByRole("button", { name: "Review agent draft" }));
+  const source = send.mock.calls[0][0].attachment!;
+  if (source.kind !== "terminal_command") throw new Error("Expected command evidence");
+  await write(`${osc133("A")}$ second\r\n${osc133("C;cmd=second")}new failure\r\n${osc133("D;2")}`);
+  const card = await ui.findByRole("region", { name: "Failed command" });
+  await waitFor(() => expect(card).toHaveTextContent("second"));
+  const original = ui.getByRole("tab");
+  fireEvent.click(ui.getByRole("button", { name: "New Terminal" }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+  const writes = writeToPty.mock.calls.length;
+  act(() => { expect(reveal.current!(source.meta.paneId, "missing")).toBe(false); });
+  expect(original).toHaveAttribute("aria-selected", "false");
+  act(() => { expect(reveal.current!(source.meta.paneId, source.meta.commandId!)).toBe(true); });
+  expect(original).toHaveAttribute("aria-selected", "true");
+  expect(await ui.findByRole("region", { name: "Failed command" })).toHaveTextContent("first");
+  expect(writeToPty).toHaveBeenCalledTimes(writes);
+  expect(kill).not.toHaveBeenCalled();
+});
+
+it("marks only failed prompts without selecting, scrolling, or submitting anything", async () => {
+  const { history, term, write } = await openHistory();
+  const input = vi.fn();
+  term.onData(input);
+  const add = vi.spyOn(term, "registerDecoration");
+  try {
+    await write(`${osc133("A")}$ ok\r\n${osc133("C")}success\r\n${osc133("D;0")}`);
+    term.select(0, 1, 7);
+    await write(`${osc133("A")}$ test\r\n${osc133("C")}error\r\n${osc133("D;1")}`);
+    await write(`${osc133("A")}$ unknown\r\n${osc133("C")}done\r\n${osc133("D")}`);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls[0][0].marker.line).toBe(2);
+    expect(add.mock.calls[0][0].layer).toBe("bottom");
+    const selector = ".terminal-command-failure";
+    await waitFor(() => expect(term.element?.querySelector(selector)).toHaveAttribute("aria-hidden", "true"));
+    expect(term.getSelection()).toBe("success");
+    expect(term.buffer.active.viewportY).toBe(0);
+    expect(history.selectedCommand()).toBeUndefined();
+    expect(input).not.toHaveBeenCalled();
+    history.clear();
+    expect(term.element?.querySelector(selector)).toBeNull();
+  } finally { term.dispose(); }
+});
+
+it("caps failure decorations independently of command history and retires them with scrollback", async () => {
+  const { history, term, write } = await openHistory();
+  const add = vi.spyOn(term, "registerDecoration");
+  try {
+    await write((osc133("A") + "$ bad\r\n" + osc133("C") + "failure\r\n" + osc133("D;2")).repeat(24));
+    const marks = add.mock.results.flatMap(result => result.type === "return" && result.value ? [result.value] : []);
+    expect(marks).toHaveLength(24);
+    expect(marks.filter(mark => !mark.isDisposed)).toHaveLength(12);
+    expect(history.listCommands()).toHaveLength(24);
+    expect(history.readCommandOutput(history.listCommands()[0].id).ok).toBe(true);
+    await write("scroll\r\n".repeat(1100));
+    expect(marks.every(mark => mark.isDisposed)).toBe(true);
+  } finally { term.dispose(); }
+});
+
 it("uses the command directory for historical locations and skips remote or changed directories", async () => {
   const { history, onExit, term, write } = await openHistory();
   try {
@@ -1078,6 +1295,60 @@ it("extracts bounded head+tail command output in O(maxChars) while omitting midd
       expect(bounded.text).toContain("lines omitted");
       expect(bounded.text).not.toContain("middle noise line 600");
     }
+  } finally { term.dispose(); }
+});
+
+it("preserves output fitting a small budget and counts the omission marker against the limit", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    const head = "first output";
+    const output = head + "\nlast";
+    await write(osc133("A") + "build\r\n" + osc133("C") + head + "\r\nlast" + osc133("D;0"));
+    const id = history.latestCommand()!.id;
+    expect(history.readCommandOutput(id, { maxChars: output.length })).toMatchObject({ ok: true, text: output });
+    const short = history.readCommandOutput(id, { maxChars: output.length - 1 });
+    if (!short.ok) throw Error(short.reason);
+    expect(short.omittedLines).toBeGreaterThan(0);
+    expect(short.text.length).toBeLessThan(output.length);
+    expect(history.copyLastOutput()).toBe(output);
+  } finally { term.dispose(); }
+});
+
+it("attributes selections to output segments without relabeling a command or the next prompt", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    await write(osc133("A") + "build\r\n" + osc7("localhost/A") + osc133("C") +
+      "first" + osc7("localhost/B") + "second" + osc133("D;0") + osc133("A") + "next> ");
+    expect(history.latestCommand()?.cwd).toBe("/A");
+    term.select(5, 1, 6);
+    expect(history.commandForSelection()?.cwd).toBe("/B");
+    term.select(4, 1, 2);
+    expect(history.commandForSelection()?.cwd).toBeUndefined();
+    term.select(11, 1, 4);
+    expect(history.commandForSelection()).toBeUndefined();
+    term.select(5, 1, 7);
+    expect(history.commandForSelection()).toBeUndefined();
+    expect(history.latestCommand()?.cwd).toBe("/A");
+  } finally { term.dispose(); }
+});
+
+it("bounds repeated wrapped history lookups and remaps frozen rows after reflow and trim", async () => {
+  const { history, term, write } = await openHistory();
+  try {
+    term.options.scrollback = 2000;
+    const output = "a".repeat(term.cols * 30 - 1) + "界尾";
+    await write((osc133("A") + "build\r\n" + osc133("C") + output + osc133("D;0") + "\r\n").repeat(12));
+    const first = history.listCommands()[0];
+    term.select(0, 1, 10);
+    const reads = vi.spyOn(term.buffer.normal, "getLine");
+    expect(history.listCommands().every(c => c.hasLiveOutput)).toBe(true);
+    expect(history.commandForSelection()?.id).toBe(first.id);
+    expect(reads.mock.calls.length).toBeLessThan(150);
+    reads.mockRestore();
+    term.resize(51, 18);
+    expect(history.readCommandOutput(first.id)).toMatchObject({ ok: true, text: output });
+    await write("trim\r\n".repeat(2050));
+    expect(history.readCommandOutput(first.id)).toMatchObject({ ok: false, reason: "evicted" });
   } finally { term.dispose(); }
 });
 
@@ -1551,6 +1822,40 @@ describe("Terminal IME input", () => {
     }
   });
 });
+
+it.runIf(process.env.NODAL_TERMINAL_BENCH)("measures history reads over 128 commands with 96 wrapped rows each", async () => {
+  const { term, history, write } = await openHistory();
+  try {
+    term.options.scrollback = 16_000;
+    const output = "x".repeat(term.cols * 96 - 1);
+    await write((osc133("A") + "$ build\r\n" + osc7("localhost/project") + osc133("C;cmd=build")
+      + output + osc133("D;0") + "\r\n").repeat(128));
+    const commands = history.listCommands();
+    expect(commands.filter(c => c.hasLiveOutput)).toHaveLength(128);
+    term.select(0, 1, 10);
+    expect(history.commandForSelection()?.id).toBe(commands[0].id);
+    const cases: [string, () => number][] = [
+      ["listCommands", () => history.listCommands().length],
+      ["commandForSelection (oldest)", () => history.commandForSelection()!.seq],
+      ["readCommandOutput (1000 chars)", () => {
+        const result = history.readCommandOutput(commands[0].id, { maxChars: 1000 });
+        if (!result.ok) throw Error(result.reason);
+        return result.text.length;
+      }],
+    ];
+    for (const [name, run] of cases) {
+      let sink = run();
+      const samples = Array.from({ length: 9 }, () => {
+        let n = 0;
+        const start = performance.now();
+        do { sink += run(); n++; } while (performance.now() - start < 30);
+        return (performance.now() - start) / n;
+      });
+      process.stdout.write(JSON.stringify({ name, samples, medianMs: [...samples].sort((a, b) => a - b)[4] }) + "\n");
+      expect(sink).toBeGreaterThan(0);
+    }
+  } finally { term.dispose(); }
+}, 60_000);
 
 it.runIf(process.env.NODAL_TERMINAL_BENCH)("measures paste transforms and bounded history", async () => {
   const { collapsePasteToSingleLine, stripTrailingNewlines } = await import("./terminal-clipboard");

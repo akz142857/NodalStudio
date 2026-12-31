@@ -218,6 +218,8 @@ describe("startup workspace restoration", () => {
       const { container } = mount();
       const navigation = within(await screen.findByRole("group", { name: "View mode" }));
       await waitFor(() => expect(navigation.getByRole("button", { name: "Terminal" })).toHaveAttribute("aria-pressed", "true"));
+      // Navigation commits before Suspense resolves the lazy terminal module.
+      await act(async () => { await import("./components/terminal/TerminalWorkspace"); });
       fireEvent.click(await screen.findByRole("button", { name: "New Terminal" }));
       fireEvent.click(screen.getByRole("button", { name: "Split Right" }));
       await waitFor(() => expect(spawn).toHaveBeenCalledTimes(3));

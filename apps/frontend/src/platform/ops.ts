@@ -57,6 +57,8 @@ export interface SshHostProfile {
   pinned: boolean;
   autoConnectTunnels: boolean;
   autoReconnect: boolean;
+  /** Per-device opt-in for interactive SSH shells, independent of tunnel retries. */
+  autoReconnectShell?: boolean;
   notifyOnStatusChange: boolean;
   remoteShellIntegration?: RemoteShellIntegration;
   tunnels: PortForwardRule[];

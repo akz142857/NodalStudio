@@ -28,7 +28,10 @@ export function clampTerminalFontSize(baseFontSize: number, delta: number) {
 
 export function recentTerminalOutput(term: Terminal) {
   const buffer = term.buffer.active;
-  const end = Math.min(buffer.length, buffer.baseY + term.rows);
+  // xterm fills the unused part of a tall viewport with blank rows. Do not
+  // let those rows consume the entire 120-line disconnect snapshot.
+  let end = Math.min(buffer.length, buffer.baseY + term.rows);
+  while (end > buffer.baseY && !buffer.getLine(end - 1)?.translateToString(true)) end--;
   const start = Math.max(0, end - 120);
   const parts: string[] = [];
   for (let row = start; row < end; row++) {

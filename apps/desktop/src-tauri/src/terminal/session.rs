@@ -32,6 +32,7 @@ const MAX_ROWS: u16 = 500;
 #[allow(dead_code)]
 pub(crate) enum TerminalConnectionState {
     Connecting,
+    Unverified,
     Active,
     LinkDown,
     Reconnecting,
@@ -546,7 +547,13 @@ impl PtySession {
                                 if connected {
                                     ssh_active = true;
                                     let _ = emit(TerminalStreamEvent::ConnectionState {
-                                        state: TerminalConnectionState::Active,
+                                        // A PTY can print a password prompt or error before
+                                        // login. Without a private socket we cannot tell.
+                                        state: if ssh_control_socket.is_some() {
+                                            TerminalConnectionState::Active
+                                        } else {
+                                            TerminalConnectionState::Unverified
+                                        },
                                         reason: None,
                                     });
                                 }
@@ -593,12 +600,9 @@ impl PtySession {
 
                 if !consumer_dropped {
                     if is_ssh {
-                        let (conn_state, reason) = if exit_code == Some(255) {
-                            (
-                                TerminalConnectionState::LinkDown,
-                                Some(TerminalDisconnectReason::Network),
-                            )
-                        } else if signal.is_some() {
+                        // OpenSSH also exits 255 for login/host-key errors and remote
+                        // programs can return it deliberately. It cannot prove a drop.
+                        let (conn_state, reason) = if signal.is_some() {
                             (
                                 TerminalConnectionState::LinkDown,
                                 Some(TerminalDisconnectReason::Signal),

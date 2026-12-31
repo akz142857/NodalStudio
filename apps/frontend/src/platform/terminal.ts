@@ -51,6 +51,8 @@ export interface TerminalSpawnInput {
   relativePath?: string;
   shell?: string;
   sshHostId?: string;
+  /** Bind automatic retries to the original native SSH target and jump route. */
+  sshReconnectKey?: string;
   cols: number;
   rows: number;
   env?: Record<string, string>;
@@ -71,6 +73,7 @@ export interface TerminalSpawnResult {
   interruptMode?: TerminalInterruptMode;
   jobControl?: boolean;
   sshChannelAvailable?: boolean;
+  sshReconnectKey?: string;
 }
 
 export interface TerminalRevokeFolderResult {
@@ -124,6 +127,7 @@ export interface TerminalRemoteTransferPlatform {
 
 export type TerminalConnectionState =
   | "connecting"
+  | "unverified"
   | "active"
   | "linkDown"
   | "reconnecting"
@@ -183,6 +187,13 @@ export interface TerminalInlineAiInput {
   isProduction: boolean;
   recentError?: string;
   selection?: string;
+}
+
+export interface TerminalInlineAiPreview {
+  origin: string;
+  model: string;
+  userPrompt: string;
+  reviewKey: string;
 }
 
 export interface TerminalInlineAiSuggestion {
@@ -254,7 +265,9 @@ export interface TerminalPlatform {
   sessionForwards?: SessionForwardPlatform;
   discoverRemotePorts?: (sessionId: string) => Promise<RemoteListeningPort[]>;
   measureSshRtt?: (sessionId: string) => Promise<SshRttSnapshot>;
-  suggestInlineAiCommand?: (input: TerminalInlineAiInput) => Promise<TerminalInlineAiSuggestion>;
+  previewInlineAiCommand?: (input: TerminalInlineAiInput) => Promise<TerminalInlineAiPreview>;
+  cancelInlineAiCommand?: (reviewKey: string) => Promise<void>;
+  suggestInlineAiCommand?: (input: TerminalInlineAiInput, reviewKey: string) => Promise<TerminalInlineAiSuggestion>;
   remoteTransfers?: TerminalRemoteTransferPlatform;
   resolveLocalPath?(sessionId: string, path: string, cwd?: string): Promise<TerminalLocalPath | null>;
   openLocalPath?(sessionId: string, path: string): Promise<void>;

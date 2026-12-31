@@ -18,6 +18,18 @@ describe("P2 terminal modules", () => {
       expect(collectPaneIds(tree!)).toEqual(["p1", "p2", "p3", "p4"]);
     });
 
+    it("keeps the current input target even beyond the 16-pane cap", () => {
+      const store = createTerminalStore();
+      const opened = Array.from({ length: 18 }, () => store.getState().createTab());
+      const tiledId = store.getState().tileOpenTerminals();
+      const { tabs } = store.getState();
+      const tiled = tabs.find(tab => tab.id === tiledId);
+      expect(tiled).toMatchObject({ activePaneId: opened.at(-1)!.paneId });
+      expect(tabs).toHaveLength(3);
+      const ids = tabs.flatMap(tab => tab.kind === "terminal" ? collectPaneIds(tab.root) : []);
+      expect(ids.sort()).toEqual(opened.map(result => result.paneId).sort());
+    });
+
     it("tiles 3 separate open terminal tabs into one tab without changing pane IDs or session IDs", () => {
       const store = createTerminalStore();
       const t1 = store.getState().createTab({ sshHostId: "h1", sshHostName: "web-1" });

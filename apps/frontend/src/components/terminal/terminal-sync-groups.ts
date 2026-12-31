@@ -113,15 +113,20 @@ export function createTerminalSyncGroupsStore() {
     },
 
     removePane(paneId) {
-      set((state) => ({
-        groups: state.groups
-          .map((group) => group.memberPaneIds.includes(paneId) ? {
-            ...group,
-            memberPaneIds: group.memberPaneIds.filter((id) => id !== paneId),
-            isolatedPaneIds: group.isolatedPaneIds.filter((id) => id !== paneId),
-          } : group)
-          .filter((group) => group.memberPaneIds.length > 0),
-      }));
+      const { groups } = get();
+      const owner = groups.find(group => group.memberPaneIds.includes(paneId));
+      if (!owner) return;
+      if (owner.memberPaneIds.length <= 2) {
+        get().disbandGroup(owner.id);
+        return;
+      }
+      set({
+        groups: groups.map(group => group === owner ? {
+          ...group,
+          memberPaneIds: group.memberPaneIds.filter(id => id !== paneId),
+          isolatedPaneIds: group.isolatedPaneIds.filter(id => id !== paneId),
+        } : group),
+      });
     },
 
     toggleGroupEnabled(groupId) {

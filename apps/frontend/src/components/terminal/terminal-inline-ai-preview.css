@@ -1,0 +1,30 @@
+.terminal-inline-ai-preview {
+  display: grid;
+  flex: none;
+  gap: var(--ds-space-2);
+  font-size: var(--ds-text-caption);
+  color: var(--ds-secondary);
+  overflow-wrap: anywhere;
+}
+
+.terminal-inline-ai-destination {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--ds-space-2);
+}
+
+.terminal-inline-ai-destination strong,
+.terminal-inline-ai-destination code,
+.terminal-inline-ai-preview pre {
+  color: var(--ds-text);
+}
+
+.terminal-inline-ai-preview pre {
+  max-block-size: min(15rem, 30vh);
+  overflow: auto;
+}
+
+.terminal-inline-ai-preview button {
+  justify-self: end;
+}

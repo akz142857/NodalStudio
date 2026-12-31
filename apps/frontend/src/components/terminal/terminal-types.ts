@@ -38,6 +38,8 @@ export interface TerminalOpenRequest {
 }
 
 export interface TerminalPaneModel {
+  /** Measured grid cell width in CSS pixels, never persisted. */
+  cellWidth?: number;
   paneId: string;
   sessionId?: string;
   requestedCwd?: string;

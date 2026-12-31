@@ -5,7 +5,17 @@ import { Button } from "../../design-system/Button";
 import { ModalSurface } from "../../design-system/ModalSurface";
 import { useI18n } from "../../i18n";
 import { ActionIcon } from "../ActionIcon";
-import type { AgentDraftAttachment } from "./agent-draft-attachments";
+import type { AgentDraftAttachment, TerminalEvidenceMeta } from "./agent-draft-attachments";
+
+export function TerminalEvidenceOrigin({ meta }: { meta: TerminalEvidenceMeta }) {
+  const { t, formatDate } = useI18n();
+  return <small>
+    {meta.isRemote ? "SSH" : t("terminal.detailsLocalShell")}
+    {meta.isRemote && meta.sshHostName && <> · <bdi title={t("terminal.history.localAlias")}>{meta.sshHostName}</bdi></>}
+    {" · "}<bdi>{meta.cwd || t("terminal.history.unknownDirectory")}</bdi>
+    {meta.startedAt && <> · <time dateTime={meta.startedAt}>{formatDate(meta.startedAt)}</time></>}
+  </small>;
+}
 
 interface Props {
   target: { label: string; worktree?: string | null };
@@ -61,15 +71,12 @@ export function HandoffReview({
           {attachments.length > 8 && <p role="alert">{t("handoff.attachmentsFull")}</p>}
           {attachments.map((item) => {
             const terminal = item.kind === "terminal_command" || item.kind === "terminal_selection";
-            const origin = terminal ? item.meta.cwd : item.kind === "code_review_batch" ? item.meta.worktreePath : null;
+            const origin = item.kind === "code_review_batch" ? item.meta.worktreePath : null;
             return <section key={item.id} className="agents-handoff-evidence">
               <header>
                 <div>
                   <strong>{item.title}</strong>
-                  {(terminal || origin) && <small>
-                    {terminal ? (item.meta.isRemote ? "SSH" : t("terminal.detailsLocalShell")) : null}
-                    {terminal && origin ? " · " : null}{origin}
-                  </small>}
+                  {terminal ? <TerminalEvidenceOrigin meta={item.meta} /> : origin && <small>{origin}</small>}
                   {(item.redactedCount > 0 || item.truncated) && <small>{[
                     item.redactedCount > 0 && t("agentsWorkspace.attachments.redactedBadge", { count: item.redactedCount }),
                     item.truncated && t("agentsWorkspace.attachments.truncatedBadge"),

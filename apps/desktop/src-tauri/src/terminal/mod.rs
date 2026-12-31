@@ -213,6 +213,7 @@ pub(crate) struct TerminalSpawnInput {
     pub relative_path: Option<String>,
     pub shell: Option<String>,
     pub ssh_host_id: Option<Uuid>,
+    pub ssh_reconnect_key: Option<String>,
     pub cols: u16,
     pub rows: u16,
     #[cfg(not(feature = "mac-app-store"))]
@@ -256,6 +257,8 @@ pub(crate) struct TerminalSpawnResult {
     pub interrupt_mode: TerminalInterruptMode,
     pub job_control: bool,
     pub ssh_channel_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_reconnect_key: Option<String>,
 }
 
 #[tauri::command]
@@ -465,6 +468,7 @@ pub(crate) async fn terminal_spawn(
         .map_err(|error| error.to_string())?
         .join("terminal");
 
+    let mut ssh_reconnect_key = None;
     let outcome = if let Some(ssh_host_id) = input.ssh_host_id {
         if let Some(app_state) = app.try_state::<crate::AppState>()
             && crate::effective_settings(&app_state.store, None)
@@ -480,6 +484,9 @@ pub(crate) async fn terminal_spawn(
         }
         let ops = app.state::<OpsState>();
         let (host, all_hosts) = load_host_and_all(&app, &ops, ssh_host_id)?;
+        // Use the very same catalog snapshot for authorization, credentials and argv.
+        ssh_reconnect_key =
+            crate::ops::shell_reconnect_key(&host, &all_hosts, input.ssh_reconnect_key.as_deref())?;
         let prepared = prepare_ssh_host(&host).await?;
         let mut args = build_ssh_base_args(&prepared.profile, &all_hosts, false);
         let control_dir = ssh_channel::configure_master(&mut args);
@@ -737,6 +744,7 @@ pub(crate) async fn terminal_spawn(
         interrupt_mode: outcome.interrupt_mode,
         job_control: outcome.job_control,
         ssh_channel_available: outcome.session.can_open_ssh_channel(),
+        ssh_reconnect_key,
     })
 }
 

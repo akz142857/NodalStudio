@@ -151,6 +151,7 @@ function renderWorkspace(props?: {
   promptRequest?: AgentPromptRequest;
   onConsumePromptRequest?: (id: number) => void;
   onPromptReceipt?: React.ComponentProps<typeof AgentsWorkspace>["onPromptReceipt"];
+  onRevealTerminalCommand?: React.ComponentProps<typeof AgentsWorkspace>["onRevealTerminalCommand"];
   localAdaptationEnabled?: boolean;
   historyPreview?: boolean;
   offlineMode?: boolean;
@@ -182,6 +183,7 @@ function renderWorkspace(props?: {
           promptRequest={props?.promptRequest}
           onConsumePromptRequest={props?.onConsumePromptRequest}
           onPromptReceipt={props?.onPromptReceipt}
+          onRevealTerminalCommand={props?.onRevealTerminalCommand}
           onOpenModelSettings={vi.fn()}
         />
         </DocsContext.Provider>
@@ -894,7 +896,7 @@ describe("AgentsWorkspace Agent Roster", () => {
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
   });
 
-  it("requires confirmation for a terminal question and sends its selected excerpt once", async () => {
+  it.each([false, true])("requires confirmation for a terminal question and sends its selected excerpt once (SSH %s)", async (isRemote) => {
     const consume = vi.fn();
     const question = "Count the project folders";
     const output = "fixture terminal output";
@@ -903,24 +905,74 @@ describe("AgentsWorkspace Agent Roster", () => {
       codeReview: reviewProject("noBaseline"),
       promptRequest: { id: 12, source: "terminal-output", prompt: question, deliveryMode: "attach",
         attachments: [buildTerminalAttachment({ kind: "terminal_selection", paneId: "fixture",
-          cwd: "/tmp/shell", rawText: output, titleFallback: "Terminal selection" })] },
+          cwd: "/tmp/shell", rawText: output, titleFallback: "Terminal selection",
+          isRemote, sshHostName: isRemote ? "Private Staging" : undefined })] },
       onConsumePromptRequest: consume,
     });
     const input = await screen.findByRole("textbox", { name: "Message" });
     await waitFor(() => expect(input).toHaveValue(question));
     expect(consume).toHaveBeenCalledExactlyOnceWith(12);
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
+    const card = within(screen.getByText("Terminal selection").closest<HTMLElement>(".agents-composer-attachment-card")!);
+    fireEvent.click(card.getByRole("button", { name: "Preview" }));
+    expect(card.getByText("/tmp/shell")).toBeVisible();
+    if (isRemote) expect(card.getByText("Private Staging")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     const review = within(await screen.findByRole("dialog", { name: "Review before sending" }));
     expect(review.getByText(question)).toBeVisible();
     expect(review.getByText(output)).toBeVisible();
     expect(review.getByText("/tmp/review")).toBeVisible();
+    if (isRemote) expect(review.getByText("Private Staging")).toBeVisible();
     expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
     fireEvent.click(review.getByRole("button", { name: "Confirm and send" }));
     await waitFor(() => expect(driverMocks.runAgentCliTurn).toHaveBeenCalledTimes(1));
     const sent = driverMocks.runAgentCliTurn.mock.calls[0][0] as RunAgentCliTurnInput;
     expect(sent.prompt.split(question)).toHaveLength(2);
     expect(sent.prompt.split(output)).toHaveLength(2);
+    expect(sent.worktreePath).toBe("/tmp/review");
+    expect(sent.prompt).toContain(isRemote ? "Source: SSH (remote)" : "Source: local shell");
+    expect(JSON.stringify(sent)).not.toContain("Private Staging");
+  });
+
+  it.each([true, false])("reveals only the original tracked command and preserves the unsent draft (available %s)", async (available) => {
+    const reveal = vi.fn(() => available);
+    const input = { paneId: "pane-3", rawText: "original", isRemote: true, cwd: "/srv/test" };
+    renderWorkspace({
+      codeReview: reviewProject("noBaseline"),
+      onRevealTerminalCommand: reveal,
+      promptRequest: {
+        id: 13, source: "terminal-output", prompt: "Investigate", deliveryMode: "attach",
+        attachments: [
+          buildTerminalAttachment({ ...input, kind: "terminal_selection", titleFallback: "Selection" }),
+          buildTerminalAttachment({ ...input, kind: "terminal_command", titleFallback: "No command ID" }),
+          buildTerminalAttachment({ ...input, kind: "terminal_command", titleFallback: "Drawer command",
+            paneId: "quick-drawer-pane", commandId: "drawer-id" }),
+          buildTerminalAttachment({ ...input, kind: "terminal_command", titleFallback: "Tracked command", commandId: "run-1:c2" }),
+        ],
+      },
+    });
+    const message = await screen.findByRole("textbox", { name: "Message" });
+    await waitFor(() => expect(message).toHaveValue("Investigate"));
+    const preview = (title: string) => {
+      const card = within(screen.getByText(title).closest<HTMLElement>(".agents-composer-attachment-card")!);
+      fireEvent.click(card.getByRole("button", { name: "Preview" }));
+      return card;
+    };
+    const name = "Show command in terminal";
+    for (const title of ["Selection", "No command ID", "Drawer command"]) {
+      expect(preview(title).queryByRole("button", { name })).toBeNull();
+    }
+    const card = preview("Tracked command");
+    const excerpt = card.getByRole("textbox");
+    fireEvent.change(excerpt, { target: { value: "edited excerpt" } });
+    fireEvent.click(card.getByRole("button", { name }));
+    expect(reveal).toHaveBeenCalledExactlyOnceWith("pane-3", "run-1:c2");
+    const warning = /original command is no longer available/i;
+    if (available) expect(screen.queryByText(warning)).toBeNull();
+    else expect(await screen.findByText(warning)).toBeVisible();
+    expect(message).toHaveValue("Investigate");
+    expect(excerpt).toHaveValue("edited excerpt");
+    expect(driverMocks.runAgentCliTurn).not.toHaveBeenCalled();
   });
 
   it.each([false, true])("Docs handoff requires review, blocks changed files and sends only the selected excerpt (inline %s)", async (inline) => {
